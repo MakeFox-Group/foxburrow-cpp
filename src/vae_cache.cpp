@@ -133,13 +133,6 @@ public:
         const auto m = this->master();
         return m ? m->bytes() : 0;
     }
-    // INNER refcount: VAE callers retain only the AutoencoderKL holder out of
-    // the copy, so the outer shared_ptr is always unique and Model<>'s generic
-    // reading would free a module still in use mid-decode. See inner_holders_of.
-    [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
-        return inner_holders_of<AutoencoderKL>(this->try_copy_on(g));
-    }
-
     const std::string& label() const noexcept { return label_; }
     c10::ScalarType    dtype() const noexcept { return dtype_; }
 
@@ -256,23 +249,12 @@ protected:
             // so the outer shared_ptr is always unique and the generic
             // "use_count() <= 1 on the wrapper" test used by the upscaler and
             // bgremover ports would free a module still in use mid-decode.
-            std::weak_ptr<AutoencoderKL> weak = model;
             // weak_from_this(), not `this` — the pool can now reap a master, so a
             // raw capture would leave this hook calling into freed memory.
             std::weak_ptr<ModelBase> wself = this->weak_from_this();
-            re.unload = [weak, wself, idx = g.cuda_index()]() -> bool {
-                auto sp = weak.lock();
-                if (!sp) return true;
-                auto self = wself.lock();
-                if (!self) return true;   // master reaped; the copy went with it
-                // ONE NAMED TEST — see ModelBase::holders_on. VaeModel's callers
-                // retain the inner AutoencoderKL holder, which is exactly what
-                // Model<>::holders_on measures through the copy.
-                if (Gpus::initialised() &&
-                    self->holders_on(Gpus::instance().card(idx)) > 0) return false;
-                // Propagate the real outcome — see Model::drop_copy. `false`
-                // means the copy is not published yet, so declining is correct.
-                return self->drop_copy_idx(idx);
+            re.unload = [wself, idx = g.cuda_index()]() -> bool {
+                const auto self = wself.lock();
+                return !self || self->drop_copy_idx(idx);
             };
             copy.set_token(g.register_model(std::move(re)));
         }

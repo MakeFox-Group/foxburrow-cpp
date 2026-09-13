@@ -28,7 +28,10 @@ log path and output location are also INI settings.
 Every selected job must complete. An exception, timeout, invalid response,
 missing result, or failed accepted job fails the run. Only explicit readiness
 refusals before acceptance can be resubmitted within the original deadline.
-Execution failures are not retried into a passing result.
+Execution failures are not retried into a passing result. `run_deadline_s` bounds
+the entire run. A deadline or SIGINT/SIGTERM cancels this run's active claims,
+saves partial evidence, and distinguishes interrupted jobs from unsubmitted
+fixtures; either status prevents a passing result.
 
 Each run writes a manifest, per-job records, summary, daemon log window and
 tripwire matches under logs/testset. The log begins at the byte offset captured

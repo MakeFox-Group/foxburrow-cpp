@@ -173,3 +173,39 @@ blaming request parameters. The workload log tripwires include BLAS/DNN internal
 and allocation errors and CUDA unknown errors. These changes await the next
 combined build and local workload run. The existing runtime watchdog and
 unmanaged late library/module allocations remain unresolved.
+
+## Second validation and ownership handoff replacement
+
+Build `56a3ddf` passed; the final incremental build had no work. The complete
+VMM suite passed on both GPUs, including boot-capacity sealing. The local
+service started at 05:10:26 CDT with native cuda:0 = 5090 (three lanes),
+cuda:1 = 5080 (one lane). Final measured external boot ownership was 1019 MiB
+and 511 MiB respectively; arena ceilings were 31090 MiB and 15330 MiB.
+
+Run `11bcd9432ea84c3bbb1029f47b4ba4c1` failed: 26 successes, 56 errors,
+196 uncompleted fixtures. It was interrupted after more than five minutes
+without another result. Saved partial evidence includes 19 library/device
+tripwire lines. No claim of complete workload coverage applies to this run.
+The local service was stopped afterward. Loopback isolation remains in the INI.
+Startup sealing did not eliminate late cuBLAS errors or MemCreate refusals.
+
+The next source batch replaces manual handoff protection with a lease carried
+by every returned DeviceCopy, including warm probes. A counter acquired under
+the publication lock releases only when the final external copy disappears.
+The drop path rechecks both handoffs and adopted outer/inner module holders
+under that same lock. Former unload callbacks checked holders before taking
+the drop lock, permitting an adoption between the check and erase. All model
+unload callbacks now delegate to the common atomic check. The unused borrowed
+reference API and manual copy_on_held/release_handout path are removed.
+
+The harness now has a whole-run INI deadline and handles stop signals by
+cancelling its active claims and recording interrupted versus unsubmitted
+fixtures. These source changes are not yet built or tested. The five-second
+retention veto remains pending the ownership validation and remaining provider
+review. Do not describe the scheduler, watchdog, or late library allocation
+problem as solved.
+
+NVIDIA's CUPTI documentation forbids allocation/driver API calls inside its
+callbacks (except specified synchronization calls). Therefore a CUPTI callback
+that reclaims VMM backing is not a supported solution. No such callback or
+runtime driver-free policy was added in this batch.

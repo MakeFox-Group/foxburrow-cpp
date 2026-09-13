@@ -316,14 +316,7 @@ public:
     // of the DeviceCopy (`copy.as<HolderT>()`), so the OUTER shared_ptr stays
     // unique -- the generic outer-pointer test in Model<> would report 0 holders
     // while a forward was running on these weights and free them mid-flight.
-    [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
-        // SUM over every lane slot's copy on the card: a per-lane (streamed /
-        // private) component has one copy per lane, and lane 0's count says
-        // nothing about a forward running on lane 1's copy.
-        std::size_t n = 0;
-        for (const auto& c : this->copies_on(g)) n += inner_holders_of<HolderT>(c);
-        return n;
-    }
+
 
     const std::string& label() const noexcept { return label_; }
 
@@ -693,45 +686,14 @@ protected:
             // ComponentModuleCache did: callers adopt the holder out of the
             // copy, so the outer shared_ptr stays unique and a wrapper-level
             // test would free a module still in use mid-forward.
-            std::weak_ptr<HolderT> weak = model;
             // weak_from_this(), NEVER a raw `this`. The hook outlives no master
             // today only because nothing erased one; the pool's reaper changes
             // that, and a raw capture would leave this lambda calling into freed
             // memory on the next eviction. See ModelBase's enable_shared_from_this.
             std::weak_ptr<ModelBase> wself = this->weak_from_this();
-            re.unload = [weak, wself, idx = g.cuda_index()]() -> bool {
-                auto self = wself.lock();
-                if (!self) return true;   // master reaped; the copy went with it
-                auto sp = weak.lock();
-                if (!sp) {
-                    // The inner module is already gone but the master may still
-                    // hold the DeviceCopy shell in its map -- and it did: this
-                    // returned true WITHOUT dropping the copy, residency erased
-                    // the row, and every later copy_on() handed back a valid()-
-                    // looking corpse whose token no pin could land on (maltose
-                    // 2026-08-17 01:27, cuda:5 token 543: 84 misses in 3 s).
-                    // ensure_locked_ now also detects that state, but the hook
-                    // must not create it in the first place.
-                    self->drop_copy_idx(idx);
-                    return true;
-                }
-                // ONE NAMED TEST. This was an open-coded `(*sp).ptr().use_count()
-                // > 1`, one of six such comparisons whose polarity had to be
-                // re-derived at every site. holders_on() is ModelBase's, and
-                // ComponentModel overrides it with exactly the inner-refcount
-                // reading this site needs, so the behaviour is unchanged and the
-                // rule now lives in one place.
-                //
-                // Guarded on initialised(): during static destruction there is no
-                // Gpus to ask, and nothing is mid-forward either, so falling
-                // through to the drop is correct rather than declining forever.
-                if (Gpus::initialised() &&
-                    self->holders_on(Gpus::instance().card(idx)) > 0) return false;
-                // Propagate the real outcome — `false` means the copy is not
-                // published yet (materialise registers before on() publishes), so
-                // the ledger declines and retries instead of erasing an Entry
-                // whose token is about to be stamped onto an unreclaimable copy.
-                return self->drop_copy_idx(idx);
+            re.unload = [wself, idx = g.cuda_index()]() -> bool {
+                const auto self = wself.lock();
+                return !self || self->drop_copy_idx(idx);
             };
             copy.set_token(g.register_model(std::move(re)));
         }
@@ -949,24 +911,8 @@ public:
         // lock, so the module stays alive for the rest of this function and the
         // unload hook's use_count() test sees a real holder instead of deciding
         // nobody has adopted it yet.
-        // HELD handout: counted under the master's copies_mu_ from the moment
-        // the copy is published/handed back until the Loaded below has adopted
-        // the inner holder (the return value is constructed before `_handout`
-        // unwinds). Across that span the unload hook's holders_on() reads 0 —
-        // the refcount only counts adopters — and this count is what makes
-        // drop_copy DECLINE instead of erasing a copy this call is about to
-        // forward on. touch_model() and trim_to_budget() both run inside the
-        // span, so neither the pre-touch nor the post-touch instant is exposed.
-        // Without it the reserve path's self-sacrifice rung had to bound this
-        // window with a 1 s idle floor, which spared exactly the components
-        // the rung exists to spend (lactose 05:57:37: connectors idle 0.0 s,
-        // torch cooldown hit).
-        struct HandoutScope {
-            ComponentModel<HolderT>* m; const Gpu& g;
-            ~HandoutScope() { m->release_handout(g); }
-        };
-        const DeviceCopy copy = master->copy_on_held(card, lane_slot);
-        const HandoutScope _handout{master.get(), card};
+        // copy_on carries its own handoff lease until Loaded has adopted the holder.
+        const DeviceCopy copy = master->copy_on(card, lane_slot);
 
         // TRIM NOW -- this is the only moment the pool can learn this entry's
         // real size. get_or_produce inserted and charged it while its master did

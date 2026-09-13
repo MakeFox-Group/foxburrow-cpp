@@ -1501,17 +1501,12 @@ protected:
             // nothing accounting for them. drop_copy() is what turns "yes, this
             // is free" into free. load_vlm_pooled() holds the master's handle
             // for the whole caption, so >1 strong ref means it is in use.
-            std::weak_ptr<VLMModel> weak = vlm;
             // weak_from_this(), not `this` — the pool can now reap a master, so a
             // raw capture would leave this hook calling into freed memory.
             std::weak_ptr<ModelBase> wself = this->weak_from_this();
-            re.unload = [weak, wself, idx = g.cuda_index()]() -> bool {
-                if (!weak.expired() && weak.use_count() > 1) return false;
-                auto self = wself.lock();
-                if (!self) return true;   // master reaped; the copy went with it
-                // Propagate the real outcome — see Model::drop_copy. `false`
-                // means the copy is not published yet, so declining is correct.
-                return self->drop_copy_idx(idx);
+            re.unload = [wself, idx = g.cuda_index()]() -> bool {
+                const auto self = wself.lock();
+                return !self || self->drop_copy_idx(idx);
             };
             copy.set_token(g.register_model(std::move(re)));
         }

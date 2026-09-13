@@ -53,12 +53,6 @@ public:
     // bag, so it charges real RAM and can be evicted without taking the UNet
     // beside it. It used to hard-return 0 because the bag was the only owner.
     //
-    // INNER refcount: callers adopt the Encoder holder out of the copy, so the
-    // outer pointer stays unique and Model<>'s generic reading would report zero
-    // holders mid-forward. See inner_holders_of.
-    [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
-        return inner_holders_of<Encoder>(this->try_copy_on(g));
-    }
     double      evict_priority() const noexcept { return evict_priority_; }
 
     const std::string& label() const noexcept { return label_; }
@@ -129,11 +123,6 @@ public:
               BakeStack bake_stack, std::string bake_sig);
 
     // host_bytes() is Model<>'s amortised default — see ClipModel.
-    // INNER refcount — see ClipModel above and inner_holders_of.
-    [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
-        return inner_holders_of<SDXLUNet>(this->try_copy_on(g));
-    }
-
     const std::string& label() const noexcept { return label_; }
     const std::string& bake_sig() const noexcept { return bake_sig_; }
 

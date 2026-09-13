@@ -135,9 +135,7 @@ public:
     [[nodiscard]] std::uint64_t token() const noexcept { return token_; }
     void set_token(std::uint64_t t) noexcept { token_ = t; }
 
-    // TYPED accessor. Callers get their concrete module back rather than a
-    // handle they have to cast; Model<Module>::module_on() wraps this so the
-    // cast happens in exactly one place.
+    // Typed access remains valid while this copy or an adopted holder is owned.
     template <class M> [[nodiscard]] M& as() { return *static_cast<M*>(module_.get()); }
     template <class M> [[nodiscard]] const M& as() const {
         return *static_cast<const M*>(module_.get());
@@ -226,7 +224,21 @@ public:
     // pointer stays unique and testing it would free a module mid-forward).
     [[nodiscard]] long module_use_count() const noexcept { return module_.use_count(); }
 
+    // Acquired under the model's publication lock. Copies share the lease;
+    // its last destruction publishes completion of the handoff to eviction.
+    void hold_handoff(const std::shared_ptr<std::atomic<std::size_t>>& count) {
+        handoff_ = std::make_shared<Handoff>(count);
+    }
+
 private:
+    struct Handoff {
+        std::shared_ptr<std::atomic<std::size_t>> count;
+        explicit Handoff(std::shared_ptr<std::atomic<std::size_t>> c) : count(std::move(c)) {
+            count->fetch_add(1, std::memory_order_release);
+        }
+        ~Handoff() { count->fetch_sub(1, std::memory_order_release); }
+    };
+    std::shared_ptr<Handoff> handoff_;
     // Never null: created with the copy so mutation_mu() is always valid, even
     // on a default-constructed (invalid) DeviceCopy.
     std::shared_ptr<std::shared_mutex> mut_mu_ = std::make_shared<std::shared_mutex>();
@@ -251,24 +263,6 @@ private:
 // only because no store had a real drop path: ComponentStore never erased and
 // ModelPool skipped host_bytes()==0 masters, so masters were immortal. Giving
 // the pool a reaper makes it live, so the hooks take weak_from_this() instead.
-// Adopters of the INNER torch holder inside a device copy, NOT counting the
-// copy's own reference.
-//
-// For every master whose callers take the module OUT of the DeviceCopy -- SDXL
-// CLIP/UNet/VAE and all five ComponentModel families -- the OUTER shared_ptr
-// stays unique by construction, so Model<>'s generic reading would report zero
-// holders while a forward was running and free the weights mid-flight. The VAE's
-// own unload hook has carried a comment saying exactly that since the port.
-//
-// Taken BY VALUE: copying a DeviceCopy bumps the outer pointer, which this does
-// not read, and leaves the inner count untouched.
-template <class HolderT>
-[[nodiscard]] inline std::size_t inner_holders_of(DeviceCopy c) noexcept {
-    if (!c.valid()) return 0;
-    const long uc = c.template as<HolderT>().ptr().use_count();
-    return uc > 1 ? static_cast<std::size_t>(uc - 1) : 0;
-}
-
 class ModelBase : public std::enable_shared_from_this<ModelBase>,
                   public fb::AllocOwner {
 public:
@@ -365,7 +359,6 @@ public:
         const std::function<void(const void*, std::size_t)>&) const {}
 
     // ---- Device residency ----
-    virtual DeviceCopy& on(Gpu&, int lane_slot = 0)       = 0;   // materialise if absent
     // OWNING form of on(): the returned copy is taken under the model's own lock,
     // so it cannot be dangled by a concurrent eviction erasing the map node.
     // PREFER THIS at any call site that dereferences the module or reads the
@@ -444,9 +437,6 @@ class HostOnlyModel : public ModelBase {
 public:
     using ModelBase::ModelBase;
 
-    DeviceCopy& on(Gpu&, int) override {
-        throw std::logic_error("host-only master has no device copy: " + key().describe());
-    }
     DeviceCopy copy_on(Gpu&, int) override {
         throw std::logic_error("host-only master has no device copy: " + key().describe());
     }
@@ -637,22 +627,6 @@ class Model : public ModelBase {
 public:
     using ModelBase::ModelBase;
 
-    // The point of the template: callers get a Module&, not a void handle.
-    [[nodiscard]] Module& module_on(Gpu& g, int lane_slot = 0) {
-        return on(g, lane_slot).template as<Module>();
-    }
-
-    // The mutation guard for THIS card's copy. A caller that mutates the
-    // resident weights (at-output LoRA) must hold it exclusively across the
-    // whole apply/forward/clear window — see DeviceCopy::mutation_mu.
-    [[nodiscard]] std::shared_ptr<std::shared_mutex> mutation_mu_on(Gpu& g, int lane_slot = 0) {
-        return on(g, lane_slot).mutation_mu_ptr();
-    }
-    // Paired with the above — the applied at-output stack for this card's copy.
-    [[nodiscard]] std::shared_ptr<std::string> applied_lora_sig_on(Gpu& g, int lane_slot = 0) {
-        return on(g, lane_slot).applied_lora_sig_ptr();
-    }
-
     // ANY slot on this card. A streamed model with per-lane copies is resident
     // on the card if any lane holds one -- "is it warm here" is a card question,
     // and answering it per-lane would report cold for a card that is holding the
@@ -781,22 +755,14 @@ public:
         if (const auto m = master()) fn(m.get(), m->bytes());
     }
 
-    // Adopters of this card's copy, not counting the copy's own reference.
-    //
-    // The generic answer is the outer module pointer's refcount, which is right
-    // for every master whose callers hold the shared_ptr they were handed
-    // (upscaler, bgremover, VLM). ComponentModel OVERRIDES this: its callers
-    // adopt the inner torch holder out of the copy, so the outer pointer stays
-    // unique and this would report 0 while a forward is running on the weights.
+    // Handoffs and adopted holders are checked under the publication lock.
     [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
-        std::lock_guard<std::mutex> lk(copies_mu_);
+        std::lock_guard<std::mutex> lock(copies_mu_);
         const int card = model_card_index(g);
-        auto it = copies_.end();
-        for (auto i = copies_.begin(); i != copies_.end(); ++i)
-            if (i->first.card == card && i->second.valid()) { it = i; break; }
-        if (it == copies_.end() || !it->second.valid()) return 0;
-        const long uc = it->second.module_use_count();
-        return uc > 1 ? static_cast<std::size_t>(uc - 1) : 0;
+        std::size_t held = handoffs_locked_(card);
+        for (const auto& [slot, copy] : copies_)
+            if (slot.card == card && copy.valid()) held += adopted_holders_(copy);
+        return held;
     }
 
     // Drop by PHYSICAL cuda ordinal. The registry's unload hook runs deep inside
@@ -827,25 +793,13 @@ public:
             // eviction nor a just-registered token may erase it before commit.
             for (const auto& slot : loading_)
                 if (slot.card == cuda_index) return false;
-            // HANDOUT IN FLIGHT => DECLINE (the publish->adopt window). The
-            // refcount test the hooks run sees the INNER holder, which a
-            // caller only takes once copy_on() has RETURNED — so between
-            // ensure_locked_ publishing (or handing back) the copy and the
-            // caller's as<HolderT>() there is a window where the copy is
-            // published, nobody is counted as holding it, and an eviction
-            // erases the node under a caller that is about to forward on
-            // it (the CLIP-L class: evicted 20-38 ms after a peer lane's
-            // load, cuMemUnmap under the in-flight read, context death).
-            // copy_on_held() counts the handout under THIS lock and the
-            // caller releases it after adoption, so the window is closed
-            // by structure: either the handout was counted before this
-            // check (decline; the ledger retries) or this erase ran first
-            // and the caller's ensure_locked_ finds no copy and
-            // materialises fresh. Declining is the conservative direction:
-            // the row stays, the bytes stay counted, the caller retries.
-            if (const auto h = handouts_.find(cuda_index);
-                h != handouts_.end() && h->second > 0)
-                return false;
+            if (handoffs_locked_(cuda_index) != 0) return false;
+            // The acquire above observes adoption before the last handoff
+            // release. Check the adopted references under this same lock;
+            // a check in the unload hook followed by a later erase races reuse.
+            for (const auto& [slot, copy] : copies_)
+                if (slot.card == cuda_index && copy.valid() && adopted_holders_(copy) != 0)
+                    return false;
             // EVERY slot on the card. With per-lane streamed copies a card-level
             // eviction that erased one slot would leave the siblings resident
             // while the ledger believed the whole model gone.
@@ -871,56 +825,12 @@ protected:
     // racing for the same model on the same card produce one copy, not N.
     virtual DeviceCopy materialise(Gpu&) = 0;
 
-    DeviceCopy& on(Gpu& g, int lane_slot = 0) override {
-        std::unique_lock lk(copies_mu_);
-        return ensure_locked_(g, lane_slot, lk);
-    }
-
-    // OWNING form of on(). Materialises identically, but hands back a COPY of the
-    // DeviceCopy made while copies_mu_ is still held.
-    //
-    // on() returns a reference INTO copies_ and releases the lock at return, so
-    // every read through it races drop_copy() erasing that node -- and callers do
-    // real work through the reference (touch_model() takes the ledger lock, then
-    // as<T>() reads the module). Concurrent evictors on one card exist even at
-    // parallel_stages=1: a cross-GPU ESRGAN's reserve_aux evicts on a foreign
-    // card from a foreign thread. Nothing declines in that window either, because
-    // the refcount-based hooks see use_count()==1 until the caller has adopted
-    // the holder, which it cannot do until on() returns.
-    //
-    // The copy holds module_ by shared_ptr, so adopting it is what actually keeps
-    // the weights alive AND makes the unload hook's refcount test honest.
-    //
-    // PUBLIC where on() is protected: this is the accessor call sites should
-    // reach for, including those holding the derived type rather than a
-    // ModelBase&.
 public:
     DeviceCopy copy_on(Gpu& g, int lane_slot = 0) override {
-        std::unique_lock lk(copies_mu_);
-        return ensure_locked_(g, lane_slot, lk);   // copied out before lk released
-    }
-
-    // copy_on() whose handout is COUNTED until the caller has adopted the
-    // inner holder (see drop_copy's decline). The count is taken under the
-    // same lock that publishes the copy, so no eviction can slip between the
-    // handout and the adoption. Pair with release_handout() once the caller
-    // holds the module by its own reference — the HandoutScope in
-    // ComponentStore::get is the one user. Counted UNCONDITIONALLY once
-    // ensure_locked_ returns (a throwing materialise returns nothing and
-    // counts nothing — the caller's scope is only constructed on return),
-    // so every copy_on_held pairs with exactly one release_handout.
-    DeviceCopy copy_on_held(Gpu& g, int lane_slot = 0) {
-        std::unique_lock lk(copies_mu_);
-        DeviceCopy c = ensure_locked_(g, lane_slot, lk);
-        ++handouts_[model_card_index(g)];
-        return c;
-    }
-    void release_handout(const Gpu& g) noexcept {
-        std::lock_guard<std::mutex> lk(copies_mu_);
-        auto it = handouts_.find(model_card_index(g));
-        if (it == handouts_.end()) return;
-        if (it->second > 0) --it->second;
-        if (it->second == 0) handouts_.erase(it);
+        std::unique_lock lock(copies_mu_);
+        DeviceCopy copy = ensure_locked_(g, lane_slot, lock);
+        copy.hold_handoff(handoff_counter_locked_(model_card_index(g)));
+        return copy;
     }
 
     // The copy already on `g`, or an INVALID DeviceCopy if there is none.
@@ -956,7 +866,10 @@ public:
         const int card = model_card_index(g);
         std::vector<DeviceCopy> out;
         for (const auto& [slot, copy] : copies_)
-            if (slot.card == card && copy.valid()) out.push_back(copy);
+            if (slot.card == card && copy.valid()) {
+                out.push_back(copy);
+                out.back().hold_handoff(handoff_counter_locked_(card));
+            }
         return out;
     }
 
@@ -973,13 +886,33 @@ public:
         // by-value copy's flag (the stored slot may still carry its
         // materialiser's stamp until the next copy_on warm hit clears it).
         DeviceCopy out = it->second;
+        out.hold_handoff(handoff_counter_locked_(model_card_index(g)));
         out.set_fresh(false);
         return out;
     }
 
 private:
-    // Shared body of on()/copy_on(). Enters with `lk` held on copies_mu_ and
-    // returns with it held; may release it across materialise().
+    std::shared_ptr<std::atomic<std::size_t>> handoff_counter_locked_(int card) const {
+        if (const auto found = handouts_.find(card); found != handouts_.end())
+            return found->second;
+        auto counter = std::make_shared<std::atomic<std::size_t>>(0);
+        handouts_.emplace(card, counter);
+        return counter;
+    }
+    std::size_t handoffs_locked_(int card) const noexcept {
+        const auto found = handouts_.find(card);
+        return found == handouts_.end() ? 0 : found->second->load(std::memory_order_acquire);
+    }
+    static std::size_t adopted_holders_(const DeviceCopy& copy) noexcept {
+        const auto outer = copy.module_use_count();
+        std::size_t held = outer > 1 ? static_cast<std::size_t>(outer - 1) : 0;
+        if constexpr (requires(const Module& m) { m.ptr().use_count(); }) {
+            const auto inner = copy.template as<Module>().ptr().use_count();
+            if (inner > 1) held += static_cast<std::size_t>(inner - 1);
+        }
+        return held;
+    }
+
     DeviceCopy& ensure_locked_(Gpu& g, int lane_slot, std::unique_lock<std::mutex>& lk) {
         // PER-SLOT, not per-card. For a fully-resident model slot_of() collapses
         // every lane onto lane 0, so this is byte-for-byte the old behaviour. For
@@ -1098,9 +1031,8 @@ private:
     // change exists to remove.
     std::unordered_set<ResidencySlot, ResidencySlotHash> loading_;
     std::condition_variable             loading_cv_;
-    // Per-card count of copy_on_held handouts not yet adopted (see
-    // drop_copy). Guarded by copies_mu_; an absent key means zero.
-    std::unordered_map<int, unsigned>   handouts_;
+    // Shared counters outlive the model if an external handoff is still owned.
+    mutable std::unordered_map<int, std::shared_ptr<std::atomic<std::size_t>>> handouts_;
 };
 
 }  // namespace foxburrow

@@ -567,6 +567,9 @@ add_executable(vmm_check tools/vmm_check.cpp src/vmm_driver.cpp src/vmm_space.cp
 target_include_directories(vmm_check PRIVATE include)
 target_link_libraries(vmm_check PRIVATE CUDA::cudart Threads::Threads ${CMAKE_DL_LIBS} spdlog::spdlog_header_only)
 
+add_executable(model_ownership_check EXCLUDE_FROM_ALL tests/model_ownership_check.cpp)
+target_link_libraries(model_ownership_check PRIVATE foxburrow_core Threads::Threads)
+
 # vdn_bench — micro-benchmark for the VDN hybrid attention branch (h3_vdn.hpp):
 # per-section CUDA-event timing of one block against the dense attention it
 # replaces, on synthetic tensors. Needs a GPU; not part of `all`.

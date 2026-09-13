@@ -62,9 +62,6 @@ public:
 
     // ---- device surface: none. A LoRA has no resident device copy of its
     // own; the applier that reads it puts the delta where it needs it. ----
-    DeviceCopy& on(Gpu&, int = 0) override {
-        throw std::logic_error("LoraMasterModel::on: LoRAs have no device copy");
-    }
     DeviceCopy copy_on(Gpu&, int = 0) override { return {}; }
     void drop_from(Gpu&) override {}
     [[nodiscard]] bool resident_on(const Gpu&) const noexcept override { return false; }

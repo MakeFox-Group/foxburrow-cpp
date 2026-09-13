@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import tempfile
 import threading
 import time
@@ -172,9 +173,13 @@ async def run(jobs, cfg, output, run_id):
         while not queue.empty():
             i, job = queue.get_nowait()
             job_id = f"testset-{run_id}-{i}"
+            cancelled = False
             try:
                 result = await run_job(job, cfg["url"], job_id,
                                        cfg.getfloat("job_deadline_s"))
+            except asyncio.CancelledError:
+                result = {"status": "interrupted", "error": "whole-run deadline or stop request"}
+                cancelled = True
             except Exception as exc:
                 result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
             result.update(index=i, job_id=job_id, kind=job["kind"], model=job.get("model"))
@@ -184,11 +189,44 @@ async def run(jobs, cfg, output, run_id):
             done = sum(r is not None for r in results)
             print(f"[testset] {done}/{len(jobs)} {job_id} {result['status']}", flush=True)
             queue.task_done()
+            if cancelled:
+                return
 
-    tasks = [worker(queues[0]) for _ in range(cfg.getint("image_workers"))]
+    tasks = [asyncio.create_task(worker(queues[0]))
+             for _ in range(cfg.getint("image_workers"))]
     if video:
-        tasks += [worker(queues[1]) for _ in range(cfg.getint("video_workers"))]
-    await asyncio.gather(*tasks)
+        tasks += [asyncio.create_task(worker(queues[1]))
+                  for _ in range(cfg.getint("video_workers"))]
+    stopped = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stopped.set)
+    completion = asyncio.gather(*tasks)
+    stop_wait = asyncio.create_task(stopped.wait())
+    try:
+        finished, _ = await asyncio.wait(
+            (completion, stop_wait), timeout=cfg.getfloat("run_deadline_s"),
+            return_when=asyncio.FIRST_COMPLETED)
+        if completion not in finished:
+            for task in tasks:
+                task.cancel()
+        await completion
+    finally:
+        stop_wait.cancel()
+        await asyncio.gather(stop_wait, return_exceptions=True)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.remove_signal_handler(sig)
+    # Never call unsubmitted fixtures failed executions or silently omit them.
+    for i, result in enumerate(results):
+        if result is not None:
+            continue
+        result = {"status": "not_run", "index": i,
+                  "job_id": f"testset-{run_id}-{i}", "kind": jobs[i]["kind"],
+                  "model": jobs[i].get("model"),
+                  "error": "whole-run deadline or stop request before submission"}
+        results[i] = result
+        with output.open("a") as stream:
+            stream.write(json.dumps(result) + "\n")
     return results
 
 
@@ -205,7 +243,8 @@ def main():
     if endpoint.scheme != "ws" or endpoint.hostname not in ("127.0.0.1", "::1", "localhost"):
         parser.error("workload execution is restricted to this host")
     if min(cfg.getint("image_workers"), cfg.getint("video_workers"),
-           cfg.getint("repeat"), cfg.getfloat("job_deadline_s")) <= 0:
+           cfg.getint("repeat"), cfg.getfloat("job_deadline_s"),
+           cfg.getfloat("run_deadline_s")) <= 0:
         parser.error("workers, repeat and deadline must be positive")
     root = args.config.resolve().parent
     jobs = [json.loads(line) for line in (root / cfg["set"]).read_text().splitlines()

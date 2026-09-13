@@ -28,6 +28,7 @@
 
 #include <cuda_runtime.h>   // cudaMemGetInfo for the honest open-session diagnostic
 #include "foxburrow/runtime_tuning.hpp"   // [defaults] nvenc_max_sessions (INI, not env)
+#include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // bounded yield_to_driver at session open
 
 #include <ATen/cuda/CUDAEvent.h>
@@ -40,12 +41,13 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <limits>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -383,8 +385,7 @@ private:
     bool pushed_ = false;
 };
 
-// The single NV12 staging surface for the whole session. One allocation, one
-// registration; the conversion kernel overwrites it per frame.
+// A registered NV12 surface belongs to one pending frame until output completion.
 class PitchedSurface {
 public:
     PitchedSurface(int width, int height) {
@@ -555,22 +556,7 @@ private:
     NV_ENC_REGISTERED_PTR reg_ = nullptr;
 };
 
-// Map/unmap around a single EncodePicture call.
-//
-// KNOWN CONTRACT DEVIATION (round-6 audit), documented rather than fixed.
-// nvEncodeAPI.h (NvEncUnmapInputResource) says: "The client must unmap the
-// buffer after ::NvEncLockBitstream() API returns successfully for encode work
-// submitted using the mapped input buffer" — i.e. the unmap belongs in the
-// output-retrieval path, up to kSubmitAhead frames later, as the NvEncoder
-// sample and FFmpeg's nvenc.c do. This class unmaps at EncodePicture return
-// instead. It works because nvEncSetIOCudaStreams binds the input stream on
-// which the driver's copy out of the client surface is enqueued (see the init
-// comment), so the driver has consumed the surface before the unmap. Doing it
-// the documented way needs a RING of NV12 surfaces (kSubmitAhead+1) — with the
-// single staging surface, keeping the mapping alive would have the NEXT
-// frame's rgb_to_nv12 write into a mapped surface, which the same header
-// forbids outright. Until a surface ring exists, this is the lesser
-// deviation; do not "fix" it by extending the mapping's lifetime alone.
+// Retained by the frame slot until its output has been locked successfully.
 class MappedResource {
 public:
     MappedResource(void* enc, NV_ENC_REGISTERED_PTR reg) : enc_(enc) {
@@ -587,6 +573,11 @@ public:
     MappedResource(const MappedResource&) = delete;
     MappedResource& operator=(const MappedResource&) = delete;
 
+    void unmap() {
+        if (!mapped_) return;
+        nv_check(enc_, nvenc_api().fn.nvEncUnmapInputResource(enc_, mapped_), "NvEncUnmapInputResource");
+        mapped_ = nullptr;
+    }
     NV_ENC_INPUT_PTR get() const { return mapped_; }
     NV_ENC_BUFFER_FORMAT format() const { return fmt_; }
 
@@ -937,8 +928,8 @@ std::size_t nvenc_sessions_in_use() {
 // ---------------------------------------------------------------------------
 //
 // Everything the old one-shot function did in a single stack frame now lives on
-// this object: the session slot, the primary context, the encoder, the single NV12
-// staging surface and its registration, the bitstream ring, and the muxer. The only
+// this object: the session slot, primary context, encoder, frame surface/output
+// ring, and muxer. The only
 // state that had to become incremental is the frame counter (frameIdx / timestamp /
 // "is this the IDR?"); nothing else was ever derived from the total frame count, so
 // the MP4 index — including the stco offsets patched by the faststart pass — is
@@ -963,14 +954,29 @@ struct VideoEncoderSession::Impl {
     c10::cuda::CUDAStream stream;
     CUstream cu_stream = nullptr;  // address is handed to nvEncSetIOCudaStreams — must outlive init
 
-    // Construction order == the order NVENC wants these acquired; teardown() undoes
-    // it in reverse.
-    std::unique_ptr<SessionSlot> slot;
-    PrimaryContext primary;
-    std::unique_ptr<Encoder> encoder;
-    std::unique_ptr<PitchedSurface> nv12;
-    std::unique_ptr<RegisteredResource> registered;
-    std::vector<BitstreamBuffer> bitstreams;
+    struct Frame {
+        PitchedSurface surface;
+        RegisteredResource registration;
+        BitstreamBuffer output;
+        std::unique_ptr<MappedResource> mapping;
+        NV_ENC_LOCK_BITSTREAM locked{};
+        bool output_locked = false;
+        bool completion_proven = false;
+        Frame(void* enc, int width, int height)
+            : surface(width, height),
+              registration(enc, surface.ptr(), surface.pitch(), width, height), output(enc) {}
+    };
+    // Allocate the ownership bundle before opening the session. Failed completion
+    // can transfer it to quarantine without allocating or releasing any resource.
+    struct Resources {
+        std::unique_ptr<SessionSlot> slot;
+        PrimaryContext primary;
+        std::unique_ptr<Encoder> encoder;
+        std::array<std::unique_ptr<Frame>, kNumBitstreamBuffers> frames;
+        Resources* next_quarantined = nullptr;
+        explicit Resources(int dev) : slot(std::make_unique<SessionSlot>()), primary(dev) {}
+    };
+    std::unique_ptr<Resources> owned;
     std::unique_ptr<Muxer> muxer;
     // Interleaved int16 PCM waiting to be AAC-encoded at finish(). Held rather
     // than encoded on arrival because the audio track cannot be added to the
@@ -981,11 +987,16 @@ struct VideoEncoderSession::Impl {
     int audio_channels = 0;
     void mux_audio();
 
-    std::deque<int> pending;  // bitstream buffer indices submitted but not yet locked
+    // Fixed storage: recording an accepted submission must never allocate.
+    std::array<int, kNumBitstreamBuffers> pending{};
+    std::size_t pending_head = 0;
+    std::size_t pending_count = 0;
     int next_buffer = 0;
     std::int64_t frame_index = 0;
     bool initialized = false;
     bool eos_sent = false;
+    bool eos_attempted = false;
+    bool uncertain_submission = false;
     bool finished = false;
     // Whole-clip degenerate-output tripwire accumulators (evaluated in finish():
     // per-submit() evaluation judged each 16-frame chunk on its own and failed a
@@ -1004,11 +1015,12 @@ struct VideoEncoderSession::Impl {
 
 private:
     void encode_one(const void* frame_ptr, int dtype, int layout);
-    void collect_one();
+    void collect_one(bool write_packet = true);
+    void release_front();
+    void quarantine() noexcept;
     void send_eos();
-    // Best-effort release of every NVENC-side resource. Never throws; safe to call
-    // twice; expects the primary context to be current (but survives if it isn't).
-    void teardown() noexcept;
+    // Completion is mandatory before releasing any input or output resource.
+    bool teardown() noexcept;
 };
 
 VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
@@ -1017,19 +1029,18 @@ VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
       w(params.width),
       h(params.height),
       stream(at::cuda::getCurrentCUDAStream(dev)),
-      slot(std::make_unique<SessionSlot>()),
-      primary(dev) {
+      owned(std::make_unique<Resources>(dev)) {
     const NvencApi& api = nvenc_api();
 
     cu_stream = reinterpret_cast<CUstream>(stream.stream());
     duration_90k = static_cast<unsigned>(90000ll * p.fps_den / p.fps_num);
 
     const c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(device_index));
-    ContextScope ctx_scope(primary.get());
+    ContextScope ctx_scope(owned->primary.get());
 
     try {
-        encoder = std::make_unique<Encoder>(primary.get());
-        void* enc = encoder->get();
+        owned->encoder = std::make_unique<Encoder>(owned->primary.get());
+        void* enc = owned->encoder->get();
 
         // Preset config first, then override only what we care about. P-presets
         // REQUIRE going through GetEncodePresetConfigEx; a zeroed NV_ENC_CONFIG will
@@ -1052,7 +1063,7 @@ VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
         // B-frames (frameIntervalP > 1) or lookahead are enabled, nvEncEncodePicture
         // starts returning NV_ENC_ERR_NEED_MORE_INPUT, which is NOT an error but
         // "nothing to collect yet". The submit loop below already handles that case
-        // (see the `pending` deque), so enabling B-frames is a one-line change here
+        // (see the pending frame ring), so enabling B-frames is a one-line change here
         // plus raising kNumBitstreamBuffers to cover the extra reorder depth.
         cfg.frameIntervalP = 1;
 
@@ -1157,20 +1168,12 @@ VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
         }
         initialized = true;
 
-        // Bind NVENC's input/output work to the same CUDA stream the conversion
-        // kernel runs on. This is what makes the single shared NV12 surface safe: the
-        // driver's copy out of our surface is enqueued on this stream, so the NEXT
-        // frame's conversion kernel (also on this stream) cannot start until that copy
-        // is done. No manual cudaStreamSynchronize anywhere in the hot loop.
+        // Conversion and encoder I/O share this session stream. Each pending
+        // frame still owns a separate mapped surface until LockBitstream succeeds.
         nv_check(enc, api.fn.nvEncSetIOCudaStreams(enc, reinterpret_cast<NV_ENC_CUSTREAM_PTR>(&cu_stream),
                                                    reinterpret_cast<NV_ENC_CUSTREAM_PTR>(&cu_stream)),
                  "NvEncSetIOCudaStreams");
-
-        nv12 = std::make_unique<PitchedSurface>(w, h);
-        registered = std::make_unique<RegisteredResource>(enc, nv12->ptr(), nv12->pitch(), w, h);
-
-        bitstreams.reserve(kNumBitstreamBuffers);
-        for (int i = 0; i < kNumBitstreamBuffers; ++i) bitstreams.emplace_back(enc);
+        for (auto& frame : owned->frames) frame = std::make_unique<Frame>(enc, w, h);
 
         muxer = std::make_unique<Muxer>(w, h);
     } catch (...) {
@@ -1185,87 +1188,106 @@ VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
 }
 
 VideoEncoderSession::Impl::~Impl() {
-    // MUST NOT THROW. A destructor that throws during stack unwinding gives
-    // std::terminate with no exception text and no core — an undiagnosable crash.
-    // Everything here is swallow-and-log.
-    try {
-        if (!finished && encoder) {
-            spdlog::warn("nvenc: session destroyed without finish() after {} frame(s) — discarding",
-                         frame_index);
-        }
-        const c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(device_index));
-        ContextScope ctx_scope(primary.get());
-        teardown();
-    } catch (const std::exception& e) {
-        spdlog::error("video_encoder: swallowed exception tearing down NVENC session: {}", e.what());
-    } catch (...) {
-        spdlog::error("video_encoder: swallowed unknown exception tearing down NVENC session");
-    }
-    // If the context push itself failed we still have to let the resources go; the
-    // primary context is normally current anyway (torch put it there).
     teardown();
 }
 
-void VideoEncoderSession::Impl::teardown() noexcept {
+void VideoEncoderSession::Impl::quarantine() noexcept {
+    // No CUDA/NVENC destructors run here: neither a failed flush nor a failed
+    // CUDA wait proves that the driver has stopped using these resources.
+    // Retain the session permit too. This context requires process recovery;
+    // it must not resume allocating while ownership remains unresolved.
+    static std::atomic<Resources*> retained{nullptr};
+    auto* resources = owned.release();
+    if (!resources) return;
+    auto* head = retained.load(std::memory_order_relaxed);
+    do { resources->next_quarantined = head; }
+    while (!retained.compare_exchange_weak(head, resources, std::memory_order_release,
+                                           std::memory_order_relaxed));
+    poison_device(device_index);
+    if (auto* arena = fb::FbCudaAllocator::instance().arena(device_index))
+        arena->mark_completion_failed();
+}
+
+bool VideoEncoderSession::Impl::teardown() noexcept {
+    if (!owned) return true;
     try {
-        if (encoder && initialized) {
+        const c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(device_index));
+        ContextScope ctx_scope(owned->primary.get());
+        if (uncertain_submission)
+            throw std::runtime_error("NVENC submission completion is unknown");
+        if (owned->encoder && initialized) {
             send_eos();
-            // Drain anything NVENC still holds so it is not left with locked output.
-            while (!pending.empty()) {
-                const int idx = pending.front();
-                pending.pop_front();
-                if (idx < 0 || idx >= static_cast<int>(bitstreams.size())) continue;
-                NV_ENC_LOCK_BITSTREAM lock{};
-                lock.version = NV_ENC_LOCK_BITSTREAM_VER;
-                lock.outputBitstream = bitstreams[idx].get();
-                lock.doNotWait = 0;
-                if (nvenc_api().fn.nvEncLockBitstream(encoder->get(), &lock) == NV_ENC_SUCCESS) {
-                    nvenc_api().fn.nvEncUnlockBitstream(encoder->get(), lock.outputBitstream);
-                }
+            while (pending_count) collect_one(false);
+        }
+        // Also covers a conversion whose subsequent map/submit threw.
+        stream.synchronize();
+        for (auto& frame : owned->frames) {
+            if (frame && frame->mapping) {
+                frame->mapping->unmap();
+                frame->mapping.reset();
             }
         }
-    } catch (const std::exception& e) {
-        spdlog::error("video_encoder: swallowed exception flushing NVENC on teardown: {}", e.what());
+        owned->frames = {};
+        owned->encoder.reset();
+        initialized = false;
+    } catch (const std::exception& error) {
+        quarantine();
+        try { spdlog::error("nvenc: quarantined session on cuda:{}: {}", device_index, error.what()); }
+        catch (...) {}
+        return false;
     } catch (...) {
-        spdlog::error("video_encoder: swallowed unknown exception flushing NVENC on teardown");
+        quarantine();
+        return false;
     }
-
-    pending.clear();
-    // Reverse of construction order.
     muxer.reset();
-    bitstreams.clear();
-    registered.reset();
-    nv12.reset();
-    encoder.reset();
-    initialized = false;
-    // Hand the NVENC session slot back as early as we can — other producers queue
-    // on it. (The primary-context reference is cheap and goes with the object.)
-    slot.reset();
+    owned.reset();
+    return true;
 }
 
 void VideoEncoderSession::Impl::send_eos() {
-    if (eos_sent || !encoder || !initialized) return;
-    eos_sent = true;  // set first: one attempt only, even if this throws
-    // Without EOS the encoder keeps its trailing frames and they are silently
-    // dropped — a classic "my video is one frame short" bug.
+    if (eos_sent || !owned || !owned->encoder || !initialized) return;
+    if (eos_attempted) throw std::runtime_error("NVENC flush completion is unknown");
+    eos_attempted = true;
     NV_ENC_PIC_PARAMS eos{};
     eos.version = NV_ENC_PIC_PARAMS_VER;
     eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-    // inputBuffer/outputBitstream/completionEvent must all be null for EOS.
-    nv_check(encoder->get(), nvenc_api().fn.nvEncEncodePicture(encoder->get(), &eos), "NvEncEncodePicture(EOS)");
+    nv_check(owned->encoder->get(), nvenc_api().fn.nvEncEncodePicture(owned->encoder->get(), &eos),
+             "NvEncEncodePicture(EOS)");
+    eos_sent = true;
+}
+
+void VideoEncoderSession::Impl::release_front() {
+    auto& frame = *owned->frames[pending[pending_head]];
+    void* enc = owned->encoder->get();
+    if (frame.output_locked) {
+        nv_check(enc, nvenc_api().fn.nvEncUnlockBitstream(enc, frame.output.get()), "NvEncUnlockBitstream");
+        frame.output_locked = false;
+    }
+    frame.mapping->unmap();
+    frame.mapping.reset();
+    frame.completion_proven = false;
+    pending_head = (pending_head + 1) % pending.size();
+    --pending_count;
 }
 
 // Pull one finished packet out of NVENC and push its NALs into the muxer.
-void VideoEncoderSession::Impl::collect_one() {
-    void* enc = encoder->get();
-    const int idx = pending.front();
-    pending.pop_front();
-
-    NV_ENC_LOCK_BITSTREAM lock{};
-    lock.version = NV_ENC_LOCK_BITSTREAM_VER;
-    lock.outputBitstream = bitstreams[idx].get();
-    lock.doNotWait = 0;  // blocking: no async/event path on Linux
-    nv_check(enc, nvenc_api().fn.nvEncLockBitstream(enc, &lock), "NvEncLockBitstream");
+void VideoEncoderSession::Impl::collect_one(bool write_packet) {
+    if (!pending_count) return;
+    void* enc = owned->encoder->get();
+    auto& frame = *owned->frames[pending[pending_head]];
+    auto& lock = frame.locked;
+    if (!frame.completion_proven) {
+        lock = {};
+        lock.version = NV_ENC_LOCK_BITSTREAM_VER;
+        lock.outputBitstream = frame.output.get();
+        lock.doNotWait = 0;
+        nv_check(enc, nvenc_api().fn.nvEncLockBitstream(enc, &lock), "NvEncLockBitstream");
+        frame.output_locked = true;
+        frame.completion_proven = true;
+    }
+    if (!write_packet) { release_front(); return; }
+    if (!frame.output_locked)
+        throw std::logic_error("NVENC packet already released after failed cleanup");
 
     try {
         const auto* bytes = static_cast<const std::uint8_t*>(lock.bitstreamBufferPtr);
@@ -1290,65 +1312,59 @@ void VideoEncoderSession::Impl::collect_one() {
             muxer->write_nal(bytes + begin, static_cast<int>(end - begin), duration_90k);
         }
     } catch (...) {
-        nvenc_api().fn.nvEncUnlockBitstream(enc, lock.outputBitstream);
+        release_front();
         throw;
     }
-    nv_check(enc, nvenc_api().fn.nvEncUnlockBitstream(enc, lock.outputBitstream), "NvEncUnlockBitstream");
+    release_front();
 }
 
-// Convert one frame into the shared NV12 surface and hand it to NVENC. Caller must
-// already hold the device guard and the context scope.
+// Convert into an idle frame slot. The slot stays mapped until output completion.
 void VideoEncoderSession::Impl::encode_one(const void* frame_ptr, int dtype, int layout) {
-    void* enc = encoder->get();
+    void* enc = owned->encoder->get();
 
-    const int cuda_err = rgb_to_nv12_launch(frame_ptr, dtype, layout, w, h,
-                                            reinterpret_cast<void*>(static_cast<std::uintptr_t>(nv12->ptr())),
-                                            nv12->pitch(), reinterpret_cast<cudaStream_t>(cu_stream));
-    if (cuda_err != 0) {
-        throw std::runtime_error("video_encoder: rgb_to_nv12 launch failed: " +
-                                 std::string(cudaGetErrorString(static_cast<cudaError_t>(cuda_err))));
-    }
-
-    // Never run out of output buffers, and cap how far ahead we submit.
-    while (pending.size() >= std::min<std::size_t>(kSubmitAhead, kNumBitstreamBuffers - 1)) {
-        collect_one();
-    }
-
+    while (pending_count >= kSubmitAhead) collect_one();
     const int idx = next_buffer;
-    next_buffer = (next_buffer + 1) % kNumBitstreamBuffers;
-
-    MappedResource mapped(enc, registered->get());
+    auto& frame = *owned->frames[idx];
+    if (frame.mapping || frame.output_locked)
+        throw std::logic_error("NVENC frame slot reused before completion");
+    const int cuda_err = rgb_to_nv12_launch(frame_ptr, dtype, layout, w, h,
+        reinterpret_cast<void*>(static_cast<std::uintptr_t>(frame.surface.ptr())),
+        frame.surface.pitch(), reinterpret_cast<cudaStream_t>(cu_stream));
+    if (cuda_err != 0)
+        throw std::runtime_error("video_encoder: rgb_to_nv12 launch failed: " +
+            std::string(cudaGetErrorString(static_cast<cudaError_t>(cuda_err))));
+    frame.mapping = std::make_unique<MappedResource>(enc, frame.registration.get());
 
     NV_ENC_PIC_PARAMS pic{};
     pic.version = NV_ENC_PIC_PARAMS_VER;
     pic.inputWidth = static_cast<uint32_t>(w);
     pic.inputHeight = static_cast<uint32_t>(h);
-    pic.inputPitch = static_cast<uint32_t>(nv12->pitch());
-    pic.inputBuffer = mapped.get();
-    pic.bufferFmt = mapped.format();
-    pic.outputBitstream = bitstreams[idx].get();
+    pic.inputPitch = static_cast<uint32_t>(frame.surface.pitch());
+    pic.inputBuffer = frame.mapping->get();
+    pic.bufferFmt = frame.mapping->format();
+    pic.outputBitstream = frame.output.get();
     pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
     pic.frameIdx = static_cast<uint32_t>(frame_index);
     pic.inputTimeStamp = static_cast<uint64_t>(frame_index);
     pic.inputDuration = 1;
     if (frame_index == 0) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
 
+    // Publish ownership before calling the driver; nothing after acceptance can
+    // fail to record it because of host allocation failure.
+    pending[(pending_head + pending_count) % pending.size()] = idx;
+    ++pending_count;
+    uncertain_submission = true;
     const NVENCSTATUS st = nvenc_api().fn.nvEncEncodePicture(enc, &pic);
-    if (st == NV_ENC_SUCCESS || st == NV_ENC_ERR_NEED_MORE_INPUT) {
-        // NEED_MORE_INPUT is NOT an error: the encoder is buffering for reordering
-        // (B-frames or lookahead) and has no packet for us yet. The output buffer
-        // stays reserved and will be filled once a later submission succeeds.
-        pending.push_back(idx);
-    } else {
+    if (st != NV_ENC_SUCCESS && st != NV_ENC_ERR_NEED_MORE_INPUT)
         nv_check(enc, st, "NvEncEncodePicture");
-    }
-
+    uncertain_submission = false;
+    next_buffer = (next_buffer + 1) % kNumBitstreamBuffers;
     ++frame_index;
 }
 
 void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
     if (finished) throw std::runtime_error("video_encoder: submit() called after finish()");
-    if (!encoder) throw std::runtime_error("video_encoder: submit() on a torn-down session");
+    if (!owned || !owned->encoder) throw std::runtime_error("video_encoder: submit() on a torn-down session");
 
     int layout = kLayoutNHWC;
     int64_t fh = 0, fw = 0;
@@ -1372,7 +1388,7 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
     const int64_t count = src.size(0);
 
     const c10::cuda::CUDAGuard device_guard(src.device());
-    ContextScope ctx_scope(primary.get());
+    ContextScope ctx_scope(owned->primary.get());
 
     // NVENC's I/O streams were bound once, at init, to whatever stream was current
     // then; they cannot be re-bound per call. If the caller produced these frames on
@@ -1533,7 +1549,7 @@ void VideoEncoderSession::Impl::mux_audio() {
 
 std::vector<std::uint8_t> VideoEncoderSession::Impl::finish() {
     if (finished) throw std::runtime_error("video_encoder: finish() called twice on the same session");
-    if (!encoder || !muxer) throw std::runtime_error("video_encoder: finish() on a torn-down session");
+    if (!owned || !owned->encoder || !muxer) throw std::runtime_error("video_encoder: finish() on a torn-down session");
     if (frame_index == 0) throw std::runtime_error("video_encoder: finish() with no frames submitted");
 
     // OUTPUT TRIPWIRE, WITH TEETH (owner incident 2026-08-11: an all-green
@@ -1561,10 +1577,10 @@ std::vector<std::uint8_t> VideoEncoderSession::Impl::finish() {
     std::vector<std::uint8_t> mp4;
     {
         const c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(device_index));
-        ContextScope ctx_scope(primary.get());
+        ContextScope ctx_scope(owned->primary.get());
 
         send_eos();
-        while (!pending.empty()) collect_one();
+        while (pending_count) collect_one();
 
         // Audio last, on the SAME muxer. minimp4 is in non-sequential mode, so
         // it records each sample's offset as it goes and writes moov at close —
@@ -1576,7 +1592,8 @@ std::vector<std::uint8_t> VideoEncoderSession::Impl::finish() {
         finished = true;
         // Nothing below touches the GPU; release the session slot and the encoder now
         // rather than at destruction.
-        teardown();
+        if (!teardown())
+            throw std::runtime_error("video_encoder: producer completion failed; session quarantined");
     }
 
     // moov currently trails mdat; relocate it and fix the absolute chunk offsets. The

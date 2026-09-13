@@ -47,12 +47,12 @@ int main(int argc, char** argv) {
         queue.submit(old);
         auto old_stage = std::make_shared<ProbeStage>(old->id());
         check(queue.admit_stage_dag(*old, {old_stage}), "old DAG admitted");
-        old_stage->set_job_result(JobResult{{1}, "image/png"});
+        old_stage->set_job_result(JobResult{{1}, "image/png", 0, {}});
         queue.cancel(old->id());
         auto replacement = std::make_shared<ProbeJob>(old->id());
         queue.submit(replacement);
         queue.on_stage_complete(old_stage->id());
-        queue.on_job_complete(*old, JobResult{{2}, "image/png"});
+        queue.on_job_complete(*old, JobResult{{2}, "image/png", 0, {}});
         queue.on_job_failed(*old, "late old error");
         check(queue.get_job_for_stage(old_stage->id()) == nullptr, "old stage cannot resolve replacement");
         check(replacement->state() == JobState::Queued && replacement->result().bytes.empty(),
@@ -66,7 +66,7 @@ int main(int argc, char** argv) {
         queue.on_stage_complete(first->id());
         check(final->state() == StageState::Ready, "producer completion releases consumer");
         final->set_state(StageState::Running);
-        final->set_job_result(JobResult{{5}, "image/png"});
+        final->set_job_result(JobResult{{5}, "image/png", 0, {}});
         check(final->state() == StageState::Running && replacement->result().bytes.empty(),
               "prepared payload does not publish premature success");
         queue.on_stage_complete(final->id());
@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
         auto cancelled_stage = std::make_shared<ProbeStage>(cancelled->id());
         check(queue.admit_stage_dag(*cancelled, {cancelled_stage}), "cancellation DAG admitted");
         cancelled_stage->set_state(StageState::Running);
-        cancelled_stage->set_job_result(JobResult{{7}, "image/png"});
+        cancelled_stage->set_job_result(JobResult{{7}, "image/png", 0, {}});
         queue.cancel(cancelled->id());
         queue.on_stage_complete(cancelled_stage->id());
         check(cancelled->state() == JobState::Cancelled && cancelled->result().bytes.empty(),
@@ -96,7 +96,7 @@ int main(int argc, char** argv) {
         auto failed_stage = std::make_shared<ProbeStage>(failed->id());
         check(queue.admit_stage_dag(*failed, {failed_stage}), "failure DAG admitted");
         failed_stage->set_state(StageState::Running);
-        failed_stage->set_job_result(JobResult{{8}, "image/png"});
+        failed_stage->set_job_result(JobResult{{8}, "image/png", 0, {}});
         queue.on_stage_failed(failed_stage->id(), "producer completion failed");
         queue.on_stage_complete(failed_stage->id());
         check(failed->state() == JobState::Failed && failed->result().bytes.empty(),

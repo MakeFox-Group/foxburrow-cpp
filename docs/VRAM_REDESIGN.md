@@ -1,14 +1,14 @@
 # VRAM execution redesign
 
-Status, September 13 at 05:48 CDT: allocation transaction, physical admission,
-INI lane selection, library startup, model handoff, peer transfer and completion
-ownership batches are built. VMM checks passed earlier on both cards; the latest
-ownership/transfer/producer-stream checks and protocol checks passed. The new
-full mixed workload is running locally under loopback isolation on build 97b1e66.
-Earlier mixed runs failed; no claim of system correctness or completed redesign
-applies. Current access/state is in OPERATIONS.md, owner law in REQUIREMENTS.md.
-Remote machines remain read-only. Sections below retain dated evidence and
-implementation checkpoints; the latest checkpoint supersedes earlier status.
+Status, September 13 at 06:15 CDT: the local burrow is STOPPED after the
+third failed mixed workload (32 passed, 60 failed, 4 interrupted, 182 not run).
+The completion-publication batch builds and its linked WorkQueue/job-lifetime
+check passes. The NVENC frame-lifetime rewrite is in progress and not yet built
+or tested. Earlier VMM, ownership, transfer and protocol checks passed within
+their stated scope. No mixed workload has passed; the redesign remains incomplete.
+Current access/state is in OPERATIONS.md, owner law in REQUIREMENTS.md.
+Remote machines remain read-only. Dated checkpoints below preserve evidence;
+this status and the latest checkpoint supersede earlier running-state reports.
 
 ## Verified evidence
 
@@ -319,3 +319,23 @@ Source 9bd5a93 (completion publication) is being built separately and did not
 run in that workload. Its validation log is `logs/build-completion-publication.log`.
 The linked lifetime test replaces the old source-extraction fixture and therefore
 must be built with the full core, not run using a stale extracted method body.
+
+## Completion publication validation and encoder follow-up, 06:15 CDT
+
+Build of foxburrowd, model_ownership_check and job_lifetime_check completed.
+The real linked job_lifetime_check passed using tests/job_lifetime.ini, including
+replacement identity, deferred success, cancellation/failure suppression,
+duplicate completion, acknowledgement, terminal-state races, task destruction,
+and scheduler warm-stop ownership. Test aggregate initializers were corrected
+for the repository's warnings-as-errors build. This is not mixed-GPU validation.
+
+The encoder used a single mapped input surface across pending output buffers,
+unmapped at EncodePicture return, contrary to the bundled NVENC input-resource
+contract. The replacement pairs each pending output with a separate surface,
+registration and retained mapping; submission bookkeeping is fixed storage.
+Output completion precedes unmap and reuse. Failed completion retains the
+preallocated resource bundle, primary context and session permit for process
+recovery and marks the device poisoned. No guessed memory reserve is added;
+external encoder allocation accounting remains unresolved. This change is not
+yet built or validated and is not established as the cause of the mixed-run
+Gemma NVFP4 illegal access.

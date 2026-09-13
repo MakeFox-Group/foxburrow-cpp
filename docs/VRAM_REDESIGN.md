@@ -120,3 +120,32 @@ tool behavior. Design one coherent allocation/placement/reclamation model
 against the owner requirements, implement a substantial replacement batch,
 then build and validate locally. Keep this document current with actual
 progress and evidence; source inspection is not runtime validation.
+
+## Mixed workload failure and admission rewrite
+
+The isolated local run `91f8f974600d4b51993774b36206cc79` completed all 278
+jobs: 78 succeeded and 200 failed. Evidence is under `logs/testset/<run-id>/`.
+Of the failures, 197 followed acceptance: 56 cuBLAS internal errors, eight
+cuDNN internal errors, 38 CUDA unknown errors, 82 placement/co-residency
+refusals, and 13 cold-infeasible failures. Three claims were refused before
+acceptance. The log window was valid; the original narrow tripwire set found
+zero matches, which must not be confused with a successful run.
+
+A second source batch replaces availability with physical headroom plus
+unfenced reusable backing. Virtual-address vacancies no longer add a second
+credit for the same idle physical pages. Eviction planning can count backing
+already released behind completion fences to stop selecting excess victims,
+while admission still excludes that backing until completion.
+
+Configuration now requires an INI; command-line settings other than its path
+are removed. Logging uses `[server] log_level`. Runtime-policy environment
+overrides are rejected before library initialization. GPU discovery retains
+native CUDA ordinals and gives only enabled UUIDs their configured execution
+lanes. Disabled identities receive no arena, staging ring, or boot re-anchor.
+This batch is not yet built or tested. The running daemon is still the first
+allocation-transaction build, isolated to loopback.
+
+Continue with library handle/workspace ownership and the remaining outer
+arena/scheduler/watchdog control loops. Boot prewarming on the main thread
+alone cannot establish every lane's library state. The runner also has a
+serialized per-thread BLAS warmup; inspect it before replacing that contract.

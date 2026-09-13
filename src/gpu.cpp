@@ -643,6 +643,10 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
     if (hot_spared_bytes != nullptr) *hot_spared_bytes = 0;
     if (card.available_bytes() >= need) return freed;
 
+    const auto covered = [&] {
+        const auto* arena = card.arena();
+        return arena ? arena->admissible_after_fences() : card.available_bytes();
+    };
     auto snap = card.residency_snapshot();
     // THE MARKET (P3 §5.3, wired): price = bytes × heat, selection by
     // market::price_cover — the same brain Ledger::price_eviction uses, so
@@ -724,7 +728,7 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         quote_cands.push_back({hot ? std::uint64_t{0} : s.bytes, heat});
     }
     const std::size_t deficit =
-        need - std::min(need, card.available_bytes());
+        need - std::min(need, covered());
     const market::Quote quote = market::price_cover(deficit, quote_cands);
     if (!quote.picks.empty()) {
         spdlog::info("[{}] eviction market: ask={:.0f} MiB quoted {} tenant(s) "
@@ -752,7 +756,7 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
     };
     std::vector<char> quoted(cands.size(), 0);
     for (const std::size_t i : quote.picks) {
-        if (card.available_bytes() >= need) break;
+        if (covered() >= need) break;
         quoted[i] = 1;
         try_unload(*elig[i], cands[i].heat);
     }
@@ -774,7 +778,7 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         return cands[a].heat < cands[b].heat;
     });
     for (const std::size_t i : rest) {
-        if (card.available_bytes() >= need) break;
+        if (covered() >= need) break;
         if (cands[i].heat >= 1e9) {
             spdlog::info("[{}] reserve evict (BACKSTOP, hot): sparing {} "
                          "({:.0f} MiB, idle {:.1f}s < 5s — load->pin window); "
@@ -789,7 +793,7 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
     // cold evictions met the need, the veto starved nothing, and reporting
     // the (untouched) hot bytes would fire the caller's torch rung against
     // a card that has the room.
-    if (hot_spared_bytes != nullptr && card.available_bytes() >= need)
+    if (hot_spared_bytes != nullptr && covered() >= need)
         *hot_spared_bytes = 0;
     return freed;
 }

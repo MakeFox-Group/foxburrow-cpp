@@ -643,20 +643,7 @@ Arena::LayoutView Arena::layout_view() const {
 
     std::lock_guard<std::mutex> lk(mu_);
     v.arena        = span_;
-    // Same squeeze subtraction admissible_bytes() makes — this feeds
-    // /api/v1/vram/map, so without it every capacity dashboard reports room
-    // the allocator will not hand out.
-    {
-        const std::size_t eff =
-            st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-        // This row is what the [fb-oom] line prints as `admissible=`, so a
-        // mirror that drifts here does not merely mislead a dashboard: it
-        // makes the instrument disagree with the allocator that refused the
-        // ask, which is how the lactose refusals read as inexplicable for
-        // eighteen hours. Hence the shared credit helper.
-        v.admissible = (eff > st.va_live ? eff - st.va_live : 0)
-                     + credit_locked_(st);
-    }
+    v.admissible = st.available_bytes();
     v.pending_free = pending_bytes_;
     v.poisoned     = poisoned_bytes_ + st.quarantined;
     // The workspace band, in lockstep with max_contiguous_bytes() — this feeds
@@ -2019,7 +2006,7 @@ std::vector<Span> Arena::pending_spans() const noexcept {
 
 std::vector<std::string> Arena::plan_reclaim(std::size_t bytes) const {
     std::vector<std::string> out;
-    if (!carved()) return out;
+    if (!carved() || bytes == 0) return out;
     std::lock_guard<std::mutex> lk(mu_);
 
     // CHEAPEST COVER, not largest-first (D6). Every evicted byte is a byte
@@ -2453,16 +2440,7 @@ std::size_t Arena::would_need(std::size_t bytes) const noexcept {
     // first such callback to be added.
     const VmmSpace::Stats st = space_.stats();
     std::lock_guard<std::mutex> lk(mu_);
-    const std::size_t effwn =
-        st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-    const std::size_t have = (effwn > st.va_live ? effwn - st.va_live : 0)
-                           + credit_locked_(st);
-                                              // lockstep with admissible_bytes
-                                              // (squeeze + phantom-credit
-                                              // derivation both included, and
-                                              // band-UNSCOPED for the same
-                                              // reason stated there: bytes are
-                                              // fungible, contiguity is not)
+    const std::size_t have = st.available_bytes();
     if (bytes <= have) return 0;
     const std::size_t deficit = bytes - have;
 
@@ -3846,155 +3824,15 @@ std::size_t Arena::free_middle() const noexcept {
 }
 
 std::size_t Arena::admissible_from(const VmmSpace::Stats& st) const noexcept {
-    if (!carved()) return 0;
-    // NOT band-scoped — a fungible-byte question against the one shared
-    // physical budget, same as admissible_bytes() (the full argument is
-    // there); the caller-supplied snapshot only saves a second stats() walk.
-    std::lock_guard<std::mutex> lk(mu_);
-    const std::size_t eff_af =
-        st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-    const std::size_t base_af = eff_af > st.va_live ? eff_af - st.va_live : 0;
-    // Same credit as admissible_bytes() — the whole point of this overload is
-    // that it answers the SAME question from a caller-supplied snapshot.
-    return base_af + credit_locked_(st);
+    return carved() ? st.available_bytes() : 0;
 }
 
 std::size_t Arena::admissible_bytes() const noexcept {
-    if (!carved()) return 0;
-    const VmmSpace::Stats st = space_.stats();
-    std::lock_guard<std::mutex> lk(mu_);
-    // What a NEW allocation can get right now without eviction: the budget
-    // less handed-out spans. Frees parked behind events are NOT subtracted
-    // again: deallocate's defer branch never release_span()s (that happens at
-    // drain, release_immediate_locked_), so a parked block is still inside
-    // va_live. Subtracting pending_bytes_ on top counted it twice — an
-    // under-report by the whole pending_free figure (14,988 MiB on an H3 DiT
-    // load) that made make_room's `admissible >= bytes` break unreachable and
-    // ran the eviction ladder through victims it did not need. Same at the
-    // four sibling sites (layout_view, would_need, admissible_from).
-    //
-    // NOT BAND-SCOPED, AND THAT IS THE CORRECT ANSWER, not an omission. This
-    // is a fungible-BYTE question and the physical budget is one shared
-    // ledger: granule bands partition VA and granule OWNERSHIP, never bytes.
-    // Every proof this function rests on — the squeeze subtraction, the
-    // derived vacant credit — is a statement about
-    // that one budget and survives the split untouched. alloc() spends against
-    // the same shared budget, so scoping here would make admission answer a
-    // question the allocator does not ask, which is precisely the divergence
-    // the mirrors exist to prevent.
-    //
-    // The one term that genuinely is NOT fungible is contiguity, and that one
-    // IS band-scoped: see max_contiguous_bytes() and VmmSpace::servable_now.
-    //
-    // MINUS THE SQUEEZE, because that is what alloc() actually spends against:
-    // both commit paths in VmmSpace size themselves on
-    // `budget_ - squeeze_` (vmm_space.cpp), and squeeze_ is the AIMD term
-    // recording memory the driver has demonstrably REFUSED to give us. Leaving
-    // it out here made admission and allocation answer the same question
-    // differently: on a maltose 12 GiB card with a ~987 MiB learned floor we
-    // advertised 1187 MiB admissible while the driver held 215 MiB free, so the
-    // card kept accepting work it could not seat and then died allocating ONE
-    // MiB — logged as "OOM after the arena reported room". The hard-evict that
-    // follows frees 0 MiB, because the missing bytes were never ours to evict.
-    //
-    // Being honest here costs nothing real: the squeezed bytes could not have
-    // been served anyway. It converts a guaranteed OOM (and the retry/bounce/
-    // reload storm behind it) into an ordinary "not right now" deferral.
-    const std::size_t eff =
-        st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-    const std::size_t base = eff > st.va_live ? eff - st.va_live : 0;
-    // Vacant slot spans sit inside va_live (VA held) but their granules are
-    // idle-committed harvest fodder: a new allocation CAN get them without
-    // any eviction-ladder action. Not crediting them would re-freeze the
-    // `admissible >= bytes` break the 5090 eight-evictions bug was about.
-    //
-    // DERIVED, NOT TRACKED (root-cause D1, the phantom credit that disarmed
-    // every ladder rung on the 2026-09-01 canary): vacant_bytes_ is the
-    // arena's own count of vacated slot span — incremented at vacate,
-    // decremented only at slot reuse/destroy, NEVER when
-    // VmmSpace::harvest_idle_locked_ takes the backing out from under a
-    // vacant span, which it is entitled to do and does not report. With
-    // va_live > budget, base was 0 and this function returned pure
-    // vacant_bytes_: 24582 MiB of nothing while committed_idle read 0,
-    // a 46x over-report gating make_room, the eviction market, and the
-    // dispatcher shed all at once. Credit only what the space says is
-    // STILL RECLAIMABLE; min() keeps the arena's own bound.
-    //
-    // FENCE-BLOCKED BYTES ARE DELIBERATELY *NOT* SUBTRACTED HERE, and the
-    // reasoning is worth keeping because subtracting them is the obvious-
-    // looking fix and it is catastrophic.
-    //
-    // A vacate fence makes bytes unharvestable by a NEW ask, so it is tempting
-    // to net them out of this credit (Stats::idle_fenced measures them). This
-    // function is also the break test of make_room's two eviction loops
-    // (cuda_allocator.cpp, `if (a->admissible_bytes() >= bytes) break;`), and
-    // for a slot-backed tenant the ONLY way an eviction's bytes reach this
-    // number is the vacant credit below: the soft reap keeps the VA, so
-    // va_live and therefore `base` do not move. That same reap arms a fresh
-    // fence over exactly the span it vacated. Subtract the fenced part and
-    // each eviction moves this number by ZERO — the break can never fire and
-    // the ladder evicts every victim it can find. That is the measured
-    // 5090 eight-evictions bug (25851 MiB across 9 models wiped to 4924 MiB
-    // across 2) re-armed, and it is strictly worse than the refusal it was
-    // meant to cure: the card gets wiped AND the ask still fails.
-    //
-    // The eviction loops and alloc()'s own gate genuinely want different
-    // numbers — "bytes eviction can create" vs "bytes a harvest can take
-    // right now" — and this one answers the former. NOTHING in the tree
-    // answers the latter today: servable_now measures the fenced subset and
-    // deliberately does not subtract it either (its note: every policy
-    // reader is a predictive sizer and the fence is transient). If the
-    // [fb-oom] instrument shows fence-blocked idle is what refuses asks, the
-    // correction belongs in alloc()'s ladder, which consults neither of
-    // these. Never here.
-    //
-    // IDLE COMMITTED GRANULES ARE CREDIT, and leaving them out is what made a
-    // half-empty card refuse work.
-    //
-    // base goes to zero the moment va_live exceeds the budget, which is not a
-    // pathology here -- VA is deliberately over-reserved, so on a busy card it
-    // is the NORMAL state. Once base is 0 the only credit left was
-    // vacant_backed, which counts vacated SLOT spans alone. Everything else
-    // that is mapped, unreferenced and immediately harvestable counted for
-    // nothing.
-    //
-    // Measured on lactose 2026-09-06 17:22:18, dev 0: a 1,272 MiB transient
-    // REFUSED while the same [fb-oom] line printed idle=9594 MiB,
-    // servable_now=10724 MiB, fenced=0 MiB, vacant_backed=0 MiB,
-    // admissible=0 MiB. Nine and a half gigabytes sitting mapped and idle,
-    // nothing fenced, and the card said it had nothing. Seventeen LTX DiT
-    // stages died that way in eighteen hours, each one torching the card
-    // first, and five jobs exhausted their re-queue budget and bounced.
-    //
-    // This is the term the note above says nothing in the tree answers --
-    // "bytes a harvest can take right now" as opposed to "bytes eviction can
-    // create" -- and the instrument it asks for is what produced the numbers
-    // in the paragraph above.
-    //
-    // WHY THIS IS NOT THE D1 PHANTOM CREDIT, which is the obvious objection.
-    // D1 credited vacant_bytes_: an ARENA-side counter that was incremented
-    // at vacate and never decremented when the space harvested the backing
-    // out from under it, so it drifted into a 46x over-report of memory that
-    // did not exist. This credits a figure the SPACE computes live under its
-    // own lock, from the granule map, at the moment of the call, and then
-    // subtracts the fenced subset -- so it can never name a granule a harvest
-    // would refuse. It is the same rule the vacant term was repaired with
-    // ("credit only what the space says is STILL RECLAIMABLE"), applied to
-    // the larger set that rule was never extended to.
-    //
-    // max(), not sum -- see credit_locked_. The two terms describe overlapping
-    // backing rather than one strictly containing the other: reclaim_span's
-    // pass, which vacant_backed mirrors, accepts a mapped un-quarantined
-    // granule without requiring refs==0, so a vacant span's edge granule
-    // shared with a live neighbour can be in vacant_backed and NOT in
-    // committed_idle. max is right whichever way they overlap; sum would
-    // credit shared backing twice, which is the D1 error.
-    //
-    // Direction of risk is toward FEWER evictions, not more. This function is
-    // make_room's break test, so a larger answer makes the break fire sooner;
-    // the failure it guards against (the 5090 eight-evictions bug) was the
-    // ladder running too long, never too short.
-    return base + credit_locked_(st);
+    return carved() ? space_.stats().available_bytes() : 0;
+}
+
+std::size_t Arena::admissible_after_fences() const noexcept {
+    return carved() ? space_.stats().available_after_fences() : 0;
 }
 
 std::size_t Arena::max_contiguous_bytes() const noexcept {

@@ -1,12 +1,7 @@
 // Gpus — ordered container of every CUDA device on this host.
 //
-// Singleton, initialised once at startup via Gpus::init(bus). After init
-// the container is immutable in size (the GPU set doesn't change at
-// runtime); per-Gpu state IS mutable and visible via the Gpu object.
-//
-// Step 0 scope: enumeration via CUDA APIs, identity/state surface from
-// Gpu (see gpu.hpp). Runtime gating (allow_ops/deny_ops, allow_models)
-// lands in Step 1 with the config integration.
+// Native device ordinals remain stable. INI-enabled UUIDs receive execution
+// lanes; other device identities remain available without execution resources.
 
 #pragma once
 
@@ -31,13 +26,10 @@ public:
     // each, resolves UUID + NUMA. Throws on second init or if no CUDA
     // runtime is available.
     //
-    // GPU-split: `split_by_uuid` maps a physical device's UUID to its
-    // parallel_stages count. A device listed with N>1 is expanded into N
-    // logical Gpu siblings (distinct logical index, shared cuda_index) so the
-    // scheduler drives it as N independent lanes on one physical card. Absent
-    // or 1 → one logical Gpu per physical device (pre-split behaviour).
+    // Only UUIDs present in split_by_uuid receive lanes. Values are positive
+    // parallel_stages counts; each lane shares its physical card's ledger.
     static void init(EventBus& bus,
-                     const std::unordered_map<std::string, int>& split_by_uuid = {});
+                     const std::unordered_map<std::string, int>& split_by_uuid);
 
     // Reset the singleton — TEST ONLY. Releases the Gpu vector so a
     // subsequent init() can re-enumerate.

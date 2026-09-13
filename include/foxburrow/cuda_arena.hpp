@@ -891,6 +891,8 @@ public:
     // never touches a lane/job/pool band. Reporting total headroom to the
     // admission gate over-admits by exactly those bands and puts the OOM back.
     [[nodiscard]] std::size_t admissible_bytes() const noexcept;
+    // For eviction stop conditions only: includes backing awaiting fences.
+    [[nodiscard]] std::size_t admissible_after_fences() const noexcept;
 
     // THE BIGGEST SINGLE BLOCK a request can still be given.
     //
@@ -1431,30 +1433,6 @@ public:
         const VmmSpace::Stats& st) const noexcept;
 
 private:
-    // THE ADMISSION CREDIT, in ONE place.
-    //
-    // Four functions must answer "bytes a new allocation can get right now
-    // without eviction" identically: admissible_bytes, admissible_from,
-    // would_need and layout_view (whose row is what [fb-oom] prints as
-    // `admissible=`). This file's post-mortems are largely about such mirrors
-    // drifting apart, and the formula was briefly copied out four times --
-    // which is the fifth drift incident waiting to happen. Caller holds mu_.
-    [[nodiscard]] std::size_t credit_locked_(
-        const VmmSpace::Stats& st) const noexcept {
-        // Idle: mapped, unreferenced, unpinned, un-quarantined -- exactly
-        // harvest_idle_locked_'s usable test, less the fenced subset it also
-        // skips. Computed by the space from its own granule map on this call,
-        // never a counter that can drift away from the backing.
-        const std::size_t idle =
-            st.committed_idle > st.idle_fenced
-                ? st.committed_idle - st.idle_fenced : 0;
-        // max, not sum: the two terms describe overlapping backing (a vacated
-        // span's granules are mapped and mostly unreferenced), so adding them
-        // would credit the same bytes twice -- the D1 error. max is correct
-        // whichever way the two sets happen to overlap.
-        return std::max(std::min(vacant_bytes_, st.vacant_backed), idle);
-    }
-
     std::atomic<bool>  carved_{false};
     int                device_ = -1;
     Span               span_{};

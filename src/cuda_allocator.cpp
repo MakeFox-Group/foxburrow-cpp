@@ -329,14 +329,14 @@ std::size_t FbCudaAllocator::make_room(int dev, std::size_t bytes) {
     {
         std::vector<std::pair<std::string, std::size_t>> all;
         list_evictable(dev, all);
-        for (const auto& [name, sz] : reclaim_order(std::move(all), bytes)) {
+        for (const auto& [name, sz] : reclaim_order(std::move(all), bytes - std::min(bytes, a->admissible_after_fences()))) {
             (void)sz;
-            if (a->admissible_bytes() >= bytes) break;
+            if (a->admissible_after_fences() >= bytes) break;
             take(name);
         }
     }
-    for (const auto& v : a->plan_reclaim(bytes)) {
-        if (a->admissible_bytes() >= bytes) break;
+    for (const auto& v : a->plan_reclaim(bytes - std::min(bytes, a->admissible_after_fences()))) {
+        if (a->admissible_after_fences() >= bytes) break;
         take(v);
     }
     // RINGS ARE NOT RECLAIMED HERE. See the note below -- this is a correctness

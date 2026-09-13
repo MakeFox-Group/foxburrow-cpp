@@ -99,25 +99,9 @@
 
 namespace {
 
-std::vector<std::string> split(const std::string& s, char sep) {
-    std::vector<std::string> out;
-    std::stringstream ss(s);
-    std::string item;
-    while (std::getline(ss, item, sep)) {
-        if (!item.empty()) out.push_back(item);
-    }
-    return out;
-}
-
 void usage() {
-    std::cerr <<
-        "foxburrowd [--models-dir DIR]... [--loras-dir DIR]...\n"
-        "           [--port 15888]\n"
-        "           [--devices cuda:0,cuda:1]   (default: all visible CUDA devices)\n"
-        "           [--io-threads 4]\n"
-        "           [--hasher-threads 4]\n"
-        "           [--ckpt-cache-gib 20] [--lora-cache-gib 4]\n"
-        "           [--assets /home/makefoxbot/foxburrow-cpp/assets/tokenizer]\n";
+    std::cerr << "foxburrowd [--config PATH]\n"
+                 "All settings are read from the INI or API/WebSocket.\n";
 }
 
 void quiesce_device(int device) {
@@ -155,69 +139,30 @@ void quiesce_device(int device) {
 }
 
 int main(int argc, char** argv) {
-    // ── CUDA caching-allocator configuration (compiled-in, no launch-line env) ──
-    //
-    // Do NOT enable expandable_segments or backend:cudaMallocAsync:
-    //   • expandable_segments backs device allocations with the CUDA VMM API,
-    //     which is incompatible with this daemon's pinned-host → device
-    //     cudaMemcpyAsync weight-load path (PinnedSlotPool). It triggers
-    //     cudaErrorInvalidValue on the weight copies and escalates to an
-    //     "illegal memory access" that corrupts the context across all GPUs.
-    //     (Verified failing on the live Silver daemon; upstream RFC #165419.)
-    //   • cudaMallocAsync hard-fails attachOutOfMemoryObserver (TORCH_CHECK),
-    //     which our whole reactive OOM strategy depends on, and cannot be
-    //     switched on the compiled-in way (backend is locked post-init).
-    //
-    // The real problem is intra-pool fragmentation: the tiled-VAE encode carves
-    // ~1.5 GiB tile blocks that get split/interleaved with hundreds of small
-    // allocations, so a later 1.5 GiB contiguous tile alloc faults with GBs
-    // "free" — the free remainder is trapped inside segments still pinned by a
-    // live sub-block and cannot be cudaFree'd back to the driver at fault time.
-    //
-    // setAllocatorSettings() is a first-class runtime API: it re-parses the conf
-    // and OVERWRITES max_split_size / gc_threshold live (no once-guard), and the
-    // allocator reads those getters at every allocation decision — so a call here
-    // wins over the too-late load-time env parse, WITHOUT touching the segment
-    // backing (fully compatible with the pinned-host copy path). Must run once,
-    // single-threaded, before any CUDA tensor work / model load.
-    //
-    //   max_split_size_mb:512  — blocks ≥512 MiB are never split. Our ~1.5 GiB
-    //     tile blocks become non-splittable → a freed tile is cached and reused
-    //     WHOLE by the next tile, and small allocs can never carve into it. It
-    //     removes fragmentation in the GLOBAL pool and arms the targeted
-    //     release_available_cached_blocks reclaim rung (a no-op when unset). This
-    //     is the coarse safety net; the real fix is the per-encode ScopedEncodePool
-    //     in tiled_vae.cpp, which isolates the tile churn into a private, no-split
-    //     pool so it never touches the shared pool at all.
-    //   expandable_segments:False — defensive; keep the VMM path permanently OFF.
-    //   We deliberately OMIT garbage_collection_threshold: parseArgs resets it to 0
-    //     on entry, so this ALSO neutralizes any launch-line GC setting. GC only
-    //     arms behind setMemoryFraction() (a silent no-op otherwise — and calling
-    //     setMemoryFraction this early aborts with "Allocator not initialized"),
-    //     and even armed it can't free the intra-segment-trapped remainder and
-    //     risks an inactive-split wedge. Rejected.
-    //   TUNABLE FROM THE INI ([defaults] cuda_alloc_conf), because the value
-    //   above is not universally right. It was chosen for tiled-VAE churn, where
-    //   the allocations are many blocks of ONE size. H3's DiT is the opposite: a
-    //   handful of DISTINCT large sizes per block (fc1 ~2.5 GiB, qkv ~1.9 GiB,
-    //   rope 635 MiB, hidden 476 MiB), and with splitting disabled above 512 MiB
-    //   a freed block of one size cannot serve a request of another -- every
-    //   size needs its own segment. Measured on a 241-frame 768x768 clip:
-    //   reserved 30528 MiB against live 14011 MiB, driver-free down to 806 MiB,
-    //   and a denoise that should take ~50 s taking 99 s in the OOM-retry path.
-    //
-    //   expandable_segments stays OFF regardless of what the INI says -- see
-    //   above; it backs allocations with the CUDA VMM API and corrupts the
-    //   pinned-host load path. The setter below is given the INI string as-is,
-    //   so that is a rule about what to put in the INI, not one this enforces.
-    // The FLEET-SAFE default, applied before the config exists. A burrow that
-    // wants something else sets [defaults] cuda_alloc_conf and the re-apply
-    // after the INI load overrides this. See config.hpp for why the cap is the
-    // default rather than the H3-friendly value.
-    if (!std::getenv("PYTORCH_CUDA_ALLOC_CONF")) {
-        c10::cuda::CUDACachingAllocator::setAllocatorSettings(
-            "max_split_size_mb:512,expandable_segments:False");
+    // Reject runtime overrides before initializing library state. Configuration
+    // comes from INI/API; a process environment must not change GPU selection,
+    // logging, allocator policy, execution ordering, or thread counts.
+    {
+        extern char** environ;
+        for (char** entry = environ; entry && *entry; ++entry) {
+            const std::string_view raw(*entry);
+            const auto name = raw.substr(0, raw.find('='));
+            const bool library_policy =
+                name.starts_with("PYTORCH_") || name.starts_with("TORCH_") ||
+                name.starts_with("CUBLAS_") || name.starts_with("CUDNN_") ||
+                name.starts_with("NCCL_") || name == "CUDA_VISIBLE_DEVICES" ||
+                name == "CUDA_DEVICE_ORDER" || name == "CUDA_MODULE_LOADING" ||
+                name == "CUDA_LAUNCH_BLOCKING" || name == "OMP_NUM_THREADS" ||
+                name == "MKL_NUM_THREADS";
+            if (name.starts_with("FOXBURROW_") || library_policy) {
+                spdlog::critical("unsupported environment setting '{}'; configure the INI instead",
+                                 std::string(name));
+                return 2;
+            }
+        }
     }
+    c10::cuda::CUDACachingAllocator::setAllocatorSettings(
+        "max_split_size_mb:512,expandable_segments:False");
 
     // Materialise ATen's intra-op thread pool NOW, while num_threads is still the full
     // configured value. The pool is created LAZILY on first parallel region and keeps
@@ -228,33 +173,6 @@ int main(int argc, char** argv) {
     at::init_num_threads();
 
     spdlog::set_pattern("[%H:%M:%S.%e] [%^%l%$] %v");
-    // Default info; bump via FOXBURROW_LOG=debug for connection-level traces.
-    if (const char* lvl = std::getenv("FOXBURROW_LOG")) {
-        spdlog::set_level(spdlog::level::from_str(lvl));
-    }
-
-    // ---- ENV-VAR TUNABLE BAN (owner rule: INI tunes ONLY) ------------------
-    // FOXBURROW_LOG above is the single grandfathered exception (a log level,
-    // not a tunable). Any other FOXBURROW_* in the environment is someone
-    // sneaking a config knob past the INI; this happened once (an fbcache
-    // kill-switch) and the owner's response was unambiguous. Die loudly at
-    // startup so the sneak is caught in testing, never silently steering prod.
-    {
-        extern char** environ;
-        for (char** e = environ; e && *e; ++e) {
-            const std::string_view v(*e);
-            if (v.rfind("FOXBURROW_", 0) == 0
-                && v.rfind("FOXBURROW_LOG=", 0) != 0) {
-                spdlog::critical(
-                    "NO. BAD. NO FUCKING ENV VARS. '{}' is not a config "
-                    "mechanism — INI tunes ONLY (owner rule). Remove it and "
-                    "add a proper key to foxburrow.ini instead.",
-                    std::string(v.substr(0, v.find('='))));
-                return 1;
-            }
-        }
-    }
-
     // StageProfile journal (redesign P1): every stage execution persists its
     // measured working set to data/profiles/, which is what the Planner's
     // cost model reads instead of static constants. Relative to the launch
@@ -740,7 +658,6 @@ int main(int argc, char** argv) {
     at::globalContext().setAllowFP16BF16ReductionMathSDP(false);
 
     std::string config_path = "./foxburrow.ini";
-    bool config_required = false;   // set true via --config <path>
 
     std::vector<std::string> models_dirs;
     std::vector<std::string> loras_dirs;
@@ -757,27 +674,12 @@ int main(int argc, char** argv) {
     int port = 15888;
     int io_threads = 4;
     int hasher_threads = 4;
-    // Which of the three the operator actually typed. Needed because the INI is
-    // loaded AFTER argv is parsed and used to fill in what the CLI did not set —
-    // without these flags the INI silently overwrote an explicit --port, making
-    // the documented "CLI flags override the INI" contract false for exactly the
-    // three settings that appear in both places.
-    bool port_from_cli = false, io_threads_from_cli = false,
-         hasher_threads_from_cli = false;
-    // Same contract for the batch knobs. They used to be assigned to
-    // Dispatcher::Config::batch_*, which NOTHING read — so `--batch-max 4` was
-    // accepted, logged and silently ignored. They now override the DEFAULTS the
-    // fusion coalescer actually resolves through.
-    bool batch_window_ms_from_cli = false, batch_max_from_cli = false;
     std::string vaes_dir;
     std::string vae_sdxl_default;
     std::string vae_sd15_default;
     std::string vae_zimage_default;
     std::string vae_standalone_dtype = "bf16";
     std::string vae_embedded_dtype   = "bf16";
-    int batch_window_ms = 0;   // 0 = no batching
-    int batch_max = 1;
-    std::string devices_str;
     std::string assets_dir = "/home/makefoxbot/foxburrow-cpp/assets/tokenizer";
     std::string qwen3_tokenizer_dir = "/home/makefoxbot/foxburrow-cpp/assets/qwen3_tokenizer";
 
@@ -794,33 +696,7 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { spdlog::error("{} needs an arg", opt); usage(); throw UsageError{}; }
             return std::string(argv[++i]);
         };
-        auto need_int = [&](const char* opt) -> int {   // audit: bare std::stoi threw out of main → terminate
-            const std::string v = need(opt);
-            try { return std::stoi(v); }
-            catch (const std::exception&) {
-                spdlog::error("{} expects an integer, got '{}'", opt, v); usage(); throw UsageError{};
-            }
-        };
-        if      (a == "--config")          { config_path = need("--config"); config_required = true; }
-        else if (a == "--models-dir")      models_dirs.push_back(need("--models-dir"));
-        else if (a == "--loras-dir")       loras_dirs.push_back(need("--loras-dir"));
-        else if (a == "--port")            { port = need_int("--port"); port_from_cli = true; }
-        else if (a == "--devices")         devices_str = need("--devices");
-        else if (a == "--io-threads")      { io_threads = need_int("--io-threads"); io_threads_from_cli = true; }
-        else if (a == "--hasher-threads")  { hasher_threads = need_int("--hasher-threads"); hasher_threads_from_cli = true; }
-        else if (a == "--assets")          assets_dir = need("--assets");
-        else if (a == "--zimage-dir")      zimage_dirs.push_back(need("--zimage-dir"));
-        else if (a == "--flux2-dir")       flux2_dirs.push_back(need("--flux2-dir"));
-        else if (a == "--anima-dir")       anima_dirs.push_back(need("--anima-dir"));
-        else if (a == "--ltx-dir")         ltx_dirs.push_back(need("--ltx-dir"));
-        else if (a == "--h3-dir")          h3_dirs.push_back(need("--h3-dir"));
-        else if (a == "--upscalers-dir")   upscalers_dirs.push_back(need("--upscalers-dir"));
-        else if (a == "--taggers-dir")     taggers_dirs.push_back(need("--taggers-dir"));
-        else if (a == "--bgremovers-dir")  bgremovers_dirs.push_back(need("--bgremovers-dir"));
-        else if (a == "--vlm-dir")         vlm_dir = need("--vlm-dir");
-        else if (a == "--qwen3-tokenizer") qwen3_tokenizer_dir = need("--qwen3-tokenizer");
-        else if (a == "--batch-window-ms") { batch_window_ms = need_int("--batch-window-ms"); batch_window_ms_from_cli = true; }
-        else if (a == "--batch-max")       { batch_max = need_int("--batch-max"); batch_max_from_cli = true; }
+        if (a == "--config") config_path = need("--config");
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { spdlog::error("unknown arg: {}", a); usage(); return 2; }
     }
@@ -829,27 +705,14 @@ int main(int argc, char** argv) {
     }
 
     // ----------------------------------------------------------------------
-    // Load INI config (foxburrow.ini). CLI flags above can override.
+    // Load the required INI configuration.
     // ----------------------------------------------------------------------
     foxburrow::Config ini;
-    bool have_ini = std::filesystem::exists(config_path);
-    if (config_required && !have_ini) {
+    if (!std::filesystem::exists(config_path)) {
         spdlog::error("--config '{}': file not found", config_path);
         return 2;
     }
-    // INSTALL THE ARENA — ON BOTH PATHS.
-    //
-    // This used to live inside `if (have_ini)`, which meant a config-less start
-    // (`--devices` with no INI, a supported mode warned about immediately below)
-    // never called install() at all. g_mode then stayed at its initial
-    // AllocatorMode::Off for the life of the process: no arena, every card's
-    // available_bytes() answering SIZE_MAX, and the admission gate admitting
-    // without bound -- the exact failure the `off` refusal inside exists to
-    // prevent, reached without anyone writing `off` anywhere. The refusal
-    // closed the door for operators who ask for the broken mode and left it
-    // open for operators who never mention it.
-    //
-    // Returns 0 to continue, or a process exit code.
+    // Install before any device allocation; every execution path needs accounting.
     const auto install_allocator = [&]() -> int {
         const std::string& m = ini.defaults.fb_allocator;
         if (m == "off") {
@@ -891,25 +754,7 @@ int main(int argc, char** argv) {
         return 0;
     };
 
-    if (!have_ini) {
-        // The [server] enabled master switch — the deliberate "I have reviewed
-        // this file" gate, which defaults to FALSE — is only consulted when a
-        // config actually exists. Started without --config from the wrong
-        // directory, the daemon therefore skips it entirely and comes up on
-        // built-in defaults: default dirs, no api_token. Say so, loudly and with
-        // the path that was tried, rather than letting a mistyped cwd look
-        // identical to a working start. (Running config-less remains supported —
-        // `--devices` with no INI is a real mode — so this warns rather than
-        // refuses; the UNAUTHENTICATED warning below covers the auth half.)
-        spdlog::warn("no config at '{}' — starting on BUILT-IN DEFAULTS. The "
-                     "[server] enabled review gate is not consulted when there is "
-                     "no file to review. Pass --config <path> to load one.",
-                     config_path);
-        // Built-in defaults include the allocator mode. Without this call the
-        // config-less path ran with no arena at all; see install_allocator.
-        if (const int rc = install_allocator(); rc != 0) return rc;
-    }
-    if (have_ini) {
+    {
         spdlog::info("loading config from {}", config_path);
         try {
             ini = foxburrow::load_config_from_ini(config_path);
@@ -917,18 +762,9 @@ int main(int argc, char** argv) {
             spdlog::error("config: {}", e.what());
             return 2;
         }
-        // Re-apply the caching-allocator settings now that the INI has been
-        // read. The early call above runs before the config exists, so it can
-        // only use the built-in default; this second call is what makes the
-        // setting operator-changeable without a rebuild. Safe to call twice --
-        // setAllocatorSettings re-parses and overwrites live with no once-guard
-        // (see the note at the first call), and this still precedes every model
-        // load and CUDA tensor allocation.
-        //
-        // Skipped when PYTORCH_CUDA_ALLOC_CONF is set, same as the early call:
-        // an operator who set the env var meant it to win.
-        if (!std::getenv("PYTORCH_CUDA_ALLOC_CONF")
-            && !ini.defaults.cuda_alloc_conf.empty()) {
+        spdlog::set_level(spdlog::level::from_str(ini.server.log_level));
+        // Apply the INI policy through the allocator API before device work.
+        if (!ini.defaults.cuda_alloc_conf.empty()) {
             // HARD GUARD (D58): the two settings documented above as
             // corruption-on-this-workload are refused no matter what the INI
             // says. expandable_segments backs allocations with the VMM API
@@ -964,13 +800,9 @@ int main(int argc, char** argv) {
                           "`enabled = true` once you've reviewed the file.", config_path);
             return 2;
         }
-        // Apply INI server settings — but ONLY where the CLI did not already
-        // set them. These three assignments used to be unconditional, directly
-        // contradicting the comment above and the usage text: `--port 9999`
-        // alongside any INI listened on the INI's port instead.
-        if (!port_from_cli)           port           = ini.server.port;
-        if (!io_threads_from_cli)     io_threads     = ini.server.io_threads;
-        if (!hasher_threads_from_cli) hasher_threads = ini.server.hasher_threads;
+        port = ini.server.port;
+        io_threads = ini.server.io_threads;
+        hasher_threads = ini.server.hasher_threads;
         // Populate the process-global runtime tuning from the INI (the single home for what used
         // to be env vars: Anima Sage/fp8/CFG-interval/FBCache knobs + the prefetch/test overrides).
         {
@@ -1231,77 +1063,8 @@ int main(int argc, char** argv) {
     std::unordered_map<std::string, int> split_by_uuid;
     std::unordered_map<int, std::uint32_t> lanes_by_dev;   // cuda index -> parallel_stages (per-card carve)
 
-    // Confine CUDA to ONLY the enabled cards, by UUID, BEFORE the first CUDA
-    // call. The UUID is unambiguous across CUDA / NVML / PCI orderings (unlike
-    // the device index). Effect: the CUDA runtime cannot enumerate, create a
-    // primary context on, run a GpuRunner for, or schedule work onto a disabled
-    // card — so a disabled GPU shows ZERO foxburrowd footprint. Previously,
-    // nothing confined CUDA, so runtime init created a ~190 MiB primary context
-    // on the default device (cuda:0), which under FASTEST_FIRST ordering was
-    // often a *disabled* card. Only when an INI drives the device set, and only
-    // if the operator hasn't already pinned CUDA_VISIBLE_DEVICES themselves.
-    // NOTE: this renumbers CUDA indices to 0..N-1 over the enabled set, in
-    // [GPU-...] INI order — `?gpu=N` and device-index references are now 0-based
-    // over the enabled cards.
-    if (have_ini && ::getenv("CUDA_VISIBLE_DEVICES") == nullptr) {
-        // Enumerate the UUIDs that are PHYSICALLY PRESENT first, via NVML — it does not
-        // create a CUDA context and is not affected by CUDA_VISIBLE_DEVICES, so it is
-        // safe to call before the confinement below.
-        //
-        // WHY THIS MATTERS: CUDA_VISIBLE_DEVICES is TRUNCATED AT THE FIRST INVALID
-        // ENTRY. A stale [GPU-...] section for a card that has been pulled does not just
-        // waste its own slot — it makes every card listed AFTER it invisible. On a
-        // 8-GPU host with one removed card sitting 7th in the list, the daemon came up
-        // with SIX workers and cheerfully logged "set to 9 enabled card(s)", with two
-        // perfectly healthy GPUs dark and nothing in the log to explain it. Filter the
-        // list to cards that actually exist and WARN about the rest.
-        std::unordered_set<std::string> present_uuids;
-        bool nvml_ok = false;
-        if (nvmlInit_v2() == NVML_SUCCESS) {
-            nvml_ok = true;
-            unsigned int ndev = 0;
-            if (nvmlDeviceGetCount_v2(&ndev) == NVML_SUCCESS) {
-                for (unsigned int i = 0; i < ndev; ++i) {
-                    nvmlDevice_t dev{};
-                    char uuid[NVML_DEVICE_UUID_V2_BUFFER_SIZE] = {0};
-                    if (nvmlDeviceGetHandleByIndex_v2(i, &dev) == NVML_SUCCESS
-                        && nvmlDeviceGetUUID(dev, uuid, sizeof(uuid)) == NVML_SUCCESS)
-                        present_uuids.insert(uuid);
-                }
-            }
-            nvmlShutdown();
-        }
-        if (!nvml_ok)
-            spdlog::warn("NVML unavailable — cannot verify configured GPU UUIDs exist; "
-                         "a stale [GPU-...] entry will hide every card listed after it");
-
-        std::string vis;
-        int n_enabled = 0;
-        std::vector<std::string> missing;
-        for (const auto& g : ini.gpus) {
-            if (!g.enabled) continue;
-            if (nvml_ok && !present_uuids.count(g.uuid)) {
-                missing.push_back(g.uuid + (g.name.empty() ? "" : " ('" + g.name + "')"));
-                continue;   // MUST be dropped, not just skipped-later: see truncation note
-            }
-            if (!vis.empty()) vis += ',';
-            vis += g.uuid;
-            ++n_enabled;
-        }
-        for (const auto& m : missing)
-            spdlog::warn("configured GPU {} is enabled but NOT PRESENT on this host — "
-                         "dropping it from CUDA_VISIBLE_DEVICES (leaving it in would hide "
-                         "every card listed after it). Remove or disable its [GPU-...] "
-                         "section.", m);
-        if (!vis.empty()) {
-            ::setenv("CUDA_VISIBLE_DEVICES", vis.c_str(), /*overwrite=*/1);
-            spdlog::info("CUDA_VISIBLE_DEVICES set to {} enabled card(s) by UUID: {}",
-                         n_enabled, vis);
-        }
-    } else if (have_ini) {
-        spdlog::info("CUDA_VISIBLE_DEVICES already set in environment ({}); "
-                     "not overriding from INI", ::getenv("CUDA_VISIBLE_DEVICES"));
-    }
+    // Discover native CUDA indices, then match enabled cards by UUID below.
+    // Never construct or accept an environment-based visibility mask.
 
     if (!torch::cuda::is_available()) {
         spdlog::error("no CUDA devices available");
@@ -1309,7 +1072,7 @@ int main(int argc, char** argv) {
     }
     const int n_cuda = static_cast<int>(torch::cuda::device_count());
 
-    if (have_ini) {
+    {
         // INI is authoritative — only enable cards whose UUID matches a
         // [GPU-...] section AND has enabled=true.
         std::unordered_map<std::string, const foxburrow::GpuConfig*> by_uuid;
@@ -1343,15 +1106,6 @@ int main(int argc, char** argv) {
         if (devices.empty()) {
             spdlog::error("no enabled GPUs from config — exiting");
             return 1;
-        }
-    } else if (!devices_str.empty()) {
-        for (const auto& s : split(devices_str, ',')) {
-            devices.emplace_back(s);
-        }
-    } else {
-        // Default: all visible CUDA devices.
-        for (int i = 0; i < n_cuda; ++i) {
-            devices.emplace_back(torch::Device(torch::kCUDA, i));
         }
     }
 
@@ -1388,8 +1142,6 @@ int main(int argc, char** argv) {
     cfg.defaults = ini.defaults;
     // CLI beats INI, and lands on the fields the coalescer resolves through
     // (eff_batch_max / eff_batch_window_ms over [defaults] + [GPU-<uuid>]).
-    if (batch_window_ms_from_cli) cfg.defaults.batch_window_ms = batch_window_ms;
-    if (batch_max_from_cli)       cfg.defaults.batch_max       = batch_max;
     cfg.overprovision_slots = ini.scheduler.overprovision_slots;
     cfg.cold_claim_refuse   = ini.scheduler.cold_claim_refuse;
     if (cfg.defaults.batch_window_ms > 0 && cfg.defaults.batch_max > 1) {
@@ -1707,36 +1459,10 @@ int main(int argc, char** argv) {
     spdlog::info("VAE dtypes: standalone={} embedded={}",
                  vae_standalone_dtype, vae_embedded_dtype);
 
-    // MUST precede the Dispatcher: its constructor builds the Workers, and each
-    // Worker borrows its card's ledger from the Gpu that owns it. This used to
-    // run after, which is why the ledger lived in a process-global table instead
-    // of on the card -- the Dispatcher had nowhere to get one from. Gpus::init
-    // depends only on CUDA visibility (already set above) and these two
-    // arguments, never on the Dispatcher, so the order was incidental.
+    // Workers borrow each card's ledger. Enabled lanes and worker configuration
+    // are both ordered by native CUDA ordinal and then by lane within that card.
     foxburrow::Gpus::init(bus, split_by_uuid);
 
-    // LANE/CONFIG ALIGNMENT — asserted, not assumed.
-    //
-    // Gpus::init enumerates every VISIBLE CUDA device and builds a Gpu + Lane
-    // for each; cfg.devices is the ENABLED subset. Everything downstream indexes
-    // by LANE — SchedulerDriver builds one runner per lane, Scheduler::place
-    // ranges over lane_count(), and a stage resolves its pipeline with
-    // prepare_pipeline_for_generate(lane.index(), ...) where the argument is a
-    // WORKER index. Their agreement holds only because the startup path above
-    // rewrites CUDA_VISIBLE_DEVICES to exactly the enabled UUIDs.
-    //
-    // Two paths skip that rewrite: `--devices` with no INI, and a pre-set
-    // CUDA_VISIBLE_DEVICES in the environment. On those, lane i and
-    // cfg.devices[i] can name DIFFERENT cards — which means work placed on an
-    // excluded card, admission against the wrong ledger, and deny_ops evaluated
-    // for the wrong GPU, all silently.
-    //
-    // Refusing to start is the honest response: a burrow that mis-wires its
-    // cards produces wrong results indefinitely, and every symptom points
-    // somewhere else. (Removing the divergence structurally — not constructing
-    // lanes for disabled ordinals — also requires relaxing Gpus' dense-cards_
-    // invariant and assert_lane_card_consistency; that is the follow-up, this is
-    // the guard that makes the current state safe.)
     {
         auto& gp = foxburrow::Gpus::instance();
         bool aligned = (gp.lane_count() == cfg.devices.size());
@@ -1753,8 +1479,8 @@ int main(int argc, char** argv) {
             spdlog::error("FATAL: lane/config device mismatch — Gpus lanes map to "
                           "cuda [{}] but the configured devices are cuda [{}]. Every "
                           "downstream index is a LANE index, so this would place work "
-                          "on the wrong card. Set CUDA_VISIBLE_DEVICES to the enabled "
-                          "cards, or use an INI instead of --devices.", lanes, want);
+                          "on the wrong card. Check enabled GPU UUIDs and parallel_stages "
+                          "in the INI.", lanes, want);
             return 1;
         }
     }
@@ -2002,7 +1728,8 @@ int main(int argc, char** argv) {
         std::vector<int> devs;
         const auto ncards = foxburrow::Gpus::instance().card_count();
         for (std::size_t i = 0; i < ncards; ++i) {
-            devs.push_back(foxburrow::Gpus::instance().card(static_cast<int>(i)).cuda_index());
+            const auto& card = foxburrow::Gpus::instance().card(static_cast<int>(i));
+            if (!card.lane_indices().empty()) devs.push_back(card.cuda_index());
         }
         std::sort(devs.begin(), devs.end());
         devs.erase(std::unique(devs.begin(), devs.end()), devs.end());
@@ -2172,6 +1899,7 @@ int main(int argc, char** argv) {
             auto& gpus = foxburrow::Gpus::instance();
             for (std::size_t ci = 0; ci < gpus.card_count(); ++ci) {
                 const auto& card = gpus.card(static_cast<int>(ci));
+                if (card.lane_indices().empty()) continue;
                 const foxburrow::GpuConfig* gcfg = nullptr;
                 for (const auto& c : ini.gpus)
                     if (c.uuid == card.uuid()) { gcfg = &c; break; }
@@ -2426,6 +2154,7 @@ int main(int argc, char** argv) {
         const auto ngpu = foxburrow::Gpus::instance().card_count();
         for (std::size_t i = 0; i < ngpu; ++i) {
             auto& g = foxburrow::Gpus::instance().card(static_cast<int>(i));
+            if (g.lane_indices().empty()) continue;
             const int ci = g.cuda_index();
             if (ci < 0) continue;
             if (static_cast<std::size_t>(ci) >= device_nodes.size())
@@ -2462,6 +2191,7 @@ int main(int argc, char** argv) {
         const auto ncards = foxburrow::Gpus::instance().card_count();
         for (std::size_t ci = 0; ci < ncards; ++ci) {
             auto& g = foxburrow::Gpus::instance().card(static_cast<int>(ci));
+            if (g.lane_indices().empty()) continue;
             const int d = g.cuda_index();
             if (d < 0) continue;
             const auto* ar = fb::FbCudaAllocator::instance().arena(d);
@@ -2643,7 +2373,7 @@ int main(int argc, char** argv) {
     // 4097..8192 px requests that previously ran, in a mode main() calls "a real
     // mode". An operator who supplied no policy gets the hard bound, which is what
     // the ceiling's own comment promises.
-    if (have_ini) {
+    {
         int widest = 0, widest_in = 0;
         for (const auto& g : ini.gpus) {
             if (!g.enabled) continue;

@@ -2518,89 +2518,10 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
 }
 
 std::size_t VmmSpace::servable_now(Band band) const noexcept {
-    const Stats st = stats();
-    // Use one accounting snapshot, including donor handles awaiting unmap.
-    const std::size_t eff =
-        st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-    const std::size_t spoken_for =
-        st.committed + st.pool_held + st.in_flight + st.harvest_inflight;
-    // THE PHYSICAL TERM STAYS CARD-WIDE, and this is a deliberate answer to
-    // an obvious-looking "fix". It is tempting to band-scope committed_idle
-    // here, so a workspace ask is told only about workspace idle. That would
-    // be WRONG, and measurably too conservative: the cross-band escape lets
-    // either band reach the peer's idle — Tier A granules directly, vacant
-    // spans whole — so every idle granule on the card genuinely is obtainable
-    // by this ask. Scoping it would halve the number a tile sizer sees on an
-    // image card, where idle is overwhelmingly durable, for no gain in safety.
-    //
-    // Physical is one shared ledger. Bands partition VA and granule OWNERSHIP,
-    // not bytes. That is also why admissible_bytes, admissible_from,
-    // would_need and max_admissible_bytes are NOT band-scoped: they are
-    // fungible-byte questions, their proofs are about the budget, and every
-    // one of those proofs survives the split untouched. Do not "complete" the
-    // lockstep by scoping them — the divergence to avoid is between what
-    // admission promises and what alloc() delivers, and alloc() spends the
-    // same shared budget.
-    // FENCE-BLOCKED IDLE IS DELIBERATELY *NOT* SUBTRACTED HERE. Stats::
-    // idle_fenced measures it, and the temptation to net it out of this term
-    // is obvious — a fenced granule is one no harvest can take, so promising
-    // it looks like the same over-report this function's own note warns
-    // about. Two reasons it is wrong HERE, and both have to hold before
-    // anyone re-adds it.
-    //
-    // 1. EVERY POLICY CONSUMER OF THIS NUMBER IS PREDICTIVE, NOT IMMEDIATE
-    //    (the other three readers are telemetry: the [fb-oom] line, the
-    //    [alloc-outcomes] census's servable_ws, and the /vram/map
-    //    dashboard). The policy callers are tile and batch sizers
-    //    deciding what to run NEXT — pick_vae_tile_* via arena_max_contiguous
-    //    in sdxl_helpers and anima_pipeline, and their step-downs. A fence is
-    //    transient by construction: it lifts as soon as the lane streams
-    //    drain past the vacate, and half of them are gone inside ~700 ms.
-    //    The bytes a sizer is asking about are bytes it will spend after
-    //    that, so counting them is the ACCURATE answer for this question,
-    //    not a generous one.
-    //
-    //    ONE READER IS IMMEDIATE, and "every" would be false without naming
-    //    it: sdxl_helpers' reduce_config re-reads this number inside the
-    //    VAE-decode OOM retry loop, stepping the config down until the
-    //    formula peak fits the CURRENT run. Over-reporting there costs extra
-    //    throws (a config too large for the moment passes the check, is
-    //    retried, and throws again), never a wrong final answer: the ladder
-    //    is finite and rethrows the original OOM at the smallest config.
-    //    Acceptable, and the same status quo it had before this term
-    //    existed.
-    //
-    // 2. UNDER-REPORTING HERE BUYS EVICTIONS, NOT SMALLER TILES. The note
-    //    above ("erring low costs a smaller tile") is incomplete and must
-    //    not be used to justify the subtraction. pick_vae_tile_* does not
-    //    only size against this number — when the ask does not fit it walks
-    //    the eviction list and returns components_to_evict, which the SDXL
-    //    callers unload immediately (pre_evict_tokens in sdxl_helpers). The
-    //    anima callers read only tile_size/tile_batch and drop that field —
-    //    itself a suspect worth its own look, since the selector's contract
-    //    sizes the tile against memory those evictions would free. So a
-    //    peer's model switch, which fences several GiB for a fraction of a
-    //    second, would fund an SDXL component eviction and a cold reload
-    //    that nothing needed, every time it overlapped a decode.
-    //
-    // The place the distinction genuinely bites is an IMMEDIATE allocation,
-    // and that is the ladder in alloc() — which does not consult this
-    // function. Until there is evidence that fence-blocked idle is what
-    // refuses those asks (Stats::idle_fenced on the [fb-oom] line is the
-    // instrument for exactly that), this stays a measurement and changes no
-    // behaviour. Do not wire it into a policy term on the strength of the
-    // hypothesis alone.
-    const std::size_t physical =
-        st.committed_idle + st.pool_held +
-        (eff > spoken_for ? eff - spoken_for : 0);
-    // THE VA TERM IS BAND-SCOPED, because that one is not fungible. A run in
-    // durable's territory cannot serve a workspace ask at all — a band's
-    // search cannot even see it. Reporting the better of the two, as
-    // st.va_largest_free does for the census, would advertise a contiguous run
-    // to a caller that structurally cannot be given it.
-    const std::size_t va_run = band == Band::durable ? st.va_largest_durable
-                                                     : st.va_largest_workspace;
-    return std::min(va_run, physical);
+    const auto st = stats();
+    const auto va_run = band == Band::durable ? st.va_largest_durable
+                                             : st.va_largest_workspace;
+    return std::min(va_run, st.available_bytes());
 }
 
 bool VmmSpace::owns(std::uintptr_t p) const noexcept {

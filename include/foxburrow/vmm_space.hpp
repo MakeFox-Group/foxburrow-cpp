@@ -656,6 +656,19 @@ public:
         // see the [alloc-outcomes] comment in main.cpp for the measurement.
         std::uint64_t cross_band_takes = 0;
         std::uint64_t frontier_moves   = 0;  // extends + contracts, both bands
+        // Only the physical ledger determines available bytes. Virtual
+        // extents include vacant/unbacked addresses and are not a debit.
+        [[nodiscard]] std::size_t available_bytes() const noexcept {
+            return available_after_fences() - std::min(committed_idle, idle_fenced);
+        }
+        // Eviction planning may credit already-retired owners so it stops
+        // selecting victims once their pending fences cover the target.
+        // This is not immediate allocation capacity.
+        [[nodiscard]] std::size_t available_after_fences() const noexcept {
+            const auto effective = budget - std::min(budget, budget_squeeze);
+            const auto held = committed + pool_held + in_flight + harvest_inflight;
+            return pool_held + committed_idle + (effective > held ? effective - held : 0);
+        }
         bool        va_alarm          = false;  // >= 80 percent of reservation consumed
     };
     [[nodiscard]] Stats stats() const noexcept;

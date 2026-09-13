@@ -71,11 +71,12 @@ void Gpus::init(EventBus& bus,
         std::string uuid = uuid_to_canonical(props.uuid);
         std::string name = props.name;
 
-        // GPU-split width for THIS physical device (config keyed by UUID). Clamp to
-        // >= 1; N>1 expands the card into N logical lanes sharing cuda_index i.
-        int splits = 1;
-        if (auto it = split_by_uuid.find(uuid); it != split_by_uuid.end())
-            splits = std::max(1, it->second);
+        // Only explicitly enabled UUIDs receive execution lanes. Keep card
+        // identities indexed by native CUDA ordinal, including disabled cards.
+        const auto enabled = split_by_uuid.find(uuid);
+        const int splits = enabled == split_by_uuid.end() ? 0 : enabled->second;
+        if (enabled != split_by_uuid.end() && splits < 1)
+            throw GpusError("parallel_stages must be positive for " + uuid);
 
         // ONE Gpu per physical device, however many lanes it is split into.
         // cards_ is indexed by cuda ordinal, so it must stay dense even if a
@@ -101,7 +102,7 @@ void Gpus::init(EventBus& bus,
     }
     if (holder->lanes_.empty()) {
         holder.reset();
-        throw GpusError("CUDA devices visible but none enumerable");
+        throw GpusError("no enabled CUDA device has an execution lane");
     }
     // A gap here means cudaGetDeviceProperties failed for a device in the
     // middle of the range, leaving a null in a vector indexed by ordinal.
@@ -201,14 +202,7 @@ void Gpus::assert_lane_card_consistency() const {
                 " observe DIFFERENT Gpu objects — split-brain residency");
         }
     }
-    // And every card must be reachable from at least one lane, or it is
-    // enumerated, probed and budgeted while no scheduler slot can ever use it.
-    for (const auto& c : cards_) {
-        if (c->lane_indices().empty()) {
-            throw GpusError("Gpus: cuda:" + std::to_string(c->cuda_index()) +
-                            " has no scheduler lane");
-        }
-    }
+    // Disabled cards deliberately have no lanes, probes, or allocation arena.
 }
 
 }  // namespace foxburrow

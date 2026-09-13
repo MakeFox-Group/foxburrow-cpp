@@ -662,6 +662,12 @@ Config load_config_from_ini(const std::filesystem::path& path) {
 
     if (auto* s = find_section(ini, "server")) {
         c.server.address        = get_or<std::string>(*s, "address",        c.server.address);
+        c.server.log_level      = get_or<std::string>(*s, "log_level", c.server.log_level);
+        const std::set<std::string> levels{
+            "trace", "debug", "info", "warning", "error", "critical", "off"};
+        if (!levels.contains(c.server.log_level))
+            throw std::runtime_error("config: [server] log_level must be trace, debug, "
+                                     "info, warning, error, critical, or off");
         c.server.port           = get_or<int>(*s, "port",                   c.server.port);
         c.server.io_threads     = get_or<int>(*s, "io_threads",             c.server.io_threads);
         c.server.hasher_threads = get_or<int>(*s, "hasher_threads",         c.server.hasher_threads);

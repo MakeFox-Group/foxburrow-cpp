@@ -1038,3 +1038,14 @@ masters rather than invoking GPU loading without a stage plan. Tagger cold
 inventory is advertised independently of pinned GPU residency. Both local GPUs
 are clear after the owner stopped unrelated processes; local automatic restart
 remains disabled. No new successful build or workload is yet established.
+
+## Successful build and real workload start, 2026-09-14 07:28 UTC
+
+Build 6 successfully compiled and linked foxburrowd and passed the direct
+StageBus-take source check. Revision c7284e3a includes corrected CPU device
+labels for SDXL image publications. Local PID 378510 initialized three video
+encoder sessions on CUDA 0 and one on CUDA 1, including EOS/reconfigure priming,
+and opened the loopback API with four runners. Automatic restart remains off.
+The unchanged 278-job protocol workload is now running; its result is pending.
+Startup logged missing-current-context messages before cuBLAS primary-context
+recovery; that initialization is under review. No workload pass is claimed.

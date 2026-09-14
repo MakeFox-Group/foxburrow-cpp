@@ -2,7 +2,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 
 [ ] means unfinished or not yet proven. Mark [x] only when the stated work is complete, with supporting evidence recorded in docs/VRAM_REDESIGN.md.
 
-Current status: core restoration paths implemented; accumulated build and integration fixes in progress. The fourth full compile pass found only three tagger signed-comparison errors; fixes are in the fifth incremental build. No new workload has run. Last completed workload: 60/278 passed; 218 failed. Burrow stopped; automatic restarts disabled.
+Current status: accumulated replacement builds and links successfully (build 6). New local daemon PID 378510 reached the API with four runners and both GPU encoder pools. Canonical 278-job real workload is running; no passing new workload result yet. Automatic restarts remain disabled. Last completed acceptance remains 60/278 passed; 218 failed.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
 
@@ -53,7 +53,7 @@ These milestones describe implemented mechanisms, not completed release gates.
 
 STAGE 2 — BUILD AND RESTORE LOCAL OPERATION
 
-[ ] 13. Build the accumulated replacement and fix compile, link and integration errors. Use the current source and retain the project's build requirements.
+[x] 13. Build the accumulated replacement and fix compile, link and integration errors. Use the current source and retain the project's build requirements.
 
 [ ] 14. Start the newly built local daemon with the reviewed local INI and test isolation. Establish usable startup and shutdown. Keep automatic restart disabled during diagnosis.
 

@@ -3152,6 +3152,22 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 LaneLive{lane, s.bytes, /*logical_freed=*/false,
                          /*workspace=*/lt == Lifetime::Workspace};
         } catch (...) {
+            // Execution workspace retains its original lifetime, so this
+            // accounting insertion happens after pool registration. No tensor
+            // has received the span yet: unwind every pool index before its
+            // address can be issued again by the VMM allocator.
+            if (auto block = pool_blocks_.find(s.base); block != pool_blocks_.end()) {
+                auto& pool = private_pools_.at(block->second.pool);
+                const auto [first, last] = pool.by_size.equal_range(s.bytes);
+                for (auto entry = first; entry != last; ++entry)
+                    if (entry->second == s.base) {
+                        pool.by_size.erase(entry);
+                        break;
+                    }
+                pool.blocks.erase(s.base);
+                --pool.live_blocks;
+                pool_blocks_.erase(block);
+            }
             stream_uses_.erase(s.base);
             (void)space_.release_span(s);
             out.error = std::current_exception();

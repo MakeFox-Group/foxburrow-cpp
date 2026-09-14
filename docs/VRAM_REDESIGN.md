@@ -6,9 +6,10 @@ mixed run was interrupted deliberately after three completed jobs; its active
 claims were cancelled before stopping the local service. No further tests or
 build/test cycles until the replacement mechanisms are substantially complete.
 Current source uses unified stage dispatch, retained execution ownership,
-external allocation consumption and shared SDXL host preparation. Next: make
-span allocation transact with execution commitments, finish component/resource
-plans and move the remaining model families' preparation off GPU lanes. The fourth complete mixed run remains the baseline: 60/278 passed,
+allocator-owned execution commitments and shared SDXL host preparation. Next:
+finish exact component/resource plans, physical granule accounting and shared
+retained-storage plans, and move remaining preparation off GPU lanes. The staged
+release gates are in [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md). The fourth complete mixed run remains the baseline: 60/278 passed,
 218 failed. No new Xid occurred, but the system remains badly broken.
 Keep Restart=no and loopback isolation. Remote hosts remain read-only.
 Current owner instructions in REQUIREMENTS.md supersede older plans below.
@@ -329,8 +330,8 @@ resource-plan alternatives remain unfinished. Complete those mechanisms before
 resuming builds and real workload validation.
 
 Still required: exact per-stage component/workspace declarations, resource-plan
-choice for streaming/tiling, accounting for persistent intermediates and external
-library allocations, allocation consumption of outstanding stage claims, and a
+choice for streaming/tiling, complete sharing/plans for persistent intermediates and external
+library allocations, physical-granule integration of stage commitments, and a
 full review of cancellation/publication ordering across dispatch and completion.
 The current claim envelope is not proof of actual memory fit. Existing stage
 cost declarations still include guessed constants; runtime extension can reject

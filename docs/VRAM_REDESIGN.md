@@ -1297,3 +1297,29 @@ BLASLt handle per device, avoiding late planner-thread native handles. Future
 runtime-compiled/private loading still requires proof; no reserve constant or
 runtime free-memory admission policy was added. Shutdown again completed with
 exit0 and Restart=no.
+
+
+## Build 18 execution window
+
+The complete default build at87a47a89 passes, including the updated diagnostic
+targets. Local startup05:00:06 completed with four runners. The extended
+inventory captured501 CUDA libraries, enumerating25,228 driver functions in548
+context modules on cuda0 and25,096 in522 on cuda1. Boot budgets are28560MiB
+and13874MiB. Canonical run cc07f8f227fe4cae80e92d9bd5afe54d is in progress;
+this checkpoint does not establish pressure safety or workload acceptance.
+
+Run18 ended4 successful outputs,6 errors,266 not_run and2 interrupted, with
+two tripwires. RRDB, background removal, SDXL0 and LTX29 passed. H3 completed
+all20 diffusion steps using streaming; H3 and Anima VAE execution then failed
+after physical exhaustion began05:01:16. The daemon exited cleanly with
+Restart=no. This run did not exercise the H3 resident-slot correction.
+
+Unowned device storage increased equally on both cards while cuda1 VMM remained
+at34MiB, before its GPU stages began. Whole-file host pinning rose to104.8GiB;
+the resulting approximately190MiB device mapping growth matches the physical
+shortfall. The replacement keeps host masters pageable and uses only the
+boot-preallocated shared pinned staging buffers for uploads. Source bytes are
+snapshotted before return, and per-buffer completion events protect concurrent
+reuse. Missing boot staging is fatal rather than a hidden pageable driver
+allocation fallback. All cards now finish native preload before any card's
+capacity is measured. This batch remains unbuilt and unvalidated.

@@ -10,6 +10,7 @@
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -395,6 +396,9 @@ public:
         ModelSource                             text_encoder;  // ZImage/Flux2/LTX/H3
         // LTX only: the 49-state text projection.
         ModelSource                             text_projection;
+        // Connector payloads share the DiT header and content identity but
+        // prepare only their selected tensor ranges on the CPU stage.
+        ModelSource                             text_connectors;
         // MiniMax-H3 only: the audio autoencoder. Its own slot because H3 has
         // TWO autoencoders that are separately evictable components.
         ModelSource                             audio_vae;
@@ -438,6 +442,19 @@ private:
     // 0 until a Lane claims this pipeline (ensure_*_pipeline_for). 0 is also the
     // correct value for an unsplit card, so the default is never wrong.
     int lane_slot_ = 0;
+};
+
+// Source ownership belongs to an admitted stage and is released only after
+// its asynchronous consumers complete; diagnostic stage records keep no pin.
+struct PreparedHostStorage {
+    std::vector<std::shared_ptr<ModelBase>> owners;
+    static void quarantine(std::shared_ptr<PreparedHostStorage> owner) noexcept {
+        if (owner) owner->retained_after_failed_completion_.store(owner, std::memory_order_release);
+    }
+private:
+    // Failed GPU completion cannot establish that DMA stopped reading these
+    // allocations. Retain the already allocated ownership record itself.
+    std::atomic<std::shared_ptr<PreparedHostStorage>> retained_after_failed_completion_;
 };
 
 // Immutable CPU preparation handed to every independently placed GPU stage.

@@ -305,6 +305,11 @@ message(STATUS "jemalloc: ${JEMALLOC_LIBRARY}")
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
 
+find_library(FOXBURROW_CUDNN_LIBRARY NAMES cudnn libcudnn.so.9
+    HINTS "${_TORCH_LIB_DIR}" REQUIRED)
+find_path(FOXBURROW_CUDNN_INCLUDE_DIR cudnn.h
+    HINTS /usr/include /usr/local/cuda/include "${_fb_torch_root}/include" REQUIRED)
+
 add_library(foxburrow_core STATIC
     src/checksum.cpp
     src/content_digest.cpp
@@ -314,6 +319,7 @@ add_library(foxburrow_core STATIC
     src/sdxl_component_owner.cpp
     src/cost_model.cpp
     src/stage_resource_plan.cpp
+    src/convolution_plan.cpp
     src/sdxl_resource_plan.cpp
     src/demand_tracker.cpp
     src/dit_common.cpp
@@ -478,9 +484,11 @@ target_include_directories(foxburrow_core PUBLIC include)
 # strict contract its headers fail the build with "implicit by-copy capture of
 # this is deprecated" and nothing in this repository can fix that.
 target_include_directories(foxburrow_core PRIVATE ${FDK_AAC_INCLUDE_DIR})
+target_include_directories(foxburrow_core PRIVATE ${FOXBURROW_CUDNN_INCLUDE_DIR})
 target_include_directories(foxburrow_core SYSTEM PRIVATE third_party)
 target_link_libraries(foxburrow_core PUBLIC
     ${TORCH_LIBRARIES}
+    ${FOXBURROW_CUDNN_LIBRARY}
     ${TORCH_CUPTI_LIBRARY}
     ${NVSHMEM_HOST_LIBRARY}
     Boost::system

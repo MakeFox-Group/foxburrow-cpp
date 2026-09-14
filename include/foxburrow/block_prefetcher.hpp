@@ -52,12 +52,6 @@ public:
     BlockPrefetcher(const BlockPrefetcher&) = delete;
     BlockPrefetcher& operator=(const BlockPrefetcher&) = delete;
 
-    // FALLBACK source: a PATH, not an open file. When no host master exists
-    // (it always should -- see configure_host) each block load re-opens this
-    // file, reads what it needs, and lets it go. Nothing stays open between
-    // blocks. `mapper` translates (block_prefix + relative_param_name) -> full
-    // safetensors key.
-    void configure(std::filesystem::path file, KeyMapper mapper);
     // Stream blocks from a HOST MASTER. Same mapper, same copy loop; only the
     // byte source changes. This is THE source: these are the largest models in
     // the fleet and the master exists precisely so no per-step read ever goes
@@ -168,7 +162,6 @@ private:
 
     torch::Device      device_;
     c10::ScalarType    dtype_;
-    std::filesystem::path file_;            // fallback only; opened per load
     const Weights*        host_ = nullptr;
     KeyMapper          mapper_;
     int                lookahead_ = 2;

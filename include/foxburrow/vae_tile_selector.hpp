@@ -69,7 +69,7 @@ VAETileChoice pick_vae_tile_decode(
     int                 output_w,
     int                 requested_tile_batch,
     const std::unordered_set<TenantId>& active_tokens,
-    int                 max_tile_latent = 128,     // latent cap (128 = 1024 px)
+    int                 max_tile_latent = 0,     // 0 = no tile-edge cap
     bool                allow_whole_frame = true,  // false ⇒ never untiled (encode safety)
     // Per-tile-pixel decode cost. Defaults to the SDXL-calibrated figure, which
     // is what every caller used to get implicitly — including Anima, whose own
@@ -90,7 +90,7 @@ VAETileChoice pick_vae_tile_encode(
     int                 input_w,
     int                 requested_tile_batch,
     const std::unordered_set<TenantId>& active_tokens,
-    int                 max_tile_latent = 128,     // latent cap (128 = 1024 px)
+    int                 max_tile_latent = 0,     // 0 = no tile-edge cap
     bool                allow_whole_frame = true); // false ⇒ never untiled (encode safety)
 
 }  // namespace foxburrow

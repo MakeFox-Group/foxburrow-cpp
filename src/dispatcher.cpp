@@ -2084,6 +2084,9 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         bundle.primary         = ModelSource(entry->path);
         bundle.text_encoder    = ModelSource(foxburrow::ltx_gemma_path());
         bundle.text_projection = ModelSource(foxburrow::ltx_proj_path());
+        bundle.text_connectors = bundle.primary.selected({
+            "model.diffusion_model.video_embeddings_connector.",
+            "model.diffusion_model.audio_embeddings_connector."});
         bundle.vae             = ModelSource(foxburrow::ltx_vae_path());
     } else if (family == ModelFamily::SDXL) {
         if (!prepared)
@@ -2115,27 +2118,79 @@ void Dispatcher::prepare_generate_host(GenerateParams& req, Job& owner) {
     }
     auto prepared = std::make_shared<PreparedGenerateHost>(resolve_generate_host_(req));
     prepared->attempt_id = owner.attempt_id();
-    for (const auto* source : {&prepared->bundle.primary, &prepared->bundle.vae,
-                              &prepared->bundle.text_encoder, &prepared->bundle.text_projection,
-                              &prepared->bundle.audio_vae}) {
-        if (*source) owner.add_hold(source->prepare(prepared->family));
+    owner.add_hold(prepared);
+    req.prepared_host = std::move(prepared);
+}
+
+std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
+    const PreparedGenerateHost& prepared, const std::vector<ModelSubkind>& components) {
+    auto storage = std::make_shared<PreparedHostStorage>();
+    std::vector<const ModelSource*> sources;
+    const auto add = [&](const ModelSource& source) {
+        if (source && std::find(sources.begin(), sources.end(), &source) == sources.end())
+            sources.push_back(&source);
+    };
+    for (const auto component : components) {
+        switch (component) {
+            case ModelSubkind::ZImageQwen3: case ModelSubkind::Flux2Qwen3:
+            case ModelSubkind::AnimaQwen3: case ModelSubkind::H3Text:
+                add(prepared.bundle.text_encoder); break;
+            case ModelSubkind::LtxGemma:
+                add(prepared.bundle.text_encoder);
+                add(prepared.bundle.text_projection); break;
+            case ModelSubkind::LtxConnector:
+                add(prepared.bundle.text_connectors); break;
+            case ModelSubkind::ZImageS3Dit: case ModelSubkind::Flux2Dit:
+            case ModelSubkind::AnimaDit: case ModelSubkind::LtxDit: case ModelSubkind::H3Dit:
+                add(prepared.bundle.primary); break;
+            case ModelSubkind::ZImageVae: case ModelSubkind::Flux2Vae:
+            case ModelSubkind::AnimaVae: case ModelSubkind::LtxTae: case ModelSubkind::H3VideoVae:
+                add(prepared.bundle.vae); break;
+            case ModelSubkind::H3AudioVae:
+                add(prepared.bundle.audio_vae); break;
+            default:
+                throw std::logic_error("generation host preparation has no source mapping for " +
+                                       std::string(to_string(component)));
+        }
     }
-    if (prepared->bundle.primary) {
-        auto file = prepared->bundle.primary.read();
+    for (const auto* source : sources) storage->owners.push_back(source->prepare(prepared.family));
+    if (std::find(sources.begin(), sources.end(), &prepared.bundle.primary) != sources.end()) {
+        auto file = prepared.bundle.primary.read();
         std::vector<std::pair<std::string, c10::ScalarType>> conversions;
         for (const auto& key : file->keys()) {
             const auto entry = file->get(key);
             if (!entry) continue;
-            if (prepared->family == ModelFamily::ZImage || prepared->family == ModelFamily::Flux2)
+            if (prepared.family == ModelFamily::ZImage || prepared.family == ModelFamily::Flux2)
                 conversions.emplace_back(key, torch::kBFloat16);
-            else if (prepared->family == ModelFamily::MinimaxH3 &&
+            else if (prepared.family == ModelFamily::MinimaxH3 &&
                      h3_host_fp32_weight(key, safetensors_dtype_to_torch(entry->dtype)))
                 conversions.emplace_back(key, torch::kFloat32);
         }
         file->prepare_tensors(conversions);
     }
-    owner.add_hold(prepared);
-    req.prepared_host = std::move(prepared);
+    for (const auto* source : sources) {
+        if (prepared.family != ModelFamily::LTX ||
+            (source != &prepared.bundle.text_projection && source != &prepared.bundle.text_connectors)) continue;
+        auto file = source->read();
+        std::vector<std::pair<std::string, c10::ScalarType>> conversions;
+        for (const auto& key : file->keys()) {
+            const auto entry = file->get(key);
+            if (!entry || (entry->bytes && !entry->data)) continue;
+            const auto dtype = safetensors_dtype_to_torch(entry->dtype);
+            if (dtype == torch::kFloat16 || dtype == torch::kBFloat16 || dtype == torch::kFloat32)
+                conversions.emplace_back(key, torch::kBFloat16);
+        }
+        file->prepare_tensors(conversions);
+    }
+    if (prepared.family == ModelFamily::LTX &&
+        std::find(sources.begin(), sources.end(), &prepared.bundle.text_encoder) != sources.end()) {
+        auto file = prepared.bundle.text_encoder.read();
+        std::vector<std::pair<std::string, c10::ScalarType>> conversions;
+        if (file->get("model.embed_tokens.weight"))
+            conversions.emplace_back("model.embed_tokens.weight", torch::kBFloat16);
+        file->prepare_tensors(conversions);
+    }
+    return storage;
 }
 
 Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,

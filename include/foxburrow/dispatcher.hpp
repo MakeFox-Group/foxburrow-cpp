@@ -168,6 +168,8 @@ public:
     // "never evict a master a running job holds" rule true between the prep and the GPU stages.
     void load_checkpoint_for(GenerateParams& req, const std::string& job_id);
     void prepare_generate_host(GenerateParams& req, Job& owner);
+    std::shared_ptr<PreparedHostStorage> prepare_generate_stage_host(
+        const PreparedGenerateHost& prepared, const std::vector<ModelSubkind>& components);
     // Scheduler-only warm lookup: no file-content reads, waits or materialisation.
     void try_prepare_sdxl_identity(GenerateJob& job);
 

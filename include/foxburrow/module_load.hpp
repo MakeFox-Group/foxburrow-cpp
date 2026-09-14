@@ -446,30 +446,7 @@ void load_module_from_weights(Module& m,
     }
 }
 
-// ---- resident-or-streamed: ONE decision, for every component ---------------
-//
-// Section 0.2: streaming is a property of the ALLOCATOR, not of an engine. Any
-// component of any engine can be streamed -- a DiT, a text encoder, a VAE, an
-// SDXL UNet on a small enough card -- and nothing about that is a feature of
-// the engine. It is the allocator answering "this does not fit resident".
-//
-// So the question is asked in ONE place, of the arena, with one set of rules:
-//
-//   * against the CEILING, not free-right-now. "Can this be resident?" is about
-//     what the card can give up, and a component this job is about to drop
-//     anyway must not push the DiT onto the slow path. Both engines learned
-//     this separately and one of them learned it the hard way: the earlier code
-//     evicted first and then measured, so the measurement destroyed components
-//     the DiT would have fit alongside and the answer was read off a card the
-//     question itself had emptied.
-//   * weights AND the job's activation, together. Weights that fit with no room
-//     left to compute are not resident, they are stuck.
-//   * `always_stream` is a DEBUGGING override and the only hardcoded input. It
-//     forces the slow path; there is deliberately no force-resident twin, since
-//     that one can only turn a slow job into a failed one.
-//
-// A card with no arena answers RESIDENT: unknown must not read as "too small",
-// or an un-instrumented card silently runs everything on the streaming path.
+// Execution consumes the representation already selected and funded at dispatch.
 [[nodiscard]] inline bool stream_component(torch::Device dev,
                                            std::size_t weight_bytes,
                                            std::size_t activation_bytes,

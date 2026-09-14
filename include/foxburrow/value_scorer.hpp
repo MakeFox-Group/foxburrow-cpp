@@ -16,7 +16,6 @@ namespace foxburrow {
 
 // One feasible (GPU) placement candidate for value().
 struct ValueCandidate {
-    int policy_preference = 0;
     int gpu_id = -1;
     double switch_cost_ms = 0.0;   // component-delta switch cost; 0 when M is resident
     double heat_bias_ms = 0.0;     // retention-heat bias (already 0 if forced)
@@ -31,6 +30,7 @@ struct ValueCandidate {
                                    // credit is the BASE component (LoRA applied at-output); a baked
                                    // variant carries a distinct payload, so it only credits an
                                    // identical baked stack — never wrong-conditioning reuse.
+    int policy_preference = 0;
 };
 
 // §7.10.3 per-GPU value: −switch_cost + heat (heat already zeroed on the forced path).

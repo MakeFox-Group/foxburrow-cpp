@@ -6,6 +6,7 @@
 #include "foxburrow/content_digest.hpp"
 
 #include <filesystem>
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -56,6 +57,22 @@ public:
     bool empty() const noexcept { return path_.empty(); }
 
     const std::filesystem::path& path() const noexcept { return path_; }
+    ModelSource selected(std::vector<std::string> prefixes) const {
+        std::sort(prefixes.begin(), prefixes.end());
+        prefixes.erase(std::unique(prefixes.begin(), prefixes.end()), prefixes.end());
+        ModelSource source = *this;
+        source.prefixes_ = std::move(prefixes);
+        source.selection_tag_.clear();
+        for (const auto& prefix : source.prefixes_)
+            source.selection_tag_ += std::to_string(prefix.size()) + ":" + prefix;
+        source.cell_ = std::make_shared<Cell>();
+        {
+            std::lock_guard lock(cell_->mu);
+            source.cell_->header = cell_->header;
+            source.cell_->content_sha256 = cell_->content_sha256;
+        }
+        return source;
+    }
 
     // Identity: two sources captured the same file version. Pipeline::
     // set_bundle compares to decide "same bundle as last job".
@@ -122,11 +139,7 @@ public:
     // make room (safetensors.cpp), because a model that cannot be loaded is a
     // burrow that cannot work. This always opens the captured path and
     // propagates read errors, even if metadata survives a move or deletion.
-    std::shared_ptr<SafetensorsFile> read() const {
-        std::lock_guard lock(cell_->mu);
-        if (auto resident = cell_->resident.lock()) return resident;
-        throw std::logic_error("model source reached execution before host preparation: " + path_.string());
-    }
+    std::shared_ptr<SafetensorsFile> read() const;
 
     // CPU preparation resolves and single-flights physical storage before a
     // GPU stage can run. The returned pool owner belongs to the job attempt.
@@ -166,6 +179,8 @@ private:
     std::filesystem::path path_;
     std::optional<FileVersion> captured_version_;
     std::shared_ptr<Cell> cell_ = std::make_shared<Cell>();
+    std::vector<std::string> prefixes_{""};
+    std::string selection_tag_ = "0:";
 };
 
 }  // namespace foxburrow

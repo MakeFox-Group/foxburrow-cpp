@@ -1026,47 +1026,23 @@ bool Gpu::model_pinned(TenantId t) const {
     return residency_of(device().index()).is_pinned(t);
 }
 
-bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::string& reason) {
+bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
+                          const std::vector<torch::Tensor>& inputs, std::string& reason) {
     if (power_status() != Power::Online) { reason = "card offline"; return false; }
     if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
-    auto alternatives = stage.resource_plans(*this);
+    auto alternatives = stage.resource_plans_for_inputs(*this, inputs);
     alternatives.erase(std::remove_if(alternatives.begin(), alternatives.end(),
         [](const auto& plan) { return !plan.complete; }), alternatives.end());
     if (alternatives.empty()) { reason = "stage resource preparation is incomplete"; return false; }
-    const auto selection = select_stage_resource_plan(*this, alternatives);
     StageClaim claim;
     claim.stage = stage.id();
     claim.execution = std::make_shared<const std::string>(claim.stage);
     claim.job = stage.job_id();
     claim.family = family;
     claim.model = stage.model_ref().label;
-    claim.budget = {{selection.plan.durable_bytes(), selection.plan.workspace_bytes(),
-                     selection.plan.external_bytes}};
-    const auto& keys = selection.plan.retained_components;
-    // Sharing credit owns the resident copy from dispatch until CUDA
-    // completion. An eviction between a snapshot and execution cannot turn
-    // shared bytes into an unbudgeted reload on several lanes.
-    std::vector<TenantId> tokens;
-    const auto before = residency_snapshot();
-    std::unordered_set<TenantId> selected;
-    for (const auto& key : keys) {
-        if (!key.valid()) continue;
-        for (const auto& row : before) {
-            if (!row.payload.valid() || key.hash != row.payload) continue;
-            if (selected.insert(row.token).second) tokens.push_back(row.token);
-            break;
-        }
-    }
-    claim.resident_hold = std::make_shared<TenancyPins>(pin(tokens));
-    for (const auto& row : residency_snapshot()) {
-        if (!claim.resident_hold->holds(row.token) || !row.payload.valid()) continue;
-        for (const auto& key : keys) {
-            if (!key.valid() || key.hash != row.payload) continue;
-            const auto allocations = residency_of(device().index()).allocation_refs(row.token, row.payload);
-            claim.shared.insert(claim.shared.end(), allocations.begin(), allocations.end());
-            break;
-        }
-    }
+    // Keep the same input owners used by placement until execution completion.
+    // Cancellation may remove their bus entries while dispatch is committing.
+    claim.inputs = inputs;
     std::unique_lock lk(stage_claim_mu_);
     if (stage_claims_.count(stage.id())) { reason = "stage already claimed"; return false; }
     const auto group = family_group_key(family_from_string(family));
@@ -1088,19 +1064,65 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::st
         return false;
     }
     const auto execution = claim.execution;
-    const auto budget = claim.budget;
-    const auto shared = claim.shared;
     stage_claims_.emplace(stage.id(), std::move(claim));
     // Provisional metadata closes duplicate dispatch and parallelism races.
     // Physical admission may evict idle residents and must not hold this lock.
     lk.unlock();
     try {
-        if (arena()->claim_execution(execution, budget, shared)) {
-            stage.commit_resource_plan(cuda_index(), selection.plan);
+        // Re-select against current residency after each unsuccessful claim.
+        // Every alternative is attempted at most once; a stale resident plan
+        // cannot indefinitely conceal a fitting streamed or tiled alternative.
+        while (!alternatives.empty()) {
+            const auto selection = select_stage_resource_plan(*this, alternatives);
+            if (!selection) break;
+            auto plan = selection->plan;
+            alternatives.erase(alternatives.begin() + selection->alternative_index);
+            const fb::VmmSpace::ExecutionBudget budget{{plan.durable_bytes(),
+                plan.workspace_bytes(), plan.external_bytes}};
+            const auto& keys = plan.retained_components;
+            std::vector<TenantId> tokens;
+            std::unordered_set<TenantId> selected;
+            for (const auto& row : residency_snapshot()) {
+                if (!row.payload.valid()) continue;
+                for (const auto& key : keys) {
+                    if (!key.valid() || key.hash != row.payload) continue;
+                    if (selected.insert(row.token).second) tokens.push_back(row.token);
+                    break;
+                }
+            }
+            // Capacity credit requires exact allocation generations and an
+            // active resident hold; a snapshot alone never grants that credit.
+            auto resident_hold = std::make_shared<TenancyPins>(pin(tokens));
+            std::vector<fb::VmmSpace::SharedAllocation> shared;
+            for (const auto& row : residency_snapshot()) {
+                if (!resident_hold->holds(row.token) || !row.payload.valid()) continue;
+                for (const auto& key : keys) {
+                    if (!key.valid() || key.hash != row.payload) continue;
+                    const auto allocations = residency_of(device().index()).allocation_refs(row.token, row.payload);
+                    shared.insert(shared.end(), allocations.begin(), allocations.end());
+                    break;
+                }
+            }
+            if (!arena()->claim_execution(execution, budget, shared)) continue;
+            stage.commit_resource_plan(cuda_index(), std::move(plan));
+            {
+                std::lock_guard lock(stage_claim_mu_);
+                auto found = stage_claims_.find(stage.id());
+                if (found == stage_claims_.end()) {
+                    arena()->release_execution(stage.id());
+                    stage.clear_resource_plan();
+                    reason = "stage claim retired during admission";
+                    return false;
+                }
+                found->second.budget = budget;
+                found->second.shared = std::move(shared);
+                found->second.resident_hold = std::move(resident_hold);
+            }
             return true;
         }
     } catch (...) {
         release_stage_claim(stage.id());
+        stage.clear_resource_plan();
         throw;
     }
     release_stage_claim(stage.id());

@@ -42,19 +42,9 @@ BlockPrefetcher::~BlockPrefetcher() {
     }
 }
 
-void BlockPrefetcher::configure(std::filesystem::path file, KeyMapper mapper) {
-    file_   = std::move(file);
-    host_   = nullptr;
-    mapper_ = std::move(mapper);
-}
-
 void BlockPrefetcher::configure_host(const Weights* host, KeyMapper mapper) {
-    // Same mapper, same copy loop, same pinned staging ring -- only the byte
-    // source changes. file_ is cleared on purpose: with a master present no
-    // file may be touched on the hot path, and an empty path makes that a
-    // hard error rather than a silent fallback to disk.
-    host_   = host;
-    file_.clear();
+    TORCH_CHECK(host, "BlockPrefetcher: prepared host source is required");
+    host_ = host;
     mapper_ = std::move(mapper);
 }
 
@@ -376,54 +366,20 @@ void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
 void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
                                     const std::string& block_prefix)
 {
-    // Per-param: read from the file's pinned host buffer, cudaMemcpyAsync
-    // to GPU storage. The CUDAStreamGuard above this scope has redirected
-    // the current stream to copy_stream_ so libtorch's at::Tensor::copy_
-    // and any aten ops we hit (dtype conversions) all run on copy_stream_.
-    std::shared_ptr<SafetensorsFile> fallback;   // opened only if a block needs it
-    for (auto& kv : block.named_parameters(/*recurse=*/true)) {
-        auto& dst = kv.value();
-        if (!dst.defined() || dst.numel() == 0) continue;
-        const std::string rel = kv.key();
-        const std::string full_relkey = block_prefix + rel;
-        auto mapped = mapper_ ? mapper_(full_relkey) : std::optional<std::string>(full_relkey);
+    TORCH_CHECK(host_, "BlockPrefetcher: prepared host source is missing");
+    for (auto& entry : block.named_parameters(/*recurse=*/true)) {
+        auto& destination = entry.value();
+        if (!destination.defined() || destination.numel() == 0) continue;
+        const auto full_key = block_prefix + entry.key();
+        const auto mapped = mapper_ ? mapper_(full_key) : std::optional<std::string>(full_key);
         if (!mapped) continue;
-        if (host_) {
-            // HOST MASTER path: the bag already holds this block at the ready
-            // dtype, so the copy is RAM->VRAM with no file touch and no convert.
-            const torch::Tensor* ht = host_->get(*mapped);
-            if (!ht || !ht->defined()) continue;
-            if (ht->nbytes() != dst.nbytes())   // master/module mismatch: a device-side overrun otherwise, and a skip leaves the parameter uninitialised
-                throw std::runtime_error("prefetch: " + *mapped + ": host master " + std::to_string(ht->nbytes())
-                                         + " B vs module " + std::to_string(dst.nbytes()) + " B");
-            const auto stream = at::cuda::getCurrentCUDAStream(device_.index());
-            PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), ht->data_ptr(),
-                                                   ht->nbytes(), stream.stream(),
-                                                   device_.index());
-            continue;
-        }
-        // FALLBACK, no master: open the file for THIS block, read, drop. One
-        // open per block rather than per tensor -- opened lazily on the first
-        // tensor this block actually needs, released when the loop ends.
-        if (!fallback) {
-            TORCH_CHECK(!file_.empty(),
-                        "BlockPrefetcher: no host master and no fallback path");
-            fallback = SafetensorsFile::open(file_);
-        }
-        auto entry = fallback->get(*mapped);
-        if (!entry) continue;
+        const auto* source = host_->get(*mapped);
+        TORCH_CHECK(source && source->defined(), "prefetch: missing prepared tensor ", *mapped);
+        TORCH_CHECK(source->sizes() == destination.sizes() && source->scalar_type() == destination.scalar_type(),
+                    "prefetch: prepared tensor representation differs from module: ", *mapped);
         const auto stream = at::cuda::getCurrentCUDAStream(device_.index());
-        // materialize_ready() handles convert and same-dtype identically. The
-        // upload is synchronous relative to the fallback's lifetime: the ring
-        // copy completes into pinned staging before copy_h2d returns, so the
-        // file can be dropped at the end of this call.
-        const torch::Tensor& ready = fallback->materialize_ready(*mapped, dst.scalar_type());
-        if (ready.nbytes() != dst.nbytes())
-            throw std::runtime_error("prefetch: " + *mapped + ": file tensor " + std::to_string(ready.nbytes())
-                                     + " B vs module " + std::to_string(dst.nbytes()) + " B");
-        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), ready.data_ptr(),
-                                               ready.nbytes(), stream.stream(),
-                                               device_.index());
+        PinnedStagingRing::instance().copy_h2d(destination.data_ptr(), source->data_ptr(), source->nbytes(),
+                                             stream.stream(), device_.index());
     }
 }
 
@@ -431,7 +387,7 @@ void BlockPrefetcher::prefetch(torch::nn::Module& block,
                                const std::string& block_prefix,
                                std::function<void()> post_load_hook)
 {
-    if (file_.empty() && !host_) return;
+    TORCH_CHECK(host_, "BlockPrefetcher: prepared host source is required");
 
     // Lazy stream creation — needs a CUDA context, which only exists
     // after the first CUDAGuard has run on this device.

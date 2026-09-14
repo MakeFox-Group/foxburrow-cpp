@@ -351,64 +351,6 @@ void apply_block_loras(torch::nn::Module& block,
 // (the bf16 GEMM at B=1 beats per-tensor fp8 native on every card
 // we ship, see foxburrow-fp8-native memory).
 
-// Allocate fresh GPU storage on each param of `block` (using its current shape,
-// which we preserve across the unload/load cycle), then load the actual weights
-// from the safetensors source via load_state_dict.
-void stream_load_block(torch::nn::Module& block,
-                       const std::string& block_prefix,
-                       const DiTStreamingSource& src)
-{
-    torch::NoGradGuard ng;
-    // Phase 1: GPU storage for every defined param.
-    for (auto& kv : block.named_parameters(/*recurse=*/true)) {
-        auto& t = kv.value();
-        if (!t.defined() || t.numel() == 0) continue;
-        auto tdt = at::isFloatingType(t.scalar_type()) ? src.dtype : t.scalar_type();
-        t.set_data(at::empty(t.sizes(),
-                             at::TensorOptions().device(src.device).dtype(tdt)));
-    }
-    // Phase 2: per-param copy from pinned host → GPU.
-    auto block_mapper = [&](const std::string& name) -> std::optional<std::string> {
-        return src.mapper(block_prefix + name);
-    };
-    // NO CALLERS TODAY: every S3 block load goes through BlockPrefetcher
-    // (configure_host with the master, or configure(path) without one). This
-    // is kept as the depth-0 direct loader; if it is ever reached it MUST obey
-    // the same rule as everything else -- open the file for THIS block, read,
-    // drop, never hold it.
-    TORCH_CHECK(!src.file.empty(), "s3 dit stream: no host master and no fallback path");
-    auto fallback = SafetensorsFile::open(src.file);
-    auto stats = load_state_dict(block, *fallback, block_mapper, src.device, src.dtype);
-
-    // Phase 3 was the fp8-native promotion path. Removed 2026-05-22:
-    // MXFP8 (the only fp8 path that beat bf16 GEMM in production) didn't
-    // work correctly and was excised; per-tensor fp8 native is measurably
-    // slower than bf16 at B=1 (see foxburrow-fp8-native memory). The
-    // BlockPrefetcher's generic copy already dequants fp8 → bf16 in
-    // Phase 2, so the Parameter slot is correct for at::linear.
-    //
-    // Diagnostic: if any param is missing, the streamed weights are partial
-    // garbage — exactly the kind of bug that produces NaN cascades. Log loudly.
-    if (!stats.missing.empty() || !stats.shape_mismatches.empty()) {
-        static int warn_count = 0;
-        if (warn_count < 5) {
-            spdlog::warn("stream_load_block({}): missing={} mismatched={} bytes={:.1f}MB",
-                         block_prefix, stats.missing.size(),
-                         stats.shape_mismatches.size(),
-                         stats.bytes_copied / (1024.0 * 1024.0));
-            for (std::size_t i = 0; i < std::min<std::size_t>(3, stats.missing.size()); ++i) {
-                spdlog::warn("    MISSING (mapped key): {}", stats.missing[i]);
-            }
-            for (std::size_t i = 0; i < std::min<std::size_t>(3, stats.shape_mismatches.size()); ++i) {
-                spdlog::warn("    MISMATCH: {}", stats.shape_mismatches[i]);
-            }
-            ++warn_count;
-        }
-    }
-
-    apply_block_loras(block, src, block_prefix);
-}
-
 // Public helper — apply Z-Image LoRAs to a block. Extracted from the
 // streaming loader so the prefetcher path can call it after waiting on
 // the async load event (LoRAs need the just-loaded weights present, then
@@ -965,8 +907,8 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
         // ring carved without a name is invisible to the per-tenant accounting
         // until something re-claims it.
         prefetcher_->set_tenant(streamer_.tenant);
-        if (streamer_.host) prefetcher_->configure_host(streamer_.host.get(), streamer_.mapper);
-        else                prefetcher_->configure(streamer_.file, streamer_.mapper);
+        TORCH_CHECK(streamer_.host, "s3-dit: streaming requires a prepared host master");
+        prefetcher_->configure_host(streamer_.host.get(), streamer_.mapper);
         // Per-GPU INI value (resolved by the dispatcher into
         // streamer_.prefetch_depth). 0 = auto-tune.
         prefetcher_->configure_lookahead(*context_refiner[0],

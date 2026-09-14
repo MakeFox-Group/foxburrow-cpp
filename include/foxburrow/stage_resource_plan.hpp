@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -95,11 +96,15 @@ struct StagePlanSelection {
     StageResourcePlan plan;
     double total_cost_ms = 0.0;
     std::size_t eviction_bytes = 0;
+    std::size_t alternative_index = 0;
+    std::size_t shared_weight_bytes = 0;
+    double transfer_cost_ms = 0.0;
+    double eviction_cost_ms = 0.0;
 };
 
 // The score is advisory. A successful allocator commitment is the sole
 // authority to execute; a changed physical state requires a new selection.
-StagePlanSelection select_stage_resource_plan(const Gpu& card,
+std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     const std::vector<StageResourcePlan>& alternatives,
     std::size_t exact_resident_weight_bytes = 0,
     const std::unordered_set<std::uint64_t>& protected_tokens = {});

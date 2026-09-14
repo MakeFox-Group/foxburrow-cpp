@@ -126,10 +126,34 @@ void Stage::clear_input_cache() {
     // Swap out under the lock and destruct OUTSIDE it, so cudaFree never runs
     // while a peer thread is blocked on cache_mu_.
     std::unordered_map<int, torch::Tensor> dead;
+    std::shared_ptr<PreparedHostStorage> host;
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
         ++input_cache_generation_;
         dead.swap(input_cache_);
+        host.swap(host_preparation_);
+    }
+}
+
+void Stage::set_host_preparation(std::shared_ptr<PreparedHostStorage> storage) {
+    {
+        std::lock_guard lock(cache_mu_);
+        const auto current = state();
+        if (current != StageState::Done && current != StageState::Failed &&
+            current != StageState::Cancelled) host_preparation_.swap(storage);
+    }
+}
+
+std::shared_ptr<PreparedHostStorage> Stage::retain_host_preparation() const {
+    std::lock_guard lock(cache_mu_);
+    return host_preparation_;
+}
+
+void Stage::clear_host_preparation() {
+    std::shared_ptr<PreparedHostStorage> retired;
+    {
+        std::lock_guard lock(cache_mu_);
+        retired.swap(host_preparation_);
     }
 }
 

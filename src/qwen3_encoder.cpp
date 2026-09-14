@@ -82,10 +82,6 @@ struct SrcTensor {
     std::size_t          bytes = 0;
     std::vector<int64_t> shape;
     std::string          dtype;          // safetensors spelling, e.g. "U8"
-    // Owner of `data` on the fallback path (a self-owned copy made before the
-    // transient SafetensorsFile is dropped). Empty on the master path, where
-    // `data` points into the Weights bag that outlives this struct.
-    torch::Tensor        keepalive;
     explicit operator bool() const { return data != nullptr; }
 };
 
@@ -116,22 +112,8 @@ static SrcTensor src_fetch(const Qwen3StreamingSource& src, const std::string& k
                     // the file here would silently reintroduce the disk read the
                     // master exists to remove, and hide a mis-built master.
     }
-    // NO MASTER: this is the degraded path and it says so. A SafetensorsFile
-    // is opened for this ONE lookup and dropped -- nothing is kept open, and
-    // the returned view is only valid until `f` dies, so we copy the entry's
-    // bytes out into a tensor the caller owns (see src_cpu).
-    TORCH_CHECK(!src.file.empty(), "qwen3 stream: no host master and no fallback path");
-    auto f = SafetensorsFile::open(src.file);
-    if (auto e = f->get(key)) {
-        // Materialise a self-owned copy so the fallback file can close.
-        auto t = f->materialize(key).clone();
-        o.data  = t.data_ptr();
-        o.bytes = static_cast<std::size_t>(t.nbytes());
-        o.shape.assign(t.sizes().begin(), t.sizes().end());
-        o.dtype = e->dtype;
-        o.keepalive = std::move(t);
-    }
-    return o;
+    TORCH_CHECK(false, "qwen3 stream: prepared host master is missing");
+
 }
 
 static torch::Tensor src_cpu(const Qwen3StreamingSource& src, const std::string& key) {
@@ -139,9 +121,8 @@ static torch::Tensor src_cpu(const Qwen3StreamingSource& src, const std::string&
         if (const torch::Tensor* t = src.host->get(key)) return *t;
         return {};
     }
-    TORCH_CHECK(!src.file.empty(), "qwen3 stream: no host master and no fallback path");
-    auto f = SafetensorsFile::open(src.file);
-    return f->materialize(key).clone();   // owned; `f` may die
+    TORCH_CHECK(false, "qwen3 stream: prepared host master is missing");
+
 }
 
 void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
@@ -758,7 +739,7 @@ torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids)
         // composes its own keys.
         // Named BEFORE configure_lookahead, which is where the ring is claimed.
         prefetcher_->set_tenant(streamer_.tenant);
-        prefetcher_->configure(streamer_.file, /*mapper=*/{});
+        prefetcher_->configure_host(streamer_.host.get(), /*mapper=*/{});
         prefetcher_->configure_lookahead(*layers[0], streamer_.prefetch_depth);
     }
 
@@ -863,7 +844,7 @@ torch::Tensor Qwen3ModelImpl::encode_concat_layers(
         prefetcher_ = std::make_unique<BlockPrefetcher>(
             streamer_.device, streamer_.dtype);
         prefetcher_->set_tenant(streamer_.tenant);
-        prefetcher_->configure(streamer_.file, /*mapper=*/{});
+        prefetcher_->configure_host(streamer_.host.get(), /*mapper=*/{});
         prefetcher_->configure_lookahead(*layers[0], streamer_.prefetch_depth);
     }
 
@@ -952,7 +933,7 @@ torch::Tensor Qwen3ModelImpl::encode_embeds_mrope(
     if (streamer_.enabled() && !prefetcher_ && N > 0) {
         prefetcher_ = std::make_unique<BlockPrefetcher>(streamer_.device, streamer_.dtype);
         prefetcher_->set_tenant(streamer_.tenant);
-        prefetcher_->configure(streamer_.file, /*mapper=*/{});
+        prefetcher_->configure_host(streamer_.host.get(), /*mapper=*/{});
         prefetcher_->configure_lookahead(*layers[0], streamer_.prefetch_depth);
     }
 

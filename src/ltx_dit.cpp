@@ -506,7 +506,9 @@ void LtxConnectorImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
         if (!e) { spdlog::warn("[ltx-conn] missing {}", key); ++missing; return; }
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
-        dst.data().copy_(f.materialize(key).to(dtype).pin_memory(), true);   // pinned H2D
+        const auto& source = f.materialize_ready(key, dtype);
+        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), source.data_ptr(), source.nbytes(),
+            at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
         ++loaded;
     };
     // Same pinned-ring upload as the streaming loader — see load_block().
@@ -896,12 +898,8 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
 // is 25 GiB of fp8 against a 15.4 GiB card once the audio branch exists, so
 // holding all 48 resident is not an option.
 void LtxDiTImpl::load_block_streamed_(int idx) {
-    if (stream_host_) { load_block(nullptr, idx, stream_device_, stream_dtype_); return; }
-    // NO MASTER: open for this block, load, drop. Loud, because this is the
-    // path a missing master degrades to and it re-reads the file every block.
-    TORCH_CHECK(!stream_path_.empty(), "ltx-dit: streaming without a source");
-    auto f = SafetensorsFile::open(stream_path_);
-    load_block(f.get(), idx, stream_device_, stream_dtype_);
+    TORCH_CHECK(stream_host_, "ltx-dit: streamed execution requires a prepared host master");
+    load_block(nullptr, idx, stream_device_, stream_dtype_);
 }
 
 void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,

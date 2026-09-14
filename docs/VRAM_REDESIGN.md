@@ -42,6 +42,23 @@ These source changes remain UNBUILT and UNTESTED. Stage plan migration, library
 workspace planning, host oversize resolution and full engine mode consumption
 are still in progress. No checklist release gate is marked proven by this batch.
 
+Further source integration now captures the actual bus input tensor owners once
+for placement and physical admission. The card claim retains these owners through
+completion. Same-device storage is counted once by its actual storage identity;
+cross-device destinations use actual tensor bytes. Failed physical admission
+re-scores the remaining execution alternatives against current residency, trying
+each at most once. Provisional stage metadata closes duplicate-dispatch and
+configured-parallelism races. Dispatch rollback clears its committed plan.
+Stage/engine/model preference policy is installed at startup alongside bans.
+
+Generic generation host preparation is now attached to individual stage
+dependencies rather than pinning every family source for the entire job. The
+obsolete per-block raw-file fallback is removed. Convolution and attention
+backend/workspace preparation, VLM source preparation, LoRA temporary peaks and
+complete leaf resource declarations remain active implementation work. The
+checklist now separates completed source milestones from the still-open build,
+workload and release gates. Local execution remains stopped and unvalidated.
+
 ## Stage-dispatch replacement in progress
 
 The current source removes whole-DAG home-card acceptance, whole-job exclusive

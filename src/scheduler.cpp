@@ -3,7 +3,6 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/scheduler.hpp"
 
-#include "foxburrow/sdxl_component_owner.hpp"   // ComponentSizes::unet_bytes
 #include "foxburrow/eviction_tier.hpp"   // §S.1.13 tiered eviction ladder
 #include "foxburrow/forced_ladder.hpp"   // § forcing: argmin-externality forced target
 #include "foxburrow/broker.hpp"   // spec §7.9 keeper-lease protection
@@ -66,7 +65,6 @@ namespace {
 // the theoretical 15.75. Cross-NUMA inter-socket H2D is slower still. Matches the
 // cost-model constants in eviction_planner::estimate_reload_ms — keep consistent.
 constexpr double kPcieGbps            = 5.7;
-constexpr double kCrossNumaGbps       = 3.5;
 constexpr double kPerTransferFixedMs  = 5.0;
 constexpr double kPcieTheoX16Gen3Gbps = 16.0 * 0.985;   // ~15.76; kPcieGbps/this ≈ 0.36 eff.
 
@@ -351,27 +349,6 @@ std::string lane_tag(const Gpus& gpus, int lane_index) {
          + std::to_string(gpus.lane(lane_index).card().cuda_index()) + ")";
 }
 
-// Rate-limit a per-(gpu, op) placement diagnostic to once per 30 s.
-//
-// place() runs once per pooled stage plus twice per tail bucket, and the driver
-// drops to a 20 ms cadence whenever tail or prep work is pending — so an
-// unthrottled warn inside the per-GPU loop emits (too-small cards x stages)
-// lines at up to 50 ticks/s for as long as the condition holds. The two other
-// diagnostics in this function already carried this idiom inline; the fit gate
-// did not, which is what let it flood.
-bool placement_warn_due(int gpu_index, const std::string& op_tag) {
-    static std::mutex s_mu;
-    static std::map<std::pair<int, std::string>,
-                    std::chrono::steady_clock::time_point> s_last;
-    const auto tnow = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lk(s_mu);
-    auto& stamp = s_last[{gpu_index, op_tag}];
-    if (stamp.time_since_epoch().count() == 0 || tnow - stamp >= std::chrono::seconds(30)) {
-        stamp = tnow;
-        return true;
-    }
-    return false;
-}
 
 }  // namespace
 
@@ -386,19 +363,19 @@ PlacementDecision Scheduler::place(const Stage& stage) const {
 
 PlacementDecision Scheduler::place_on(const Stage& stage, int gpu_index,
                                       const std::set<int>& blocked_gpus,
-                                      bool quiet) const {
+                                      bool quiet, const std::vector<torch::Tensor>& inputs) const {
     if (!Gpus::initialised() || gpu_index < 0
         || gpu_index >= static_cast<int>(Gpus::instance().lane_count()))
         return RejectReason{"grouped placement target out of range"};
     auto excluded = blocked_gpus;
     for (std::size_t i = 0; i < Gpus::instance().lane_count(); ++i)
         if (static_cast<int>(i) != gpu_index) excluded.insert(static_cast<int>(i));
-    return place(stage, excluded, quiet);
+    return place(stage, excluded, quiet, inputs);
 }
 
 PlacementDecision Scheduler::place(const Stage& stage,
                                    const std::set<int>& blocked_gpus,
-                                   bool quiet) const {
+                                   bool quiet, const std::vector<torch::Tensor>& inputs) const {
     auto job = WorkQueue::instance().get_job_for_stage(stage.id());
     if (!job) return RejectReason{"stage owner is no longer current"};
     const auto scheduling = job->scheduling_snapshot();
@@ -429,72 +406,15 @@ PlacementDecision Scheduler::place(const Stage& stage,
     if (enqueued_at.time_since_epoch().count() != 0)
         s.wait_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - enqueued_at).count();
-    if (Gpus::initialised() && Gpus::instance().lane_count() > 0) {
-        s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance().lane(0).card());
-        s.vram_cost_for = [&stage](const Gpu& g) { return stage.expected_vram_cost(g); };
-    }
-    s.output_pixels = stage.footprint_pixels();   // 0 for non-pixel-bounded stages
-    s.output_edge   = stage.footprint_edge();     // 0 for non-edge-bounded stages
-    // One input per upstream OutputRef. Look up the GPU the producer stage RAN on (WorkQueue records it
-    // in on_stage_started) so the placer charges a real peer-PCIe penalty and biases a consumer toward
-    // its producer's card — a SOFT tiebreaker (one additive term in value()), not a hard pin: the
-    // one-task-per-GPU gate already makes a busy producer card infeasible, so a consumer still spills to
-    // an idle card under contention. SDXL/SD1.5 publish 1-element PLACEHOLDERS on the bus (real data
-    // flows via the SdxlBaseContextRegistry) → bytes=0, transfer_ms()=0, placement byte-identical to
-    // before. Only Z-Image/Flux2 publish REAL latents a cross-GPU consumer copies — that's what this
-    // prices. We don't have the producer's W/H here, so estimate latent bytes from THIS (consumer)
-    // stage's footprint (16ch × px/64 × 4B fp32; small flat floor for sequence-bounded text-hidden
-    // inputs). A -1 producer (not yet started / unknown) falls into transfer_ms's host-pinned branch —
-    // harmless, never a false peer-penalty or same-GPU bonus.
-    // SDXL/SD1.5 are priced here TOO, which they were not before, and the
-    // reason is the warmth fold.
-    //
-    // Their bus slots really are 1-element placeholders -- the tensors flow via
-    // SdxlBaseContextRegistry -- so pricing the BUS payload was correctly zero.
-    // But the handoff itself is real: a consumer on another card still has to
-    // pull the producer's latent/image across PCIe, and charging 0 told the
-    // placer that SDXL stages are free to scatter.
-    //
-    // That did not show up before because sdxl_finalize inherited the job's
-    // UNet ModelRef and earned a phantom ~5 GiB affinity bonus, which happened
-    // to pull it onto the card holding its image. Content-keyed warmth removes
-    // that phantom (finalize declares an EMPTY keep-set, because it touches no
-    // weights), so the locality it was accidentally getting has to become a
-    // term that is actually about locality. This is the plan's "add explicit
-    // input-locality scoring and only THEN drop the phantom model term".
-    //
-    // Still a SOFT tiebreaker -- one additive ms term in value(), not a pin.
-    // The VIDEO families were missing here, and they are the ones with the
-    // largest payloads on the bus. Omitting them pushed Input{gpu, 0}, and
-    // transfer_ms() short-circuits on `bytes == 0` — so a peer card did not
-    // merely score a smaller penalty, it scored IDENTICALLY to the card holding
-    // the data. That defeats this term's whole stated purpose for keep-set-less
-    // stages: WanEncodeVideoStage declares an empty keep_set and is TailDrain,
-    // so warmth gives it nothing and locality was giving it nothing either,
-    // while its input is a 327 MiB uint8 clip at 1280x704x121.
-    // The stage's OWN family, not a prefix guess. Same reasoning as the gate
-    // table below: the decomposer already decided this, and a renamed op_tag
-    // silently changes the answer rather than failing to build.
-    const ModelFamily fam = s.model_ref.family;
-    const bool is_video =
-        fam == ModelFamily::LTX || fam == ModelFamily::MinimaxH3;
-    const bool real_bus_payload = is_video || fam != ModelFamily::Unknown;
-    // A video clip is not an image. output_pixels for these stages is already
-    // width*height*frames (Geometry::effective_pixels / tokens*1024), so the
-    // per-image latent formula under-counts it badly — the clip that actually
-    // crosses the bus is uint8 RGB, three bytes per pixel-frame. Price the
-    // pixel-space payload for the encode/decode tails and the latent for the
-    // rest; both are far closer than a flat zero.
-    const std::size_t latent_bytes =
-        s.output_pixels == 0        ? (8ull * 1024 * 1024)
-        : (is_video && (s.op_tag.find("encode_video") != std::string::npos
-                        || s.op_tag.find("vae_decode")  != std::string::npos))
-                                    ? (3ull * s.output_pixels)
-                                    : (16ull * (s.output_pixels / 64) * 4);
-    for (const auto& ref : stage.inputs()) {
-        const int producer_gpu = WorkQueue::instance().stage_exec_gpu(ref.producer_stage_id);
-        s.inputs.push_back(Schedulable::Input{producer_gpu,
-                                              real_bus_payload ? latent_bytes : 0});
+    s.plans_for = [&stage, &inputs](const Gpu& card) {
+        return stage.resource_plans_for_inputs(card, inputs);
+    };
+    s.output_pixels = stage.footprint_pixels();
+    s.output_edge = stage.footprint_edge();
+    for (const auto& tensor : inputs) {
+        if (!tensor.defined()) continue;
+        s.inputs.push_back({tensor.is_cuda() ? tensor.device().index() : -1,
+                            static_cast<std::size_t>(tensor.nbytes())});
     }
     return score_and_pick(s);
 }
@@ -608,30 +528,15 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         const int cap = gpus.lane(idx).card().max_output_edge();
         return cap <= 0 || sch.output_edge <= static_cast<std::size_t>(cap);
     };
-    // THE STRUCTURAL VRAM GATE. Never accept a job onto a card that cannot run
-    // it even after evicting everything evictable.
-    //
-    // can_ever_fit asks the arena for its CEILING -- every byte it could hand
-    // out with all unpinned tenants displaced, all lane bands drained and the
-    // workspace reclaimed -- not for what happens to be free this instant. The
-    // two answers differ in exactly the case that matters: a card that is
-    // merely BUSY must accept the job and evict, while a card that is too
-    // SMALL must reject it so the job reroutes to one that is not.
-    //
-    // Deciding this on free-right-now instead conflates them, and the failure
-    // mode is expensive: the job is placed, runs partway, and OOMs with work
-    // already done, the user already charged, and no reroute left to take.
-    // Rejecting here costs a placement retry and nothing else.
-    auto card_vram_feasible = [&](int idx) -> bool {
-        const Gpu& card = gpus.lane(idx).card();
-        // Device-dependent: LTX's Gemma is 8.87 GiB packed on Blackwell and
-        // ~24 GiB dequantised on Ada, so ask per candidate rather than charging
-        // one card's figure to every card.
-        const std::size_t need =
-            sch.vram_cost_for ? sch.vram_cost_for(card) : sch.expected_vram_cost;
-        if (need == 0) return true;
-        return card.can_ever_fit(need);
+    std::unordered_map<int, std::optional<StagePlanSelection>> selected_plans;
+    auto selection_for = [&](int lane) -> const std::optional<StagePlanSelection>& {
+        const auto& card = gpus.lane(lane).card();
+        auto [entry, inserted] = selected_plans.try_emplace(card.cuda_index());
+        if (inserted && sch.plans_for)
+            entry->second = select_stage_resource_plan(card, sch.plans_for(card));
+        return entry->second;
     };
+    auto card_vram_feasible = [&](int lane) { return selection_for(lane).has_value(); };
 
     auto card_fits = [&](int idx) -> bool {
         return card_allows_edge(idx) && card_vram_feasible(idx);
@@ -652,23 +557,6 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // idle-first HARD FILTER DELETED (code_design): one-task-per-GPU is now the
     // broker occupancy conjunct in the per-GPU loop below; idle-PREFERENCE is
     // emergent from the value() spill_self term.
-
-    // §7.6.2 cross-checkpoint content residency: learn M's per-component payloads
-    // (→ bytes) from wherever M is resident across the fleet. A candidate card that
-    // holds the SAME content under a DIFFERENT checkpoint (the stock CLIP / VAE
-    // shared across SDXL checkpoints) then counts that component as already resident
-    // in `effective_cost` below — so the switch only transfers the genuinely-missing
-    // bytes. Empty when M has never loaded (fully cold) → label residency stands
-    // alone. Hoisted out of the per-card loop (it's card-independent). Keyed by the
-    // payload's hex (no Digest128 std::hash needed); reads the STORED payload only.
-    std::unordered_map<std::string, std::size_t> m_payload_bytes;
-    if (!sch.model_ref.label.empty()) {
-        for (std::size_t gi = 0; gi < gpus.lane_count(); ++gi) {
-            for (const auto& e : gpu_snapshot(gi))
-                if (e.label == sch.model_ref.label && e.payload.valid())
-                    m_payload_bytes.emplace(e.payload.digest.hex(), e.bytes);
-        }
-    }
 
     // §7.2.1 C·speed: per-GPU compute throughput (SMs × clock) as the time-dilation
     // proxy for predicted runtime (§7.10.2 tput_scale) — a faster GPU saves wall-time
@@ -763,10 +651,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         }
 
         if (!card_fits(static_cast<int>(i))) {
+            const bool allowed_edge = card_allows_edge(static_cast<int>(i));
+            if (allowed_edge) deferred_busy = true;
             last_reason = lane_tag(gpus, static_cast<int>(i))
-                        + (card_allows_edge(static_cast<int>(i))
-                            ? " cannot fit a declared execution plan"
-                            : " exceeds configured output edge");
+                        + (allowed_edge ? " has no complete currently admissible execution plan"
+                                        : " exceeds configured output edge");
             continue;
         }
 
@@ -790,204 +679,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             }
         }
 
-        // Eviction-aware placement: how much would running here cost in
-        // displaced weights? The scorer weights that so a "tight free, big
-        // evictable" card competes fairly with a "roomy free, nothing to evict"
-        // card. Without it the scorer hardcoded evict=0 and would route to a
-        // 1300-MiB-free card with a 6-GiB-free card right next to it, then OOM
-        // mid-stage.
-        double evict_ms = 0.0;
-        const bool has_residency = g.has_residency();
-        // Only declared components with resolved contents can reduce the
-        // allocation cost. A matching checkpoint label can hide different
-        // LoRA stacks or credit a VAE against a denoising stage.
-        std::size_t resident_request_bytes = 0;
-        if (has_residency && sch.keep_keys_for) {
-            const auto keys = sch.keep_keys_for(g);
-            std::unordered_set<std::string> credited;
-            for (const auto& key : keys) {
-                if (!key.valid()) continue;
-                const auto identity = key.hash.digest.hex();
-                if (!credited.insert(identity).second) continue;
-                for (const auto& row : gpu_snapshot(i)) {
-                    if (!row.payload.valid() || row.payload != key.hash) continue;
-                    if (row.bytes > SIZE_MAX - resident_request_bytes)
-                        throw std::overflow_error("resident stage byte overflow");
-                    resident_request_bytes += row.bytes;
-                    break;
-                }
-            }
-        }
-        // Price against THIS candidate, not against GPU 0. For a device-dependent
-        // cost (LTX Gemma: 8.87 GiB packed on Blackwell, ~24 GiB dequantised on
-        // Ada) the sampled scalar is the wrong card's number, and charging it here
-        // deferred ltx_text_encode forever on the only card that could run it.
-        const std::size_t card_cost =
-            sch.vram_cost_for ? sch.vram_cost_for(g) : sch.expected_vram_cost;
-        const std::size_t effective_cost =
-            (card_cost > resident_request_bytes)
-                ? card_cost - resident_request_bytes
-                : 0;
-        // No capacity hard-reject. Per standing directive: the scheduler's job
-        // is to SCORE which card runs the job, not to gate jobs out of the
-        // burrow. The registry will evict to make room (reserve_for +
-        // emptyCache); if a real OOM still hits, OOM recovery downstream
-        // resolves it. The placement scorer below biases toward cards that
-        // need little or no eviction, so a card that's genuinely too small
-        // gets out-scored naturally without anyone hard-rejecting.
-
-        // Bytes on this card that eviction can NEVER reach (pinned, or
-        // keeper/hard-active). Everything else is clearable on demand, whatever
-        // the planner's byte-optimal subset happens to select. Used by the
-        // physical-clearability fallback in the capacity gate below.
-        std::size_t unevictable_b = 0;
-        // What the DEFER warning reports: how many tenants this card has, and
-        // how much of that a pin puts out of reach. The keeper and same-label
-        // tallies that used to sit alongside these counted exclusions from a
-        // victim-subset search that no longer happens -- with one slot and one
-        // occupant there is no set to be emptied by a rule.
-        std::size_t n_seen = 0, n_pinned = 0;
-
-        // Eviction COST (for SCORING only — prefer cards that need little or
-        // no eviction / already hold the model). NOT a reject: the capacity
-        // check above already proved the card can host it; the runtime frees
-        // room on demand via reserve_for + emptyCache.
-        // WHAT PLACING HERE WOULD COST IN EVICTION, for the scorer to weigh.
-        //
-        // This used to build a full victim SUBSET: candidates with shared-payload
-        // grouping, keeper protection, a four-level tier ladder, and a byte-optimal
-        // min-subset solver escalated tier by tier -- ~110 lines whose output was
-        // then thrown away, because Placement::eviction_plan was never read.
-        //
-        // Fixed per-layout slots make the subset unanswerable AND unnecessary.
-        // Unanswerable because the victim is not chosen at placement: it is
-        // whichever tenant occupies the slot the load ends up claiming, decided
-        // at load time. Unnecessary because there is no subset to optimise --
-        // one slot, one occupant.
-        //
-        // The scorer only ever needed a COST, so that a "tight free, big
-        // evictable" card competes fairly with a "roomy free, no eviction" card
-        // rather than the scorer hardcoding zero and routing to a 1.3 GiB-free
-        // card next to a 6 GiB-free one. Reload time is proportional to bytes
-        // over the link, so estimate it from the deficit directly.
-        // HOW MUCH WOULD HAVE TO GO, asked of the arena rather than derived.
-        //
-        // This was `effective_cost - available_bytes()`, which is the right
-        // shape and the wrong denominator: available_bytes() is the whole free
-        // side, and a weight or a large activation can only reach the middle
-        // plus the weight band. Subtracting the wider figure reports a deficit
-        // of zero for requests that genuinely need eviction, so the scorer
-        // ranked a card as free that was about to displace 5 GiB.
-        //
-        // would_need() is that subtraction against the reachable denominator,
-        // capped at what eviction can actually deliver -- so a request larger
-        // than the card can ever serve reports the reachable shortfall instead
-        // of an imaginary one, and the scorer is not asked to compare a real
-        // number on one card with a fictional one on another.
-        const std::size_t deficit = has_residency ? g.would_need(effective_cost) : 0;
-        if (deficit > 0) {
-            const auto& snap = gpu_snapshot(i);
-            for (const auto& e : snap) {
-                ++n_seen;
-                if (e.pinned) { ++n_pinned; unevictable_b += e.bytes; }
-            }
-            // Bytes must come back over PCIe after being displaced, so the
-            // deficit IS the reload. weight_load_ms already prices bytes against
-            // this specific card's measured link -- reusing it keeps the evict
-            // cost and the switch cost on one basis, where two separate
-            // estimates would drift and make the scorer compare unlike numbers.
-            evict_ms = weight_load_ms(g, sch.model_ref, deficit);
-        }
-
-        // §A precise capacity gate (invariant A): card_fits above is only a
-        // coarse resolution heuristic — it does NOT account for the real VRAM
-        // cost (checkpoint weights + LoRAs + activation peak). This is the exact
-        // check: the stage needs `effective_cost` make-resident bytes; the card
-        // can supply `free_b` now PLUS whatever the eviction plan can PHYSICALLY
-        // free (non-pinned, non-keeper — and since the pipeline-shed fix, the
-        // stale other-model components are genuinely evictable, so this number is
-        // real, not the old "freed 0.0" fiction). If even that is insufficient,
-        // do NOT place here — it would OOM mid-stage. Skip; the stage defers
-        // (transient) and retries the instant an in-flight stage frees a card.
-        // One-task-per-GPU already routed us to IDLE cards only, and an idle card
-        // with room always passes this gate → a GPU is never left idle while a
-        // stage waits, and the wait is bounded by stage completion (~seconds).
-        // PHYSICAL-CLEARABILITY FALLBACK. plan.sufficient() asks "does my
-        // byte-optimal eviction subset cover the deficit?", which is a LEDGER
-        // question, and entry.bytes is known to under-count real footprints —
-        // the warning below has always said so. A card can therefore look
-        // unclearable while being physically clearable, and the stage then
-        // defers every tick forever on an idle, online, unpinned card.
-        //
-        // Observed: ltx_text_encode needed an 882 MiB deficit covered, the only
-        // evictable resident was an 815 MiB stale DiT, and the planner refused
-        // over a 67 MiB shortfall — for 210+ seconds, with the card idle.
-        // Evicting and retrying costs one reload; refusing costs the whole job.
-        //
-        // So also ask the PHYSICAL question: with everything evictable actually
-        // gone, does the stage fit under this card's budget? That is the same
-        // question stage_feasible_at_D asks to decide cold_infeasible, minus the
-        // bytes eviction genuinely cannot reach. If yes, place — reserve_for +
-        // emptyCache do the clearing at load time, and OOM recovery is the
-        // backstop, exactly as the no-hard-reject directive above intends.
-        // FITS-EVER, asked exactly rather than inferred.
-        //
-        // This was a two-branch ladder: if the eviction planner could not cover
-        // the deficit, a second "physically clearable" heuristic decided whether
-        // to PRESS ON anyway or DEFER. Both branches existed because neither
-        // number could be trusted -- the planner under-reported because
-        // entry.bytes under-counted real footprints, so a clearable card looked
-        // unclearable and a stage re-deferred every tick forever on a card that
-        // was idle, online and unpinned.
-        //
-        // can_ever_fit answers it outright: the arena's ceiling with every
-        // unpinned tenant displaced, computed from bytes we handed out. There is
-        // nothing left to second-guess, so the press-on branch has no reason to
-        // exist and the defer branch cannot fire spuriously.
-        if (deficit > 0 && !g.can_ever_fit(effective_cost)) {
-            last_reason = lane_tag(gpus, static_cast<int>(i)) + " can't fit "
-                        + std::to_string(effective_cost / (1024 * 1024)) + " MiB"
-                        + " (ceiling " + std::to_string(g.max_available_bytes() / (1024 * 1024))
-                        + " MiB with everything evictable gone) — deferring";
-            static std::mutex s_mu;
-            static std::map<std::pair<int, std::string>,
-                            std::chrono::steady_clock::time_point> s_last;
-            const auto tnow = std::chrono::steady_clock::now();
-            std::lock_guard<std::mutex> lk(s_mu);
-            auto& stamp = s_last[{static_cast<int>(i), sch.op_tag}];
-            if (stamp.time_since_epoch().count() == 0 || tnow - stamp >= std::chrono::seconds(30)) {
-                stamp = tnow;
-                spdlog::warn("[{}] placement DEFER {}: needs {:.0f} MiB, must reclaim "
-                             "{:.0f} MiB, ceiling {:.0f} MiB even with every unpinned "
-                             "tenant displaced ({} resident, {} pinned holding {:.0f} "
-                             "MiB){}. This is a REAL shortfall, not a planner artefact "
-                             "-- the ceiling is exact.",
-                             lane_tag(gpus, static_cast<int>(i)),
-                             sch.op_tag, effective_cost / (1024.0 * 1024.0),
-                             deficit / (1024.0 * 1024.0),
-                             g.max_available_bytes() / (1024.0 * 1024.0),
-                             n_seen, n_pinned, unevictable_b / (1024.0 * 1024.0),
-                             // The two ways to reach this line need telling apart
-                             // and the byte totals alone do not do it. All-pinned
-                             // means the card is momentarily saturated by live
-                             // stages and the deferral resolves itself the moment
-                             // one finishes; not-all-pinned with a real ceiling
-                             // shortfall means the card is simply too small for
-                             // this job and will still be too small when idle.
-                             g.all_pinned() ? " [ALL SLOTS PINNED -- transient]" : "");
-            }
-            deferred_busy = true;
-            continue;
-        }
-
-        // §7.6.2 switch transfer cost = the make-resident BYTES only (the
-        // component-delta `effective_cost`: full footprint minus what's already
-        // resident here by content), NOT the whole footprint. 0 when M is fully
-        // resident on this card — THE residency preference, costed in real ms.
-        const double pcie   = weight_load_ms(g, sch.model_ref, effective_cost);
+        const auto& selected_plan = *selection_for(static_cast<int>(i));
+        const std::size_t deficit = selected_plan.eviction_bytes;
+        const double evict_ms = selected_plan.eviction_cost_ms;
+        const double pcie = selected_plan.transfer_cost_ms;
         double input_xfer = 0.0;
         for (const auto& in : sch.inputs) {
-            input_xfer += transfer_ms(in.source_gpu, static_cast<int>(i),
+            input_xfer += transfer_ms(in.source_gpu, g.cuda_index(),
                                       in.bytes_pcie, g,
                                       sch.model_ref.label);
         }
@@ -1213,8 +911,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         const Gpu& wg = gpus.lane(best.gpu_index).card();
         const std::size_t foreign = foreign_family_bytes(wg, sch.model_ref.family);
         if (foreign > 0) {
-            const std::size_t arriving =
-                sch.vram_cost_for ? sch.vram_cost_for(wg) : sch.expected_vram_cost;
+            const std::size_t arriving = selection_for(best.gpu_index)
+                ? selection_for(best.gpu_index)->plan.initial_h2d_bytes : 0;
             const double dwell = std::max(
                 weight_load_ms(wg, sch.model_ref, arriving),
                 weight_load_ms(wg, sch.model_ref, foreign));
@@ -1263,46 +961,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             const auto keys = sch.keep_keys_for ? sch.keep_keys_for(card)
                                                 : std::vector<ContentKey>{};
             if (!keys.empty()) return card.warm_bytes(keys);
-            // FALLBACK when the stage declares no keep-set.
-            //
-            // 26 stages now declare a keep-set: SDXL's four by CONTENT (it is the
-            // only family whose per-component payloads the dispatcher caches) and
-            // 22 more by REFERENCE. warm_bytes() answers both, so the branch above
-            // is the live path for all of them.
-            //
-            // This fallback is for the 17 stages that genuinely keep nothing --
-            // init_latent, finalize, esrgan, encode_video, the SDXL prep stages.
-            //
-            // It is load-bearing history: while warm_bytes matched PAYLOAD only,
-            // reference keys counted as zero, so this line printed
-            // `cold (0 MiB resident) | warm cards=0` on EVERY placement for
-            // Z-Image / Flux2 / Anima / Wan / LTX, and the "COLD WINNER, WARM IDLE
-            // CARD PASSED OVER" alarm could never fire for five of six families.
-            //
-            // Worse, it contradicted the decision it was reporting: the scorer DID
-            // credit those resident bytes, via the label + cross-payload sum in
-            // resident_request_bytes. Fall back to exactly that sum, so the verdict
-            // and the MiB beside it describe what actually drove the pick. It is
-            // coarser than a keep-set (label-scoped, not component-scoped) and is
-            // labelled as such in the line below.
-            if (sch.model_ref.label.empty() || !card.has_residency()) return 0;
-            std::size_t sum = 0;
-            std::unordered_set<std::string> credited;
-            for (const auto& e : card.residency_snapshot()) {
-                if (e.label != sch.model_ref.label) continue;
-                sum += e.bytes;
-                if (e.payload.valid()) credited.insert(e.payload.digest.hex());
-            }
-            if (!m_payload_bytes.empty()) {
-                for (const auto& e : card.residency_snapshot()) {
-                    if (e.label == sch.model_ref.label || !e.payload.valid()) continue;
-                    const std::string h = e.payload.digest.hex();
-                    auto it = m_payload_bytes.find(h);
-                    if (it != m_payload_bytes.end() && credited.insert(h).second)
-                        sum += it->second;
-                }
-            }
-            return sum;
+            return 0;
         };
         // Whether the numbers above came from the stage's own declared keep-set
         // (component-exact) or from the label fallback (coarser). Printed so a

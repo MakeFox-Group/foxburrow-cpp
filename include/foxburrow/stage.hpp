@@ -28,6 +28,7 @@
 namespace foxburrow {
 
 struct JobResult;
+struct PreparedHostStorage;
 class StageBus;   // forward (defined in stage.hpp)
 }
 
@@ -147,6 +148,8 @@ public:
     // Current footprint declaration. Resource-plan migration replaces family estimates.
     virtual std::size_t expected_vram_cost(const Gpu& g) const = 0;
     virtual std::vector<StageResourcePlan> resource_plans(const Gpu& g) const;
+    std::vector<StageResourcePlan> resource_plans_for_inputs(
+        const Gpu& g, const std::vector<torch::Tensor>& inputs) const;
     void commit_resource_plan(int cuda_index, StageResourcePlan plan) const {
         auto owned = std::make_shared<const StageResourcePlan>(std::move(plan));
         std::lock_guard lk(plan_mu_);
@@ -275,6 +278,9 @@ public:
     // Snapshot actual bus/cache storage without consuming it. Retains storage
     // across the admission transaction; retry cache entries override bus inputs.
     std::vector<torch::Tensor> retained_inputs(const StageBus& bus) const;
+    void set_host_preparation(std::shared_ptr<PreparedHostStorage> storage);
+    std::shared_ptr<PreparedHostStorage> retain_host_preparation() const;
+    void clear_host_preparation();
 
 protected:
     void declare_input(OutputRef ref);
@@ -323,6 +329,7 @@ private:
     mutable std::mutex                     cache_mu_;   // protects input_cache_
     std::unordered_map<int, torch::Tensor> input_cache_;
     std::uint64_t input_cache_generation_ = 0;
+    std::shared_ptr<PreparedHostStorage> host_preparation_; // protected by cache_mu_
     int oom_attempts_ = 0;
     int requeue_count_ = 0;
     mutable std::mutex oom_mu_;   // protects oom_devices_

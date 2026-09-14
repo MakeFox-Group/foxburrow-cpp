@@ -372,9 +372,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             continue;
         }
         try {
+        const auto inputs = stage->retained_inputs(bus_);
         std::set<int> excluded;
         while (excluded.size() < runners_.size()) {
-            auto decision = scheduler_.place(*stage, excluded);
+            auto decision = scheduler_.place(*stage, excluded, false, inputs);
             auto* placement = std::get_if<Placement>(&decision);
             if (!placement) {
                 const auto& reason = std::get<RejectReason>(decision);
@@ -391,7 +392,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             std::string reason;
             // Revalidate and commit on the physical card before the runner can
             // observe this item. Every sibling lane sees this same claim.
-            if (!card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), reason)) {
+            if (!card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs, reason)) {
                 for (std::size_t i = 0; i < runners_.size(); ++i)
                     if (&Gpus::instance().lane(static_cast<int>(i)).card() == &card)
                         excluded.insert(static_cast<int>(i));
@@ -399,10 +400,15 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             }
             struct ClaimRollback {
                 Gpu& card;
-                const StageId& stage;
+                const Stage& stage;
                 bool transferred = false;
-                ~ClaimRollback() { if (!transferred) card.release_stage_claim(stage); }
-            } rollback{card, stage->id()};
+                ~ClaimRollback() {
+                    if (!transferred) {
+                        card.release_stage_claim(stage.id());
+                        stage.clear_resource_plan();
+                    }
+                }
+            } rollback{card, *stage};
             if (!ready_pool_.try_claim(stage->id(), item.enqueued_epoch, lane)) break;
             ready_pool_.withdraw(stage->id());
             if (!runners_[lane]->try_push(stage, item.enqueued_epoch)) break;

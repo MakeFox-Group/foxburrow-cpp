@@ -45,22 +45,8 @@ struct Schedulable {
     SchedulingClass sched_class = SchedulingClass::Generate;
     ServiceTier     tier = ServiceTier::Premium;   // §U.7 premium/free → urgency coupled-quad
     std::optional<double> urgency_budget_ms{};   // §U.7 bot-supplied SLA ceiling (nullopt -> INI)
-    std::size_t     expected_vram_cost = 0;
-    // Per-candidate re-query of the above. expected_vram_cost is DEVICE-DEPENDENT
-    // for some stages -- LTX's Gemma is 8.87 GiB packed on a Blackwell card but
-    // ~24 GiB once dequantised to BF16 on Ada -- so sampling it once on GPU 0 and
-    // charging that figure to every card is wrong on a mixed-arch box. It made
-    // ltx_text_encode declare the Ada number against the Blackwell card and defer
-    // forever. When set, the placer calls this per candidate GPU; when empty it
-    // falls back to the sampled scalar, so device-independent costs are unchanged.
-    std::function<std::size_t(const Gpu&)> vram_cost_for{};
-    // Per-candidate CONTENT keep-set (Stage::keep_set). Mirrors vram_cost_for:
-    // re-queried per candidate GPU rather than sampled once, because a keep-set
-    // may legitimately be card-dependent. Empty function = no keys (a Job
-    // rather than a Stage, or a stage that keeps nothing).
-    //
-    // This is what replaced residency_bonus()/warm_on(): warmth is now answered
-    // by PAYLOAD against the card's residency, not by comparing label strings.
+    std::function<std::vector<StageResourcePlan>(const Gpu&)> plans_for{};
+    // Component keys for model restrictions and exact resident-content scoring.
     std::function<std::vector<ContentKey>(const Gpu&)> keep_keys_for{};
     // How long this work has waited since submit (ms). Drives two-phase urgency:
     // once it crosses the forcing threshold the placement MUST NOT reject if any
@@ -134,12 +120,12 @@ public:
     PlacementDecision place(const Stage& stage) const;
     // Same, but excluding cards committed to another job (see Schedulable::blocked_gpus).
     PlacementDecision place(const Stage& stage, const std::set<int>& blocked_gpus,
-                            bool quiet = false) const;
+                            bool quiet = false, const std::vector<torch::Tensor>& inputs = {}) const;
     // A grouped drain may reuse a chosen lane only after EACH member passes
     // the ordinary placement gates there. This does not override a user pin.
     PlacementDecision place_on(const Stage& stage, int gpu_index,
                                const std::set<int>& blocked_gpus,
-                               bool quiet = false) const;
+                               bool quiet = false, const std::vector<torch::Tensor>& inputs = {}) const;
 
     // The shared scoring core. Public for tests; in production
     // called only by the two place() methods.

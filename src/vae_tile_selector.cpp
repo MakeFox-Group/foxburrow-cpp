@@ -1,6 +1,8 @@
 #include "foxburrow/vae_tile_selector.hpp"
 
-#include "foxburrow/cost_model.hpp"   // vram_coeff coefficient home
+#include "foxburrow/cost_model.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/broker.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -13,24 +15,6 @@ namespace foxburrow {
 
 namespace {
 
-// ── Reload-cost model ─────────────────────────────────────────────
-//
-// Per-component reload cost is dominated by the file→device copy.
-// On a PCIe Gen3 box (5.7 GB/s ceiling per memory.md), reload ≈
-// bytes / 5.7 GB/s + ~30 ms dispatch latency. Calibrated to measured
-// values from the log:
-//   UNet   5132 MiB → ~450 ms     ✓ (5.0e9 / 5.7e9 + 30 = 907ms theoretical;
-//                                    measured is faster because OS page cache
-//                                    + safetensors mmap give effective ≥10 GB/s
-//                                    after first cold-load)
-//   CLIP-G 1458 MiB → ~120 ms     ✓
-//   CLIP-L  234 MiB →  ~30 ms     ✓
-//   VAE     320 MiB →  ~40 ms     ✓
-//
-// We use ~10 GB/s effective throughput (warm-cache rate).
-constexpr double kReloadGbps = 10.0;          // GB/s effective throughput
-constexpr double kReloadFixedMs = 25.0;       // dispatch + small-copy fixed cost
-
 // Fixed overhead the tiled path pays that the whole-image path does NOT:
 // allocating + zeroing the fp32 accum/weights canvases, the cat/split of
 // tile groups, the per-tile feather multiply, and the final divide. The
@@ -41,19 +25,6 @@ constexpr double kReloadFixedMs = 25.0;       // dispatch + small-copy fixed cos
 // tiles dwarfs this term, so it never blocks beneficial tiling — it only
 // stops gratuitous tiling of images that comfortably decode whole.
 constexpr double kTileSetupMs = 35.0;
-
-// Hard cap on VAE tile size (latent units; 128 latent = 1024 px image). The
-// selector never runs a tile larger than this: for images above 1024 px the
-// untiled (T=0) and oversized candidates are skipped, so the VAE tiles into
-// <=1024 px tiles. Bounds the per-tile peak (~1.15 GiB at T=128) so a hires
-// pass fits WITHOUT evicting the resident gen model — keeping models in VRAM is
-// worth more than an untiled VAE. (Tunable; promote to an INI knob if wanted.)
-constexpr int kMaxVaeTileLatent = 128;
-
-double reload_cost_ms(std::size_t bytes) {
-    const double gb = bytes / (1024.0 * 1024.0 * 1024.0);
-    return kReloadFixedMs + gb * 1000.0 / kReloadGbps;
-}
 
 // ── Memory cost per tile_size ──────────────────────────────────────
 //
@@ -205,7 +176,7 @@ double encode_time_ms(int tile_size_latent, int tile_batch,
 
 // ── Candidate tile sizes to consider ───────────────────────────────
 const std::vector<int>& candidate_tile_sizes() {
-    static const std::vector<int> ts = {0, 256, 128, 96, 64, 48, 32};
+    static const std::vector<int> ts = {0, 256, 128, 96, 64, 48, 32, 16, 8, 4, 2};
     return ts;
 }
 
@@ -219,35 +190,6 @@ struct EvictCandidate {
     std::string          label;   // for logging
 };
 
-// Components whose reload cost is high AND whose next-use is imminent
-// (every Generate job needs UNet + CLIPs for its next request) — the
-// selector should ALMOST NEVER suggest evicting these for a one-shot
-// VAE tile decision. The amortized reload cost is much higher than
-// the per-call reload_cost_ms suggests, because the component will
-// need to be reloaded on the very next job, not at some distant
-// future moment.
-//
-// Rule of thumb: only suggest evicting components whose reload is
-// either cheap (standalone VAE ~50ms) or unlikely to be needed again
-// soon (auxiliaries that aren't part of the SDXL hot path).
-bool is_hot_component(const std::string& family, const std::string& subkind) {
-    // SDXL UNet — always reloaded next job; never evict for VAE purposes.
-    if (family == "sdxl" && subkind == "unet") return true;
-    // CLIPs — same. Every Generate needs them.
-    if (family == "sdxl" && (subkind == "clip_l" || subkind == "clip_g")) return true;
-    // Z-Image DiT / Qwen text encoder — same logic.
-    if (family == "zimage") return true;
-    // Anima (Cosmos DiT + Qwen3 + T5) and Flux2 — the DiT is needed again the very next stage
-    // (dit_sample_hires follows hires_encode), and it's small, so a VAE tile decision must NEVER
-    // evict it: shrink the tile instead. This is the "don't evict the DiT" invariant.
-    if (family == "anima" || family == "flux2") return true;
-    // Wan (video): the DiT is 9.6 GiB fp16 and takes ~30 s to reload, so a tile
-    // decision must never evict it either. The umT5 is deliberately NOT hot — it
-    // runs once, first, and is expected to be evicted before dit_sample.
-    if (family == "wan" && subkind == "wan_dit") return true;
-    return false;
-}
-
 std::vector<EvictCandidate> gather_evict_candidates(
     const Gpu& card,
     const std::unordered_set<TenantId>& active_tokens)
@@ -256,20 +198,21 @@ std::vector<EvictCandidate> gather_evict_candidates(
     auto snap = card.residency_snapshot();
     out.reserve(snap.size());
     for (const auto& s : snap) {
-        if (s.pinned) continue;
+        if (s.pinned || s.policy_pinned || s.bytes == 0) continue;
         if (active_tokens.count(s.token)) continue;
-        // Filter out hot components — selector should prefer smaller
-        // tiles over evicting these (see is_hot_component comment).
-        if (is_hot_component(s.family, s.subkind)) continue;
         out.push_back({
-            s.token, s.bytes, reload_cost_ms(s.bytes),
+            s.token, s.bytes, stage_transfer_cost_ms(card, s.bytes)
+                + std::max(0.0, broker_instance().heat_bias_ms(s.label,
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count(), false)),
             s.family + ":" + s.subkind + " '" + s.label + "'"
         });
     }
     // Cheapest reload first — evict in this order when forced to free space.
     std::sort(out.begin(), out.end(),
               [](const EvictCandidate& a, const EvictCandidate& b) {
-                  return a.reload_ms < b.reload_ms;
+                  return a.reload_ms / static_cast<double>(a.bytes)
+                     < b.reload_ms / static_cast<double>(b.bytes);
               });
     return out;
 }
@@ -291,18 +234,26 @@ VAETileChoice pick_generic(
     int                 max_tile_latent,
     bool                allow_whole_frame)
 {
+    if (out_h <= 0 || out_w <= 0 || out_h % 8 || out_w % 8)
+        throw std::invalid_argument("VAE tile planning requires positive dimensions divisible by eight");
     const int latent_h = out_h / 8;
     const int latent_w = out_w / 8;
+    if (const auto committed = StageResourcePlanScope::current(); committed && committed->complete) {
+        VAETileChoice selected;
+        selected.tile_size = committed->tiled() ? std::max(committed->tile_width, committed->tile_height) : 0;
+        selected.tile_batch = committed->tile_batch;
+        selected.predicted_peak_bytes = committed->workspace_bytes();
+        selected.predicted_decode_ms = committed->compute_ms;
+        return selected;
+    }
 
     auto evict = gather_evict_candidates(card, active_tokens);
 
     // Budget for the most aggressive eviction: free_vram + every
     // candidate's bytes.
     std::size_t evict_total_bytes = 0;
-    double      evict_total_reload_ms = 0.0;
     for (const auto& c : evict) {
         evict_total_bytes     += c.bytes;
-        evict_total_reload_ms += c.reload_ms;
     }
     // For each candidate tile_size, find (min_evict_bytes, choice).
     struct Option {
@@ -327,7 +278,8 @@ VAETileChoice pick_generic(
         {
             const int eff_h = (T <= 0) ? latent_h : std::min(T, latent_h);
             const int eff_w = (T <= 0) ? latent_w : std::min(T, latent_w);
-            if (eff_h > max_tile_latent || eff_w > max_tile_latent) continue;
+            if (T > 0 && max_tile_latent > 0
+                && (eff_h > max_tile_latent || eff_w > max_tile_latent)) continue;
         }
         // A tile that clamps to ≥ BOTH axes covers the whole image. Skip it as redundant with
         // the no-tile case (T=0) ONLY when whole-frame is allowed; when it's forbidden (encode
@@ -364,7 +316,7 @@ VAETileChoice pick_generic(
             std::size_t cum_freed = 0;
             std::vector<TenantId> cum_evict;
             double      cum_reload_ms = 0.0;
-            std::size_t needed = (peak + peak / 10);   // 10% margin
+            const std::size_t needed = peak;
             std::size_t evict_bytes_required = 0;
             bool fits_at_all = (free_vram >= needed);
             if (!fits_at_all) {
@@ -402,18 +354,14 @@ VAETileChoice pick_generic(
                      free_vram / (1024.0*1024.0*1024.0),
                      evict_total_bytes / (1024.0*1024.0*1024.0),
                      out_w, out_h);
-        // Last resort: T=32 tile_batch=1 with full eviction.
-        VAETileChoice fallback;
-        fallback.tile_size = 32;
-        fallback.tile_batch = 1;
-        for (const auto& c : evict) fallback.components_to_evict.push_back(c.token);
-        return fallback;
+        throw std::runtime_error("no declared VAE tile can be funded by the current stage plan");
     }
 
     // Pick the option with lowest total_cost_ms.
     auto best = std::min_element(options.begin(), options.end(),
         [](const Option& a, const Option& b) {
-            return a.total_cost_ms < b.total_cost_ms;
+            if (a.total_cost_ms != b.total_cost_ms) return a.total_cost_ms < b.total_cost_ms;
+            return a.tile_size == 0 && b.tile_size != 0;
         });
 
     VAETileChoice choice;

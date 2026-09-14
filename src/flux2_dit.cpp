@@ -484,7 +484,7 @@ torch::Tensor Flux2DiTImpl::forward(
 void Flux2DiTImpl::stream_load_block(torch::nn::Module& block,
                                      const std::string& block_prefix) {
     torch::NoGradGuard ng;
-    std::shared_ptr<SafetensorsFile> fallback;   // opened only if no master
+    TORCH_CHECK(streamer_.host, "flux2-dit: streaming requires a prepared host master");
     for (auto& kv : block.named_parameters(/*recurse=*/true)) {
         auto& dst = kv.value();
         if (!dst.defined()) continue;
@@ -493,25 +493,9 @@ void Flux2DiTImpl::stream_load_block(torch::nn::Module& block,
         // real miss, NOT a reason to fall back to the file: falling back would
         // silently reintroduce the disk read the master exists to remove and
         // hide a mis-built master.
-        torch::Tensor cpu;
-        if (streamer_.host) {
-            const torch::Tensor* ht = streamer_.host->get(fkey);
-            if (!ht || !ht->defined()) {
-                spdlog::warn("flux2 dit block missing from host master: {}", fkey);
-                continue;
-            }
-            cpu = *ht;
-        } else {
-            // NO MASTER: open the file for this block, read, drop.
-            if (!fallback) {
-                TORCH_CHECK(!streamer_.file.empty(),
-                            "flux2 dit stream: no host master and no fallback path");
-                fallback = SafetensorsFile::open(streamer_.file);
-            }
-            auto entry = fallback->get(fkey);
-            if (!entry) { spdlog::warn("flux2 dit block missing: {}", fkey); continue; }
-            cpu = fallback->materialize(fkey);
-        }
+        const auto* host = streamer_.host->get(fkey);
+        TORCH_CHECK(host && host->defined(), "flux2 dit block missing from host master: ", fkey);
+        auto cpu = *host;
         dst.set_data(at::empty(cpu.sizes(),
             at::TensorOptions().device(streamer_.device).dtype(streamer_.dtype)));
         if (cpu.scalar_type() != streamer_.dtype) cpu = cpu.to(streamer_.dtype);

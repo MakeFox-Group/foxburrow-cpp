@@ -114,20 +114,53 @@ std::shared_ptr<SafetensorsFile> shared_source_file(const std::string& content,
 
 }  // namespace
 
+std::shared_ptr<SafetensorsFile> ModelSource::read() const {
+    std::lock_guard lock(cell_->mu);
+    if (auto resident = cell_->resident.lock()) return resident;
+    // A previously cached loader closure can carry an older Cell for the same
+    // immutable contents. Reattach the currently prepared physical source; no
+    // stat, header read, hashing or disk operation occurs here.
+    if (cell_->content_sha256) {
+        std::lock_guard sources_lock(prepared_sources_mu);
+        const auto found = prepared_sources.find(*cell_->content_sha256 + ":" + selection_tag_);
+        if (found != prepared_sources.end()) {
+            if (auto resident = found->second.lock()) {
+                cell_->resident = resident;
+                return resident;
+            }
+        }
+    }
+    throw std::logic_error("model source reached execution before host preparation: " + path_.string());
+}
+
 std::shared_ptr<ModelBase> ModelSource::prepare(ModelFamily family) const {
     if (!captured_version_)
         throw std::runtime_error("model source unavailable at preparation: " + path_.string());
     const std::string content = content_tag();
+    const std::string storage_key = content + ":" + selection_tag_;
     ContentKey key;
     key.ref = ModelRef{family, ModelSubkind::Unknown, path_.filename().string()};
-    key.hash = payload_hash_of(content + ":host-source-v1");
+    key.hash = payload_hash_of(storage_key + ":host-source-v2");
     auto& pool = ModelCache::system().pool_for(key.type());
     auto owner = pool.get_or_prepare(key, [&](ModelPool::Preparation& preparation) {
         bool produced = false;
-        auto file = shared_source_file(content, [&] {
+        auto file = shared_source_file(storage_key, [&] {
+            if (selection_tag_ != "0:") {
+                std::shared_future<std::shared_ptr<SafetensorsFile>> whole_pending;
+                {
+                    std::lock_guard lock(prepared_sources_mu);
+                    const auto whole_key = content + ":0:";
+                    const auto whole = prepared_sources.find(whole_key);
+                    if (whole != prepared_sources.end())
+                        if (auto existing = whole->second.lock()) return existing;
+                    const auto pending = preparing_sources.find(whole_key);
+                    if (pending != preparing_sources.end()) whole_pending = pending->second;
+                }
+                if (whole_pending.valid()) return whole_pending.get();
+            }
             produced = true;
             std::optional<ModelLoaderGate::Token> disk;
-            auto source = SafetensorsFile::open_selected(path_, {""}, captured_version_,
+            auto source = SafetensorsFile::open_selected(path_, prefixes_, captured_version_,
                 [&](const SafetensorsFile&, std::size_t bytes) {
                     preparation.reserve(bytes);
                     auto storage = preparation.storage(bytes);

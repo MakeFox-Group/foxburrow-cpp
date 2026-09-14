@@ -105,6 +105,55 @@ private:
     std::shared_ptr<PreparedGenerateModel> prepared_;
 };
 
+class GenerateStageStoragePrep final : public Stage {
+public:
+    GenerateStageStoragePrep(const std::shared_ptr<Stage>& target,
+                             std::shared_ptr<PreparedGenerateModel> prepared)
+        : Stage(target->job_id(), target->op_tag() + "_load", target->sched_class(), target->model_ref()),
+          target_(target), prepared_(std::move(prepared)) {
+        declare_after(OutputRef{0, 0});
+        for (const auto& ref : target->inputs()) declare_after(ref);
+        for (const auto& ref : target->after()) declare_after(ref);
+        set_model_identity(prepared_);
+    }
+    StageRole role() const override { return StageRole::Prep; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&) const override {
+        StageResourcePlan plan;
+        plan.representation = "stage-host-storage";
+        plan.complete = true;
+        return {std::move(plan)};
+    }
+    void run(Lane&, StageBus&) override {
+        const auto target = target_.lock();
+        if (!target) throw std::logic_error("host storage preparation lost its target stage");
+        const auto prepared = prepared_->snapshot();
+        if (!prepared) throw std::logic_error("host storage preparation has no source metadata");
+        std::vector<ModelSubkind> components;
+        const auto& card = Gpus::instance().lane(0).card();
+        for (const auto& key : target->keep_set(card))
+            if (std::find(components.begin(), components.end(), key.ref.subkind) == components.end())
+                components.push_back(key.ref.subkind);
+        // Init-latent stages perform VAE encoding only for image conditioning.
+        const auto job = generate_job_for(*this);
+        if (!job->params().init_image.empty() && target->op_tag().find("init_latent") != std::string::npos) {
+            switch (prepared->family) {
+                case ModelFamily::ZImage: components.push_back(ModelSubkind::ZImageVae); break;
+                case ModelFamily::Flux2: components.push_back(ModelSubkind::Flux2Vae); break;
+                case ModelFamily::Anima: components.push_back(ModelSubkind::AnimaVae); break;
+                default: break;
+            }
+        }
+        auto* dispatcher = dispatcher_for_generate();
+        if (!dispatcher) throw std::logic_error("stage host preparation has no dispatcher");
+        target->set_host_preparation(dispatcher->prepare_generate_stage_host(*prepared, components));
+    }
+private:
+    std::weak_ptr<Stage> target_;
+    std::shared_ptr<PreparedGenerateModel> prepared_;
+};
+
 foxburrow::ZImagePipeline*
 ensure_zimage_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
 {
@@ -1484,7 +1533,9 @@ ZImageStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) 
         jid, g.sched_class(), mk(ModelSubkind::Unknown), prepared));
     auto push = [&](std::shared_ptr<Stage> s) {
         s->set_model_identity(prepared);
-        s->require_preparation(OutputRef{0, 0});
+        const auto preparation = static_cast<int>(stages.size());
+        stages.push_back(std::make_shared<GenerateStageStoragePrep>(s, prepared));
+        s->require_preparation(OutputRef{preparation, 0});
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };
@@ -1718,7 +1769,9 @@ Flux2StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         jid, g.sched_class(), mk(ModelSubkind::Unknown), prepared));
     auto push = [&](std::shared_ptr<Stage> s) {
         s->set_model_identity(prepared);
-        s->require_preparation(OutputRef{0, 0});
+        const auto preparation = static_cast<int>(stages.size());
+        stages.push_back(std::make_shared<GenerateStageStoragePrep>(s, prepared));
+        s->require_preparation(OutputRef{preparation, 0});
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };
@@ -2196,7 +2249,9 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         jid, g.sched_class(), mk(ModelSubkind::Unknown), prepared));
     auto push = [&](std::shared_ptr<Stage> s) {
         s->set_model_identity(prepared);
-        s->require_preparation(OutputRef{0, 0});
+        const auto preparation = static_cast<int>(stages.size());
+        stages.push_back(std::make_shared<GenerateStageStoragePrep>(s, prepared));
+        s->require_preparation(OutputRef{preparation, 0});
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };
@@ -2846,7 +2901,9 @@ LtxStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         jid, g.sched_class(), mk(ModelSubkind::Unknown), prepared));
     auto push = [&](std::shared_ptr<Stage> s) {
         s->set_model_identity(prepared);
-        s->require_preparation(OutputRef{0, 0});
+        const auto preparation = static_cast<int>(stages.size());
+        stages.push_back(std::make_shared<GenerateStageStoragePrep>(s, prepared));
+        s->require_preparation(OutputRef{preparation, 0});
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };
@@ -3321,7 +3378,9 @@ MinimaxH3StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ct
         jid, g.sched_class(), mk(ModelSubkind::Unknown), prepared));
     auto push = [&](std::shared_ptr<Stage> s) {
         s->set_model_identity(prepared);
-        s->require_preparation(OutputRef{0, 0});
+        const auto preparation = static_cast<int>(stages.size());
+        stages.push_back(std::make_shared<GenerateStageStoragePrep>(s, prepared));
+        s->require_preparation(OutputRef{preparation, 0});
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };

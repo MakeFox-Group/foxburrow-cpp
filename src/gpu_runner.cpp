@@ -254,6 +254,7 @@ void GpuRunner::loop() {
         struct ClaimCompletion {
             Lane& lane;
             const Work& stage;
+            std::shared_ptr<PreparedHostStorage> host_preparation{};
             bool success = false;
             bool retry = false;
             std::string retry_error{};
@@ -266,6 +267,7 @@ void GpuRunner::loop() {
                     lane.card().release_stage_claim(stage->id());
                     stage->clear_resource_plan();
                 } catch (...) {
+                    if (host_preparation) host_preparation->quarantine(host_preparation);
                     if (auto* arena = lane.card().arena()) arena->mark_completion_failed();
                     foxburrow::poison_device(lane.card().cuda_index());
                     try { lane.card().go_offline("stage claim completion failed", false); } catch (...) {}
@@ -297,7 +299,7 @@ void GpuRunner::loop() {
                     }
                 }
             }
-        } claim_completion{lane_, w};
+        } claim_completion{lane_, w, w->retain_host_preparation()};
         fb::ExecutionScope execution_scope(lane_.card().stage_execution_owner(w->id()));
         StageResourcePlanScope resource_plan_scope(
             w->committed_resource_plan(lane_.card().cuda_index()));

@@ -78,16 +78,16 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
 
     video_aggregate_embed = register_module("video_aggregate_embed",
                                             nn::Linear(in_f, out_f, true));
-    video_aggregate_embed->weight.set_data(proj_f.materialize(base + ".weight").to(dtype));
-    video_aggregate_embed->bias.set_data(proj_f.materialize(base + ".bias").to(dtype));
+    video_aggregate_embed->weight.set_data(proj_f.materialize_ready(base + ".weight", dtype));
+    video_aggregate_embed->bias.set_data(proj_f.materialize_ready(base + ".bias", dtype));
 
     const std::string abase = "text_embedding_projection.audio_aggregate_embed";
     if (auto ae = proj_f.get(abase + ".weight"); ae && ae->shape.size() == 2) {
         audio_aggregate_embed = nn::Linear(ae->shape[1], ae->shape[0], true);
         audio_aggregate_embed->weight.set_data(
-            proj_f.materialize(abase + ".weight").to(dtype));
+            proj_f.materialize_ready(abase + ".weight", dtype));
         audio_aggregate_embed->bias.set_data(
-            proj_f.materialize(abase + ".bias").to(dtype));
+            proj_f.materialize_ready(abase + ".bias", dtype));
         spdlog::info("[ltx-text] audio projection {} -> {} loaded",
                      ae->shape[1], ae->shape[0]);
     }

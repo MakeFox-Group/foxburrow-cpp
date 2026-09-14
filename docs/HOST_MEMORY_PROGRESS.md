@@ -34,13 +34,10 @@ Implemented in source:
 
 Still required before checklist 05/06/07 can be closed:
 
-- Full source preparation still requires the selected family's sources to fit
-  the host policy. Implement component/range preparation and bounded streamed
-  source windows for intrinsically oversized sources, with progress under active
-  competing jobs; deferral alone cannot satisfy arbitrary host geometry.
-- Complete cross-pool single-flight ownership. Same-pool source preparation is
-  single-flight; the weak cross-pool reattachment index still has a concurrent
-  first-producer race for the same bytes requested through different pools.
+- Complete per-stage preparation lifecycle integration and bounded streamed
+  source windows for an individual intrinsically oversized component, with
+  progress under active competing jobs. Deferral alone cannot satisfy arbitrary
+  host geometry.
 - Remove remaining generic module-shape capture and CPU transforms from GPU
   lanes, including library/module-specific parameter transformations and helper
   assets (VDN, VLM, Qwen shards, taggers, upscalers and background removal).
@@ -52,5 +49,27 @@ Still required before checklist 05/06/07 can be closed:
   declared preparation owner and every conversion is prepared before execution.
 - Integrate exact prompt token counts with resource planning, and verify all
   source ABI changes in the accumulated build checkpoint after implementation.
+
+Second source tranche:
+
+- Generic preparation now resolves metadata/LoRAs only. The new per-stage API
+  selects source owners by required component; Stage/runner lifecycle integration
+  retains those owners through actual GPU completion and quarantines them on
+  uncertain completion. Whole-family source pins are removed.
+- LTX Gemma preparation includes its separate projection; connector preparation
+  reads only compact video/audio connector ranges from the DiT checkpoint.
+  Immutable source selections share a full source already resident or being
+  prepared. They allocate only selected ranges when a full source is absent.
+- A process source future deduplicates first preparation across different pools.
+  Completed source indices are weak; allocation lifetime belongs to actual
+  cache, stage and streaming consumers, never the index.
+- Per-block disk fallbacks and BlockPrefetcher's path-based configuration were
+  removed from Qwen, LTX, H3, Flux2 and S3 loaders. Streaming requires its prepared
+  host master. Missing mapped weights and representation mismatches now fail
+  explicitly instead of leaving device parameters uninitialized.
+- LTX CPU preparation funds embedding/projection/connector conversions. The
+  Gemma source capture uses its bf16 embedding view, projection loading uses
+  prepared tensors, and connector loading no longer pin_memory-copies each
+  parameter independently.
 
 No checklist item is marked complete by this source checkpoint.

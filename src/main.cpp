@@ -29,6 +29,7 @@
 #include <ATen/cuda/CUDAContextLight.h>
 #include <c10/cuda/CUDAGuard.h>
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/lora_bake.hpp"
 #include "foxburrow/model_loader_gate.hpp"
@@ -847,6 +848,7 @@ int main(int argc, char** argv) {
         // stock. Installing here means the fallback we capture is stock itself,
         // and both paths stay coherent for the whole process lifetime.
         if (const int rc = install_allocator(); rc != 0) return rc;
+        foxburrow::install_managed_convolutions();
 
         if (!ini.server.enabled) {
             spdlog::error("{}: [server] enabled=false — refusing to start. Set "
@@ -2296,6 +2298,11 @@ int main(int argc, char** argv) {
     foxburrow::install_gpu_model_allowed([&dispatcher](int lane, const std::string& model) {
         try { return foxburrow::gpu_allows_model(dispatcher.gpu_config(lane), model); }
         catch (...) { return false; }
+    });
+    foxburrow::install_gpu_placement_preference([&dispatcher](
+        int lane, const std::string& op, const foxburrow::ModelRef& model) {
+        return foxburrow::gpu_placement_preference(dispatcher.gpu_config(lane), op,
+            std::string(foxburrow::family_to_string(model.family)), model.label);
     });
     foxburrow::set_dispatcher_for_generate(&dispatcher);
     // Shared StageBus for stage handoffs (uses the existing

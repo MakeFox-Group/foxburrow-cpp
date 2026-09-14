@@ -6,6 +6,16 @@ Current status: redesign unbuilt and untested. Last completed workload: 60/278 p
 
 STAGE 1 — FINISH IMPLEMENTATION
 
+Completed source milestones (build and workload validation remain below):
+[x] Replace whole-job/home-card dispatch with one ready-stage dispatch path and physical-card claims.
+[x] Split allocator commitments into durable, workspace and external storage; retain charges through fences and quarantine.
+[x] Validate resident sharing with allocation generations and keep resident/input owners through execution completion.
+[x] Re-select bounded execution alternatives when a physical claim fails; remove scalar scheduler admission gates.
+[x] Add per-stage host preparation and stage-held source storage for the five generic generation families.
+[x] Wire GPU stage/engine/model preferences alongside placement prohibitions through INI policy.
+
+These milestones describe implemented mechanisms, not completed release gates.
+
 [ ] 01. Exact resource plans for every supported stage and family: actual model representation, request geometry, inputs, outputs, temporary storage, graph storage and library workspace. Remove guessed family constants and mid-execution surprises.
 
 [ ] 02. Complete physical GPU accounting: integrate commitments with VMM granule alignment, fragmentation and recarving. Concurrent allocations must not spend the same capacity. Keep pending mappings, pending frees and quarantine charged.

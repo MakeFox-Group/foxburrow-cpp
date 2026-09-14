@@ -790,7 +790,16 @@ LtxTextEncoder& LtxPipeline::load_text() {
             // (capture_file_to_host clones), so the file dies right here.
             /*host_fn=*/[gs](torch::Device, c10::ScalarType dt) {
                 auto f = gs.read();
-                return capture_file_to_host(*f, "", "ltx:gemma", dt);
+                Weights weights("ltx:gemma", "", dt, f->home_node());
+                weights.set_storage_allocator(f->storage_allocator());
+                for (const auto& key : f->keys()) {
+                    auto tensor = key == "model.embed_tokens.weight"
+                        ? f->materialize_ready(key, torch::kBFloat16) : f->materialize(key);
+                    weights.retain_storage(f->storage_for(tensor.const_data_ptr()));
+                    weights.insert(key, std::move(tensor));
+                }
+                weights.finalize();
+                return weights;
             },
             // Lane identity for the device-copy slot. Streamed components get
             // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
@@ -813,7 +822,8 @@ LtxConnector& LtxPipeline::load_conn() {
     // untracked memory it has no handle on (that is exactly what
     // "tracked=0 | UNTRACKED-live=14719 MiB" in the OOM diagnostic meant).
     // Releasing explicitly, in stage order, is what makes the DAG fit.
-    const ModelSource ds = bundle_.primary ? bundle_.primary : ModelSource(ltx_dit_path());
+    const ModelSource ds = bundle_.text_connectors;
+    TORCH_CHECK(ds, "LTX connector source was not prepared");
     const auto payload = payload_hash_of(ds.content_tag() + ":ltx_conn");
     // THE PIPELINE HANDLE IS NOT A RESIDENCY ANSWER.
     //
@@ -884,7 +894,8 @@ void LtxPipeline::unload_conn() {
 // The audio connector is the 2048-wide twin of load_conn(). It is a quarter the
 // size and runs in the same stage, so it shares the connector's retention.
 LtxConnector& LtxPipeline::load_audio_conn() {
-    const ModelSource ds = bundle_.primary ? bundle_.primary : ModelSource(ltx_dit_path());
+    const ModelSource ds = bundle_.text_connectors;
+    TORCH_CHECK(ds, "LTX audio connector source was not prepared");
     const auto payload = payload_hash_of(ds.content_tag() + ":ltx_aconn");
     // Store, not handle — see load_conn(). This one was evicted in the same
     // sweep as the video connector on job 30890266.

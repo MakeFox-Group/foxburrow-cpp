@@ -1379,8 +1379,8 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
         const int N = cfg_.num_layers;
         if (!prefetch_) {
             prefetch_ = std::make_shared<BlockPrefetcher>(device_, dtype_);
-            if (stream_host_) prefetch_->configure_host(stream_host_.get(), /*mapper=*/{});
-            else              prefetch_->configure(stream_path_, /*mapper=*/{});
+            TORCH_CHECK(stream_host_, "h3-dit: missing prepared streaming source");
+            prefetch_->configure_host(stream_host_.get(), /*mapper=*/{});
             // SIZE THE LOOKAHEAD FROM A REAL BLOCK, once per pipeline. Load
             // block 0 synchronously and ask it how big it is: vram_bytes()
             // measures the DEVICE tensors actually loaded, so a packed
@@ -1545,19 +1545,14 @@ MinimaxH3DiTImpl::~MinimaxH3DiTImpl() = default;
 // exactly as the bulk loader does, so a streamed block is byte-identical to a
 // resident one in either format.
 void MinimaxH3DiTImpl::load_block(int i) {
-    if (!stream_host_ && stream_path_.empty()) return;
+    TORCH_CHECK(stream_host_, "h3-dit: streamed execution requires a prepared host master");
     torch::NoGradGuard ng;
     // A streamed block is still WEIGHTS. Its bytes outlive the allocation that
     // made them -- the block is read by every step until it is freed again --
     // so inheriting the enclosing stage's Transient lifetime would put them in
     // a lane band that resets at the stage boundary.
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
-    // MASTER FIRST. Without one, open the file for THIS block and drop it at
-    // the end of this function -- the fallback re-reads the file every block
-    // and that cost is why a master always exists.
-    std::shared_ptr<SafetensorsFile> fallback;
-    if (!stream_host_) fallback = SafetensorsFile::open(stream_path_);
-    const WeightSource f{stream_host_.get(), fallback.get()};
+    const WeightSource f{*stream_host_};
     const std::string p = "blocks." + std::to_string(i) + ".";
     auto& b = blocks_[static_cast<std::size_t>(i)];
 

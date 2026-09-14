@@ -285,12 +285,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             return modes(plan, stage, *prepared, ModelSubkind::H3Dit, dtype, blocks,
                 config.prefetch_depth, runtime_tuning().stream_always("h3_dit"));
         }
-        if (stage.op_tag() == "h3_encode_video") {
-            plan.external_bytes = video_encoder_surface_bytes(geometry.width, geometry.height, card.cuda_index());
-            // The opaque codec session must receive its own measured/queryable
-            // allocation declaration before this leaf can be admitted.
-            return std::vector<StageResourcePlan>{std::move(plan)};
-        }
+        if (stage.op_tag() == "h3_encode_video")
+            return std::vector<StageResourcePlan>{video_encoder_resource_plan(inputs, card.cuda_index())};
         throw std::logic_error("unknown H3 stage resource declaration: " + stage.op_tag());
     });
 }

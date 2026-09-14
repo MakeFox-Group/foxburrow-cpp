@@ -473,8 +473,8 @@ AnimaDiT& AnimaPipeline::load_dit(
             if (!weights) throw std::logic_error("Anima DiT lost its prepared master");
             ShapeModuleConstructionScope shape;
             model = AnimaDiT();
-            const auto loaded = weights->load_into(*model, dev, dtype);
-            if (!loaded.missing.empty()) throw std::logic_error("Anima DiT prepared master is incomplete");
+            const auto loaded = restore_module_from_host(*model, *weights, dev, dtype);
+            if (!loaded.missing.empty() || !loaded.shape_mismatches.empty()) throw std::logic_error("Anima DiT prepared master is incomplete");
         }, "anima", nullptr, {}, {}, 0,
         [owner = std::weak_ptr<PreparedAnimaWeights>(prepared)](torch::Device, c10::ScalarType) {
             const auto current = owner.lock();
@@ -526,8 +526,8 @@ QwenImageVAE& AnimaPipeline::load_vae() {
             if (!weights) throw std::logic_error("Anima VAE has no prepared host master");
             ShapeModuleConstructionScope shape;
             model = QwenImageVAE();
-            const auto loaded = weights->load_into(*model, dev, dtype);
-            if (!loaded.missing.empty()) throw std::logic_error("Anima VAE prepared master is incomplete");
+            const auto loaded = restore_module_from_host(*model, *weights, dev, dtype);
+            if (!loaded.missing.empty() || !loaded.shape_mismatches.empty()) throw std::logic_error("Anima VAE prepared master is incomplete");
         }, "anima", nullptr, {}, {}, 0,
         [source](torch::Device, c10::ScalarType dtype) {
             const auto file = source.read();

@@ -739,7 +739,9 @@ public:
         const auto context = SdxlBaseContextRegistry::instance().get(job->attempt_id());
         if (!prepared || !context || !context->encoded.valid()) return {};
         const auto key = card.uuid() + ":" + request.prepared_sdxl->commitment()
-            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
+            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
+            + ":" + std::to_string(at::globalContext().deterministicCuDNN())
+            + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
         return cached_resource_plans(key, [&] {
             return sdxl_denoise_resource_plans(*prepared, context->encoded, request,
                 card, hires_, width_, height_, inputs, dispatcher_for_generate()->clip_tokenizer());

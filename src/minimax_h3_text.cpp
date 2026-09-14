@@ -574,7 +574,7 @@ void MinimaxH3TextEncoderImpl::load_llm_streaming(const WeightSource& f,
         if (!t.defined() || t.numel() == 0) continue;
         if (kv.key().rfind("layers.", 0) != 0) continue;   // only the streamed span
         t.set_data(at::empty(t.sizes(),
-                             at::TensorOptions().device(torch::kCPU)
+                             at::TensorOptions().device(torch::kMeta)
                                                 .dtype(t.scalar_type())));
     }
 

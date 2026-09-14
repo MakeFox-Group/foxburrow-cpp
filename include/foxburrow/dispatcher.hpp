@@ -473,10 +473,6 @@ private:
         std::string health_reason;
         std::chrono::steady_clock::time_point health_quarantined_at{};
 
-        // Taggers eager-loaded at startup. Used by Tag capacity gating
-        // (a "tags"-capable card with no pinned tagger is dark).
-        std::set<std::string> tagger_models_loaded;
-
         // Worker::busy and Worker::async_busy lived here for the legacy
         // generate_direct path. They've been removed — the live busy
         // state is Gpu::busy_status() (set by GpuRunner around each
@@ -533,29 +529,13 @@ private:
     std::function<void()> status_dirty_hook_;
 
 public:
-    // True iff at least one GPU has a pinned tagger model. Cheap.
+    // Available sources and current GPU policy determine tag capability.
     bool tagging_available() const;
-
-    // True iff at least one GPU has `tagger_name` pinned. Resolution of
-    // an empty tagger_name → "any tagger" requires the caller to use
-    // tagging_available() instead.
     bool tagger_model_available(const std::string& tagger_name) const;
 
-    // Resolve the tagger_name a tag request will actually use. If
-    // requested is empty, returns the first globally-pinned tagger name
-    // (alphabetical for determinism). If requested is non-empty,
-    // returns it verbatim (no fallback). Returns "" if no pinned tagger
-    // exists anywhere — callers should have already gated on
-    // tagging_available().
-    std::string resolve_pinned_tagger(const std::string& requested) const;
-
-    // Pick the GPU on which to run a direct (parallel, off-queue) tagger
-    // forward for `model`. Round-robins across all online, non-quarantined
-    // workers that have the tagger loaded so concurrent tag requests spread
-    // over the tagger GPUs. Returns nullopt if none has it. The tagger runs
-    // on a dedicated pool concurrently with whatever the GpuRunner is doing,
-    // covered by the pinned workspace reservation.
-    std::optional<torch::Device> tagger_device(const std::string& model) const;
+    // Empty requests prefer JTP-3, then the first permitted available source.
+    // Explicit requests never fall back to a different model.
+    std::string resolve_tagger_name(const std::string& requested) const;
 
     // ---- Live capacity, used by /api/v1/status and the WS status_update
     // broadcaster. The bot consumes this to load-balance across burrows;
@@ -563,7 +543,7 @@ public:
     // primitive.
 
     // Per-kind concurrency ceiling given the current worker pool. Tag
-    // counts cards with at least one pinned tagger; upscale/bgremove/
+    // counts lanes permitting an available tagger; upscale/bgremove/
     // caption count cards advertising the corresponding capability;
     // generate/img2img count cards able to host an SDXL or Z-Image
     // pipeline (sdxl or zimage capability). Workers currently `!enabled`
@@ -720,10 +700,6 @@ private:
     // The property that mattered survives and is now structural rather than
     // maintained: the ledger (residency, tokens, budget, allocator fence) is per
     // CARD, never per lane, because one Gpu IS one physical card.
-
-    // Round-robin cursor for tagger_device() — spreads direct (parallel)
-    // tagger forwards across the tagger-loaded GPUs.
-    mutable std::atomic<std::size_t> tagger_rr_{0};
 
     // Resolved-checkpoint cache — keeps the generation hot path OFF the
     // registry lock. Every gen (LoRA or not) otherwise calls

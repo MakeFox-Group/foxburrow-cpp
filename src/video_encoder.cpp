@@ -279,7 +279,7 @@ void nv_check(void* encoder, NVENCSTATUS st, const char* what) {
 // through that returns NV_ENC_ERR_OUT_OF_MEMORY from NvEncOpenEncodeSessionEx,
 // which looks exactly like a VRAM problem and is a great way to waste an
 // afternoon. We keep our own count below the cap so the failure simply cannot
-// happen, and callers queue instead.
+// happen during boot initialization. Runtime jobs borrow retained pool entries.
 class SessionGate {
 public:
     static SessionGate& instance() {
@@ -1269,8 +1269,9 @@ bool VideoEncoderSession::Impl::retire_job() noexcept {
         muxer.reset(); audio_pcm.clear(); finished = true;
         return true;
     } catch (const std::exception& error) {
-        spdlog::error("NVENC retained pool entry failed on cuda:{}: {}", device_index, error.what());
         quarantine();
+        try { spdlog::error("NVENC retained pool entry failed on cuda:{}: {}", device_index, error.what()); }
+        catch (...) {}
         return false;
     } catch (...) {
         quarantine();
@@ -1348,10 +1349,13 @@ void initialize_video_encoder_pool(int device, int max_width, int max_height, in
 StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& inputs, int device) {
     TORCH_CHECK(!inputs.empty() && inputs.front().defined(), "video encoder plan requires decoded frames");
     const auto& frames = inputs.front();
-    TORCH_CHECK(frames.dim() == 4, "video encoder plan expects four-dimensional frames");
+    TORCH_CHECK(frames.dim() == 4 && frames.size(0) > 0 && (frames.size(1) == 3 || frames.size(3) == 3),
+                "video encoder plan expects nonempty NCHW or NHWC RGB frames");
+    (void)dtype_code(frames);
     const auto height = frames.size(3) == 3 ? frames.size(1) : frames.size(2);
     const auto width = frames.size(3) == 3 ? frames.size(2) : frames.size(3);
-    TORCH_CHECK(width > 0 && height > 0 && !(width & 1) && !(height & 1), "video encoder requires positive even geometry");
+    TORCH_CHECK(width > 0 && height > 0 && width <= INT_MAX && height <= INT_MAX && !(width & 1) && !(height & 1),
+                "video encoder requires positive even geometry in the native dimension range");
     TORCH_CHECK(VideoEncoderPool::supports(device, width, height), "video geometry exceeds the initialized NVENC envelope");
     StageResourcePlan plan; plan.representation = "nvenc-h264";
     for (const auto& input : inputs)
@@ -1529,7 +1533,8 @@ void VideoEncoderSession::Impl::encode_one(const void* frame_ptr, int dtype, int
     pic.frameIdx = static_cast<uint32_t>(frame_index);
     pic.inputTimeStamp = static_cast<uint64_t>(frame_index);
     pic.inputDuration = 1;
-    if (frame_index == 0) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
+    if (frame_index == 0)
+        pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
 
     // Publish ownership before calling the driver; nothing after acceptance can
     // fail to record it because of host allocation failure.

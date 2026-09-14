@@ -2331,16 +2331,21 @@ int main(int argc, char** argv) {
     // sealing the physical budget. Each execution lane has an available session;
     // encoding never waits on an unaccounted runtime session creation.
     if (foxburrow::nvenc_available()) {
+        std::vector<std::pair<int, int>> encoder_cards;
         std::size_t encoder_lanes = 0;
-        for (auto* card : foxburrow::Gpus::instance().all()) encoder_lanes += card->lane_indices().size();
-        if (encoder_lanes > static_cast<std::size_t>(ini.defaults.nvenc_max_sessions))
-            throw std::runtime_error("[defaults] nvenc_max_sessions is smaller than the enabled GPU lane count");
         for (auto* card : foxburrow::Gpus::instance().all()) {
-            if (card->lane_indices().empty()) continue;
-            foxburrow::initialize_video_encoder_pool(card->cuda_index(),
-                ini.defaults.nvenc_max_width, ini.defaults.nvenc_max_height,
-                static_cast<int>(card->lane_indices().size()));
+            int count = 0;
+            for (const int lane : card->lane_indices())
+                if (foxburrow::gpu_op_allowed(lane, "h3_encode_video") ||
+                    foxburrow::gpu_op_allowed(lane, "ltx_encode_video")) ++count;
+            if (count) encoder_cards.emplace_back(card->cuda_index(), count);
+            encoder_lanes += count;
         }
+        if (encoder_lanes > static_cast<std::size_t>(ini.defaults.nvenc_max_sessions))
+            throw std::runtime_error("[defaults] nvenc_max_sessions is smaller than the permitted encoding lane count");
+        for (const auto& [device, count] : encoder_cards)
+            foxburrow::initialize_video_encoder_pool(device,
+                ini.defaults.nvenc_max_width, ini.defaults.nvenc_max_height, count);
     }
     // Runner construction waits for every execution thread's library handles
     // and workspace allocations. This is the final boot measurement, before

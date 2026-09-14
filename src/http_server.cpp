@@ -1627,7 +1627,7 @@ void ws_handle_submit(WSSession& session,
     try {
         if (kind_str == "tag") {
             if (image_bytes.empty()) return err("missing_payload", "tag: expected binary attachment");
-            const auto model = dispatcher.resolve_pinned_tagger(get_or<std::string>(q, "model", ""));
+            const auto model = dispatcher.resolve_tagger_name(get_or<std::string>(q, "model", ""));
             job = std::make_shared<foxburrow::TagJob>(
                 id_stem + "-tag",
                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown, foxburrow::ModelSubkind::Tagger, model},
@@ -5324,29 +5324,7 @@ void handle_one_request(
                                     .time_since_epoch().count()),
                                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                                     foxburrow::ModelSubkind::Tagger,
-                                    // Resolve the burrow's actual pinned tagger
-                                    // rather than hardcoding "JTP-3" — the WS
-                                    // path already does, so the same request got
-                                    // two different models depending on the
-                                    // transport it arrived over.
-                                    //
-                                    // On a burrow that pins NONE (this box) this
-                                    // yields "", which is the honest answer to
-                                    // "what is pinned" and falls through to
-                                    // run_tag's on-disk resolver — the single
-                                    // resolution both transports ultimately
-                                    // want. That resolver now LOGS its choice,
-                                    // because the shipped taggers use different
-                                    // score conventions and a silent default is
-                                    // a silent change in the returned tag set.
-                                    //
-                                    // Deliberately NOT mirroring WS's
-                                    // availability gates: tagger_models_loaded
-                                    // holds only pinned/preload names, so gating
-                                    // here would reject the lazy load-from-disk
-                                    // that REST tagging relies on today.
-                                    get_or<std::string>(
-                                        q, "model", dispatcher.resolve_pinned_tagger(""))},
+                                    dispatcher.resolve_tagger_name(get_or<std::string>(q, "model", ""))},
                                 std::move(body_bytes),
                                 get_or<float>(q, "threshold", 0.2f),
                                 std::max(1, get_or<int>(q, "top_k", 250)));

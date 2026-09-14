@@ -134,7 +134,8 @@ __global__ void rgb_to_nv12_kernel(const T* __restrict__ src,
 
     // NV12: full-height luma plane at `pitch` stride, then a half-height plane of
     // interleaved Cb,Cr pairs at the SAME pitch. NVENC derives the chroma plane
-    // offset as pitch*height, so the allocation must be pitch*(height*3/2).
+    // offset from the registered surface height. That retained allocation can
+    // be larger than this job's active image after encoder reconfiguration.
     std::uint8_t* uv_plane = nv12 + pitch * static_cast<std::size_t>(surface_height);
     std::uint8_t* uv = uv_plane + static_cast<std::size_t>(qy) * pitch + static_cast<std::size_t>(qx) * 2u;
     uv[0] = clamp_u8(bt709_cb(ar, ag, ab), 16.0f, 240.0f);

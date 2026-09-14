@@ -2,7 +2,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 
 [ ] means unfinished or not yet proven. Mark [x] only when the stated work is complete, with supporting evidence recorded in docs/VRAM_REDESIGN.md.
 
-Current status: core restoration paths implemented; accumulated build and integration fixes in progress. Two compile attempts exposed errors, with the third running. No new workload has run. Last completed workload: 60/278 passed; 218 failed. Burrow stopped; automatic restarts disabled.
+Current status: core restoration paths implemented; accumulated build and integration fixes in progress. The fourth full compile pass found only three tagger signed-comparison errors; fixes are in the fifth incremental build. No new workload has run. Last completed workload: 60/278 passed; 218 failed. Burrow stopped; automatic restarts disabled.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
 

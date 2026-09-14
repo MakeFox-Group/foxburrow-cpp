@@ -33,8 +33,6 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device, const Prep
     if (!StageResourcePlanScope::current())
         throw std::logic_error("tagging requires a committed stage resource plan");
     const auto& mname = params.tagger_name;
-    if (!global_tagger_cache().is_pinned(mname, device))
-        throw std::runtime_error("tagger is not permitted on the selected device: " + mname);
     const auto tagger = global_tagger_cache().get(mname, device);
     const auto probs = tagger->forward_prepared(input, device);
     if (!probs.isfinite().all().item<bool>())

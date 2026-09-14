@@ -1212,59 +1212,12 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     if (!metadata_unet) {
         vram_hold = mgr.ensure_vram_for_stage(0, {ComponentKind::UNet});
         (void)mgr.get_unet();
-        // PIN THE UNet NOW IT EXISTS.
-        //
-        // ensure_vram_for_stage above pins what is ALREADY resident, and on a
-        // cold load the UNet is not: it is loaded by the get_unet() on the line
-        // above. So the pin was never taken, and the weights a 20-second denoise
-        // is reading stayed EVICTABLE for its whole duration -- any concurrent
-        // load of another checkpoint could refill the slot underneath it.
-        //
-        // Measured directly: sampling /vram/map 50 times across a 20-step 1024x1024
-        // denoise, the only pinned slot on either card was the VAE. No UNet slot
-        // was ever pinned. Torn weights read as a NaN LATENT, which is what the
-        // decode tripwire has been catching -- and the fp8 UNet is the one that
-        // showed it, because its smaller slot lets more checkpoints stay resident
-        // and so makes a concurrent refill far more likely.
-        //
-        // adopt() is the same mechanism the LoRA pin uses, and TenancyPins
-        // releases it with the rest of the stage's holds.
-        //
-        // AND CHECK THAT IT LANDED. adopt() on a token whose row was retired or
-        // refilled in the gap pins NOTHING and says so to no one, which is the
-        // hole TenancyPins::holds() documents ("no pin landed = no snapshot").
-        // A kNoTenant token was equally silent: the `if` simply fell through and
-        // the denoise ran on an unpinned slot for its whole duration.
-        //
-        // Both cases are the same failure -- twenty seconds of forwards reading
-        // weights any concurrent load may reclaim -- and neither left a trace,
-        // so "the UNet slot was never pinned" stayed a hypothesis for as long as
-        // it did precisely because nothing here ever complained.
-        //
-        // Logged, not thrown. This has never been observed at a failure (the one
-        // report that looked like it was reading uninitialised pre-state), so I
-        // do not yet know whether it fires at all, and turning an unknown into a
-        // job failure is how a diagnostic becomes an outage. If it does fire the
-        // line names the model and the card, and THEN it can be made fatal.
-        {
-            const auto tu = mgr.token_unet();
-            if (tu == kNoTenant) {
-                spdlog::error("[unet-pin] {} '{}': token_unet() is kNoTenant right after "
-                              "get_unet() — nothing to pin, so this denoise runs on an "
-                              "EVICTABLE UNet slot for its whole duration.",
-                              mgr.device().str(), mgr.label());
-            } else {
-                vram_hold.adopt(mgr.device().index(), tu);
-                if (!vram_hold.holds(tu))
-                    spdlog::error("[unet-pin] {} '{}': adopt(token {}) DID NOT LAND — the "
-                                  "row was retired or refilled in the gap. This denoise "
-                                  "runs on an EVICTABLE UNet slot; a peer load can refill "
-                                  "it mid-forward and the weight scan would call the "
-                                  "result clean.",
-                                  mgr.device().str(), mgr.label(),
-                                  static_cast<unsigned long long>(tu));
-            }
-        }
+        const auto token = mgr.token_unet();
+        if (token == kNoTenant)
+            throw std::logic_error("SDXL UNet load published no residency token");
+        vram_hold.adopt(mgr.device().index(), token);
+        if (!vram_hold.holds(token))
+            throw std::runtime_error("SDXL UNet residency retired before execution pin");
         // NOW the copy exists, so the guard has something to guard. Held for the rest
         // of the function: at-output factors sit in the weights until replaced, so
         // releasing after the apply would let another lane rewrite them mid-sample.
@@ -1359,7 +1312,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     };
 
     auto denoise = [&](const torch::Tensor& x_in, double sigma) -> torch::Tensor {
-        report_step(progress_step, progress_total);
+        if (!metadata_unet) report_step(progress_step, progress_total);
         ++progress_step;
         // Forge CFGDenoiser pre-model re-injection (sd_samplers_cfg_denoiser.py:178-181,
         // UNCONDITIONAL in this Forge fork): noise the CLEAN init to the current sigma

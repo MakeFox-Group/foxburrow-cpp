@@ -167,3 +167,35 @@ aggregate capacity/progress strategy. Same-source strict admission alone does
 not close checklist 05/06/07. The unused captioning/VLM work was stopped under
 the owner's explicit scope correction; completed source edits remain preserved.
 No build or workload validation has run for these changes.
+
+
+Sixth source tranche (2026-09-14, accumulated build integration):
+
+- Immutable CPU LoRA factors now share target descriptors, actual reconstructed
+  factor layouts and the same metadata allocation trace as physical preparation.
+  GPU consumers attach prepared factors directly; SDXL uses one funded CPU bake
+  path before producing the immutable selected FP8 representation.
+- H3 text/image/noise/sigma metadata is prepared before GPU work. H3 resource
+  declarations execute the actual model and sampler over metadata tensors with
+  native attention/convolution/quantization workspace hooks. Resident and staged
+  block layouts derive from actual loaded mixed-precision tensors; the final
+  encode leaf uses the shared persistent video encoder plan.
+- H3 GPU construction creates only module shapes, then loads actual prepared
+  representations. Streamed text placeholders no longer allocate a full CPU
+  decoder. Cached DiT loaders retain model-specific sources rather than complete
+  job pixels, noise and prompt inputs.
+- Tagger default resolution and capability advertisement now use available
+  source inventory plus current GPU operation/model policy. JTP-3 remains the
+  unnamed default when permitted. Tags use the ordinary admitted stage queue;
+  pinning controls retention only. The obsolete off-queue placement, startup
+  private-pool warmup and loaded-only capability gates are removed.
+- Accumulated compilation is in progress under the main process. Build4 exposed
+  a signed lane-index comparison in the new tag policy helpers, corrected in
+  source. No independent workload was launched for this tranche.
+
+Remaining H3 concerns require actual workload evidence and subsequent coherent
+fixes: optional VDN native metadata coverage, exact temporary load transforms,
+source/factor host aggregate admission, and stage-local replacement of the
+adaLN row-map thread cache. Existing model source funding does not yet account
+for every auxiliary CPU pixel/noise/token allocation. Production readiness is
+not established by the resource declarations or compilation alone.

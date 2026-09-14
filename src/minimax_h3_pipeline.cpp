@@ -3,6 +3,7 @@
 
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/component_model.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/gpus.hpp"
@@ -61,10 +62,11 @@ ComponentStore<MinimaxH3AudioVAE>& h3_avae_cache() {
 std::shared_ptr<const Qwen3Tokenizer> h3_tokenizer() {
     static std::mutex mutex;
     static std::filesystem::path cached_path;
-    static FileVersion cached_version;
+    static std::optional<FileVersion> cached_version;
     static std::shared_ptr<const Qwen3Tokenizer> cached;
     const auto path = h3_tokenizer_path();
     const auto version = FileVersion::read(path);
+    if (!version) throw std::runtime_error("H3 tokenizer file is unavailable: " + path.string());
     std::lock_guard lock(mutex);
     if (cached && cached_path == path && cached_version == version) return cached;
     auto tokenizer = std::make_shared<Qwen3Tokenizer>(Qwen3Tokenizer::load(path));
@@ -565,7 +567,7 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
                 std::shared_ptr<SafetensorsFile> tf;
                 if (!host_w) tf = ts.read();
                 const WeightSource src = host_w ? WeightSource(*host_w) : WeightSource(*tf);
-                m = MinimaxH3TextEncoder(MinimaxH3TextEncoderImpl::config_from_file(src));
+                { ShapeModuleConstructionScope shape; m = MinimaxH3TextEncoder(MinimaxH3TextEncoderImpl::config_from_file(src)); }
                 m->load(src, ts.path(), dev, dt, stream_te, te_depth, host_w);
             },
             /*family=*/"h3", /*min_bytes=*/nullptr,
@@ -677,30 +679,31 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                                                plan->streamed, plan->prefetch_depth);
     if (dit_ && dit_payload_ != payload) release_dit();
     if (!dit_) {
-        const auto prepared = req.prepared_host;
+        const auto sources = req.prepared_host->bundle;
+        const auto loras = req.prepared_host->loras;
         const bool streamed = plan->streamed;
         const int depth = plan->prefetch_depth;
         auto loaded = h3_dit_cache().get(payload, device_, dtype_, "h3_dit", "H3-DiT", 0.5,
-            ds.path(), [ds, prepared, streamed, depth](MinimaxH3DiT& model, torch::Device device,
+            ds.path(), [ds, sources, loras, streamed, depth](MinimaxH3DiT& model, torch::Device device,
                 c10::ScalarType dtype, const std::shared_ptr<const Weights>& host) {
                 if (!host) throw std::logic_error("H3 DiT has no prepared host master");
                 const WeightSource source(*host);
                 auto config = MinimaxH3DiTImpl::config_from_file(source);
                 config.stream_blocks = streamed; config.prefetch_depth = depth;
-                model = MinimaxH3DiT(config);
+                { ShapeModuleConstructionScope shape; model = MinimaxH3DiT(config); }
                 model->set_stream_host(host);
                 model->load(source, ds.path(), device, dtype);
                 if (runtime_tuning().h3_vdn)
-                    load_h3_vdn(*model, prepared->bundle.h3_vdn_branch,
-                        prepared->bundle.h3_vdn_adapter, device, dtype);
+                    load_h3_vdn(*model, sources.h3_vdn_branch,
+                        sources.h3_vdn_adapter, device, dtype);
                 torch::Tensor grid;
-                if (!prepared->loras.empty() && prepared->bundle.h3_adaln_curve_grid) {
-                    const auto file = prepared->bundle.h3_adaln_curve_grid.read();
+                if (!loras.empty() && sources.h3_adaln_curve_grid) {
+                    const auto file = sources.h3_adaln_curve_grid.read();
                     const auto keys = file->keys();
                     if (keys.size() != 1) throw std::logic_error("H3 adaLN grid must contain one tensor");
                     grid = file->materialize_ready(keys.front(), torch::kFloat32).to(device);
                 }
-                for (const auto& [weights, scale] : prepared->loras)
+                for (const auto& [weights, scale] : loras)
                     model->apply_lora(WeightSource(*weights), scale, device, dtype, grid);
             }, "h3", nullptr, {}, {},
             streamed ? ds->sum_bytes_with_prefix("blocks.") : 0,
@@ -766,7 +769,7 @@ MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
                 std::shared_ptr<SafetensorsFile> vf;
                 if (!host_w) vf = vs.read();
                 const WeightSource src = host_w ? WeightSource(*host_w) : WeightSource(*vf);
-                m = MinimaxH3VideoVAE(MinimaxH3VideoVAEImpl::config_from_file(src));
+                { ShapeModuleConstructionScope shape; m = MinimaxH3VideoVAE(MinimaxH3VideoVAEImpl::config_from_file(src)); }
                 // FP16, the file's own precision. fp32 was measured and produced a
                 // BIT-IDENTICAL frame (blockiness 2.047 either way), so the extra
                 // 5.2 GiB buys nothing; the official stack likewise only forces
@@ -856,7 +859,7 @@ MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
                 std::shared_ptr<SafetensorsFile> af;
                 if (!host_w) af = as.read();
                 const WeightSource src = host_w ? WeightSource(*host_w) : WeightSource(*af);
-                m = MinimaxH3AudioVAE(MinimaxH3AudioVAEImpl::config_from_file(src));
+                { ShapeModuleConstructionScope shape; m = MinimaxH3AudioVAE(MinimaxH3AudioVAEImpl::config_from_file(src)); }
                 // fp32 on disk and cheap; the vocoder's alias-free filters are
                 // numerically delicate enough that bf16 is a false economy here.
                 m->load(src, dev, torch::kFloat32);

@@ -1027,3 +1027,14 @@ The driver now preserves actual result artifacts and checks tagger label/score
 structure, model identity, finite confidence, sorting and threshold/top-k.
 The local 5090 tagging ban was removed for this owner-requested validation;
 the 5080's explicit tagging ban remains.
+
+## Final compile integration checkpoint, 2026-09-14
+
+The fourth full compile pass completed all family and native encoder sources.
+Its only remaining errors were three signed lane-index comparisons in the
+new tagger policy queries, now fixed. The fifth incremental build is running
+in logs/redesign-build-5.log. Startup auxiliary warming now prepares host
+masters rather than invoking GPU loading without a stage plan. Tagger cold
+inventory is advertised independently of pinned GPU residency. Both local GPUs
+are clear after the owner stopped unrelated processes; local automatic restart
+remains disabled. No new successful build or workload is yet established.

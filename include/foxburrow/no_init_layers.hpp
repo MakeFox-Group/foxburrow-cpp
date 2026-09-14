@@ -500,7 +500,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 }
                 at::maximum_out(acc, acc, calib_observable_(q.x_scale));
             }
-            if (calib_seen_.fetch_add(1) + 1 >= act_calib_forwards_) {
+            if (!q.x_scale.is_meta() && calib_seen_.fetch_add(1) + 1 >= act_calib_forwards_) {
                 freeze_act_scale_from_device_();
                 if (load_act_scale_() > 0.0f) {
                     // ONE winner (round-6): two lanes crossing the shared
@@ -617,7 +617,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // The order a layer is REACHED is what matters, not its name, so each
         // records the running per-lane counter and the lowest wins on device.
         auto& tr = foxburrow::fp8::nan_trace();
-        if (tr.armed.load(std::memory_order_relaxed)) {
+        if (!q.x_fp8.is_meta() && tr.armed.load(std::memory_order_relaxed)) {
             const int idx = tr.layers_seen.fetch_add(1, std::memory_order_relaxed);
             tr.note_order(idx, static_cast<const void*>(this));
             // INPUT as well as output. At execution #0 there is no earlier
@@ -750,7 +750,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // single forward would have calibrated off one denoising step (and only the
             // cond half of it), where the old behaviour observed a whole generation.
             // kCalibForwards is sized to cover a normal schedule's steps x {cond,uncond}.
-            if (calib_seen_.fetch_add(1) + 1 >= act_calib_forwards_) {
+            if (!x.is_meta() && calib_seen_.fetch_add(1) + 1 >= act_calib_forwards_) {
                 // MOVE THE OBSERVED MAX TO THE HOST *BEFORE* LEAVING CALIBRATION.
                 //
                 // Getting this wrong shipped noise. The steady-state branch reads
@@ -936,12 +936,20 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         if (!fp8_gemm_ || !weight_fp8.defined() || weight_fp8.numel() == 0) return;
         torch::NoGradGuard ng;
         const auto dev = weight_fp8.device();
-        auto w = weight_fp8.to(torch::kFloat32);                       // (N,K)
-        const auto scale = weight_scale.reshape({1}).to(torch::kFloat32);
-        w.mul_(scale.is_meta() ? 1.0f : scale.item<float>());
-        if (weight_scale_res.defined() && weight_scale_res.numel() > 0)
-            w.mul_(weight_scale_res.to(torch::kFloat32).reshape({-1, 1}));   // per-channel
-        weight.set_data(w.to(dt).contiguous());
+        torch::Tensor dense;
+        {
+            fb::LifetimeScope final_storage(fb::Lifetime::Weights);
+            dense = torch::empty(weight_fp8.sizes(), weight_fp8.options().dtype(dt));
+        }
+        {
+            fb::LifetimeScope conversion(fb::Lifetime::Workspace);
+            auto w = weight_fp8.to(torch::kFloat32);
+            w.mul_(weight_scale.reshape({1}).to(torch::kFloat32));
+            if (weight_scale_res.defined() && weight_scale_res.numel() > 0)
+                w.mul_(weight_scale_res.to(torch::kFloat32).reshape({-1, 1}));
+            dense.copy_(w);
+        }
+        weight.set_data(dense);
         // Drop the fp8 copies: nothing reads them again and they are half a weight each.
         //
         // set_data, NOT assignment. These are REGISTERED BUFFERS: the module's buffer map
@@ -1591,7 +1599,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         if (l >= fb::kMaxLanes) l = fb::kMaxLanes - 1;
         const auto& t = act_scale_dev_lane_[l];
         if (!t.defined()) return 0.0f;
-        const float v = t.max().item<float>();
+        const float v = t.item<float>();
         return std::isfinite(v) ? v : 0.0f;
     }
     // A calibration OBSERVATION must be a measurement, not a synthetic. The

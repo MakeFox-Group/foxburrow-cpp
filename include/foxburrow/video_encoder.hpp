@@ -25,6 +25,8 @@ namespace foxburrow {
 
 struct VideoEncoderPool;
 
+// Initializes and primes retained codec/input/output resources before boot
+// capacity is sealed. Runtime sessions borrow these entries without reopening.
 void initialize_video_encoder_pool(int device, int max_width, int max_height, int count);
 StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& inputs, int device);
 
@@ -38,7 +40,8 @@ struct VideoEncodeParams {
 
 // Physical input-surface storage for this geometry, using the same pitch,
 // ring count and allocation granularity as the encoder. Excludes codec-owned
-// internal allocations, which need a separate library resource plan.
+// internal allocations. Persistent pool initialization owns this storage;
+// codec-owned storage is retained within the final measured boot overhead.
 std::size_t video_encoder_surface_bytes(int width, int height, int device);
 
 // Encode a CUDA frame tensor to a complete, faststart (moov-before-mdat) MP4.
@@ -62,7 +65,7 @@ std::vector<std::uint8_t> encode_video_h264_with_audio(const torch::Tensor& fram
                                                        int sample_rate,
                                                        const VideoEncodeParams& p);
 
-// Streaming variant of the above: open one NVENC session, push frames into it as
+// Streaming variant of the above: borrow one initialized session, push frames into it as
 // they are produced, and get the finished MP4 back at the end.
 //
 // This exists so that callers do not have to materialise the whole [T,3,H,W] clip
@@ -83,16 +86,14 @@ std::vector<std::uint8_t> encode_video_h264_with_audio(const torch::Tensor& fram
 //   • The total frame count is never needed in advance; timing and the chunk-offset
 //     tables are built incrementally and finalised in finish().
 //   • Not thread-safe. One session belongs to one producer thread.
-//   • The session holds an NVENC session slot (see the process-wide gate in the
-//     .cpp) for its whole lifetime — construct it as late and destroy it as early
-//     as the pipeline allows.
+//   • The session borrows one pool entry until finish() proves completion.
+//     Unfinished or failed submissions retain that entry through retirement.
 //   • submit()/finish() throw std::runtime_error on failure. The destructor never
 //     throws; if it has to clean up an unfinished session it logs and swallows.
 class VideoEncoderSession {
 public:
-    // Opens the NVENC session immediately (so failures surface early, not after the
-    // first expensive chunk has been computed). `device_index` is the CUDA device
-    // the frames will live on; every submitted tensor must be on it.
+    // Borrows and reconfigures a boot-initialized native session. The requested
+    // geometry must fit its INI envelope; submitted tensors stay on this device.
     VideoEncoderSession(const VideoEncodeParams& p, int device_index);
     ~VideoEncoderSession();
 
@@ -138,8 +139,8 @@ private:
 // animated PNG / CPU encoder) when this returns false rather than catching the
 // exception from encode_video_h264().
 bool nvenc_available();
-// Open NVENC sessions right now (the session gate's live count). The
-// count includes sessions retained for deferred cleanup or failed completion.
+// Native sessions retained by the initialized pools, including quarantined
+// resources after failed completion. Idle entries still own their native state.
 std::size_t nvenc_sessions_in_use();
 
 }  // namespace foxburrow

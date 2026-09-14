@@ -272,33 +272,10 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // WorkQueue, SchedulerDriver and GpuRunner execute every job as a DAG.
 
     // Eager-load of the pinned/preload aux models is NOT done here any more:
-    // the ctor runs BEFORE the arena carve, so everything a pinned tagger
-    // allocated landed in STOCK and stayed there for the process lifetime.
-    // main calls warm_pinned_models() after the carve so the tagger lands in
-    // the weights/pool bands instead.
-
-    // Legacy central tagger dispatch thread retired — TagJob::run
-    // calls foxburrow::run_tag directly on the GpuRunner thread.
+    // Retention policy is installed after physical GPU startup.
 }
 
-// See the ctor note: runs post-carve from main, before the HTTP/WS servers
-// accept work. The body is the ctor's old eager-load block, unchanged except
-// the tagger load now runs under an explicit Weights lifetime + tenant scope.
 void Dispatcher::warm_pinned_models() {
-    // Eager-load pinned + preload models on each worker. A name is routed
-    // to whichever cache claims it (upscaler / tagger / bgremover) — the
-    // operator names the model and the dispatcher picks the cache. The two
-    // lists differ only in eviction policy: pinned was pin_model()'d in the
-    // ctor so the LRU treats it as never-evict; preload is evictable when
-    // VRAM gets tight. Both share the same load path here.
-    //
-    // Taggers run a tiny warmup forward to allocate cuDNN/SDPA workspaces
-    // before any real request lands (otherwise a workspace alloc can race
-    // with an in-flight SDXL step and OOM the card). Upscalers and
-    // bgremovers skip warmup — first forward is cheap on libtorch.
-    //
-    // Failures are best-effort: the dispatcher logs and continues so a
-    // single bad model doesn't keep the daemon from booting.
     for (auto& w : workers_) {
         std::set<std::string> upscalers_avail;
         std::set<std::string> taggers_avail;
@@ -311,147 +288,20 @@ void Dispatcher::warm_pinned_models() {
         for (const auto& m : w->gpu.pinned_models)  to_load.emplace_back(m, "pinned");
         for (const auto& m : w->gpu.preload_models) to_load.emplace_back(m, "preload");
 
-        // TAGGERS ARE PIN-OR-NOTHING — and this is a TAGGER-ONLY exception,
-        // the single model class allowed to sit outside the everything-is-
-        // evictable convention (owner policy, 2026-08-16). Do not extend this
-        // shape to any other family. The tag path is a SIDE thread (WS asio
-        // pool) running parallel to the workqueue, so its model must be
-        // resident with workspace reserved BEFORE real work lands and must
-        // never be evicted out from under an in-flight forward — which is
-        // exactly what `pinned` means: a card with the tagger pinned can
-        // ALWAYS tag, no matter what else it is running. A tagger listed
-        // under `preload` (evictable) is therefore an operator error: it is
-        // skipped with a warning rather than half-served. run_tag refuses any
-        // tagger that is not pinned on the serving card, so a card with no
-        // pinned tagger serves no tags, full stop — and advertises
-        // tag_slots=0 honestly.
-        for (const auto& [m, mode] : to_load)
-            if (taggers_avail.count(m) && mode != "pinned")
-                spdlog::warn("dispatcher: tagger '{}' listed as {} on {} — "
-                             "taggers serve only where PINNED; ignoring the "
-                             "listing (move it to `pinned` in the GPU section)",
-                             m, mode, w->device.str());
-
         for (const auto& [m, mode] : to_load) {
             if (taggers_avail.count(m)) {
-                if (mode != std::string("pinned"))
-                    continue;   // pin-or-nothing — warned above
-                spdlog::info("dispatcher: eager-loading tagger '{}' on {} ({})",
-                             m, w->device.str(), mode);
-                try {
-                    {
-                        c10::cuda::CUDAGuard g(w->device);
-                        // Weights lifetime + tenant name: the model's tensors
-                        // go to the weights band (left edge, fixed block)
-                        // under the tagger's own slot label, instead of riding
-                        // whatever lifetime this thread happens to carry
-                        // (Bootstrap → middle, i.e. permanent mid-arena pins
-                        // wedging the frontiers apart).
-                        auto tagger = [&] {
-                            fb::WeightTenantScope tenant(m);
-                            fb::LifetimeScope weights(fb::Lifetime::Weights);
-                            return global_tagger_cache().get(m, w->device);
-                        }();
-                        at::cuda::getCurrentCUDAStream(w->device.index()).synchronize();
-                        auto dummy = torch::zeros({64, 64, 4},
-                            torch::TensorOptions().dtype(at::kByte).device(torch::kCPU));
-                        // Measure the tagger forward's transient peak HERE, at
-                        // startup on an empty card, and reserve it as pinned
-                        // workspace so generation admission leaves room from the
-                        // very first WS tag request. Without this, the FIRST tag
-                        // on a busy card had no carved-out headroom; run_tag's
-                        // recovery is now drain-only (never evicts a peer's live
-                        // modules — that was a cross-thread UAF), so leaving room
-                        // up front is what keeps the drain-only path from failing.
-                        // JTP-3 pads its sequence to a constant max_seq_len, so
-                        // even a 64×64 dummy exercises the constant transformer
-                        // peak. image_ops.cpp ratchets this further upward later.
-                        namespace cca = c10::cuda::CUDACachingAllocator;
-                        const int didx = w->device.index();
-                        // The forward (tagger_cache.cpp) routes into the device's
-                        // RETAINED private MemPool, whose segments persist for
-                        // process lifetime and are REUSED by every subsequent tag.
-                        // Size the pinned-workspace reservation by the PHYSICAL bytes
-                        // the pool holds resident after the forward frees its
-                        // tensors (cudaMemGetInfo free-delta) — the ground truth that
-                        // is invariant to which caching-allocator stat bucket the
-                        // private pool lands in. We also take the reserved-bytes
-                        // delta and reserve max(of the two) for robustness. This is
-                        // measured here on an EMPTY card (uncontaminated) so the
-                        // figure is the pool's true single-forward peak.
-                        const std::size_t resv_before = cca::getDeviceStats(didx).reserved_bytes[0].current;
-                        cca::resetPeakStats(didx);
-                        std::size_t free_before = 0, total_b = 0;
-                        cudaMemGetInfo(&free_before, &total_b);
-                        (void)tagger->forward_image(dummy, w->device, c10::kHalf);
-                        at::cuda::getCurrentCUDAStream(w->device.index()).synchronize();
-                        const std::size_t resv_after = cca::getDeviceStats(didx).reserved_bytes[0].current;
-                        std::size_t free_after = 0;
-                        cudaMemGetInfo(&free_after, &total_b);
-                        const double MB = 1024.0 * 1024.0;
-                        const std::size_t phys_held = (free_before > free_after) ? (free_before - free_after) : 0;
-                        const std::size_t resv_delta = (resv_after > resv_before) ? (resv_after - resv_before) : 0;
-                        const std::size_t pool_bytes = std::max(phys_held, resv_delta);
-                        // The tagger's retained MemPool no longer needs declaring
-                        // to anyone. It used to be measured here as a delta and
-                        // handed to reserve_storage_workspace so generation
-                        // admission would subtract it -- a measurement that was
-                        // fragile by construction, since it inferred a size from
-                        // two before/after polls taken around a load.
-                        //
-                        // The pool is a region the arena carves, so it is
-                        // already outside the admission figure rather than
-                        // something to notify a separate accountant about.
-                        spdlog::info("dispatcher: tagger '{}' on {} — pinned workspace pool "
-                                     "{:.1f} MiB held resident (reused per tag)",
-                                     m, w->device.str(), pool_bytes / MB);
-                    }
-                    w->tagger_models_loaded.insert(m);
-                    spdlog::info("dispatcher: tagger '{}' ready on {} (warmup done)",
-                                 m, w->device.str());
-                } catch (const std::exception& e) {
-                    spdlog::warn("dispatcher: failed to eager-load tagger '{}' on {}: {} — "
-                                 "this tagger will NOT be available on this GPU",
-                                 m, w->device.str(), e.what());
-                    if (w->device.is_cuda()) (void)cudaGetLastError();
-                }
+                if (mode == "pinned") global_tagger_cache().pin_model(m, w->device);
+                // Device residency is established by admitted tag stages.
                 continue;
             }
-            if (upscalers_avail.count(m)) {
-                spdlog::info("dispatcher: eager-loading upscaler '{}' on {} ({})",
-                             m, w->device.str(), mode);
+            if (upscalers_avail.count(m) || bgrs_avail.count(m)) {
                 try {
-                    {
-                        c10::cuda::CUDAGuard g(w->device);
-                        (void)global_upscaler_cache().get(m, w->device);
-                        at::cuda::getCurrentCUDAStream(w->device.index()).synchronize();
-                    }
-                    spdlog::info("dispatcher: upscaler '{}' ready on {}",
-                                 m, w->device.str());
-                } catch (const std::exception& e) {
-                    spdlog::warn("dispatcher: failed to eager-load upscaler '{}' on {}: {} — "
-                                 "will retry lazily on first /jobs/upscale",
-                                 m, w->device.str(), e.what());
-                    if (w->device.is_cuda()) (void)cudaGetLastError();
-                }
-                continue;
-            }
-            if (bgrs_avail.count(m)) {
-                spdlog::info("dispatcher: eager-loading bgremover '{}' on {} ({})",
-                             m, w->device.str(), mode);
-                try {
-                    {
-                        c10::cuda::CUDAGuard g(w->device);
-                        (void)global_bgremover_cache().get(m, w->device);
-                        at::cuda::getCurrentCUDAStream(w->device.index()).synchronize();
-                    }
-                    spdlog::info("dispatcher: bgremover '{}' ready on {}",
-                                 m, w->device.str());
-                } catch (const std::exception& e) {
-                    spdlog::warn("dispatcher: failed to eager-load bgremover '{}' on {}: {} — "
-                                 "will retry lazily on first /jobs/bgremove",
-                                 m, w->device.str(), e.what());
-                    if (w->device.is_cuda()) (void)cudaGetLastError();
+                    if (upscalers_avail.count(m)) (void)global_upscaler_cache().prepare(m);
+                    else (void)global_bgremover_cache().prepare(m);
+                    spdlog::info("dispatcher: prepared {} auxiliary source '{}'", mode, m);
+                } catch (const std::exception& error) {
+                    spdlog::warn("dispatcher: auxiliary source '{}' preparation failed: {}; stage preparation will retry",
+                                 m, error.what());
                 }
                 continue;
             }
@@ -2538,70 +2388,44 @@ torch::Device Dispatcher::worker_device(int worker_index) const {
 // at Worker construction) will attempt a clean teardown + probe to
 
 
-// ---------------------------------------------------------------------------
-// Tagger fast-path: per-worker executor + central FIFO dispatch.
-// ---------------------------------------------------------------------------
-
 namespace {
-
-// True iff `model` is in this worker's eagerly-loaded tagger set.
-template <typename W>
-bool worker_has_tagger(const W* w, const std::string& model) {
-    return w->tagger_models_loaded.count(model) > 0;
+bool gpu_has_available_tagger(const GpuConfig& gpu, const std::vector<std::string>& names) {
+    if (!gpu_allows_op(gpu, "tag")) return false;
+    return std::any_of(names.begin(), names.end(), [&](const auto& name) {
+        return gpu_allows_model(gpu, name);
+    });
 }
-
-// (audit: dead `main_lane_busyness` template removed — zero call sites, and it referenced the
-// long-removed Worker::async_busy / Worker::busy fields. It compiled only because it was never
-// instantiated; a latent compile landmine + misleading. Live busyness is read via
-// Gpus::instance().lane(idx).busy_status()/pending_work() at the actual scoring sites.)
-
 }  // namespace
 
 bool Dispatcher::tagger_model_available(const std::string& model) const {
     if (model.empty()) return tagging_available();
+    const auto names = global_tagger_cache().available_names();
+    if (std::find(names.begin(), names.end(), model) == names.end()) return false;
     for (const auto& w : workers_) {
-        if (worker_has_tagger(w.get(), model)) return true;
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
+        if (w->index >= 0 && static_cast<std::size_t>(w->index) < Gpus::instance().lane_count() &&
+            Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online) continue;
+        std::shared_lock lock(w->gpu_mu);
+        if (gpu_allows_op(w->gpu, "tag") && gpu_allows_model(w->gpu, model)) return true;
     }
     return false;
 }
 
 bool Dispatcher::tagging_available() const {
+    const auto names = global_tagger_cache().available_names();
     for (const auto& w : workers_) {
-        if (!w->tagger_models_loaded.empty()) return true;
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
+        if (w->index >= 0 && static_cast<std::size_t>(w->index) < Gpus::instance().lane_count() &&
+            Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online) continue;
+        std::shared_lock lock(w->gpu_mu);
+        if (gpu_has_available_tagger(w->gpu, names)) return true;
     }
     return false;
 }
 
-std::optional<torch::Device> Dispatcher::tagger_device(const std::string& model) const {
-    std::vector<torch::Device> devs;
-    for (const auto& w : workers_) {
-        if (w->warming_up.load(std::memory_order_relaxed)) continue;
-        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
-        if (worker_has_tagger(w.get(), model)) devs.push_back(w->device);
-    }
-    if (devs.empty()) return std::nullopt;
-    const std::size_t i =
-        tagger_rr_.fetch_add(1, std::memory_order_relaxed) % devs.size();
-    return devs[i];
-}
-
 std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
-    // Count workers that can IMMEDIATELY accept a `kind` job. For
-    // main-lane work (generate / img2img / upscale / bgremove / caption)
-    // the contract is strict: the worker's runner must be fully idle
-    // (Gpu::Busy::Ready AND pending_work==0) or the HTTP hard-reject
-    // fires and the bot's BurrowFreeSlots accounting stays honest.
-    //
-    // `tag` is a PURE CAPABILITY gate — tagger forwards do NOT go through
-    // the SchedulerDriver / GpuRunner queue. They run on a blocking HTTP
-    // endpoint that calls the tagger directly, in parallel with whatever
-    // the runner is doing on that GPU. The carved-out `pinned_workspace_
-    // bytes` reservation (set at eager-load via
-    // GpuLedger::reserve_storage_workspace) guarantees space for the
-    // forward without competing with the generate path. So tag's max is
-    // just "how many workers have a tagger model loaded" — runner busy
-    // state is irrelevant.
-    const bool is_tag = (kind == "tag");
+    const auto taggers = kind == "tag" ? global_tagger_cache().available_names()
+                                       : std::vector<std::string>{};
     std::size_t n = 0;
     for (const auto& w : workers_) {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
@@ -2614,8 +2438,7 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
             && (Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online
                 || Gpus::instance().lane(w->index).card().defragging())) continue;   // B3 + defrag: not placeable → not capacity
         std::shared_lock lk(w->gpu_mu);
-        if (!is_tag && w->device.index() >= 0
-            && w->device.index() < static_cast<int>(Gpus::instance().lane_count())) {
+        if (w->index >= 0 && static_cast<std::size_t>(w->index) < Gpus::instance().lane_count()) {
             const auto& g = Gpus::instance().lane(w->index);
             if (g.busy_status() == Gpu::Busy::Busy) continue;
             if (g.pending_work() > 0) continue;
@@ -2626,7 +2449,7 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
         } else if (kind == "upscale") {
             if (caps.count("upscale")) ++n;
         } else if (kind == "tag") {
-            if (!w->tagger_models_loaded.empty()) ++n;
+            if (gpu_has_available_tagger(w->gpu, taggers)) ++n;
         } else if (kind == "bgremove") {
             if (caps.count("bgremove")) ++n;
         } else if (kind == "caption") {
@@ -2664,6 +2487,7 @@ const char* family_defining_stage(const std::string& cap) {
 }  // namespace
 
 bool Dispatcher::capability_enabled_anywhere(const std::string& cap) const {
+    if (cap == "tag" || cap == "tags") return tagging_available();
     if (cap.empty()) return false;
     for (const auto& w : workers_) {
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
@@ -2701,6 +2525,7 @@ bool Dispatcher::capability_enabled_anywhere(const std::string& cap) const {
 }
 
 std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) const {
+    if (cap == "tag" || cap == "tags") return max_concurrent("tag");
     if (cap.empty()) return 0;
     std::size_t n = 0;
     for (const auto& w : workers_) {
@@ -2830,6 +2655,8 @@ std::size_t Dispatcher::total_main_lane() const {
 }
 
 std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
+    const auto taggers = kind == "tag" ? global_tagger_cache().available_names()
+                                       : std::vector<std::string>{};
     std::size_t n = 0;
     for (const auto& w : workers_) {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
@@ -2845,7 +2672,7 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
         } else if (kind == "upscale") {
             if (caps.count("upscale")) ++n;
         } else if (kind == "tag") {
-            if (!w->tagger_models_loaded.empty()) ++n;
+            if (gpu_has_available_tagger(w->gpu, taggers)) ++n;
         } else if (kind == "bgremove") {
             if (caps.count("bgremove")) ++n;
         } else if (kind == "caption") {
@@ -2857,6 +2684,8 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
 
 std::size_t Dispatcher::total_for_capability(const std::string& cap,
                                              bool subtract_running) const {
+    if (cap == "tag" || cap == "tags")
+        return subtract_running ? max_concurrent("tag") : total_for_kind("tag");
     if (cap.empty()) return 0;
     const char* defining = family_defining_stage(cap);
     // COUNT PER CARD, then apply that card's per-type cap.
@@ -3076,8 +2905,7 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
 
 std::size_t Dispatcher::max_concurrent_main_lane() const {
     // Each worker contributes ONE main-lane slot regardless of how many
-    // main-lane caps it advertises — its async_thread serializes them
-    // (only Tag runs on the separate tagger_thread).
+    // main-lane caps it advertises; every stage uses its GpuRunner.
     //
     // HONEST-CAPACITY CONTRACT: we only count workers that can pick up a
     // job RIGHT NOW. Warming-up, quarantined, currently-executing, and
@@ -3146,6 +2974,7 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
 }
 
 std::set<std::string> Dispatcher::capabilities_union() const {
+    const auto taggers = global_tagger_cache().available_names();
     std::set<std::string> out;
     for (const auto& w : workers_) {
         // Quarantined workers must not contribute to the cap union —
@@ -3153,32 +2982,27 @@ std::set<std::string> Dispatcher::capabilities_union() const {
         // max_concurrent_*.
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         std::shared_lock lk(w->gpu_mu);
-        for (const auto& c : w->gpu.capabilities_derived) out.insert(c);
-        // Surface tagger availability as `tags` even on the union — a
-        // pinned-tagger card has the cap by construction, but be defensive.
-        if (!w->tagger_models_loaded.empty()) out.insert("tags");
+        const bool tags_available = gpu_has_available_tagger(w->gpu, taggers);
+        for (const auto& c : w->gpu.capabilities_derived)
+            if ((c != "tag" && c != "tags") || tags_available) out.insert(c);
+        if (tags_available) out.insert("tags");
     }
     return out;
 }
 
-std::string Dispatcher::resolve_pinned_tagger(const std::string& requested) const {
-    if (!requested.empty()) return requested;
-    std::set<std::string> all;
-    for (const auto& w : workers_) {
-        for (const auto& m : w->tagger_models_loaded) all.insert(m);
+std::string Dispatcher::resolve_tagger_name(const std::string& requested) const {
+    if (!requested.empty()) {
+        if (!tagger_model_available(requested))
+            throw std::invalid_argument("tagger is unavailable or forbidden on all GPUs: " + requested);
+        return requested;
     }
-    if (all.empty()) return "";
-    // The unnamed default is the FLEET-CONTRACT tagger, not alphabetical
-    // luck: the bot's moderation vocabulary, thresholds and tags_tagger
-    // stamp all assume JTP-3, and pinning a second tagger for evaluation
-    // (Hydra-3.5 sorts BEFORE JTP-3) must not silently switch what every
-    // unnamed request gets. Evaluation traffic names its model explicitly.
-    if (all.count("JTP-3")) return "JTP-3";
-    return *all.begin();
+    const auto names = global_tagger_cache().available_names();
+    if (std::find(names.begin(), names.end(), "JTP-3") != names.end() &&
+        tagger_model_available("JTP-3")) return "JTP-3";
+    for (const auto& name : names)
+        if (tagger_model_available(name)) return name;
+    throw std::invalid_argument("no available tagger is permitted on an online GPU");
 }
-
-
-
 
 // ---------- Stage-DAG runner ----------
 //

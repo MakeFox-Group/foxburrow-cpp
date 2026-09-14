@@ -92,6 +92,7 @@ std::shared_ptr<const LinearPlan> prepare_linear(int device, std::int64_t m,
     auto claim = arena->driver_claim();
     TORCH_CHECK(claim, "nvfp4: algorithm planning device is unavailable or capturing");
     c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+    C10_CUDA_CHECK(cudaSetDevice(device));
     Matmul operation;
     configure_operation(operation, with_bias);
     // The heuristic inspects pointer presence and alignment, without reading

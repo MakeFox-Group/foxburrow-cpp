@@ -145,6 +145,7 @@ std::shared_ptr<const AttentionPlan> prepare_attention(int device,
     auto device_hold = arena->device_claim();
     if (!device_hold) throw std::runtime_error("attention device is unavailable");
     c10::cuda::CUDAGuard guard(device);
+    C10_CUDA_CHECK(cudaSetDevice(device));
     at::NoGradGuard no_grad;
     auto plan = std::make_shared<AttentionPlan>();
     plan->device_ = device; plan->geometry_ = g;

@@ -339,6 +339,7 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
         auto driver = arena->driver_claim();
         if (!driver) throw std::runtime_error("convolution planning device is unavailable or capturing");
         c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+        C10_CUDA_CHECK(cudaSetDevice(device));
         const auto output = output_dimensions(geometry);
         auto input = tensor_descriptor(geometry.input_shape, geometry.input_strides, geometry.dtype, 1);
         auto weight = tensor_descriptor(geometry.weight_shape, geometry.weight_strides, geometry.dtype, 2);

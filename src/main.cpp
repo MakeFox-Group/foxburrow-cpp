@@ -2578,6 +2578,13 @@ int main(int argc, char** argv) {
         external_cleanup_tasks.join();
         quiesce_tasks.join();
         foxburrow::CudaGraphSession::settle_retirement();
+        // A runner can defer its encoder return after the reaper's last poll.
+        // All producers and capture owners have joined now; drain the final
+        // healthy-device ownership queue before host sources are retired.
+        for (int device = 0; device < fb::kMaxDevices; ++device) {
+            auto* arena = fb::FbCudaAllocator::instance().arena(device);
+            if (arena && !arena->failed_completion()) arena->settle_deferred_releases();
+        }
         foxburrow::HostWeightSlab::settle_deferred_releases(SIZE_MAX);
         foxburrow::CpuMeter::instance().stop();
         foxburrow::DemandTracker::instance().detach();

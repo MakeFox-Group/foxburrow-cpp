@@ -1201,3 +1201,21 @@ this. A shared Meta override now reproduces that sequence and dtype promotion,
 preserving native arithmetic and exact cached-slot reuse. This covers Gemma,
 H3 rotary construction and LTX DiT. The fixes still require combined workload
 validation; no arbitrary workspace margin was added.
+
+## Build 15 native operator boundaries
+
+PID437413 ran canonical workload 8daf480ca3074225a8426015b65a87c6.
+The four-client configuration reached background removal after the five-client
+run repeatedly lost the four accepted-job slots. RRDB index9 produced a valid
+PNG again. H3 text encoding passed in4.563s (3.747s compute,816ms loading).
+The run stopped at one pass, six errors, three interrupted and268 not run,
+with no tripwires. Full H3 output remains unproven.
+
+Remaining failures are SDXL VAE convolution layout, background-removal relu
+metadata, Anima abs.out metadata, and LTX Gemma workspace. The prior scalar
+power override did not resolve LTX; growth records still diverge before its
+first layer. Gemma rotary construction now reuses its fresh frequency vector
+through the same ordered arithmetic, with an explicit wrapped scalar and
+in-place elementwise operations. This removes the temporary expression chain
+and makes native and metadata storage lifetimes identical at that boundary.
+The change needs workload proof; it is not a claimed fix for the full path.

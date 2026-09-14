@@ -1,5 +1,6 @@
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/convolution_plan.hpp"
+#include "foxburrow/convolution_layout.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/shared_module_guard.hpp"
@@ -17,6 +18,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <sstream>
 #include <thread>
 #include <utility>
 
@@ -146,25 +148,6 @@ std::vector<std::int64_t> output_dimensions(const ConvolutionGeometry& geometry)
     return output;
 }
 
-std::vector<std::int64_t> output_strides(const ConvolutionGeometry& geometry,
-                                       const std::vector<std::int64_t>& output) {
-    if (output.size() < 4 || geometry.input_strides[1] != 1)
-        return packed_strides(output);
-    auto strides = output;
-    strides[1] = 1;
-    std::size_t next = static_cast<std::size_t>(output[1]);
-    for (std::size_t axis = output.size(); axis-- > 2;) {
-        if (next > static_cast<std::size_t>(INT64_MAX))
-            throw std::overflow_error("convolution output stride overflow");
-        strides[axis] = static_cast<std::int64_t>(next);
-        next = checked_resource_mul(next, static_cast<std::size_t>(output[axis]));
-    }
-    if (next > static_cast<std::size_t>(INT64_MAX))
-        throw std::overflow_error("convolution output batch stride overflow");
-    strides[0] = static_cast<std::int64_t>(next);
-    return strides;
-}
-
 std::string geometry_key(int device, const ConvolutionGeometry& geometry) {
     std::string key;
     auto add = [&key](std::int64_t value) {
@@ -176,8 +159,18 @@ std::string geometry_key(int device, const ConvolutionGeometry& geometry) {
          &geometry.input_strides, &geometry.weight_strides, &geometry.stride,
          &geometry.padding, &geometry.dilation, &geometry.output_padding}) {
         add(static_cast<std::int64_t>(values->size()));
-        for (const auto value : *values) add(value);
+        for (std::size_t axis = 0; axis < values->size(); ++axis) {
+            const bool unused_input = values == &geometry.input_strides && geometry.input_shape[axis] == 1;
+            const bool unused_weight = values == &geometry.weight_strides && geometry.weight_shape[axis] == 1;
+            add(unused_input || unused_weight ? 0 : values->at(axis));
+        }
     }
+    // Input singleton strides must not merge plans with different physical
+    // output layouts (for example a transposed convolution expands that axis).
+    const auto output = output_dimensions(geometry);
+    const auto strides = convolution_output_strides(geometry.input_strides, output);
+    for (std::size_t axis = 0; axis < output.size(); ++axis)
+        add(output[axis] == 1 ? 0 : strides[axis]);
     return key;
 }
 
@@ -343,7 +336,7 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
         const auto output = output_dimensions(geometry);
         auto input = tensor_descriptor(geometry.input_shape, geometry.input_strides, geometry.dtype, 1);
         auto weight = tensor_descriptor(geometry.weight_shape, geometry.weight_strides, geometry.dtype, 2);
-        auto result = tensor_descriptor(output, output_strides(geometry, output), geometry.dtype, 3);
+        auto result = tensor_descriptor(output, convolution_output_strides(geometry.input_strides, output), geometry.dtype, 3);
         Descriptor convolution(CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR);
         const auto compute = geometry.dtype == c10::ScalarType::Double ? CUDNN_DATA_DOUBLE : CUDNN_DATA_FLOAT;
         const auto mode = CUDNN_CROSS_CORRELATION;
@@ -446,10 +439,17 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
 
 at::Tensor ConvolutionPlan::execute(const at::Tensor& input, const at::Tensor& weight) const {
     auto& state = *impl_;
+    const auto same_storage_layout = [](const at::Tensor& tensor,
+        const std::vector<std::int64_t>& shape, const std::vector<std::int64_t>& strides) {
+        if (tensor.sizes().vec() != shape) return false;
+        for (std::size_t axis = 0; axis < shape.size(); ++axis)
+            if (shape[axis] != 1 && tensor.stride(axis) != strides[axis]) return false;
+        return true;
+    };
     if (!input.is_cuda() || input.device().index() != state.device || input.device() != weight.device() ||
         input.scalar_type() != state.geometry.dtype || weight.scalar_type() != state.geometry.dtype ||
-        input.sizes().vec() != state.geometry.input_shape || weight.sizes().vec() != state.geometry.weight_shape ||
-        input.strides().vec() != state.geometry.input_strides || weight.strides().vec() != state.geometry.weight_strides)
+        !same_storage_layout(input, state.geometry.input_shape, state.geometry.input_strides) ||
+        !same_storage_layout(weight, state.geometry.weight_shape, state.geometry.weight_strides))
         throw std::logic_error("convolution execution differs from its selected geometry");
     auto claim = state.arena.device_claim();
     if (!claim) throw std::runtime_error("convolution execution device is unavailable");
@@ -471,7 +471,7 @@ at::Tensor ConvolutionPlan::execute(const at::Tensor& input, const at::Tensor& w
         state.executions.emplace(thread, execution);
     }
     fb::LifetimeScope lifetime(fb::Lifetime::Transient);
-    auto output = at::empty_strided(state.output, output_strides(state.geometry, state.output), input.options());
+    auto output = at::empty_strided(state.output, convolution_output_strides(state.geometry.input_strides, state.output), input.options());
     auto& allocator = fb::FbCudaAllocator::instance();
     // Captured kernels and ordinary asynchronous launches retain the selected
     // native executable through the allocator's actual completion fence.
@@ -508,7 +508,26 @@ at::Tensor convolution(const at::Tensor& input, const at::Tensor& weight,
     if (resources) {
         for (const auto& plan : resources->convolution_plans)
             if (plan->matches(device, geometry)) return plan->execute(input, weight);
-        throw std::logic_error("convolution geometry was omitted from the committed stage plan");
+        std::ostringstream message;
+        message << "convolution geometry omitted from stage plan '" << resources->representation
+                << "' tile=" << resources->tile_width << " batch=" << resources->tile_batch
+                << " device=" << device << " dtype=" << geometry.dtype;
+        const auto append = [&](const char* name, const auto& values) {
+            message << ' ' << name << "=[";
+            for (std::size_t index = 0; index < values.size(); ++index) {
+                if (index) message << ',';
+                message << values[index];
+            }
+            message << ']';
+        };
+        append("input", geometry.input_shape); append("input_strides", geometry.input_strides);
+        append("weight", geometry.weight_shape); append("weight_strides", geometry.weight_strides);
+        append("padding", geometry.padding); append("stride", geometry.stride);
+        append("dilation", geometry.dilation); append("output_padding", geometry.output_padding);
+        message << " groups=" << groups << " transposed=" << transposed
+                << " deterministic=" << deterministic << " tf32=" << allow_tf32
+                << " declared=" << resources->convolution_plans.size();
+        throw std::logic_error(message.str());
     }
     if (fb::ExecutionScope::current())
         throw std::logic_error("GPU stage convolution has no committed resource plan");

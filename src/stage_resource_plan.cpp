@@ -14,6 +14,9 @@
 #include <cmath>
 #include <limits>
 #include <mutex>
+#include <optional>
+#include <tuple>
+#include <spdlog/spdlog.h>
 #include <unordered_map>
 
 namespace foxburrow {
@@ -25,6 +28,10 @@ struct ComputeFit {
 std::mutex compute_fit_mu;
 std::unordered_map<std::string, ComputeFit> compute_fits;
 std::unordered_map<int, double> arithmetic_priors;
+// Effective service time per declared operator from completed real stages.
+// The fastest observation is a transferable cold prior, not a memory bound
+// or a claim that kernel dispatch itself has been separately measured.
+std::unordered_map<int, double> operator_priors;
 std::string compute_fit_key(int device, const StageResourcePlan& plan) {
     return std::to_string(device) + ":" + plan.representation;
 }
@@ -85,10 +92,17 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
 void observe_stage_resource_cost(int device, const StageResourcePlan& plan,
                                  double elapsed_compute_ms) {
     if (!(elapsed_compute_ms > 0.0) || !std::isfinite(elapsed_compute_ms) ||
-        !(plan.compute_operations > 0.0) || !std::isfinite(plan.compute_operations)) return;
+        plan.compute_operations < 0.0 || !std::isfinite(plan.compute_operations) ||
+        (!(plan.compute_operations > 0.0) && !plan.operator_invocations)) return;
     const double work = plan.compute_operations / 1e9;
     const double calls = static_cast<double>(plan.operator_invocations);
     std::lock_guard lock(compute_fit_mu);
+    if (calls > 0.0) {
+        const auto per_operator = elapsed_compute_ms / calls;
+        const auto found = operator_priors.find(device);
+        if (found == operator_priors.end()) operator_priors.emplace(device, per_operator);
+        else found->second = std::min(found->second, per_operator);
+    }
     auto& fit = compute_fits[compute_fit_key(device, plan)];
     fit.work2 += work * work;
     fit.calls2 += calls * calls;
@@ -98,11 +112,14 @@ void observe_stage_resource_cost(int device, const StageResourcePlan& plan,
 }
 
 double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan) {
-    if (!(plan.compute_operations > 0.0)) return std::max(0.0, plan.compute_ms);
-    const double work = plan.compute_operations / 1e9;
+    const double work = std::max(0.0, plan.compute_operations) / 1e9;
     const double calls = static_cast<double>(plan.operator_invocations);
+    std::optional<double> operator_ms;
+    double estimate = std::numeric_limits<double>::quiet_NaN();
     {
         std::lock_guard lock(compute_fit_mu);
+        if (const auto prior = operator_priors.find(card.cuda_index()); prior != operator_priors.end())
+            operator_ms = prior->second;
         const auto found = compute_fits.find(compute_fit_key(card.cuda_index(), plan));
         if (found != compute_fits.end()) {
             const auto& fit = found->second;
@@ -112,28 +129,35 @@ double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan) {
                 double dispatch = (fit.calls_time * fit.work2 - fit.work_time * fit.cross) / determinant;
                 if (arithmetic < 0.0) { arithmetic = 0.0; dispatch = fit.calls_time / fit.calls2; }
                 if (dispatch < 0.0) { dispatch = 0.0; arithmetic = fit.work_time / fit.work2; }
-                return arithmetic * work + dispatch * calls;
-            }
-            if (fit.work2 > 0.0) return fit.work_time / fit.work2 * work;
+                estimate = arithmetic * work + dispatch * calls;
+            } else if (fit.work2 > 0.0) estimate = fit.work_time / fit.work2 * work;
+            else if (fit.calls2 > 0.0) estimate = fit.calls_time / fit.calls2 * calls;
         }
-        const auto prior = arithmetic_priors.find(card.cuda_index());
-        if (prior != arithmetic_priors.end()) return work * prior->second;
+        if (std::isnan(estimate)) {
+            const auto prior = arithmetic_priors.find(card.cuda_index());
+            if (prior != arithmetic_priors.end()) estimate = work * prior->second;
+        }
     }
-    // Cold arithmetic prior, superseded by successful stage observations. This
-    // is a cost estimate, never an allocation bound: tensor-core acceleration
-    // and host dispatch overhead are learned from execution on this device.
-    int clock_khz = 0;
-    const auto status = cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, card.cuda_index());
-    if (status != cudaSuccess || clock_khz <= 0)
-        return std::numeric_limits<double>::infinity();
-    const double operations_per_second = static_cast<double>(card.properties().multiProcessorCount)
-        * clock_khz * 1000.0 * 128.0 * 2.0;
-    const double milliseconds_per_gigaflop = 1e12 / operations_per_second;
-    {
-        std::lock_guard lock(compute_fit_mu);
-        arithmetic_priors[card.cuda_index()] = milliseconds_per_gigaflop;
+    if (!(work > 0.0) && std::isnan(estimate)) estimate = std::max(0.0, plan.compute_ms);
+    else if (std::isnan(estimate)) {
+        // Hardware arithmetic is only a cold cost prior. Without a completed
+        // operator observation, launch/service cost remains explicitly unknown.
+        int clock_khz = 0;
+        const auto status = cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, card.cuda_index());
+        if (status != cudaSuccess || clock_khz <= 0)
+            return std::numeric_limits<double>::infinity();
+        const double operations_per_second = static_cast<double>(card.properties().multiProcessorCount)
+            * clock_khz * 1000.0 * 128.0 * 2.0;
+        const double milliseconds_per_gigaflop = 1e12 / operations_per_second;
+        {
+            std::lock_guard lock(compute_fit_mu);
+            arithmetic_priors[card.cuda_index()] = milliseconds_per_gigaflop;
+        }
+        estimate = work * milliseconds_per_gigaflop;
     }
-    return work * milliseconds_per_gigaflop;
+    // Service observations already include arithmetic and host dispatch, so
+    // max avoids counting that work twice while refusing free repeated calls.
+    return operator_ms ? std::max(estimate, calls * *operator_ms) : estimate;
 }
 
 double stage_transfer_cost_ms(const Gpu& card, std::size_t bytes) {
@@ -199,6 +223,11 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     StagePlanSelection best;
     best.total_cost_ms = std::numeric_limits<double>::infinity();
     bool found = false;
+    bool priced_operators;
+    {
+        std::lock_guard lock(compute_fit_mu);
+        priced_operators = operator_priors.count(card.cuda_index()) != 0;
+    }
     const auto residency = card.residency_snapshot();
     for (std::size_t index = 0; index < alternatives.size(); ++index) {
         const auto& plan = alternatives[index];
@@ -231,12 +260,27 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
         if (!std::isfinite(cost)) continue;
         const bool equal_simpler = cost == best.total_cost_ms &&
             std::pair{plan.streamed, plan.tiled()} < std::pair{best.plan.streamed, best.plan.tiled()};
-        if (!found || cost < best.total_cost_ms || equal_simpler) {
+        // With no successful device observation there is no launch price.
+        // Compare known movement cost, then the amount of unpriced operator
+        // work, then arithmetic. This can choose tiling to avoid reloads, but
+        // cannot choose thousands of free launches over a fitting full stage.
+        const auto cold_order = std::tuple{transfer + evict_cost,
+            plan.operator_invocations, compute_cost};
+        const auto best_cold_order = std::tuple{best.transfer_cost_ms + best.eviction_cost_ms,
+            best.plan.operator_invocations, best.plan.compute_ms};
+        const bool better = priced_operators ? cost < best.total_cost_ms : cold_order < best_cold_order;
+        const bool equal = priced_operators ? cost == best.total_cost_ms : cold_order == best_cold_order;
+        if (!found || better || (equal && equal_simpler)) {
             best = {plan, cost, deficit, index, shared, transfer, evict_cost};
             best.plan.compute_ms = compute_cost;
             found = true;
         }
     }
+    if (found && !priced_operators && best.plan.operator_invocations)
+        spdlog::debug("[stage-cost] dev={} representation={} operator_service=unknown calls={} "
+                      "known_movement_ms={} arithmetic_ms={}", card.cuda_index(), best.plan.representation,
+                      best.plan.operator_invocations, best.transfer_cost_ms + best.eviction_cost_ms,
+                      best.plan.compute_ms);
     return found ? std::optional<StagePlanSelection>(std::move(best)) : std::nullopt;
 }
 

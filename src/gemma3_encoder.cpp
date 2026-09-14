@@ -8,6 +8,7 @@
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/pinned_staging.hpp"
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/ScalarOps.h>
 
 #include "foxburrow/gemma3_tokenizer.hpp"
 
@@ -137,14 +138,25 @@ std::vector<torch::Tensor> Gemma3EncoderImpl::build_rope(int64_t T, torch::Devic
                                                          c10::ScalarType dt, bool global) const {
     const double theta = global ? cfg_.rope_theta_global : cfg_.rope_theta_local;
     const double scale = global ? cfg_.rope_scale_global : cfg_.rope_scale_local;
+    spdlog::debug("[gemma-rope] device={} global={} phase=frequencies", dev.str(), global);
 
     auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
-    auto num = torch::arange(0, cfg_.head_dim, 2, opt);
-    auto inv = torch::pow(theta, num / static_cast<double>(cfg_.head_dim)).reciprocal() / scale;
+    // Reuse the fresh frequency vector through these elementwise operations.
+    // Make the native wrapped base explicit so planning and execution see
+    // the same storage and lifetime, including the scalar used by pow.
+    auto inv = torch::arange(0, cfg_.head_dim, 2, opt);
+    inv.div_(static_cast<double>(cfg_.head_dim));
+    {
+        const auto base = at::native::wrapped_scalar_tensor(theta, dev);
+        at::pow_out(inv, base, inv);
+    }
+    inv.reciprocal_().div_(scale);
 
+    spdlog::debug("[gemma-rope] device={} global={} phase=positions", dev.str(), global);
     auto pos = torch::arange(T, opt);                       // includes the left pads
     auto freqs = pos.unsqueeze(1) * inv.unsqueeze(0);       // [T, head_dim/2]
     auto emb = torch::cat({freqs, freqs}, -1);              // [T, head_dim]
+    spdlog::debug("[gemma-rope] device={} global={} phase=trigonometry", dev.str(), global);
     // [1,1,T,head_dim] so it broadcasts over batch and heads.
     return {emb.cos().to(dt).unsqueeze(0).unsqueeze(0),
             emb.sin().to(dt).unsqueeze(0).unsqueeze(0)};

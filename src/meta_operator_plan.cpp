@@ -1,14 +1,17 @@
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/convolution_plan.hpp"
+#include "foxburrow/convolution_layout.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/size_class.hpp"
 #include <ATen/ATen.h>
 #include <ATen/ScalarOps.h>
 #include <ATen/AccumulateType.h>
 #include <ATen/Context.h>
+#include <ATen/TensorIterator.h>
 #include <ATen/WrapDimUtilsMulti.h>
 #include <ATen/native/ConvUtils.h>
 #include <ATen/native/layer_norm.h>
+#include <ATen/native/Resize.h>
 #include <torch/library.h>
 #include <algorithm>
 #include <mutex>
@@ -56,6 +59,31 @@ std::vector<at::Tensor> MetaOperatorPlanningScope::workspaces(const std::vector<
 }
 
 namespace {
+at::Tensor& abs_out_meta(const at::Tensor& input, at::Tensor& output) {
+    // The installed unary implementation uses TensorIterator to resize the
+    // caller's output and preserve its layout. Complex-to-real abs first
+    // materializes a complex temporary, then copies its real view.
+    if (input.is_complex() && !output.is_complex()) {
+        const auto real_type = c10::toRealValueType(input.scalar_type());
+        TORCH_CHECK(c10::canCast(real_type, output.scalar_type()),
+                    "absolute value cannot cast its result to the output dtype");
+        auto intermediate = at::empty({0}, input.options());
+        auto iterator = at::TensorIterator::unary_op(intermediate, input);
+        at::native::resize_output(output, intermediate.sizes());
+        output.copy_(at::real(intermediate));
+    } else {
+        auto iterator = at::TensorIterator::unary_op(output, input);
+    }
+    return output;
+}
+at::Tensor relu_meta(const at::Tensor& input) {
+    TORCH_CHECK(input.scalar_type() != at::kBool, "Boolean inputs not supported for relu");
+    return at::clamp_min(input, 0);
+}
+at::Tensor& relu_inplace_meta(at::Tensor& input) {
+    TORCH_CHECK(input.scalar_type() != at::kBool, "Boolean inputs not supported for relu");
+    return at::clamp_min_(input, 0);
+}
 std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_meta(
     const at::Tensor& input, c10::SymIntArrayRef normalized_shape,
     const std::optional<at::Tensor>& weight, const std::optional<at::Tensor>& bias,
@@ -153,7 +181,8 @@ at::Tensor convolution_meta_impl(const at::Tensor& input, const at::Tensor& weig
     // managed cudnn_convolution boundary; the original filter is passed through.
     const auto normalized = input.contiguous(memory_format);
     auto options = input.options();
-    auto output = at::empty(shape, options, memory_format);
+    auto output = at::empty_strided(shape,
+        convolution_output_strides(normalized.strides().vec(), shape), options);
     if (auto* scope = MetaOperatorPlanningScope::current()) {
         ConvolutionGeometry geometry;
         geometry.input_shape = input.sizes().vec();
@@ -203,6 +232,9 @@ void install_meta_operator_planning() {
         implementation->impl("reflection_pad2d", TORCH_FN(reflection_pad2d_meta));
         implementation->impl("flip", TORCH_FN(flip_meta));
         implementation->impl("native_layer_norm", TORCH_FN(native_layer_norm_meta));
+        implementation->impl("relu", TORCH_FN(relu_meta));
+        implementation->impl("relu_", TORCH_FN(relu_inplace_meta));
+        implementation->impl("abs.out", TORCH_FN(abs_out_meta));
         implementation->impl("pow.Scalar", TORCH_FN(pow_scalar_meta));
     });
 }

@@ -286,3 +286,17 @@ Build14 real workload evidence, 2026-09-14:
   contained the Efficient attention output-layout correction; that correction
   is not an explanation for the later failure. The bounded ordinary-operation
   source audit found no additional proven Meta/CUDA allocation divergence.
+
+Build15 real workload evidence, 2026-09-14:
+
+- H3 completed its actual text stage in 4,563 ms: 816 ms loading and 3,747 ms
+  compute, including INT8 ConvRot layer streaming through the corrected ring.
+  The workload stopped at its configured six-error limit in other paths and
+  interrupted H3 before full generation. This validates progress beyond the
+  dtype and ring failures, not an end-to-end H3 result. Evidence:
+  logs/testset/8daf480ca3074225a8426015b65a87c6/.
+- Comparing native scalar-power execution with its Meta implementation exposed
+  an omitted temporary device scalar. The shared Meta correction now replays
+  output allocation, wrapped scalar creation and tensor-power redispatch in
+  native order. LTX still hit the same first-MLP deficit in build15, so this
+  source correction has not resolved that workload failure.

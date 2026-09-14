@@ -1,0 +1,61 @@
+FOXBURROW — PRODUCTION READINESS CHECKLIST
+
+[ ] means unfinished or not yet proven. Mark [x] only when the stated work is complete, with supporting evidence recorded in docs/VRAM_REDESIGN.md.
+
+Current status: redesign unbuilt and untested. Last completed workload: 60/278 passed; 218 failed. Burrow stopped; automatic restarts disabled. Implementation comes before the build and workload stages below.
+
+STAGE 1 — FINISH IMPLEMENTATION
+
+[ ] 01. Exact resource plans for every supported stage and family: actual model representation, request geometry, inputs, outputs, temporary storage, graph storage and library workspace. Remove guessed family constants and mid-execution surprises.
+
+[ ] 02. Complete physical GPU accounting: integrate commitments with VMM granule alignment, fragmentation and recarving. Concurrent allocations must not spend the same capacity. Keep pending mappings, pending frees and quarantine charged.
+
+[ ] 03. Complete retained-storage ownership and sharing: intermediates, graph pools, streaming rings and transfer destinations. Count existing storage once, additional copies separately. Validate allocation generations through slot reuse and LoRA/precision changes.
+
+[ ] 04. Account for library and helper allocations: persistent workspaces, encoder-internal resources and allocations outside ordinary tensor paths. Propagate execution ownership through allocating helper threads.
+
+[ ] 05. Complete host-memory peak plans for every family: file reads, selected reads, conversions, transformed masters and LoRA baking. Share preparation; retain physical leases through failure and asynchronous use; prevent duplicate charges.
+
+[ ] 06. Resolve host capacity before allocating. Remove paths that continue over the RAM budget after eviction fails. Preserve required masters without allowing cache retention to block progress indefinitely.
+
+[ ] 07. Move remaining cold preparation off GPU execution lanes: registry/hash work, checkpoint reads, LoRA resolution and master preparation. Use bounded CPU stages and shared producers.
+
+[ ] 08. Finish resident/streamed and untiled/tiled execution plans. Choose using the exact current job/card state, eviction and reload costs, repeated H2D, competing demand and expected completion time. Support streaming and tiling while avoiding them whenever a cheaper fitting plan exists.
+
+[ ] 09. Guarantee admission progress. Resolve competing commitments, retirement fences and idle residency with bounded effective actions. Eliminate hidden capacity waits, repeated refusal/requeue cycles and starvation.
+
+[ ] 10. Complete concurrent lifetime safety: cancellation, retries, transfers, graph replay, model mutation and completion publication. No premature reuse or stale-attempt publication. Coordinate graph cleanup with device abandonment.
+
+[ ] 11. Complete placement and policy coverage: every stage independently placeable on a capable permitted GPU; exact resident-model preference; GPU/model/engine/stage prohibitions; family limits and urgency. Preserve parallel stages on one GPU and across GPUs.
+
+[ ] 12. Finish telemetry and remove obsolete paths. Report actual preparation, H2D, D2D, allocation, synchronization and compute costs. Keep every setting in INI/API/WS. Remove superseded implementations and compatibility code.
+
+STAGE 2 — BUILD AND RESTORE LOCAL OPERATION
+
+[ ] 13. Build the accumulated replacement and fix compile, link and integration errors. Use the current source and retain the project's build requirements.
+
+[ ] 14. Start the newly built local daemon with the reviewed local INI and test isolation. Establish usable startup and shutdown. Keep automatic restart disabled during diagnosis.
+
+STAGE 3 — PROVE THE REAL DAEMON HERE
+
+[ ] 15. Rerun the complete 278-job workload through the real API/WS with real models and GPUs. Eliminate the 144 co-residency refusals, 23 cold-infeasible failures and 51 CUDA unknown errors. Retry success does not erase an internal failure.
+
+[ ] 16. Establish GPU and output correctness: no Xid/MMU faults, CUDA unknown errors, NaNs, corrupt/black results or missing work. Cover the implicated NVFP4 paths on both cards and verify requested model, precision, dimensions, image, video and audio semantics.
+
+[ ] 17. Exercise the full workload matrix: parallel stages on one card, both cards together, mixed families, cold/warm switches, LoRA variants, cross-card transfers, streaming and tiling alternatives. Verify actual placement restrictions and preferences.
+
+[ ] 18. Exercise cancellation and recovery during preparation, loading, transfers, compute and encoding. Verify attempt replacement and safe local shutdown/restart. No stale publication, premature reuse, leaked claims, stranded pins or restart loops.
+
+[ ] 19. Complete sustained pressure and efficiency runs. Demonstrate stable RAM/VRAM use without graph/stream leaks, deadlocks, starvation or repeated recovery. Record latency, throughput, reloads and transfer bytes; resolve unnecessary H2D and hidden serialization.
+
+[ ] 20. Verify the actual local bot integration: demand/preparation, submission, progress, timing records, cancellation, errors and final results. Retain workload manifests and scoped logs.
+
+STAGE 4 — RELEASE
+
+[ ] 21. Commit and push the proven revision, configuration requirements, operating instructions and acceptance evidence. Keep this checklist current. No unresolved release blocker may be represented as complete.
+
+[ ] 22. Obtain specific permission before changing or restarting remote production machines. Deploy the locally proven revision within that authorization and verify service health and real work. Remote access remains read-only until authorized.
+
+ONGOING WORKING RULES
+
+Commit and push often on main in the normal checkout. A checkpoint is not a stopping point. Keep project-only attribution. Do not run builds or workloads before the substantial implementation batch is complete. Mark checklist items as their completion criteria are met; do not mark untested mechanisms as proven.

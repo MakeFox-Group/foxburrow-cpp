@@ -9,7 +9,7 @@ Current source uses unified stage dispatch, retained execution ownership,
 allocator-owned execution commitments and shared SDXL host preparation. Next:
 finish exact component/resource plans, physical granule accounting and shared
 retained-storage plans, and move remaining preparation off GPU lanes. The staged
-release gates are in [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md). The fourth complete mixed run remains the baseline: 60/278 passed,
+release gates are in [CHECKLIST.txt](../CHECKLIST.txt). The fourth complete mixed run remains the baseline: 60/278 passed,
 218 failed. No new Xid occurred, but the system remains badly broken.
 Keep Restart=no and loopback isolation. Remote hosts remain read-only.
 Current owner instructions in REQUIREMENTS.md supersede older plans below.

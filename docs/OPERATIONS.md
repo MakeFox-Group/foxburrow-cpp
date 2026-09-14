@@ -78,8 +78,11 @@ VRAM_REDESIGN.md. Test only locally and after a substantial batch.
 
 During the current validation, the local INI listener is `127.0.0.1` instead of
 its previous `0.0.0.0`. Preserve loopback isolation while testing: the old local
-service was accepting live network jobs. SIGTERM intentionally prints a FATAL
-backtrace in this daemon; do not mistake that block for a spontaneous GPU fault.
+service was accepting live network jobs. Historical builds re-raised SIGTERM
+through the fatal reporter; those old FATAL blocks do not by themselves prove
+a GPU fault. The September14 replacement routes SIGTERM/SIGINT through a
+normal-thread shutdown coordinator that closes admission, cancels queued work
+and drains execution. Validate that path on the newly built local daemon.
 
 
 ## Current process checkpoint — September 13, 05:48 CDT

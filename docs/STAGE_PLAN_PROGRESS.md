@@ -70,4 +70,13 @@ First protocol run after the rewrite (2026-09-14):
   slots; streaming rings retain their separate implemented alignment.
 - VAE attention now explicitly normalizes its projection input to the contiguous
   layout already represented in its convolution declaration.
-- These fixes require the next accumulated build and real protocol rerun.
+- The seventh accumulated build completed compilation, linking and the direct
+  StageBus consumption tripwire. Native planning context initialization fixes
+  are in the final incremental build; real protocol acceptance remains open.
+- Deferred cancellation cleanup: if cancellation releases prepared weights while
+  SDXL checkpoint loading finishes, image preparation can report missing model
+  metadata instead of the existing cancellation signal. Add terminal-state checks
+  around the subsequent image/prompt work in the next workload-fix batch.
+- Concurrent component-load telemetry still uses a process-wide allocation delta,
+  which can include another lane's allocations. Replace it with component-owned
+  allocation accounting before trusting residency-size and H2D cost telemetry.

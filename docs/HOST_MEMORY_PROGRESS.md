@@ -321,3 +321,19 @@ Build16 H3 corrective batch, 2026-09-14:
   batch. BF16 FBCache reductions are also being corrected in that shared batch.
 - No independent build or workload was run for these changes. Full H3 DiT,
   VAE and final encoded output remain unproven until the accumulated daemon run.
+
+Native library boot preparation, 2026-09-14:
+
+- Each enabled managed device now initializes the cuDNN CNN, operations and
+  graph sub-libraries through their supported VersionCheck entry points before
+  the final physical-memory budget measurement. Initialization failure is
+  fatal. This includes their boot allocations in the existing measured budget;
+  it does not establish that every future compiled engine is already resident.
+- CUDA 13.3 supports enumerating functions in a known module and explicitly
+  loading each with cuFuncLoad. The public APIs do not provide a global module
+  catalog or a query for physical kernel-code storage. CUPTI module callbacks
+  report cubin metadata, not resident device bytes, and cannot safely invoke
+  arbitrary CUDA APIs from inside the callback. Registration observation and
+  complete late-module accounting remain separate work.
+- This is a source change for the next accumulated build, not evidence that
+  the observed physical-memory exhaustion has been resolved.

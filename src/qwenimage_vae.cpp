@@ -4,6 +4,7 @@
 
 #include "foxburrow/qwenimage_vae.hpp"
 #include "foxburrow/shape_module_construction.hpp"
+#include "foxburrow/reduction_plan.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 
@@ -117,7 +118,7 @@ void WanRMSNormImpl::reset() {
 }
 
 torch::Tensor WanRMSNormImpl::forward(const torch::Tensor& x) {
-    auto norm = x.norm(2, /*dim=*/1, /*keepdim=*/true).clamp_min(1e-12);
+    auto norm = reduce_fp32(x.contiguous(), 1, Fp32Reduction::NormTwo, true).clamp_min(1e-12);
     const double scale = std::sqrt(static_cast<double>(dim_));
     return x / norm * scale * gamma;
 }

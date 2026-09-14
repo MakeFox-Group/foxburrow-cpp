@@ -1,5 +1,6 @@
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/native_kernel_residency.hpp"
 // foxburrow-cpp daemon entry point.
 //
 //   foxburrowd [--config PATH]
@@ -77,6 +78,7 @@
 #include <torch/torch.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <cuda_runtime.h>
+#include <cudnn.h>
 
 #include <chrono>
 #include <array>
@@ -2423,6 +2425,18 @@ int main(int argc, char** argv) {
         auto* arena = fb::FbCudaAllocator::instance().arena(dev);
         if (!arena || !arena->carved()) continue;
         c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev));
+        // Initialize cuDNN sub-libraries before measuring their native storage.
+        // These supported entry points preload library dependencies; later
+        // runtime-compiled engines still need their own preparation/accounting.
+        const auto initialize_cudnn = [dev](cudnnStatus_t status, const char* name) {
+            if (status != CUDNN_STATUS_SUCCESS)
+                throw std::runtime_error(std::string("cuda:") + std::to_string(dev) +
+                    " cuDNN boot initialization " + name + ": " + cudnnGetErrorString(status));
+        };
+        initialize_cudnn(cudnnCnnVersionCheck(), "cnn");
+        initialize_cudnn(cudnnOpsVersionCheck(), "ops");
+        initialize_cudnn(cudnnGraphVersionCheck(), "graph");
+        foxburrow::preload_registered_cuda_kernels(dev);
         std::size_t free_bytes = 0, total_bytes = 0;
         C10_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         const auto physical = arena->space_stats();

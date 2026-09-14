@@ -557,7 +557,7 @@ target_compile_definitions(foxburrow_core PUBLIC FMT_HEADER_ONLY)
 # The test_*/smoke/inspect/bw_bench targets were removed: they had rotted against
 # the current APIs (stale PinnedSlotPool ctor, removed foxburrow::generate, changed
 # init_global_pinned_pools arity) and broke `cmake --build build` for everyone.
-add_executable(foxburrowd src/main.cpp src/jemalloc_conf.cpp)
+add_executable(foxburrowd src/main.cpp src/jemalloc_conf.cpp src/native_kernel_residency.cpp)
 
 # Universal-retry tripwire (RT-3): retriable() defaults TRUE on the promise
 # that every stage consumes bus inputs through take_or_cached only. That

@@ -862,7 +862,7 @@ public:
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto img = pipe->vae_decode_x_final(
             latent, width_, height_, req);
-        bus.publish(id(), out_slot_, tensor_from_image(img), g.device());
+        bus.publish(id(), out_slot_, tensor_from_image(img), torch::Device(torch::kCPU));
     }
 private:
     int out_slot_, width_, height_;
@@ -897,7 +897,7 @@ public:
         return {std::move(plan)};
     }
 
-    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
+    void run(Lane&, foxburrow::StageBus& bus) override {
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
         if (req.init_image.empty())
@@ -935,7 +935,7 @@ public:
         auto c = hwc.to(torch::kCPU, torch::kUInt8).contiguous();
         const std::size_t n = static_cast<std::size_t>(img.height) * img.width * 3;
         img.rgb.assign(c.data_ptr<std::uint8_t>(), c.data_ptr<std::uint8_t>() + n);
-        bus.publish(id(), kSlotImageBytes, tensor_from_image(img), g.device());
+        bus.publish(id(), kSlotImageBytes, tensor_from_image(img), torch::Device(torch::kCPU));
     }
 };
 
@@ -986,7 +986,7 @@ public:
         return alternatives;
     }
 
-    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
+    void run(Lane& lane, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
@@ -994,7 +994,7 @@ public:
         auto base_t = take_or_cached(bus, 0, torch::kCPU);
         auto base   = image_from_tensor(base_t);
         auto up     = pipe->generate_hires_pre(base, req);
-        bus.publish(id(), kSlotImageBytes, tensor_from_image(up), g.device());
+        bus.publish(id(), kSlotImageBytes, tensor_from_image(up), torch::Device(torch::kCPU));
     }
 private:
     int width_, height_;

@@ -30,54 +30,6 @@
 
 namespace foxburrow {
 
-// ---------------------------------------------------------------------------
-// sdxl_vae_decode_to_image
-//
-// Carved verbatim out of sdxl_generate_impl's Stage 3 (former lines
-// 1059–1213 of pipeline.cpp). Pure-tensor I/O — caller provides the
-// latent + tile parameters + optional vae_aux_finder; we return the
-// decoded image (still on mgr.device(), still in [-1, 1] float).
-//
-// Behaviors preserved from the inline version:
-//   • Predict activation bytes BEFORE eviction so the cross-GPU
-//     decision sees the actual free state on each candidate card.
-//   • vae_aux_finder consulted with the operator-configured VAE file
-//     pointer + prefix so VAECache residency checks match across
-//     checkpoints (operator override = one file shared by all SDXL
-//     checkpoints, so a sibling with that file loaded for ANOTHER
-//     checkpoint still counts as a cache hit).
-//   • Local path uses mgr.get_vae() (registered VAE token) so the
-//     OOM-recovery loop's "active" set protects the VAE from
-//     self-eviction.
-//   • Aux path goes through global_vae_cache().get() with the same
-//     file pointer so cross-checkpoint reuse works. Tile_batch is
-//     forced to 1 for the aux path so the worst-case activation peak
-//     stays well under the would-have-been-OOM-on-local case.
-//     estimate converges per-tile-shape.
-//   • Final transfer back to mgr.device() so callers see the image
-//     locally regardless of where it was decoded.
-// ---------------------------------------------------------------------------
-torch::Tensor hop_via_pinned_host(const torch::Tensor& src, torch::Device dst) {
-    if (!src.device().is_cuda() || !dst.is_cuda())
-        return src.to(dst, /*non_blocking=*/false);
-    if (src.device() == dst) return src;
-    // Pinned host memory can be transiently exhausted (the staging ring +
-    // big clip handoffs share it). That must degrade to the slower pageable
-    // hop, not fail the stage.
-    try {
-        auto host = at::empty_strided(
-            src.sizes(), src.strides(),
-            src.options().device(torch::kCPU).pinned_memory(true));
-        host.copy_(src, /*non_blocking=*/false);
-        return host.to(dst, /*non_blocking=*/false);
-    } catch (const std::exception& e) {
-        spdlog::warn("cross-card hop: pinned staging alloc failed ({}) — "
-                     "pageable host hop", e.what());
-        auto host = src.to(torch::kCPU);
-        return host.to(dst, /*non_blocking=*/false);
-    }
-}
-
 torch::Tensor sdxl_vae_decode_tensor(AutoencoderKL& vae, const torch::Tensor& latent,
     int tile, int overlap, int batch) {
     auto z = latent.to(torch::kFloat32) / kSDXLScalingFactor;
@@ -120,62 +72,15 @@ torch::Tensor sdxl_vae_decode_to_image(
     return image;
 }
 
-// ---------------------------------------------------------------------------
-// sdxl_esrgan_upscale
-//
-// Pixel-space RealESRGAN tile-batched upscale. Carved out of the
-// hires-fix ESRGAN block (former lines 793–865 of pipeline.cpp).
-// Responsibilities:
-//   • Cross-device transfer of the RGB image to whatever card the
-//     caller's UpscalerAuxFinder picked (aux_dev may be {} = local).
-//   • Per-card activation budget from the managed physical ledger.
-//   • Upscaler resolution via global_upscaler_cache().get_slot — slot
-//     ownership keeps the RRDBNet weights warm across calls; tiling
-//     rules come from the model's own properties.
-//   • Returns the upscaled tensor on whichever device ran it. Caller
-//     decides whether to transfer back or run the next stage (VAE
-//     encode) on the same device (coordinated placement).
-//
-// What this helper deliberately does NOT do:
-//   • Bicubic resize to the requested hires target (hr_height, hr_width)
-//     — that lives with the caller because it depends on caller-level
-//     parameters not visible here.
-//   • The keep-UNet decision — the caller has the budget context.
-//     Caller passes aux_dev already resolved so we don't risk picking
-//     a different device than the one used in the eviction calc.
-// ---------------------------------------------------------------------------
-EsrganResult sdxl_esrgan_upscale(
+torch::Tensor sdxl_esrgan_upscale(
     SDXLPipeline& mgr,
     const torch::Tensor& img01,
     const std::string& upscaler_name,
-    int tile_batch,
-    std::optional<torch::Device> aux_dev,
-    [[maybe_unused]] const std::set<ComponentKind>& keep_components)
+    int tile_batch)
 {
-    // keep_components is part of the symmetric encode/decode helper API
-    // contract; the upscale path doesn't currently need to consult it
-    // because ESRGAN runs on its own card and the local components
-    // aren't touched. Kept in the signature for callers that walk both
-    // helpers via the same surface.
-    const torch::Device device = mgr.device();
-    const torch::Device esrgan_dev = aux_dev.value_or(device);
-    const bool ran_remote = (esrgan_dev != device);
-
-    torch::Tensor img01_for_esrgan = img01;
-    if (ran_remote) {
-        auto t_xfer = std::chrono::steady_clock::now();
-        // Through pinned host, blocking (round-6 audit): this was the direct
-        // arena-backed D2D the VAE aux path replaced after the fleet-wide
-        // no-peer-access failure class, and its destination-stream sync
-        // ordered nothing (ATen issues the copy on the SOURCE stream).
-        img01_for_esrgan = hop_via_pinned_host(img01, esrgan_dev);
-        auto ms_xfer = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t_xfer).count();
-        spdlog::info("hires-fix ESRGAN: handing off to {} (aux) — "
-                     "image xfer {:.1f} ms ({:.1f} MiB)",
-                     esrgan_dev.str(), ms_xfer,
-                     (img01.numel() * img01.element_size()) / (1024.0 * 1024.0));
-    }
+    const auto esrgan_dev = mgr.device();
+    if (img01.device() != esrgan_dev)
+        throw std::logic_error("SDXL upscale input was not transferred to its placed stage device");
     report_active_stage(esrgan_dev, PipelineStage::Upscaling);
 
     auto slot = global_upscaler_cache().get_slot(upscaler_name, esrgan_dev);
@@ -206,7 +111,7 @@ EsrganResult sdxl_esrgan_upscale(
             if (e.family == "sdxl") keep.insert(e.token);
     auto up_res = esrgan_tiled_upscale(
         esrgan_dev, (esrgan_dev.is_cuda() ? &esrgan_card : nullptr), slot, net,
-        img01_for_esrgan, keep, esrgan_budget,
+        img01, keep, esrgan_budget,
         /*tile_batch=*/up_tile_batch, /*tile_pad=*/10, /*channels_last=*/true);
     torch::Tensor up = up_res.img01;
     spdlog::info("hires-fix ESRGAN: dev={} engine=libtorch tile_size={} (scale={} budget={:.1f} MiB)",
@@ -215,7 +120,7 @@ EsrganResult sdxl_esrgan_upscale(
     spdlog::info("hires-fix ESRGAN: '{}' upscaled to [{}, {}] on {}",
                  upscaler_name, up.size(2), up.size(3), esrgan_dev.str());
 
-    return EsrganResult{std::move(up), esrgan_dev, ran_remote};
+    return up;
 }
 
 // ---------------------------------------------------------------------------

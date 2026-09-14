@@ -33,7 +33,10 @@ struct Registry {
     std::vector<RegisteredKernel> kernels;
     std::map<CUmodule, NativeModule> modules;
     std::map<CUlibrary, std::uint64_t> libraries;
+    std::map<CUcontext, int> context_devices;
     std::uint64_t next_serial = 1;
+    std::uint64_t last_reported_serial = 0;
+    std::uint64_t module_unloads = 0, library_unloads = 0;
     CUpti_SubscriberHandle subscriber = nullptr;
     std::atomic<bool> incomplete{false};
 };
@@ -111,6 +114,7 @@ void CUPTIAPI module_event(void* userdata, CUpti_CallbackDomain domain,
         }
         case CUPTI_DRIVER_TRACE_CBID_cuModuleUnload:
             state.modules.erase(static_cast<const cuModuleUnload_params*>(call.functionParams)->hmod);
+            ++state.module_unloads; ++state.next_serial;
             return;
         case CUPTI_DRIVER_TRACE_CBID_cuLibraryLoadData:
             library = *static_cast<const cuLibraryLoadData_params*>(call.functionParams)->library; break;
@@ -122,6 +126,7 @@ void CUPTIAPI module_event(void* userdata, CUpti_CallbackDomain domain,
             std::erase_if(state.modules, [library](const auto& entry) {
                 return entry.second.library == library;
             });
+            ++state.library_unloads; ++state.next_serial;
             return;
         default: return;
         }
@@ -143,6 +148,10 @@ void preload_driver_modules(int device) {
     CUcontext context = nullptr;
     checked(cuCtxGetCurrent(&context), "current context query");
     if (!context) throw std::runtime_error("native CUDA preload requires a current context");
+    {
+        std::lock_guard lock(state.mutex);
+        state.context_devices[context] = device;
+    }
     std::unordered_set<std::uint64_t> libraries_seen, modules_seen;
     std::unordered_set<CUfunction> functions_seen;
     std::size_t unavailable = 0;
@@ -232,6 +241,47 @@ void CUDARTAPI __cudaUnregisterFatBinary(void** module) {
 }
 
 namespace foxburrow {
+
+void report_native_module_inventory() noexcept try {
+    struct ContextCount { int device; std::size_t live = 0, recent = 0; };
+    std::map<CUcontext, ContextCount> contexts;
+    std::size_t libraries = 0, recent_libraries = 0, modules = 0;
+    std::uint64_t sequence = 0, module_unloads = 0, library_unloads = 0;
+    bool incomplete = false;
+    {
+        auto& state = registry();
+        std::lock_guard lock(state.mutex);
+        sequence = state.next_serial - 1;
+        if (sequence == state.last_reported_serial) return;
+        libraries = state.libraries.size(); modules = state.modules.size();
+        module_unloads = state.module_unloads; library_unloads = state.library_unloads;
+        incomplete = state.incomplete.load(std::memory_order_relaxed);
+        for (const auto& [library, serial] : state.libraries) {
+            (void)library;
+            if (serial > state.last_reported_serial) ++recent_libraries;
+        }
+        for (const auto& [module, info] : state.modules) {
+            (void)module;
+            auto [where, inserted] = contexts.try_emplace(info.context, ContextCount{-1});
+            if (inserted)
+                if (const auto known = state.context_devices.find(info.context); known != state.context_devices.end())
+                    where->second.device = known->second;
+            ++where->second.live;
+            if (info.serial > state.last_reported_serial) ++where->second.recent;
+        }
+        state.last_reported_serial = sequence;
+    }
+    spdlog::info("[native-code] inventory sequence={} libraries={} new-libraries={} modules={} "
+                 "module-unloads={} library-unloads={} incomplete={}",
+                 sequence, libraries, recent_libraries, modules, module_unloads, library_unloads, incomplete);
+    for (const auto& [context, count] : contexts) {
+        (void)context;
+        spdlog::info("[native-code] cuda:{} observed-modules={} new-modules={}",
+                     count.device, count.live, count.recent);
+    }
+} catch (...) {
+    // Diagnostics cannot affect registration, ownership or execution.
+}
 
 void install_native_module_inventory() {
     static std::once_flag once;

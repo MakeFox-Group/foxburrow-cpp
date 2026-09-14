@@ -2024,15 +2024,8 @@ GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
                        .div(255.0f)
                        .clamp(0.0f, 1.0f);
 
-    // We're standalone — no aux_dev probing, the stage scheduler already
-    // routed us to the card it picked. Pass keep={} so ESRGAN can use
-    // the maximum available activations budget (we don't need to
-    // preserve any SDXL components on this stage).
-    auto esrgan = sdxl_esrgan_upscale(
-        (*this), img01, req.hires_upscaler,
-        req.upscale_tile_batch, /*aux_dev=*/std::nullopt,
-        /*keep_components=*/{});
-    auto up = std::move(esrgan.img_upscaled);
+    auto up = sdxl_esrgan_upscale(
+        (*this), img01, req.hires_upscaler, req.upscale_tile_batch);
     up = sdxl_bicubic_to_target(up, hr_height, hr_width);
 
     // Convert back to GeneratedImage (uint8 row-major H×W×3).

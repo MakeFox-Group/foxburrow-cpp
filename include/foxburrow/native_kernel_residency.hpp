@@ -6,6 +6,10 @@ namespace foxburrow {
 // native handles; all CUDA enumeration/loading happens outside callbacks.
 void install_native_module_inventory();
 
+// CPU-only telemetry. Reports changes since its preceding observation; never
+// queries driver memory or affects stage admission.
+void report_native_module_inventory() noexcept;
+
 // Boot only, before the physical budget is sealed and work is accepted. Loads
 // every kernel registered with the linked CUDA runtime and every observed
 // driver module on this physical card, without executing kernels or allocating

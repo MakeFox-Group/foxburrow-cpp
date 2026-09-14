@@ -220,6 +220,7 @@ struct Qwen3ModelImpl : torch::nn::Module {
         if (streamer_.tenant.empty())
             streamer_.tenant = fb::WeightTenantScope::current();
     }
+    void materialize_diffusion_layers(const Qwen3StreamingSource& source);
     Qwen3StreamingSource streamer_;
     // Forward declared so the header doesn't drag in cuda_runtime; lives in
     // qwen3_encoder.cpp with the rest of the streaming machinery.

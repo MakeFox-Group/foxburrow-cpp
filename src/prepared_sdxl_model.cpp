@@ -1,6 +1,7 @@
 #include "foxburrow/prepared_sdxl_model.hpp"
 
 #include "foxburrow/job.hpp"
+#include "foxburrow/lora.hpp"
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/sdxl_components.hpp"
@@ -35,7 +36,9 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::snapshot() const {
 
 void PreparedSdxlModel::prepare_image_inputs(Job& owner, const GenerateParams& req, const ClipBPE& tokenizer) {
     if (owner.attempt_id() != attempt_) throw std::logic_error("image preparation attempt changed");
-    const auto prepared = prepare_sdxl_inpaint_host(req);
+    const auto weights = snapshot();
+    if (!weights) throw std::logic_error("image preparation preceded model metadata");
+    const auto prepared = prepare_sdxl_inpaint_host(req, weights->inference_dtype);
     const auto prompts = prepare_sdxl_prompts_host(req, tokenizer);
     owner.add_hold(std::const_pointer_cast<PreparedSdxlPrompts>(prompts));
     owner.add_hold(std::const_pointer_cast<PreparedInpaint>(prepared));
@@ -81,6 +84,18 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     if (old && (old->base.sha256 != next->base.sha256 ||
                 old->stack_sig != next->stack_sig || old->request_sig != next->request_sig))
         throw std::logic_error("prepared SDXL attempt changed content");
+    if (!cached_only && next->metadata_ready && !next->baked && !next->stack.empty()) {
+        next->clip_l_factors = prepare_lora_factors(*next->checkpoint->clip_l, next->stack,
+            "lora_te1_text_model_", false, next->inference_dtype,
+            {ModelFamily::SDXL, ModelSubkind::SdxlClipL, next->label});
+        next->clip_g_factors = prepare_lora_factors(*next->checkpoint->clip_g, next->stack,
+            "lora_te2_", true, next->inference_dtype,
+            {ModelFamily::SDXL, ModelSubkind::SdxlClipG, next->label});
+        if (!next->gpu_bake)
+            next->unet_factors = prepare_lora_factors(*next->checkpoint->unet, next->stack,
+                "lora_unet_", false, next->inference_dtype,
+                {ModelFamily::SDXL, ModelSubkind::SdxlUnet, next->label});
+    }
     ContentDigest commitment;
     commitment.field("foxburrow-sdxl-commit-v1");
     commitment.field(next->base.sha256);

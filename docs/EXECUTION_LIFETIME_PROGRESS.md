@@ -167,3 +167,10 @@ copy sharing credit; that scheduler integration is separate ongoing work.
 No accumulated changes have been built or exercised yet. Remaining work includes
 LTX exact stage declarations and mode migration, shared-event retirement audit,
 opaque encoder workspace accounting and the coordinated real-workload gate.
+
+LTX source checkpoint (2026-09-14, unbuilt and untested):
+- Replaced VAE decode's free-space guesses, private eviction and OOM-driven tile changes with the committed stage alternative. VAE plans enumerate actual source convolution shapes and selected native workspaces, full intermediates and output ownership for untiled and halo-expanded spatial tiling.
+- Spatial tiles now copy valid cores after the complete decoder receptive-field halo; removed feathering and its second output-sized accumulation canvas. The decoder has channel-only normalization, so this does not discard spatial-global statistics. Numerical parity and convolution API integration remain workload release gates.
+- Fused VAE PixelNorm and SiLU into a one-output CUDA operator with float accumulation and inference-dtype rounding between the operations. Removed random VAE parameter initialization and GPU-to-host master capture; prepared CPU source views retain the actual mixed dtype storage.
+- LTX text tokenization/gather runs in its CPU storage stage and its immutable prompt object survives through the runner's completion/quarantine owner. Image decoding, resizing and normalization now run in the CPU preparation stage and publish an explicit tensor input to the VAE encoder.
+- Replaced the LTX leaf group's scalar family constants and private reserve/eviction calls with exact resource-plan delegation. VAE leaves are implemented; Gemma/projection, connectors, DiT/graph/Sage and encoder internal-resource declarations remain unfinished. No partial plan is marked complete.

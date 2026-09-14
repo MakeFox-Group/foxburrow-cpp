@@ -20,6 +20,7 @@ namespace foxburrow {
 
 class Weights;
 class PreparedSdxlModel;
+class PreparedLoraPublication;
 struct PreparedGenerateHost;
 struct PreparedAnimaText;
 
@@ -56,7 +57,7 @@ struct PreparedSdxlPrompts;
 struct PreparedInpaint {
     bool active = false, full_res = false;
     int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-    torch::Tensor orig_img, overlay_mask, img_proc_hwc, mask_proc;
+    torch::Tensor orig_img, overlay_mask, img_proc_hwc, mask_proc, encode_image;
 };
 
 // The single canonical request struct for a Generate job. Owned by
@@ -299,7 +300,7 @@ struct GenerateParams {
     std::string sampler   = "euler_a";   // historical default
     std::string scheduler = "karras";    // historical default
 };
-std::shared_ptr<const PreparedInpaint> prepare_sdxl_inpaint_host(const GenerateParams& req);
+std::shared_ptr<const PreparedInpaint> prepare_sdxl_inpaint_host(const GenerateParams& req, c10::ScalarType dtype);
 
 
 struct GeneratedImage {
@@ -446,6 +447,7 @@ private:
 // its asynchronous consumers complete; diagnostic stage records keep no pin.
 struct PreparedHostStorage {
     std::vector<std::shared_ptr<ModelBase>> owners;
+    std::vector<std::shared_ptr<const void>> prepared_inputs;
     static void quarantine(std::shared_ptr<PreparedHostStorage> owner) noexcept {
         if (owner) owner->retained_after_failed_completion_.store(owner, std::memory_order_release);
     }
@@ -467,6 +469,7 @@ struct PreparedGenerateHost {
     // and execution. GPU placement never repeats BPE or prompt formatting.
     std::vector<std::int64_t> text_tokens;
     std::shared_ptr<const PreparedAnimaText> anima_text;
+    std::shared_ptr<PreparedLoraPublication> text_lora_factors;
 };
 
 // Forge-style auto-detection on a SDXL checkpoint state_dict.

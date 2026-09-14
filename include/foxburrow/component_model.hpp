@@ -40,7 +40,6 @@
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_base.hpp"
 #include "foxburrow/model_cache.hpp"         // masters live in ModelPool, not here
-#include "foxburrow/model_loader_gate.hpp"   // bound concurrent cold disk reads
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/pcie_topology.hpp"
 
@@ -223,31 +222,9 @@ protected:
         const auto& loader    = lp.loader;
         const auto& min_bytes = lp.min_bytes;
         const auto before = allocated_bytes_on(device);
-        // DISK-LOADER GATE. `loader` is the multi-GiB read off the mmap, and this
-        // is the path EVERY non-SDXL family materialises through — Z-Image,
-        // Flux2, Anima, Wan, LTX, the VAEs. The gate originally wrapped
-        // FileCache::get, which served exactly those; FileCache was deleted and
-        // the permit went with it, leaving `max_parallel_loads` governing only
-        // the SDXL checkpoint pool and the VLM while the header still advertised
-        // whole-daemon coverage. Model::on()'s latch does not substitute: it
-        // serialises the same model on the same CARD, so four cards cold-loading
-        // one DiT issued four unbounded concurrent reads.
-        //
-        // Held across the loader only. The GPU phase below (sync, accounting,
-        // registration) is not disk work, and holding a permit through it would
-        // shrink effective read concurrency for no benefit.
-        // PHASE B when this family has opted in AND a master exists: build the
-        // shape and DMA the host master into it. No gate permit -- there is no
-        // disk read to bound. This is the whole point of the master: a VRAM
-        // eviction costs an H2D, not a re-read plus a re-parse plus a re-convert.
-        // HOST MASTER for a streamed component: built from the file ONCE, before
-        // the loader runs, so the loader can point its block source at RAM.
-        //
-        // install_master_once() is single-flight across ALL CARDS. The plain
-        // check-then-set this replaced was guarded only by ensure_locked_'s
-        // PER-CARD latch, so two cards both saw no master, both built one, and
-        // both assigned -- freeing the loser's Weights while `master().get()`
-        // below had already handed the raw pointer to the family loader.
+        // Sources and dtype transforms were admitted by the CPU preparation
+        // dependency. Device materialization only binds those immutable views
+        // and submits H2D; it must never wait on the cold disk-reader gate.
         // ---- LIFETIME AND TENANT, FOR EVERY FAMILY, AT ONE PLACE ----------
         //
         // Section 0.1: one loading path, every engine, no exceptions. Families
@@ -303,18 +280,6 @@ protected:
                 _host_build_ls.emplace(k, label_);
             }
             const auto installed = this->install_master_once([&] {
-                // GATE THE FILE READ. The permit used to be taken only in the
-                // `else` branch below, around the family loader -- but when
-                // host_fn_ is set this multi-GiB capture_file_to_host IS the cold
-                // path, and for families that also pass a builder (Wan) `restored`
-                // then becomes true and that else branch never runs at all. So the
-                // single largest read in the daemon was the one read nothing
-                // bounded: N cards cold-loading Gemma/Qwen3 issued N unbounded
-                // concurrent reads.
-                //
-                // install_master_once already serialises the SAME component across
-                // cards; this bounds DIFFERENT components against each other.
-                auto gate_token = model_loader_gate().acquire();
                 return host_fn_(device, dtype_);
             });
             if (!had && installed)
@@ -420,7 +385,6 @@ protected:
                                                     rs.converted_bytes / (1024.0 * 1024.0))
                                       : std::string{});
         } else {
-            auto gate_token = model_loader_gate().acquire();
             loader(*model, device, dtype_, master_pin);
         }
         // Same again for the cold-load path: this lane's uploads must be visible

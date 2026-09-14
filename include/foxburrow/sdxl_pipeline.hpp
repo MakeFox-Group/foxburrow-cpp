@@ -19,39 +19,6 @@ namespace foxburrow {
 
 class Weights;
 
-// Callback the pipeline uses to find an aux GPU where a given model is
-// pinned/warm — typically supplied by the Dispatcher so the SDXL hires-fix
-// path can hand ESRGAN off to a card that's not busy with UNet.
-// Returns std::nullopt when no aux is available; pipeline then runs locally.
-using AuxDeviceFinder =
-    std::function<std::optional<torch::Device>(const std::string& model_name)>;
-
-// Callback the pipeline uses BEFORE VAE decode to decide whether to run
-// locally or hand the latent off to a sibling card. The finder considers:
-//   - whether a sibling already has the requested VAE file resident
-//     (saves the 320 MiB VAE reload over PCIe — biggest single win)
-//   - whether local has the room without evicting (cheapest of all)
-//   - free VRAM on other siblings (fallback)
-// `vae_identity` + `vae_qualifier` identify the desired VAE in the global
-// VAECache. The finder uses these only as an opaque cache key. Both flavours
-// spell identity as a string (VAECache::identity_of):
-//   override:  identity = the VAE file's path , qualifier = ""
-//   embedded:  identity = "embedded@<bag address>" , qualifier = "embedded"
-// Returns std::nullopt for "stay local"; otherwise the target device.
-using VAEAuxFinder = std::function<std::optional<torch::Device>(
-    std::size_t predicted_bytes,
-    const std::string& vae_identity,
-    const std::string& vae_qualifier)>;
-
-// Callback the hires-fix path uses BEFORE running ESRGAN. Same unified
-// placement contract as the VAE finder: prefer cards where the upscaler
-// is already resident, then cards with enough free VRAM, then cards that
-// can make room via minimum eviction. Returns std::nullopt to stay on
-// the current device (no handoff).
-using UpscalerAuxFinder = std::function<std::optional<torch::Device>(
-    const std::string& model_name,
-    std::size_t predicted_bytes)>;
-
 // Thrown by SDXLPipeline::encode_prompts_only when its OWN output is
 // non-finite. A DISTINCT type, not a bare runtime_error, so the text-encode
 // stage can force a cold reacquire of the encoders and rethrow without also
@@ -563,7 +530,8 @@ public:
     };
 
     PreDecodeResult generate_base_no_decode(const GenerateParams& req,
-                                            const EncodedPrompts* pre = nullptr);
+                                            const EncodedPrompts* pre,
+                                            const torch::Tensor& initial_latent = {});
     GeneratedImage  vae_decode_x_final(const torch::Tensor& x_final_cpu,
                                        int width, int height,
                                        const GenerateParams& req);
@@ -576,6 +544,7 @@ public:
     // pinned safetensors on the next encode — a few hundred ms but
     // worth it for the cross-GPU steering benefit on tight cards.
     EncodedPrompts encode_prompts_only(const GenerateParams& req);
+    torch::Tensor initial_vae_encode_only(const GenerateParams& req);
 
     // Stage 2a — pre-hires (split version). ESRGAN upscale + bicubic resize
     // to the hires target. Returns the upscaled RGB image at
@@ -641,32 +610,12 @@ public:
     // wrapper.
     const ClipBPE& bpe() const { return bpe_; }
 
-    // Optional: set a callback the hires-fix path can use to discover an
-    // aux device for ESRGAN. Defaults to no-aux (local run).
-    void set_aux_finder(AuxDeviceFinder f) { aux_finder_ = std::move(f); }
-    const AuxDeviceFinder& aux_finder() const { return aux_finder_; }
-
-    // Optional: set a callback for cross-GPU VAE handoff. When the local
-    // card lacks headroom, the pipeline transfers the latent to the
-    // returned device and decodes there via the global VAECache.
-    void set_vae_aux_finder(VAEAuxFinder f) { vae_aux_finder_ = std::move(f); }
-    const VAEAuxFinder& vae_aux_finder() const { return vae_aux_finder_; }
-
-    // Optional: smart upscaler placement finder for the hires-fix path —
-    // supersedes the legacy aux_finder_ (which was pinned-only). Uses the
-    // unified placement algorithm to consider cache residency, free VRAM,
-    // and minimum-eviction cost together.
-    void set_upscaler_aux_finder(UpscalerAuxFinder f) { upscaler_aux_finder_ = std::move(f); }
-    const UpscalerAuxFinder& upscaler_aux_finder() const { return upscaler_aux_finder_; }
 
 private:
     // Apply req.vae_dtype to the SdxlComponentOwner (empty → config default).
     void apply_vae_dtype(const GenerateParams& req);
 
     const ClipBPE& bpe_;
-    AuxDeviceFinder    aux_finder_;
-    VAEAuxFinder       vae_aux_finder_;
-    UpscalerAuxFinder  upscaler_aux_finder_;
 };
 
 }  // namespace foxburrow

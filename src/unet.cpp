@@ -328,76 +328,8 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
         v = to_v->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
     }
 
-    // WHICH BACKEND IS SDPA ACTUALLY CHOOSING?
-    //
-    // The NaN was born here: the trace named attn1.to_out with an already-NaN
-    // input while to_q/to_k/to_v came through the same detector clean, so SDPA
-    // turned finite q/k/v into NaN. The mechanism is the MATH fallback
-    // accumulating the softmax in fp16 (see setAllowFP16BF16ReductionMathSDP in
-    // main.cpp) -- but that only holds if the math backend is ever selected.
-    //
-    // A clean run cannot show that; it looks identical whether the fix works or
-    // the fallback simply never fires. So count the choice. _fused_sdp_choice is
-    // a host-side shape inspection, negligible against the attention it
-    // precedes, and the counters are plain statics read on a slow path.
-    //
-    // This is the same discipline that caught the fp16 saturation clamp being
-    // dead: measure the mechanism, not the absence of the symptom.
-    // MEASURE q, k, v AND THE OUTPUT DIRECTLY.
-    //
-    // The claim "q/k/v were finite and SDPA produced the NaN" was INFERRED from
-    // to_q/to_k/to_v going unflagged through the promoted-linear detector. That
-    // is not the same as checking them, and the backend census has already shown
-    // one inference from this bug to be wrong (the math fallback is never
-    // selected -- flash is, 100% of calls). So check the tensors themselves.
-    {
-        auto& tr = foxburrow::fp8::nan_trace();
-        if (tr.armed.load(std::memory_order_relaxed) && tr.attn_bad_dev.defined()) {
-            foxburrow::fp8::count_nonfinite(q, tr.attn_bad_dev, 0);
-            foxburrow::fp8::count_nonfinite(k, tr.attn_bad_dev, 1);
-            foxburrow::fp8::count_nonfinite(v, tr.attn_bad_dev, 2);
-            // AND HOW BIG. The census has pinned the NaN to attn1's output with
-            // a clean norm1 input, so SDPA makes it from finite q/k/v. Whether
-            // those are ordinary (~1-10) or enormous (~1e4) decides the fix:
-            // enormous means fp16 magnitude and a scale is the answer; ordinary
-            // means the flash kernel itself is wrong for this shape.
-            if (tr.attn_mag_dev.defined()) {
-                foxburrow::fp8::amax_into(q, tr.attn_mag_dev, 0);
-                foxburrow::fp8::amax_into(k, tr.attn_mag_dev, 1);
-                foxburrow::fp8::amax_into(v, tr.attn_mag_dev, 2);
-            }
-        }
-    }
-
-    {
-        static std::atomic<long> sdp_choice[8]{};
-        static std::atomic<long> sdp_calls{0};
-        int which = -1;
-        try {
-            which = static_cast<int>(at::_fused_sdp_choice(
-                q, k, v, {}, 0.0, /*is_causal=*/false));
-        } catch (...) {}
-        if (which >= 0 && which < 8) sdp_choice[which].fetch_add(1, std::memory_order_relaxed);
-        const long n = sdp_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-        if ((n % 20000) == 0) {
-            spdlog::info("[sdp-backend] {} calls — flash={} memEff={} math={} cuDNN={} "
-                         "(math is the one that accumulated softmax in fp16)",
-                         n,
-                         sdp_choice[1].load(), sdp_choice[2].load(),
-                         sdp_choice[0].load(), sdp_choice[3].load());
-        }
-    }
-
     auto out = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
-
-    {
-        auto& tr = foxburrow::fp8::nan_trace();
-        if (tr.armed.load(std::memory_order_relaxed) && tr.attn_bad_dev.defined())
-            foxburrow::fp8::count_nonfinite(out, tr.attn_bad_dev, 3);
-        if (tr.armed.load(std::memory_order_relaxed) && tr.attn_mag_dev.defined())
-            foxburrow::fp8::amax_into(out, tr.attn_mag_dev, 3);
-    }
 
     out = out.transpose(1, 2).contiguous().view({B, Tq, H * D});
     return to_out->forward(out);
@@ -468,45 +400,9 @@ BasicTransformerBlockImpl::BasicTransformerBlockImpl(int dim, int context_dim, i
 }
 
 torch::Tensor BasicTransformerBlockImpl::forward(const torch::Tensor& x, const torch::Tensor& context) {
-    // PER-OP NaN CENSUS INSIDE THE BLOCK.
-    //
-    // The origin reading landed on attn1.to_q with an ALREADY-NaN input --
-    // to_q's input is this block's hidden state, so the NaN exists before
-    // attention runs, and the promoted-linear detector can only say "between
-    // execution #386 and #387". What sits between two adjacent promoted linears
-    // is exactly this function: three LayerNorms, three residual adds, and the
-    // GEGLU inside ff. Block-level flags are too coarse to see any of them, and
-    // the retired saturation counter looked only at block boundaries, by which
-    // point an inside-block overflow has already become NaN rather than inf.
-    //
-    // Nine slots, one per intermediate, counting NON-FINITE (inf or NaN) so an
-    // overflow is caught at the step that produces it rather than one step later
-    // when a subtraction turns it into NaN. Device-side, no sync, and only while
-    // the trace is armed.
-    auto& tr = foxburrow::fp8::nan_trace();
-    const bool census = tr.armed.load(std::memory_order_relaxed)
-                     && tr.block_op_dev.defined();
-    // ORDERED, not counted. (block_seq * 16 + slot) under atomicMin gives the
-    // earliest bad op in execution order across the whole forward; a plain count
-    // per slot cannot, because every block after the first bad one inherits a
-    // bad input and lights every slot.
-    const int bseq = census ? tr.block_seq.fetch_add(1, std::memory_order_relaxed) : 0;
-    const auto op = [&](const torch::Tensor& t, int slot) {
-        if (!census) return;
-        foxburrow::fp8::count_nonfinite(t, tr.block_op_dev, slot);
-        foxburrow::fp8::nan_flag_first(t, bseq * 16 + slot, tr.first_op_dev);
-    };
-
-    op(x, 0);                                              // block input
-    auto n1 = norm1->forward(x);              op(n1, 1);   // LayerNorm 1
-    auto a1 = attn1->forward(n1, torch::Tensor{}); op(a1, 2);  // self-attn out
-    auto h  = x + a1;                         op(h,  3);   // residual 1
-    auto n2 = norm2->forward(h);              op(n2, 4);   // LayerNorm 2
-    auto a2 = attn2->forward(n2, context);    op(a2, 5);   // cross-attn out
-    h       = h + a2;                         op(h,  6);   // residual 2
-    auto n3 = norm3->forward(h);              op(n3, 7);   // LayerNorm 3
-    auto f3 = ff->forward(n3);                op(f3, 8);   // GEGLU feed-forward
-    h       = h + f3;                         op(h,  9);   // residual 3
+    auto h = x + attn1->forward(norm1->forward(x), torch::Tensor{});
+    h = h + attn2->forward(norm2->forward(h), context);
+    h = h + ff->forward(norm3->forward(h));
     return h;
 }
 
@@ -850,40 +746,6 @@ torch::Tensor SDXLUNetImpl::forward(
     std::vector<torch::Tensor> skips;
     skips.reserve(N);
 
-    // UPSTREAM BISECT. The birthplace trace localised the NaN to "already NaN
-    // when the first promoted linear is reached" -- and the promoted linears
-    // start at input_blocks.4.1, so everything before that was invisible. This
-    // flags `h` after each block with the SAME device-side, no-sync kernel, so
-    // the report can name the block that produced it rather than the first one
-    // that noticed.
-    //
-    // Indices are offset by a large negative base so a block always sorts BEFORE
-    // any linear's index under the atomicMin, and the two numbering schemes
-    // cannot be confused in the log.
-    // The fp16 saturation clamp that stood here is GONE. It was added on the
-    // theory that a conv overflowed to inf and inf + (-inf) became NaN -- and
-    // the counter added to prove it reported "none, no inf was produced in the
-    // block stack" on all ten firings. The theory was wrong, the clamp never
-    // fired, and a clamp on every block output is real bandwidth. The NaN is
-    // born in scaled_dot_product_attention; see setAllowFP16BF16ReductionMathSDP
-    // in main.cpp.
-
-    constexpr int kBlockIdxBase = -10000;
-    const auto flag_block = [&](int slot) {
-        auto& tr = foxburrow::fp8::nan_trace();
-        if (tr.armed.load(std::memory_order_relaxed))
-            foxburrow::fp8::nan_flag_first(h, kBlockIdxBase + slot, tr.first_block_dev);
-    };
-    // `emb` feeds every ResBlock, so a NaN there poisons the whole stack while
-    // x itself reads clean -- and the INPUT SCAN only ever checked x, t,
-    // context and added_cond, never emb.
-    {
-        auto& tr = foxburrow::fp8::nan_trace();
-        if (tr.armed.load(std::memory_order_relaxed))
-            foxburrow::fp8::nan_flag_first(emb, kBlockIdxBase - 1, tr.first_block_dev);
-    }
-    flag_block(0);   // the latent as it enters, before any block
-
     auto run_input_block = [&](std::size_t i) {
         auto child = input_blocks[i];
         if (i == 0) {
@@ -892,7 +754,6 @@ torch::Tensor SDXLUNetImpl::forward(
         } else {
             h = child->as<TimestepEmbedSequentialImpl>()->forward(h, emb, context);
         }
-        flag_block(static_cast<int>(i) + 1);
     };
 
     auto run_output_block = [&](std::size_t i) {

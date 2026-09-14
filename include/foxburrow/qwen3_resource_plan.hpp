@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/resource_liveness.hpp"
+#include "foxburrow/model_family.hpp"
 #include <torch/types.h>
 
 namespace foxburrow {
@@ -14,6 +15,7 @@ struct Qwen3Geometry {
     int head_width = 128;
     std::int64_t intermediate = 9728;
 };
+Qwen3Geometry diffusion_qwen3_geometry(ModelFamily family);
 
 // Replays the tensor ownership of Qwen3Model's diffusion text encoders. The
 // caller owns weights, streamed conversions and inputs in its stage plan.

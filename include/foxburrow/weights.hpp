@@ -394,25 +394,30 @@ inline Weights capture_module_to_host(torch::nn::Module& m,
     return w;
 }
 
-// PHASE B. Allocate every parameter on-device and DMA the master in.
-//
-// NON-FLOATING TENSORS KEEP THEIR OWN DTYPE. Casting an integer index buffer to
-// the inference dtype is not a theoretical hazard: libtorch's
-// Module::to(device, dtype) does exactly that (PyTorch's Python equivalent skips
-// integers), and it is what makes BiRefNet's Swin relative_position_index blow
-// up inside index_select with "gather(): Expected dtype int32/int64". Keeping
-// the rule here means no caller has to remember it.
+// Allocate the exact prepared representation, including floating statistics,
+// integer indices and channel-last strides, then DMA directly into it.
 inline LoadStats restore_module_from_host(torch::nn::Module& m, const Weights& w,
                                           torch::Device dev, c10::ScalarType dt) {
     torch::NoGradGuard ng;
-    auto alloc = [&](torch::Tensor& t) {
-        if (!t.defined() || t.numel() == 0) return;
-        const auto td = at::isFloatingType(t.scalar_type()) ? dt : t.scalar_type();
-        t.set_data(at::empty(t.sizes(), at::TensorOptions().device(dev).dtype(td)));
+    std::vector<std::pair<torch::Tensor, const torch::Tensor*>> bindings;
+    const auto validate = [&](const auto& named) {
+        for (const auto& kv : named) {
+            const auto& target = kv.value();
+            if (!target.defined() || target.numel() == 0) continue;
+            const auto* source = w.get(kv.key());
+            if (!source || !source->defined() || source->sizes() != target.sizes() ||
+                !source->device().is_cpu() || !source->is_non_overlapping_and_dense() ||
+                (!target.is_floating_point() && source->scalar_type() != target.scalar_type()))
+                throw std::logic_error("prepared module storage disagrees with target: " + kv.key());
+            bindings.emplace_back(target, source);
+        }
     };
+    validate(m.named_parameters(true));
+    validate(m.named_buffers(true));
     const auto t_alloc0 = std::chrono::steady_clock::now();
-    for (auto& kv : m.named_parameters(/*recurse=*/true)) alloc(kv.value());
-    for (auto& kv : m.named_buffers(/*recurse=*/true))    alloc(kv.value());
+    for (auto& [target, source] : bindings)
+        target.set_data(at::empty_strided(source->sizes(), source->strides(),
+            at::TensorOptions().device(dev).dtype(source->scalar_type())));
     const double alloc_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t_alloc0).count();
     // load_into DMAs through PinnedStagingRing::copy_h2d and reports

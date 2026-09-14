@@ -1,4 +1,6 @@
 #include "foxburrow/ltx_vae.hpp"
+#include "foxburrow/model_source.hpp"
+#include "foxburrow/weights.hpp"
 
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/reduction_plan.hpp"
@@ -13,6 +15,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -23,12 +26,8 @@ namespace {
 
 // Conv3d with SPATIAL padding only — the temporal axis is padded causally by the
 // caller, so padding here is (0, 1, 1).
-torch::nn::Conv3d conv3d_k3(int64_t in_ch, int64_t out_ch) {
-    return torch::nn::Conv3d(
-        torch::nn::Conv3dOptions(in_ch, out_ch, {3, 3, 3})
-            .stride({1, 1, 1})
-            .padding({0, 1, 1})
-            .bias(true));
+LtxVaeConv conv3d_k3(int64_t in_ch, int64_t out_ch) {
+    return LtxVaeConv(in_ch, out_ch);
 }
 
 // Temporal padding by REPLICATION (never zeros — zeros darken and destabilise
@@ -61,15 +60,8 @@ torch::Tensor pad_t(const torch::Tensor& x, bool causal) {
 // The decoder is non-causal for this checkpoint; the ENCODER remains causal.
 constexpr bool kDecoderCausal = false;
 
-torch::Tensor causal_conv(torch::nn::Conv3d& c, const torch::Tensor& x, bool causal) {
+torch::Tensor causal_conv(LtxVaeConv& c, const torch::Tensor& x, bool causal) {
     return c->forward(pad_t(x, causal));
-}
-
-// x / sqrt(mean(x^2, dim=1) + 1e-8) — parameter-free, over the CHANNEL axis.
-torch::Tensor pixel_norm(const torch::Tensor& x) {
-    auto x32 = x.to(torch::kFloat32);
-    auto d = torch::sqrt(reduce_fp32(x32.pow(2), 1, Fp32Reduction::Mean, true) + 1e-8);
-    return (x32 / d).to(x.scalar_type());
 }
 
 }  // namespace
@@ -81,8 +73,8 @@ LtxVaeResBlockImpl::LtxVaeResBlockImpl(int64_t ch, bool causal) : causal_(causal
 }
 
 torch::Tensor LtxVaeResBlockImpl::forward(const torch::Tensor& x) {
-    auto h = causal_conv(conv1, torch::silu(pixel_norm(x)), causal_);
-    h = causal_conv(conv2, torch::silu(pixel_norm(h)), causal_);
+    auto h = causal_conv(conv1, ltx_pixel_norm_silu(x), causal_);
+    h = causal_conv(conv2, ltx_pixel_norm_silu(h), causal_);
     // norm3 is Identity and there is no conv_shortcut (in == out), so the
     // residual is the raw input.
     return x + h;
@@ -204,7 +196,7 @@ torch::Tensor LtxVideoVAEImpl::encode(const torch::Tensor& px) {
 
     x = causal_conv(enc_conv_in, x, /*causal=*/true);
     for (auto& [idx, m] : enc_blocks_) { (void)idx; x = m.forward<torch::Tensor>(x); }
-    x = causal_conv(enc_conv_out, torch::silu(pixel_norm(x)), /*causal=*/true);   // [B,129,T,h,w]
+    x = causal_conv(enc_conv_out, ltx_pixel_norm_silu(x), /*causal=*/true);   // [B,129,T,h,w]
 
     // latent_log_var "uniform": 128 means + 1 shared logvar. Only means are used.
     auto means = x.narrow(1, 0, kLatentChannels);
@@ -360,7 +352,7 @@ torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z) {
         (void)idx;
         x = m.forward<torch::Tensor>(x);
     }
-    x = causal_conv(conv_out, torch::silu(pixel_norm(x)), kDecoderCausal);   // [B,48,T,H,W]
+    x = causal_conv(conv_out, ltx_pixel_norm_silu(x), kDecoderCausal);   // [B,48,T,H,W]
 
     // 48 -> 3 by pixel-unshuffle of 4. The channel axis decomposes as
     // (c p r q) with p the temporal patch (1 here), and the output pairs
@@ -377,91 +369,42 @@ torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z) {
     return (x + 1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);
 }
 
-void LtxVideoVAEImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
-    torch::NoGradGuard ng;
-    // WEIGHTS, not Transient (section 0.1). Same defect the H3 and Gemma
-    // encoders had: a per-tensor loader that never declared a lifetime, so its
-    // weights inherited the enclosing stage's Transient bracket, were offered a
-    // ~384 MiB lane band, missed, and fell through to the STOCK allocator on a
-    // card where the arena holds 30 of 32 GiB.
-    //
-    // This one was reached in production, repeatedly. Job 31122269 failed SEVEN
-    // consecutive times on ltx_vae_decode with `untiled decode needs 10.0 GiB,
-    // 1.0 GiB free — evicting 9.0 GiB`, an eviction that returned 0 MiB, and
-    // OOM-pre-teardown / OOM-post-teardown byte-identical -- because none of the
-    // memory it was trying to reclaim was the arena's to give back.
-    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
-    int loaded = 0, missing = 0;
-
-    auto put = [&](torch::Tensor dst, const std::string& key) {
-        auto e = f.get(key);
-        if (!e) { spdlog::warn("[ltx-vae] missing {}", key); ++missing; return; }
-        std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
-        dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
-        // Page-locked source so the H2D is a real pinned DMA, not a pageable
-        // copy the driver silently double-buffers (measured ~0.25 GB/s pageable
-        // vs ~0.85 GB/s pinned across the WSL bus). The VAE reloads every decode.
-        const auto source = f.materialize_ready(key, dtype);
-        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), source.data_ptr(), source.nbytes(),
-            at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
-        ++loaded;
+Weights ltx_vae_host_weights(const ModelSource& source, c10::ScalarType dtype) {
+    const auto file = source.read();
+    Weights weights(source.path().stem().string(), "", dtype, file->home_node());
+    weights.set_storage_allocator(file->storage_allocator());
+    const auto bind = [&](const std::string& module, const std::string& key, c10::ScalarType type) {
+        auto tensor = file->materialize_ready(key, type);
+        weights.retain_storage(file->storage_for(tensor.const_data_ptr()));
+        weights.insert(module, std::move(tensor));
     };
-    auto put_conv = [&](torch::nn::Conv3d& c, const std::string& base) {
-        put(c->weight, base + ".weight");
-        put(c->bias,   base + ".bias");
+    const auto conv = [&](const std::string& module, const std::string& key) {
+        bind(module + ".weight", key + ".weight", dtype);
+        bind(module + ".bias", key + ".bias", dtype);
     };
-
-    put_conv(conv_in,  "decoder.conv_in.conv");
-    put_conv(conv_out, "decoder.conv_out.conv");
-
-    // blocks_ is in checkpoint order and carries its up_block index, so the
-    // per-block key prefix reconstructs directly.
-    std::vector<int> res_seen(ltx_vae_decoder_spec().size(), 0);
-    for (auto& [idx, m] : blocks_) {
-        const std::string p = "decoder.up_blocks." + std::to_string(idx);
-        if (auto* rb = m.ptr()->as<LtxVaeResBlockImpl>()) {
-            const int r = res_seen[static_cast<std::size_t>(idx)]++;
-            put_conv(rb->conv1, p + ".res_blocks." + std::to_string(r) + ".conv1.conv");
-            put_conv(rb->conv2, p + ".res_blocks." + std::to_string(r) + ".conv2.conv");
-        } else if (auto* ub = m.ptr()->as<LtxVaeUpsampleImpl>()) {
-            put_conv(ub->conv, p + ".conv.conv");
+    conv("conv_in", "decoder.conv_in.conv"); conv("conv_out", "decoder.conv_out.conv");
+    conv("enc_conv_in", "encoder.conv_in.conv"); conv("enc_conv_out", "encoder.conv_out.conv");
+    for (const bool encode : {false, true}) {
+        const auto& specs = encode ? ltx_vae_encoder_spec() : ltx_vae_decoder_spec();
+        int index = 0;
+        for (const auto& spec : specs) {
+            const auto module = std::string(encode ? "e" : "b") + std::to_string(index);
+            const auto prefix = std::string(encode ? "encoder.down_blocks." : "decoder.up_blocks.") + std::to_string(index++);
+            if (spec.res > 0) {
+                for (int r = 0; r < spec.res; ++r) {
+                    const auto mod = module + "_r" + std::to_string(r);
+                    const auto key = prefix + ".res_blocks." + std::to_string(r);
+                    conv(mod + ".conv1", key + ".conv1.conv");
+                    conv(mod + ".conv2", key + ".conv2.conv");
+                }
+            } else conv(module + (encode ? "_dn.conv" : "_up.conv"), prefix + ".conv.conv");
         }
     }
-
-    put_conv(enc_conv_in,  "encoder.conv_in.conv");
-    put_conv(enc_conv_out, "encoder.conv_out.conv");
-    std::vector<int> eres_seen(ltx_vae_encoder_spec().size(), 0);
-    for (auto& [idx, m] : enc_blocks_) {
-        const std::string p = "encoder.down_blocks." + std::to_string(idx);
-        if (auto* rb = m.ptr()->as<LtxVaeResBlockImpl>()) {
-            const int r = eres_seen[static_cast<std::size_t>(idx)]++;
-            put_conv(rb->conv1, p + ".res_blocks." + std::to_string(r) + ".conv1.conv");
-            put_conv(rb->conv2, p + ".res_blocks." + std::to_string(r) + ".conv2.conv");
-        } else if (auto* db = m.ptr()->as<LtxVaeDownsampleImpl>()) {
-            put_conv(db->conv, p + ".conv.conv");
-        }
-    }
-
-    // Per-channel latent statistics. Kept in fp32: they are a whitening
-    // transform, and rounding them into bf16 shifts the decoded range.
-    if (f.get("per_channel_statistics.mean-of-means")) {
-        // set_data, NOT assignment — these are REGISTERED BUFFERS and the module
-        // must keep owning them (see the constructor for why).
-        mean_of_means_.set_data(f.materialize_ready("per_channel_statistics.mean-of-means", torch::kFloat32).to(device));
-        std_of_means_.set_data(f.materialize_ready("per_channel_statistics.std-of-means", torch::kFloat32).to(device));
-        loaded += 2;
-    } else {
-        spdlog::warn("[ltx-vae] no per_channel_statistics — latents will NOT be "
-                     "un-normalised and the clip will look washed out");
-    }
-
-    spdlog::info("[ltx-vae] loaded {} tensors ({} missing) onto {} as {}",
-                 loaded, missing, device.str(), c10::toString(dtype));
-    if (missing) throw std::runtime_error("ltx-vae: " + std::to_string(missing) +
-                                          " missing tensors");
+    bind("per_channel_statistics_mean_of_means", "per_channel_statistics.mean-of-means", c10::kFloat);
+    bind("per_channel_statistics_std_of_means", "per_channel_statistics.std-of-means", c10::kFloat);
+    weights.finalize();
+    return weights;
 }
-
-
 
 // Diff the decoder against ComfyUI's Decoder from causal_video_autoencoder.py.
 

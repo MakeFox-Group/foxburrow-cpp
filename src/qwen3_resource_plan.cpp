@@ -6,6 +6,21 @@
 #include <algorithm>
 
 namespace foxburrow {
+Qwen3Geometry diffusion_qwen3_geometry(ModelFamily family) {
+    Qwen3Geometry geometry;
+    if (family == ModelFamily::Flux2) {
+        geometry.hidden = 4096;
+        geometry.intermediate = 12288;
+    } else if (family == ModelFamily::Anima) {
+        geometry.hidden = 1024;
+        geometry.intermediate = 3072;
+        geometry.layers = 28;
+        geometry.heads = 16;
+    } else if (family != ModelFamily::ZImage) {
+        throw std::invalid_argument("unsupported diffusion text family");
+    }
+    return geometry;
+}
 namespace {
 using Value = ResourceLiveness::Value;
 using Shape = std::vector<std::int64_t>;
@@ -112,7 +127,9 @@ public:
         k = rotate(k);
         auto attended = memory.tensor({batch, model.heads, tokens, model.head_width}, dtype);
         plan.compute_operations += 4.0 * batch * model.heads * tokens * tokens * model.head_width;
-        ++plan.operator_invocations;
+        plan.operator_invocations += attention->backend() == AttentionBackend::Math
+            ? 6 * static_cast<std::uint64_t>((tokens + attention->query_tile() - 1) / attention->query_tile())
+            : 1;
         attended = pointwise(attended);  // transpose(1, 2).contiguous()
         attended = memory.reshape(attended, {batch, tokens, model.heads * model.head_width});
         return linear(attended, model.hidden);

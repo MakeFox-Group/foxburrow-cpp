@@ -1,4 +1,6 @@
 #include "foxburrow/ltx_host_weights.hpp"
+#include "foxburrow/fp8_quant.hpp"
+#include <climits>
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
@@ -688,46 +690,16 @@ static std::string shape_str(const torch::Tensor& t) {
 // identical whether it reused a warm module or ran against freed storage. What
 // actually distinguishes them is the VALUES, and nothing logged them.
 //
-// One line per stage boundary with mean/std/min/max and a non-finite count.
-// Corrupt output is never subtle at this level: a stage reading freed or
-// reused memory produces NaN/Inf or a std orders of magnitude off, so the FIRST
-// bad line names the stage that broke and everything downstream is just
-// carrying it. Lane and token are included because the failures that survived
-// longest were cross-lane ones.
-//
-// Cost is a handful of reductions on tensors the stage just produced — micro-
-// seconds against multi-second stages — and it forces a sync-free .item() only
-// on already-computed values.
-void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& t,
-                              TenantId tok) const {
-    if (!t.defined() || t.numel() == 0) {
-        spdlog::info("[ltx-fp] lane={} {}: <empty>", lane_slot(), stage);
-        return;
-    }
-    auto f = t.detach().to(torch::kFloat32);
-    const auto finite = torch::isfinite(f);
-    const int64_t bad = f.numel() - finite.sum().item<int64_t>();
-    // Reduce over the finite subset so one NaN cannot mask the rest.
-    auto g = bad ? f.masked_select(finite) : f.reshape({-1});
-    const double mean = g.numel() ? g.mean().item<double>() : 0.0;
-    const double sd   = g.numel() > 1 ? g.std().item<double>() : 0.0;
-    const double lo   = g.numel() ? g.min().item<double>() : 0.0;
-    const double hi   = g.numel() ? g.max().item<double>() : 0.0;
-    // A SHAPE-SENSITIVE QUANTITY THAT NORMALISATION CANNOT FLATTEN.
-    //
-    // connect/ctx reported std=1.0000 on all 179 lines of the last run, because
-    // the connector normalises its output — the fingerprint was structurally
-    // incapable of detecting a corrupt context, which is precisely the tensor
-    // the DiT cross-attends to. mean/std/min/max are all preserved by a
-    // degenerate-but-normalised tensor; the sum of |x| weighted by position is
-    // not, so two different contexts of the same shape give different l1p.
-    const double l1 = g.numel() ? g.abs().sum().item<double>() : 0.0;
-    spdlog::log(bad ? spdlog::level::warn : spdlog::level::info,
-                "[ltx-fp] lane={} {}: shape={} mean={:.4f} std={:.4f} "
-                "min={:.4f} max={:.4f} l1={:.4e}{} tok={}",
-                lane_slot(), stage, shape_str(t), mean, sd, lo, hi, l1,
-                bad ? fmt::format(" NON-FINITE={}", bad) : std::string{},
-                tok);
+// Boundary validation is one fixed-size flag; no whole-clip casts, masks or
+// variable reductions may add undeclared storage to a completed stage.
+void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& tensor, TenantId token) const {
+    if (!tensor.defined() || tensor.numel() == 0)
+        throw std::runtime_error(std::string("LTX stage produced no tensor: ") + stage);
+    auto flag = torch::full({1}, INT_MAX, tensor.options().dtype(torch::kInt32));
+    fp8::nan_flag_first(tensor, 0, flag);
+    if (flag.item<int>() != INT_MAX)
+        throw std::runtime_error(std::string("LTX stage produced non-finite values: ") + stage);
+    spdlog::info("[ltx-output] lane={} stage={} shape={} token={}", lane_slot(), stage, shape_str(tensor), token);
 }
 
 // SharedModuleGuard is now foxburrow::SharedModuleGuard (shared_module_guard.cpp).
@@ -1398,87 +1370,17 @@ LtxLatentUpsampler& LtxPipeline::load_ups() {
 void LtxPipeline::unload_ups() { ups_token_ = kNoTenant; ups_ = LtxLatentUpsampler{nullptr}; }
 bool LtxPipeline::ups_loaded() const { return static_cast<bool>(ups_); }
 
-LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
-    // The decode needs only the latent, so the DiT goes first — otherwise the
-    // clip allocation lands on a card still holding 13.9 GiB of weights. These
-    // run unconditionally: when the VAE is already resident the weights are a
-    // no-op, but the caller's working set still has to be made room for.
-    unload_text(); unload_conn(); unload_dit(); unload_ups();
-
-    const ModelSource vs = bundle_.vae ? bundle_.vae : ModelSource(ltx_vae_path());
-    const auto payload = payload_hash_of(vs.content_tag() + ":ltx_vae");
-    // Store, not handle — see load_conn(). This is the same defect that made a
-    // VAE_DECODE complete in 35 ms with no reload on job 30886666.
-    // ...AND REFRESH THE TOKEN FROM THAT COPY.
-    //
-    // Checking residency but keeping the old token was half a fix. tae_token_ is
-    // what stage_image_encode / stage_vae_decode pin with
-    // (pin(ltx_active({tae_token_}))), and the store can evict and
-    // re-materialise a copy between jobs -- the new copy carries a NEW ledger
-    // token. Reusing the warm handle with the stale token pins something that no
-    // longer identifies the live entry, so the pin protects nothing and the
-    // eviction planner is free to take the copy mid-stage.
-    //
-    // Measured, job 30892616: VAE_ENCODE started 03:22:25.879 and
-    // `EVICT ltx:ltx_tae 'LTX-VAE'` landed 03:22:25.913 -- 34 ms INTO its own
-    // encode, which then "completed" in 142 ms against nothing (a real guide
-    // encode is 5-8 s). Same shape on 30892615.
-    // THE GUARD MUST BE REFRESHED WITH THE TOKEN, for the same reason.
-    //
-    // tae_mu_ was only assigned inside the LOAD path, so on the warm path a lane
-    // kept whatever mutex it acquired the last time IT loaded the VAE. The
-    // shared-copy guard only serialises lanes if every lane locks the SAME
-    // mutex -- the one living on the current DeviceCopy. After a re-materialise
-    // (or simply for a lane that loaded it earlier) the pointers differ, each
-    // lane locks its own dead mutex, and 587bd2f's serialisation silently does
-    // NOTHING. Job 30893000 decoded with a warm TAE and no LOAD_VAE row at all,
-    // so it ran entirely on this path.
-    if (const auto warm = ltx_vae_cache().resident_copy(payload, device_, dtype_, lane_slot());
-        tae_ && warm.valid()) {
-        tae_ = warm.as<LtxVideoVAE>();
-        tae_token_ = warm.token();          // authoritative, per re-materialise
-        tae_mu_    = warm.mutation_mu_ptr();
-    } else if (tae_) {
-        tae_token_ = kNoTenant;
-        tae_ = LtxVideoVAE{nullptr};
-    }
-    if (!tae_) {
-        ltx_ensure_vram(device_, vram_coeff::kLtxTaeBytes, {}, "vae");
-        auto loaded = ltx_vae_cache().get(
-            payload, device_, dtype_, "ltx_tae", "LTX-VAE",
-            /*evict_priority=*/0.5, vs.path(),
-            [vs](LtxVideoVAE& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
-                // Cold VAE disk read + H2D — its own LOAD_VAE row named by the file.
-                ComponentLoadScope _ls(StageKind::LOAD_VAE,
-                                       vs.path().filename().string());
-                m = LtxVideoVAE();
-                auto tf = vs.read();   // cold path only (builder serves restores); transient
-                m->load(*tf, dev, dt);
-            },
-            /*family=*/"ltx", /*min_bytes=*/nullptr,
-            // Host master (plan §2): fixed architecture, no LoRA, no
-            // arch-dependent quantisation. Worth the most here of anywhere --
-            // this is the family whose component set is ~34 GiB on disk, so a
-            // re-read is the expensive thing the master removes.
-            /*builder=*/[](LtxVideoVAE& m, torch::Device, c10::ScalarType) {
-                m = LtxVideoVAE();
-            });
-        tae_ = loaded.model;
-        tae_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
-        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
-        tae_token_ = loaded.token;
-    }
-
-    // Now make room for the stage's own working set, pinning the weights we just
-    // loaded so they are not evicted to fund their own activation. Best-effort
-    // by design: the decode path degrades to spatial tiling when the full clip
-    // will not fit, so a shortfall here must not throw the way the weights do.
-    // Nothing to do: the decode's activations are served when it asks for them,
-    // and the TAE weights it must not sacrifice are protected by being pinned
-    // rather than by pre-clearing space around them. Pre-evicting here was the
-    // best-effort half of a pair -- shortfall-sized so it would not thrash --
-    // and both halves are now the allocator's own behaviour.
-    (void)activation_bytes;
+LtxVideoVAE& LtxPipeline::load_tae() {
+    const ModelSource source = bundle_.vae ? bundle_.vae : ModelSource(ltx_vae_path());
+    const auto payload = payload_hash_of(source.content_tag() + ":ltx_vae");
+    const auto loaded = ltx_vae_cache().get(payload, device_, dtype_, "ltx_tae", "LTX-VAE", 0.5,
+        source.path(),
+        [](LtxVideoVAE&, torch::Device, c10::ScalarType, const std::shared_ptr<const Weights>&) {
+            throw std::logic_error("LTX VAE materialization requires its prepared source master");
+        }, "ltx", nullptr,
+        [](LtxVideoVAE& model, torch::Device, c10::ScalarType) { model = LtxVideoVAE(); },
+        {}, 0, [source](torch::Device, c10::ScalarType dtype) { return ltx_vae_host_weights(source, dtype); }, lane_slot());
+    tae_ = loaded.model; tae_mu_ = loaded.mu; tae_token_ = loaded.token;
     return tae_;
 }
 void LtxPipeline::unload_tae() { tae_token_ = kNoTenant; tae_ = LtxVideoVAE{nullptr}; }
@@ -1500,8 +1402,12 @@ void LtxPipeline::drop_handles_except(std::initializer_list<const char*> subkind
 
 // ---- stages --------------------------------------------------------------
 
-torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
+torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req,
+                                            const PreparedLtxText& prepared) {
     torch::NoGradGuard ng;
+    if (prepared.source_content != bundle_.text_encoder.content_tag() ||
+        prepared.negative.has_value() != ltx_cfg_enabled(req))
+        throw std::logic_error("LTX text preparation does not match this stage");
     // Report the ACTUAL text encoder (the Gemma file) on this TEXT_ENCODE row, not
     // the DiT name the stage's ModelRef label carries for scheduling identity.
     set_stage_model(ltx_gemma_path().filename().string());
@@ -1568,7 +1474,7 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
 
     torch::Tensor v, a;
     {
-        auto [ctx, hidden] = te->encode(req.positive_prompt, device_, dtype_);  // [1,T,4096]
+        auto [ctx, hidden] = te->encode(prepared.positive, device_, dtype_);  // [1,T,4096]
         v = std::move(ctx);
         a = te->encode_audio(hidden, dtype_);                                   // [1,T,2048]
     }
@@ -1584,7 +1490,7 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     if (ltx_cfg_enabled(req)) {
         torch::Tensor vn, an;
         {
-            auto [nctx, nhidden] = te->encode(req.negative_prompt, device_, dtype_);
+            auto [nctx, nhidden] = te->encode(*prepared.negative, device_, dtype_);
             vn = std::move(nctx);
             an = te->encode_audio(nhidden, dtype_);
         }
@@ -1692,84 +1598,35 @@ torch::Tensor ltx_center_crop_resize(const torch::Tensor& src, int64_t out_h, in
               .permute({1, 2, 0}).contiguous();
 }
 
-torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const Geometry& geo) {
-    torch::NoGradGuard ng;
-    // I2V guide encode runs the VAE — name this VAE_ENCODE row after the VAE file.
+torch::Tensor LtxPipeline::prepare_image(const GenerateParams& req, const Geometry& geo,
+                                         c10::ScalarType dtype) {
+    torch::NoGradGuard no_grad;
+    if (req.init_image.empty()) throw std::logic_error("LTX image preparation has no source image");
+    auto image = to_rgb_hwc(decode_image_bytes(req.init_image, false));
+    image = ltx_center_crop_resize(image, geo.height, geo.width);
+    if (image.size(0) != geo.blh * LtxVideoVAEImpl::kSpatialScale ||
+        image.size(1) != geo.blw * LtxVideoVAEImpl::kSpatialScale)
+        image = lanczos_resize_u8(image, geo.blh * LtxVideoVAEImpl::kSpatialScale,
+                                 geo.blw * LtxVideoVAEImpl::kSpatialScale);
+    return image.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f)
+                .to(dtype).unsqueeze(0).unsqueeze(0).contiguous();
+}
+
+torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams&, const Geometry& geo,
+                                              const torch::Tensor& image) {
+    torch::NoGradGuard no_grad;
+    if (image.device() != device_ || image.scalar_type() != dtype_ ||
+        image.sizes() != torch::IntArrayRef({1, 1, 3, geo.blh * 32, geo.blw * 32}))
+        throw std::logic_error("LTX image encode requires its prepared stage input");
     set_stage_model(ltx_vae_path().filename().string());
-    if (req.init_image.empty())
-        throw std::logic_error("ltx_image_encode: no init image (T2V DAGs must not emit this stage)");
-
-    auto hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);   // [H,W,C] u8
-    hwc = foxburrow::to_rgb_hwc(hwc);   // 1/2/3/4 channels -> RGB (see image_io)
-    // Geometry is derived FROM this image (see ltx_native_geometry), so the
-    // aspect already matches and this is a plain scale. The center-crop path
-    // stays for the odd case where a caller pins a size that does not match.
-    if (hwc.size(0) != geo.height || hwc.size(1) != geo.width)
-        hwc = ltx_center_crop_resize(hwc, geo.height, geo.width);
-
-    // The TAE works in [0,1], NOT [-1,1] — see ltx_tae.hpp. Feeding [-1,1] here
-    // does not fail, it just encodes a washed-out frame.
-    auto img = hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);      // [3,H,W]
-
-    auto tae = load_tae();   // strong ref for the stage — see stage_dit_sample
-    // PIN THE TAE FOR THIS STAGE. This is the FIFTH LTX stage and it was missed by
-    // the pass that added the other four -- whose commit message asserted "every
-    // LTX stage now holds a real pin_hold" and enumerated text_encode, connect,
-    // dit_sample and vae_decode. This one is on the I2V path, and video is ALWAYS
-    // i2v, so the stage the claim missed is the one every video job runs.
-    //
-    // load_tae() protects nothing here: its ltx_ensure_vram sits inside `if (!tae_)`
-    // (so a warm TAE reserves nothing) and its evict_for(..., {tae_token_}) block is
-    // gated on activation_bytes != 0, which this caller does not pass. The outer
-    // set_stage_keep is a planner HINT, not a pin (pipeline.hpp) -- it biases victim
-    // choice and holds no refcount.
-    //
-    // Failure mode is the silent one: an SDXL admission drops the TAE between
-    // load_tae() and tae->encode(), the encode runs against freed storage, and the
-    // job returns a corrupt guide latent that the sampler then propagates into every
-    // frame. No error, no crash -- just noise. Wan's identically-shaped stage has
-    // held this pin all along.
-    const auto _pin = Gpus::instance().card(device_.index()).pin(
-        ltx_active({tae_token_}));
-
-    // Only the HALF-RES guide is produced. A full-resolution encode used to be packed
-    // alongside it for "the refinement pass", but nothing ever consumed it: the sampler
-    // unpacked it into g_full and then only ever applied g_base. That made every i2v job
-    // pay a second, full-resolution VAE encode whose output was discarded.
-
-    auto small = hwc;
-    if (small.size(0) != geo.blh * LtxVideoVAEImpl::kSpatialScale
-        || small.size(1) != geo.blw * LtxVideoVAEImpl::kSpatialScale)   // compare against the target, or the test is dead
-        // Already letterboxed to the target aspect above, so a plain resize
-        // here is a pure scale and introduces no further distortion.
-        small = lanczos_resize_u8(hwc, geo.blh * LtxVideoVAEImpl::kSpatialScale,
-                                       geo.blw * LtxVideoVAEImpl::kSpatialScale);
-    auto simg = small.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);
-    // EXCLUSIVE across the guide encode. Job 30890519's VAE_ENCODE overlapped
-    // job 30890498's VAE_DECODE by 8 seconds on this one shared TAE.
-    const SharedModuleGuard _tae_lk(tae_mu_, device_);
-    record_module_stream(*tae, device_);
-    auto base = tae->encode(simg.unsqueeze(0).unsqueeze(0).to(device_).to(dtype_))
-                    .narrow(1, 0, 1).contiguous();                   // [1,1,128,blh,blw]
-
-    // Flattened into the single StageBus slot the sampler unpacks by element count.
-    {   // i2v guide latent — the DiT samples against this; garbage here is
-        // the whole clip.
-        auto _fp = base.flatten();
-        fingerprint("image_encode/guide", _fp, tae_token_);
-        // Release THIS lane's handle at stage end. LTX stages hop lanes, so
-        // the decode that uses the VAE next may run on a different pipeline
-        // object — a handle kept here is a live holder no other lane can see
-        // or release, and it made the store's unload hook decline every
-        // market quote for LTX-VAE across whole inter-job windows (run89: 23
-        // quotes, 0 collected; the residual holder was this stage's lane).
-        // Same cross-lane rule as release_text at the text stage's end. The
-        // fingerprint above synchronized, so the encode's kernels are done;
-        // the store keeps the master resident — this is evictability, not
-        // eviction.
-        unload_tae();
-        return _fp;
-    }
+    struct Release { LtxPipeline& pipeline; ~Release() { pipeline.unload_tae(); } } release{*this};
+    auto vae = load_tae();
+    const auto pin = Gpus::instance().card(device_.index()).pin(ltx_active({tae_token_}));
+    const SharedModuleGuard guard(tae_mu_, device_, SharedModuleGuard::Mode::Shared);
+    record_module_stream(*vae, device_);
+    auto guide = vae->encode(image).narrow(1, 0, 1).contiguous().flatten();
+    fingerprint("image_encode/guide", guide, tae_token_);
+    return guide;
 }
 
 torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geometry& geo,
@@ -2035,310 +1892,22 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     return latent;
 }
 
-torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometry&,
-                                            const torch::Tensor& latent) {
+torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometry&, const torch::Tensor& latent) {
     torch::NoGradGuard ng;
-    // Name this VAE_DECODE row after the VAE file (not the DiT label).
+    const auto plan = StageResourcePlanScope::current();
+    if (!plan || !plan->complete || latent.device() != device_)
+        throw std::logic_error("LTX decode requires its committed plan and placed latent");
     set_stage_model(ltx_vae_path().filename().string());
-    auto z = latent.to(device_);
-    // PIN THIS STAGE'S COMPONENTS FOR THE WHOLE STAGE.
-    //
-    // The reserve only runs on the LOAD path (inside `if (!x_)`), so a component
-    // that is already warm was pinned by NOTHING for the entire stage that uses
-    // it. With SDXL sharing the card, an SDXL admission would evict a warm LTX
-    // component MID-STAGE and the stage kept running against freed storage --
-    // no error, just corrupt output.
-    //
-    // Measured on prod job 30886666: `EVICT ltx:ltx_tae 'LTX-VAE'` at 23:29:06.497,
-    // then VAE_DECODE at 23:29:11.747 completing in 35 ms with NO reload (a real
-    // decode of that clip took 863 ms). It "decoded" against a dropped module.
-    //
-    // pin_hold is refcounted and released by the destructor, so this is a scope,
-    // not a leak. Invalid tokens are skipped by pin_hold itself.
-    // THE PIN CANNOT BE TAKEN HERE -- it used to be, and it protected NOTHING.
-    //
-    // tae_token_ is only assigned by load_tae(), which this stage does not call
-    // until the cost model below has sized the decode. On a COLD VAE the token
-    // is still kInvalidToken at this point, ltx_active() drops invalid tokens,
-    // and pin() therefore received an EMPTY SET for the entire decode --
-    // precisely the failure the comment above cites from job 30886666. Even on a
-    // warm VAE the token could name a copy the store had since re-materialised.
-    //
-    // Resolve first, pin second: the pin now lives immediately after
-    // load_tae(full_cost) below, where the token is authoritative. It also must
-    // not be held ACROSS load_tae -- load_tae's own reserve is retired
-    // ((void)activation_bytes; see load_tae()); the eviction that funds an
-    // untiled decode now runs explicitly below, after the token resolves and
-    // before it is pinned.
-
-    // Decode peak scales with (pixel frames x frame area) and is the largest
-    // single allocation in the whole job -- 73 frames at 960x544 measured
-    // 13.4 GiB, which is already most of a 16 GiB card, and it grows linearly
-    // with length. Tile spatially once it stops fitting, so longer clips and
-    // bigger frames degrade in speed instead of dying on an OOM.
-    const int64_t lt = z.size(1), lh = z.size(3), lw = z.size(4);
-    const int64_t px_frames = 8 * lt - 7;
-
-    // The FORMULA, directly. There is no measured peak to reconcile against any
-    // more: nothing probes stage peaks, and the max(measured, formula) ratchet
-    // that used to sit here was one-way by construction, so a single bad
-    // observation became permanent.
-    //
-    // This figure is only deciding whether to TILE, which is a pipeline choice
-    // about output quality, not an allocation gate -- the decode allocates what
-    // it allocates and the arena serves it.
-    Gpu& vcard = Gpus::instance().card(device_.index());
-    const auto cost_for = [&](int64_t h_lat, int64_t w_lat) -> std::size_t {
-        return cost_formulas::ltx_vae_decode_activation_bytes(
-            static_cast<int>(px_frames), static_cast<int>(h_lat),
-            static_cast<int>(w_lat), dtype_);
-    };
-    const std::size_t full_cost = cost_for(lh, lw);
-
-    // The DiT, connectors and text encoder are ALL done with this job — the
-    // decode needs only the VAE. So reserve the FULL untiled decode working set
-    // up front and let the ledger evict those finished models (min-subset,
-    // coldest-first, keeping only tae_token_) to fund it. That hands the decode
-    // the whole card, so it runs in ONE untiled pass (what ComfyUI does at this
-    // resolution) instead of being throttled to tiny 8-latent tiles by weights
-    // it no longer needs. The small-tile path does 10x+ the VAE forwards + blend
-    // passes and is far slower than the reload it "saves" — and loads are pinned
-    // + cheap now anyway. Reading available_bytes() AFTER this reserve is
-    // deliberate: reading it before eviction sees a card still full of
-    // about-to-be-freed weights and mis-sizes the decode to the floor tile when
-    // 15+ GiB frees moments later.
-    auto vae = load_tae(full_cost);
-
-    // OWNER DESIGN (2026-08-31): video YIELDS NOTHING to SDXL on a co-tenant
-    // card -- SDXL is fully evictable for video work. reserve_stage_run()
-    // already ran a family-blind make_room() before this stage started, but
-    // it sized that ask off expected_vram_cost()'s crude
-    // kLtxTaeBytes+ltx_clip_bytes*3 estimate (or a shadow p95 that can itself
-    // be depressed by past tiled runs), not the pipeline's own accurate
-    // cost_formulas::ltx_vae_decode_activation_bytes figure computed above as
-    // full_cost. Ask again with the accurate number, BEFORE pinning the TAE
-    // (make room first, then pin -- gpu.cpp:reserve_stage_run) so idle SDXL
-    // residents (family-blind lister: unpinned, idle_s>=5s) are still
-    // displaceable and the choice can buy a bigger tile. The TAE itself needs
-    // no pin yet to survive this call — but NOT for the reason you would
-    // guess. On the WARM path load_tae takes resident_copy() ->
-    // Model::try_copy_on, which does NOT touch_model (only the cold get()
-    // path does), so r.used dates from the PREVIOUS job and the lister's
-    // idle_s<5 exclusion does NOT cover it — the TAE IS offered to the
-    // eviction market here, and on an unsatisfiable ask (a long clip whose
-    // full_cost exceeds the card) make_room's loop walks the whole evictable
-    // list and reaches it. What actually protects it is the unload hook's
-    // inner-refcount decline (holders_on > 0), satisfied by the local
-    // `auto vae = load_tae(...)` handle above. DO NOT drop that local, and do
-    // not "fix" this by touching the copy — the decline is the guarantee.
-    // Cheap when room already exists (make_room's admissible_bytes()
-    // short-circuit).
-    if (vcard.has_residency())
-        (void)fb::FbCudaAllocator::make_room(device_.index(), full_cost);
-
-    // NOW pin, with the token load_tae() just made authoritative, and hold the
-    // shared-copy guard for the whole decode (tiled or not, including the
-    // OOM-retry loop below, which re-runs the forward at a smaller tile).
-    const auto _pin = Gpus::instance().card(device_.index()).pin(
-        ltx_active({tae_token_}));
-    const SharedModuleGuard _tae_lk(tae_mu_, device_);
+    struct Release { LtxPipeline& pipe; ~Release() { pipe.unload_tae(); } } release{*this};
+    const auto vae = load_tae();
+    const auto hold = Gpus::instance().card(device_.index()).pin(ltx_active({tae_token_}));
+    const SharedModuleGuard access(tae_mu_, device_, SharedModuleGuard::Mode::Shared);
     record_module_stream(*vae, device_);
-
-    const bool vreg = vcard.has_residency();
-    const std::size_t avail = vreg ? vcard.available_bytes() : 0;
-
-    // TILING IS OPT-IN PER CARD ([GPU-...] ltx_tiled_decode, default false).
-    //
-    // Tiling is not free quality: the decoder's convs use padding({0,1,1}) —
-    // ZERO spatial padding — so every tile computes its border against zeros
-    // instead of its neighbour's content, and the damage grows as the tile
-    // shrinks. Measured on one clip: a 20-latent tile looked right, a 14-latent
-    // tile (same job, less free VRAM) was visibly softer.
-    //
-    // The decode is the LAST stage of the job — DiT, connectors and text encoder
-    // are all finished — so there is 15+ GiB of dead weight on the card that can
-    // simply be evicted. The explicit make_room(full_cost) above (right after
-    // load_tae, before the TAE pin) already asked for the untiled working set
-    // with the accurate figure; when tiling is off we ask AGAIN and harder,
-    // taking anything not pinned, because one reload on the NEXT job is a
-    // better trade than a permanently softer clip on this one.
-    // TILING IS THE FALLBACK WHEN UNTILED IS PHYSICALLY IMPOSSIBLE.
-    //
-    // ltx_tiled_decode=false means "prefer eviction over tiling", NOT "never
-    // tile" — eviction cannot conjure memory the card does not have. Measured:
-    // `untiled decode needs 49.1 GiB, 24.7 GiB free` on a 31.3 GiB card. The
-    // stage dutifully evicted 24.5 GiB, still could not allocate 4.7 GiB, OOMed,
-    // and — because ltx_dit_sample is retriable — requeued and did it again.
-    // Four attempts at ~73 s each on job 30895624, holding the ltx:1 slot the
-    // whole time so every later video (30895943) queued behind a job that could
-    // never finish.
-    //
-    // So: honour the preference only when the decode can actually fit the
-    // card's BUDGET once everything else is gone. Past that it is tile or fail,
-    // and a tiled clip beats an infinite retry loop.
-    // ACHIEVABLE, not total. The ceiling used to be arena_total_vram(), which
-    // answers a different question — what the card holds, not what eviction can
-    // actually reach. Under 4-lane co-residency the peers' mid-stage pins and
-    // the pending-free pool keep several GiB out of reach, so "20.9 GiB needed,
-    // card holds 31" passed the total check, evicted everything unpinned, freed
-    // nothing like enough, OOMed, requeued, and did it again — the run38/run40
-    // livelock, ~140 ms per lap, holding the ltx:1 slot the whole time.
-    // max_available_bytes() IS the achievable figure (free now + everything
-    // not pinned by a running stage); past it, it is tile or fail.
-    const std::size_t decode_ceiling = vreg ? vcard.max_available_bytes()
-                                            : vcard.arena_total_vram();
-    const bool untiled_impossible = decode_ceiling > 0 && full_cost > decode_ceiling;
-    if (untiled_impossible && !ltx_tiled_decode_allowed(device_.index())) {
-        spdlog::warn("[ltx] untiled decode needs {:.1f} GiB but cuda:{} can reach "
-                     "at most {:.1f} GiB after full eviction — TILING anyway "
-                     "(ltx_tiled_decode=false cannot be honoured; eviction does "
-                     "not create VRAM)",
-                     full_cost / 1073741824.0, device_.index(),
-                     decode_ceiling / 1073741824.0);
-    }
-    const bool may_tile = ltx_tiled_decode_allowed(device_.index()) || untiled_impossible;
-    if (vreg && full_cost > avail && !may_tile) {
-        const std::size_t deficit = full_cost - avail;
-        spdlog::info("[ltx] untiled decode needs {:.1f} GiB, {:.1f} GiB free — "
-                     "evicting {:.1f} GiB (tiling disabled for cuda:{})",
-                     full_cost / 1073741824.0, avail / 1073741824.0,
-                     deficit / 1073741824.0, device_.index());
-        // Keep ONLY the VAE we are about to decode with; everything else on
-        // this card is fair game -- and it already is, because the TAE is
-        // pinned above and everything else is not. The explicit evict is what
-        // the decode's own allocations now do on their way in.
-    }
-    const std::size_t avail_after = (vreg && !may_tile) ? vcard.available_bytes() : avail;
-
-    // EVICTION IS BELIEVED ONLY WHEN IT DELIVERS. may_tile=false expresses the
-    // quality preference "evict rather than tile" — but if, after asking, the
-    // available figure still does not cover the untiled working set, proceeding
-    // untiled is not the preference winning, it is the measured livelock: the
-    // decode's on-the-way-in evictions repeatedly freed ~0 (deferred frees
-    // parked behind events the reclaim never settles), OOMed, requeued and
-    // burned the job's whole retry budget in under a second. Tile instead: at
-    // most geometries the selector yields a SINGLE tile (no seams, no quality
-    // loss), and a tiled clip beats a failed job every time. The preference
-    // still wins whenever eviction actually clears the room.
-    const bool must_tile = vreg && !may_tile && full_cost > avail_after;
-    if (must_tile) {
-        spdlog::warn("[ltx] untiled preferred but eviction left only {:.1f} of "
-                     "{:.1f} GiB — TILING (a tiled clip beats the OOM-requeue "
-                     "loop this used to enter)",
-                     avail_after / 1073741824.0, full_cost / 1073741824.0);
-    }
-
-    // The whole tiled path, callable from BOTH arms below: as the chosen path
-    // when the untiled cost does not fit, and as the FALLBACK when the untiled
-    // bet loses. `room` is the free figure the tile size is chosen against —
-    // the caller passes a FRESH reading on the fallback path, because the
-    // pre-attempt figure is stale by exactly the failed pass's consumption.
-    const auto run_tiled = [&](std::size_t room) -> torch::Tensor {
-        torch::Tensor out_px;
-        // Report VAE_DECODE_TILED (not VAE_DECODE) when the decode actually tiled —
-        // VRAM-driven, matching how SDXL distinguishes the two in queue_stages.
-        // (This comment used to name Anima as well; Anima did NOT do this until
-        // it was fixed alongside Z-Image — LTX and SDXL were the only two
-        // honouring the contract.)
-        set_stage_kind(StageKind::VAE_DECODE_TILED);
-        // We only reach here AFTER the full_cost reserve above has evicted every
-        // finished model — eviction is ALWAYS preferred over tiling (a reload is far
-        // cheaper than the extra VAE forwards + blends a small tile costs). Now make
-        // the decode NEVER OOM: pick the largest tile whose modeled cost fits what
-        // eviction left, then — if it still OOMs because the cost model under-counts
-        // the tail — free the failed pass and retry at a smaller tile, all the way
-        // down to a 2-latent floor (overlap 1, step 1). The per-tile working set
-        // shrinks with the tile, so a small enough tile always fits.
-        // Largest square tile (latent units) whose modeled cost fits what eviction left,
-        // capped at the actual latent extent (no point tiling larger than the image). Step
-        // DOWN by 2 rather than halving, so we use the headroom instead of dropping straight
-        // to the next power of two — e.g. a card with room for a 24-latent tile (4 tiles)
-        // must not be throttled to 16 (9 tiles) by a coarse halve. The OOM-retry below still
-        // halves as a safe backstop if the cost model under-counts the tail.
-        const int64_t max_tile = std::max<int64_t>(2, std::max(lh, lw));
-        int64_t tile = std::min<int64_t>(32, max_tile);
-        while (tile > 2 && cost_for(tile, tile) > room) tile -= 2;
-        if (tile < 2) tile = 2;
-        while (true) {
-            // Overlap tracks the tile (never >= it, or decode_tiled's guard trips):
-            // a quarter keeps the feather ratio the 32 case was tuned at; the 2-latent
-            // floor uses overlap 1 (step 1).
-            // (Overlap left at tile/4. A wider feather was tried when the tiled
-            // clip showed tile-aligned artefacts, on the theory that it was a
-            // receptive-field seam — but the artefacts were SHIFTS IN THE
-            // CORRUPTION per tile, not hard borders at the joins. That is what
-            // ONE broken decode looks like applied N times: decode_tiled calls
-            // decode() per tile, so a decode that skipped un-normalisation
-            // corrupts each tile independently and the variation lands on tile
-            // boundaries. Tiling was never the fault; widening the feather would
-            // have cost VRAM and hidden nothing.)
-            const int64_t overlap = std::max<int64_t>(1, tile / 4);
-            spdlog::info("[ltx] tiled VAE decode: {} latent tile, {} overlap "
-                         "(untiled needs {:.1f} GiB, {:.1f} GiB free)",
-                         tile, overlap, full_cost / 1073741824.0, room / 1073741824.0);
-            try {
-                out_px = vae->decode_tiled(z, tile, overlap);
-                break;
-            } catch (const std::exception& e) {
-                const std::string what = e.what();
-                if (tile <= 2 || what.find("out of memory") == std::string::npos) throw;
-                // Floor at 2: an odd tile (e.g. 3) would integer-halve to 1, and
-                // decode_tiled(1) trips a TORCH_CHECK on the tile lattice — masking the
-                // OOM as a non-retryable error. Dropping to 2 then throwing the real OOM
-                // at tile<=2 keeps it an honest, retryable OOM.
-                const int64_t smaller = std::max<int64_t>(2, tile / 2);
-                spdlog::warn("[ltx] tiled VAE decode OOM at {} latent tile — freeing "
-                             "and retrying at {}", tile, smaller);
-                release_free_vram();   // drop the failed pass's fragments before retry
-                tile = smaller;
-            }
-        }
-        return out_px;
-    };
-
-    torch::Tensor px;
-    if (vreg && full_cost > avail_after && (may_tile || must_tile)) {
-        px = run_tiled(avail_after);
-    } else {
-        // UNTILED IS A BET ON THE COST MODEL, and until now it was the only
-        // path in this function with no ladder. full_cost is a formula, not a
-        // measurement: the only measured decode peaks on this card are TILED
-        // ones and they run 1.15-1.89x the modeled tile cost (lactose
-        // 2026-08-30: tile-10 on 121f 768x640 modeled 2076 MiB, [shadow-peak]
-        // 3915 MiB). Nothing has ever measured an untiled large-clip peak. If
-        // the bet loses, the retry is DETERMINISTICALLY IDENTICAL — the
-        // requeue recomputes full_cost (geometry-fixed) and avail (only
-        // LARGER on an emptier card), so may_tile/must_tile stay false and
-        // the same untiled choice is re-made until the requeue budget is
-        // spent: a slow-but-successful clip becomes a bounced job. Fall
-        // through to tiling instead — the same trade the tile-halving loop
-        // already makes, one slow clip beating a dead one.
-        try {
-            px = vae->decode(z);                     // [1, 8T-7, 3, H, W] in [0,1]
-        } catch (const std::exception& e) {
-            if (std::string(e.what()).find("out of memory") == std::string::npos)
-                throw;
-            spdlog::warn("[ltx] untiled decode OOMed at a modeled {:.1f} GiB — "
-                         "the cost model under-counted; freeing and TILING",
-                         full_cost / 1073741824.0);
-            release_free_vram();
-            // RE-READ, not avail/avail_after: those predate the failed pass
-            // and would size the fallback tile against memory it consumed.
-            px = run_tiled(vreg ? vcard.available_bytes() : 0);
-        }
-    }
-    {   auto _fp = px.squeeze(0).clamp(0.0f, 1.0f).contiguous();
-        fingerprint("vae_decode/pixels", _fp, tae_token_);
-        // LAST USE of the VAE this job — drop the handle (store keeps the
-        // module resident and warm; unload_tae is handle+token only for this
-        // store-backed master). Holding it here made every market quote for
-        // LTX-VAE decline through the whole inter-job window: run88 showed 4
-        // quotes on an unpinned, 25 s-idle tenant with 0 drops. Same rule as
-        // the text encoder's release at ITS stage end. The fingerprint above
-        // already synchronized, so the decode's kernels are done.
-        unload_tae();
-        return _fp;
-    }
+    if (plan->tiled()) set_stage_kind(StageKind::VAE_DECODE_TILED);
+    auto pixels = plan->tiled() ? vae->decode_tiled(latent, plan->tile_width) : vae->decode(latent);
+    pixels = pixels.squeeze(0).clamp(0.0f, 1.0f).contiguous();
+    fingerprint("vae_decode/pixels", pixels, tae_token_);
+    return pixels;
 }
 
 std::vector<std::uint8_t> LtxPipeline::stage_encode_video(const GenerateParams& req,

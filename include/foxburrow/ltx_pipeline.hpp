@@ -207,7 +207,7 @@ public:
         int64_t lt = 0, lh = 0, lw = 0;    // latent [1,lt,128,lh,lw]
         int     fps = 25;
         int64_t tokens() const { return lt * lh * lw; }
-        // The blueprint samples at HALF resolution and upsamples the latent x2.
+        // Sampling and image conditioning use the requested latent resolution.
         int64_t blh = 0, blw = 0;             // base-pass latent dims
         int64_t base_tokens() const { return lt * blh * blw; }
     };
@@ -222,7 +222,10 @@ public:
     // latent frame [1,1,128,lh,lw]. An INDEPENDENT DAG root — it reads the
     // request's image, not the text context, so it runs in parallel with the
     // text encode and on a TAE-warm card rather than the Gemma-warm one.
-    torch::Tensor stage_image_encode(const GenerateParams& req, const Geometry& geo);
+    torch::Tensor stage_image_encode(const GenerateParams& req, const Geometry& geo,
+                                     const torch::Tensor& image);
+    static torch::Tensor prepare_image(const GenerateParams& req, const Geometry& geo,
+                                       c10::ScalarType dtype);
 
     // Guide strength for I2V. The blueprint's base pass uses 0.7: the guide
     // frames get denoise_mask = 1 - strength, so their timestep is
@@ -258,7 +261,7 @@ public:
     // activation_bytes: the stage's own working set, reserved alongside the
     // weights so the ledger evicts for the whole requirement up front rather
     // than leaving the decode to discover a full card afterwards.
-    LtxVideoVAE&    load_tae(std::size_t activation_bytes = 0);
+    LtxVideoVAE&    load_tae();
     void unload_tae();   bool tae_loaded()   const;
     LtxLatentUpsampler& load_ups(); void unload_ups();  bool ups_loaded()   const;
     // Drop every component HANDLE this pipeline holds except the subkinds

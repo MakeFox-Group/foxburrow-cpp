@@ -1,6 +1,8 @@
 #include "foxburrow/image_family_resource_plan.hpp"
 
 #include "foxburrow/component_id.hpp"
+#include "foxburrow/anima_text.hpp"
+#include "foxburrow/diffusion_text_model.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/prepared_generate_model.hpp"
 #include "foxburrow/qwen3_resource_plan.hpp"
@@ -14,22 +16,6 @@
 namespace foxburrow {
 namespace {
 using Shape = std::vector<std::int64_t>;
-
-Qwen3Geometry text_geometry(ModelFamily family) {
-    Qwen3Geometry geometry;
-    if (family == ModelFamily::Flux2) {
-        geometry.hidden = 4096;
-        geometry.intermediate = 12288;
-    } else if (family == ModelFamily::Anima) {
-        geometry.hidden = 1024;
-        geometry.intermediate = 3072;
-        geometry.layers = 28;
-        geometry.heads = 16;
-    } else if (family != ModelFamily::ZImage) {
-        throw std::invalid_argument("unsupported diffusion text family");
-    }
-    return geometry;
-}
 
 std::vector<SlotTensor> text_layer_layout(const Qwen3Geometry& geometry, c10::ScalarType dtype) {
     const auto hidden = geometry.hidden;
@@ -87,8 +73,8 @@ TextStorage text_storage(const ModelSource& source, const Qwen3Geometry& geometr
         for (const auto& tensor : layout) {
             const auto name = prefix + tensor.name;
             const auto entry = validate(name, tensor.sizes);
-            storage.layer_upload = checked_resource_add(storage.layer_upload, entry.bytes);
             if (entry.dtype == "F8_E4M3") {
+                storage.layer_upload = checked_resource_add(storage.layer_upload, entry.bytes);
                 const auto scale = source.get(name + "_scale");
                 if (!scale || ResourceLiveness::bytes(scale->shape, c10::kByte) != 1)
                     throw std::logic_error("diffusion text FP8 weight requires one prepared scalar scale");
@@ -99,6 +85,9 @@ TextStorage text_storage(const ModelSource& source, const Qwen3Geometry& geometr
                 storage.conversion_peak = std::max(storage.conversion_peak, conversion.peak_bytes());
             } else if (entry.dtype != "BF16" && entry.dtype != "F16" && entry.dtype != "F32") {
                 throw std::logic_error("diffusion text weight representation has no declared conversion: " + name);
+            } else {
+                storage.layer_upload = checked_resource_add(storage.layer_upload,
+                    ResourceLiveness::bytes(tensor.sizes, dtype));
             }
         }
     }
@@ -107,45 +96,86 @@ TextStorage text_storage(const ModelSource& source, const Qwen3Geometry& geometr
 
 std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
     const PreparedGenerateHost& prepared, c10::ScalarType dtype, int max_depth) {
-    if (prepared.text_tokens.empty()) {
-        StageResourcePlan pending;
-        pending.representation = "image-text-preparation-incomplete";
-        return {std::move(pending)};
-    }
-    const auto model = text_geometry(prepared.family);
+    const bool anima = prepared.family == ModelFamily::Anima;
+    if ((anima && !prepared.anima_text) || (!anima && prepared.text_tokens.empty()))
+        throw std::logic_error("diffusion text resource planning preceded prompt preparation");
+    const auto model = diffusion_qwen3_geometry(prepared.family);
     const auto storage = text_storage(prepared.bundle.text_encoder, model, dtype);
-    const auto payload = payload_hash_of(prepared.bundle.text_encoder.content_tag() + ":qwen");
     auto reference = stage.model_ref();
     if (prepared.family == ModelFamily::ZImage) reference.subkind = ModelSubkind::ZImageQwen3;
     else if (prepared.family == ModelFamily::Flux2) reference.subkind = ModelSubkind::Flux2Qwen3;
     else reference.subkind = ModelSubkind::AnimaQwen3;
-    const auto component = ContentKey{reference, component_representation_hash(payload, dtype, "qwen3")};
+    std::vector<std::pair<std::int64_t, std::int64_t>> prompt_lengths;
+    if (anima) {
+        for (const auto& prompt : prepared.anima_text->prompts)
+            prompt_lengths.emplace_back(prompt.qwen_ids.size(), prompt.t5_ids.size());
+    } else prompt_lengths.emplace_back(prepared.text_tokens.size(), 0);
+    std::int64_t longest = 0;
+    std::uint64_t forwards = 0;
+    for (const auto& [tokens, unused] : prompt_lengths) {
+        longest = std::max(longest, tokens);
+        if (tokens) ++forwards;
+    }
+    std::vector<std::int64_t> query_tiles{0};
+    for (auto tile = longest / 2; tile > 0; tile /= 2)
+        query_tiles.push_back(tile);
     std::vector<StageResourcePlan> alternatives;
-    for (int depth = 1; depth <= std::min(max_depth, model.layers); ++depth) {
-        StageResourcePlan plan;
-        plan.representation = "diffusion-qwen3-" + std::to_string(static_cast<int>(dtype));
-        plan.retained_components = {component};
-        plan.streamed = true;
-        plan.prefetch_depth = depth;
-        plan.resident_weights_bytes = storage.resident;
-        plan.streaming_layouts.push_back({"qwen3-layer", storage.block.hash, storage.block.bytes});
-        plan.streaming_ring_bytes = checked_resource_mul(static_cast<std::size_t>(depth + 1),
-            fb::align_up(storage.block.bytes, fb::kSlotAlign));
-        plan.initial_h2d_bytes = storage.initial_upload;
-        plan.h2d_bytes_per_forward = storage.layer_upload;
-        plan.transient_load_bytes = storage.conversion_peak;
+    for (const auto query_tile : query_tiles) {
+        StageResourcePlan operators;
+        operators.attention_query_tile = query_tile;
+        operators.forward_count = forwards;
         ResourceLiveness memory;
-        const auto tokens = static_cast<std::int64_t>(prepared.text_tokens.size());
-        auto ids = memory.tensor({1, tokens}, c10::kLong);
-        const auto output = plan_qwen3_text_forward(memory, plan, card.cuda_index(), model,
-            1, tokens, dtype, prepared.family == ModelFamily::Flux2
-                ? std::vector<int>{8, 17, 26} : std::vector<int>{});
-        plan.output_bytes = output.bytes();
-        plan.activation_bytes = memory.peak_bytes() - plan.output_bytes;
-        // Resident alternatives and exact per-lane copy selection are still
-        // being integrated; this metadata must not enable partial execution.
-        plan.complete = false;
-        alternatives.push_back(std::move(plan));
+        std::vector<ResourceLiveness::Value> packed;
+        if (anima) {
+            packed.push_back(memory.tensor({1, prepared.anima_text->qwen_tokens, model.hidden}, dtype));
+            packed.push_back(memory.tensor({1, prepared.anima_text->t5_tokens}, c10::kLong));
+            packed.push_back(memory.tensor({1, prepared.anima_text->t5_tokens}, c10::kFloat));
+            for (const auto& tensor : packed)
+                operators.output_bytes = checked_resource_add(operators.output_bytes, tensor.bytes());
+        }
+        for (const auto& [tokens, t5_tokens] : prompt_lengths) {
+            auto ids = memory.tensor({1, tokens}, c10::kLong);
+            const auto output = tokens
+                ? plan_qwen3_text_forward(memory, operators, card.cuda_index(), model,
+                    1, tokens, dtype, prepared.family == ModelFamily::Flux2
+                        ? std::vector<int>{8, 17, 26} : std::vector<int>{}, anima, query_tile)
+                : memory.tensor({1, 0, model.hidden}, dtype);
+            if (anima) {
+                const auto ids = memory.tensor({1, t5_tokens}, c10::kLong);
+                const auto weights = memory.tensor({1, t5_tokens}, c10::kFloat);
+            } else operators.output_bytes = output.bytes();
+        }
+        operators.activation_bytes = memory.peak_bytes() - operators.output_bytes;
+        // At-output factors add both retained storage and forward operators;
+        // their CPU preparation is integrated separately from base weights.
+        operators.complete = !anima || prepared.loras.empty();
+        // Replay operators once per tile geometry, independent of residency.
+        // Depth zero materializes every layer; streamed alternatives retain
+        // only their declared ring slots.
+        for (int depth = 0; depth <= std::min(max_depth, model.layers); ++depth) {
+            auto plan = operators;
+            plan.representation = "diffusion-qwen3-" + std::to_string(static_cast<int>(dtype)) +
+                (depth ? ":streamed:" + std::to_string(depth) : ":resident") +
+                ":query-tile:" + std::to_string(query_tile);
+            plan.streamed = depth > 0;
+            plan.prefetch_depth = depth;
+            const auto payload = diffusion_qwen3_payload(prepared.bundle.text_encoder, plan);
+            plan.retained_components = {{reference, component_representation_hash(payload, dtype, "qwen3")}};
+            plan.resident_weights_bytes = storage.resident;
+            plan.initial_h2d_bytes = storage.initial_upload;
+            if (plan.streamed) {
+                plan.streaming_layouts.push_back({"qwen3-layer", storage.block.hash, storage.block.bytes});
+                plan.streaming_ring_bytes = checked_resource_mul(static_cast<std::size_t>(depth + 1),
+                    fb::align_up(storage.block.bytes, fb::kSlotAlign));
+                plan.h2d_bytes_per_forward = storage.layer_upload;
+            } else {
+                plan.resident_weights_bytes = checked_resource_add(storage.resident,
+                    checked_resource_mul(storage.block.bytes, model.layers));
+                plan.initial_h2d_bytes = checked_resource_add(storage.initial_upload, storage.layer_upload);
+            }
+            plan.transient_load_bytes = storage.conversion_peak;
+            alternatives.push_back(std::move(plan));
+        }
     }
     return alternatives;
 }

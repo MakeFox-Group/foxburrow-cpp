@@ -1,4 +1,7 @@
 #include "foxburrow/lora.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/pinned_staging.hpp"
+#include "foxburrow/cuda_arena.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // emptyStockCache for the bake flushes
 #include "foxburrow/thread_guard.hpp"
 #include "foxburrow/lora_bake.hpp"
@@ -17,6 +20,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <limits>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -32,12 +37,11 @@
 #include <vector>
 
 namespace foxburrow {
-
-namespace {
-
-struct MetaPreparationTrace {
-    std::size_t live = 0, peak = 0;
+struct MetaAllocationTraceState {
+    std::size_t live = 0, peak = 0, alignment = 1, allocations = 0, allocated = 0;
 };
+namespace {
+using MetaPreparationTrace = MetaAllocationTraceState;
 thread_local std::shared_ptr<MetaPreparationTrace> active_meta_trace;
 
 class PreparationMetaAllocator final : public c10::Allocator {
@@ -52,6 +56,11 @@ public:
     c10::DataPtr allocate(std::size_t bytes) override {
         if (!active_meta_trace) return fallback->allocate(bytes);
         auto& trace = *active_meta_trace;
+        if (bytes > SIZE_MAX - (trace.alignment - 1)) throw std::overflow_error("Meta allocation alignment overflow");
+        bytes = (bytes + trace.alignment - 1) / trace.alignment * trace.alignment;
+        if (bytes > SIZE_MAX - trace.allocated) throw std::overflow_error("Meta allocation total overflow");
+        trace.allocated += bytes;
+        ++trace.allocations;
         if (bytes > SIZE_MAX - trace.live) throw std::overflow_error("LoRA preparation peak overflow");
         auto allocation = std::make_unique<Allocation>(active_meta_trace, bytes);
         trace.live += bytes;
@@ -79,9 +88,8 @@ struct MetaTraceScope {
 
 // Existing CPU tensors with the requested representation consume no additional
 // storage. Their metadata stand-ins must preserve that aliasing credit.
-torch::Tensor lora_factor(const WeightSource& source, const std::string& key,
+torch::Tensor lora_preparation_view_impl(const torch::Tensor& value,
                           torch::Device device, c10::ScalarType dtype) {
-    auto value = source.materialize(key);
     if (device.type() == c10::DeviceType::Meta && value.device().is_cpu() && value.scalar_type() == dtype) {
         auto previous = std::move(active_meta_trace);
         try {
@@ -94,6 +102,11 @@ torch::Tensor lora_factor(const WeightSource& source, const std::string& key,
         }
     }
     return value.to(device, dtype);
+}
+
+torch::Tensor lora_factor(const WeightSource& source, const std::string& key,
+                          torch::Device device, c10::ScalarType dtype) {
+    return lora_preparation_view_impl(source.materialize(key), device, dtype);
 }
 
 bool suffix_eq(const std::string& s, const std::string& suffix) {
@@ -401,10 +414,15 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
                       const torch::Tensor& target, float scale,
                       bool allow_factored,
                       foxburrow::nn::LinearImpl::LoraRec& rec,
-                      std::size_t& lora_bytes)
+                      std::size_t& lora_bytes,
+                      std::optional<torch::Device> execution_device = std::nullopt,
+                      const std::function<torch::Tensor()>& base_materializer = {})
 {
     auto has = [&](const std::string& k) { return static_cast<bool>(lora.get(k)); };
-    const auto dev = target.device();
+    const auto dev = execution_device.value_or(target.device());
+    const auto base_weight = [&]() {
+        return base_materializer ? base_materializer() : target;
+    };
     const auto run_dtype = target.scalar_type();
     const bool is2d = target.dim() == 2;
     auto mat = [&](const std::string& k) {
@@ -440,7 +458,7 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
     auto finalize = [&](torch::Tensor Dm, float aor) -> bool {
         if (Dm.numel() != target.numel()) return false;
         if (has(stem + ".dora_scale") && is2d) {
-            auto Wf = target.to(torch::kFloat32);
+            auto Wf = base_weight().to(torch::kFloat32);
             rec.D = dora_delta(Wf, Dm.reshape(target.sizes()) * aor,
                                mat(stem + ".dora_scale")).to(run_dtype);
             rec.scale = scale;
@@ -486,7 +504,7 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
             if (!dora_k.empty() && is2d) {
                 auto UD = at::mm(up.flatten(1), down.flatten(1));
                 if (UD.numel() == target.numel()) {
-                    auto Wf = target.to(torch::kFloat32);
+                    auto Wf = base_weight().to(torch::kFloat32);
                     rec.D = dora_delta(Wf, UD.reshape(target.sizes()) * aor,
                                        mat(dora_k)).to(run_dtype);
                     rec.scale = scale;
@@ -615,7 +633,7 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
             float a = host_scalar(stem + ".alpha");
             if (rank > 0) aor = a / static_cast<float>(rank);
         }
-        auto Wf = target.to(torch::kFloat32);
+        auto Wf = base_weight().to(torch::kFloat32);
         if (old_layout)
             return finalize(at::mm(at::mm(Wf, a2), a1) + at::mm(b2, b1), aor);
         return finalize(at::mm(at::mm(Wf, a1), a2) + at::mm(b1, b2), aor);
@@ -645,7 +663,7 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
                 auto I = torch::eye(m, Q.options());
                 R = at::matmul(I + Q, at::linalg_inv(I - Q));
             }
-            auto Wf = target.to(torch::kFloat32);
+            auto Wf = base_weight().to(torch::kFloat32);
             auto Wb = Wf.reshape({n, m, -1});
             auto merged = at::einsum("knm,knd->kmd", {R, Wb}).reshape(target.sizes());
             if (has(stem + ".rescale")) {
@@ -702,7 +720,7 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
                 on_input = host_scalar(stem + ".on_input") != 0.0f;
             if ((on_input  && v.size(0) == target.size(1)) ||
                 (!on_input && v.size(0) == target.size(0))) {
-                auto Wf  = target.to(torch::kFloat32);
+                auto Wf  = base_weight().to(torch::kFloat32);
                 auto vm1 = (v - 1.0).to(torch::kFloat32);
                 rec.D = (on_input ? (Wf * vm1.reshape({1, -1}))
                                   : (Wf * vm1.reshape({-1, 1}))).to(run_dtype);
@@ -712,7 +730,7 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
             }
         } else if (v.size(0) == target.numel()) {
             // Full-replacement weight: D = W_new - W (additive delta form).
-            auto Wf    = target.to(torch::kFloat32);
+            auto Wf    = base_weight().to(torch::kFloat32);
             auto W_new = v.reshape(target.sizes());
             rec.D = (W_new - Wf).to(run_dtype);
             rec.scale = scale;
@@ -755,6 +773,26 @@ int build_module_cands(const std::string& prefix, const std::string& mod_name,
 
 }  // namespace
 
+torch::Tensor lora_preparation_view(const torch::Tensor& source,
+                                    torch::Device device, c10::ScalarType dtype) {
+    return lora_preparation_view_impl(source, device, dtype);
+}
+
+MetaAllocationTraceScope::MetaAllocationTraceScope(std::size_t alignment)
+    : previous_(active_meta_trace), state_(std::make_shared<MetaAllocationTraceState>()) {
+    if (!alignment || (alignment & (alignment - 1)))
+        throw std::invalid_argument("Meta trace alignment must be a power of two");
+    if (!preparation_meta_allocator_installed)
+        throw std::logic_error("Meta allocator tracing was not initialized before planning");
+    state_->alignment = alignment;
+    active_meta_trace = state_;
+}
+MetaAllocationTraceScope::~MetaAllocationTraceScope() { active_meta_trace = previous_; }
+std::size_t MetaAllocationTraceScope::live_bytes() const noexcept { return state_->live; }
+std::size_t MetaAllocationTraceScope::peak_bytes() const noexcept { return state_->peak; }
+std::size_t MetaAllocationTraceScope::allocation_count() const noexcept { return state_->allocations; }
+std::size_t MetaAllocationTraceScope::allocated_bytes() const noexcept { return state_->allocated; }
+
 void initialize_lora_preparation_planner() {
     if (preparation_meta_allocator_installed) return;
     preparation_meta_allocator.fallback = c10::GetAllocator(c10::DeviceType::Meta);
@@ -764,104 +802,59 @@ void initialize_lora_preparation_planner() {
 }
 
 
-int apply_lora(torch::nn::Module& module, const WeightSource& lora,
-               const std::string& prefix, float scale,
-               std::size_t* out_bytes)
-{
-    torch::NoGradGuard nograd;
-    int patched = 0;
-    int patched_diffusers = 0;   // diagnostic: how many keys came via remap
-    std::size_t lora_bytes = 0;  // GPU bytes the at-output A/B factors add
-
-    // AT-OUTPUT application (EXPECTATIONS §3): instead of baking the delta
-    // into the bf16 `weight` (which dirties the checkpoint and forces a
-    // reload before the next non-matching job), we push the low-rank
-    // factors onto each LinearImpl's `loras` list. forward() folds
-    // `scale*(x@A.T)@B.T` into the GEMM output. The weight stays pristine,
-    // so the factors are a SEPARATE, independently-evictable GPU residency
-    // (registered with a shorter-TTL evict_priority by the caller), and the
-    // no-LoRA hot path is byte-identical (the `loras` list stays empty).
-    for (auto& kv : module.named_modules(/*name_prefix=*/std::string(),
-                                         /*recurse=*/true)) {
-        auto* lin = dynamic_cast<foxburrow::nn::LinearImpl*>(kv.value().get());
-        auto* cv  = dynamic_cast<foxburrow::nn::Conv2dImpl*>(kv.value().get());
-        auto* ln  = dynamic_cast<foxburrow::nn::LayerNormImpl*>(kv.value().get());
-        auto* gn  = dynamic_cast<foxburrow::nn::GroupNormImpl*>(kv.value().get());
-        if (!lin && !cv && !ln && !gn) continue;
-        const torch::Tensor& target = lin ? lin->weight : cv ? cv->weight
-                                    : ln ? ln->weight : gn->weight;
-        if (!target.defined()) continue;
-        const std::string& mod_name = kv.key();   // e.g. input_blocks.1.0.proj_in
-
-        // Candidate file stems for this module, matching A1111/Forge key forms:
-        //   1. kohya SGM:       prefix + underscored(mod_name)
-        //   2. kohya diffusers: SGM→diffusers remap of (1)
-        //   3. native:          "diffusion_model." + dotted(mod_name)  [UNet only]
-        // The native form (used by OneTrainer / ComfyUI exports) mirrors the
-        // model's own state-dict path and was previously unmatched entirely.
-        std::array<std::string, 7> cands;
-        int diffusers_idx = -1;
-        const int ncand = build_module_cands(prefix, mod_name, cands, diffusers_idx);
-
-        auto has = [&](const std::string& k) { return static_cast<bool>(lora.get(k)); };
-
-        // Norm layers (LayerNorm / GroupNorm): Forge applies w_norm → "diff" on
-        // the affine weight, b_norm → "diff" on the bias (no alpha). Handled
-        // separately from Linear/Conv — there's no matmul weight to fold into.
-        if (ln || gn) {
-            for (int ci = 0; ci < ncand; ++ci) {
-                const std::string& c = cands[ci];
-                const bool hw = has(c + ".w_norm"), hb = has(c + ".b_norm");
-                if (!hw && !hb) continue;
-                foxburrow::nn::LinearImpl::LoraRec rec;
-                rec.scale = scale;   // no alpha for diff/norm (Forge)
-                if (hw) {
-                    auto D = lora.materialize(c + ".w_norm")
-                                 .to(target.device(), torch::kFloat32);
-                    if (D.numel() == target.numel()) {
-                        rec.D = D.reshape(target.sizes()).to(target.scalar_type());
-                        lora_bytes += rec.D.numel()*rec.D.element_size();
-                    }
-                }
-                if (hb) {
-                    auto b = lora.materialize(c + ".b_norm")
-                                 .to(target.device(), torch::kFloat32).flatten();
-                    rec.bias_delta = b.to(target.scalar_type());
-                    lora_bytes += rec.bias_delta.numel()*rec.bias_delta.element_size();
-                }
-                if (rec.D.defined() || rec.bias_delta.defined()) {
-                    if (ln) ln->loras.push_back(std::move(rec));
-                    else    gn->loras.push_back(std::move(rec));
-                    ++patched;
-                    if (ci == diffusers_idx && diffusers_idx >= 0) ++patched_diffusers;
-                }
-                break;
-            }
-            continue;
+int attach_prepared_lora(torch::nn::Module& module,
+                         const PreparedLoraFactors& prepared) {
+    torch::NoGradGuard no_grad;
+    const auto modules = module.named_modules(std::string(), true);
+    int attached = 0;
+    for (const auto& factor : prepared.records) {
+        auto* found = modules.find(factor.module_name);
+        if (!found) throw std::logic_error("prepared LoRA target missing: " + factor.module_name);
+        auto* linear = dynamic_cast<nn::LinearImpl*>(found->get());
+        auto* conv = dynamic_cast<nn::Conv2dImpl*>(found->get());
+        auto* layer_norm = dynamic_cast<nn::LayerNormImpl*>(found->get());
+        auto* group_norm = dynamic_cast<nn::GroupNormImpl*>(found->get());
+        auto* attention = dynamic_cast<CLIPGAttentionImpl*>(found->get());
+        const torch::Tensor* target = nullptr;
+        std::vector<nn::LinearImpl::LoraRec>* records = nullptr;
+        switch (factor.kind) {
+        case LoraFactorKind::Linear:
+            if (linear) { target = &linear->weight; records = &linear->loras; }
+            break;
+        case LoraFactorKind::Conv:
+            if (conv) { target = &conv->weight; records = &conv->loras; }
+            break;
+        case LoraFactorKind::Norm:
+            if (layer_norm) { target = &layer_norm->weight; records = &layer_norm->loras; }
+            else if (group_norm) { target = &group_norm->weight; records = &group_norm->loras; }
+            break;
+        case LoraFactorKind::FusedQkv:
+            if (attention) { target = &attention->in_proj_weight; records = &attention->qkv_loras; }
+            break;
         }
-
-        // Try each candidate stem; reconstruct_lora resolves the module type
-        // (lora/diff/loha/lokr/glora/ia3/dora/oft) and builds the contribution.
-        // allow_factored only for Linear — Conv needs a full kernel delta.
-        foxburrow::nn::LinearImpl::LoraRec rec;
-        for (int ci = 0; ci < ncand; ++ci) {
-            if (reconstruct_lora(lora, cands[ci], target, scale,
-                                 /*allow_factored=*/lin != nullptr, rec, lora_bytes)) {
-                if (lin) lin->loras.push_back(std::move(rec));
-                else     cv->loras.push_back(std::move(rec));
-                ++patched;
-                if (ci == diffusers_idx && diffusers_idx >= 0) ++patched_diffusers;
-                break;
-            }
-        }
+        if (!target || !target->defined() || !target->is_cuda() || !records)
+            throw std::logic_error("prepared LoRA target kind mismatch: " + factor.module_name);
+        const auto device = target->device();
+        const auto stream = c10::cuda::getCurrentCUDAStream(device.index());
+        const auto upload = [&](const torch::Tensor& source) {
+            if (!source.defined()) return torch::Tensor{};
+            if (!source.device().is_cpu() || !source.is_contiguous())
+                throw std::logic_error("LoRA factor source was not prepared on CPU");
+            fb::LifetimeScope durable(fb::Lifetime::Weights);
+            auto destination = torch::empty(source.sizes(), source.options().device(device));
+            PinnedStagingRing::instance().copy_h2d(destination.data_ptr(), source.data_ptr(),
+                source.nbytes(), stream.stream(), device.index());
+            return destination;
+        };
+        nn::LinearImpl::LoraRec record;
+        record.A = upload(factor.A); record.B = upload(factor.B);
+        record.D = upload(factor.D); record.bias_delta = upload(factor.bias_delta);
+        record.scale = factor.scale;
+        record.row_offset = factor.row_offset; record.row_size = factor.row_size;
+        records->push_back(std::move(record));
+        ++attached;
     }
-    if (out_bytes) *out_bytes += lora_bytes;
-    if (patched_diffusers > 0) {
-        spdlog::info("lora: {}/{} weights matched via diffusers→SGM key remap "
-                     "(prefix={}, scale={:.2f})",
-                     patched_diffusers, patched, prefix, scale);
-    }
-    return patched;
+    return attached;
 }
 
 namespace {
@@ -902,97 +895,6 @@ std::array<std::string, 2> clip_g_te2_cands(const std::string& infix) {
 }
 }  // namespace
 
-int apply_lora_clip_g(torch::nn::Module& module, const WeightSource& lora,
-                      float scale, std::size_t* out_bytes)
-{
-    torch::NoGradGuard nograd;
-    int patched = 0;
-    std::size_t lora_bytes = 0;
-    auto has = [&](const std::string& k) { return static_cast<bool>(lora.get(k)); };
-
-    for (auto& kv : module.named_modules(std::string(), true)) {
-        const std::string& name = kv.key();
-
-        // Fused qkv attention: q/k/v are row-slices of in_proj. Reconstruct each
-        // contribution against the slice's weight (so DoRA/GLora/OFT see the real
-        // q/k/v sub-weight) and fold it onto the matching output rows.
-        if (auto* attn = dynamic_cast<foxburrow::CLIPGAttentionImpl*>(kv.value().get())) {
-            const int H = attn->num_heads_ * attn->head_dim_;
-            const char* parts[3] = {"q", "k", "v"};
-            for (int qi = 0; qi < 3; ++qi) {
-                const std::string infix = clip_g_te2_infix(name, parts[qi]);
-                if (infix.empty()) break;
-                auto slice = attn->in_proj_weight.slice(0, qi * H, qi * H + H).contiguous();
-                for (const auto& c : clip_g_te2_cands(infix)) {
-                    foxburrow::nn::LinearImpl::LoraRec rec;
-                    if (reconstruct_lora(lora, c, slice, scale, /*allow_factored=*/true,
-                                         rec, lora_bytes)) {
-                        rec.row_offset = qi * H;
-                        rec.row_size   = H;
-                        attn->qkv_loras.push_back(std::move(rec));
-                        ++patched;
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-
-        // out_proj / mlp.c_fc / mlp.c_proj (plain Linear, full output).
-        if (auto* lin = dynamic_cast<foxburrow::nn::LinearImpl*>(kv.value().get())) {
-            const std::string infix = clip_g_te2_infix(name, nullptr);
-            if (infix.empty()) continue;
-            const torch::Tensor& target = lin->weight;
-            if (!target.defined() || target.dim() != 2) continue;
-            for (const auto& c : clip_g_te2_cands(infix)) {
-                foxburrow::nn::LinearImpl::LoraRec rec;
-                if (reconstruct_lora(lora, c, target, scale, /*allow_factored=*/true,
-                                     rec, lora_bytes)) {
-                    lin->loras.push_back(std::move(rec));
-                    ++patched;
-                    break;
-                }
-            }
-            continue;
-        }
-
-        // ln_1 / ln_2 (LayerNorm): w_norm/b_norm affine deltas (Forge "diff").
-        if (auto* ln = dynamic_cast<foxburrow::nn::LayerNormImpl*>(kv.value().get())) {
-            const std::string infix = clip_g_te2_infix(name, nullptr);
-            if (infix.empty()) continue;
-            const torch::Tensor& target = ln->weight;
-            if (!target.defined()) continue;
-            for (const auto& c : clip_g_te2_cands(infix)) {
-                const bool hw = has(c + ".w_norm"), hb = has(c + ".b_norm");
-                if (!hw && !hb) continue;
-                foxburrow::nn::LinearImpl::LoraRec rec;
-                rec.scale = scale;
-                if (hw) {
-                    auto D = lora.materialize(c + ".w_norm")
-                                 .to(target.device(), torch::kFloat32);
-                    if (D.numel() == target.numel()) {
-                        rec.D = D.reshape(target.sizes()).to(target.scalar_type());
-                        lora_bytes += rec.D.numel()*rec.D.element_size();
-                    }
-                }
-                if (hb) {
-                    auto b = lora.materialize(c + ".b_norm")
-                                 .to(target.device(), torch::kFloat32).flatten();
-                    rec.bias_delta = b.to(target.scalar_type());
-                    lora_bytes += rec.bias_delta.numel()*rec.bias_delta.element_size();
-                }
-                if (rec.D.defined() || rec.bias_delta.defined()) {
-                    ln->loras.push_back(std::move(rec));
-                    ++patched;
-                }
-                break;
-            }
-            continue;
-        }
-    }
-    if (out_bytes) *out_bytes += lora_bytes;
-    return patched;
-}
 
 int clear_loras(torch::nn::Module& module)
 {
@@ -1672,6 +1574,300 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
     baked.finalize();
     stats.modules += plan.rows.size();
     return baked;
+}
+
+namespace {
+std::vector<LoraPreparationTarget> lora_factor_targets(
+    const Weights& clean, const std::string& prefix, bool clip_g) {
+    auto keys = clean.keys();
+    std::sort(keys.begin(), keys.end());
+    std::vector<const void*> allocations;
+    clean.for_each_host_alloc([&](const void* identity, std::size_t, const void*) {
+        allocations.push_back(identity);
+    });
+    std::vector<LoraPreparationTarget> targets;
+    const auto add = [&](const std::string& name, LoraFactorKind kind,
+                         const torch::Tensor& value, int offset = 0, int size = 0) {
+        LoraPreparationTarget target;
+        target.module_name = name;
+        target.kind = kind;
+        target.shape = value.sizes().vec();
+        target.row_offset = offset;
+        target.row_size = size;
+        target.source_allocations = allocations;
+        target.clean_weight = [value](torch::Device device, c10::ScalarType dtype) {
+            return lora_preparation_view_impl(value, device, dtype);
+        };
+        if (clip_g) {
+            const char* parts[] = {"q", "k", "v"};
+            const auto infix = clip_g_te2_infix(name,
+                kind == LoraFactorKind::FusedQkv ? parts[offset / size] : nullptr);
+            if (infix.empty()) return;
+            const auto names = clip_g_te2_cands(infix);
+            target.source_stems.assign(names.begin(), names.end());
+        } else {
+            std::array<std::string, 7> names;
+            int remapped = -1;
+            const auto count = build_module_cands(prefix, name, names, remapped);
+            target.source_stems.assign(names.begin(), names.begin() + count);
+        }
+        targets.push_back(std::move(target));
+    };
+    for (const auto& key : keys) {
+        const auto& value = *clean.get(key);
+        if (!value.defined() || !value.is_floating_point()) continue;
+        if (!value.device().is_cpu() || !value.is_contiguous())
+            throw std::logic_error("LoRA factors require contiguous, prepared CPU clean weights");
+        if (clip_g && suffix_eq(key, ".attn.in_proj_weight")) {
+            if (value.dim() != 2 || value.size(0) != 3 * value.size(1) ||
+                value.size(0) > std::numeric_limits<int>::max())
+                throw std::runtime_error("CLIP-G fused LoRA target has an invalid shape: " + key);
+            const auto name = key.substr(0, key.size() - std::strlen(".in_proj_weight"));
+            const auto width = static_cast<int>(value.size(1));
+            for (int part = 0; part < 3; ++part)
+                add(name, LoraFactorKind::FusedQkv, value.narrow(0, part * width, width), part * width, width);
+            continue;
+        }
+        if (!suffix_eq(key, ".weight")) continue;
+        const auto name = key.substr(0, key.size() - std::strlen(".weight"));
+        if (value.dim() == 2) add(name, LoraFactorKind::Linear, value);
+        else if (value.dim() == 4 && !clip_g) add(name, LoraFactorKind::Conv, value);
+        else if (value.dim() == 1) add(name, LoraFactorKind::Norm, value);
+    }
+    return targets;
+}
+
+std::vector<nn::LinearImpl::LoraRec> reconstruct_host_factors(
+    const torch::Tensor& weight, const LoraPreparationTarget& target,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
+    torch::Device execution_device, c10::ScalarType dtype) {
+    torch::Tensor actual_base;
+    const auto base_weight = [&]() {
+        if (!actual_base.defined()) {
+            if (!target.clean_weight)
+                throw std::logic_error("base-dependent LoRA target has no CPU weight preparation: " + target.module_name);
+            actual_base = target.clean_weight(execution_device, dtype);
+            if (actual_base.sizes().vec() != target.shape || actual_base.device() != execution_device ||
+                actual_base.scalar_type() != dtype)
+                throw std::logic_error("prepared LoRA clean target has the wrong representation: " + target.module_name);
+        }
+        return actual_base;
+    };
+    std::vector<nn::LinearImpl::LoraRec> records;
+    for (const auto& [master, scale] : stack) {
+        if (!master || scale == 0.0f) continue;
+        if (!std::isfinite(scale)) throw std::invalid_argument("LoRA strength must be finite");
+        const WeightSource source(*master);
+        for (const auto& stem : target.source_stems) {
+            nn::LinearImpl::LoraRec record;
+            bool applied = false;
+            if (target.kind == LoraFactorKind::Norm) {
+                const bool has_weight = source.get(stem + ".w_norm").has_value();
+                const bool has_bias = source.get(stem + ".b_norm").has_value();
+                if (!has_weight && !has_bias) continue;
+                record.scale = scale;
+                if (has_weight) {
+                    auto delta = lora_factor(source, stem + ".w_norm", execution_device, torch::kFloat32);
+                    if (delta.numel() != weight.numel())
+                        throw std::runtime_error("LoRA norm weight shape disagrees with target: " + stem);
+                    record.D = delta.reshape(weight.sizes()).to(dtype);
+                }
+                if (has_bias) {
+                    auto bias = lora_factor(source, stem + ".b_norm", execution_device, torch::kFloat32);
+                    if (bias.numel() != weight.numel())
+                        throw std::runtime_error("LoRA norm bias shape disagrees with target: " + stem);
+                    record.bias_delta = bias.flatten().to(dtype);
+                }
+                applied = true;
+            } else {
+                std::size_t ignored = 0;
+                applied = reconstruct_lora(source, stem, weight, scale,
+                    target.kind == LoraFactorKind::Linear || target.kind == LoraFactorKind::FusedQkv,
+                    record, ignored, execution_device, base_weight);
+            }
+            if (!applied) continue;
+            record.row_offset = target.row_offset;
+            record.row_size = target.row_size;
+            records.push_back(std::move(record));
+            break;
+        }
+    }
+    return records;
+}
+
+struct LoraFactorTensorLayout {
+    bool present = false;
+    std::vector<int64_t> shape;
+    c10::ScalarType dtype = c10::ScalarType::Undefined;
+};
+struct LoraFactorRecordLayout {
+    std::array<LoraFactorTensorLayout, 4> tensors;
+    float scale = 1.0f;
+    int row_offset = 0, row_size = 0;
+};
+struct LoraFactorRowPlan {
+    LoraPreparationTarget target;
+    std::vector<LoraFactorRecordLayout> records;
+    std::size_t scratch_peak = 0;
+};
+
+void add_factor_bytes(std::size_t& total, std::size_t bytes) {
+    if (bytes > SIZE_MAX - total) throw std::overflow_error("LoRA factor storage overflow");
+    total += bytes;
+}
+}  // namespace
+
+std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
+    const Weights& clean,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
+    const std::string& prefix, bool clip_g, c10::ScalarType dtype, ModelRef role) {
+    return prepare_lora_factors(clean.content_payload(), lora_factor_targets(clean, prefix, clip_g),
+                                stack, dtype, std::move(role));
+}
+
+std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
+    ComponentPayloadHash clean_identity, std::vector<LoraPreparationTarget> targets,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
+    c10::ScalarType dtype, ModelRef role) {
+    if (fb::ExecutionScope::current())
+        throw std::logic_error("LoRA factor preparation cannot occupy a GPU execution lane");
+    if (!clean_identity.valid() || !c10::isFloatingType(dtype))
+        throw std::invalid_argument("LoRA factors need exact clean identity and floating dtype");
+    std::string identity = "prepared-lora-factors-v2:" + clean_identity.digest.hex();
+    for (const auto& target : targets) {
+        identity += ":" + std::to_string(target.module_name.size()) + ":" + target.module_name + ":" +
+            std::to_string(static_cast<int>(target.kind)) + ":" + std::to_string(target.row_offset) + ":" +
+            std::to_string(target.row_size);
+        for (const auto size : target.shape) identity += ":d" + std::to_string(size);
+        for (const auto& stem : target.source_stems) identity += ":s" + std::to_string(stem.size()) + ":" + stem;
+    }
+    for (const auto& [master, scale] : stack) {
+        if (!master) throw std::invalid_argument("LoRA stack contains no source master");
+        if (!std::isfinite(scale)) throw std::invalid_argument("LoRA strength must be finite");
+        identity += ":" + master->content_payload().digest.hex() + ":" +
+                    std::to_string(std::bit_cast<uint32_t>(scale));
+    }
+    role.subkind = ModelSubkind::Lora;
+    ContentKey key;
+    key.ref = std::move(role);
+    key.hash = component_representation_hash(payload_hash_of(identity), dtype, "lora_factors");
+    auto& pool = ModelCache::system().pool_for(key.type());
+    auto base = pool.get_or_prepare(key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
+        torch::NoGradGuard no_grad;
+        std::vector<const void*> source_allocations;
+        const auto retain = [&](const Weights& source) {
+            source.for_each_host_alloc([&](const void* allocation, std::size_t, const void*) {
+                source_allocations.push_back(allocation);
+            });
+        };
+        for (const auto& target : targets)
+            source_allocations.insert(source_allocations.end(), target.source_allocations.begin(), target.source_allocations.end());
+        for (const auto& [master, scale] : stack) retain(*master);
+        preparation.protect(source_allocations);
+        std::vector<LoraFactorRowPlan> rows;
+        std::vector<std::size_t> peaks;
+        std::size_t destination_bytes = 0, device_bytes = 0;
+        for (auto target : targets) {
+            auto metadata = torch::empty(target.shape, torch::TensorOptions().dtype(dtype).device(torch::kMeta));
+            LoraFactorRowPlan row{std::move(target)};
+            {
+                MetaTraceScope trace;
+                auto records = reconstruct_host_factors(metadata, row.target, stack, torch::kMeta, dtype);
+                for (const auto& record : records) {
+                    LoraFactorRecordLayout layout;
+                    layout.scale = record.scale;
+                    layout.row_offset = record.row_offset;
+                    layout.row_size = record.row_size;
+                    const std::array<torch::Tensor, 4> tensors{record.A, record.B, record.D, record.bias_delta};
+                    for (std::size_t i = 0; i < tensors.size(); ++i) {
+                        const auto& tensor = tensors[i];
+                        if (!tensor.defined()) continue;
+                        layout.tensors[i] = {true, tensor.sizes().vec(), tensor.scalar_type()};
+                        const auto bytes = static_cast<std::size_t>(tensor.nbytes());
+                        add_factor_bytes(device_bytes, bytes);
+                        add_factor_bytes(destination_bytes, HostWeightSlab::aligned_bytes(bytes));
+                    }
+                    row.records.push_back(std::move(layout));
+                }
+                row.scratch_peak = trace.trace->peak;
+            }
+            // Rows with no matching LoRA never enter physical reconstruction.
+            if (!row.records.empty()) {
+                peaks.push_back(row.scratch_peak);
+                rows.push_back(std::move(row));
+            }
+        }
+        const auto workers = std::max(1u, std::min<unsigned>(bake_threads(), rows.size()));
+        std::sort(peaks.begin(), peaks.end(), std::greater<>());
+        std::size_t peak = destination_bytes;
+        for (std::size_t i = 0; i < std::min<std::size_t>(workers, peaks.size()); ++i)
+            add_factor_bytes(peak, peaks[i]);
+        preparation.reserve(peak);
+        Weights storage(key.ref.label + ":lora-factors", "", dtype, -1);
+        if (destination_bytes) {
+            storage.retain_preparation(preparation.storage(destination_bytes));
+            if (!storage.reserve_storage(destination_bytes))
+                throw std::runtime_error("LoRA final host factor allocation failed");
+        }
+        std::vector<std::vector<PreparedLoraFactor>> outputs(rows.size());
+        std::atomic<std::size_t> next{0};
+        BakeIntraopGuard intraop_guard;
+        run_pool(workers, [&] {
+            torch::NoGradGuard worker_no_grad;
+            for (;;) {
+                const auto index = next.fetch_add(1);
+                if (index >= rows.size()) break;
+                const auto& row = rows[index];
+                auto metadata = torch::empty(row.target.shape, torch::TensorOptions().dtype(dtype).device(torch::kMeta));
+                auto records = reconstruct_host_factors(metadata, row.target, stack, torch::kCPU, dtype);
+                if (records.size() != row.records.size())
+                    throw std::logic_error("LoRA physical reconstruction disagrees with its metadata plan");
+                auto& finished = outputs[index];
+                finished.reserve(records.size());
+                for (std::size_t r = 0; r < records.size(); ++r) {
+                    const auto& record = records[r];
+                    const auto& expected = row.records[r];
+                    if (record.scale != expected.scale || record.row_offset != expected.row_offset ||
+                        record.row_size != expected.row_size)
+                        throw std::logic_error("LoRA physical factor routing disagrees with its metadata plan");
+                    PreparedLoraFactor result;
+                    result.module_name = row.target.module_name;
+                    result.kind = row.target.kind;
+                    result.scale = record.scale;
+                    result.row_offset = record.row_offset;
+                    result.row_size = record.row_size;
+                    const std::array<torch::Tensor, 4> tensors{record.A, record.B, record.D, record.bias_delta};
+                    const std::array<torch::Tensor*, 4> destinations{&result.A, &result.B, &result.D, &result.bias_delta};
+                    for (std::size_t t = 0; t < tensors.size(); ++t) {
+                        const auto& tensor = tensors[t];
+                        const auto& layout = expected.tensors[t];
+                        if (tensor.defined() != layout.present || (layout.present &&
+                            (tensor.sizes().vec() != layout.shape || tensor.scalar_type() != layout.dtype ||
+                             !tensor.device().is_cpu())))
+                            throw std::logic_error("LoRA physical factor layout disagrees with its metadata plan");
+                        if (layout.present) *destinations[t] = storage.stage_host(tensor);
+                    }
+                    finished.push_back(std::move(result));
+                }
+            }
+        }, "lora-factors-cpu");
+        std::vector<PreparedLoraFactor> records;
+        const char* fields[] = {"A", "B", "D", "bias"};
+        for (auto& output : outputs) {
+            for (auto& record : output) {
+                const std::array<torch::Tensor, 4> tensors{record.A, record.B, record.D, record.bias_delta};
+                for (std::size_t i = 0; i < tensors.size(); ++i)
+                    if (tensors[i].defined()) storage.insert(std::to_string(records.size()) + ":" + fields[i], tensors[i]);
+                records.push_back(std::move(record));
+            }
+        }
+        storage.finalize();
+        return std::make_shared<PreparedLoraFactors>(key, std::move(storage), std::move(records), device_bytes);
+    });
+    auto prepared = std::dynamic_pointer_cast<PreparedLoraFactors>(base);
+    if (!prepared) throw std::logic_error("LoRA factor cache identity collision");
+    prepared->touch();
+    return prepared;
 }
 
 SDXLCheckpoint bake_loras_into_weights(

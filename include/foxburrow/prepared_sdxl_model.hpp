@@ -14,6 +14,7 @@ namespace foxburrow {
 
 class Job;
 class ModelBase;
+class PreparedLoraFactors;
 
 struct PreparedSdxlPrompt {
     std::vector<PromptChunk> clip_l, clip_g;
@@ -46,6 +47,7 @@ struct PreparedSdxlWeights {
     std::shared_ptr<const SDXLCheckpoint> checkpoint;
     std::vector<std::shared_ptr<ModelBase>> lora_masters;
     std::vector<std::pair<std::shared_ptr<const Weights>, float>> stack;
+    std::shared_ptr<const PreparedLoraFactors> clip_l_factors, clip_g_factors, unet_factors;
 };
 
 // Metadata survives for scheduling/diagnostics; all weight ownership belongs to

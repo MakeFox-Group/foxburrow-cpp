@@ -196,6 +196,8 @@ torch::Tensor randn_with_seed(c10::IntArrayRef shape,
                               torch::Device device,
                               std::uint32_t seed)
 {
+    if (device.is_meta())
+        return torch::empty(shape, torch::TensorOptions().dtype(dtype).device(device));
     // Build a fresh per-call generator on the latent's device. Cannot use the
     // global default generator: torchsde explicitly constructs a new one per
     // _randn call to keep streams independent (line 31 of brownian_interval.py).

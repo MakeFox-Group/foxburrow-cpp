@@ -433,6 +433,10 @@ add_library(foxburrow_core STATIC
     src/pth_loader.cpp
     src/qwen3_encoder.cpp
     src/qwen3_resource_plan.cpp
+    src/diffusion_text_model.cpp
+    src/ltx_pixel_norm.cu
+    src/ltx_vae_resource_plan.cpp
+    src/ltx_resource_plan.cpp
     src/realesrgan.cpp
     src/regional.cpp
     src/qwen3_tokenizer.cpp
@@ -450,6 +454,7 @@ add_library(foxburrow_core STATIC
     src/pinned_staging.cpp
     src/block_prefetcher.cpp
     src/fp8_native.cpp
+    src/sampler_resource_plan.cpp
     src/sampler.cpp
     src/brownian_tree.cpp
     src/siglip2.cpp

@@ -51,10 +51,13 @@ namespace foxburrow {
 
 class ModelSource;
 class Gpu;
+class Weights;
+Weights ltx_vae_host_weights(const ModelSource& source, c10::ScalarType dtype);
 struct LtxVaeBlockSpec { int res; int64_t ch; int64_t up_in, up_out, st, sh, sw; };
 const std::vector<LtxVaeBlockSpec>& ltx_vae_decoder_spec();
 const std::vector<LtxVaeBlockSpec>& ltx_vae_encoder_spec();
 std::int64_t ltx_vae_spatial_halo();
+at::Tensor ltx_pixel_norm_silu(const at::Tensor& input);
 std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
     const Gpu& card, const std::vector<ContentKey>& components,
     const std::vector<std::int64_t>& input_shape, c10::ScalarType dtype, bool encode);
@@ -62,12 +65,26 @@ std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
 
 // act-free residual pair: PixelNorm -> SiLU -> conv -> PixelNorm -> SiLU -> conv,
 // added to the input. in == out for every block in this checkpoint.
+// Storage is filled from the prepared checkpoint; structure construction must
+// not initialize several GiB of random CPU parameters on every device reload.
+struct LtxVaeConvImpl : torch::nn::Module {
+    LtxVaeConvImpl(std::int64_t in_channels, std::int64_t out_channels) {
+        weight = register_parameter("weight", torch::empty({out_channels, in_channels, 3, 3, 3}));
+        bias = register_parameter("bias", torch::empty({out_channels}));
+    }
+    torch::Tensor forward(const torch::Tensor& input) {
+        return torch::conv3d(input, weight, bias, {1, 1, 1}, {0, 1, 1}, {1, 1, 1}, 1);
+    }
+    torch::Tensor weight, bias;
+};
+TORCH_MODULE(LtxVaeConv);
+
 struct LtxVaeResBlockImpl : torch::nn::Module {
     // `causal` follows the half of the model this block belongs to: the encoder
     // is causal, the decoder is NOT (checkpoint config causal_decoder=false).
     LtxVaeResBlockImpl(int64_t channels, bool causal = false);
     torch::Tensor forward(const torch::Tensor& x);
-    torch::nn::Conv3d conv1{nullptr}, conv2{nullptr};
+    LtxVaeConv conv1{nullptr}, conv2{nullptr};
     bool causal_ = false;
 };
 TORCH_MODULE(LtxVaeResBlock);
@@ -78,7 +95,7 @@ TORCH_MODULE(LtxVaeResBlock);
 struct LtxVaeUpsampleImpl : torch::nn::Module {
     LtxVaeUpsampleImpl(int64_t in_ch, int64_t out_ch, int64_t st, int64_t sh, int64_t sw);
     torch::Tensor forward(const torch::Tensor& x);
-    torch::nn::Conv3d conv{nullptr};
+    LtxVaeConv conv{nullptr};
     int64_t st_, sh_, sw_;
 };
 TORCH_MODULE(LtxVaeUpsample);
@@ -89,7 +106,7 @@ TORCH_MODULE(LtxVaeUpsample);
 struct LtxVaeDownsampleImpl : torch::nn::Module {
     LtxVaeDownsampleImpl(int64_t in_ch, int64_t out_ch, int64_t st, int64_t sh, int64_t sw);
     torch::Tensor forward(const torch::Tensor& x);
-    torch::nn::Conv3d conv{nullptr};
+    LtxVaeConv conv{nullptr};
     int64_t st_, sh_, sw_, out_ch_, group_size_;
 };
 TORCH_MODULE(LtxVaeDownsample);
@@ -103,17 +120,9 @@ public:
     // The caller trims the temporal warm-up; see ltx_pipeline.
     torch::Tensor decode(const torch::Tensor& z);
 
-    // Spatially tiled decode: same result as decode(), bounded peak VRAM.
-    //
-    // Tiles the LATENT h/w (tile and overlap are LATENT units, as in ComfyUI's
-    // decode_tiled_3d) and feathers the seams with a linear ramp. The TEMPORAL
-    // axis is never split: a temporal chunk of N latent frames decodes to 8N-7
-    // pixel frames, so the latent->pixel mapping is not a clean multiple and
-    // stitching it invites exactly the duplicate-frame judder this pipeline
-    // already had to hunt down. Splitting h/w is a clean 32x mapping.
-    //
-    // Peak scales with tile area, so a 1024x1024-pixel tile (32 latent) holds
-    // decode within a couple of GiB regardless of output size.
+    // Expand each spatial core by the decoder's complete receptive-field halo,
+    // then copy only its valid center into the output. Temporal context remains
+    // intact; channel-only normalization introduces no spatial-global state.
     torch::Tensor decode_tiled(const torch::Tensor& z,
                                int64_t tile_lat);
 
@@ -121,7 +130,6 @@ public:
     // NORMALISED (per_channel_statistics applied), i.e. the DiT's space.
     torch::Tensor encode(const torch::Tensor& x);
 
-    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
 
     static constexpr int64_t kLatentChannels = 128;
     static constexpr int64_t kPatch          = 4;
@@ -129,8 +137,8 @@ public:
     static constexpr int64_t kTemporalScale  = 8;
 
 private:
-    torch::nn::Conv3d conv_in{nullptr}, conv_out{nullptr};
-    torch::nn::Conv3d enc_conv_in{nullptr}, enc_conv_out{nullptr};
+    LtxVaeConv conv_in{nullptr}, conv_out{nullptr};
+    LtxVaeConv enc_conv_in{nullptr}, enc_conv_out{nullptr};
     std::vector<std::pair<int, torch::nn::AnyModule>> enc_blocks_;
     // Flat, in checkpoint order, so up_blocks.<i> maps straight on.
     std::vector<std::pair<int, torch::nn::AnyModule>> blocks_;

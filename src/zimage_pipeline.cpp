@@ -1,3 +1,4 @@
+#include "foxburrow/diffusion_text_model.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/residency.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
@@ -464,138 +465,14 @@ struct ZImagePipeline::Impl {
     }
 
     Qwen3Model& load_qwen() {
-        if (qwen_loaded) return qwen;
-        if (!bundle.text_encoder) throw std::runtime_error("Z-Image: no text encoder bundle");
-
-        // Auto-detect fp8_mixed vs bf16.
-        const bool is_fp8_mixed =
-            bundle.text_encoder->get("model.layers.0.mlp.gate_proj.weight_scale").has_value();
-        spdlog::info("[{}] loading Qwen3-4B text encoder ({}, streaming layers)",
-                     device.str(), is_fp8_mixed ? "fp8_mixed" : "bf16");
-        ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, stage_model_or("Qwen3-4B"));
-
-        // §7.6.2 content-addressed SHARED Qwen3 cache (qwen_module_cache(), reused by
-        // Flux2 in 3c). Key on the source file's content_tag — a byte-identical Qwen3
-        // resolves to ONE refcounted GPU copy; the fp8-mixed vs bf16 split is already a
-        // different FILE → different content_tag → different key, so we only ever stamp
-        // ONE entry per real file. src_pin = the bundle's text_encoder SafetensorsFile
-        // shared_ptr: the Qwen3StreamingSource below holds a RAW SafetensorsFile* into
-        // it, so the pin MUST be that shared_ptr or the streaming source dangles.
-        //
-        // NO HOST MASTER -- structural, not unfinished. A block-streamed component
-        // cannot have one: `layers.*` are CPU-empty here and copied in per-forward,
-        // so a capture would snapshot whichever block was seated; and the streaming
-        // source keeps a raw SafetensorsFile* alive for the life of the device copy,
-        // so the mmap the master is meant to replace has to stay open anyway. See
-        // the fuller note at the Flux2 sibling.
-        const int prefetch_depth = dit_prefetch_depth;
-        const auto payload = payload_hash_of(
-            bundle.text_encoder->content_tag() + ":qwen");
-        auto loaded = qwen_module_cache().get(
-            payload, device, inference_dtype, "qwen3",
-            stage_model_or("Qwen3-4B"), /*evict_priority=*/1.0,
-            bundle.text_encoder.path(),
-            [src = bundle.text_encoder, is_fp8_mixed, prefetch_depth](Qwen3Model& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
-                m = Qwen3Model();
-                // TRANSIENT READ. `src` is a path; the bytes live in `f` for
-                // exactly this call. The resident params are copied to the GPU
-                // below and the streamed layers come from host_w -- so when
-                // this returns nothing references the file and it is freed.
-                auto f = src.read();
-
-                // Resident-load embeddings + final norm only. The 36 decoder layers
-                // (~200 MiB each at bf16) are streamed per-forward, keeping peak GPU
-                // usage at ~1 GiB instead of 7.3 GiB — lets the 8 GB card fit.
-                auto t0 = std::chrono::steady_clock::now();
-                torch::NoGradGuard ng;
-                for (auto& kv : m->named_parameters(/*recurse=*/true)) {
-                    auto& t = kv.value();
-                    if (!t.defined() || t.numel() == 0) continue;
-                    if (kv.key().rfind("layers.", 0) == 0) continue;  // streamed
-                    auto tdt = at::isFloatingType(t.scalar_type()) ? dt : t.scalar_type();
-                    t.set_data(at::empty(t.sizes(),
-                                         at::TensorOptions().device(dev).dtype(tdt)));
-                }
-
-                // Load the non-streamed params (embed_tokens.weight, norm.weight).
-                std::size_t resident_bytes = 0, resident_count = 0;
-                for (auto& kv : m->named_parameters(/*recurse=*/true)) {
-                    auto& dst = kv.value();
-                    if (!dst.defined() || dst.numel() == 0) continue;
-                    if (kv.key().rfind("layers.", 0) == 0) continue;  // streamed later
-
-                    const std::string file_key = "model." + kv.key();
-                    auto entry = f->get(file_key);
-                    if (!entry) {
-                        spdlog::warn("Qwen3: missing eager param {}", file_key);
-                        continue;
-                    }
-
-                    auto cpu = f->materialize(file_key);
-                    if (cpu.scalar_type() != dst.scalar_type()) {
-                        cpu = cpu.to(dst.scalar_type());
-                    }
-                    dst.data().copy_(cpu, /*non_blocking=*/true);
-                    resident_bytes += entry->bytes;
-                    ++resident_count;
-                }
-                if (dev.is_cuda()) {
-                    c10::cuda::CUDAGuard g(dev);
-                    at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
-                }
-                auto t1 = std::chrono::steady_clock::now();
-                spdlog::info("  [Qwen3] resident-load {}ms (params={}, MB={:.1f}); layers streamed on demand",
-                             std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
-                             resident_count,
-                             resident_bytes / (1024.0 * 1024.0));
-
-                Qwen3StreamingSource ssrc;
-                // STREAM FROM THE HOST MASTER when we have one. host_w is built
-                // once by the HostFn below and lives in the [cache-N] pool, so a
-                // re-materialise after eviction is a RAM->VRAM copy instead of a
-                // fresh disk read of a multi-GiB encoder. The file pointer stays
-                // as the fallback for the pre-master path.
-                ssrc.host = host_w;
-                ssrc.file = src.path();   // fallback path only; the master (host) is the source
-                ssrc.prefetch_depth = prefetch_depth;
-                ssrc.is_fp8_mixed = is_fp8_mixed;
-                ssrc.device = dev;
-                ssrc.dtype = dt;
-                m->set_streaming_source(std::move(ssrc));
-            },
-            /*family=*/"zimage",
-            /*min_bytes=*/nullptr, /*builder=*/{}, /*finish=*/{},
-            // BLOCK-STREAMED: mark the copy Form::Streamed and declare what a FULL
-            // materialisation would cost, so bytes() stays the honest resident
-            // working set (embeddings + final norm + prefetch window) while
-            // total_weight_bytes() can answer "could this card hold it outright".
-            // Measured from the file header -- no tensor data is read.
-            //
-            // The DiT beside this one streams too, but its streamed keys go
-            // through a `mapper` rather than a fixed prefix, so it has no
-            // one-string answer and is deliberately left Form::Full rather than
-            // given a guessed total.
-            /*stream_total_bytes=*/bundle.text_encoder->sum_bytes_with_prefix("model.layers."),
-            // HOST MASTER for a STREAMED component -- built from the FILE, not by
-            // capturing the module (which never holds all its blocks at once).
-            // Every `model.layers.*` tensor at file dtype, so packed NVFP4/fp8
-            // stay packed and the GPU-side dequant is untouched.
-            /*host_fn=*/[src = bundle.text_encoder](torch::Device, c10::ScalarType dt) {
-                auto f = src.read();   // transient: the master clones, the file dies here
-                return capture_file_to_host(*f, "model.layers.", "zimage:qwen3", dt);
-            },
-            // Lane identity for the device-copy slot. Streamed components get
-            // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
-            /*lane_slot=*/lane_slot);
-        qwen        = loaded.model;
-        tok_qwen    = loaded.token;
-        // Same reason the DiT keeps its guard: this Qwen3 copy is shared per
-        // CARD and STREAMS its blocks, re-seating parameters onto CPU tensors
-        // mid-forward, and build_freqs_ writes cached_cos_/cached_sin_ on the
-        // module itself. Two lanes forwarding it concurrently is the same race.
-        qwen_mu     = loaded.mu;
-        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
-        qwen_loaded = true;
+        if (!qwen_loaded) {
+            auto loaded = load_diffusion_qwen3(bundle.text_encoder, ModelFamily::ZImage,
+                device, inference_dtype, stage_model_or("ZImage-Qwen3"), lane_slot);
+            qwen = loaded.model;
+            tok_qwen = loaded.token;
+            qwen_mu = loaded.mu;
+            qwen_loaded = true;
+        }
         return qwen;
     }
 
@@ -911,7 +788,8 @@ torch::Tensor ZImagePipeline::stage_text_encode(const GenerateParams& req) {
     // HOST enqueue only, and lanes run on distinct CUDA streams, so releasing it
     // hands the next lane a module whose kernels are still in flight.
     SharedModuleGuard qwen_lk(impl_->qwen_mu, device,
-                              SharedModuleGuard::Mode::Exclusive);
+        StageResourcePlanScope::current()->streamed
+            ? SharedModuleGuard::Mode::Exclusive : SharedModuleGuard::Mode::Shared);
     auto text_hidden = qwen->encode_penultimate(input_ids);  // [1, T, 2560]
     // Release the shared Qwen3 handle. The hidden states are already computed,
     // so nothing needs the encoder again this job.

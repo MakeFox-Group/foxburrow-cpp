@@ -23,6 +23,7 @@
 #include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
+#include "foxburrow/ltx_resource_plan.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 
@@ -179,6 +180,7 @@ public:
         declare_after(OutputRef{0, 0});
         for (const auto& ref : target->inputs()) declare_after(ref);
         for (const auto& ref : target->after()) declare_after(ref);
+        if (target->op_tag() == "ltx_image_encode") declare_output({0, 1});
         set_model_identity(prepared_);
     }
     StageRole role() const override { return StageRole::Prep; }
@@ -190,7 +192,7 @@ public:
         plan.complete = true;
         return {std::move(plan)};
     }
-    void run(Lane&, StageBus&) override {
+    void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();
         if (!target) throw std::logic_error("host storage preparation lost its target stage");
         const auto prepared = prepared_->snapshot();
@@ -218,6 +220,18 @@ public:
             const auto name = requested.empty() || requested == "latent"
                 ? std::string("RealESRGAN_x2plus") : requested;
             storage->owners.push_back(global_upscaler_cache().prepare(name));
+        }
+        if (target->op_tag() == "ltx_text_encode") {
+            const auto& req = job->params();
+            const auto negative = req.cfg_scale > 1.0 && !req.negative_prompt.empty()
+                ? std::optional<std::string>(req.negative_prompt) : std::nullopt;
+            storage->prepared_inputs.push_back(prepare_ltx_text(prepared->bundle.text_encoder,
+                                                               req.prompt, negative));
+        }
+        if (target->op_tag() == "ltx_image_encode") {
+            const auto image = LtxPipeline::prepare_image(job->params(),
+                LtxPipeline::geometry_for(job->params()), dispatcher->config().inference_dtype);
+            bus.publish(id(), 0, image, torch::Device(torch::kCPU));
         }
         target->set_host_preparation(std::move(storage));
     }
@@ -546,32 +560,7 @@ std::size_t activation_bytes_for(int width, int height, double bpp) {
 // ---------------------------------------------------------------------------
 
 struct SdxlBaseContext {
-    // Per-phase state across the SDXL 5- (base) or 6-stage (hires) DAG:
-    //   TextEncodeStage     → encoded (CLIPs run on its GPU; CPU tensors)
-    //   InitLatentStage     → pass-through
-    //   DenoiseBaseStage    → x_final (UNet runs on its GPU)
-    //   VaeDecodeFinalStage → image bytes (VAE runs on its GPU)
-    //   FinalizeStage       → PNG encode
-    //
-    // Hires extension after DenoiseBase produces x_final:
-    //   EsrganStage             → upscaled RGB GeneratedImage
-    //   VaeEncodeHiresStage     → x_hr_pre_noise (CPU latent)
-    //   DenoiseHiresStage       → x_final_hires (CPU latent) + hires dims
-    //   VaeDecodeFinalHiresStage→ image bytes (VAE runs on its GPU)
-    //   FinalizeStage           → PNG encode
-    //
-    // encoded may be empty (regional / CLIP-LoRA path); DenoiseBase
-    // re-encodes locally as fallback.
     SDXLPipeline::EncodedPrompts encoded;
-    torch::Tensor                x_final;     // CPU [1, 4, H/8, W/8]
-    int                          width  = 0;
-    int                          height = 0;
-    bool                         produced = false;
-    // Hires intermediates (only populated when hires_upscale > 1).
-    foxburrow::GeneratedImage    hires_upscaled;     // after Esrgan
-    torch::Tensor                hires_x_pre_noise;  // CPU [1,4,hr_h/8,hr_w/8]
-    int                          hires_width  = 0;
-    int                          hires_height = 0;
 };
 
 class SdxlBaseContextRegistry {
@@ -799,8 +788,6 @@ private:
 // unlike the VRAM-driven VAE_DECODE_TILED).
 class SdxlDenoiseStage : public Stage {
 public:
-    torch::Device input_device(const Gpu&, std::size_t) const override { return torch::kCPU; }
-
     // UNet only. The CLIPs are deliberately NOT kept: text_encode has already
     // run and its output is on the CPU, so a card holding only the CLIP pair
     // saves this stage nothing -- which is exactly the over-credit the
@@ -810,16 +797,17 @@ public:
     }
     SdxlDenoiseStage(JobId jid, SchedulingClass sc, ModelRef m,
                      OutputRef te_ref, std::optional<OutputRef> latent_ref,
-                     int consumers, int width, int height)
+                     int consumers, int width, int height, std::optional<OutputRef> initial_latent = std::nullopt)
         : Stage(jid, latent_ref ? "sdxl_denoise_hires" : "sdxl_denoise_base",
                 sc, std::move(m)),
-          width_(width), height_(height), hires_(latent_ref.has_value())
+          width_(width), height_(height), hires_(latent_ref.has_value()), initial_latent_(initial_latent.has_value())
     {
         // The supplied vae-encoded latent (from vae_encode_hires) is a real bus data input — its presence
         // is what makes this the hires pass. text_encode is always a control-only `after` edge (denoise
         // reuses ctx->encoded; nothing rides the bus from it). We publish an x_final marker so the
         // downstream vae_decode (a real stage handoff) wakes.
         if (latent_ref) declare_input(*latent_ref);
+        if (initial_latent) declare_input(*initial_latent);
         declare_after(te_ref);
         declare_output({kSlotSdxlXFinal, consumers});   // == kSlotImageBytes == 0; vae_decode takes slot 0
     }
@@ -839,8 +827,8 @@ public:
                                     kSdxlActivationBytesPerPixel);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        if (!inputs().empty())   // consume the supplied-latent marker (vae_encode_hires), hires only
-            (void)take_or_cached(bus, 0, torch::kCPU);
+        torch::Tensor latent;
+        if (!inputs().empty()) latent = take_or_cached(bus, 0, g.device());
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
@@ -851,48 +839,14 @@ public:
                        .get_or_create(generate_job_for(*this));
         const SDXLPipeline::EncodedPrompts* pre =
             ctx->encoded.valid() ? &ctx->encoded : nullptr;
-        try {
-        if (hires_) {
-            // Hires refine: noise-add + UNet denoise on the SUPPLIED upscaled+encoded latent (x_hr). The
-            // ctx x_final/width/height are overwritten with the post-hires result for the final decode.
-            auto pd = pipe->hires_denoise_only(ctx->hires_x_pre_noise,
-                                               ctx->hires_width, ctx->hires_height, req, pre);
-            ctx->x_final = pd.x_final;
-            ctx->width   = pd.width;
-            ctx->height  = pd.height;
-        } else {
-            // Base: roll seeded noise + UNet denoise (no decode here — vae_decode is its own stage).
-            auto pd = pipe->generate_base_no_decode(req, pre);
-            ctx->x_final = pd.x_final;
-            ctx->width   = pd.width;
-            ctx->height  = pd.height;
-        }
-        } catch (const NonFiniteConditioning&) {
-            // IDENTICAL to SdxlTextEncodeStage's catch, and for the identical
-            // reason: the LOCAL encode paths reached from here (regional,
-            // advanced-cond, the plain !can_use_pre fallback) use the SAME shared
-            // content-keyed CLIP copies, so releasing handles is not enough — the
-            // retry would hit the same device copy and reproduce the NaN.
-            // unload_clip_* drops the payload-keyed entry; the hook rechecks
-            // use_count so a copy another pipeline still holds survives.
-            //
-            // Done HERE, not inside sdxl_generate_impl, so that function's
-            // LoraScope guards and vram_hold have already unwound before
-            // card().unload_model() runs the unload hook SYNCHRONOUSLY — that
-            // hook takes life_->m, and calling it under the guard is what
-            // deadlocked a lane on glucose 2026-08-26 02:24.
-            pipe->unload_clip_l();
-            pipe->unload_clip_g();
-            throw;
-        }
-        ctx->produced = true;
-        bus.publish(id(), kSlotSdxlXFinal,
-                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
-                    g.device());
+        auto result = hires_
+            ? pipe->hires_denoise_only(latent, width_, height_, req, pre)
+            : pipe->generate_base_no_decode(req, pre, latent);
+        bus.publish(id(), kSlotSdxlXFinal, std::move(result.x_final), g.device());
     }
 private:
     int width_, height_;
-    bool hires_;
+    bool hires_, initial_latent_;
 };
 
 // ONE final-decode stage for both the base decode (non-hires final, or the base->ESRGAN feed inside a
@@ -902,7 +856,7 @@ private:
 // decode so its call sites are unchanged. The decode reports VAE_DECODE_TILED at runtime (set_stage_kind)
 // when it actually tiled.
 std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu& card,
-    int width, int height, bool encode) {
+    int width, int height, bool encode, bool source_prepared_pixels = false) {
     const auto job = generate_job_for(stage);
     const auto req = params_copy_for(*job, &stage);
     const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
@@ -928,14 +882,39 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
         std::to_string(at::globalContext().allowTF32CuDNN());
     return stage.cached_resource_plans(key, [&] {
         return sdxl_vae_resource_plans(*prepared, card, stage.keep_set(card), width, height,
-            encode, req.vae_tile_overlap, max_batch, req.vae_tile_size, req);
+            encode, req.vae_tile_overlap, max_batch, req.vae_tile_size, req, source_prepared_pixels);
     });
 }
 
+class SdxlInitialVaeEncodeStage final : public Stage {
+public:
+    SdxlInitialVaeEncodeStage(JobId job, SchedulingClass scheduling, ModelRef model,
+        OutputRef preparation, int width, int height)
+        : Stage(std::move(job), "sdxl_vae_encode", scheduling, std::move(model)),
+          width_(width), height_(height) {
+        declare_after(preparation);
+        declare_output({0, 1});
+    }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return sdxl_keep_keys(*this, {SdxlComp::Vae});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        return sdxl_vae_plans_for(*this, card, width_, height_, true, true);
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        auto req = params_copy_for(*generate_job_for(*this), this);
+        auto* pipeline = ensure_sdxl_pipeline_for(lane, req);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        bus.publish(id(), 0, pipeline->initial_vae_encode_only(req), lane.card().device());
+    }
+private:
+    int width_, height_;
+};
+
 class SdxlVaeDecodeFinalStage : public Stage {
 public:
-    torch::Device input_device(const Gpu&, std::size_t) const override { return torch::kCPU; }
-
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return sdxl_keep_keys(*this, {SdxlComp::Vae});
     }
@@ -964,24 +943,13 @@ public:
         return sdxl_vae_plans_for(*this, card, width_, height_, false);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        (void)take_or_cached(bus, 0, torch::kCPU);
-        auto ctx = SdxlBaseContextRegistry::instance().get(generate_job_for(*this)->attempt_id());
-        if (!ctx || !ctx->produced) {
-            throw std::runtime_error(
-                "sdxl_vae_decode_final: no context for job " + job_id());
-        }
-        // Run the VAE decode on THIS GPU — possibly different from
-        // where TextEncode/Denoise ran. ensure_sdxl_pipeline_for
-        // builds a pipeline rooted on this Gpu's device; VAE weights
-        // load here lazily. Eviction-aware placement steered the
-        // scheduler here precisely because either (a) free room is
-        // ample, or (b) evictable headroom makes it the best option.
+        auto latent = take_or_cached(bus, 0, g.device());
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto img = pipe->vae_decode_x_final(
-            ctx->x_final, ctx->width, ctx->height, req);
+            latent, width_, height_, req);
         bus.publish(id(), out_slot_, tensor_from_image(img), g.device());
     }
 private:
@@ -1133,16 +1101,7 @@ public:
         auto base_t = take_or_cached(bus, 0, torch::kCPU);
         auto base   = image_from_tensor(base_t);
         auto up     = pipe->generate_hires_pre(base, req);
-        // Stash the upscaled image in shared context so downstream
-        // hires stages can pull it (VaeEncodeHires consumes it).
-        // Still publish a marker tensor so the StageBus dependency
-        // chain wakes the next stage.
-        auto ctx = SdxlBaseContextRegistry::instance()
-                       .get_or_create(generate_job_for(*this));
-        ctx->hires_upscaled = up;
-        bus.publish(id(), kSlotImageBytes,
-                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
-                    g.device());
+        bus.publish(id(), kSlotImageBytes, tensor_from_image(up), g.device());
     }
 private:
     int width_, height_;
@@ -1191,20 +1150,13 @@ public:
         return sdxl_vae_plans_for(*this, card, width_, height_, true);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        (void)take_or_cached(bus, 0, torch::kCPU);
+        const auto image = image_from_tensor(take_or_cached(bus, 0, torch::kCPU));
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        auto ctx = SdxlBaseContextRegistry::instance()
-                       .get_or_create(generate_job_for(*this));
-        auto enc = pipe->hires_vae_encode_only(ctx->hires_upscaled, req);
-        ctx->hires_x_pre_noise = enc.x_hr_pre_noise;
-        ctx->hires_width       = enc.hr_width;
-        ctx->hires_height      = enc.hr_height;
-        bus.publish(id(), kSlotImageBytes,
-                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
-                    g.device());
+        auto encoded = pipe->hires_vae_encode_only(image, req);
+        bus.publish(id(), kSlotImageBytes, std::move(encoded.x_hr_pre_noise), g.device());
     }
 private:
     int width_, height_;
@@ -1227,8 +1179,6 @@ private:
 // interpolate is microseconds, so keep_set is empty and the cost is the tensor.
 class SdxlLatentUpscaleHiresStage : public Stage {
 public:
-    torch::Device input_device(const Gpu&, std::size_t) const override { return torch::kCPU; }
-
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     SdxlLatentUpscaleHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
                                 OutputRef base_ref, int consumers,
@@ -1257,40 +1207,24 @@ public:
         return 2 * lat;
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
-        const std::vector<torch::Tensor>&) const override {
+        const std::vector<torch::Tensor>& inputs) const override {
+        if (inputs.size() != 1 || !inputs[0].defined()) return {};
         StageResourcePlan plan;
-        plan.representation = "host-latent-resize";
-        plan.output_bytes = sizeof(float); // Completion marker; resize itself is on the host.
+        plan.representation = "sdxl-latent-bilinear";
+        plan.output_bytes = aligned_device_tensor_bytes(tensor_storage_bytes(
+            {1, 4, height_ / 8, width_ / 8}, inputs[0].scalar_type()));
+        plan.compute_operations = double(height_ / 8) * double(width_ / 8) * 4 * 7;
+        plan.operator_invocations = 1;
         plan.complete = true;
         return {std::move(plan)};
     }
-
-    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        (void)take_or_cached(bus, 0, torch::kCPU);
-        auto ctx = SdxlBaseContextRegistry::instance().get_or_create(generate_job_for(*this));
-        if (!ctx->x_final.defined()) {
-            throw std::runtime_error(
-                "sdxl_hires_latent: base denoise produced no latent");
-        }
-        const int64_t H_lat_hr = height_ / 8;
-        const int64_t W_lat_hr = width_  / 8;
-        // Identical to sdxl_generate_impl's latent branch: bilinear, no corner
-        // alignment. Kept on the CPU — ctx->x_final already is, the tensor is a
-        // few hundred KiB, and a device round-trip would buy nothing.
-        ctx->hires_x_pre_noise = torch::nn::functional::interpolate(
-            ctx->x_final,
+    void run(Lane& lane, foxburrow::StageBus& bus) override {
+        const auto latent = take_or_cached(bus, 0, lane.card().device());
+        auto resized = torch::nn::functional::interpolate(latent,
             torch::nn::functional::InterpolateFuncOptions()
-                .size(std::vector<int64_t>{H_lat_hr, W_lat_hr})
-                .mode(torch::kBilinear)
-                .align_corners(false));
-        ctx->hires_width  = width_;
-        ctx->hires_height = height_;
-        spdlog::info("hires-fix (latent): base latent [{},{}] -> [{},{}] ({}x{} px)",
-                     ctx->x_final.size(2), ctx->x_final.size(3),
-                     H_lat_hr, W_lat_hr, width_, height_);
-        bus.publish(id(), kSlotImageBytes,
-                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
-                    g.device());
+                .size(std::vector<int64_t>{height_ / 8, width_ / 8})
+                .mode(torch::kBilinear).align_corners(false));
+        bus.publish(id(), kSlotImageBytes, std::move(resized), lane.card().device());
     }
 private:
     int width_, height_;
@@ -1410,6 +1344,12 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const int hw = static_cast<int>(std::round(w * g.params().hires_upscale / 64.0)) * 64;
     const int hh = static_cast<int>(std::round(h * g.params().hires_upscale / 64.0)) * 64;
 
+    std::optional<OutputRef> initial_latent;
+    if (!enhance && !g.params().init_image.empty()) {
+        const auto encode = push(std::make_shared<SdxlInitialVaeEncodeStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlVae), prep_ref, w, h));
+        initial_latent = OutputRef{encode, 0};
+    }
     if (!hires) {
         // Stage decomposition per EXPECTATIONS.md §1.3:
         // text_encode → denoise_base → vae_decode_final → finalize.
@@ -1423,7 +1363,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             /*consumers=*/1, w, h, prep_ref));
         const int dn = push(std::make_shared<SdxlDenoiseStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-            OutputRef{te, kSlotSdxlPrompts}, /*latent=*/std::nullopt, /*consumers=*/1, w, h));
+            OutputRef{te, kSlotSdxlPrompts}, /*latent=*/std::nullopt, /*consumers=*/1, w, h, initial_latent));
         const int vd = push(std::make_shared<SdxlVaeDecodeFinalStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlVae),
             OutputRef{dn, kSlotSdxlXFinal}, /*consumers=*/1, w, h));
@@ -1496,7 +1436,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // init_latent folded into the base denoise (see the no-hires path) — denoise orders after text_encode.
     const int dn = push(std::make_shared<SdxlDenoiseStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-        OutputRef{te, kSlotSdxlPrompts}, /*latent=*/std::nullopt, /*consumers=*/1, w, h));
+        OutputRef{te, kSlotSdxlPrompts}, /*latent=*/std::nullopt, /*consumers=*/1, w, h, initial_latent));
     // PIXEL vs LATENT upscale, branched exactly as the Anima decomposer does.
     // The bot always sends RealESRGAN_x2plus, so the pixel path is primary; the
     // latent path is the cheaper/softer fallback AND what an empty hires_upscaler
@@ -2753,33 +2693,6 @@ constexpr int kSlotWanClip     = 0;   // wan_vae_decode output ([T,H,W,3] uint8)
 // 327 MiB — half what the decoder's bf16 chunks would cost, which is why
 // stage_vae_decode converts on the way out.
 
-// ---- LTX cost helpers ------------------------------------------------------
-
-// The decoded clip, [t,3,H,W] at 4 B/px (fp32 after the TAE's [0,1] clamp).
-std::size_t ltx_clip_bytes(const foxburrow::LtxPipeline::Geometry& g) {
-    return static_cast<std::size_t>(g.frames)
-         * static_cast<std::size_t>(g.width)
-         * static_cast<std::size_t>(g.height) * 3ull * 4ull;
-}
-
-// Denoise activation, calibrated against measured peaks (total minus the
-// 13.87 GiB resident DiT):
-//   1320 tokens (704x480x25f)  peak 14.33 GiB => ~0.46 GiB
-//   5280 tokens (1280x704x25f) peak 14.99 GiB => ~1.12 GiB
-// ~200 KiB per token, linear: attention runs through a flash kernel and never
-// materialises the L x L score matrix, so a quadratic term here is wrong AND
-// refuses 720p outright.
-//
-// This estimate feeds the ACCEPT GATE, so over-quoting is not free caution — at
-// 720p the DiT genuinely needs ~15.0 GiB of a 15.36 GiB fence, and an earlier
-// 297 KiB/token + 256 MiB floor put the quote at ~16 GiB and returned
-// cold_infeasible for work that runs fine.
-std::size_t ltx_dit_activation_bytes(const foxburrow::LtxPipeline::Geometry& g) {
-    return static_cast<std::size_t>(g.tokens()) * 200ull * 1024ull
-         + 64ull * kMiB;
-}
-
-
 // ============================================================================
 // LTX-2.3 (video)
 // ============================================================================
@@ -2810,415 +2723,147 @@ ensure_ltx_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
     return lp;
 }
 
-// Gemma 3 12B -> the 49-state aggregation -> [1,1024,4096].
-class LtxTextEncodeStage : public Stage {
+class LtxStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::LtxGemma});
-    }
-    LtxTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
-        : Stage(jid, std::move(op), sc, std::move(m))
-    {
-        declare_output({kSlotLtxCtx, consumers});
-    }
-    StageRole role() const override { return StageRole::Head; }
-    // RETRIABLE, and the absence of this override was costing whole jobs.
-    //
-    // The runner's OOM backstop already frees exactly the right memory here —
-    // on lactose it logs "hard-evicted (1385 MiB freed)", the idle LTX-VAE that
-    // this stage does not use — and then throws the job away anyway with
-    // "NOT retrying in place (retriable=false)". The eviction that would have
-    // let the stage succeed happens, and is then wasted, and the job bounces to
-    // another burrow with error_class=capacity.
-    //
-    // Nothing here is consumed. This is a Head with NO declared input: run()
-    // never calls bus.take(), it reads the job's own request and calls
-    // bus.publish() as its last statement, so an OOM inside the encode leaves
-    // nothing published and nothing taken. The retriable() contract's
-    // requirement — inputs via take_or_cached — is vacuous for a stage with no
-    // inputs. LtxConnectStage, which DOES consume an input, has been marked
-    // retriable all along; this one was simply missed.
+    using Stage::Stage;
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu& g) const override {
-        // Device-aware: the installed Gemma build costs a different amount on a
-        // Blackwell card (NVFP4 stays packed) than on Ada (dequantised to BF16).
-        // The old flat kLtxGemmaBytes over-declared the packed case by ~2 GiB,
-        // which put this stage over the whole 12 GiB card and made every LTX DAG
-        // cold_infeasible there.
-        return foxburrow::ltx_gemma_resident_bytes(g.device()) + vram_coeff::kLtxTextActBytes;
-    }
-    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj, this);
-        auto* pipe = ensure_ltx_pipeline_for(lane, req);
-        pipe->set_stage_keep(keep_tokens(lane.card()));
-        // Pin the Gemma encoder for the duration — see LtxDitSampleStage::run
-        // for why set_stage_keep alone leaves these weights evictable mid-use.
-        // SACRIFICIAL: every warm LTX row but Gemma (the previous job's
-        // connectors/tae/DiT — the torch this rung replaces would drop them
-        // after killing peers). See LtxDitSampleStage for the class. Handles
-        // dropped FIRST (drop_handles_except): a handle is an adopted holder
-        // the store's unload hook declines on, so a sacrifice named while
-        // this pipeline still holds it is a torch with extra steps.
-        pipe->drop_handles_except({"ltx_gemma"});
-        TenancyPins stage_hold = reserve_stage_run(
-            g.device(), "ltx", "text_encode", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0,
-            foxburrow::ltx_sacrificial_for_stage(g.cuda_index(), {"ltx_gemma"}));
-        bus.publish(id(), kSlotLtxCtx, pipe->stage_text_encode(req), g.device());
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return ltx_resource_plans(*this, card, inputs);
     }
 };
 
-// video_embeddings_connector. Its OWN stage, not a tail of the text encode:
-// it is a distinct 1.9 GiB component, so splitting it lets the ledger drop
-// Gemma's 10.9 GiB before the 13.5 GiB DiT loads. It is timestep-independent,
-// so it runs exactly once per job rather than once per step.
-class LtxConnectStage : public Stage {
+class LtxTextEncodeStage final : public LtxStage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::LtxConnector});
-    }
-    LtxConnectStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
-                    OutputRef ctx, int consumers)
-        : Stage(jid, std::move(op), sc, std::move(m))
-    {
-        declare_input(ctx);
+    LtxTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model, int consumers)
+        : LtxStage(std::move(jid), std::move(op), sc, std::move(model)) {
         declare_output({kSlotLtxCtx, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
-    bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // Gemma is NOT counted: it ran in the previous stage and is expected to
-        // be evicted here. Only its output, already on the bus, is needed.
-        return vram_coeff::kLtxConnBytes + vram_coeff::kLtxAudioConnBytes +
-               vram_coeff::kLtxTextActBytes;
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {ModelSubkind::LtxGemma});
     }
-    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj, this);
-        auto* pipe = ensure_ltx_pipeline_for(lane, req);
-        pipe->set_stage_keep(keep_tokens(lane.card()));
-        // SACRIFICIAL: everything but the two connectors this stage forwards
-        // through. The lactose 05:57:37 torch was THIS reserve hot-vetoing
-        // the job's own just-finished Gemma (8845 MiB, idle 4.4 s) and the
-        // tae image_encode had just used (1385 MiB) — 10230 MiB "reachable
-        // only by the torch" for a 1604 MiB shortfall, on a card where the
-        // torch then dropped exactly those two rows with 0 peers killed.
-        pipe->drop_handles_except({"ltx_connector", "ltx_audio_connector"});
-        TenancyPins stage_hold = reserve_stage_run(
-            g.device(), "ltx", "connect", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0,
-            foxburrow::ltx_sacrificial_for_stage(
-                g.cuda_index(), {"ltx_connector", "ltx_audio_connector"}));
-        auto ctx = take_or_cached(bus, 0, g.device());
-        bus.publish(id(), kSlotLtxCtx, pipe->stage_connect(req, ctx), g.device());
+    void run(Lane& lane, StageBus& bus) override {
+        const auto storage = retain_host_preparation();
+        if (!storage || storage->prepared_inputs.size() != 1)
+            throw std::logic_error("LTX text stage has no prepared token embeddings");
+        const auto text = std::static_pointer_cast<const PreparedLtxText>(storage->prepared_inputs.front());
+        auto request = params_copy_for(*generate_job_for(*this), this);
+        auto* pipeline = ensure_ltx_pipeline_for(lane, request);
+        bus.publish(id(), kSlotLtxCtx, pipeline->stage_text_encode(request, *text), lane.card().device());
     }
 };
 
-// I2V ONLY. TAE-encodes the reference image into the single clean conditioning
-// latent frame. An INDEPENDENT DAG root: it needs nothing from the text encode
-// and runs in PARALLEL with it — and, being TAE-resident (0.1 GiB) rather than
-// Gemma-resident (10.9), happily on a DIFFERENT card.
-class LtxImageEncodeStage : public Stage {
+class LtxConnectStage final : public LtxStage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::LtxTae});
+    LtxConnectStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model, OutputRef context, int consumers)
+        : LtxStage(std::move(jid), std::move(op), sc, std::move(model)) {
+        declare_input(context); declare_output({kSlotLtxCtx, consumers});
     }
-    LtxImageEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
-                        int consumers, foxburrow::LtxPipeline::Geometry geo)
-        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
-    {
+    StageRole role() const override { return StageRole::Head; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {ModelSubkind::LtxConnector});
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        auto request = params_copy_for(*generate_job_for(*this), this);
+        auto* pipeline = ensure_ltx_pipeline_for(lane, request);
+        const auto context = take_or_cached(bus, 0, lane.card().device());
+        bus.publish(id(), kSlotLtxCtx, pipeline->stage_connect(request, context), lane.card().device());
+    }
+};
+
+class LtxImageEncodeStage final : public LtxStage {
+public:
+    LtxImageEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model,
+        int consumers, LtxPipeline::Geometry geometry)
+        : LtxStage(std::move(jid), std::move(op), sc, std::move(model)), geometry_(geometry) {
         declare_output({kSlotLtxCond, consumers});
     }
+    void set_prepared_image(OutputRef image) { declare_input(image); }
     StageRole role() const override { return StageRole::Head; }
-    bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // ONE pixel frame through the encoder — scales with image AREA alone,
-        // unlike every other LTX stage, which scale with area x frames.
-        return vram_coeff::kLtxTaeBytes
-             + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height) * 64ull;
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {ModelSubkind::LtxTae});
     }
-    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj, this);
-        auto* pipe = ensure_ltx_pipeline_for(lane, req);
-        pipe->set_stage_keep(keep_tokens(lane.card()));
-        // SACRIFICIAL: everything but the tae. Gemma may be mid-text_encode
-        // on a sibling lane (the two roots run in parallel) — its stage pin
-        // and the store's handout count make that unload DECLINE; a Gemma
-        // that is merely warm costs a restore the torch would force anyway.
-        pipe->drop_handles_except({"ltx_tae"});
-        TenancyPins stage_hold = reserve_stage_run(
-            g.device(), "ltx", "image_encode", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0,
-            foxburrow::ltx_sacrificial_for_stage(g.cuda_index(), {"ltx_tae"}));
-        bus.publish(id(), kSlotLtxCond, pipe->stage_image_encode(req, geo_), g.device());
+    void run(Lane& lane, StageBus& bus) override {
+        auto request = params_copy_for(*generate_job_for(*this), this);
+        auto* pipeline = ensure_ltx_pipeline_for(lane, request);
+        const auto image = take_or_cached(bus, 0, lane.card().device());
+        bus.publish(id(), kSlotLtxCond, pipeline->stage_image_encode(request, geometry_, image), lane.card().device());
     }
 private:
-    foxburrow::LtxPipeline::Geometry geo_;
+    LtxPipeline::Geometry geometry_;
 };
 
-// The denoise loop — the pixel-bound stage the per-card ceiling is really
-// gating on.
-class LtxDitSampleStage : public Stage {
+class LtxDitSampleStage final : public LtxStage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::LtxDit});
-    }
-    LtxDitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
-                      OutputRef ctx, std::optional<OutputRef> cond, int consumers,
-                      foxburrow::LtxPipeline::Geometry geo)
-        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo),
-          has_cond_(cond.has_value())
-    {
-        declare_input(ctx);
-        if (cond) declare_input(*cond);          // input 1, I2V only
+    LtxDitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model,
+        OutputRef context, std::optional<OutputRef> condition, int consumers, LtxPipeline::Geometry geometry)
+        : LtxStage(std::move(jid), std::move(op), sc, std::move(model)), geometry_(geometry),
+          has_condition_(condition.has_value()) {
+        declare_input(context); if (condition) declare_input(*condition);
         declare_output({kSlotLtxLatent, consumers});
     }
     StageRole role() const override { return StageRole::Denoise; }
-    // Takes its input via take_or_cached, so the runner can hard-evict and
-    // re-run THIS stage rather than failing the job and redoing an 11 GiB
-    // text encode to rebuild the context.
-    bool retriable() const override { return true; }
-    std::size_t footprint_pixels() const override {
-        return static_cast<std::size_t>(geo_.tokens()) * 1024ull;
-    }
-    std::size_t footprint_edge() const override {
-        return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
-    }
-    std::size_t expected_vram_cost(const Gpu& g) const override {
-        // COST WHAT THIS CARD WILL ACTUALLY DO, not the cheapest thing the DiT
-        // is capable of.
-        //
-        // load_dit() prefers a RESIDENT load and streams only when the blocks do
-        // not fit; this signature has always taken the Gpu and always ignored
-        // it, so every card was costed as if it were streaming. On a 32 GiB card
-        // that under-declares by 10x (1 GiB declared, 10011 MiB measured), and
-        // the co-residency gate then admitted four concurrent LTX jobs onto a
-        // card that holds two — 37984.7 MiB "resident" on 31855 MiB of silicon,
-        // followed by the OOM cascade and the evict/reload thrash.
-        //
-        // Mirror the loader's own rule against the card's BUDGET (its steady
-        // ceiling) rather than available_bytes(): admission is asking "will this
-        // card run it this way once it has room", which is the same question
-        // stage_feasible_at_D asks, and available_bytes() at accept time is a
-        // transient that would flap the declared cost job to job.
-        const std::size_t act = ltx_dit_activation_bytes(geo_);
-        const std::size_t resident_total = vram_coeff::kLtxDitResidentBytes + act;
-        const std::size_t budget = g.arena_total_vram();
-        if (budget == 0 || resident_total <= budget) return resident_total;
-        // Too small to hold the blocks — it really will stream, and declaring
-        // the resident figure here would make every LTX DAG cold_infeasible on a
-        // 16 GiB card, which is the regression kLtxDitBytes exists to avoid.
-        return vram_coeff::kLtxDitBytes + act;
-    }
-    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj, this);
-        auto* pipe = ensure_ltx_pipeline_for(lane, req);
-        pipe->set_stage_keep(keep_tokens(lane.card()));
-        // PIN THE DiT WE ARE ABOUT TO SAMPLE THROUGH.
-        //
-        // set_stage_keep only TELLS THE PIPELINE what the keep set is; it takes
-        // no pin, so residency still reported these weights as evictable while
-        // the forward was reading them. The evictable lister offers anything
-        // unpinned, plan_reclaim sorts victims LARGEST FIRST, and the LTX DiT at
-        // 10,826 MiB is the largest thing on the card -- so a concurrent
-        // allocation reclaimed the very weights this stage was sampling through.
-        //
-        // MEASURED on Glucose (job 31122967, six consecutive failures): ltx_dit
-        // loaded NINETEEN times in seven minutes, `reclaimed for 2092 MiB: 1
-        // tenant(s) evicted, 10827 MiB of slot span returned` -- that 10,827 MiB
-        // is the DiT being thrown out mid-stage -- then OOM at 17.7 GiB of live
-        // activations with the card thrashing reload against sample.
-        //
-        // Every other family already does this (Anima at four sites, Flux2 via
-        // reserve_for_stage). LTX and H3 pinned ONLY in encode_video, where the
-        // keep set is deliberately EMPTY, so the one place a pin was taken was
-        // the one place it could not matter.
-        // SACRIFICIAL SET (the 04:09-04:26 glucose torch class): this job's
-        // own just-used, store-warm components — gemma, connectors, tae,
-        // upsampler. On a tight card the dit_sample reserve used to find
-        // them hot-vetoed (idle < 5 s, because THIS job just used them),
-        // count 14 GiB as reachable only by the torch, and torch — 5 of
-        // that hour's 6 torches, each dropping exactly these rows with 0
-        // peers killed. Unlike H3 (which releases before the reserve,
-        // 9360f75), LTX keeps them store-warm ON PURPOSE (tae is reused at
-        // this very job's decode, gemma by the next job), so instead of
-        // releasing them the stage NAMES them: reserve_stage_run's
-        // self-sacrifice rung evicts them only when the alternative was the
-        // torch, after the torch's own lane-stream drain. Roomy cards keep
-        // full warmth; other jobs' reserves still hot-veto them. Every LTX
-        // stage now passes its own set (all warm "ltx" rows but the subkinds
-        // it uses) — lactose 05:57:37 showed the connect reserve torching on
-        // the same shape one stage earlier, then this one hitting the torch
-        // cooldown because its own connectors (idle 0.0 s) sat inside the
-        // rung's since-removed 1 s idle floor.
-        pipe->drop_handles_except({"ltx_dit"});
-        TenancyPins stage_hold = reserve_stage_run(
-            g.device(), "ltx", "dit_sample", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0,
-            foxburrow::ltx_sacrificial_for_stage(g.cuda_index(), {"ltx_dit"}));
-        auto ctx  = take_or_cached(bus, 0, g.device());
-        auto cond = has_cond_ ? take_or_cached(bus, 1, g.device()) : torch::Tensor();
-        bus.publish(id(), kSlotLtxLatent,
-                    pipe->stage_dit_sample(req, geo_, ctx, cond), g.device());
-    }
-private:
-    foxburrow::LtxPipeline::Geometry geo_;
-    bool has_cond_ = false;
-};
-
-class LtxVaeDecodeStage : public Stage {
-public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::LtxTae});
+        return ref_keep_keys(model_ref(), {ModelSubkind::LtxDit});
     }
-    LtxVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
-                      OutputRef latent, int consumers,
-                      foxburrow::LtxPipeline::Geometry geo)
-        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
-    {
-        declare_input(latent);
-        declare_output({kSlotLtxClip, consumers});
-    }
-    StageRole role() const override { return StageRole::TailDrain; }
-    bool retriable() const override { return true; }
-    std::size_t footprint_pixels() const override {
-        return static_cast<std::size_t>(geo_.tokens()) * 1024ull;
-    }
-    std::size_t footprint_edge() const override {
-        return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
-    }
-    std::size_t expected_vram_cost(const Gpu& g) const override {
-        const std::size_t untiled = vram_coeff::kLtxTaeBytes + ltx_clip_bytes(geo_) * 3;
-        // COST WHAT THE STAGE WILL DO, NOT ITS UPPER BOUND.
-        //
-        // This declared the UNTILED decode unconditionally — up to 49 GiB on the
-        // largest clips. But the stage TILES when untiled does not fit, so that
-        // figure is a bound the job never actually demands in one piece, and
-        // admission is the wrong place to pay for it.
-        //
-        // It is the max over a job's stages, so it became the job's whole PEAK:
-        // one video committed `activations 12.3 + weights 24.0 = 36.2 GiB` on a
-        // 31.1 GiB card. The empty-card guard let it in, and then every later
-        // job was refused against a commitment larger than the card — so a
-        // 2-lane LTX burrow ran STRICTLY SEQUENTIALLY, one video at a time,
-        // with the second lane permanently idle.
-        //
-        // Cap at what this card can actually give the decode: past that it
-        // tiles, and the tiled working set is bounded by the tile, not the clip.
-        const std::size_t ceiling = g.arena_total_vram();
-        if (ceiling == 0 || untiled <= ceiling) return untiled;
-        // Tiled: the TAE plus a bounded per-tile working set. Two thirds of the
-        // card is a deliberate over-estimate of the tile peak — admission should
-        // still be conservative, just not by a factor the card cannot express.
-        return std::min(untiled, vram_coeff::kLtxTaeBytes + (ceiling / 3) * 2);
-    }
-    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj, this);
-        auto* pipe = ensure_ltx_pipeline_for(lane, req);
-        pipe->set_stage_keep(keep_tokens(lane.card()));
-        // The decode's own VAE/TAE, pinned. This stage asks for ~10 GiB of
-        // contiguous activation on the untiled path, so it is the LAST place
-        // that should be racing an eviction of the weights it decodes with.
-        // SACRIFICIAL: everything but the tae — the DiT this job just sampled
-        // through (idle ~0 s, hot-vetoed) is the row the untiled decode
-        // needs gone, and stage_vae_decode's own comment already says the
-        // DiT/connectors/encoder are all done with this job. The DiT HANDLE
-        // is still held here (stage_dit_sample keeps dit_; load_tae drops it
-        // only inside the stage, after this reserve), and a held handle makes
-        // the unload hook decline — so drop it first, exactly what load_tae's
-        // first line does moments later.
-        pipe->drop_handles_except({"ltx_tae"});
-        TenancyPins stage_hold = reserve_stage_run(
-            g.device(), "ltx", "vae_decode", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0,
-            foxburrow::ltx_sacrificial_for_stage(g.cuda_index(), {"ltx_tae"}));
-        auto latent = take_or_cached(bus, 0, g.device());
-        bus.publish(id(), kSlotLtxClip,
-                    pipe->stage_vae_decode(req, geo_, latent), g.device());
+    std::size_t footprint_pixels() const override { return static_cast<std::size_t>(geometry_.tokens()) * 1024; }
+    std::size_t footprint_edge() const override { return std::max(geometry_.width, geometry_.height); }
+    void run(Lane& lane, StageBus& bus) override {
+        auto request = params_copy_for(*generate_job_for(*this), this);
+        auto* pipeline = ensure_ltx_pipeline_for(lane, request);
+        const auto context = take_or_cached(bus, 0, lane.card().device());
+        const auto condition = has_condition_ ? take_or_cached(bus, 1, lane.card().device()) : torch::Tensor();
+        bus.publish(id(), kSlotLtxLatent, pipeline->stage_dit_sample(request, geometry_, context, condition),
+                    lane.card().device());
     }
 private:
-    foxburrow::LtxPipeline::Geometry geo_;
+    LtxPipeline::Geometry geometry_;
+    bool has_condition_;
 };
 
-// NVENC -> MP4, and the job's finalize. Only the compressed bitstream crosses
-// PCIe, never the raw frames.
-class LtxEncodeVideoStage : public Stage {
+class LtxVaeDecodeStage final : public LtxStage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    LtxEncodeVideoStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
-                        OutputRef clip, foxburrow::LtxPipeline::Geometry geo)
-        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
-    {
-        declare_input(clip);
+    LtxVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model,
+        OutputRef latent, int consumers, LtxPipeline::Geometry geometry)
+        : LtxStage(std::move(jid), std::move(op), sc, std::move(model)), geometry_(geometry) {
+        declare_input(latent); declare_output({kSlotLtxClip, consumers});
     }
     StageRole role() const override { return StageRole::TailDrain; }
-    // OOM-retriable: the session's driver-side surfaces can fail to fit the
-    // foreign region (measured: InitializeEncoder status 10 at 12 MiB
-    // driver-free), and the backstop's hard-evict + emptyCache returns
-    // stock-held segments to the DRIVER — exactly the pool NVENC draws from —
-    // so the in-place retry genuinely succeeds. Inputs via take_or_cached so
-    // the re-run reuses the decoded frames instead of re-taking a consumed
-    // bus slot.
-    bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu& gpu) const override {
-        // NVENC ALLOCATES OUTSIDE THE TORCH CACHING ALLOCATOR, so none of this is
-        // visible to the ledger unless the stage declares it. The old figure was
-        // 3 B/px -- one RGB frame -- which ignored everything the session itself
-        // needs: the NV12 input surface (1.5 B/px), the decoded-picture buffer
-        // (several reference frames), and the driver-side session working set.
-        //
-        // Measured symptom of under-declaring: a 5090 sat at 30568/32607 MiB with
-        // the DiT+VAE resident and NvEncOpenEncodeSessionEx returned
-        // NV_ENC_ERR_UNSUPPORTED_DEVICE (2) -- which reads like "this GPU cannot
-        // encode" and actually means "could not stand up the session here".
-        //
-        // 16 B/px ~= NV12 input + an 8-frame DPB, plus a flat session floor.
-        // Deliberately generous: over-declaring costs one eviction, under-declaring
-        // costs the whole job after minutes of sampling.
-        constexpr std::size_t kNvencBppFloor = 16ull;
-        // MEASURED (2026-08-10, sucrose, 2,837 encode windows / 2.7 h prod
-        // video, §5.1 amendment): driver-side session cost at ~0.8 MP is
-        // bounded <= 20 MiB — the old 320 MiB floor was ~16x over and cost
-        // a needless eviction per encode. 32 MiB keeps a 60%% margin over
-        // the measurement; the per-pixel term above carries the
-        // frame-size-scaled share (DPB grows with resolution).
-        constexpr std::size_t kNvencSessionFloor = 32ull * 1024 * 1024;
-        return ltx_clip_bytes(geo_)
-             + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height)
-               * kNvencBppFloor
-             + kNvencSessionFloor
-             + video_encoder_surface_bytes(geo_.width, geo_.height, gpu.cuda_index());
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {ModelSubkind::LtxTae});
     }
-    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj, this);
-        auto* pipe = ensure_ltx_pipeline_for(lane, req);
-        pipe->set_stage_keep(keep_tokens(lane.card()));
-        // ADMISSION, like every other stage. NVENC allocates outside the torch
-        // allocator, so if this stage does not reserve, nothing ever evicts the
-        // DiT/VAE still resident from sampling and the session opens against
-        // whatever scraps are left. keep_set() is empty here BY DESIGN -- the
-        // encode needs no model weights, so eviction is free to drop all of them.
-        // SACRIFICIAL: every warm LTX row — the encode needs no weights, so
-        // the same "all of them" the empty keep set already offers cold.
-        pipe->drop_handles_except({});
-        TenancyPins enc_hold = reserve_stage_run(
-            g.device(), "ltx", "encode_video", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0,
-            foxburrow::ltx_sacrificial_for_stage(g.cuda_index(), {}));
-
-        auto clip = take_or_cached(bus, 0, g.device());
-        JobResult r;
-        r.content_type = "video/mp4";
-        r.bytes = pipe->stage_encode_video(req, geo_, clip);
-        set_job_result(std::move(r));
+    std::size_t footprint_pixels() const override { return static_cast<std::size_t>(geometry_.tokens()) * 1024; }
+    std::size_t footprint_edge() const override { return std::max(geometry_.width, geometry_.height); }
+    void run(Lane& lane, StageBus& bus) override {
+        auto request = params_copy_for(*generate_job_for(*this), this);
+        auto* pipeline = ensure_ltx_pipeline_for(lane, request);
+        const auto latent = take_or_cached(bus, 0, lane.card().device());
+        bus.publish(id(), kSlotLtxClip, pipeline->stage_vae_decode(request, geometry_, latent), lane.card().device());
     }
 private:
-    foxburrow::LtxPipeline::Geometry geo_;
+    LtxPipeline::Geometry geometry_;
+};
+
+class LtxEncodeVideoStage final : public LtxStage {
+public:
+    LtxEncodeVideoStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model,
+        OutputRef clip, LtxPipeline::Geometry geometry)
+        : LtxStage(std::move(jid), std::move(op), sc, std::move(model)), geometry_(geometry) { declare_input(clip); }
+    StageRole role() const override { return StageRole::TailDrain; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    void run(Lane& lane, StageBus& bus) override {
+        auto request = params_copy_for(*generate_job_for(*this), this);
+        auto* pipeline = ensure_ltx_pipeline_for(lane, request);
+        const auto clip = take_or_cached(bus, 0, lane.card().device());
+        JobResult result;
+        result.content_type = "video/mp4";
+        result.bytes = pipeline->stage_encode_video(request, geometry_, clip);
+        set_job_result(std::move(result));
+    }
+private:
+    LtxPipeline::Geometry geometry_;
 };
 
 }  // namespace
@@ -3252,6 +2897,8 @@ LtxStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         const auto preparation = static_cast<int>(stages.size());
         stages.push_back(std::make_shared<GenerateStageStoragePrep>(s, prepared));
         s->require_preparation(OutputRef{preparation, 0});
+        if (const auto image = std::dynamic_pointer_cast<LtxImageEncodeStage>(s))
+            image->set_prepared_image(OutputRef{preparation, 0});
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };

@@ -1,6 +1,9 @@
 #include "foxburrow/ltx_text.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+#include "foxburrow/model_source.hpp"
+#include "foxburrow/weights.hpp"
+#include "foxburrow/vmm_space.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -8,6 +11,8 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <numeric>
 #include <fstream>
 #include <stdexcept>
@@ -41,6 +46,84 @@ torch::Tensor linear_streamed(nn::Linear& l, const torch::Tensor& x) {
 }
 }  // namespace
 
+std::shared_ptr<const PreparedLtxText> prepare_ltx_text(
+    const ModelSource& source, const std::string& positive,
+    const std::optional<std::string>& negative) {
+    if (fb::ExecutionScope::current())
+        throw std::logic_error("LTX text preparation cannot occupy a GPU execution lane");
+    torch::NoGradGuard no_grad;
+    auto file = source.read();
+    const auto tokenizer = file->prepare_metadata<Gemma3Tokenizer>([&]() {
+        const auto proto = file->materialize("spiece_model");
+        if (proto.scalar_type() != torch::kUInt8 || !proto.is_contiguous())
+            throw std::runtime_error("LTX tokenizer source must be contiguous bytes");
+        return std::make_shared<const Gemma3Tokenizer>(Gemma3Tokenizer::from_spiece_proto(
+            proto.data_ptr<uint8_t>(), static_cast<std::size_t>(proto.nbytes())));
+    });
+    auto positive_tokens = tokenizer->encode(positive, true, LtxTextEncoderImpl::kMinTokens);
+    std::optional<Gemma3Tokenizer::Encoded> negative_tokens;
+    if (negative) negative_tokens = tokenizer->encode(*negative, true, LtxTextEncoderImpl::kMinTokens);
+    const auto embedding = file->materialize_ready("model.embed_tokens.weight", torch::kBFloat16);
+    if (embedding.dim() != 2 || !embedding.is_contiguous())
+        throw std::runtime_error("LTX embedding source must be a contiguous matrix");
+    const auto checked_product = [](std::size_t a, std::size_t b) {
+        if (b && a > std::numeric_limits<std::size_t>::max() / b)
+            throw std::overflow_error("LTX prepared text storage overflow");
+        return a * b;
+    };
+    const auto row_bytes = checked_product(static_cast<std::size_t>(embedding.size(1)),
+                                           embedding.element_size());
+    std::size_t bytes = 0;
+    const auto account = [&](const Gemma3Tokenizer::Encoded& tokens) {
+        if (tokens.ids.size() != tokens.mask.size() || tokens.ids.empty() ||
+            tokens.ids.size() > static_cast<std::size_t>(std::numeric_limits<int64_t>::max()))
+            throw std::runtime_error("LTX tokenizer returned an invalid token layout");
+        for (const auto size : {checked_product(tokens.ids.size(), row_bytes),
+                               checked_product(tokens.mask.size(), sizeof(int64_t))}) {
+            const auto aligned = HostWeightSlab::aligned_bytes(size);
+            if (bytes > std::numeric_limits<std::size_t>::max() - aligned)
+                throw std::overflow_error("LTX prepared text storage overflow");
+            bytes += aligned;
+        }
+    };
+    account(positive_tokens);
+    if (negative_tokens) account(*negative_tokens);
+    const auto allocator = file->storage_allocator();
+    if (!allocator) throw std::logic_error("LTX prepared text source has no host admission owner");
+    auto slab = HostWeightSlab::make(bytes, allocator(bytes));
+    if (!slab) throw std::runtime_error("LTX prepared text host storage allocation failed");
+    const auto gather = [&](const Gemma3Tokenizer::Encoded& tokens) {
+        PreparedLtxPrompt prompt;
+        const auto count = tokens.ids.size();
+        const auto tensor_tokens = static_cast<int64_t>(count);
+        auto* data = slab->take(count * row_bytes);
+        auto* mask = slab->take(count * sizeof(int64_t));
+        if (!data || !mask) throw std::logic_error("LTX prepared text exceeded its declared layout");
+        const auto* rows = static_cast<const uint8_t*>(embedding.const_data_ptr());
+        for (std::size_t i = 0; i < count; ++i) {
+            if (tokens.ids[i] < 0 || tokens.ids[i] >= embedding.size(0))
+                throw std::runtime_error("LTX tokenizer produced a token outside the embedding vocabulary");
+            if (tokens.mask[i] != 0 && tokens.mask[i] != 1)
+                throw std::runtime_error("LTX tokenizer produced an invalid attention mask");
+            std::memcpy(data + i * row_bytes, rows + static_cast<std::size_t>(tokens.ids[i]) * row_bytes,
+                        row_bytes);
+            prompt.real_tokens += tokens.mask[i];
+        }
+        if (!prompt.real_tokens) throw std::runtime_error("LTX text has no real tokens");
+        std::memcpy(mask, tokens.mask.data(), count * sizeof(int64_t));
+        prompt.embedding = torch::from_blob(data, {1, tensor_tokens, embedding.size(1)},
+            [slab](void*) {}, torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCPU));
+        prompt.mask = torch::from_blob(mask, {1, tensor_tokens}, [slab](void*) {},
+            torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
+        return prompt;
+    };
+    auto result = std::make_shared<PreparedLtxText>();
+    result->source_content = source.content_tag();
+    result->positive = gather(positive_tokens);
+    if (negative_tokens) result->negative = gather(*negative_tokens);
+    return result;
+}
+
 
 LtxTextEncoderImpl::LtxTextEncoderImpl() = default;
 
@@ -56,15 +139,6 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
     auto cfg = Gemma3EncoderImpl::config_from(gemma_f);
     gemma = register_module("gemma", Gemma3Encoder(cfg));
     gemma->load(gemma_f, device, dtype);
-
-    auto sp = gemma_f.get("spiece_model");
-    if (!sp) throw std::runtime_error("ltx-text: no spiece_model in the text encoder file");
-    // The tokenizer proto is a U8 blob in the file; it rides in the master
-    // like any other tensor (capture_file_to_host takes the whole file), so
-    // this works from either source. Contiguous CPU bytes either way.
-    auto sp_t = gemma_f.materialize("spiece_model").contiguous();
-    tok_ = Gemma3Tokenizer::from_spiece_proto(
-        reinterpret_cast<const uint8_t*>(sp_t.data_ptr()), static_cast<std::size_t>(sp_t.nbytes()));
 
     const std::string base = "text_embedding_projection.video_aggregate_embed";
     auto we = proj_f.get(base + ".weight");
@@ -152,17 +226,14 @@ torch::Tensor LtxTextEncoderImpl::encode_audio(const torch::Tensor& hidden,
 }
 
 std::pair<torch::Tensor, torch::Tensor>
-LtxTextEncoderImpl::encode(const std::string& prompt, torch::Device device,
+LtxTextEncoderImpl::encode(const PreparedLtxPrompt& prompt, torch::Device device,
                            c10::ScalarType dtype) {
     torch::NoGradGuard ng;
-    if (!tok_) throw std::runtime_error("ltx-text: encode() before load()");
-
-    auto e = tok_->encode(prompt, /*add_bos=*/true, /*min_length=*/kMinTokens);
-    const int64_t T = static_cast<int64_t>(e.ids.size());
-    auto ids  = torch::from_blob(e.ids.data(),  {1, T}, torch::kInt64).clone();
-    auto mask = torch::from_blob(e.mask.data(), {1, T}, torch::kInt64).clone();
-
-    auto hidden = gemma->encode_all_hidden(ids, mask, device, dtype);
+    if (!gemma) throw std::runtime_error("ltx-text: encode() before load()");
+    const int64_t T = prompt.embedding.size(1);
+    if (prompt.real_tokens < 1 || prompt.real_tokens > T)
+        throw std::logic_error("LTX prepared text has an invalid real-token count");
+    auto hidden = gemma->encode_all_hidden(prompt.embedding, prompt.mask, device, dtype);
 
     // TRIM the padding off before projecting (comfy/text_encoders/lt.py:167:
     //   out = out[:, :, -sum(attention_mask):]
@@ -172,8 +243,7 @@ LtxTextEncoderImpl::encode(const std::string& prompt, torch::Device device,
     // vectors derived from PAD positions; trimming lets the connector pad back
     // out to 1024 with its LEARNED REGISTERS instead, which is what the model
     // was trained to attend to.
-    const int64_t n_real = static_cast<int64_t>(
-        std::accumulate(e.mask.begin(), e.mask.end(), int64_t{0}));
+    const int64_t n_real = prompt.real_tokens;
     if (n_real > 0 && n_real < hidden.size(2))
         hidden = hidden.narrow(2, hidden.size(2) - n_real, n_real).contiguous();
     spdlog::info("[ltx-text] {} real tokens of {} (trimmed)", n_real, T);

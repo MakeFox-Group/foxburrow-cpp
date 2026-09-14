@@ -89,7 +89,7 @@ torch::Tensor sdxl_vae_decode_to_image(
     const auto begin = std::chrono::steady_clock::now();
     auto image = tiled_vae_decode(vae, z, choice.tile_size, tile_overlap, choice.tile_batch);
     auto nonfinite = torch::full({1}, std::numeric_limits<int>::max(), image.options().dtype(torch::kInt32));
-    fp8::nan_flag_first(image, nonfinite, 0);
+    fp8::nan_flag_first(image, 0, nonfinite);
     if (nonfinite.item<int>() != std::numeric_limits<int>::max())
         throw std::runtime_error("VAE decode produced nonfinite image values");
     spdlog::info("VAE decode: {:.1f} ms tile={} batch={}",

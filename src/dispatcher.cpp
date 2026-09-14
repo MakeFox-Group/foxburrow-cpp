@@ -984,8 +984,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
                           const Qwen3Tokenizer* qwen_tok,
                           const T5Tokenizer* t5_tok,
                           std::size_t cudnn_workspace_bytes,
-                          double baked_evict_priority = 1.0,
-                          AuxDeviceFinder aux_finder = {})
+                          double baked_evict_priority = 1.0)
 {
     // GPU-split terminal-OOM: a peer lane on this physical card exhausted its OOM ladder
     // and marked us. Drop OUR pipelines now — we are on this lane's own runner thread,
@@ -1234,32 +1233,6 @@ Pipeline* ensure_pipeline(WorkerT* w,
             p->set_cudnn_workspace_bytes(cudnn_workspace_bytes);
             p->set_label(checkpoint_label);
             p->set_baked_evict_priority(baked_evict_priority);
-            if (aux_finder) p->set_aux_finder(std::move(aux_finder));
-            // Cross-GPU VAE handoff: route via Dispatcher's smart picker
-            // (prefers siblings with the VAE already cached, falls back to
-            // most-free-VRAM). Pipeline supplies the per-request VAE file.
-            p->set_vae_aux_finder([w](std::size_t predicted_bytes,
-                                     const std::string& vae_identity,
-                                     const std::string& vae_qualifier) {
-                return w->parent->find_vae_aux_device(
-                    w->device, predicted_bytes, vae_identity, vae_qualifier);
-            });
-            // Smart upscaler placement for hires-fix ESRGAN handoff. Uses
-            // the unified placement algorithm: prefers cards with the
-            // upscaler ALREADY loaded (even if not pinned), then cards
-            // with room, then minimum-eviction. Returns nullopt to stay
-            // local.
-            p->set_upscaler_aux_finder([w](const std::string& model_name,
-                                          std::size_t predicted_bytes) {
-                auto pick = w->parent->find_placement_for(
-                    predicted_bytes, /*capability=*/"upscale",
-                    [model_name](torch::Device d) {
-                        return global_upscaler_cache().has(model_name, d);
-                    },
-                    w->device);
-                if (!pick || *pick == w->device) return std::optional<torch::Device>{};
-                return pick;
-            });
             spdlog::info("worker[{}] created sdxl pipeline for '{}'",
                          w->index, checkpoint_label);
             sdit = w->sdxl_pipelines.emplace(checkpoint_label, std::move(p)).first;
@@ -2289,6 +2262,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         }
     }
     PreparedGenerateHost result;
+    result.text_lora_factors = std::make_shared<PreparedLoraPublication>();
     result.family = family;
     result.label = entry->name;
     result.request_signature = lora_request_identity(req.loras);
@@ -2401,6 +2375,14 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
         }
         storage->owners.push_back(source->prepare(ModelRef{prepared.family, ModelSubkind::Unknown, prepared.label}, conversions));
     }
+    if (prepared.family == ModelFamily::Anima &&
+        std::find(components.begin(), components.end(), ModelSubkind::AnimaQwen3) != components.end()) {
+        if (!prepared.text_lora_factors)
+            throw std::logic_error("Anima preparation has no text factor publication");
+        auto factors = prepare_anima_text_lora(prepared, config_.inference_dtype);
+        storage->prepared_inputs.push_back(factors);
+        prepared.text_lora_factors->publish(factors);
+    }
     return storage;
 }
 
@@ -2436,10 +2418,9 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     }
     const auto cudnn_ws_bytes = static_cast<std::size_t>(
         w->gpu.cudnn_workspace_mib.value_or(config_.defaults.cudnn_workspace_mib)) * 1024ULL * 1024ULL;
-    AuxDeviceFinder aux = [this](const std::string& model) { return find_aux_for_model(model); };
     Pipeline* pipe = ensure_pipeline(w, prepared.family, prepared.label,
         config_.inference_dtype, bpe_.get(), qwen_tok_.get(), t5_tok_.get(),
-        cudnn_ws_bytes, config_.sdxl_baked_evict_priority, std::move(aux));
+        cudnn_ws_bytes, config_.sdxl_baked_evict_priority);
     pipe->set_bundle(std::move(prepared.bundle));
 
     // Per-card defaults.

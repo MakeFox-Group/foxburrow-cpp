@@ -148,17 +148,19 @@ std::vector<torch::Tensor> Gemma3EncoderImpl::build_rope(int64_t T, torch::Devic
             emb.sin().to(dt).unsqueeze(0).unsqueeze(0)};
 }
 
-torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& ids,
+torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embedding,
                                                    const torch::Tensor& mask,
                                                    torch::Device device,
                                                    c10::ScalarType dtype) {
     torch::NoGradGuard ng;
-    const int64_t B = ids.size(0), T = ids.size(1);
-
-    // Gather on the host (embed_tokens_cpu is deliberately not resident), then
-    // one H2D of the [B,T,hidden] slice.
-    auto x = torch::embedding(embed_tokens_cpu, ids.to(torch::kCPU))
-                 .to(device, dtype, /*non_blocking=*/true);
+    TORCH_CHECK(embedding.device().is_cpu() && embedding.dim() == 3 &&
+                embedding.scalar_type() == torch::kBFloat16 && embedding.is_contiguous() &&
+                embedding.size(2) == cfg_.hidden && mask.device().is_cpu() && mask.dim() == 2 &&
+                mask.scalar_type() == torch::kInt64 && mask.is_contiguous() &&
+                mask.size(0) == embedding.size(0) && mask.size(1) == embedding.size(1),
+                "Gemma requires prepared CPU embedding and mask tensors");
+    const int64_t B = embedding.size(0), T = embedding.size(1);
+    auto x = embedding.to(device, dtype, /*non_blocking=*/true);
     // Gemma scales the embedding by sqrt(hidden). Do it in fp32: sqrt(3840) is
     // ~62 and bf16 has 8 mantissa bits.
     x = (x.to(torch::kFloat32) * std::sqrt(static_cast<double>(cfg_.hidden))).to(dtype);
@@ -308,15 +310,6 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
             put(l->weight, wk);
         }
     };
-
-    // Host-resident embedding (see the header). bf16 regardless of the compute
-    // dtype: it is 2.0 GiB and torch::embedding gathers it on the CPU.
-    {
-        auto e = f.get("model.embed_tokens.weight");
-        if (!e) throw std::runtime_error("gemma3: no model.embed_tokens.weight");
-        embed_tokens_cpu = f.materialize_ready("model.embed_tokens.weight", torch::kBFloat16);
-        ++loaded;
-    }
 
     for (int i = 0; i < cfg_.layers; ++i) {
         const std::string b = "model.layers." + std::to_string(i) + ".";

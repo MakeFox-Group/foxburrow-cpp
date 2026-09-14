@@ -40,6 +40,20 @@ before denoising instead of reloading/re-encoding inside the denoise stage.
 These are source milestones only. Full family declarations, resident/streamed
 mode integration, host oversize progress and release validation remain open.
 
+September 14 continuation: diffusion text encoders now share one strict prepared
+source loader, with distinct resident and streamed-depth component identities.
+Text plans cover base weights, ring layouts, source conversion, prompt tensors,
+rotary tables, attention alternatives and packed Anima conditioning. Operator
+metadata is replayed once per tile geometry and reused across residency choices.
+Anima text adapters are moving to pooled CPU-prepared factors; their storage and
+forward integration remain in progress. The SDXL combined hires/decode and hidden
+forward-retry paths have been removed. LTX VAE source now uses explicit convolution
+storage, halo-aware decode tiles and a fused PixelNorm/SiLU output allocation.
+Remaining declarations include image-family denoisers/VAEs, SDXL UNet/samplers,
+LTX transformer/text operators and H3 operators. NVENC internal allocations and
+host over-capacity progression remain unresolved. This checkpoint has not been
+built or executed; the stopped service still has no new passing workload result.
+
 ## Current coordinated implementation batch
 
 The latest owner directive authorizes parallel implementation and continued work

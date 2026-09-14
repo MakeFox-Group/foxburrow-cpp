@@ -88,7 +88,7 @@ torch::Tensor dequant_nvfp4_to_bf16(const torch::Tensor& weight_u8,
     auto lut = torch::from_blob(
         const_cast<float*>(kFp4Lut), {16},
         torch::TensorOptions().dtype(torch::kFloat32)
-    ).clone().to(device);
+    ).to(device, torch::kFloat32, /*non_blocking=*/false, /*copy=*/true);
 
     auto fp_even = lut.index_select(0, high.flatten()).view({out_dim, in_half});
     auto fp_odd  = lut.index_select(0, low.flatten()).view({out_dim, in_half});

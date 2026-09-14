@@ -1,3 +1,4 @@
+#include "foxburrow/diffusion_text_model.hpp"
 // Flux2Pipeline — production wrapper for FLUX.2-klein text-to-image.
 //
 // Mirrors ZImagePipeline's shape: a bundle of 3 SafetensorsFile shared_ptrs
@@ -258,117 +259,14 @@ struct Flux2Pipeline::Impl {
     // loader closure. Layers are CPU-empty until the streaming forward copies
     // them in. Same pattern z-image uses for Qwen3-4B.
     Qwen3Model& load_qwen() {
-        if (qwen_loaded) return qwen;
-        if (!bundle.text_encoder) throw std::runtime_error("Flux2: no text encoder");
-        spdlog::info("[{}] loading Flux2 Qwen3-8B (streaming layers)", device.str());
-        ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, stage_model_or("Qwen3-8B"));
-
-        // §7.6.2 content-addressed SHARED Qwen3 cache (qwen_module_cache(), defined in
-        // zimage_pipeline.cpp). Z-Image's 4B and Flux2's 8B are DIFFERENT files →
-        // DIFFERENT content_tag → DISTINCT cache entries; no aliasing. src_pin = the
-        // bundle's text_encoder SafetensorsFile shared_ptr: the Qwen3StreamingSource
-        // below holds a RAW SafetensorsFile* into it, so the pin MUST be that
-        // shared_ptr or the streaming source dangles. subkind "qwen3" matches the
-        // Z-Image entry (the DiT residency credit reads a *dit subkind, not this).
-        //
-        // NO HOST MASTER, and this is structural rather than unfinished work.
-        // A BLOCK-STREAMED component cannot have one, for two independent reasons:
-        //
-        //   1. The module never holds all its weights at once. `layers.*` are
-        //      CPU-empty here and are copied in per-forward, so capture_module_to_host
-        //      would snapshot whichever block happened to be seated -- capturing a
-        //      mutated module, the exact hazard FinishFn exists to avoid.
-        //   2. The master is supposed to REPLACE the file, but a streaming source
-        //      holds a raw SafetensorsFile* for the life of the device copy. The
-        //      mmap has to stay open regardless, so a master would buy nothing and
-        //      would additionally charge the resident half's bytes twice.
-        //
-        // The streamed families therefore keep the LoadFn-every-time path on
-        // purpose. Do not add a builder here expecting a win.
-        const int prefetch_depth = dit_prefetch_depth;
-        const auto payload = payload_hash_of(
-            bundle.text_encoder->content_tag() + ":qwen");
-        auto loaded = qwen_module_cache().get(
-            payload, device, inference_dtype, "qwen3",
-            stage_model_or("Qwen3-8B"), /*evict_priority=*/1.0,
-            bundle.text_encoder.path(),
-            [src = bundle.text_encoder, prefetch_depth](Qwen3Model& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
-                auto f = src.read();   // transient: resident params copied out below, then freed
-                m = Qwen3Model(
-                    /*vocab=*/151936, /*hidden=*/4096, /*num_layers=*/36,
-                    /*num_heads=*/32, /*num_kv=*/8, /*head_dim=*/128,
-                    /*intermediate=*/12288, /*rope_theta=*/1000000.0, /*max_pos=*/40960);
-                const auto t0 = std::chrono::steady_clock::now();
-                torch::NoGradGuard ng;
-                for (auto& kv : m->named_parameters(/*recurse=*/true)) {
-                    auto& t = kv.value();
-                    if (!t.defined() || t.numel() == 0) continue;
-                    if (kv.key().rfind("layers.", 0) == 0) continue;
-                    const auto tdt = at::isFloatingType(t.scalar_type())
-                        ? dt : t.scalar_type();
-                    t.set_data(at::empty(t.sizes(),
-                        at::TensorOptions().device(dev).dtype(tdt)));
-                }
-                // Load embed + norm.
-                std::size_t resident_bytes = 0, resident_count = 0;
-                for (auto& kv : m->named_parameters(/*recurse=*/true)) {
-                    auto& dst = kv.value();
-                    if (!dst.defined() || dst.numel() == 0) continue;
-                    if (kv.key().rfind("layers.", 0) == 0) continue;
-                    const std::string file_key = "model." + kv.key();
-                    auto entry = f->get(file_key);
-                    if (!entry) { spdlog::warn("Qwen3-8B missing: {}", file_key); continue; }
-                    auto cpu = f->materialize(file_key);
-                    if (cpu.scalar_type() != dst.scalar_type()) cpu = cpu.to(dst.scalar_type());
-                    dst.data().copy_(cpu, /*non_blocking=*/true);
-                    resident_bytes += entry->bytes;
-                    ++resident_count;
-                }
-                if (dev.is_cuda()) {
-                    c10::cuda::CUDAGuard g(dev);
-                    at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
-                }
-                auto t1 = std::chrono::steady_clock::now();
-                spdlog::info("  [Qwen3-8B] resident-load {}ms (params={}, MB={:.1f}); layers streamed on demand",
-                             std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
-                             resident_count, resident_bytes / (1024.0 * 1024.0));
-
-                // Streaming source — layers load per-forward through BlockPrefetcher.
-                Qwen3StreamingSource ssrc;
-                ssrc.host = host_w;      // stream from RAM
-                ssrc.file = src.path();  // fallback path only; the master (host) is the source
-                ssrc.is_fp8_mixed = f->get(
-                    "model.layers.0.mlp.gate_proj.weight_scale").has_value();
-                ssrc.device = dev;
-                ssrc.dtype = dt;
-                ssrc.prefetch_depth = prefetch_depth;
-                m->set_streaming_source(std::move(ssrc));
-            },
-            /*family=*/"flux2",
-            /*min_bytes=*/nullptr, /*builder=*/{}, /*finish=*/{},
-            // BLOCK-STREAMED: mark the copy Form::Streamed and declare what a FULL
-            // materialisation would cost, so bytes() stays the honest resident
-            // working set (embeddings + final norm + prefetch window) while
-            // total_weight_bytes() can answer "could this card hold it outright".
-            // Measured from the file header -- no tensor data is read.
-            //
-            // The DiT beside this one streams too, but its streamed keys go
-            // through a `mapper` rather than a fixed prefix, so it has no
-            // one-string answer and is deliberately left Form::Full rather than
-            // given a guessed total.
-            /*stream_total_bytes=*/bundle.text_encoder->sum_bytes_with_prefix("model.layers."),
-            /*host_fn=*/[src = bundle.text_encoder](torch::Device, c10::ScalarType dt) {
-                auto f = src.read();
-                return capture_file_to_host(*f, "model.layers.", "flux2:qwen3", dt);
-            },
-            // Lane identity for the device-copy slot. Streamed components get
-            // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
-            /*lane_slot=*/lane_slot);
-        qwen        = loaded.model;
-        tok_qwen    = loaded.token;
-        qwen_mu     = loaded.mu;   // shared-copy guard for the streamed encode
-        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
-        qwen_loaded = true;
+        if (!qwen_loaded) {
+            auto loaded = load_diffusion_qwen3(bundle.text_encoder, ModelFamily::Flux2,
+                device, inference_dtype, stage_model_or("Flux2-Qwen3"), lane_slot);
+            qwen = loaded.model;
+            tok_qwen = loaded.token;
+            qwen_mu = loaded.mu;
+            qwen_loaded = true;
+        }
         return qwen;
     }
 
@@ -611,7 +509,8 @@ torch::Tensor Flux2Pipeline::stage_text_encode(const GenerateParams& req)
         {1, kMaxLength}, torch::TensorOptions().dtype(torch::kInt64)).to(device);
     impl_->load_qwen();
     SharedModuleGuard qwen_lk(impl_->qwen_mu, device,
-                              SharedModuleGuard::Mode::Exclusive);
+        StageResourcePlanScope::current()->streamed
+            ? SharedModuleGuard::Mode::Exclusive : SharedModuleGuard::Mode::Shared);
     auto out = impl_->qwen->encode_concat_layers(input_ids,
         {kQwenLayer1, kQwenLayer2, kQwenLayer3});
     // Release the shared Qwen3 handle. The hidden states are already computed,

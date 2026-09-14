@@ -121,3 +121,49 @@ Fourth source tranche:
 The trace runs only in the host checkpoint's single preparation producer;
 cache hits and GPU lanes do not trace. Preservation across eviction is still
 being considered separately from this physical preparation batch.
+
+Fifth source tranche (2026-09-14, source implementation only):
+
+- Component residency publishes the same dtype/slot-qualified representation
+  hash as its host master. The public helper lets admission derive that identity
+  without materializing the component; private-copy lifetime changes are handled
+  separately in the shared model layer.
+- ModelSource hot header queries reuse their captured immutable header without
+  repeated stat calls. Source selections participate in source equality. Source
+  preparation now takes an explicit ModelRef, so auxiliary models use their
+  configured pools instead of an Unknown-family checkpoint pool.
+- A cold source computes its selected raw layout and every requested dtype
+  conversion before its first data allocation. One producer reserves the whole
+  same-source peak and publishes only after conversions complete. Warm source
+  consumers reuse those final views. materialize_ready no longer silently casts
+  missing representations on GPU execution paths.
+- LTX and image-family Qwen sources share explicit packed/plain representation
+  rules between CPU preparation and loaders. Packed payloads remain packed;
+  embeddings, norms and scalar controls are prepared in their actual required
+  dtype. LTX VAE channel statistics are explicitly Float32.
+- Tagger and BiRefNet CPU preparation now resolve versioned sources, fund raw and
+  converted storage, and bind CPU module parameters directly to final source
+  views. Module masters retain the physical slabs. GPU materialisation requires
+  a committed prepared owner; the cold getter fallback is removed. Old tagger
+  file-opening factories and BiRefNet direct builders are removed.
+- Anima CPU preparation tokenizes every distinct base, hires, scheduled,
+  composable and regional prompt with the same T5/Qwen semantics as execution.
+  Its text stage produces packed Qwen/T5/weight outputs once, and denoise uses
+  offset views and memoized adapter contexts. Denoise no longer reloads Qwen or
+  re-tokenizes prompts. Exact per-prompt and packed token geometry is exposed to
+  resource plans.
+- LTX text CPU preparation caches the tokenizer with the exact pooled source
+  and gathers positive/required negative embeddings directly into an admitted
+  final host slab. Gemma's GPU module no longer holds the vocabulary embedding
+  or parses/tokenizes/gathers during loading/execution. The text stage consumes
+  immutable prepared embeddings, masks and real-token counts; DAG publication
+  and completion ownership are being integrated with the execution work.
+
+The tagger's declared tensor source storage is funded; this is not a claim that
+all C++ metadata containers or temporary module constructor allocations have
+exact physical host accounting. Intrinsically oversized components still need
+bounded source windows, and a stage needing several sources still needs an
+aggregate capacity/progress strategy. Same-source strict admission alone does
+not close checklist 05/06/07. The unused captioning/VLM work was stopped under
+the owner's explicit scope correction; completed source edits remain preserved.
+No build or workload validation has run for these changes.

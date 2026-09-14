@@ -67,6 +67,7 @@ struct StageResourcePlan {
     int tile_height = 0;
     int tile_frames = 0;
     int tile_batch = 1;
+    std::int64_t attention_query_tile = 0;
     int prefetch_depth = 0;
     std::uint64_t forward_count = 1;
     std::size_t initial_h2d_bytes = 0;
@@ -81,7 +82,7 @@ struct StageResourcePlan {
     bool complete = false;
 
     [[nodiscard]] bool tiled() const noexcept {
-        return tile_width > 0 || tile_height > 0 || tile_frames > 0;
+        return tile_width > 0 || tile_height > 0 || tile_frames > 0 || attention_query_tile > 0;
     }
     [[nodiscard]] std::size_t durable_bytes() const {
         return checked_resource_add(checked_resource_add(resident_weights_bytes,

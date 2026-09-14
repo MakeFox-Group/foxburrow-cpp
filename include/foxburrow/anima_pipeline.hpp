@@ -11,6 +11,10 @@
 namespace foxburrow {
 
 class Weights;
+class PreparedLoraFactors;
+
+std::shared_ptr<const PreparedLoraFactors> prepare_anima_text_lora(
+    const PreparedGenerateHost& prepared, c10::ScalarType dtype);
 
 // fwd (defined in cache.hpp / checkpoint.hpp; the .cpp includes them). A pointer to the
 // shared host checkpoint pool is all this interface needs.

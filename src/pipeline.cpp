@@ -52,22 +52,6 @@ namespace foxburrow {
 
 namespace {
 
-// PER-LANE cuBLAS/cuBLASLt IDENTITY, recorded on every denoise forward and
-// printed when a forward returns NaN. See the recording site for why: cuBLASLt
-// keeps one workspace per (handle, stream), and two lanes sharing either one
-// share that scratch. Plain non-atomic stores of pointers written by the owning
-// lane's own thread and read only from a failure path -- a torn read here would
-// at worst print a bad pointer, and the whole point is to see collisions.
-constexpr int kMaxDevs = 16;
-struct LaneGemmState {
-    const void* stream = nullptr;
-    const void* lt     = nullptr;
-    const void* blas   = nullptr;
-    const void* ws     = nullptr;
-    bool        live   = false;
-};
-LaneGemmState g_lane_gemm_state[kMaxDevs][fb::kMaxLanes];
-
 // Separable Gaussian blur of a [1,C,H,W] float mask/image, matching Forge's
 // cv2.GaussianBlur (processing.py:1703-1713): kernel = 2*int(2.5*sigma+0.5)+1,
 // true normalized Gaussian, reflect-101 edges (== PyTorch 'reflect'). For very
@@ -140,7 +124,7 @@ InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
                             .contiguous().unsqueeze(0).to(device, torch::kFloat32);
     p.img_proc_hwc = img_hwc;
     p.mask_proc    = m;
-    if (req.inpaint_full_res) {
+    if (req.inpaint_full_res && req.hires_upscale <= 1.001f) {
         int x1, y1, x2, y2;
         if (crop_region(m, req.inpaint_full_res_padding, W, H, x1, y1, x2, y2)) {
             expand_region(x1, y1, x2, y2, W, H, W, H);
@@ -160,8 +144,24 @@ InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
 }
 }  // namespace
 
-std::shared_ptr<const PreparedInpaint> prepare_sdxl_inpaint_host(const GenerateParams& req) {
-    return std::make_shared<PreparedInpaint>(prepare_inpaint(req, torch::kCPU));
+std::shared_ptr<const PreparedInpaint> prepare_sdxl_inpaint_host(const GenerateParams& req,
+    c10::ScalarType dtype) {
+    auto prepared = std::make_shared<PreparedInpaint>(prepare_inpaint(req, torch::kCPU));
+    if (req.init_image.empty() || (req.hires_upscale > 1.001f && req.init_mask.empty())) return prepared;
+    if (!prepared->img_proc_hwc.defined()) {
+        auto pixels = decode_image_bytes(req.init_image, false);
+        if (pixels.size(2) == 4) pixels = pixels.slice(2, 0, 3).contiguous();
+        else if (pixels.size(2) == 1) pixels = pixels.expand({pixels.size(0), pixels.size(1), 3}).contiguous();
+        if (pixels.size(0) != req.height || pixels.size(1) != req.width)
+            pixels = lanczos_resize_u8(pixels, req.height, req.width);
+        prepared->img_proc_hwc = std::move(pixels);
+    }
+    auto image = prepared->img_proc_hwc.to(torch::kFloat32).div_(255.0f)
+        .permute({2, 0, 1}).contiguous().unsqueeze(0).to(dtype);
+    if (prepared->active && req.inpaint_fill == 0)
+        image = masking_fill(image, prepared->mask_proc.to(dtype), true);
+    prepared->encode_image = std::move(image);
+    return prepared;
 }
 
 std::shared_ptr<const PreparedSdxlPrompts> prepare_sdxl_prompts_host(
@@ -438,54 +438,6 @@ EncodedSide encode_prepared_prompt(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
     return {seq, first_pooled, N};
 }
 
-EncodedSide encode_prompt(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
-    const ClipBPE& bpe, const std::string& prompt, torch::Device device) {
-    const auto fragments = parse_attention(prompt);
-    PreparedSdxlPrompt prepared{build_chunks(fragments, bpe, PadTokenPolicy::EOS),
-        build_chunks(fragments, bpe, PadTokenPolicy::Zero)};
-    return encode_prepared_prompt(clip_l, clip_g, prepared, device);
-}
-
-// Pad an EncodedSide up to `target` chunks by appending empty-prompt
-// encodings. Idempotent when already at target. Used both by
-// align_chunk_counts (pos/neg pairing) and by the regional encoder
-// (aligning N regions to the longest among them).
-void pad_encoded_to(EncodedSide& s, int target_chunks,
-                    CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
-                    const ClipBPE& bpe, torch::Device device)
-{
-    const int need = target_chunks - s.num_chunks;
-    if (need <= 0) return;
-
-    auto frags_empty = parse_attention("");
-    auto chunk_l = build_chunks(frags_empty, bpe, PadTokenPolicy::EOS)[0];
-    auto chunk_g = build_chunks(frags_empty, bpe, PadTokenPolicy::Zero)[0];
-
-    std::vector<torch::Tensor> extra_l, extra_g;
-    for (int i = 0; i < need; ++i) {
-        auto z_l = encode_clip_l_chunk(clip_l, chunk_l, device);
-        auto [z_g, p_g] = encode_clip_g_chunk(clip_g, chunk_g, device);
-        extra_l.push_back(z_l);
-        extra_g.push_back(z_g);
-    }
-    auto extra_l_cat = torch::cat(extra_l, /*dim=*/1);
-    auto extra_g_cat = torch::cat(extra_g, /*dim=*/1);
-    auto extra = torch::cat({extra_l_cat, extra_g_cat}, /*dim=*/-1);
-    s.sequence = torch::cat({s.sequence, extra}, /*dim=*/1);
-    s.num_chunks = target_chunks;
-}
-
-// Pad the smaller side (positive/negative) so both have the same chunk count
-// by appending empty-prompt chunks to whichever is shorter.
-void align_chunk_counts(EncodedSide& a, EncodedSide& b,
-                        CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
-                        const ClipBPE& bpe, torch::Device device)
-{
-    const int target = std::max(a.num_chunks, b.num_chunks);
-    pad_encoded_to(a, target, clip_l, clip_g, bpe, device);
-    pad_encoded_to(b, target, clip_l, clip_g, bpe, device);
-}
-
 // ---- CONDITIONING TRIPWIRE for the paths encode_prompts_only does NOT cover.
 //
 // The tripwire added earlier guarded only SDXLPipeline::encode_prompts_only.
@@ -540,46 +492,11 @@ void check_conditioning_finite(
         std::string(where) + ": " + bad + ")");
 }
 
-// Static helper holding the full SDXL generation pipeline. Called by
-// SDXLPipeline::generate() at the bottom of this file.
-// Stage-DAG resume mode. When `resume_base_image` is non-null, the function
-// skips img2img encode + initial-noise + the base UNet sample loop entirely,
-// and populates img01 inside the hires-fix block directly from the provided
-// image. Text-encode + schedule + UNet/LoRA setup still run (the hires
-// sample needs them all). Caller must set req.hires_upscale > 1 — resume
-// mode without hires is meaningless (the function would have nothing to do).
-//
-// `resume_image_pre_upscaled`: relevant only when resume_base_image is set.
-//   false (default) — the image is at BASE resolution (req.height×req.width).
-//                     The hires-fix block runs ESRGAN + bicubic to the
-//                     target before encode+sample+decode. Used by the
-//                     2-stage SDXL graph (base → hires_tail) and by direct
-//                     `generate_hires_from_image()` callers.
-//   true            — the image is ALREADY at hires resolution
-//                     (hr_height×hr_width). The hires-fix block skips
-//                     ESRGAN+bicubic and goes straight to encode. Used by
-//                     the 3-stage SDXL graph (base → hires_pre →
-//                     hires_post) where hires_pre already did the
-//                     pixel-space upscale on a (possibly different)
-//                     worker.
-// Out-parameter pack so callers that want only x_final (the four-stage
-// SDXL DAG's vae_decode_final boundary) can pull the latent + dims out
-// of sdxl_generate_impl WITHOUT running the VAE decode locally. Set
-// out_skip_decode to true; when populated, `out_x_final` carries the
-// post-denoise latent in CPU memory and the returned GeneratedImage's
-// rgb buffer is empty (only width/height are populated).
-//
-// skip_after_hires_encode = true ⟹ HIRES path only: bail right after
-// VAE-encode-hires produces x_hr (before noise add + UNet denoise).
-// Populates out.x_hr_pre_noise + hr_width/hr_height. Used by
-// SdxlVaeEncodeHiresStage.
+// A denoise stage produces a latent for its independently scheduled VAE consumer.
 struct SdxlSplitDecodeOut {
-    bool                skip_decode = false;
-    bool                skip_after_hires_encode = false;
-    torch::Tensor       x_final;
-    torch::Tensor       x_hr_pre_noise;
-    int                 width  = 0;
-    int                 height = 0;
+    torch::Tensor x_final;
+    int width = 0;
+    int height = 0;
 };
 
 // Resume hires path from a precomputed x_hr CPU latent. When set,
@@ -601,46 +518,28 @@ struct SdxlHiresLatentResume {
 using SdxlPreEncodedIn = SDXLPipeline::EncodedPrompts;
 
 static GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
-                                         const ClipBPE& bpe,
-                                         const AuxDeviceFinder& aux_finder,
-                                         const VAEAuxFinder& vae_aux_finder,
-                                         const UpscalerAuxFinder& upscaler_aux_finder,
                                          const GenerateParams& req_in,
-                                         const GeneratedImage* resume_base_image = nullptr,
-                                         bool resume_image_pre_upscaled = false,
                                          SdxlSplitDecodeOut* split_out = nullptr,
                                          const SdxlPreEncodedIn* pre = nullptr,
-                                         const SdxlHiresLatentResume* hires_resume = nullptr);
+                                         const SdxlHiresLatentResume* hires_resume = nullptr,
+                                         const torch::Tensor& initial_latent_input = {});
 
 }  // anonymous namespace
 
 namespace {
-GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
-                                  const AuxDeviceFinder& aux_finder,
-                                  const VAEAuxFinder& vae_aux_finder,
-                                  const UpscalerAuxFinder& upscaler_aux_finder,
+GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                   const GenerateParams& req_in,
-                                  const GeneratedImage* resume_base_image,
-                                  bool resume_image_pre_upscaled,
                                   SdxlSplitDecodeOut* split_out,
                                   const SdxlPreEncodedIn* pre,
-                                  const SdxlHiresLatentResume* hires_resume) {
-    auto aux_finder_ = aux_finder;
-    (void)vae_aux_finder;
-    auto upscaler_aux_finder_ = upscaler_aux_finder;
+                                  const SdxlHiresLatentResume* hires_resume,
+                                  const torch::Tensor& initial_latent_input) {
     // Handles released on EVERY exit, throws included (D2). The staged
     // mid-function releases stay — they free bytes earlier on success; this
     // guarantees the floor.
     SDXLPipeline::HandleScope _handles{&mgr};
     GenerateParams req = req_in;  // local copy we may patch with auto-detected defaults
-    const bool resume_mode = (resume_base_image != nullptr);
-    // Resume + a LATENT hires upscaler has no x_final to interpolate (the base
-    // pass was not run here); generate_hires_pre rejects the same combination.
-    if (resume_mode && req.hires_upscale > 1.001f
-        && (req.hires_upscaler.empty() || req.hires_upscaler == "latent")
-        && !(hires_resume && hires_resume->valid()))
-        throw std::invalid_argument(
-            "resume mode requires a pixel-space hires upscaler (latent upscale needs the base latent)");
+    const bool resume_mode = hires_resume && hires_resume->valid();
+    if (!split_out) throw std::logic_error("SDXL denoise requires an output destination");
 
     // GPU-SPLIT GUARD over the shared UNet device copy, held for this whole
     // generate. The UNet is a content-keyed master, so every lane on this card
@@ -1162,10 +1061,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // processing-resolution source + a feathered pixel mask (mask_for_overlay,
     // 1=repaint) + the only-masked crop box, carried to the final decode so the
     // unmasked region is restored exactly and a full-res crop is pasted back.
-    torch::Tensor inpaint_overlay_img;   // [1,3,Hp,Wp] f32 [0,1]
-    torch::Tensor inpaint_overlay_mask;  // [1,1,Hp,Wp] f32, 1=repaint (feathered)
     bool inpaint_full_res_active = false;
-    int  inpaint_cx1 = 0, inpaint_cy1 = 0, inpaint_cx2 = 0, inpaint_cy2 = 0;
 
     // Inpaint blend params (consumed in the denoise loop below).
     // mask_proc is the processed mask at PROCESSING-pixel res (1=repaint). It lives at
@@ -1180,103 +1076,15 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     double        soft_detail    = 4.0;
 
     if (!resume_mode && !req.init_image.empty()) {
-        spdlog::info("img2img: init_image={} bytes, denoising_strength={:.3f}, target {}×{}",
-                     req.init_image.size(), req.denoising_strength,
-                     req.width, req.height);
-
-        // 1. Decode init image → HWC u8, 3ch, Lanczos to the processing W×H. The
-        //    bot uploads at gen res, so this is Forge's "original" for apply_overlay.
-        auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-        if (img_hwc.size(2) == 4)
-            img_hwc = img_hwc.slice(2, 0, 3).contiguous();
-        else if (img_hwc.size(2) == 1)
-            img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
-        if (img_hwc.size(0) != req.height || img_hwc.size(1) != req.width)
-            img_hwc = lanczos_resize_u8(img_hwc, req.height, req.width);
-
-        // 2. Mask PIXEL prep BEFORE encode (Forge order: invert → separable
-        //    Gaussian feather → [full-res crop] → fill → encode). m: 1=repaint.
-        torch::Tensor mask_px;
-        const bool have_mask = !req.init_mask.empty();
+        if (!initial_latent_input.defined())
+            throw std::logic_error("SDXL image denoise preceded initial VAE encoding stage");
+        init_latent = initial_latent_input.to(device, dtype);
+        const bool have_mask = req.prepared_inpaint && req.prepared_inpaint->active;
         if (have_mask) {
-            auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
-            // `> 1`, not `>= 3`: a 2-channel grey+alpha PNG is a legal mask and was NOT
-    // collapsed, so it reached the downstream single-channel math with two
-    // channels and the job failed. Every Anima mask site already uses this test.
-    if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
-            if (mh.size(0) != req.height || mh.size(1) != req.width)
-                mh = lanczos_resize_u8(
-                         mh.expand({mh.size(0), mh.size(1), 3}).contiguous(),
-                         req.height, req.width).slice(2, 0, 1).contiguous();
-            auto m = mh.to(at::kFloat).div_(255.0f)
-                       .permute({2, 0, 1}).contiguous().unsqueeze(0)
-                       .to(device, torch::kFloat32);          // 1 = repaint
-            if (req.mask_invert) m = (1.0 - m);
-            m = mask_feather(m, static_cast<double>(req.mask_blur));
-            mask_px = m;
-            inpaint_overlay_img = img_hwc.to(at::kFloat).div(255.0f)
-                                    .permute({2, 0, 1}).contiguous().unsqueeze(0)
-                                    .to(device, torch::kFloat32);
+            const auto& pixels = *req.prepared_inpaint;
+            mask_proc = pixels.mask_proc.to(device);
+            inpaint_full_res_active = pixels.full_res;
         }
-
-        // 3. inpaint_full_res ("Only masked"): crop the padded+aspect-expanded
-        //    masked bbox, upscale it to the processing size, generate, paste back.
-        //    (processing.py:1718-1737 + masking.get_crop_region_v2/expand_crop_region)
-        torch::Tensor img_proc_hwc = img_hwc;   // [Hp,Wp,3] u8 → encode
-        mask_proc                  = mask_px;   // [1,1,Hp,Wp] → fill + latmask (hoisted)
-        if (have_mask) {
-            // Full-res ("only masked") crop is incompatible with hires/Enhance:
-            // the whole frame gets ESRGAN+hires-refined, so cropping to the mask
-            // (and pasting back) would leave the rest un-enhanced + can duplicate
-            // the subject when the crop overlaps it. When hires is active, inpaint
-            // the WHOLE frame (the latent per-step composite still preserves the
-            // unmasked region) and let hires enhance everything.
-            if (req.inpaint_full_res && req.hires_upscale <= 1.001f) {
-                int x1, y1, x2, y2;
-                if (crop_region(mask_px, req.inpaint_full_res_padding,
-                                        req.width, req.height, x1, y1, x2, y2)) {
-                    expand_region(x1, y1, x2, y2, req.width, req.height,
-                                          req.width, req.height);
-                    inpaint_cx1 = x1; inpaint_cy1 = y1;
-                    inpaint_cx2 = x2; inpaint_cy2 = y2;
-                    inpaint_full_res_active = true;
-                    inpaint_overlay_mask = mask_px.clone();     // feathered, full res
-                    auto img_crop = img_hwc.slice(0, y1, y2).slice(1, x1, x2).contiguous();
-                    img_proc_hwc  = lanczos_resize_u8(img_crop, req.height, req.width);
-                    auto mcrop = mask_px.slice(2, y1, y2).slice(3, x1, x2);
-                    mask_proc  = torch::nn::functional::interpolate(
-                                     mcrop, torch::nn::functional::InterpolateFuncOptions()
-                                         .size(std::vector<int64_t>{req.height, req.width})
-                                         .mode(torch::kBilinear).align_corners(false))
-                                     .clamp(0.0f, 1.0f);
-                    spdlog::info("inpaint full-res: crop [{},{}→{},{}] {}×{} → {}×{}",
-                                 x1, y1, x2, y2, x2 - x1, y2 - y1, req.width, req.height);
-                } else {
-                    spdlog::info("inpaint full-res: mask blank — whole-image fallback");
-                }
-            }
-            if (!inpaint_full_res_active)
-                inpaint_overlay_mask = (mask_px * 2.0).clamp(0.0f, 1.0f);  // clip(*2)
-        }
-
-        // 4. To fp [0,1] NCHW. masking.fill mode 0 (default) bleeds surroundings
-        //    into the masked region before encode so the init isn't anchored to it.
-        //    Mode 1 = Original (no-op); modes 2/3 act in latent space after encode.
-        auto img01 = img_proc_hwc.to(at::kFloat).div_(255.0f)
-                            .permute({2, 0, 1}).contiguous()
-                            .unsqueeze(0).to(device, dtype);
-        if (have_mask && req.inpaint_fill == 0)
-            img01 = masking_fill(img01, mask_proc.to(device, img01.dtype()), /*clamp01=*/true);
-
-        // 5. VAE encode (VRAM-aware tiled; tile_size=0 → selector auto-tiles).
-        auto t_enc0 = std::chrono::steady_clock::now();
-        init_latent = sdxl_vae_encode_to_latent(
-            mgr, img01, dtype, req.vae_tile_overlap, {ComponentKind::VAE});
-        auto t_enc1 = std::chrono::steady_clock::now();
-        spdlog::info("img2img VAE.encode: {} ms (latent [{},{},{},{}])",
-                     std::chrono::duration_cast<std::chrono::milliseconds>(t_enc1 - t_enc0).count(),
-                     init_latent.size(0), init_latent.size(1),
-                     init_latent.size(2), init_latent.size(3));
 
         // 6. Truncate the sigma schedule (Forge img2img t_enc math).
         sigmas = build_sigmas_for_sampler(sampler_choice, scheduler_choice,
@@ -1354,18 +1162,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // The hires block then interpolates mask_proc to the hires latent grid and builds
     // inpaint_nmask + init_latent there.
     if (resume_mode && !req.init_mask.empty()) {
-        auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
-        if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
-        if (mh.size(0) != req.height || mh.size(1) != req.width)
-            mh = lanczos_resize_u8(
-                     mh.expand({mh.size(0), mh.size(1), 3}).contiguous(),
-                     req.height, req.width).slice(2, 0, 1).contiguous();
-        auto m = mh.to(at::kFloat).div_(255.0f)
-                   .permute({2, 0, 1}).contiguous().unsqueeze(0)
-                   .to(device, torch::kFloat32);          // 1 = repaint
-        if (req.mask_invert) m = (1.0 - m);
-        m = mask_feather(m, static_cast<double>(req.mask_blur));
-        mask_proc      = m;
+        if (!req.prepared_inpaint || !req.prepared_inpaint->mask_proc.defined())
+            throw std::logic_error("SDXL hires mask was not prepared on CPU");
+        mask_proc = req.prepared_inpaint->mask_proc.to(device);
         inpaint_active = true;
         inpaint_soft   = req.soft_inpainting;
         soft_power     = std::max(0.0, static_cast<double>(req.soft_mask_blend_power));
@@ -1460,9 +1259,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // The reference is bound to the manager's SLOT rather than to get_unet()'s
     // return, so it stays valid whether or not the load happens; get_unet() fills
     // that slot in place, which is the same property the hires reload relies on.
-    const bool need_base_unet = !(split_out && split_out->skip_after_hires_encode);
     auto& unet = mgr.unet_slot();
-    if (need_base_unet) {
+    {
         vram_hold = mgr.ensure_vram_for_stage(
             sdxl_unet_activation_reservation(mgr, req.width, req.height,
                                              /*batch=*/1, /*hires=*/false),
@@ -1546,10 +1344,10 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         foxburrow::clear_loras(*unet);
         if (!unet_at_output_sig.empty()) {
             const std::size_t before = allocated_bytes_on(device);
-            for (const auto& [lfile, lscale] : req.resolved_loras) {
-                if (!lfile) continue;
-                apply_lora(*unet, WeightSource(*lfile), "lora_unet_", lscale);
-            }
+            const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
+            if (!prepared || !prepared->unet_factors)
+                throw std::logic_error("UNet LoRA execution preceded CPU factor preparation");
+            attach_prepared_lora(*unet, *prepared->unet_factors);
             const std::size_t after = allocated_bytes_on(device);
             mgr.register_lora_residency(SDXLPipeline::LoraSlot::Unet,
                                         after > before ? after - before : 0,
@@ -1648,44 +1446,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         return t;
     };
 
-    // NaN PROVENANCE. The decode tripwire can only say the latent arrived NaN,
-    // and the x_final stats below only that the sampler produced it. Neither
-    // separates the two causes that need opposite fixes: weights or conditioning
-    // already bad when sampling STARTED (first forward NaN), versus something
-    // going wrong MID-RUN (first forward clean, a later one not).
-    //
-    // Device-side flags, never synced in the loop. Read once, in the x_final
-    // block below, and only when that latent is actually NaN.
-    at::Tensor nanp_ctx, nanp_first, nanp_last;
-    // Magnitudes alongside the flags: they separate the two mid-run causes.
-    // Numeric DIVERGENCE grows step over step and only then overflows, so the
-    // mid magnitude is already large. A weight OVERWRITE jumps straight from a
-    // normal magnitude to NaN with nothing in between.
-    at::Tensor nanp_absmax_first, nanp_absmax_mid, nanp_absmax_last;
-    // FULL PER-STEP TRAJECTORY. Two samples cannot distinguish a growth curve
-    // from a jump, and that distinction is the whole question: numeric overflow
-    // climbs, corrupted memory does not. One tiny device tensor per forward, no
-    // syncs in the loop; read only when the latent came out NaN.
-    std::vector<at::Tensor> nanp_traj;
-    // THE INPUT SIDE OF THE SAME STEP — the half the output trajectory cannot
-    // supply. `nanp_traj` showed 19 healthy forwards and then NaN, which is
-    // consistent with two different faults and does not separate them: either
-    // the UNet turned a clean latent into NaN, or the scheduler update after
-    // the previous step already wrote NaN into the latent and this forward
-    // merely reported it. Recording |x_in| for the same step decides it — a
-    // clean input with a NaN output indicts the forward, a NaN input indicts
-    // the update that produced it. Sigma is carried alongside because the
-    // scheduler's divisions are functions of sigma.
-    std::vector<at::Tensor> nanp_traj_in;
-    std::vector<double>     nanp_sigmas;
-    // NaN forward retry (see the [nan-retry] block in the denoise lambda).
-    constexpr bool nan_retry_on  = true;
-    constexpr int  kNanRetries   = 3;
-    int            nanp_retries  = 0;
-    // Peak concurrent forwards observed on this UNet instance (0 = this lane
-    // was alone in it for every step of the job).
-    int            nanp_peak_peers = 0;
-    int        nanp_forwards = 0;
     auto denoise = [&](const torch::Tensor& x_in, double sigma) -> torch::Tensor {
         report_step(progress_step, progress_total);
         ++progress_step;
@@ -1706,13 +1466,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         // before the UNet (sigma_data = 1).
         const double c_in = 1.0 / std::sqrt(sigma * sigma + 1.0);
         auto x_scaled = x_eff * c_in;
-        // Input-side sample for this step (see nanp_traj_in). Device-side, no
-        // sync; read only if the run ends NaN.
-        if (nanp_traj_in.size() < 64) {
-            nanp_traj_in.push_back(x_in.abs().max());
-            nanp_sigmas.push_back(sigma);
-        }
-
         // sigma -> continuous t via DDPM schedule (memoized; see sigma_to_t_f).
         float t = sigma_to_t_f(sigma);
         // FRACTIONAL timestep (k-diffusion/Forge): sigma_to_t interpolates in
@@ -1817,1009 +1570,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
 
         // ---- Default / attention-mode path: single batched UNet pass ----
         auto x_batched = torch::cat({x_scaled, x_scaled}, /*dim=*/0);
-        // Peers inside THIS SAME UNet instance while this forward runs. See
-        // SDXLUNetImpl::in_forward. RAII so a throw cannot leak the count.
-        struct FwdMark {
-            std::atomic<int>& c;
-            int peers;
-            explicit FwdMark(std::atomic<int>& a)
-                : c(a), peers(a.fetch_add(1, std::memory_order_acq_rel)) {}
-            ~FwdMark() { c.fetch_sub(1, std::memory_order_acq_rel); }
-        } fwd_mark(unet->in_forward);
-        if (fwd_mark.peers > nanp_peak_peers) nanp_peak_peers = fwd_mark.peers;
-
-        // DID THE INPUTS CHANGE UNDER THE FORWARD?
-        //
-        // The INPUT SCAN in the retry block reads them AFTER the forward has
-        // returned and finds them clean -- but that is exactly the trap the
-        // original "all 1050 params are clean" sweep fell into. A tensor whose
-        // memory is still being WRITTEN while we read it reads perfectly clean
-        // once the writer lands, and the retry then sees the finished data and
-        // recovers. Every property of this bug is consistent with a torn read
-        // of an input that an upstream producer had not finished handing over.
-        //
-        // Snapshotting is cheap because it is taken ONLY on the first forward
-        // of a segment, which is the only place this has ever failed: one
-        // reduction over each input, no clone, no host sync here.
-        // THE LAST SHARED STATE NOBODY HAS CHECKED AT THE MOMENT OF FAILURE.
-        //
-        // The NaN hits the frozen path and the calibrating path about equally
-        // (62 all-calibrating events against 56 all-frozen across this log), so
-        // whatever it is, it is common to BOTH. Those two take different
-        // quantise kernels and different scale plumbing; what they share is the
-        // fp8 GEMM, and _scaled_mm goes through cuBLASLt.
-        //
-        // cuBLASLt keeps ONE workspace per (handle, stream). Two lanes handed
-        // the same handle, or drawing the same stream out of the pool, share
-        // that scratch -- and one GEMM scribbling on another's workspace is
-        // exactly a transient, peer-dependent, recovers-on-retry corruption
-        // with clean weights and clean inputs.
-        //
-        // The old probe compared workspace POINTERS but only ever LOGGED the
-        // handles for a human to eyeball, and the warm-up check added later
-        // runs once at startup, before any of this state has been created for
-        // real work. This records it per lane on every forward -- four pointer
-        // loads, no sync -- so a failure can print every lane's triple at once
-        // and a collision is visible rather than inferred.
-        {
-            const int dv = device.index();
-            if (dv >= 0 && dv < kMaxDevs) {
-                auto& e = g_lane_gemm_state[dv][std::min<std::size_t>(
-                    fb::current_lane(), fb::kMaxLanes - 1)];
-                e.stream = static_cast<const void*>(
-                    at::cuda::getCurrentCUDAStream(dv).stream());
-                e.lt     = static_cast<const void*>(at::cuda::getCurrentCUDABlasLtHandle());
-                e.blas   = static_cast<const void*>(at::cuda::getCurrentCUDABlasHandle());
-                e.ws     = at::cuda::getCUDABlasLtWorkspace();
-                e.live   = true;
-            }
-        }
-
-        // ARM THE BIRTHPLACE TRACE ON EVERY FORWARD. It is device-side now --
-        // one extra kernel per promoted linear, no host sync -- so it can run on
-        // the forward that actually fails instead of only on a retry that
-        // usually succeeds. The int is seeded high; the flag kernels atomicMin
-        // the lowest NaN-producing execution index into it.
-        // GATED BY THE INI (defaults.fp8_nan_trace). Every per-layer probe sits
-        // behind NanTrace::armed, so not arming is what turns the whole
-        // instrument off -- the code stays where it is and simply does not run.
-        // The cost it avoids is real: two whole-tensor reductions per promoted
-        // linear, 630 of them, ~28 forwards a job, on a path measured
-        // launch-bound at 47% mean GPU utilisation.
-        if (foxburrow::fp8::nan_trace_on()) {
-            auto& tr = foxburrow::fp8::nan_trace();
-            tr.reset(1024);
-            // ALLOCATED FRESH EVERY FORWARD, NOT CACHED AND REUSED.
-            //
-            // These were kept across forwards and only rebuilt when undefined or
-            // on the wrong device, which is the same stale-device-handle shape
-            // that x_scale_epoch_/act_scale_epoch_ exist to defend against: a
-            // small tensor minted inside a stage lives in a band that is RESET
-            // at the stage boundary, so the handle stays defined and on the
-            // right device while the bytes underneath it have been reissued to
-            // somebody else. The zero_()/fill_() below then land in whatever
-            // owns them now, and the counts read back are that other tenant's
-            // data.
-            //
-            // It showed: a firing reported non-finite counts of q=-1306525696,
-            // k=1494220800, v=1494265964 -- NEGATIVE, and vastly larger than the
-            // number of elements in the tensors being counted. Those are not
-            // counts, and I nearly reasoned from them.
-            //
-            // Six ~4-byte allocations per forward is nothing against the ~25k
-            // linear calls in the forward they instrument, and it makes the
-            // numbers mean what they say.
-            const auto iopt      = x_batched.options().dtype(at::kInt);
-            tr.first_bad_dev     = at::empty({1},  iopt);
-            tr.first_bad_in_dev  = at::empty({1},  iopt);
-            tr.first_op_dev      = at::empty({1},  iopt);
-            tr.attn_bad_dev      = at::zeros({4},  iopt);
-            tr.scale_bad_dev     = at::zeros({2},  iopt);
-            tr.gemm_amax_dev     = at::zeros({1024}, iopt);
-            tr.op_amax_dev       = at::zeros({2048}, iopt);
-            tr.unwritten_dev     = at::zeros({1024}, iopt);
-            tr.first_block_dev   = at::empty({1},  iopt);
-            tr.first_block_dev.fill_(std::numeric_limits<int>::max());
-            // 1024 execution slots, matching tr.reset(1024).
-            tr.gemm_scale_dev    = at::zeros({2048},
-                                             x_batched.options().dtype(at::kFloat));
-            tr.block_op_dev      = at::zeros({10}, iopt);
-            tr.attn_mag_dev      = at::zeros({4},  iopt);
-            tr.first_op_dev.fill_(std::numeric_limits<int>::max());
-            tr.block_seq.store(0, std::memory_order_relaxed);
-            tr.first_bad_dev.fill_(std::numeric_limits<int>::max());
-            tr.first_bad_in_dev.fill_(std::numeric_limits<int>::max());
-
-            tr.armed.store(true, std::memory_order_relaxed);
-        }
-
-        at::Tensor pre_x, pre_ctx, pre_add;
-        const bool watch_inputs = (nanp_forwards == 0);
-
-        // WAS THE UNet SLOT REFILLED UNDER THIS FORWARD, AND WAS IT EVEN PINNED?
-        //
-        // The WEIGHT SCAN closes less than it looks like it does. It tests the
-        // weights for NaN -- but a slot refilled by a peer's load holds ANOTHER
-        // CHECKPOINT'S weights, which are perfectly ordinary finite floats. That
-        // scan would call them clean. So "weights clean" has never actually ruled
-        // out "weights belong to a different model".
-        //
-        // pipeline.cpp's own note says the UNet slot was measured NEVER PINNED
-        // across a 20-step denoise, and the adopt() a few hundred lines up was
-        // added to fix that. Whether it took has never been checked at a failure.
-        //
-        // Generation only ever bumps UP on a refill, so capturing it before the
-        // forward and comparing after is an exact test. Two cheap lookups.
-        //
-        // CAPTURED ON EVERY FORWARD, AND VALIDITY TRACKED SEPARATELY. This was
-        // gated on `watch_inputs` (nanp_forwards == 0) and used 0 as the "not
-        // read" sentinel, and both halves lied at exactly the moment the report
-        // mattered:
-        //
-        //   1. The failures are at steps 0, 3 and 9. On every step but the
-        //      first, the gate meant pre_* were never assigned, so the report
-        //      printed their INITIALISERS -- "generation 0 -> 1, pinned NO" was
-        //      not a measurement of anything. It read like a refill under an
-        //      unpinned slot, which is a specific and alarming claim, and the
-        //      numbers behind it had never been sampled.
-        //   2. Generation 0 is a LEGITIMATE value: a freshly created slot has
-        //      it. Using it as the sentinel made `moved` false for the first
-        //      refill of any slot -- the most common refill there is -- and
-        //      printed "same generation" over a genuine 0 -> 1 move.
-        //
-        // Two residency lookups per forward is nothing against a UNet forward,
-        // and the whole point of this probe is to be right on the forward that
-        // actually fails.
-        std::uint64_t pre_unet_gen = 0;
-        bool          pre_unet_pinned = false;
-        bool          pre_unet_valid = false;
-        const TenantId unet_tok = mgr.token_unet();
-        if (unet_tok != kNoTenant && device.index() >= 0) {
-            auto& res = foxburrow::residency_of(device.index());
-            pre_unet_gen    = res.tenant_generation(unet_tok);
-            pre_unet_pinned = res.is_pinned(unet_tok);
-            pre_unet_valid  = true;
-        }
-        if (watch_inputs) {
-            const auto sig = [](const at::Tensor& t) {
-                return (t.defined() && t.numel())
-                           ? t.to(at::kFloat).abs().sum()
-                           : at::Tensor();
-            };
-            pre_x   = sig(x_batched);
-            pre_ctx = sig(context_batch);
-            pre_add = sig(added_cond_batch);
-        }
-
-        auto model_out = ([&]{ return unet->forward(x_batched, t_batched, context_batch,
-                                       added_cond_batch, /*cache=*/&deepcache); })();
-        if (nanp_forwards == 0) {
-            nanp_ctx          = context_batch.isnan().any();
-            nanp_first        = model_out.isnan().any();
-            nanp_absmax_first = model_out.abs().max();
-        }
-        if (nanp_forwards == 9) {              // mid-run sample, no sync
-            nanp_absmax_mid = model_out.abs().max();
-        }
-        nanp_last        = model_out.isnan().any();
-        nanp_absmax_last = model_out.abs().max();
-        if (nanp_traj.size() < 64) nanp_traj.push_back(model_out.abs().max());
-        // NaN FORWARD RETRY.
-        //
-        // Measured on glucose 2026-08-21: an SDXL fp8 forward on a card running
-        // more than one lane comes back all-NaN for one batch row in ~13% of
-        // jobs. Everything that could be blamed was checked and is clean at the
-        // moment of failure — all 1050 params and 1260 buffers, the context,
-        // added_cond, x_batched and t_batched inputs, all 630 frozen activation
-        // scales, and emb. The damage is whole-row with zero inf, and it
-        // originates inside a block containing a SpatialTransformer (measured:
-        // input_block[7]/[8], output_block[2]/[4] — never an attention-free
-        // block). It needs BOTH fp8 and >1 lane: 0/72 jobs at one lane, 0/36
-        // with fp8 off, 6/46 with both.
-        //
-        // The root cause is still open and lives somewhere under _scaled_mm.
-        // This is a MITIGATION and is labelled as one: re-running the same
-        // forward clears it about 60% of the time, so a bounded retry turns a
-        // 13% job-loss into well under 1% instead of handing the user a black
-        // image. It is deliberately loud — every retry logs — so the underlying
-        // fault can never go quiet just because the symptom is handled.
-        //
-        // Cost when nothing is wrong: one 1-element device->host read per step
-        // (~28 per job against a multi-second generation). The retry itself
-        // only ever runs on a forward that already produced garbage.
-        if (nan_retry_on) {
-            for (int attempt = 1; attempt <= kNanRetries; ++attempt) {
-                bool bad = false;
-                try { bad = model_out.isnan().any().item<bool>(); } catch (...) { break; }
-                if (!bad) break;
-                ++nanp_retries;
-                at::Tensor again;
-                // ARM THE BIRTHPLACE TRACE for the FIRST retry only. Retries do
-                // fail again often enough to catch one ("retry 1/3 ALSO NaN"),
-                // and when they do this names the earliest promoted linear whose
-                // output went NaN and says whether its input was already bad.
-                // ~630 host syncs, so first retry only and never in steady state.
-                auto& tr = foxburrow::fp8::nan_trace();
-                tr.armed.store(false, std::memory_order_relaxed);
-                // READ THE BIRTHPLACE off the device flag the failing forward
-                // already filled in. No second forward needed, so this works
-                // even when the retry succeeds -- which is what it has done on
-                // every firing so far.
-                if (attempt == 1 && tr.first_bad_dev.defined()) {
-                    int first = std::numeric_limits<int>::max();
-                    try { first = tr.first_bad_dev.item<int>(); } catch (...) {}
-                    const int seen = tr.layers_seen.load(std::memory_order_relaxed);
-                    // UPSTREAM FIRST. Block indices are NEGATIVE (kBlockIdxBase in
-                    // unet.cpp), so they fail a `first >= 0` guard and used to fall
-                    // through to "no promoted linear produced NaN" -- true, but it
-                    // discarded the block that DID produce it. -10001 is `emb`,
-                    // -10000 the incoming latent, then one per input block.
-                    // A NEGATIVE INDEX DOES NOT MEAN "UPSTREAM".
-                    //
-                    // nan_flag_first is an atomicMin. Block flags are
-                    // kBlockIdxBase + slot (negative); linear flags are the
-                    // execution counter (0..630, positive). So a block flag wins
-                    // the min over EVERY linear flag regardless of the order
-                    // they ran in -- a NaN born at linear #400 that then flows
-                    // into input_block 7's output records -9993 and "wins". This
-                    // line then said "born before any promoted linear, in the
-                    // fp16 conv stack", a conclusion the encoding guaranteed and
-                    // the measurement never supported. Two firings were reported
-                    // that way while the ordered block-op census, which shares
-                    // one namespace across blocks and ops, named 'attn1 output'
-                    // and 'norm2' for the same forwards. The census is the one
-                    // to trust; this line now only says what the flag can say.
-                    // BLOCK FLAGS ARE THEIR OWN TENSOR NOW, so they no longer
-                    // erase the linear. Report both: the block line says how far
-                    // the value had spread, the linear line says who made it.
-                    int fblock = std::numeric_limits<int>::max();
-                    if (tr.first_block_dev.defined()) {
-                        try { fblock = tr.first_block_dev.item<int>(); } catch (...) {}
-                    }
-                    if (fblock < -9000) {
-                        const int slot = fblock + 10000;
-                        spdlog::error("[nan-retry] BLOCK FLAG: non-finite present at {} "
-                                      "(spread, not origin — see BIRTHPLACE below).",
-                                      slot < 0 ? std::string("the timestep embedding `emb`")
-                                               : (slot == 0
-                                                    ? std::string("the incoming latent")
-                                                    : ("the output of input_block " +
-                                                       std::to_string(slot - 1))));
-                    }
-                    if (first >= 0 && first < seen) {
-                        const void* who = (static_cast<std::size_t>(first) < tr.order.size())
-                                            ? tr.order[first] : nullptr;
-                        std::string name = "<unmatched>";
-                        if (who) {
-                            for (auto& m : unet->named_modules()) {
-                                if (static_cast<const void*>(
-                                        dynamic_cast<foxburrow::nn::LinearImpl*>(m.value().get()))
-                                    == who) { name = m.key(); break; }
-                            }
-                        }
-                        int first_in = std::numeric_limits<int>::max();
-                        try { first_in = tr.first_bad_in_dev.item<int>(); } catch (...) {}
-                        const bool arrived = (first_in <= first);
-                        // OUTPUT is NON-FINITE (inf or NaN) since nan_first_kernel
-                        // went !isfinite; the INPUT flag is fp8 and e4m3 has no
-                        // inf, so "ALREADY NaN" stays literally true there.
-                        spdlog::error("[nan-retry] NaN BIRTHPLACE: execution #{} of {} "
-                                      "promoted linears — '{}'. Its INPUT was {}. {}",
-                                      first, seen, name,
-                                      arrived ? "ALREADY NaN" : "clean (fp8, no NaN bytes)",
-                                      arrived
-                                        ? "The NaN ARRIVED here — it was born upstream, "
-                                          "outside the promoted linears (convs/ResBlocks "
-                                          "are not traced)."
-                                        : "CLEAN IN, NON-FINITE OUT (inf or NaN) — this "
-                                          "GEMM produced it. Cross-read GEMM SCALE SCAN: "
-                                          "the quantiser saturates, so a finite fp8 input "
-                                          "and finite weights leave only the scale "
-                                          "operand or the kernel.");
-                        // WHAT THAT GEMM ACTUALLY MULTIPLIED BY.
-                        //
-                        // Both fp8 operands are bounded by 448, so an fp16
-                        // overflow out of this GEMM is arithmetically impossible
-                        // unless a SCALE was far larger than it should be. The
-                        // post-hoc scan re-reads the tensors and cannot see a
-                        // value that was only briefly wrong; these were recorded
-                        // at the GEMM. Printed beside the neighbours and the
-                        // median of the whole forward, because the question is
-                        // not "is it finite" but "is it the RIGHT SIZE".
-                        if (tr.gemm_scale_dev.defined()) {
-                            try {
-                                auto sc = tr.gemm_scale_dev.to(at::kCPU);
-                                const auto* sp = sc.const_data_ptr<float>();
-                                // Output magnitudes, when fp8_nan_trace_amax is on.
-                                // This is the discriminator between "the GEMM
-                                // overflowed" and "the buffer was corrupted": an
-                                // overflow leaves the largest FINITE value just under
-                                // 65504, while corruption leaves an arbitrary one.
-                                const int* ap = nullptr;
-                                at::Tensor am;
-                                if (tr.gemm_amax_dev.defined()) {
-                                    am = tr.gemm_amax_dev.to(at::kCPU);
-                                    ap = am.const_data_ptr<int>();
-                                }
-                                const auto bits_to_f = [](int b) {
-                                    float f; std::memcpy(&f, &b, sizeof(float)); return f;
-                                };
-                                std::vector<float> xs_all, ws_all;
-                                for (int i = 0; i < seen && i < 1024; ++i) {
-                                    if (std::isfinite(sp[2*i])   && sp[2*i]   > 0.0f)
-                                        xs_all.push_back(sp[2*i]);
-                                    if (std::isfinite(sp[2*i+1]) && sp[2*i+1] > 0.0f)
-                                        ws_all.push_back(sp[2*i+1]);
-                                }
-                                const auto med = [](std::vector<float>& v) -> float {
-                                    if (v.empty()) return 0.0f;
-                                    std::sort(v.begin(), v.end());
-                                    return v[v.size() / 2];
-                                };
-                                const float xs_med = med(xs_all), ws_med = med(ws_all);
-                                std::string rows;
-                                for (int i = std::max(0, first - 2);
-                                     i <= std::min(seen - 1, first + 2) && i < 1024; ++i) {
-                                    rows += ap ? fmt::format(
-                                        "{}#{} x_scale={:.6g} w_scale={:.6g} |out|={:.6g}; ",
-                                        i == first ? "*" : "", i, sp[2*i], sp[2*i+1],
-                                        bits_to_f(ap[i]))
-                                               : fmt::format(
-                                        "{}#{} x_scale={:.6g} w_scale={:.6g}; ",
-                                        i == first ? "*" : "", i, sp[2*i], sp[2*i+1]);
-                                }
-                                // THE HARD BOUND. Both fp8 operands are <= 448 by
-                                // construction, so this GEMM's output cannot exceed
-                                // K * 448^2 * x_scale * w_scale whatever the data is.
-                                // Print it: if the bound is UNDER 65504 then an fp16
-                                // overflow is arithmetically impossible and the
-                                // non-finite value did not come from this GEMM's
-                                // arithmetic at all -- it came from a corrupted
-                                // operand or a corrupted output buffer. Measured
-                                // once already at 49,330 on a failing layer, i.e.
-                                // it could not have overflowed and did anyway.
-                                double bound = 0.0;
-                                long long Kdim = 0;
-                                if (who) {
-                                    auto* lp = const_cast<foxburrow::nn::LinearImpl*>(
-                                        static_cast<const foxburrow::nn::LinearImpl*>(who));
-                                    if (lp->weight_fp8.defined() && lp->weight_fp8.dim() == 2)
-                                        Kdim = lp->weight_fp8.size(1);
-                                }
-                                if (Kdim > 0)
-                                    bound = static_cast<double>(Kdim) * 448.0 * 448.0
-                                            * sp[2*first] * sp[2*first+1];
-                                spdlog::error("[nan-retry] GEMM OPERANDS (recorded AT the "
-                                              "GEMM, * = the failing one): {}— median over "
-                                              "this forward: x_scale={:.6g} w_scale={:.6g}. "
-                                              "HARD BOUND for the failing layer: K={} so "
-                                              "|out| <= K*448^2*x_scale*w_scale = {:.6g} "
-                                              "vs fp16 ceiling 65504 — {}",
-                                              rows, xs_med, ws_med, Kdim, bound,
-                                              (bound > 0.0 && bound < 65504.0)
-                                                ? "OVERFLOW WAS IMPOSSIBLE HERE. The "
-                                                  "non-finite value did not come from this "
-                                                  "GEMM's arithmetic: an operand or the "
-                                                  "output buffer was corrupted."
-                                                : "an overflow is arithmetically reachable "
-                                                  "for this layer.");
-                                // WHICH BUFFER. e4m3 is bounded by 448 by
-                                // construction, so an operand reading above it is
-                                // proof that buffer was written into; both within
-                                // bound, with the output past its arithmetic
-                                // limit, moves the fault to the OUTPUT buffer.
-                                if (tr.op_amax_dev.defined()) {
-                                    try {
-                                        auto oa = tr.op_amax_dev.to(at::kCPU);
-                                        const auto* op = oa.const_data_ptr<int>();
-                                        const float xa = bits_to_f(op[2*first]);
-                                        const float wa = bits_to_f(op[2*first+1]);
-                                        const bool x_bad = xa > 448.0f;
-                                        const bool w_bad = wa > 448.0f;
-                                        // DID THE KERNEL WRITE AT ALL?
-                                        int unwritten = -1;
-                                        if (tr.unwritten_dev.defined()) {
-                                            try {
-                                                auto uw = tr.unwritten_dev.to(at::kCPU);
-                                                unwritten = uw.const_data_ptr<int>()[first];
-                                            } catch (...) {}
-                                        }
-                                        if (unwritten > 0)
-                                            spdlog::error("[nan-retry] UNWRITTEN OUTPUT: {} elements of "
-                                                          "the failing GEMM's output still hold the "
-                                                          "poison sentinel — cuBLASLt did not write "
-                                                          "them. The 'corruption' is an UNRUN or "
-                                                          "PARTIAL kernel, not a third party writing "
-                                                          "our bytes: at::_scaled_mm allocates with "
-                                                          "at::empty, so unwritten output is whatever "
-                                                          "was in that memory.",
-                                                          unwritten);
-                                        else if (unwritten == 0)
-                                            spdlog::error("[nan-retry] UNWRITTEN OUTPUT: 0 — the kernel "
-                                                          "wrote every element, so the value it "
-                                                          "produced is genuinely wrong rather than "
-                                                          "absent.");
-                                        spdlog::error("[nan-retry] OPERAND SCAN at the failing "
-                                                      "GEMM: |x_fp8|={:.6g} |weight_fp8|={:.6g} "
-                                                      "(e4m3 max is 448). {}",
-                                                      xa, wa,
-                                                      (x_bad || w_bad)
-                                                        ? (x_bad && w_bad
-                                                             ? "BOTH OPERANDS ARE OUT OF RANGE — "
-                                                               "their buffers were written into."
-                                                             : (x_bad
-                                                                  ? "THE ACTIVATION is out of "
-                                                                    "range — x_fp8's buffer was "
-                                                                    "written into (it is shared "
-                                                                    "across to_q/to_k/to_v)."
-                                                                  : "THE WEIGHT is out of range — "
-                                                                    "weight_fp8's buffer was "
-                                                                    "written into."))
-                                                        : "both operands are IN RANGE, so the "
-                                                          "inputs were valid fp8 and the OUTPUT "
-                                                          "BUFFER was corrupted after the GEMM "
-                                                          "wrote it.");
-                                    } catch (...) {}
-                                }
-                            } catch (...) {}
-                        }
-                    } else {
-                        spdlog::error("[nan-retry] NaN BIRTHPLACE: no promoted linear "
-                                      "produced a non-finite output in {} executions — "
-                                      "it was born OUTSIDE the fp8 linears.", seen);
-                    }
-                }
-                // ACTUALLY RE-RUN THE FORWARD. This assignment did not exist.
-                //
-                // `again` was declared at the top of the loop, read here and at
-                // the bottom (`if (again.defined()) model_out = again;`), and
-                // never once assigned. So for the whole life of this branch the
-                // "retry" re-read the SAME NaN model_out, re-logged it up to
-                // three times, and fell through with the NaN still in place --
-                // which was then chunked, CFG-combined and returned as the
-                // step's output. The mitigation this block documents ("clears it
-                // about 60% of the time... turns a 13% job-loss into well under
-                // 1% instead of handing the user a black image") has not been
-                // running: every NaN forward became a corrupted image.
-                //
-                // It also invalidates how the logs read. "retry 1/3 ALSO NaN,
-                // 2/3 ALSO NaN, 3/3 ALSO NaN" looked like a hard deterministic
-                // fault; it was three re-reads of one stale tensor. And a single
-                // root NaN then poisons the latent, so every LATER step reports
-                // "the incoming latent — born before any promoted linear",
-                // which is how one failure at step 5 turned into 42 reports.
-                // Those are cascade, not 42 births.
-                //
-                // Placed AFTER the birthplace trace is read, not before: the
-                // trace belongs to the forward that failed, and re-running first
-                // would overwrite the evidence. `tr.armed` is already false
-                // here, so this forward adds nothing to the trace and the
-                // diagnostics below still describe the original failure.
-                //
-                // Deleted in 80c77c0 when the birthplace diagnostic moved to the
-                // device-side trace and no longer needed a second forward of its
-                // own -- the recovery forward went with it, leaving the
-                // `again`/`still` skeleton behind.
-                // THE RETRY MUST NOT MUTATE DeepCache STATE.
-                //
-                // SDXLUNetImpl::forward does `cache->step_idx += 1` for EVERY
-                // call, and on a full step also `cache->cached_feature =
-                // h.detach().clone()`. `deepcache` is one object for the whole
-                // pass, so a retry forward -- an EXTRA call for one logical step
-                // -- silently perturbs both:
-                //
-                //   * step_idx drifts by one per retry, and full_step is decided
-                //     by `step_idx % interval`, so the user's requested cache
-                //     cadence shifts for every remaining step of the pass;
-                //   * worse, a retry that is itself NaN and lands on what the
-                //     drifted counter now calls a full step STORES that NaN as
-                //     cached_feature, and every later cached step starts from
-                //     it. One bad step becomes a bad image.
-                //
-                // Inert at the default cache_interval <= 1 (cache_on is false,
-                // so cached_feature is never read or written and the step_idx
-                // drift has no consumer), which is why the churn set cannot see
-                // it -- but DeepCache is a real opt-in and this is a corruption
-                // path when it is on.
-                //
-                // Snapshot and restore rather than passing nullptr: the retry
-                // must reproduce the SAME computation the failing forward did,
-                // which means seeing the same cache state, not a disabled cache.
-                const int  saved_step_idx = deepcache.step_idx;
-                const auto saved_feature  = deepcache.cached_feature;
-                try {
-                    again = unet->forward(x_batched, t_batched, context_batch,
-                                          added_cond_batch, /*cache=*/&deepcache);
-                } catch (const std::exception& e) {
-                    spdlog::error("[nan-retry] retry forward threw: {}", e.what());
-                } catch (...) {
-                    spdlog::error("[nan-retry] retry forward threw");
-                }
-                deepcache.step_idx       = saved_step_idx;
-                deepcache.cached_feature = saved_feature;
-
-                bool still = true;   // ArmGuard clears `armed` on every path
-
-                try { still = again.isnan().any().item<bool>(); } catch (...) {}
-                // MODEL AND PASS, because four lanes interleave in this log and
-                // without them a retry line cannot be correlated with the load,
-                // evict or pipeline-shed that preceded it.
-                //
-                // The "every failure is step 0" that used to be written here was
-                // an ARTEFACT: this line prints nanp_forwards, which was never
-                // incremented, so it read 0 on every event for the life of the
-                // branch. With the counter fixed the real steps are 0, 3, 9 --
-                // ordinary mid-denoise forwards. `pass` is likewise just
-                // `sigma > 8.0`, not the real pass; it restates the sigma
-                // already on this line and is not independent evidence.
-                spdlog::error("[nan-retry] dev={} model='{}' pass={} step {} "
-                              "sigma={:.4g}: fp8 UNet forward returned NaN "
-                              "(peers-in-module={}); retry {}/{} {}.",
-                              device.index(), req.model,
-                              sigma > 8.0 ? "base" : "hires/late",
-                              nanp_forwards, sigma,
-                              fwd_mark.peers, attempt, kNanRetries,
-                              still ? "ALSO NaN" : "recovered");
-                // IS CALIBRATION IN PLAY AT STEP 0?
-                //
-                // Every failure so far is the first forward after the UNet
-                // handle is acquired, in both the base and the hires pass. The
-                // fp8 layers are either frozen (host scale, one fused quantise)
-                // or calibrating (per-call dynamic scale) and the two take
-                // different code paths, so which one is live at the moment of
-                // failure decides where to look next. Counted only on a
-                // failure, so it costs nothing in steady state.
-                if (attempt == 1) {
-                    int frozen = 0, calibrating = 0, dyn = 0;
-                    float mn = std::numeric_limits<float>::infinity(), mx = 0.0f;
-                    for (auto& m : unet->named_modules()) {
-                        auto* l = dynamic_cast<foxburrow::nn::LinearImpl*>(m.value().get());
-                        if (l == nullptr || !l->is_fp8()) continue;
-                        if (l->fp8_calibrating()) { ++calibrating; continue; }
-                        const float sc = l->fp8_act_scale();
-                        if (sc <= 0.0f) { ++dyn; continue; }
-                        ++frozen; mn = std::min(mn, sc); mx = std::max(mx, sc);
-                    }
-                    spdlog::error("[nan-retry] what every lane on this card was "
-                              "doing: {}",
-                              fb::lane_activity_snapshot(device.index()));
-                spdlog::error("[nan-retry] fp8 layer state at the failing step: "
-                                  "{} frozen (scale {:.4g}..{:.4g}), {} still "
-                                  "CALIBRATING, {} dynamic/unset.",
-                                  frozen, mn, mx, calibrating, dyn);
-
-                    // ARE THE WEIGHTS THEMSELVES BAD? This splits the remaining
-                    // hypotheses in half and has never been measured AT THE
-                    // MOMENT OF FAILURE -- the earlier "all 1050 params and
-                    // 1260 buffers are clean" sweep ran after recovery, by
-                    // which time a torn write has landed and reads clean.
-                    //
-                    // NaN in weight_fp8 / weight_scale => torn or unwritten
-                    //     weights: a load, refill or stream-ordering race, and
-                    //     the hunt stays on the cross-lane protocol.
-                    // Weights CLEAN while the output is NaN => the weights were
-                    //     never the problem, no fence will fix it, and the
-                    //     activation path and inputs are where to look.
-                    //
-                    // One host sync over ~630 small tensors, on a path that has
-                    // already failed. Nothing runs in steady state.
-                    int w_nan = 0, s_nan = 0, checked = 0;
-                    std::string first_bad;
-                    for (auto& m : unet->named_modules()) {
-                        auto* l = dynamic_cast<foxburrow::nn::LinearImpl*>(m.value().get());
-                        if (l == nullptr || !l->is_fp8()) continue;
-                        ++checked;
-                        const auto bad = [](const at::Tensor& t) {
-                            if (!t.defined() || t.numel() == 0) return false;
-                            // fp8 has no isnan kernel; widen to float first.
-                            return at::any(at::isnan(t.to(at::kFloat))).item<bool>();
-                        };
-                        const bool bw = bad(l->weight_fp8);
-                        const bool bs = bad(l->weight_scale);
-                        if (bw) ++w_nan;
-                        if (bs) ++s_nan;
-                        if ((bw || bs) && first_bad.empty()) first_bad = m.key();
-                    }
-                    // AND THE UNPROMOTED WEIGHTS, which this scan never looked
-                    // at. "630 fp8 layers clean" says nothing about the convs,
-                    // ResBlocks and norms -- and the birthplace trace now shows
-                    // the NaN ARRIVES at the first fp8 linear, so upstream is
-                    // exactly where it comes from. Walks every parameter and
-                    // buffer, promoted or not.
-                    {
-                        int p_bad = 0, b_bad = 0, p_n = 0, b_n = 0;
-                        std::string first_p;
-                        const auto bad_t = [](const at::Tensor& t) {
-                            if (!t.defined() || t.numel() == 0 || !t.is_cuda()) return false;
-                            try { return at::any(at::isnan(t.to(at::kFloat))).item<bool>(); }
-                            catch (...) { return false; }
-                        };
-                        for (const auto& kv : unet->named_parameters(true)) {
-                            ++p_n;
-                            if (bad_t(kv.value())) {
-                                ++p_bad;
-                                if (first_p.empty()) first_p = kv.key();
-                            }
-                        }
-                        for (const auto& kv : unet->named_buffers(true)) {
-                            ++b_n;
-                            if (bad_t(kv.value())) {
-                                ++b_bad;
-                                if (first_p.empty()) first_p = kv.key() + " (buffer)";
-                            }
-                        }
-                        spdlog::error("[nan-retry] FULL MODULE SCAN: {} params, {} buffers "
-                                      "— NaN in {} params, {} buffers{}. {}",
-                                      p_n, b_n, p_bad, b_bad,
-                                      first_p.empty() ? std::string()
-                                                      : (" first='" + first_p + "'"),
-                                      (p_bad || b_bad)
-                                        ? "UNPROMOTED WEIGHTS ARE CORRUPT — the module "
-                                          "itself is damaged, not just the fp8 path."
-                                        : "every weight in the module is finite — the NaN "
-                                          "is produced by ARITHMETIC upstream, not by a "
-                                          "corrupt weight.");
-                    }
-
-                    spdlog::error("[nan-retry] WEIGHT SCAN: {} fp8 layers — "
-                                  "weight_fp8 NaN in {}, weight_scale NaN in {}"
-                                  "{}. {}",
-                                  checked, w_nan, s_nan,
-                                  first_bad.empty() ? std::string()
-                                                    : (" first='" + first_bad + "'"),
-                                  (w_nan || s_nan)
-                                      ? "TORN WEIGHTS — the race is real."
-                                      : "WEIGHTS CLEAN — NOT a torn weight read; "
-                                        "look at activations/inputs.");
-
-                    // THE INPUTS. The retry re-runs forward() with these exact
-                    // tensors, so if any of them were NaN every retry would be
-                    // NaN too -- they recover, so this should come back clean.
-                    // Measured rather than assumed, because the last three
-                    // hypotheses died on things that "obviously" held.
-                    const auto nan_in = [](const at::Tensor& t) -> int {
-                        if (!t.defined() || t.numel() == 0) return -1;
-                        try { return at::any(at::isnan(t.to(at::kFloat))).item<bool>() ? 1 : 0; }
-                        catch (...) { return -1; }
-                    };
-                    {
-                        auto& tr2 = foxburrow::fp8::nan_trace();
-                        // ONLY WHEN THIS FORWARD IS AN ORIGIN. If the latent
-                        // arrived NaN (birthplace == the incoming latent, slot
-                        // -10000) then every attention layer downstream is NaN
-                        // too, the counters accumulate across all ~70 of them,
-                        // and q=314572800 says nothing except "the flood was
-                        // wide". 20 of 21 firings were that. Reporting it as
-                        // "q/k/v ARRIVED bad — the GEMMs feeding it are the
-                        // origin" was actively misleading: the GEMMs were fed a
-                        // poisoned latent, they did not originate anything.
-                        int bp = std::numeric_limits<int>::max();
-                        if (tr2.first_bad_dev.defined()) {
-                            try { bp = tr2.first_bad_dev.item<int>(); } catch (...) {}
-                        }
-                        const bool latent_already_bad = (bp <= -10000);
-                        if (latent_already_bad) {
-                            spdlog::error("[nan-retry] ATTENTION SCAN: skipped — the latent "
-                                          "arrived NaN, so every attention layer in this "
-                                          "forward is downstream of it. This forward is "
-                                          "AFTERMATH, not an origin.");
-                        } else if (tr2.attn_bad_dev.defined()) {
-                            // PER-OP CENSUS, origin forwards only. The first slot
-                            // with a non-zero count is the op that produced it.
-                            static const char* kOps[10] = {
-                                "block input", "norm1", "attn1 output", "residual 1",
-                                "norm2", "attn2 output", "residual 2", "norm3",
-                                "ff (GEGLU) output", "residual 3"};
-                            if (tr2.block_op_dev.defined()) {
-                                int o[10] = {0};
-                                try {
-                                    auto c = tr2.block_op_dev.to(at::kCPU);
-                                    for (int i = 0; i < 10; ++i) o[i] = c[i].item<int>();
-                                } catch (...) {}
-                                int firstop = -1;
-                                std::string all;
-                                for (int i = 0; i < 10; ++i) {
-                                    if (o[i] > 0 && firstop < 0) firstop = i;
-                                    if (o[i] > 0) all += fmt::format(" {}={}", kOps[i], o[i]);
-                                }
-                                (void)firstop; (void)all;
-                                // ORDERED answer. The counts above are per-slot
-                                // totals across every transformer block in the
-                                // forward and cannot locate anything; this is the
-                                // earliest (block, op) pair in execution order.
-                                int fo = std::numeric_limits<int>::max();
-                                if (tr2.first_op_dev.defined()) {
-                                    try { fo = tr2.first_op_dev.item<int>(); } catch (...) {}
-                                }
-                                if (fo >= 0 && fo < 16 * 4096) {
-                                    const int blk = fo / 16, opi = fo % 16;
-                                    spdlog::error("[nan-retry] BLOCK-OP CENSUS: earliest "
-                                                  "non-finite is transformer block #{} at "
-                                                  "'{}'. {}",
-                                                  blk, kOps[opi < 10 ? opi : 0],
-                                                  opi == 0
-                                                    ? "The block was HANDED a bad input — the "
-                                                      "NaN is born outside "
-                                                      "BasicTransformerBlock::forward."
-                                                    : "That op is the arithmetic that "
-                                                      "produces it.");
-                                } else {
-                                    spdlog::error("[nan-retry] BLOCK-OP CENSUS: no intermediate "
-                                                  "inside any transformer block went "
-                                                  "non-finite.");
-                                }
-                            }
-                            int a[4] = {0,0,0,0};
-                            try {
-                                auto c = tr2.attn_bad_dev.to(at::kCPU);
-                                for (int i = 0; i < 4; ++i) a[i] = c[i].item<int>();
-                            } catch (...) {}
-                            if (tr2.attn_mag_dev.defined()) {
-                                float m[4] = {0,0,0,0};
-                                try {
-                                    auto c = tr2.attn_mag_dev.to(at::kCPU);
-                                    for (int i = 0; i < 4; ++i) {
-                                        const int bits = c[i].item<int>();
-                                        std::memcpy(&m[i], &bits, sizeof(float));
-                                    }
-                                } catch (...) {}
-                                // REPORT THE NUMBER, NOT A VERDICT.
-                                //
-                                // This line used to end with "INPUTS ARE ENORMOUS —
-                                // this is an fp16 magnitude problem and scaling is
-                                // the fix" whenever any operand exceeded 1e4, and
-                                // that sentence cost a whole debugging cycle. The
-                                // probe measures the largest FINITE |x|, which is
-                                // precisely the statistic that EXCLUDES inf -- so a
-                                // tensor already full of inf reports its biggest
-                                // surviving element, a value necessarily just under
-                                // 65504, and the verdict then reads that artifact
-                                // back as "enormous but finite inputs". Two firings
-                                // said 5.728e4 and 6.547e4: 87% and 99.9% of the
-                                // fp16 ceiling, which is what "the infs are hidden
-                                // from you" looks like, not what a magnitude problem
-                                // looks like. It is the same mistake as
-                                // scale_from_amax_kernel clamping away the inf it
-                                // existed to find.
-                                //
-                                // Cross-read it against ATTENTION SCAN's non-finite
-                                // counts on the next line, and draw the conclusion
-                                // there. A near-65504 reading here means "look at
-                                // the counts", never "scale the inputs".
-                                spdlog::error("[nan-retry] ATTENTION MAGNITUDES (largest "
-                                              "FINITE |x|, inf/NaN EXCLUDED — read with the "
-                                              "ATTENTION SCAN counts below, and note a value "
-                                              "just under the 65504 fp16 ceiling is the "
-                                              "signature of hidden infs, not of large "
-                                              "inputs): |q|={:.4g} |k|={:.4g} |v|={:.4g} "
-                                              "|out|={:.4g}",
-                                              m[0], m[1], m[2], m[3]);
-                            }
-                            spdlog::error("[nan-retry] ATTENTION SCAN: non-finite elements — "
-                                          "q={} k={} v={} SDPA-out={}. {}",
-                                          a[0], a[1], a[2], a[3],
-                                          (a[0] || a[1] || a[2])
-                                            ? "q/k/v ARRIVED bad — the attention product is "
-                                              "not the origin, the GEMMs feeding it are."
-                                            : (a[3] ? "q, k and v are all finite and the SDPA "
-                                                      "OUTPUT is not — flash attention "
-                                                      "produced this."
-                                                    : "attention is entirely clean this "
-                                                      "forward; the NaN is elsewhere."));
-                        }
-                    }
-                    spdlog::error("[nan-retry] INPUT SCAN: x={} t={} context={} "
-                                  "added_cond={} (1=has NaN, 0=clean, -1=absent)",
-                                  nan_in(x_batched), nan_in(t_batched),
-                                  nan_in(context_batch), nan_in(added_cond_batch));
-
-                    // THE ONE THAT A POST-HOC SCAN CANNOT ANSWER: did the input
-                    // memory CHANGE while the forward was reading it? Compare
-                    // the reduction taken before the forward with the same
-                    // reduction now. Equal => the inputs were stable and the
-                    // corruption is genuinely inside the network. DIFFERENT =>
-                    // an upstream producer was still writing into them, the
-                    // forward read torn data, and the retry recovered simply
-                    // because by then the write had landed.
-                    if (watch_inputs && pre_x.defined()) {
-                        const auto cmp = [](const at::Tensor& before, const at::Tensor& t) {
-                            if (!before.defined() || !t.defined() || !t.numel()) return -1;
-                            try {
-                                const double a = before.item<double>();
-                                const double b = t.to(at::kFloat).abs().sum().item<double>();
-                                if (!std::isfinite(a) || !std::isfinite(b)) return 2;
-                                return (a == b) ? 0 : 1;
-                            } catch (...) { return -1; }
-                        };
-                        const int dx = cmp(pre_x,   x_batched);
-                        const int dc = cmp(pre_ctx, context_batch);
-                        const int da = cmp(pre_add, added_cond_batch);
-                        spdlog::error("[nan-retry] INPUT MUTATION CHECK: x={} context={} "
-                                      "added_cond={} (0=unchanged, 1=CHANGED UNDER THE "
-                                      "FORWARD, 2=non-finite, -1=n/a). {}",
-                                      dx, dc, da,
-                                      (dx == 2 || dc == 2 || da == 2)
-                                        ? "ALREADY NON-FINITE AT FORWARD START — the sum "
-                                          "of a NaN-bearing tensor is NaN, so code 2 means "
-                                          "the input was bad BEFORE this forward ran. This "
-                                          "was previously reported as 'stable', which hid "
-                                          "exactly the case the check exists to find."
-                                        : (dx == 1 || dc == 1 || da == 1)
-                                          ? "TORN INPUT — an upstream producer was still "
-                                            "writing; this is a stage-handoff ordering hole."
-                                          : "inputs were stable and finite across the forward.");
-                    }
-
-                    // THE PER-LANE CACHED DEVICE SCALE. This is the direct test
-                    // for the staleness the stage epoch was added to prevent:
-                    // read the device value back and compare it against the
-                    // value we recorded writing. A mismatch means the bytes
-                    // were reissued under a live handle and the epoch guard is
-                    // not covering every path.
-                    const std::uint32_t li = fb::current_lane();
-                    int intact = 0, stale = 0, absent = 0;
-                    float bad_dev = 0.0f, bad_want = 0.0f;
-                    std::string bad_layer;
-                    for (auto& m : unet->named_modules()) {
-                        auto* l = dynamic_cast<foxburrow::nn::LinearImpl*>(m.value().get());
-                        if (l == nullptr || !l->is_fp8()) continue;
-                        switch (l->fp8_dev_scale_intact(li)) {
-                            case 1: ++intact; break;
-                            case 0:
-                                ++stale;
-                                if (bad_layer.empty()) {
-                                    bad_layer = m.key();
-                                    bad_dev   = l->fp8_dev_scale_value(li);
-                                    bad_want  = l->fp8_act_scale();
-                                }
-                                break;
-                            default: ++absent; break;
-                        }
-                    }
-                    // DID THE UNet SLOT MOVE UNDER US, AND WAS IT PINNED?
-                    //
-                    // GUARDED ON THE DEVICE ONLY. This used to also require
-                    // `unet_tok != kNoTenant`, which is the SAME expression, on
-                    // the same const operands, that sets pre_unet_valid at the
-                    // capture site -- so the "pre-state UNREAD" branch below
-                    // could never be reached, and worse, the one case this whole
-                    // probe exists to catch (token kNoTenant at the forward, i.e.
-                    // nothing pinned) printed NO UNet SLOT LINE AT ALL. Silence
-                    // read as "not applicable" when it meant "the thing you are
-                    // looking for". Report on device alone and let the
-                    // pre_unet_valid branch say what it knows.
-                    if (device.index() >= 0) {
-                        auto& res = foxburrow::residency_of(device.index());
-                        const auto now_gen = res.tenant_generation(unet_tok);
-                        const bool now_pin = res.is_pinned(unet_tok);
-                        // VALIDITY IS ITS OWN FLAG. `pre_unet_gen != 0` was the
-                        // old test, and generation 0 is a real generation, so
-                        // the first refill of a slot -- 0 -> 1 -- reported as
-                        // "same generation".
-                        const bool moved = pre_unet_valid && now_gen != pre_unet_gen;
-                        if (!pre_unet_valid) {
-                            spdlog::error("[nan-retry] UNet SLOT: pre-state UNREAD "
-                                          "(token was kNoTenant at the forward); now "
-                                          "generation {}, pinned {}. Cannot say whether "
-                                          "the slot moved.",
-                                          now_gen, now_pin ? "yes" : "NO");
-                        } else {
-                            spdlog::error("[nan-retry] UNet SLOT: generation {} -> {}, pinned "
-                                          "{} -> {}. {}",
-                                          pre_unet_gen, now_gen,
-                                          pre_unet_pinned ? "yes" : "NO",
-                                          now_pin ? "yes" : "NO",
-                                          moved
-                                            ? "REFILLED UNDER THE FORWARD — the weights that "
-                                              "were scanned 'clean' may be another model's."
-                                            : (pre_unet_pinned
-                                                 ? "same generation, and it was pinned."
-                                                 : "same generation, but the slot was NOT "
-                                                   "PINNED during the forward — nothing was "
-                                                   "stopping a peer refilling it."));
-                        }
-                    }
-
-                    // EVERY LANE'S GEMM IDENTITY, side by side. A shared stream
-                    // or a shared cuBLASLt handle between two live lanes means
-                    // a shared workspace, which is one GEMM writing scratch
-                    // another is reading.
-                    {
-                        const int dv = device.index();
-                        std::string rows;
-                        int collisions = 0;
-                        if (dv >= 0 && dv < kMaxDevs) {
-                            for (std::uint32_t a = 0; a < fb::kMaxLanes; ++a) {
-                                const auto& L = g_lane_gemm_state[dv][a];
-                                if (!L.live) continue;
-                                rows += fmt::format(" lane{}[stream={} lt={} ws={}]",
-                                                    a, L.stream, L.lt, L.ws);
-                                for (std::uint32_t b = a + 1; b < fb::kMaxLanes; ++b) {
-                                    const auto& M = g_lane_gemm_state[dv][b];
-                                    if (!M.live) continue;
-                                    if ((L.stream && L.stream == M.stream)
-                                        || (L.lt && L.lt == M.lt)
-                                        || (L.ws && L.ws == M.ws)) {
-                                        ++collisions;
-                                        spdlog::error("[nan-retry] GEMM STATE COLLISION: "
-                                                      "lane{} and lane{} share{}{}{}",
-                                                      a, b,
-                                                      L.stream == M.stream ? " STREAM" : "",
-                                                      L.lt     == M.lt     ? " LT-HANDLE" : "",
-                                                      L.ws     == M.ws     ? " WORKSPACE" : "");
-                                    }
-                                }
-                            }
-                        }
-                        spdlog::error("[nan-retry] GEMM STATE dev={}:{} — {}",
-                                      dv, rows.empty() ? " (none recorded)" : rows,
-                                      collisions ? "COLLISION ABOVE — shared cuBLASLt "
-                                                   "scratch between live lanes."
-                                                 : "all live lanes distinct.");
-                    }
-
-                    spdlog::error("[nan-retry] DEVICE SCALE SCAN lane={}: {} intact, "
-                                  "{} STALE, {} not cached.{} {}",
-                                  li, intact, stale, absent,
-                                  bad_layer.empty()
-                                      ? std::string()
-                                      : fmt::format(" first='{}' device={} host={}",
-                                                    bad_layer, bad_dev, bad_want),
-                                  stale ? "STALE DEVICE SCALE — the cached scalar "
-                                          "was reissued under a live handle."
-                                        : "this covers the FROZEN per-lane cache "
-                                          "only; on the calibrating path the scale "
-                                          "comes from quantize_dynamic's ring — see "
-                                          "GEMM SCALE SCAN.");
-                }
-                // THE SCALES AS THE GEMM ACTUALLY SAW THEM.
-                //
-                // The line above inspects x_scale_dev_lane_, the FROZEN path's
-                // cache. Every failure has reported "630 still CALIBRATING",
-                // i.e. the path that does NOT use it — so "scales intact" has
-                // been answering a question nobody asked, while reading as though
-                // it cleared the scales generally. These two counters are taken
-                // at the GEMM itself, on whichever scale it really used.
-                {
-                    auto& tr3 = foxburrow::fp8::nan_trace();
-                    if (tr3.scale_bad_dev.defined()) {
-                        int xs = -1, ws = -1;
-                        try {
-                            auto c = tr3.scale_bad_dev.to(at::kCPU);
-                            xs = c[0].item<int>();
-                            ws = c[1].item<int>();
-                        } catch (...) {}
-                        spdlog::error("[nan-retry] GEMM SCALE SCAN: non-finite "
-                                      "x_scale={} weight_scale={} across every promoted "
-                                      "GEMM this forward. {}",
-                                      xs, ws,
-                                      (xs > 0 || ws > 0)
-                                        ? "A SCALE WENT NON-FINITE — the GEMM was handed "
-                                          "a bad multiplier, which is why clean input and "
-                                          "clean weights still produced NaN."
-                                        : "both scales finite everywhere — the corruption "
-                                          "is not the scale operand.");
-                    }
-                }
-                if (again.defined()) model_out = again;
-                if (!still) break;
-            }
-        }
-        // COUNT THE FORWARD. This was never incremented -- declared at the top
-        // of the sampler and read in six places, none of which advanced it.
-        // Everything gated on it was therefore wrong in the same direction:
-        //
-        //   watch_inputs == (nanp_forwards == 0)  was ALWAYS true, so the input
-        //       snapshot ran three reductions on EVERY forward instead of the
-        //       first of a segment, which is what its comment and its commit
-        //       message both claim. Real per-forward allocation and kernel
-        //       overhead, and a confound in every timing this branch measured.
-        //   the `== 0` latch overwrote nanp_ctx / nanp_first / nanp_absmax_first
-        //       on every forward instead of capturing the first.
-        //   the `== 9` mid-run sample could never fire at all.
-        //
-        // Found by audit, not by reading my own comment back.
-        ++nanp_forwards;
+        auto model_out = unet->forward(x_batched, t_batched, context_batch,
+                                       added_cond_batch, &deepcache);
         auto chunks = model_out.chunk(2, /*dim=*/0);
         auto out_uncond = chunks[0];
         auto out_cond   = chunks[1];
@@ -2827,19 +1579,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         auto out = out_cfg.to(x_in.dtype());
         return apply_inpaint_blend(calc_denoised(out), sigma);
     };
-
-    // Diagnostics: initial noise + context stats. Skipped in resume mode
-    // since x is intentionally empty there (no base sample to seed).
-    if (!resume_mode) {
-        auto x_f = x.to(torch::kFloat32);
-        spdlog::info("init x: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
-                     x_f.mean().item<float>(), x_f.std().item<float>(),
-                     x_f.min().item<float>(), x_f.max().item<float>());
-        auto ctx_f = context_batch.to(torch::kFloat32);
-        spdlog::info("context: shape {}x{}x{} mean={:.4f} std={:.4f}",
-                     ctx_f.size(0), ctx_f.size(1), ctx_f.size(2),
-                     ctx_f.mean().item<float>(), ctx_f.std().item<float>());
-    }
 
     // Regional state for attention mode only. Latent mode doesn't touch
     // the cross-attention hook — it composites at the denoise-output level
@@ -2891,133 +1630,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                          /*generator=*/&gen,
                          /*eta=*/1.0, /*s_noise=*/1.0);
     }
-    // In resume mode x_final stays empty; the hires-fix block populates img01
-    // directly from resume_base_image and never reads x_final.
-
-    if (!resume_mode) {
-        auto xf = x_final.to(torch::kFloat32);
-        const float xf_mean = xf.mean().item<float>();
-        spdlog::info("x_final: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
-                     xf_mean, xf.std().item<float>(),
-                     xf.min().item<float>(), xf.max().item<float>());
-        if (std::isnan(xf_mean)) {
-            const auto say = [](const at::Tensor& t) -> const char* {
-                if (!t.defined()) return "n/a";
-                try { return t.item<bool>() ? "NaN" : "clean"; } catch (...) { return "?"; }
-            };
-            spdlog::error("[nan-provenance] sampler produced NaN after {} forwards — "
-                          "conditioning={} first-forward={} last-forward={}. "
-                          "conditioning NaN => text encoder side; first-forward NaN "
-                          "=> the UNet was already bad when sampling began; "
-                          "clean-first + NaN-last => it went wrong MID-RUN.",
-                          nanp_forwards, say(nanp_ctx), say(nanp_first), say(nanp_last));
-            const auto mag = [](const at::Tensor& t) -> double {
-                if (!t.defined()) return -1.0;
-                try { return t.item<double>(); } catch (...) { return -2.0; }
-            };
-            // ARE THE WEIGHTS THEMSELVES NaN?
-            //
-            // This is the question that separates the last two candidates. If a
-            // parameter or buffer of the UNet reads NaN after the sample, the
-            // weights were overwritten while it ran -- and the generation
-            // detector in TenancyPins cannot see that for a BAND-BACKED tenant,
-            // because tenant_generation() is 0 there and its check is guarded on
-            // `before != 0 && now != 0`. With eight checkpoints against a
-            // 12800 MiB weights band most UNets are band-backed, so that
-            // detector is blind to exactly the common case.
-            //
-            // Clean weights instead point at the activation/scratch memory,
-            // which is a different owner and a different fix.
-            {
-                // BUFFERS TOO — and they are the ones that matter.
-                //
-                // A promoted Linear EMPTIES its `weight` parameter and holds the
-                // real data in registered BUFFERS: weight_fp8 and weight_scale.
-                // Scanning named_parameters alone therefore checked the conv and
-                // bias tensors and never looked at a single fp8 weight or scale,
-                // which is precisely the set under suspicion. A huge
-                // weight_scale is also a direct route to an fp16 overflow in the
-                // reconstructed GEMM output.
-                int scanned = 0, bad = 0;
-                double worst_scale = 0.0;
-                std::string first_bad;
-                for (auto& kv : unet->named_buffers(/*recurse=*/true)) {
-                    if (scanned >= 96) break;
-                    const auto& t = kv.value();
-                    if (!t.defined() || t.numel() == 0) continue;
-                    if (!at::isFloatingType(t.scalar_type())) continue;
-                    ++scanned;
-                    auto f32 = t.to(torch::kFloat32);
-                    if (f32.isnan().any().item<bool>() || f32.isinf().any().item<bool>()) {
-                        ++bad;
-                        if (first_bad.empty()) first_bad = kv.key();
-                    }
-                    if (kv.key().size() >= 12 &&
-                        kv.key().compare(kv.key().size() - 12, 12, "weight_scale") == 0)
-                        worst_scale = std::max(worst_scale,
-                                               f32.abs().max().item<double>());
-                }
-                spdlog::error("[nan-provenance] UNet BUFFERS: {}/{} non-finite{}; "
-                              "largest weight_scale={:.4g}",
-                              bad, scanned,
-                              first_bad.empty() ? std::string()
-                                                : (" (first: " + first_bad + ")"),
-                              worst_scale);
-                scanned = 0; bad = 0; first_bad.clear();
-                for (auto& kv : unet->named_parameters(/*recurse=*/true)) {
-                    if (scanned >= 64) break;
-                    const auto& t = kv.value();
-                    if (!t.defined() || t.numel() == 0) continue;
-                    if (!at::isFloatingType(t.scalar_type())) continue;
-                    // fp8 has no isnan kernel; compare through fp32.
-                    ++scanned;
-                    if (t.to(torch::kFloat32).isnan().any().item<bool>()) {
-                        ++bad;
-                        if (first_bad.empty()) first_bad = kv.key();
-                    }
-                }
-                spdlog::error("[nan-provenance] UNet weights: {}/{} sampled tensors "
-                              "contain NaN{}. NaN weights => overwritten mid-sample; "
-                              "clean weights => the activation/scratch side.",
-                              bad, scanned,
-                              first_bad.empty() ? std::string()
-                                                : (" (first: " + first_bad + ")"));
-            }
-            {
-                std::string traj;
-                for (std::size_t i = 0; i < nanp_traj.size(); ++i) {
-                    double v = -1.0;
-                    try { v = nanp_traj[i].item<double>(); } catch (...) {}
-                    char buf[32];
-                    std::snprintf(buf, sizeof buf, "%s%.3g",
-                                  i ? "," : "", v);
-                    traj += buf;
-                }
-                spdlog::error("[nan-provenance] |out|max per step: {}", traj);
-            }
-            {
-                std::string traj;
-                for (std::size_t i = 0; i < nanp_traj_in.size(); ++i) {
-                    double v = -1.0;
-                    try { v = nanp_traj_in[i].item<double>(); } catch (...) {}
-                    char buf[48];
-                    std::snprintf(buf, sizeof buf, "%s%.3g@s%.3g",
-                                  i ? "," : "", v,
-                                  i < nanp_sigmas.size() ? nanp_sigmas[i] : -1.0);
-                    traj += buf;
-                }
-                spdlog::error("[nan-provenance] |x_in|max@sigma per step: {} — "
-                              "a NaN here BEFORE the NaN in |out| means the "
-                              "scheduler update wrote it, not the UNet.", traj);
-            }
-            spdlog::error("[nan-provenance] |out|max first={:.4g} mid(step10)={:.4g} "
-                          "last={:.4g} — a growing sequence is numeric DIVERGENCE; "
-                          "normal then NaN is a weight OVERWRITE mid-sample.",
-                          mag(nanp_absmax_first), mag(nanp_absmax_mid),
-                          mag(nanp_absmax_last));
-        }
-    }
-
     // ---------- Optional hires-fix pass (latent or ESRGAN upscale + img2img refine) ----------
     int out_width  = req.width;
     int out_height = req.height;
@@ -3060,264 +1672,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             spdlog::info("sdxl hires-resume: using upstream x_hr "
                          "[{},{},{},{}] from CPU",
                          x_hr.size(0), x_hr.size(1), x_hr.size(2), x_hr.size(3));
-        } else if (use_esrgan) {
-            // Pixel path: VAE decode → ESRGAN upscale → resize → VAE encode.
-            //
-            // Decide WHERE each stage runs BEFORE deciding what to evict.
-            // Historically we computed worst_stage as if ESRGAN+encode ran
-            // locally, then evicted UNet when that exceeded the budget —
-            // costing a ~5 s UNet reload after the aux path completed,
-            // even though the aux ran on a different card and never
-            // touched local VRAM. Now: probe the upscaler placer up
-            // front. If the placer would pick an aux device, exclude
-            // those stages from the worst-case local budget.
-            constexpr std::size_t kEsrganPredictedBytes = 1500ULL * 1024 * 1024;
-            std::optional<torch::Device> aux_dev;
-            // In 3-stage resume mode the prior `hires_pre` stage already
-            // ran ESRGAN — don't probe the aux finder here, that would
-            // trigger a wasted placement decision (with potential eviction
-            // side effects) for work we're not doing.
-            if (!resume_image_pre_upscaled) {
-                if (upscaler_aux_finder_) {
-                    aux_dev = upscaler_aux_finder_(req.hires_upscaler, kEsrganPredictedBytes);
-                } else if (aux_finder_) {
-                    aux_dev = aux_finder_(req.hires_upscaler);
-                }
-            }
-            const bool esrgan_will_go_aux = aux_dev.has_value() && *aux_dev != device;
-
-            // Cross-GPU placement estimates via the one cost authority's VAE
-            // formula (no 1400 MiB guess). Full-frame decode at the base res;
-            // encode at the budget tile.
-            const std::size_t base_decode_act =
-                cost_formulas::sdxl_vae_decode_activation_bytes(
-                    req.height / 8, req.width / 8, /*tile=*/0, /*batch=*/1, c10::kHalf);
-            const int enc_tile_for_budget =
-                (hr_width > 1024 || hr_height > 1024) ? 512 : std::max(hr_width, hr_height);
-            const std::size_t enc_act_per_tile =
-                cost_formulas::sdxl_vae_decode_activation_bytes(
-                    enc_tile_for_budget / 8, enc_tile_for_budget / 8,
-                    /*tile=*/0, /*batch=*/1, c10::kHalf);
-            // Smallest ESRGAN tile we'd ever try: 128 (+ 20 pad) at batch=1.
-            const std::size_t esrgan_min_act = estimate_rrdbnet_peak_bytes(
-                /*tile_in=*/148, /*batch=*/1, /*scale=*/2);
-            // Resume mode: no local base VAE decode happens (the prior stage
-            // already produced the RGB image), so base_decode_act doesn't
-            // count toward the keep-UNet budget. When ESRGAN goes aux, VAE
-            // encode follows it there too — both stages skip local VRAM.
-            //   normal + esrgan_aux       → base_decode_act
-            //   normal + local            → max(base_decode_act, enc_per_tile, esrgan_min)
-            //   resume + esrgan_aux       → 0 (nothing local)
-            //   resume + local            → max(enc_per_tile, esrgan_min)
-            //   pre_upscaled (resume)     → enc_per_tile (encode runs local,
-            //                                no esrgan)
-            const std::size_t worst_stage = [&]() -> std::size_t {
-                if (resume_mode && resume_image_pre_upscaled) {
-                    return enc_act_per_tile;
-                }
-                if (resume_mode) {
-                    return esrgan_will_go_aux
-                        ? 0
-                        : std::max(enc_act_per_tile, esrgan_min_act);
-                }
-                return esrgan_will_go_aux
-                    ? base_decode_act
-                    : std::max({base_decode_act, enc_act_per_tile, esrgan_min_act});
-            }();
-
-            const std::size_t budget_if_kept =
-                mgr.available_for_activations({ComponentKind::UNet, ComponentKind::VAE});
-            const bool can_keep_unet = worst_stage <= budget_if_kept;
-            if (can_keep_unet) {
-                spdlog::info("hires-fix: keeping UNet+VAE resident "
-                             "(worst stage {:.1f} MiB ≤ budget {:.1f} MiB, esrgan_aux={})",
-                             worst_stage / (1024.0 * 1024.0),
-                             budget_if_kept / (1024.0 * 1024.0),
-                             esrgan_will_go_aux);
-            } else {
-                spdlog::info("hires-fix: budget tight ({:.1f} MiB needed > {:.1f} MiB free w/ UNet kept, "
-                             "esrgan_aux={}) — evicting UNet for decode→upscale→encode",
-                             worst_stage / (1024.0 * 1024.0),
-                             budget_if_kept / (1024.0 * 1024.0),
-                             esrgan_will_go_aux);
-                // Drop THIS function's own stage hold first (round-6 audit):
-                // when it pins the UNet row (the monolithic generate path),
-                // the unload below is DECLINED by residency (pins > 0) while
-                // unload_unet still zeroes tok_unet_ — a 5 GiB copy resident
-                // and untracked on exactly the tight card this branch exists
-                // for. release() synchronises this lane's stream before
-                // unpinning, so in-flight denoise reads are safe; the LoRA
-                // pin/shadow reservation it drops are re-taken by the next
-                // ensure_vram_for_stage.
-                vram_hold = TenancyPins{};
-                mgr.unload_unet();
-            }
-
-            // 1) Get the base-resolution image. Three paths:
-            //   • Normal mode: VAE-decode x_final (the base latent).
-            //   • resume_mode + !pre_upscaled (2-stage graph): wrap the
-            //     provided base-resolution image into a tensor.
-            //   • resume_mode + pre_upscaled (3-stage graph): wrap the
-            //     image (already at hires res) into a tensor; the ESRGAN
-            //     and bicubic-to-target steps below will be skipped.
-            const std::set<ComponentKind> keep_decode = can_keep_unet
-                ? std::set<ComponentKind>{ComponentKind::UNet, ComponentKind::VAE}
-                : std::set<ComponentKind>{ComponentKind::VAE};
-            torch::Tensor img01;
-            if (resume_mode) {
-                const int64_t H_in = resume_base_image->height;
-                const int64_t W_in = resume_base_image->width;
-                const int64_t expected_h = resume_image_pre_upscaled
-                    ? hr_height : req.height;
-                const int64_t expected_w = resume_image_pre_upscaled
-                    ? hr_width  : req.width;
-                if (H_in != expected_h || W_in != expected_w) {
-                    throw std::invalid_argument(
-                        std::string("resume image dimensions ")
-                        + std::to_string(W_in) + "x" + std::to_string(H_in)
-                        + " do not match expected "
-                        + std::to_string(expected_w) + "x"
-                        + std::to_string(expected_h)
-                        + (resume_image_pre_upscaled ? " (hires)" : " (base)"));
-                }
-                auto cpu_u8 = torch::from_blob(
-                    const_cast<uint8_t*>(resume_base_image->rgb.data()),
-                    {H_in, W_in, 3},
-                    torch::TensorOptions().dtype(torch::kUInt8)).clone();
-                img01 = cpu_u8.to(device, dtype)
-                              .permute({2, 0, 1})
-                              .unsqueeze(0)
-                              .div(255.0f)
-                              .clamp(0.0f, 1.0f);
-            } else {
-                // Decode output resolution = latent extent × 8 (the VAE's
-                // spatial upscale), always in scope here and exactly the
-                // geometry that sizes the decode's peak — a 1024² and a 2048²
-                // decode differ ~4× in working set, so the shadow must bucket
-                // on it.
-                const std::size_t dec_px =
-                    x_final.dim() >= 4
-                        ? static_cast<std::size_t>(x_final.size(-1) * 8) *
-                              static_cast<std::size_t>(x_final.size(-2) * 8)
-                        : 0;
-                vram_hold = mgr.ensure_vram_for_stage(base_decode_act,
-                                                      keep_decode, dec_px);
-                auto vae_dec = mgr.get_vae();
-                auto z_for_dec = x_final.to(torch::kFloat32) / kSDXLScalingFactor;
-                auto img = vae_dec->decode(z_for_dec);  // [1,3,H,W] in [-1,1]
-                // Convert to [0,1] for ESRGAN.
-                img01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
-                // Drop the decoded latent so we don't carry it through ESRGAN.
-                x_final = torch::Tensor();
-            }
-
-            // 2) ESRGAN upscale + bicubic-to-target. In 3-stage resume mode
-            //    (resume_image_pre_upscaled=true), a prior `hires_pre` stage
-            //    already produced the image at the hires target — we skip
-            //    both steps and pass img01 straight to the VAE encode.
-            torch::Tensor up;
-            torch::Device esrgan_dev = device;
-            bool          esrgan_was_remote = false;
-            if (resume_image_pre_upscaled) {
-                up = std::move(img01);
-                img01 = torch::Tensor();
-                // up is on `device` already (resume_mode img01 ran .to(device)).
-            } else {
-                //    aux_dev was already resolved above (BEFORE the keep-UNet
-                //    eviction decision) so we pass the same answer in — calling
-                //    the placer a second time would risk a different device if
-                //    VRAM shifted between calls.
-                auto esrgan = sdxl_esrgan_upscale(
-                    mgr, img01, req.hires_upscaler,
-                    req.upscale_tile_batch, aux_dev, keep_decode);
-                up = std::move(esrgan.img_upscaled);
-                esrgan_dev = esrgan.device;
-                esrgan_was_remote = esrgan.ran_remote;
-                img01 = torch::Tensor();   // free original-res image
-
-                //    RRDBNet output is 2× or 4× the input — independent of
-                //    req.hires_upscale. A1111 convention: bicubic to the
-                //    requested target.
-                up = sdxl_bicubic_to_target(up, hr_height, hr_width);
-            }
-
-            // 4) Encode → latent mean → scale. Tile at large resolutions —
-            //    a single-shot encode of a 2048² image needs >5 GiB of fp32
-            //    activations. tile_size/overlap are in LATENT units (the same
-            //    contract as tiled_vae_decode): 64 latent == 512 px tiles,
-            //    matching the decoder tile size for seam-free reconstruction.
-            //    Encode runs wherever ESRGAN landed (coordinated placement
-            //    keeps the big image off PCIe; only the latent crosses back).
-            const int enc_tile = (hr_width > 1024 || hr_height > 1024) ? 64 : 0;  // latent (== 512 px tile)
-            const int enc_overlap = 8;   // latent (== 64 px)
-            const int enc_tile_batch =
-                req.vae_enc_tile_batch > 0 ? req.vae_enc_tile_batch
-                                           : std::max(1, req.vae_tile_batch);
-            const torch::Device encode_dev = esrgan_was_remote ? esrgan_dev : device;
-            spdlog::info("hires-fix VAE.encode: image [{}x{}], tile={}, overlap={}, "
-                         "tile_batch={}, on {} (esrgan_was_remote={})",
-                         hr_width, hr_height, enc_tile, enc_overlap, enc_tile_batch,
-                         encode_dev.str(), esrgan_was_remote);
-
-            auto z_scaled = sdxl_vae_encode_to_latent(
-                mgr, up.to(device), dtype, enc_overlap, keep_decode);
-            up = torch::Tensor();   // free pre-encode image
-
-            // Transfer latent back to local device for hires denoise (UNet
-            // lives there). Latent is tiny (~few hundred KiB at hires).
-            if (encode_dev != device) {
-                auto t_back = std::chrono::steady_clock::now();
-                // BLOCKING copy. The non_blocking form + destination-stream
-                // sync assumed the D2D rides the destination's stream; ATen
-                // issues it on the SOURCE's current stream, so that sync
-                // ordered nothing and every later use of this latent -- the
-                // stats .item() below, and the .cpu() park at the phase-split
-                // exit -- raced the copy. A blocking to() synchronizes the
-                // stream the copy actually used before returning. Through
-                // PINNED HOST (round-6): the latent is arena-backed and the
-                // fleet has no peer access, so a direct D2D fails — same
-                // hop as the aux decode/upscale paths.
-                z_scaled = hop_via_pinned_host(z_scaled, device);
-                const auto ms_back = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - t_back).count();
-                spdlog::info("hires-fix VAE.encode: latent xfer {} → {} in {:.1f} ms ({:.1f} KiB)",
-                             encode_dev.str(), device.str(), ms_back,
-                             (z_scaled.numel() * z_scaled.element_size()) / 1024.0);
-            }
-            x_hr = z_scaled;
-            spdlog::info("hires-fix ESRGAN→VAE.encode: latent [{},{},{},{}] mean={:.4f} std={:.4f}",
-                         x_hr.size(0), x_hr.size(1), x_hr.size(2), x_hr.size(3),
-                         x_hr.to(torch::kFloat32).mean().item<float>(),
-                         x_hr.to(torch::kFloat32).std().item<float>());
         } else {
-            // Latent bilinear upscale. x_final is [1, 4, H, W] in inference dtype.
-            x_hr = torch::nn::functional::interpolate(
-                x_final,
-                torch::nn::functional::InterpolateFuncOptions()
-                    .size(std::vector<int64_t>{H_lat_hr, W_lat_hr})
-                    .mode(torch::kBilinear)
-                    .align_corners(false));
-        }
-
-        // Phase-split exit: SdxlVaeEncodeHiresStage wants x_hr in CPU
-        // memory to hand off (via StageBus) to SdxlDenoiseStage,
-        // potentially on a different GPU. Bail HERE before noise-add.
-        if (split_out && split_out->skip_after_hires_encode) {
-            split_out->x_hr_pre_noise = x_hr.detach().cpu();
-            split_out->width  = hr_width;
-            split_out->height = hr_height;
-            // Release before returning. `need_base_unet` above means this phase
-            // normally never loaded one — but the ESRGAN branch's own
-            // keep-the-UNet budgeting can still have caused a load, and an early
-            // return that leaves the manager holding the handle makes every later
-            // eviction on this card DECLINE. Cheap and idempotent when nothing
-            // is held.
-            unet_access = LoraScope{};
-            mgr.release_unet_handle();
-            GeneratedImage stub;
-            stub.width  = hr_width;
-            stub.height = hr_height;
-            return stub;
+            throw std::logic_error("hires denoise requires an upstream latent stage");
         }
 
         // 2) Build the hires schedule and slice off the high-sigma front for
@@ -3445,64 +1801,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                          H_lat_hr, W_lat_hr);
         }
 
-        // 5) Ensure activation budget at the new resolution, and free the VAE
-        //    (we just used it for the encode and won't need it again until the
-        //    final decode after this block). Then reload UNet — the ESRGAN
-        //    branch evicted it for the encode.
-        {
-            mgr.unload_vae();
-            vram_hold = mgr.ensure_vram_for_stage(
-                sdxl_unet_activation_reservation(mgr, hr_width, hr_height,
-                                                 /*batch=*/1, /*hires=*/true),
-                {ComponentKind::UNet},
-                static_cast<std::size_t>(hr_width) * hr_height);
-            (void)mgr.get_unet();   // rebind the lambda's UNet reference
-            // Same cold-load gap as the base denoise: ensure_vram_for_stage
-            // pinned what was resident BEFORE this load, so pin the UNet now
-            // that it exists or the hires sample runs on evictable weights.
-            // Landed-check, same as the base denoise — this site is exposed to
-            // the identical hazard its own comment above describes.
-            if (const auto tu = mgr.token_unet(); tu != kNoTenant) {
-                vram_hold.adopt(mgr.device().index(), tu);
-                if (!vram_hold.holds(tu))
-                    spdlog::error("[unet-pin] {} '{}': hires adopt(token {}) DID NOT "
-                                  "LAND — the hires sample runs on an EVICTABLE UNet "
-                                  "slot.",
-                                  mgr.device().str(), mgr.label(),
-                                  static_cast<unsigned long long>(tu));
-            } else {
-                spdlog::error("[unet-pin] {} '{}': token_unet() is kNoTenant after the "
-                              "hires get_unet() — nothing pinned for the hires sample.",
-                              mgr.device().str(), mgr.label());
-            }
-            // RE-TAKE the guard. The ESRGAN branch evicted the UNet, so this
-            // get_unet() may have materialised a DIFFERENT DeviceCopy with its own
-            // mutex and its own applied-sig — the scope taken before the denoise
-            // guards the old copy and says nothing about this one. Release it
-            // first: re-assigning a held scope onto the same mutex would be a
-            // self-deadlock when the copy did NOT change.
-            unet_access = LoraScope{};
-            unet_access = mgr.access_unet(unet_at_output_sig);
-            // Re-apply LoRAs onto the reloaded UNet (the unload/reload cycle lost the prior in-place patch).
-            // SKIP when GPU-resident baking: the get_unet() above already reloaded the CLEAN UNet and
-            // re-merged the stack W+=Δ in place, so applying them again at-output would double them.
-            if (unet_access.needs_apply()) {
-                foxburrow::clear_loras(*unet);  // no stacking onto a reused UNet
-                const std::size_t before = allocated_bytes_on(device);
-                if (!unet_at_output_sig.empty()) {
-                    for (const auto& [lfile, lscale] : req.resolved_loras) {
-                        if (!lfile) continue;
-                        apply_lora(*unet, WeightSource(*lfile), "lora_unet_", lscale);
-                    }
-                }
-                const std::size_t after = allocated_bytes_on(device);
-                mgr.register_lora_residency(SDXLPipeline::LoraSlot::Unet,
-                                            after > before ? after - before : 0,
-                                            &vram_hold);
-                unet_access.mark_applied();
-            }
-        }
-
         // Reset DeepCache for the hires pass: the latent resolution AND the
         // step indices both change, so the previously cached deep feature is
         // no longer compatible. Apply the hires-specific cache interval if
@@ -3563,11 +1861,14 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         out_width  = hr_width;
         out_height = hr_height;
 
-        auto xf = x_final.to(torch::kFloat32);
-        spdlog::info("hires-fix x_final: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
-                     xf.mean().item<float>(), xf.std().item<float>(),
-                     xf.min().item<float>(), xf.max().item<float>());
+
     }
+
+    auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
+        x_final.options().dtype(torch::kInt32));
+    fp8::nan_flag_first(x_final, 0, first_bad);
+    if (first_bad.item<int>() != std::numeric_limits<int>::max())
+        throw std::runtime_error("SDXL denoise produced nonfinite latent");
 
     // Denoise is done with the UNet -- drop this manager's handle before the
     // decode reserves. The module stays resident (the next denoise on this
@@ -3577,83 +1878,13 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // protects a component mid-forward, not a strong member between stages.
     mgr.release_unet_handle();
 
-    // ---------- Stage 3: VAE decode (tiled) ----------
-    // Decoupled into sdxl_vae_decode_to_image (see sdxl_helpers.cpp) so
-    // the stage-DAG builder can compose it independently of the rest
-    // of the pipeline. Behavior is byte-identical to the prior inline
-    // version: aux finder, OOM recovery, peak metering, cross-GPU
-    // image transfer back to mgr.device().
-
-    // Phase-split exit: when the caller wants to ship x_final cross-GPU
-    // and run the VAE decode on a different card (SdxlVaeDecodeFinalStage),
-    // bail out HERE with the post-denoise latent + dims. Caller invokes
-    // sdxl_vae_decode_to_image itself on its own SDXLPipeline.
-    if (split_out && split_out->skip_decode) {
-        split_out->x_final = x_final.detach().cpu();
-        split_out->width   = out_width;
-        split_out->height  = out_height;
-        GeneratedImage stub;
-        stub.width  = out_width;
-        stub.height = out_height;
-        return stub;
-    }
-
-    auto img = sdxl_vae_decode_to_image(
-        mgr, x_final, req.vae_tile_overlap);
-
-    // [-1, 1] → [0, 1]
-    auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);                 // [1, 3, H, W]
-
-    // Inpaint paste-back (Forge apply_overlay, processing.py:78-91): composite the
-    // generated result over the ORIGINAL through the feathered pixel mask so the
-    // unmasked region is byte-exact original; for full-res, uncrop the generated
-    // patch back into the (output-scaled) crop box first. SKIPPED when hires is
-    // active: there the whole-frame latent composite + hires refine already give
-    // masked=inpaint + unmasked=original-content-enhanced, and pasting the raw
-    // (bilinear-upscaled) original back would un-enhance the unmasked region.
-    if (inpaint_active && inpaint_overlay_img.defined()
-                       && inpaint_overlay_mask.defined()
-                       && req.hires_upscale <= 1.001f) {
-        namespace F = torch::nn::functional;
-        const int64_t Hout = img_01.size(2), Wout = img_01.size(3);
-        auto to_out = [&](const torch::Tensor& t) {
-            if (t.size(2) == Hout && t.size(3) == Wout) return t;
-            return F::interpolate(t, F::InterpolateFuncOptions()
-                .size(std::vector<int64_t>{Hout, Wout})
-                .mode(torch::kBilinear).align_corners(false));
-        };
-        auto orig_o = to_out(inpaint_overlay_img).to(img_01.dtype());
-        auto mask_o = to_out(inpaint_overlay_mask).clamp(0.0f, 1.0f).to(img_01.dtype());
-        torch::Tensor decoded_full;
-        if (inpaint_full_res_active) {
-            const double sx = double(Wout) / double(req.width);
-            const double sy = double(Hout) / double(req.height);
-            int ox1 = std::clamp((int)(inpaint_cx1 * sx), 0, (int)Wout - 1);
-            int oy1 = std::clamp((int)(inpaint_cy1 * sy), 0, (int)Hout - 1);
-            int ox2 = std::clamp((int)(inpaint_cx2 * sx), ox1 + 1, (int)Wout);
-            int oy2 = std::clamp((int)(inpaint_cy2 * sy), oy1 + 1, (int)Hout);
-            auto patch = F::interpolate(img_01, F::InterpolateFuncOptions()
-                .size(std::vector<int64_t>{oy2 - oy1, ox2 - ox1})
-                .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f).to(img_01.dtype());
-            decoded_full = orig_o.clone();
-            decoded_full.slice(2, oy1, oy2).slice(3, ox1, ox2).copy_(patch);
-        } else {
-            decoded_full = to_out(img_01).to(img_01.dtype());
-        }
-        img_01 = (orig_o * (1.0 - mask_o) + decoded_full * mask_o).clamp(0.0f, 1.0f);
-    }
-
-    // [0, 1] → uint8 RGB row-major
-    auto img_u8 = (img_01 * 255.0f).round().to(torch::kUInt8).cpu();
-    auto img_chw = img_u8.squeeze(0).contiguous();                          // [3, H, W]
-    auto img_hwc = img_chw.permute({1, 2, 0}).contiguous();                 // [H, W, 3]
-
-    GeneratedImage out;
-    out.width  = out_width;
-    out.height = out_height;
-    out.rgb.assign(img_hwc.data_ptr<uint8_t>(),
-                   img_hwc.data_ptr<uint8_t>() + (out_width * out_height * 3));
-    return out;
+    split_out->x_final = x_final.detach();
+    split_out->width = out_width;
+    split_out->height = out_height;
+    GeneratedImage result;
+    result.width = out_width;
+    result.height = out_height;
+    return result;
 }
 
 }  // anonymous namespace
@@ -3697,9 +1928,19 @@ void SDXLPipeline::apply_vae_dtype(const GenerateParams& req) {
     (*this).set_vae_dtype_override(dt);
 }
 
+torch::Tensor SDXLPipeline::initial_vae_encode_only(const GenerateParams& req) {
+    HandleScope handles{this};
+    apply_vae_dtype(req);
+    if (!req.prepared_inpaint || !req.prepared_inpaint->encode_image.defined())
+        throw std::logic_error("initial VAE stage has no prepared input pixels");
+    const auto image = req.prepared_inpaint->encode_image.to(device(), inference_dtype());
+    return sdxl_vae_encode_to_latent(*this, image, inference_dtype(), req.vae_tile_overlap,
+        {ComponentKind::VAE});
+}
+
 SDXLPipeline::PreDecodeResult
 SDXLPipeline::generate_base_no_decode(const GenerateParams& req,
-                                      const EncodedPrompts* pre) {
+                                      const EncodedPrompts* pre, const torch::Tensor& initial_latent) {
     apply_vae_dtype(req);
     GenerateParams patched = req;
     const bool is_hires_job = req.hires_upscale > 1.001f;
@@ -3716,15 +1957,11 @@ SDXLPipeline::generate_base_no_decode(const GenerateParams& req,
     // single-pass path; suppress it here exactly as the monolithic path does.
     if (is_hires_job) patched.inpaint_full_res = false;
     SdxlSplitDecodeOut split;
-    split.skip_decode = true;
     if (!pre || !pre->valid())
         throw std::logic_error("SDXL generation requires prepared conditioning");
-    (void)sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
-                             upscaler_aux_finder_, patched,
-                             /*resume_base_image=*/nullptr,
-                             /*resume_image_pre_upscaled=*/false,
+    (void)sdxl_generate_impl((*this), patched,
                              &split,
-                             pre);
+                             pre, nullptr, initial_latent);
     PreDecodeResult out;
     out.x_final = split.x_final;
     out.width   = split.width;
@@ -3732,15 +1969,7 @@ SDXLPipeline::generate_base_no_decode(const GenerateParams& req,
     return out;
 }
 
-// Standalone CLIP-L/CLIP-G encoder. Runs on THIS pipeline's GPU,
-// returns CPU-side EncodedSides. Critical hygiene: AFTER encoding
-// finishes, unload both CLIPs and emptyCache so a same-GPU
-// DenoiseBase stage sees a clean slate. CLIPs reload on the next
-// encode (fast — pinned safetensors).
-//
-// Regional path falls back: returns empty .pos_sequence so the
-// consumer (DenoiseBase via generate_base_no_decode) re-encodes
-// locally on its own GPU with the regional logic intact.
+// Encodes every prepared prompt once and releases this stage's component handles.
 SDXLPipeline::EncodedPrompts
 SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     EncodedPrompts out;
@@ -3776,20 +2005,21 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     const std::size_t lora_before = allocated_bytes_on((*this).device());
     if (clip_l_access.needs_apply()) {
         foxburrow::clear_loras(*clip_l);  // apply exactly this request's set
-        for (const auto& [lfile, lscale] : req.resolved_loras) {
-            if (!lfile) continue;
-            int n = apply_lora(*clip_l, WeightSource(*lfile), "lora_te1_text_model_", lscale);
-            if (n > 0) spdlog::info("lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
+        if (!req.resolved_loras.empty()) {
+            const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
+            if (!prepared || !prepared->clip_l_factors)
+                throw std::logic_error("CLIP-L execution preceded CPU LoRA factor preparation");
+            attach_prepared_lora(*clip_l, *prepared->clip_l_factors);
         }
         clip_l_access.mark_applied();
     }
     if (clip_g_access.needs_apply()) {
         foxburrow::clear_loras(*clip_g);
-        for (const auto& [lfile, lscale] : req.resolved_loras) {
-            if (!lfile) continue;
-            // CLIP-G (text-encoder 2) — match A1111/Forge, which apply lora_te2_ too.
-            int g = apply_lora_clip_g(*clip_g, WeightSource(*lfile), lscale);
-            if (g > 0) spdlog::info("lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
+        if (!req.resolved_loras.empty()) {
+            const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
+            if (!prepared || !prepared->clip_g_factors)
+                throw std::logic_error("CLIP-G execution preceded CPU LoRA factor preparation");
+            attach_prepared_lora(*clip_g, *prepared->clip_g_factors);
         }
         clip_g_access.mark_applied();
     }
@@ -3803,10 +2033,10 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     torch::NoGradGuard no_grad;
     for (const auto& [text, chunks] : req.prepared_prompts->by_text) {
         const auto side = encode_prepared_prompt(clip_l, clip_g, chunks, device());
-        const auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
+        auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
             side.sequence.options().dtype(torch::kInt32));
-        fp8::nan_flag_first(side.sequence, first_bad, 0);
-        fp8::nan_flag_first(side.pooled, first_bad, 0);
+        fp8::nan_flag_first(side.sequence, 0, first_bad);
+        fp8::nan_flag_first(side.pooled, 0, first_bad);
         if (first_bad.item<int>() != std::numeric_limits<int>::max())
             throw NonFiniteConditioning("text encoder produced nonfinite conditioning");
         out.by_text.emplace(text, EncodedPrompt{
@@ -3992,7 +2222,7 @@ SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
     const auto latent = sdxl_vae_encode_to_latent(*this, image, inference_dtype(),
         req.vae_tile_overlap, {ComponentKind::VAE});
     HiresEncodeResult result;
-    result.x_hr_pre_noise = latent.detach().cpu();
+    result.x_hr_pre_noise = latent.detach();
     result.hr_width = width;
     result.hr_height = height;
     return result;
@@ -4017,30 +2247,13 @@ SDXLPipeline::hires_denoise_only(const torch::Tensor& x_hr_cpu,
             "hires_denoise_only called with hires_upscale <= 1");
     }
     SdxlSplitDecodeOut split;
-    split.skip_decode = true;
     SdxlHiresLatentResume hr;
     hr.x_hr_cpu  = x_hr_cpu;
     hr.hr_width  = hr_width;
     hr.hr_height = hr_height;
-    // resume_base_image still needs a valid pointer to satisfy the
-    // resume-mode check, but the hires_resume short-circuit skips
-    // every use of resume_base_image's pixel content. We pass a
-    // tiny stub image at the hires resolution so the dimension
-    // validation inside the resume block passes.
-    GeneratedImage stub;
-    stub.width  = hr_width;
-    stub.height = hr_height;
-    stub.rgb.assign(static_cast<std::size_t>(hr_width) * hr_height * 3, 0);
-    // Hydrate the SdxlPreEncodedIn from the public EncodedPrompts.
-    // The skip-encode fast path inside sdxl_generate_impl gates on
-    // non-regional + no CLIP-LoRAs; pre is silently ignored in those
-    // cases (encode runs locally).
     if (!pre || !pre->valid())
         throw std::logic_error("SDXL generation requires prepared conditioning");
-    (void)sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
-                             upscaler_aux_finder_, req,
-                             /*resume_base_image=*/&stub,
-                             /*resume_image_pre_upscaled=*/true,
+    (void)sdxl_generate_impl((*this), req,
                              &split,
                              pre,
                              &hr);

@@ -3,6 +3,7 @@
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/weight_source.hpp"
 #include "foxburrow/weights.hpp"
+#include "foxburrow/model_base.hpp"
 
 #include <torch/torch.h>
 
@@ -16,45 +17,90 @@ namespace foxburrow {
 // Install before worker startup; metadata traces never allocate tensor payloads.
 void initialize_lora_preparation_planner();
 
-// Apply a single LoRA file in-place to a module's parameters.
-//
-// LoRA convention (kohya / A1111): for each target parameter
-//   <prefix><module_path_with_dots_replaced_by_underscores>.lora_down.weight  shape [rank, in_features]
-//   <prefix>...lora_up.weight                                                 shape [out_features, rank]
-//   <prefix>...alpha                                                          scalar (optional)
-//
-// The patched weight is:
-//   W' = W + scale * (alpha / rank) * (up @ down)
-//
-// `prefix` is "lora_unet_" for the UNet, "lora_te1_" for CLIP-L, "lora_te2_"
-// for CLIP-G. The function walks the module's named_parameters; only Linear
-// weights (.weight, 2-D) are patched (almost every SDXL LoRA targets these).
-//
-// Applies AT-OUTPUT (EXPECTATIONS §3): the low-rank factors are pushed onto
-// each LinearImpl's `loras` list and folded into the GEMM output at forward
-// time, rather than baked into `weight`. The base weight stays pristine, so
-// the factors form a SEPARATE, independently-evictable GPU residency and no
-// checkpoint reload is needed when switching LoRA sets. The no-LoRA path is
-// unaffected (the `loras` list stays empty).
-//
-// Returns the number of Linear modules patched. If `out_bytes` is non-null,
-// the GPU bytes the at-output factors add are ACCUMULATED into it (the caller
-// registers this as the LoRA residency size).
-int apply_lora(torch::nn::Module& module,
-               const WeightSource& lora,
-               const std::string& prefix,
-               float scale,
-               std::size_t* out_bytes = nullptr);
+enum class LoraFactorKind { Linear, Conv, Norm, FusedQkv };
 
-// CLIP-G (text-encoder 2) LoRA: foxburrow's clip_g is OpenCLIP-structured
-// (resblocks.N.attn with a fused in_proj + out_proj, mlp.c_fc/c_proj) while
-// kohya te2 keys are HF-CLIP (encoder.layers.N.self_attn.q/k/v/out_proj,
-// mlp.fc1/fc2). This remaps the keys and folds the q/k/v deltas onto the fused
-// qkv's row-slices at-output. Returns the number of modules patched.
-int apply_lora_clip_g(torch::nn::Module& module,
-                      const WeightSource& lora,
-                      float scale,
-                      std::size_t* out_bytes = nullptr);
+// A family can describe packed or renamed weights without expanding them.
+// clean_weight runs only for base-dependent adapters (DoRA/OFT/GLora/IA3),
+// once on Meta for peak planning and once on CPU for physical preparation.
+// Its dtype/shape must be this exact logical target representation.
+struct LoraPreparationTarget {
+    std::string module_name;
+    LoraFactorKind kind = LoraFactorKind::Linear;
+    std::vector<int64_t> shape;
+    std::vector<std::string> source_stems;
+    std::function<torch::Tensor(torch::Device, c10::ScalarType)> clean_weight;
+    std::vector<const void*> source_allocations;
+    int row_offset = 0, row_size = 0;
+};
+
+// A metadata view of an already resident host tensor preserves its aliasing
+// credit. Physical CPU conversion uses the same requested representation.
+torch::Tensor lora_preparation_view(const torch::Tensor& source,
+                                    torch::Device device, c10::ScalarType dtype);
+
+struct PreparedLoraFactor {
+    std::string module_name;
+    LoraFactorKind kind = LoraFactorKind::Linear;
+    torch::Tensor A, B, D, bias_delta;
+    float scale = 1.0f;
+    int row_offset = 0, row_size = 0;
+};
+
+// Final CPU factors and their exact physical owner. GPU attachment transfers
+// these tensors without reconstructing LoHa/LoKr/DoRA/OFT or casting sources.
+class PreparedLoraFactors final : public ModelBase {
+public:
+    PreparedLoraFactors(ContentKey key, Weights storage,
+                        std::vector<PreparedLoraFactor> factors,
+                        std::size_t device_bytes)
+        : ModelBase(std::move(key)), records(std::move(factors)),
+          device_bytes(device_bytes), storage_(std::move(storage)) {}
+
+    const std::vector<PreparedLoraFactor> records;
+    const std::size_t device_bytes;
+    [[nodiscard]] std::size_t host_bytes() const noexcept override { return storage_.bytes(); }
+    void for_each_host_alloc(const HostAllocationVisitor& fn) const override {
+        storage_.for_each_host_alloc(fn);
+    }
+    DeviceCopy copy_on(Gpu&, int = 0) override { return {}; }
+    void drop_from(Gpu&) override {}
+    [[nodiscard]] bool resident_on(const Gpu&) const noexcept override { return false; }
+    [[nodiscard]] std::size_t device_bytes_on(const Gpu&) const noexcept override { return 0; }
+    [[nodiscard]] std::uint64_t device_token_on(const Gpu&) const noexcept override { return 0; }
+    [[nodiscard]] std::size_t holders_on(const Gpu&) const noexcept override { return 0; }
+    bool drop_copy_idx(int) override { return false; }
+private:
+    const Weights storage_;
+};
+
+class PreparedLoraPublication {
+public:
+    void publish(const std::shared_ptr<const PreparedLoraFactors>& value) {
+        std::lock_guard lock(mu_);
+        value_ = value;
+    }
+    std::shared_ptr<const PreparedLoraFactors> snapshot() const {
+        std::lock_guard lock(mu_);
+        return value_.lock();
+    }
+private:
+    mutable std::mutex mu_;
+    std::weak_ptr<const PreparedLoraFactors> value_;
+};
+
+std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
+    const Weights& clean,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
+    const std::string& prefix, bool clip_g, c10::ScalarType dtype, ModelRef role);
+
+std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
+    ComponentPayloadHash clean_identity, std::vector<LoraPreparationTarget> targets,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
+    c10::ScalarType dtype, ModelRef role);
+
+// Attach an immutable CPU-prepared stack to matching live module kinds.
+// The caller holds the component's mutation guard through all subsequent uses.
+int attach_prepared_lora(torch::nn::Module& module, const PreparedLoraFactors& prepared);
 
 // Drop all at-output LoRA factors from a module (releases their GPU memory;
 // the base weight is untouched). Returns the number of factors cleared.

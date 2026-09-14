@@ -56,6 +56,10 @@ struct StageResourcePlan {
     std::size_t resident_weights_bytes = 0;
     std::size_t streaming_ring_bytes = 0;
     std::size_t graph_storage_bytes = 0;
+    // Exact best-fit cache high-water from metadata allocation/free replay.
+    // This ephemeral execution pool stays in the workspace population and
+    // retains its own stream completion obligations after logical release.
+    std::size_t workspace_reuse_bytes = 0;
     std::size_t retained_input_bytes = 0;
     std::size_t input_copy_bytes = 0;
     std::size_t output_bytes = 0;
@@ -92,6 +96,9 @@ struct StageResourcePlan {
             streaming_ring_bytes), graph_storage_bytes);
     }
     [[nodiscard]] std::size_t workspace_bytes() const {
+        if (workspace_reuse_bytes)
+            return checked_resource_add(checked_resource_add(input_copy_bytes,
+                transient_load_bytes), workspace_reuse_bytes);
         std::size_t n = input_copy_bytes;
         for (const auto value : {output_bytes, activation_bytes,
                                  library_workspace_bytes, transient_load_bytes})

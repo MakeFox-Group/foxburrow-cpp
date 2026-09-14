@@ -436,7 +436,7 @@ public:
     using Value = ResourceLiveness::Value;
     TaggerTrace(const Gpu& card, StageResourcePlan& plan, c10::ScalarType dtype)
         : card_(card), plan_(plan), dtype_(dtype) {}
-    ResourceLiveness live;
+    ResourceLiveness live{true};
     Value tensor(std::vector<std::int64_t> shape) { return live.tensor(std::move(shape), dtype_); }
     Value linear(const Value& input, const nn::Linear& module) {
         auto shape = input.shape;
@@ -466,6 +466,8 @@ public:
             auto mean = live.tensor(reduced, c10::kFloat);
             plan_.library_workspace_bytes = std::max(plan_.library_workspace_bytes,
                 fp32_reduction_workspace(card_.cuda_index(), input.shape, static_cast<int>(input.shape.size() - 1)));
+            trace_reduction_storage(live, card_.cuda_index(), input.shape,
+                static_cast<int>(input.shape.size() - 1), c10::kFloat);
             auto epsilon = live.like(mean);
             inverse = live.like(mean);
         }
@@ -488,7 +490,11 @@ public:
         plan_.compute_operations += 2.0 * geometry.batch * geometry.heads * geometry.query_tokens *
             geometry.key_tokens * (geometry.query_width + geometry.value_width);
         ++plan_.operator_invocations;
-        return tensor({geometry.batch, geometry.heads, geometry.query_tokens, geometry.value_width});
+        auto output = tensor({geometry.batch, geometry.heads, geometry.query_tokens, geometry.value_width});
+        std::vector<Value> scratch;
+        for (const auto bytes : selected->storage_allocations())
+            scratch.push_back(live.tensor({static_cast<std::int64_t>(bytes)}, c10::kByte));
+        return output;
     }
     Value block(const Value& input, SigLIPBlockImpl& module) {
         auto normalized = norm(input);
@@ -582,10 +588,8 @@ StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepare
             aligned_device_tensor_bytes(source->get(name)->nbytes()));
     plan.initial_h2d_bytes = source->bytes();
     TaggerTrace trace(card, plan, source->dtype());
-    std::size_t input_bytes = 0;
     if (auto* pilot = dynamic_cast<SigLIPViTTaggerImpl*>(&module)) {
-        const auto input = trace.tensor({1, 3, kJTPImageSize, kJTPImageSize});
-        input_bytes = input.bytes();
+        const auto input = trace.live.external_tensor({1, 3, kJTPImageSize, kJTPImageSize}, source->dtype());
         const auto& conv = pilot->patch_embed_proj;
         ConvolutionGeometry geometry;
         geometry.input_shape = input.shape; geometry.weight_shape = conv->weight.sizes().vec();
@@ -599,6 +603,7 @@ StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepare
         plan.convolution_plans.push_back(selected);
         plan.library_workspace_bytes = selected->workspace_bytes();
         auto value = trace.tensor(selected->output_shape());
+        trace.live.scratch(selected->workspace_bytes());
         value = trace.live.reshape(value, {1, kJTPNumPatches, kJTPEmbedDim});
         value = trace.live.like(value);
         for (const auto& block : *pilot->blocks)
@@ -626,10 +631,10 @@ StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepare
         auto fp32 = trace.live.cast(result, c10::kFloat);
         (void)head; (void)gates; (void)fp32;
     } else {
-        const auto pixels = trace.tensor({1, kJTP3MaxSeqLen, kJTP3PatchInDim});
-        const auto coordinates = trace.live.tensor({1, kJTP3MaxSeqLen, 2}, c10::kLong);
-        const auto valid = trace.live.tensor({1, kJTP3MaxSeqLen}, c10::kBool);
-        input_bytes = checked_resource_add(pixels.bytes(), checked_resource_add(coordinates.bytes(), valid.bytes()));
+        const auto pixels = trace.live.external_tensor({1, kJTP3MaxSeqLen, kJTP3PatchInDim}, source->dtype());
+        const auto coordinates = trace.live.external_tensor({1, kJTP3MaxSeqLen, 2}, c10::kLong);
+        const auto valid = trace.live.external_tensor({1, kJTP3MaxSeqLen}, c10::kBool);
+        (void)coordinates; (void)valid;
         auto* hydra = dynamic_cast<NaFlexViTHydraImpl*>(&module);
         auto* hydra35 = dynamic_cast<Hydra35Impl*>(&module);
         if (!hydra && !hydra35) throw std::logic_error("unsupported tagger architecture declaration");
@@ -692,8 +697,8 @@ StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepare
             (void)product; (void)fp32;
         }
     }
-    if (trace.live.peak_bytes() < input_bytes) throw std::logic_error("tagger input ownership declaration underflow");
-    plan.activation_bytes = trace.live.peak_bytes() - input_bytes;
+    plan.activation_bytes = trace.live.peak_bytes();
+    plan.workspace_reuse_bytes = trace.live.graph_pool_bytes();
     plan.complete = true;
     Cached cached{cache_key, plan};
     cached.plan.prepared_models.clear();

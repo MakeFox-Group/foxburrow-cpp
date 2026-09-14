@@ -715,15 +715,6 @@ struct MinimaxH3Config_ {
 
     // [minimax_h3] dit — FILENAME (not a path) inside <models>/minimax_h3/.
     //
-    // h3_dit_path() hardcoded "minimax_h3_fl2va_pruned_nvfp4.safetensors", and
-    // prod stopped selecting that build some time ago (its VideoModelH3 row names
-    // the w4a8 one). The path is not only used to LOAD -- it is what
-    // h3_measured_keep_bytes() opens to size the family's keep-reserve, the
-    // number the ledger evicts against. So the daemon was measuring a file no job
-    // loads, and would have gone on doing so when HIGH quality started selecting
-    // a 37.5 GiB bf16 build: a 3x under-declaration, which the cost model's own
-    // notes call out as the dangerous direction ("the ledger declines to evict,
-    // and the DiT lands on a card that has no room for it").
     std::string dit = "minimax_h3_fl2va_pruned_w4a8_mixed.safetensors";
 
     // [minimax_h3] sage — SageAttention2++ (INT8-QK/FP8-PV) for the DiT's packed

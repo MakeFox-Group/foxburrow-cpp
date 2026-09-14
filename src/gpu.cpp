@@ -1150,8 +1150,8 @@ void Gpu::release_stage_claim(const std::string& stage) {
     {
         std::lock_guard lk(stage_claim_mu_);
         retired = stage_claims_.extract(stage);
-        if (!retired.empty() && arena()) arena()->release_execution(stage);
     }
+    if (!retired.empty() && arena()) arena()->release_execution(stage);
     // Releasing resident ownership may synchronize captured streams. Never
     // hold the card's admission lock while a driver operation can block.
 }

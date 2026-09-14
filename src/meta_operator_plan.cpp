@@ -4,6 +4,7 @@
 #include "foxburrow/size_class.hpp"
 #include <ATen/ATen.h>
 #include <ATen/Context.h>
+#include <ATen/native/ConvUtils.h>
 #include <torch/library.h>
 #include <algorithm>
 #include <mutex>
@@ -75,13 +76,17 @@ at::Tensor convolution_meta_impl(const at::Tensor& input, const at::Tensor& weig
         if (shape[dim + 2] <= 0) throw std::invalid_argument("empty metadata convolution output");
     }
     (void)bias;
+    const auto memory_format = at::native::cudnn_conv_suggest_memory_format(input, weight);
+    // The installed _convolution normalizes its input before entering the
+    // managed cudnn_convolution boundary; the original filter is passed through.
+    const auto normalized = input.contiguous(memory_format);
     auto options = input.options();
-    auto output = at::empty(shape, options, input.suggest_memory_format());
+    auto output = at::empty(shape, options, memory_format);
     if (auto* scope = MetaOperatorPlanningScope::current()) {
         ConvolutionGeometry geometry;
         geometry.input_shape = input.sizes().vec();
         geometry.weight_shape = weight.sizes().vec();
-        geometry.input_strides = input.strides().vec();
+        geometry.input_strides = normalized.strides().vec();
         geometry.weight_strides = weight.strides().vec();
         geometry.stride = stride.vec(); geometry.padding = padding.vec();
         geometry.dilation = dilation.vec(); geometry.output_padding = output_padding.vec();

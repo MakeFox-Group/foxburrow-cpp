@@ -25,6 +25,7 @@ class ResourceLiveness {
         std::shared_ptr<State> state;
         std::size_t bytes = 0;
         ~Allocation() {
+            if (!state) return;
             assert(state->live >= bytes);
             state->live -= bytes;
             if (bytes && state->capture) state->free_slots.push_back(bytes);
@@ -71,6 +72,11 @@ public:
         return {std::move(shape), dtype, std::move(storage)};
     }
     Value like(const Value& source) { return tensor(source.shape, source.dtype); }
+    Value external_tensor(std::vector<std::int64_t> shape, c10::ScalarType dtype) {
+        auto storage = std::make_shared<Allocation>();
+        storage->bytes = aligned_device_tensor_bytes(bytes(shape, dtype));
+        return {std::move(shape), dtype, std::move(storage)};
+    }
     Value cast(const Value& source, c10::ScalarType dtype) {
         return source.dtype == dtype ? source : tensor(source.shape, dtype);
     }

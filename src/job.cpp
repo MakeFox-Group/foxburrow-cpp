@@ -575,7 +575,7 @@ public:
         for (auto& plan : plans) {
             // Output encoding keeps the clamped float image, one float scaling
             // result and a byte image through its blocking host transfer.
-            plan.activation_bytes = checked_resource_add(plan.activation_bytes,
+            plan.workspace_reuse_bytes = checked_resource_add(plan.workspace_reuse_bytes,
                 checked_resource_add(plan.output_bytes, plan.output_bytes / sizeof(float)));
         }
         return plans;

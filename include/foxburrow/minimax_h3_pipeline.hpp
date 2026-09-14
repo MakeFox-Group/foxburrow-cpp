@@ -72,20 +72,6 @@ std::filesystem::path h3_video_vae_path();
 std::filesystem::path h3_audio_vae_path();
 std::filesystem::path h3_tokenizer_path();
 
-// MEASURED resident working set for the whole family, summed from the installed
-// files' real tensor shapes. Memoised. Returns 0 when the files are absent, so
-// callers fall back to the vram_coeff constants rather than declaring a
-// zero-footprint family. A constant cannot be trusted here for the same reason
-// as LTX: NVFP4 packs at ~4.25 bits/param and dequantises to something else
-// entirely on a card without fp4 tensor cores.
-std::size_t h3_measured_keep_bytes(bool fp4_cores, std::size_t card_bytes = 0);
-
-// Resident bytes the text encoder will occupy ON `device`. It STREAMS, so this
-// is the prefetch window plus the vision tower and the embedding table — not the
-// whole 15.7 GiB file, and not the ~50 GiB it would be dequantised.
-std::size_t h3_text_resident_bytes(torch::Device device,
-                                   const std::string& override_name = std::string());
-
 struct PreparedH3Inputs {
     std::shared_ptr<const PreparedH3Text> text;
     std::vector<torch::Tensor> keyframes;

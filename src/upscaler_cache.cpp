@@ -5,6 +5,8 @@
 
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/convolution_plan.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/size_class.hpp"
 #include <ATen/Context.h>
@@ -362,20 +364,6 @@ UpscalerCache& global_upscaler_cache() {
     return inst;
 }
 
-namespace {
-std::size_t rrdb_bytes(std::initializer_list<std::int64_t> dimensions, std::size_t element_size) {
-    std::size_t value = element_size;
-    for (const auto dimension : dimensions) {
-        if (dimension <= 0) throw std::invalid_argument("invalid RRDB storage geometry");
-        value = checked_resource_mul(value, static_cast<std::size_t>(dimension));
-    }
-    return value;
-}
-std::vector<std::int64_t> rrdb_nhwc(std::int64_t channels, std::int64_t h, std::int64_t w) {
-    return {static_cast<std::int64_t>(rrdb_bytes({channels, h, w}, 1)), 1, w * channels, channels};
-}
-}
-
 std::vector<StageResourcePlan> upscaler_resource_plans(
     const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
     const std::vector<std::int64_t>& shape, c10::ScalarType caller_dtype,
@@ -397,8 +385,6 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
     if (!unshuffle) throw std::invalid_argument("unsupported RRDB input channel geometry");
     const int scale = 4 / unshuffle;
     const auto b = shape[0], h = shape[2], w = shape[3];
-    const auto element = c10::elementSize(weights->dtype());
-    const auto caller_element = c10::elementSize(caller_dtype);
     const auto limit = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     struct CachedPlans { std::string key; std::vector<StageResourcePlan> plans; };
     static std::mutex cache_mutex;
@@ -421,6 +407,25 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
             return result;
         }
     }
+    torch::NoGradGuard no_grad;
+    int blocks = 0;
+    while (weights->get("body." + std::to_string(blocks) + ".rdb1.conv1.weight")) ++blocks;
+    if (!blocks) throw std::logic_error("RRDB host master has no dense blocks");
+    RRDBNet shape_model{nullptr};
+    {
+        ShapeModuleConstructionScope construction;
+        shape_model = RRDBNet(scale, 3, 3, static_cast<int>(f), blocks, static_cast<int>(g));
+        for (auto& parameter : shape_model->named_parameters()) {
+            const auto* source = weights->get(parameter.key());
+            if (!source || source->sizes() != parameter.value().sizes())
+                throw std::logic_error("RRDB prepared shape mismatch: " + parameter.key());
+            bind_inference_tensor(parameter.value(), at::empty_strided(source->sizes(), source->strides(),
+                source->options().device(at::kMeta)));
+        }
+        shape_model->eval();
+    }
+    // The caller retains/transfers its input separately from this pool.
+    const auto input = at::empty(shape, at::TensorOptions().dtype(caller_dtype).device(at::kMeta));
     std::vector<int> tiles;
     if (tile_override <= 0) {
         tiles.push_back(0);
@@ -454,86 +459,60 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
             plan.tile_height = tiled ? tile : 0;
             plan.tile_batch = tile_batch;
             plan.forward_count = (tile_count + tile_batch - 1) / tile_batch;
-            const auto output = rrdb_bytes({b, 3, h * scale, w * scale}, caller_element);
-            plan.output_bytes = output;
-            const auto padded_input = tiled
-                ? rrdb_bytes({b, 3, ty * th + 2 * pmy, tx * tw + 2 * pmx}, caller_element) : 0;
-            const auto padded_output = tiled
-                ? rrdb_bytes({b, 3, ty * th * scale, tx * tw * scale}, element) : 0;
-            // Each tile batch keeps its caller-dtype stack, compute conversion,
-            // padded unshuffle source and the source itself through the forward.
-            const auto nb = b * tile_batch;
-            const auto ph = ((tile_h + unshuffle - 1) / unshuffle) * unshuffle;
-            const auto pw = ((tile_w + unshuffle - 1) / unshuffle) * unshuffle;
-            const auto ih = ph / unshuffle, iw = pw / unshuffle;
-            std::size_t outside = checked_resource_add(padded_input, padded_output);
-            for (const auto bytes : {
-                    rrdb_bytes({nb, 3, tile_h, tile_w}, caller_element),
-                    rrdb_bytes({nb, 3, tile_h, tile_w}, element),
-                    rrdb_bytes({nb, 3, ph, pw}, element),
-                    rrdb_bytes({nb, 3, ph, pw}, element)})
-                outside = checked_resource_add(outside, bytes);
-            // Dense blocks retain the enclosing network residual, the RRDB
-            // residual, two nested RDB results and four growth outputs. The
-            // largest convolution overlaps concatenated input, normalization
-            // copy and its result. No count depends on checkpoint family lore.
-            const auto residuals = rrdb_bytes({nb, 4 * f + 4 * g, ih, iw}, element);
-            const auto dense_input = rrdb_bytes({nb, f + 4 * g, ih, iw}, element);
-            const auto dense_output = rrdb_bytes({nb, f, ih, iw}, element);
-            const auto dense_peak = checked_resource_add(residuals,
-                checked_resource_add(checked_resource_mul(dense_input, 2), dense_output));
-            // At the largest spatial scale, input, layout normalization and
-            // output feature maps overlap. Pointwise activations are in-place.
-            const auto up_peak = rrdb_bytes({nb, 3 * f, 4 * ih, 4 * iw}, element);
-            const auto network_output = rrdb_bytes({nb, 3, 4 * ih, 4 * iw}, element);
-            const auto crop_output = rrdb_bytes({nb, 3, tile_h * scale, tile_w * scale}, element);
-            plan.activation_bytes = checked_resource_add(outside,
-                checked_resource_add(std::max(dense_peak, up_peak),
-                    checked_resource_add(network_output, crop_output)));
-            // Canvas crop and clamp overlap two full caller-dtype outputs.
-            // Non-finite validation uses one device int32 flag, without a
-            // full-image mask or variable reduction workspace.
-            const auto postprocess = checked_resource_add(checked_resource_mul(output, 2),
-                aligned_device_tensor_bytes(sizeof(std::int32_t)));
-            plan.activation_bytes = std::max(plan.activation_bytes,
-                checked_resource_add(checked_resource_add(padded_input, padded_output), postprocess));
-            std::vector<std::int64_t> batches{nb};
-            const auto remainder = tile_count % tile_batch;
-            if (remainder) batches.push_back(b * static_cast<std::int64_t>(remainder));
-            for (const auto batch : batches) {
-                for (const auto& name : weights->keys()) {
-                    const auto* weight = weights->get(name);
-                    if (!weight || weight->dim() != 4) continue;
-                    std::int64_t ch = ih, cw = iw;
-                    if (name.starts_with("conv_up1.")) { ch *= 2; cw *= 2; }
-                    else if (name.starts_with("conv_up2.") || name.starts_with("conv_hr.") ||
-                             name.starts_with("conv_last.")) { ch *= 4; cw *= 4; }
-                    else if (!name.starts_with("conv_first.") && !name.starts_with("conv_body.") &&
-                             !name.starts_with("body."))
-                        throw std::logic_error("unrecognized RRDB convolution: " + name);
-                    ConvolutionGeometry geometry;
-                    geometry.input_shape = {batch, weight->size(1), ch, cw};
-                    geometry.weight_shape = weight->sizes().vec();
-                    geometry.input_strides = rrdb_nhwc(weight->size(1), ch, cw);
-                    geometry.weight_strides = weight->strides().vec();
-                    geometry.dtype = weights->dtype();
-                    geometry.padding = {weight->size(2) / 2, weight->size(3) / 2};
-                    geometry.deterministic = at::globalContext().deterministicCuDNN();
-                    geometry.allow_tf32 = at::globalContext().allowTF32CuDNN();
-                    const auto repeat = batch == nb ? tile_count / tile_batch : std::size_t{1};
-                    plan.compute_operations += 2.0 * static_cast<double>(repeat) *
-                        static_cast<double>(batch) * ch * cw * weight->numel();
-                    plan.operator_invocations += repeat;
-                    const auto selected = prepare_convolution(card.cuda_index(), geometry, limit);
-                    if (std::find(plan.convolution_plans.begin(), plan.convolution_plans.end(), selected) ==
-                        plan.convolution_plans.end())
-                        plan.convolution_plans.push_back(selected);
-                    plan.library_workspace_bytes = std::max(plan.library_workspace_bytes, selected->workspace_bytes());
+            MetaAllocationTraceScope trace(512, true);
+            MetaOperatorPlanningScope operators(card.cuda_index(), plan, limit);
+            const auto format = channels_last ? at::MemoryFormat::ChannelsLast : at::MemoryFormat::Contiguous;
+            const auto to_compute = [&](const at::Tensor& value) {
+                return value.to(weights->dtype()).contiguous(format);
+            };
+            auto output = [&]() -> at::Tensor {
+                if (!tiled) return shape_model->forward(to_compute(input)).to(caller_dtype);
+                namespace F = torch::nn::functional;
+                const auto padded = F::pad(input, F::PadFuncOptions({pmx, tx * tw - w + pmx,
+                    pmy, ty * th - h + pmy}).mode(torch::kReflect));
+                auto canvas = at::empty({b, 3, ty * th * scale, tx * tw * scale},
+                    input.options().dtype(weights->dtype()).memory_format(format));
+                const auto group_forward = [&](std::size_t count) {
+                    // All tile positions have this same strided slice geometry.
+                    // cat allocates the batch; scatter copies into the existing
+                    // canvas, so positions do not change device allocations.
+                    std::vector<at::Tensor> slices(count,
+                        padded.slice(2, 0, tile_h).slice(3, 0, tile_w));
+                    const auto stacked = to_compute(at::cat(slices, 0));
+                    const auto result = shape_model->forward(stacked);
+                    (void)result;
+                };
+                const auto full_groups = tile_count / static_cast<std::size_t>(tile_batch);
+                const auto before_work = plan.compute_operations;
+                const auto before_calls = plan.operator_invocations;
+                for (std::size_t group = 0; group < full_groups; ++group) {
+                    const auto before_pool = trace.graph_pool_bytes();
+                    group_forward(static_cast<std::size_t>(tile_batch));
+                    if (before_pool == trace.graph_pool_bytes()) {
+                        // All group temporaries have died. No new slot means
+                        // the complete free-size multiset repeats thereafter.
+                        const auto remaining = full_groups - group - 1;
+                        plan.compute_operations += (plan.compute_operations - before_work)
+                            / static_cast<double>(group + 1) * static_cast<double>(remaining);
+                        plan.operator_invocations += (plan.operator_invocations - before_calls)
+                            / (group + 1) * remaining;
+                        break;
+                    }
                 }
+                if (const auto remainder = tile_count % static_cast<std::size_t>(tile_batch))
+                    group_forward(remainder);
+                return canvas.slice(2, 0, h * scale).slice(3, 0, w * scale)
+                    .contiguous().to(caller_dtype);
+            }();
+            output = output.clamp(0.0f, 1.0f);
+            {
+                const auto flag = at::empty({1}, input.options().dtype(at::kInt));
+                const auto contiguous = output.contiguous();
+                (void)flag; (void)contiguous;
             }
-            // Weights are preformatted NHWC; convolution therefore normalizes
-            // to NHWC regardless of the caller's initial image format.
-            (void)channels_last;
+            plan.output_bytes = aligned_device_tensor_bytes(output.nbytes());
+            plan.activation_bytes = trace.peak_bytes();
+            plan.workspace_reuse_bytes = trace.graph_pool_bytes();
             plan.complete = true;
             alternatives.push_back(std::move(plan));
             if (!tiled || tile_batch == 1) break;

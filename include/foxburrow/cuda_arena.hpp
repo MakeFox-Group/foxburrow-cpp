@@ -1223,7 +1223,7 @@ public:
         const std::vector<VmmSpace::SharedAllocation>& resources) const {
         return failed_completion() ? VmmSpace::ExecutionProjection{} : space_.project_execution(budget, resources);
     }
-    void release_execution(const std::string& owner) noexcept { space_.release_execution(owner); }
+    void release_execution(const std::string& owner) noexcept;
     [[nodiscard]] std::size_t execution_headroom() const {
         return failed_completion() ? 0 : space_.execution_headroom();
     }
@@ -1598,6 +1598,10 @@ private:
         bool release_cache = false;
         bool use_on_oom = false;
         bool no_split = false;
+        // An execution pool reuses temporary workspace on its submitting
+        // stream. Unlike a graph pool, its dead blocks can retire while a
+        // published output still owns another block from the same pool.
+        bool execution_workspace = false;
         std::set<std::uintptr_t> blocks;
         std::multimap<std::size_t, std::uintptr_t> by_size;
         std::vector<cudaStream_t> streams;
@@ -1614,7 +1618,9 @@ private:
         bool retiring = false;
     };
     std::uint64_t next_pool_generation_ = 1;
+    std::uint64_t next_execution_pool_id_ = 1;
     std::map<PoolId, PrivatePool> private_pools_;
+    std::map<std::string, PoolId> execution_pools_;
     std::unordered_map<std::uintptr_t, PoolBlock> pool_blocks_;
     void drain_pool_caches_locked_() noexcept;
     bool free_pool_block_locked_(std::uintptr_t base) noexcept;

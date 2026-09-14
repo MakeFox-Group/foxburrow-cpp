@@ -972,16 +972,16 @@ public:
         auto alternatives = upscaler_resource_plans(prepared_upscaler_for(*this), card,
             {1, 3, req.height, req.width}, prepared->inference_dtype,
             10, std::max(1, req.upscale_tile_batch), 0, true);
-        const auto input = tensor_storage_bytes({1, 3, req.height, req.width}, prepared->inference_dtype);
-        const auto resized = tensor_storage_bytes({1, 3, height_, width_}, prepared->inference_dtype);
+        const auto input = aligned_device_tensor_bytes(tensor_storage_bytes({1, 3, req.height, req.width}, prepared->inference_dtype));
+        const auto resized = aligned_device_tensor_bytes(tensor_storage_bytes({1, 3, height_, width_}, prepared->inference_dtype));
         for (auto& plan : alternatives) {
             // uint8 upload cast/divide/clamp; later bicubic, clamp, scale,
             // round and byte conversion coexist with the RRDB result.
             plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, input);
-            plan.activation_bytes = checked_resource_add(plan.activation_bytes,
+            plan.workspace_reuse_bytes = checked_resource_add(plan.workspace_reuse_bytes,
                 checked_resource_add(checked_resource_mul(input, 2),
                     checked_resource_add(checked_resource_mul(resized, 4),
-                        tensor_storage_bytes({1, 3, height_, width_}, c10::kByte))));
+                        aligned_device_tensor_bytes(tensor_storage_bytes({1, 3, height_, width_}, c10::kByte)))));
         }
         return alternatives;
     }
@@ -2092,7 +2092,7 @@ public:
         const auto input = tensor_storage_bytes(inputs.front().sizes().vec(), c10::kFloat);
         const auto resized = tensor_storage_bytes({1, 3, hr_h_, hr_w_}, c10::kFloat);
         for (auto& plan : alternatives) {
-            plan.activation_bytes = checked_resource_add(plan.activation_bytes,
+            plan.workspace_reuse_bytes = checked_resource_add(plan.workspace_reuse_bytes,
                 checked_resource_add(checked_resource_mul(input, 3), checked_resource_mul(resized, 3)));
         }
         return alternatives;

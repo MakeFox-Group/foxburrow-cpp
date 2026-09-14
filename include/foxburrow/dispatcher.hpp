@@ -426,25 +426,12 @@ private:
 
         // Z-Image / Flux2 pipelines (single-instance per worker).
         std::unordered_map<ModelFamily, std::unique_ptr<Pipeline>> pipelines;
-        ModelFamily current_family = ModelFamily::Unknown;
 
         // SDXL pipelines, one per resident checkpoint. GpuLedger's
         // LRU eviction reclaims VRAM from old checkpoints.
         // INVARIANT: mutated ONLY on this worker's runner thread
         // (ensure_pipeline). Other threads must NOT touch this map.
         std::unordered_map<std::string, std::unique_ptr<SDXLPipeline>> sdxl_pipelines;
-
-        // Last time each checkpoint's pipeline was the ACTIVE one, so the
-        // model-switch shed can drop the COLDEST first instead of everything.
-        // Same threading invariant as sdxl_pipelines: runner thread only.
-        std::unordered_map<std::string, std::chrono::steady_clock::time_point>
-            sdxl_pipeline_last_used;
-
-        // Same idea one level up: when each FAMILY was last active, so a
-        // cross-family switch tears down least-recently-used first and only as
-        // far as it must. Runner thread only.
-        std::map<ModelFamily, std::chrono::steady_clock::time_point>
-            pipeline_family_last_used;
 
         // Checkpoints whose FileCache entry was evicted while this worker held
         // their SDXL pipeline. The eviction callback runs on an unrelated
@@ -454,14 +441,6 @@ private:
         // returning their pinned host slots to the pool. Guarded by its mutex.
         std::mutex pending_sdxl_drop_mu;
         std::set<std::string> pending_sdxl_drops;
-
-        // pending_drop_all (the GPU-split terminal-OOM "drop this lane's
-        // pipelines too" marker) is DELETED: it was declared and read but
-        // never written anywhere — dead rescue code that read as coverage
-        // for the peer-OOM wedge while providing none. The wedge's cause is
-        // closed at the source by SDXLPipeline::HandleScope (handles
-        // released on every unwind). See the dispatcher.cpp note at the
-        // former read site.
 
         // ---- Worker health ----
         // The foxburrow scheduler reads `Quarantined` to mask a card from

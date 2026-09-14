@@ -1076,3 +1076,34 @@ driver now retains artifacts before validation, verifies generated image
 geometry/nonuniformity, and decodes each returned video with ffprobe to verify
 its geometry, frame count and frame rate within the configured job deadline.
 These inspect actual daemon outputs and do not simulate inference.
+
+## Shared workspace correction after build8 workload
+
+Canonical run02d379a0bae74a81aca557302593f68b stopped with six errors, four
+interrupted and268 not run. Text encoding worked on SDXL and LTX; SDXL
+denoising exposed the shared asynchronous allocation mismatch. Logical Meta
+frees reduced the plan while ordinary CUDA frees stayed charged behind events.
+The replacement uses the existing private-pool same-stream best-fit reuse
+mechanism for ephemeral execution workspace, in the workspace population.
+Metadata traces now simulate the same cached-slot high-water, including native
+scratch. Weight/ring lifetimes and explicit graph routing remain distinct.
+Cached blocks retire individually after execution, so a published output does
+not retain an entire stage cache. Outstanding physical charges survive fences.
+
+Tagger run6fb2a91e88e74fd382709439e36c8506 rejected all12 claims before GPU
+execution because the claim parser omitted tag. The new branch uses existing
+TagJob stages and common attempt/result handling. No tagger pass is claimed.
+
+The new signal coordinator drained application work on SIGTERM, but healthy
+retained NVENC sessions held native library exit handlers in a hang. After
+read-only thread inspection established that all application workers had
+exited, the stuck process was terminated. The new source explicitly closes
+healthy native sessions after final deferred retirement. Quarantined sessions
+remain untouched; that shutdown path avoids unsafe native exit handlers after
+application teardown. Automatic restart stays disabled.
+
+Removed remaining Dispatcher family/checkpoint byte-estimate eviction paths.
+The scheduler's committed stage plan alone chooses execution capacity. LTX
+Gemma now retains only the requested token suffix in its layer history while
+full-token attention remains unchanged, eliminating the large redundant history
+stack. The combined replacement is not yet workload validated.

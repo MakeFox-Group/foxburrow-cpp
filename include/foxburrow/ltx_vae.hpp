@@ -41,6 +41,7 @@
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 
 #include <torch/torch.h>
 
@@ -60,7 +61,7 @@ std::int64_t ltx_vae_spatial_halo();
 at::Tensor ltx_pixel_norm_silu(const at::Tensor& input);
 std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
     const Gpu& card, const std::vector<ContentKey>& components,
-    const std::vector<std::int64_t>& input_shape, c10::ScalarType dtype, bool encode);
+    const torch::Tensor& input, c10::ScalarType dtype, bool encode);
 
 
 // act-free residual pair: PixelNorm -> SiLU -> conv -> PixelNorm -> SiLU -> conv,
@@ -69,8 +70,8 @@ std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
 // not initialize several GiB of random CPU parameters on every device reload.
 struct LtxVaeConvImpl : torch::nn::Module {
     LtxVaeConvImpl(std::int64_t in_channels, std::int64_t out_channels) {
-        weight = register_parameter("weight", torch::empty({out_channels, in_channels, 3, 3, 3}));
-        bias = register_parameter("bias", torch::empty({out_channels}));
+        weight = register_parameter("weight", nn::construction_empty({out_channels, in_channels, 3, 3, 3}));
+        bias = register_parameter("bias", nn::construction_empty({out_channels}));
     }
     torch::Tensor forward(const torch::Tensor& input) {
         return torch::conv3d(input, weight, bias, {1, 1, 1}, {0, 1, 1}, {1, 1, 1}, 1);

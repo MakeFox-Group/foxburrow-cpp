@@ -2,6 +2,7 @@
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -211,15 +212,19 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
     const auto make_projection = [&](const std::string& key, nn::Linear& linear, bool registered) {
         const auto entry = proj_f.get(key + ".weight");
         TORCH_CHECK(entry && entry->shape.size() == 2, "missing LTX text projection: ", key);
-        { MetaAllocationTracePause pause; linear = nn::Linear(entry->shape[1], entry->shape[0], true); }
+        {
+            MetaAllocationTracePause pause;
+            ShapeModuleConstructionScope shape;
+            linear = nn::Linear(entry->shape[1], entry->shape[0], true);
+        }
         if (registered) register_module("video_aggregate_embed", linear);
         const auto install = [&] {
             for (auto* tensor : {&linear->weight, &linear->bias}) {
                 const auto source = proj_f.materialize_ready(key + (tensor == &linear->weight ? ".weight" : ".bias"), dtype);
-                if (device.is_meta()) tensor->set_data(torch::empty(source.sizes(), source.options().device(torch::kMeta)));
-                else if (plan->linear_output_tile > 0) tensor->set_data(source);
+                if (device.is_meta()) bind_inference_tensor(*tensor, torch::empty(source.sizes(), source.options().device(torch::kMeta)));
+                else if (plan->linear_output_tile > 0) bind_inference_tensor(*tensor, source);
                 else {
-                    tensor->set_data(torch::empty(source.sizes(), source.options().device(device)));
+                    bind_inference_tensor(*tensor, torch::empty(source.sizes(), source.options().device(device)));
                     PinnedStagingRing::instance().copy_h2d(tensor->mutable_data_ptr(), source.const_data_ptr(), source.nbytes(),
                         at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
                 }
@@ -298,19 +303,9 @@ LtxTextEncoderImpl::encode(const PreparedLtxPrompt& prompt, torch::Device device
     const int64_t T = prompt.embedding.size(1);
     if (prompt.real_tokens < 1 || prompt.real_tokens > T)
         throw std::logic_error("LTX prepared text has an invalid real-token count");
-    auto hidden = gemma->encode_all_hidden(prompt.embedding, prompt.mask, device, dtype);
-
-    // TRIM the padding off before projecting (comfy/text_encoders/lt.py:167:
-    //   out = out[:, :, -sum(attention_mask):]
-    // ). Padding is on the LEFT, so the real tokens are the suffix.
-    //
-    // This is not cosmetic. Keeping all 1024 tokens hands the DiT ~1000 context
-    // vectors derived from PAD positions; trimming lets the connector pad back
-    // out to 1024 with its LEARNED REGISTERS instead, which is what the model
-    // was trained to attend to.
+    auto hidden = gemma->encode_all_hidden(prompt.embedding, prompt.mask,
+                                           prompt.real_tokens, device, dtype);
     const int64_t n_real = prompt.real_tokens;
-    if (n_real > 0 && n_real < hidden.size(2))
-        hidden = hidden.narrow(2, hidden.size(2) - n_real, n_real).contiguous();
     spdlog::info("[ltx-text] {} real tokens of {} (trimmed)", n_real, T);
 
     // Return the hidden stack ALONGSIDE the projected context. It used to be

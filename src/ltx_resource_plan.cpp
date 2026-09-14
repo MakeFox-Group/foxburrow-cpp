@@ -37,6 +37,7 @@ void finish_trace(StageResourcePlan& plan, const MetaAllocationTraceScope& trace
                   const torch::Tensor& output, std::size_t input_bytes = 0) {
     plan.retained_input_bytes = input_bytes;
     plan.output_bytes = tensor_bytes(output);
+    plan.workspace_reuse_bytes = trace.graph_pool_bytes();
     const auto named = checked_resource_add(plan.output_bytes, plan.library_workspace_bytes);
     plan.activation_bytes = trace.peak_bytes() > named ? trace.peak_bytes() - named : 0;
     plan.complete = true;
@@ -82,7 +83,7 @@ std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
                     checked_resource_add(head->weight.nbytes(), head->bias.nbytes()));
             plan.forward_count = prompt->negative ? 2 : 1;
         }
-        MetaAllocationTraceScope trace(512);
+        MetaAllocationTraceScope trace(512, true);
         torch::Tensor video, audio;
         {
             auto encoded = model->encode(prompt->positive, meta_device, dtype);
@@ -133,7 +134,7 @@ std::vector<StageResourcePlan> connector_plans(const Stage& stage, const Gpu& ca
         plan.initial_h2d_bytes = weights.allocated_bytes();
     }
     const auto context = torch::empty_strided(input.sizes(), input.strides(), input.options().device(meta_device));
-    MetaAllocationTraceScope trace(512);
+    MetaAllocationTraceScope trace(512, true);
     auto video = context.narrow(2, 0, 4096).contiguous();
     auto audio = context.narrow(2, 4096, 2048).contiguous();
     video = video_model->forward(video);
@@ -175,7 +176,7 @@ std::vector<StageResourcePlan> dit_plans(const Stage& stage, const Gpu& card,
         retained = checked_resource_add(retained, tensor_bytes(input));
     }
     {
-        MetaAllocationTraceScope trace(512);
+        MetaAllocationTraceScope trace(512, true);
         const auto output = LtxPipeline::sample_dit(request, LtxPipeline::geometry_for(request),
             meta_inputs.front(), meta_inputs.size() > 1 ? meta_inputs[1] : torch::Tensor{}, model, meta_device, dtype);
         const auto flag = torch::empty({1}, output.options().dtype(torch::kInt32));
@@ -254,7 +255,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                 throw std::logic_error("LTX VAE plan has no declared tensor input");
             const auto& source = prepared->bundle.vae;
             const auto component = component_key(stage, source.content_tag() + ":ltx_vae", dtype, ModelSubkind::LtxTae, "ltx_tae");
-            return ltx_vae_resource_plans(source, card, {component}, inputs.front().sizes().vec(), dtype,
+            return ltx_vae_resource_plans(source, card, {component}, inputs.front(), dtype,
                                           stage.op_tag() == "ltx_image_encode");
         }
         if (stage.op_tag() == "ltx_encode_video")

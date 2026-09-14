@@ -1,5 +1,6 @@
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -33,6 +34,15 @@ __global__ void pixel_norm_silu_kernel(const T* input, T* output,
 }
 
 at::Tensor ltx_pixel_norm_silu(const at::Tensor& input) {
+    if (input.is_meta()) {
+        TORCH_CHECK(input.dim() == 5 && input.is_contiguous() && input.size(1) > 0,
+                    "LTX PixelNorm metadata requires contiguous NCDHW input");
+        if (auto* scope = MetaOperatorPlanningScope::current()) {
+            ++scope->plan().operator_invocations;
+            scope->plan().compute_operations += 8.0 * input.numel();
+        }
+        return at::empty_like(input);
+    }
     TORCH_CHECK(input.is_cuda() && input.dim() == 5 && input.is_contiguous() && input.size(1) > 0,
                 "LTX PixelNorm requires contiguous CUDA NCDHW input");
     const c10::cuda::CUDAGuard device(input.device());

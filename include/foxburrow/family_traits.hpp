@@ -4,9 +4,7 @@
 //
 // Today these facts are scattered across files that do not know about each
 // other: family_defining_stage() lives in an anonymous namespace in
-// dispatcher.cpp, family_resident_estimate_bytes() is a constexpr switch in
-// cost_model.hpp, and the component list of a family is implicit in whichever
-// pipeline loads it. Adding a family means finding all of them, and missing one
+// dispatcher.cpp, the component list of a family is implicit in whichever pipeline loads it. Adding a family means finding all of them, and missing one
 // does not fail to build -- it wedges that family's jobs in `queued`, silently.
 //
 // Registration replaces the switches. A family that forgets to register is
@@ -21,13 +19,11 @@
 // fact, and this struct is meant to be trusted. It lands with the LoRA
 // migration, modelled from the code rather than guessed.
 
-#include "foxburrow/gpu_class.hpp"
 #include "foxburrow/model.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model_type.hpp"
 
 #include <cstddef>
-#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,20 +46,6 @@ struct FamilyTraits {
     // Components the family loads. Used for keep-set construction and for
     // reporting; NOT for costing (that stays per-stage).
     std::vector<ModelSubkind> components;
-
-    // KEEP HEURISTIC ONLY -- "is it worth holding this family's working set on
-    // this card rather than tearing it down on the next switch". It is
-    // deliberately allowed to UNDER-declare where a family's stages sequence
-    // and never coexist: making LTX declare its honest ~25 GiB peak would make
-    // have_room() false on every card in the fleet and re-create the
-    // unconditional teardown, 3-8x per job instead of once. The authoritative
-    // per-stage number remains Stage::expected_vram_cost(const Gpu&).
-    //
-    // It takes a GpuClass because quantization is a per-card fork of the same
-    // master, and the forks are not small: LTX's Gemma is 8900 MiB packed on
-    // Blackwell and 24576 MiB dequantised on Ada -- a 2.76x error, in the
-    // dangerous direction, for any card that cannot execute NVFP4.
-    std::function<std::size_t(const GpuClass&)> keep_estimate;
 
     // Does this family's pipeline actually CONSUME init_image / init_mask?
     //
@@ -116,8 +98,7 @@ public:
     [[nodiscard]] std::vector<ModelFamily> families() const;
 
     // Called once at startup. Throws naming the offending family if one is
-    // registered without a defining stage or a keep estimate -- both are
-    // load-bearing, and a null one fails much later and much less clearly.
+    // registered without a defining stage or components.
     void validate() const;
 
 private:

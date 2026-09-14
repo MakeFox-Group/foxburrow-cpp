@@ -1560,7 +1560,7 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
         StageResourcePlanScope selection(plan);
         MetaOperatorPlanningScope operators(card.cuda_index(), *plan, card.total_vram_bytes());
         torch::NoGradGuard no_grad;
-        MetaAllocationTraceScope trace(512);
+        MetaAllocationTraceScope trace(512, true);
         torch::Tensor output;
         if (denoise) {
             if (metadata.size() != 4) throw std::logic_error("Anima denoise requires four retained inputs");
@@ -1579,6 +1579,7 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
         const auto peak = trace.peak_bytes();
         const auto described = checked_resource_add(plan->output_bytes, plan->library_workspace_bytes);
         plan->activation_bytes = peak > described ? peak - described : 0;
+        plan->workspace_reuse_bytes = trace.graph_pool_bytes();
         plan->operator_invocations = trace.allocation_count();
         plan->compute_operations += static_cast<double>(trace.allocated_bytes());
         if (denoise && runtime_tuning().anima.fp8_enabled) plan->complete = false;

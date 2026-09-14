@@ -1023,12 +1023,14 @@ struct VideoEncoderPool {
     using Impl = VideoEncoderSession::Impl;
     std::mutex mutex;
     std::vector<Impl*> sessions;
+    bool stopping = false;
     static VideoEncoderPool& instance() { static auto* pool = new VideoEncoderPool; return *pool; }
     static Impl* acquire(const VideoEncodeParams& params, int device);
     static void release(Impl* session) noexcept;
     static void return_completed(Impl* session) noexcept;
     static void initialize(int device, int width, int height, int count);
     static bool supports(int device, int width, int height);
+    static bool shutdown() noexcept;
 };
 
 VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
@@ -1312,6 +1314,7 @@ VideoEncoderPool::Impl* VideoEncoderPool::acquire(const VideoEncodeParams& param
     Impl* selected = nullptr;
     {
         std::lock_guard lock(pool.mutex);
+        TORCH_CHECK(!pool.stopping, "NVENC pool is shutting down");
         for (auto* session : pool.sessions)
             if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && !session->leased &&
                 session->max_width >= params.width && session->max_height >= params.height) {
@@ -1338,13 +1341,45 @@ void VideoEncoderPool::return_completed(Impl* session) noexcept {
 bool VideoEncoderPool::supports(int device, int width, int height) {
     auto& pool = instance();
     std::lock_guard lock(pool.mutex);
+    if (pool.stopping) return false;
     for (const auto* session : pool.sessions)
         if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && session->max_width >= width && session->max_height >= height)
             return true;
     return false;
 }
+bool VideoEncoderPool::shutdown() noexcept {
+    auto& pool = instance();
+    std::vector<Impl*> sessions;
+    {
+        std::lock_guard lock(pool.mutex);
+        pool.stopping = true;
+        sessions.swap(pool.sessions);
+    }
+    bool released = true;
+    for (auto* session : sessions) {
+        // Unknown completion must retain every native object. Process recovery
+        // releases it; calling SDK teardown after abandonment is unsafe.
+        if (session->leased || !session->healthy.load(std::memory_order_acquire)) {
+            released = false;
+            continue;
+        }
+        auto claim = session->retirement_arena->driver_claim();
+        if (!claim) {
+            session->quarantine();
+            released = false;
+            continue;
+        }
+        session->pooled = false;
+        released = session->teardown() && released;
+        delete session;
+    }
+    return released;
+}
 void initialize_video_encoder_pool(int device, int max_width, int max_height, int count) {
     VideoEncoderPool::initialize(device, max_width, max_height, count);
+}
+bool shutdown_video_encoder_pool() noexcept {
+    return VideoEncoderPool::shutdown();
 }
 StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& inputs, int device) {
     TORCH_CHECK(!inputs.empty() && inputs.front().defined(), "video encoder plan requires decoded frames");

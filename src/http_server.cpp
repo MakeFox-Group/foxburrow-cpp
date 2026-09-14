@@ -1917,7 +1917,17 @@ void ws_handle_claim(WSSession& session,
     // point (past every refusal), never at the probe.
     bool hint_burrow_taking_job = false;
     try {
-        if (kind_str == "upscale") {
+        if (kind_str == "tag") {
+            if (image_bytes.empty())
+                return err("missing_payload", "tag: expected binary attachment");
+            job = std::make_shared<foxburrow::TagJob>(
+                job_id,
+                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                    foxburrow::ModelSubkind::Tagger,
+                    dispatcher.resolve_tagger_name(get_or<std::string>(q, "model", ""))},
+                std::move(image_bytes), get_or<float>(q, "threshold", 0.2f),
+                std::max(1, get_or<int>(q, "top_k", 250)));
+        } else if (kind_str == "upscale") {
             if (image_bytes.empty())
                 return err("missing_payload", "upscale: expected binary attachment");
             job = std::make_shared<foxburrow::UpscaleJob>(

@@ -18,7 +18,7 @@
 // A residency estimate that does not take the GpuClass is wrong by those
 // factors -- which is exactly what kAnimaStackReserveBytes is today: one 5000
 // MiB constant that over-reserves ~1.7x on every fp8-capable card in the fleet.
-// So keep_estimate, weight_bytes and every dtype choice take a GpuClass, never
+// So weight_bytes and every dtype choice take a GpuClass, never
 // an architecture enum and never a bare device index.
 
 #include "foxburrow/pcie_topology.hpp"

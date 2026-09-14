@@ -150,8 +150,8 @@ torch::Tensor LtxVaeDownsampleImpl::forward(const torch::Tensor& x_in_raw) {
     // Skip: space-to-depth of the padded input, averaged down in groups.
     auto skip = space_to_depth(x, st_, sh_, sw_);
     const int64_t B = skip.size(0);
-    skip = skip.view({B, out_ch_, group_size_, skip.size(2), skip.size(3), skip.size(4)})
-               .mean(2);
+    skip = reduce_tensor(skip.view({B, out_ch_, group_size_, skip.size(2), skip.size(3), skip.size(4)}),
+                         2, Fp32Reduction::Mean);
 
     auto y = space_to_depth(causal_conv(conv, x, /*causal=*/true), st_, sh_, sw_);
 
@@ -274,10 +274,10 @@ LtxVideoVAEImpl::LtxVideoVAEImpl() {
     // shifts the decoded range.
     mean_of_means_ = register_buffer(
         "per_channel_statistics_mean_of_means",
-        torch::zeros({kLatentChannels}, torch::kFloat32));
+        torch::zeros({kLatentChannels}, nn::construction_options(torch::TensorOptions().dtype(torch::kFloat32))));
     std_of_means_ = register_buffer(
         "per_channel_statistics_std_of_means",
-        torch::ones({kLatentChannels}, torch::kFloat32));
+        torch::ones({kLatentChannels}, nn::construction_options(torch::TensorOptions().dtype(torch::kFloat32))));
 }
 
 std::int64_t ltx_vae_spatial_halo() {

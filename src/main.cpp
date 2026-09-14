@@ -2552,6 +2552,7 @@ int main(int argc, char** argv) {
     // HTTP-server-failed exit below (round-6 audit): driver.start() has
     // already run, so a failed bind must unwind everything the normal path
     // does or static destruction runs over live threads.
+    bool native_exit_safe = true;
     const auto teardown = [&]() {
         driver.stop();
         // Background fp8 weight-cache writes outlive the stage that started
@@ -2585,6 +2586,7 @@ int main(int argc, char** argv) {
             auto* arena = fb::FbCudaAllocator::instance().arena(device);
             if (arena && !arena->failed_completion()) arena->settle_deferred_releases();
         }
+        native_exit_safe = foxburrow::shutdown_video_encoder_pool();
         foxburrow::HostWeightSlab::settle_deferred_releases(SIZE_MAX);
         foxburrow::CpuMeter::instance().stop();
         foxburrow::DemandTracker::instance().detach();
@@ -2607,6 +2609,11 @@ int main(int argc, char** argv) {
         spdlog::error("HTTP server failed to start on {}:{}: {}",
                       ini.server.address, port, e.what());
         teardown();
+        if (!native_exit_safe) {
+            spdlog::error("shutdown retains quarantined native resources; skipping library exit handlers");
+            spdlog::shutdown();
+            std::_Exit(2);
+        }
         return 2;
     }
     foxburrow::HttpServer& server = *server_opt;
@@ -2623,5 +2630,10 @@ int main(int argc, char** argv) {
     shutdown_watcher.join();
     teardown();   // see the lambda above the HttpServer construction
     spdlog::info("shutdown complete");
+    if (!native_exit_safe) {
+        spdlog::error("shutdown retains quarantined native resources; skipping library exit handlers");
+        spdlog::shutdown();
+        std::_Exit(2);
+    }
     return 0;
 }

@@ -13,7 +13,6 @@
 #include "foxburrow/video_encoder.hpp"
 
 #include "foxburrow/component_id.hpp"
-#include "foxburrow/cost_model.hpp"
 #include "foxburrow/nvfp4_native.hpp"   // has_nvfp4_tensorcores — packed-vs-dequant residency
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / LoraBakeScope — per-component LOAD_* timing rows
 #include "foxburrow/runtime_tuning.hpp"   // [ltx] scheduler ladder parameters
@@ -343,37 +342,6 @@ std::filesystem::path ltx_gemma_path() {
     return g_ltx_dir / kGemmaFile;
 }
 
-std::size_t ltx_gemma_resident_bytes(torch::Device device) {
-    // Which FILE is installed decides the floor; which CARD it lands on decides
-    // whether the packed form survives. Resolve both, never assume.
-    const bool nvfp4_build =
-        ltx_gemma_path().filename() == std::filesystem::path(kGemmaFileNvfp4);
-    const bool fp4_cores = foxburrow::nvfp4::has_nvfp4_tensorcores(device);
-    // This decision moves the declaration by 15 GiB, which is the difference
-    // between placeable and permanently deferred. Say it out loud, once per
-    // device, so a wrong answer is visible instead of inferred from a DEFER.
-    {
-        static std::mutex mu;
-        static std::set<int> seen;
-        const int idx = device.is_cuda() ? device.index() : -1;
-        std::lock_guard lk(mu);
-        if (seen.insert(idx).second) {
-            spdlog::info("[ltx-gemma] cuda:{} nvfp4_build={} fp4_tensorcores={} -> declaring {} MiB",
-                         idx, nvfp4_build, fp4_cores,
-                         (!nvfp4_build ? vram_coeff::kLtxGemmaBytesFp8
-                                       : fp4_cores ? vram_coeff::kLtxGemmaBytesNvfp4
-                                                   : vram_coeff::kLtxGemmaBytesNvfp4OnAda)
-                             / (1024 * 1024));
-        }
-    }
-    if (!nvfp4_build) return vram_coeff::kLtxGemmaBytesFp8;
-    if (fp4_cores) return vram_coeff::kLtxGemmaBytesNvfp4;
-    // NVFP4 weights on a card with no fp4 tensor cores get dequantised to BF16
-    // at load. Report that honestly so the stage is refused rather than OOMing
-    // partway through materialising a 12B model.
-    return vram_coeff::kLtxGemmaBytesNvfp4OnAda;
-}
-
 // One process-wide cache per component, so the VRAM ledger sees LTX residency
 // and can evict ACROSS families. Without these the pipeline held its modules
 // privately: the registry reported tracked=0 against 14.7 GiB of untracked
@@ -666,118 +634,6 @@ LtxConnector& LtxPipeline::load_audio_conn() {
 }
 bool LtxPipeline::conn_loaded() const { return static_cast<bool>(conn_); }
 
-// Resident footprint of the 48 transformer blocks at their STORED dtype
-// (packed NVFP4 U8, fp8, or bf16) — what load_block allocates when not
-// streaming. Summed from the file header, so it reflects the real on-card cost
-// whichever quantisation the checkpoint uses.
-// MEASURED resident working set for the whole LTX family, from the INSTALLED
-// files' real tensor shapes — not from hand-written constants.
-//
-// Every vram_coeff figure for this family is a number somebody wrote down once,
-// and NVFP4 is exactly the case where that fails: the packed weights are
-// ~4.25 bits/param, so a constant carried over from a bf16 or fp8 build is off
-// by 3-4x, and the SAME file dequantises to something completely different on a
-// card with no fp4 tensor cores. kLtxDitResidentBytes in particular was 10240
-// MiB because someone (me) rounded a log line up.
-//
-// The safetensors headers are already parsed and cached, so summing the real
-// byte counts costs nothing. Measured once per (arch) and memoised — the
-// installed checkpoint does not change under a running daemon, and a fresh
-// install goes through inventory + restart.
-//
-// Returns 0 if the files are not present or not yet configured, so the caller
-// can fall back rather than declaring a bogus zero-footprint family.
-static std::size_t ltx_block_resident_bytes(const SafetensorsFile& f);
-
-std::size_t ltx_measured_keep_bytes(bool fp4_cores) {
-    static std::mutex mu;
-    static std::map<bool, std::size_t> memo;
-    {
-        std::lock_guard lk(mu);
-        auto it = memo.find(fp4_cores);
-        if (it != memo.end()) return it->second;
-    }
-    std::size_t total = 0;
-    try {
-        // DiT: the resident set is the transformer blocks plus the head/tail.
-        // Summing the WHOLE file would overstate — an NVFP4 checkpoint carries
-        // more than one quantisation of some tensors and the loader picks per
-        // tensor, so only the blocks are a sound measured floor. The ~2% head
-        // allowance is what the registry consistently records above the block
-        // total (9.8 GiB blocks -> 10011 MiB resident).
-        auto df = SafetensorsFile::open_header(ltx_dit_path());
-        const std::size_t blocks = ltx_block_resident_bytes(*df);
-        if (blocks == 0) return 0;
-        total += blocks + blocks / 50;
-
-        // Gemma: packed NVFP4 stays packed where there are fp4 tensor cores and
-        // is dequantised at load where there are not. Measure the packed file
-        // and scale by the ratio the existing calibrated constants encode, so
-        // the arch fork keeps its measured basis instead of being re-guessed.
-        auto gf = SafetensorsFile::open_header(ltx_gemma_path());
-        const std::size_t gemma_packed = gf->sum_bytes_with_prefix("");
-        if (gemma_packed == 0) return 0;
-        total += fp4_cores
-            ? gemma_packed
-            : static_cast<std::size_t>(
-                  static_cast<double>(gemma_packed)
-                  * (static_cast<double>(vram_coeff::kLtxGemmaBytesNvfp4OnAda)
-                     / static_cast<double>(vram_coeff::kLtxGemmaBytesNvfp4)));
-
-        // VAE: loaded wholesale, so the file total IS the resident total.
-        auto tf = SafetensorsFile::open_header(ltx_vae_path());
-        total += tf->sum_bytes_with_prefix("");
-
-        // Connectors live inside the DiT file under their own prefixes and are
-        // loaded wholesale. Measured the same way rather than assumed. These
-        // MUST be the loader's real key prefixes (ltx_dit.cpp uses the same
-        // strings) — the short forms "connector."/"audio_connector." matched
-        // nothing and silently contributed 0, under-counting the family keep
-        // estimate by ~3.8 GiB.
-        total += df->sum_bytes_with_prefix(
-                     "model.diffusion_model.video_embeddings_connector.")
-               + df->sum_bytes_with_prefix(
-                     "model.diffusion_model.audio_embeddings_connector.");
-    } catch (const std::exception& e) {
-        spdlog::warn("[ltx] measured keep-estimate unavailable ({}) — falling back "
-                     "to the vram_coeff constants", e.what());
-        return 0;
-    }
-    std::lock_guard lk(mu);
-    memo[fp4_cores] = total;
-    spdlog::info("[ltx] MEASURED family working set (fp4_cores={}): {:.2f} GiB "
-                 "— from the installed files' real shapes, not constants",
-                 fp4_cores, total / 1073741824.0);
-    return total;
-}
-
-static std::size_t ltx_block_resident_bytes(const SafetensorsFile& f) {
-    std::size_t total = 0;
-    for (const auto& k : f.keys())
-        if (k.find("transformer_blocks.") != std::string::npos)
-            if (auto e = f.get(k)) total += e->bytes;
-    return total;
-}
-
-// Bytes of ONE transformer block — the unit the prefetch window is counted in.
-//
-// Needed because a STREAMING DiT is not weightless: it holds `lookahead` blocks
-// resident at a time, and that window is the whole of its block-side footprint.
-// Counting distinct `transformer_blocks.<N>.` indices rather than assuming a
-// count keeps this honest if the architecture changes.
-static std::size_t ltx_block_unit_bytes(const SafetensorsFile& f) {
-    std::set<std::string> idx;
-    for (const auto& k : f.keys()) {
-        const auto p = k.find("transformer_blocks.");
-        if (p == std::string::npos) continue;
-        const auto s = p + std::strlen("transformer_blocks.");
-        const auto e = k.find('.', s);
-        if (e != std::string::npos) idx.insert(k.substr(s, e - s));
-    }
-    if (idx.empty()) return 0;
-    return ltx_block_resident_bytes(f) / idx.size();
-}
-
 LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
     const auto plan = StageResourcePlanScope::current();
     TORCH_CHECK(plan && plan->complete, "LTX DiT requires a committed execution plan");
@@ -832,7 +688,10 @@ LtxVideoVAE& LtxPipeline::load_tae() {
         [](LtxVideoVAE&, torch::Device, c10::ScalarType, const std::shared_ptr<const Weights>&) {
             throw std::logic_error("LTX VAE materialization requires its prepared source master");
         }, "ltx", nullptr,
-        [](LtxVideoVAE& model, torch::Device, c10::ScalarType) { model = LtxVideoVAE(); },
+        [](LtxVideoVAE& model, torch::Device, c10::ScalarType) {
+            ShapeModuleConstructionScope shape;
+            model = LtxVideoVAE();
+        },
         {}, 0, [source](torch::Device, c10::ScalarType dtype) { return ltx_vae_host_weights(source, dtype); }, lane_slot());
     tae_ = loaded.model; tae_mu_ = loaded.mu; tae_token_ = loaded.token;
     return tae_;

@@ -26,7 +26,7 @@
 
 #include <spdlog/spdlog.h>
 
-#include "foxburrow/family_traits.hpp"   // keep_estimate: the family working set
+#include "foxburrow/family_traits.hpp"
 #include "foxburrow/gpu_class.hpp"       // GpuClass::of — quantisation is per-card
 
 #include <algorithm>

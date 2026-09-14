@@ -17,7 +17,7 @@ public:
     BiRefNetTrace(const Weights& weights, const Gpu& card, StageResourcePlan& plan)
         : weights_(weights), card_(card), plan_(plan),
           workspace_limit_(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index())) {}
-    ResourceLiveness live;
+    ResourceLiveness live{true};
     Value tensor(std::vector<std::int64_t> shape, c10::ScalarType dtype = c10::kHalf) {
         return live.tensor(std::move(shape), dtype);
     }
@@ -47,6 +47,7 @@ public:
             geometry.weight_shape[1] * geometry.weight_shape[2] * geometry.weight_shape[3];
         ++plan_.operator_invocations;
         auto result = tensor(output, input.dtype);
+        live.scratch(selected->workspace_bytes());
         // The public convolution adds bias after cuDNN's bias-free result.
         return pointwise(result);
     }
@@ -320,13 +321,12 @@ StageResourcePlan bgremover_resource_plan(const std::shared_ptr<ModelBase>& prep
         plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, aligned_device_tensor_bytes(source->get(name)->nbytes()));
     plan.initial_h2d_bytes = source->bytes();
     BiRefNetTrace trace(*source, card, plan);
-    const auto input = trace.tensor({1, 3, 1024, 1024});
+    const auto input = trace.live.external_tensor({1, 3, 1024, 1024}, c10::kHalf);
     const auto output = trace.forward(input);
     const auto nonfinite_flag = trace.tensor({1}, c10::kInt);
     plan.output_bytes = output.back().bytes();
-    if (trace.live.peak_bytes() < checked_resource_add(input.bytes(), plan.output_bytes))
-        throw std::logic_error("BiRefNet resource declaration ownership underflow");
-    plan.activation_bytes = trace.live.peak_bytes() - input.bytes() - plan.output_bytes;
+    plan.activation_bytes = trace.live.peak_bytes();
+    plan.workspace_reuse_bytes = trace.live.graph_pool_bytes();
     plan.complete = true;
     Cached stored{cache_key, plan}, retired;
     stored.plan.prepared_models.clear();

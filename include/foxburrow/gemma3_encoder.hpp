@@ -112,10 +112,11 @@ public:
     explicit Gemma3EncoderImpl(const Gemma3Config& cfg = {});
 
     // CPU embedding [B,T,H] BF16 and mask [B,T] int64 are prepared before
-    // dispatch. Returns [B, layers+1, T, hidden] — the input to
+    // dispatch. Returns [B, layers+1, real_tokens, hidden] — the input to
     // each layer followed by the final normed output. That is what LTX's
     // projection expects; returning only the last state is a different model.
     torch::Tensor encode_all_hidden(const torch::Tensor& embedding, const torch::Tensor& mask,
+                                    std::int64_t real_tokens,
                                     torch::Device device, c10::ScalarType dtype);
 
     // Reads through a WeightSource: the file on the cold load, the host

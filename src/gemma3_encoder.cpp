@@ -152,6 +152,7 @@ std::vector<torch::Tensor> Gemma3EncoderImpl::build_rope(int64_t T, torch::Devic
 
 torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embedding,
                                                    const torch::Tensor& mask,
+                                                   std::int64_t real_tokens,
                                                    torch::Device device,
                                                    c10::ScalarType dtype) {
     torch::NoGradGuard ng;
@@ -162,6 +163,7 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
                 mask.size(0) == embedding.size(0) && mask.size(1) == embedding.size(1),
                 "Gemma requires prepared CPU embedding and mask tensors");
     const int64_t B = embedding.size(0), T = embedding.size(1);
+    TORCH_CHECK(real_tokens > 0 && real_tokens <= T, "Gemma has an invalid real-token suffix");
     auto x = embedding.to(device, dtype, /*non_blocking=*/true);
     // Gemma scales the embedding by sqrt(hidden). Do it in fp32: sqrt(3840) is
     // ~62 and bf16 has 8 mantissa bits.
@@ -185,20 +187,21 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
     auto rope_g = build_rope(T, device, dtype, /*global=*/true);
     auto rope_l = build_rope(T, device, dtype, /*global=*/false);
 
-    // 49 states: the INPUT to each layer, then the final normed output.
-    std::vector<torch::Tensor> states;
-    states.reserve(static_cast<std::size_t>(cfg_.layers) + 1);
+    // Attention still uses the complete padded sequence. Projection consumes
+    // only the real-token suffix, so copy that suffix into its final history
+    // storage before the next layer releases the full activation.
+    auto states = torch::empty({B, static_cast<int64_t>(cfg_.layers) + 1,
+                                real_tokens, cfg_.hidden}, fopt);
     for (int i = 0; i < cfg_.layers; ++i) {
-        states.push_back(x);
+        states.select(1, i).copy_(x.narrow(1, T - real_tokens, real_tokens));
         auto& L = layers_[static_cast<std::size_t>(i)];
         const bool sliding = L->sliding_;
         x = L->forward(x, sliding ? rope_l[0] : rope_g[0],
                           sliding ? rope_l[1] : rope_g[1],
                           sliding ? slide_mask : full_mask);
     }
-    states.push_back(norm->forward(x));
-
-    return torch::stack(states, 1);   // [B, 49, T, hidden]
+    states.select(1, cfg_.layers).copy_(norm->forward(x).narrow(1, T - real_tokens, real_tokens));
+    return states;   // [B, layers+1, real_tokens, hidden]
 }
 
 // ---------------------------------------------------------------------------

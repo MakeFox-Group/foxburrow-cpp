@@ -100,6 +100,8 @@ public:
             const auto workspace = fp32_reduction_workspace(device, input.shape,
                 static_cast<int>(input.shape.size()) - 1);
             plan.library_workspace_bytes = std::max(plan.library_workspace_bytes, workspace);
+            trace_reduction_storage(memory, device, input.shape,
+                static_cast<int>(input.shape.size() - 1), c10::kFloat);
             auto shifted = pointwise(mean);
             inverse = pointwise(shifted);
         }
@@ -154,6 +156,11 @@ public:
         q = rotate(q);
         k = rotate(k);
         auto attended = memory.tensor({batch, model.heads, tokens, model.head_width}, dtype);
+        {
+            std::vector<Value> scratch;
+            for (const auto bytes : attention->storage_allocations())
+                scratch.push_back(memory.tensor({static_cast<std::int64_t>(bytes)}, c10::kByte));
+        }
         plan.compute_operations += 4.0 * batch * model.heads * tokens * tokens * model.head_width;
         plan.operator_invocations += attention->backend() == AttentionBackend::Math
             ? 6 * static_cast<std::uint64_t>((tokens + attention->query_tile() - 1) / attention->query_tile())

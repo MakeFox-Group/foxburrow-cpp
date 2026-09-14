@@ -128,7 +128,7 @@ std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
         StageResourcePlan operators;
         operators.attention_query_tile = query_tile;
         operators.forward_count = forwards;
-        ResourceLiveness memory;
+        ResourceLiveness memory(true);
         std::vector<ResourceLiveness::Value> packed;
         if (anima) {
             packed.push_back(memory.tensor({1, prepared.anima_text->qwen_tokens, model.hidden}, dtype));
@@ -150,6 +150,7 @@ std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
             } else operators.output_bytes = output.bytes();
         }
         operators.activation_bytes = memory.peak_bytes() - operators.output_bytes;
+        operators.workspace_reuse_bytes = memory.graph_pool_bytes();
         // At-output factors add both retained storage and forward operators;
         // their CPU preparation is integrated separately from base weights.
         operators.complete = !anima || factors;

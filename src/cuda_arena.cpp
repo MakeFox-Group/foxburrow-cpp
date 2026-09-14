@@ -3,6 +3,7 @@
 #include "foxburrow/cuda_arena.hpp"
 
 #include "foxburrow/stage_profiler.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -2633,7 +2634,10 @@ bool Arena::wait_events_(const std::vector<cudaEvent_t>& evs, int ms) noexcept {
 // waits) — the 60-117 s denoise serialization lives in violating that.
 bool Arena::create_pool(PoolId id) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (abandoned_.load(std::memory_order_relaxed) || id == PoolId{}) return false;
+    // The maximum first word belongs exclusively to execution workspace
+    // pools. External graph/private pool identities cannot alias that space.
+    if (abandoned_.load(std::memory_order_relaxed) || id == PoolId{} ||
+        id.first == std::numeric_limits<std::uint64_t>::max()) return false;
     auto [it, inserted] = private_pools_.try_emplace(id);
     auto& pool = it->second;
     if (inserted) pool.generation = next_pool_generation_++;
@@ -2650,6 +2654,27 @@ bool Arena::release_pool(PoolId id) noexcept {
     if (it == private_pools_.end() || it->second.use_count <= 0) return false;
     --it->second.use_count;
     return true;
+}
+
+void Arena::release_execution(const std::string& owner) noexcept {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto execution = execution_pools_.find(owner);
+            execution != execution_pools_.end()) {
+            if (auto pool = private_pools_.find(execution->second);
+                pool != private_pools_.end()) {
+                pool->second.use_count = 0;
+                pool->second.release_cache = true;
+                pool_retirement_pending_ = true;
+            }
+            execution_pools_.erase(execution);
+            if (!abandoned_.load(std::memory_order_relaxed) && !completion_failed())
+                drain_pool_caches_locked_();
+        }
+    }
+    // Every surviving allocation retains its execution identity and physical
+    // charge after the reservation ends, through its final completion fence.
+    space_.release_execution(owner);
 }
 
 int Arena::pool_use_count(PoolId id) const noexcept {
@@ -2733,7 +2758,8 @@ void Arena::drain_pool_caches_locked_() noexcept {
     for (auto pit = private_pools_.begin(); pit != private_pools_.end();) {
         auto& pool = pit->second;
         if (pool.use_count == 0 && pool.release_cache) pool_retirement_pending_ = true;
-        if (pool.use_count != 0 || pool.live_blocks != 0 || !pool.release_cache) {
+        if (pool.use_count != 0 || (!pool.execution_workspace && pool.live_blocks != 0) ||
+            !pool.release_cache) {
             ++pit;
             continue;
         }
@@ -2741,7 +2767,7 @@ void Arena::drain_pool_caches_locked_() noexcept {
             const auto base = *bit;
             auto& block = pool_blocks_.at(base);
             if (quarantined_locked_(base)) block.quarantined = true;
-            if (block.quarantined || block.retiring) { ++bit; continue; }
+            if (block.live || block.quarantined || block.retiring) { ++bit; continue; }
             if (pending_blocks_.count(base) != 0 ||
                 stream_uses_.at(base).capture_deferred) { ++bit; continue; }
             // The graph may have replayed long after the tensor's logical
@@ -2822,6 +2848,38 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     //    below see the granules a finished stream just made harvestable.
     if (!slot_fences_.empty()) sweep_slot_fences_locked_();
 
+    if (pool_id == PoolId{} && (lt == Lifetime::Transient || lt == Lifetime::Workspace)) {
+        const auto plan = foxburrow::StageResourcePlanScope::current();
+        const auto& owner = ExecutionScope::current();
+        if (plan && plan->workspace_reuse_bytes != 0 && owner) {
+            try {
+                auto execution = execution_pools_.find(*owner);
+                if (execution == execution_pools_.end()) {
+                    if (next_execution_pool_id_ == std::numeric_limits<std::uint64_t>::max())
+                        throw std::overflow_error("execution workspace pool identity exhausted");
+                    const PoolId id{std::numeric_limits<std::uint64_t>::max(),
+                                    next_execution_pool_id_++};
+                    auto [pool, inserted] = private_pools_.try_emplace(id);
+                    if (!inserted)
+                        throw std::logic_error("execution workspace pool identity collision");
+                    pool->second.generation = next_pool_generation_++;
+                    pool->second.use_count = 1;
+                    pool->second.execution_workspace = true;
+                    try {
+                        execution = execution_pools_.emplace(*owner, id).first;
+                    } catch (...) {
+                        private_pools_.erase(pool);
+                        throw;
+                    }
+                }
+                pool_id = execution->second;
+            } catch (...) {
+                out.error = std::current_exception();
+                return out;
+            }
+        }
+    }
+
     std::uint64_t pool_generation = 0;
     if (pool_id != PoolId{}) {
         auto pit = private_pools_.find(pool_id);
@@ -2849,7 +2907,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             out.span = block.span;
             return out;
         }
-        lt = Lifetime::Pool;
+        if (!pool.execution_workspace) lt = Lifetime::Pool;
     }
 
     if (lt == Lifetime::Weights || lt == Lifetime::Ring) {
@@ -3544,6 +3602,7 @@ Span Arena::abandon() noexcept {
         pool.resources = nullptr;
     }
     private_pools_.clear();
+    execution_pools_.clear();
     quarantined_spans_.clear();
     for (auto& [base, record] : stream_uses_) {
         (void)base;

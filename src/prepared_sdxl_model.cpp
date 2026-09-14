@@ -36,10 +36,21 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::snapshot() const {
 
 void PreparedSdxlModel::prepare_image_inputs(Job& owner, const GenerateParams& req, const ClipBPE& tokenizer) {
     if (owner.attempt_id() != attempt_) throw std::logic_error("image preparation attempt changed");
+    const auto require_live = [&] {
+        const auto state = owner.state();
+        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled)
+            throw CancelledSignal{};
+    };
+    require_live();
     const auto weights = snapshot();
-    if (!weights) throw std::logic_error("image preparation preceded model metadata");
+    if (!weights) {
+        require_live();
+        throw std::logic_error("image preparation preceded model metadata");
+    }
     const auto prepared = prepare_sdxl_inpaint_host(req, weights->inference_dtype);
+    require_live();
     const auto prompts = prepare_sdxl_prompts_host(req, tokenizer);
+    require_live();
     owner.add_hold(std::const_pointer_cast<PreparedSdxlPrompts>(prompts));
     owner.add_hold(std::const_pointer_cast<PreparedInpaint>(prepared));
     std::lock_guard lock(mu_);

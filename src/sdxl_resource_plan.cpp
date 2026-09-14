@@ -158,7 +158,7 @@ public:
             plan_.initial_h2d_bytes = checked_resource_add(plan_.initial_h2d_bytes, bytes);
         }
     }
-    ResourceLiveness memory;
+    ResourceLiveness memory{true};
     PlannedValue pointwise(const PlannedValue& x) {
         ++plan_.operator_invocations;
         plan_.compute_operations += static_cast<double>(ResourceLiveness::bytes(x.shape, c10::kByte));
@@ -206,13 +206,16 @@ public:
         geometry.deterministic = at::globalContext().deterministicCuDNN();
         geometry.allow_tf32 = at::globalContext().allowTF32CuDNN();
         const auto native = prepare_convolution(card_.cuda_index(), geometry, limit_);
-        plan_.convolution_plans.push_back(native);
+        if (std::find(plan_.convolution_plans.begin(), plan_.convolution_plans.end(), native) == plan_.convolution_plans.end())
+            plan_.convolution_plans.push_back(native);
         plan_.library_workspace_bytes = std::max(plan_.library_workspace_bytes, native->workspace_bytes());
         ++plan_.operator_invocations;
         const auto output = native->output_shape();
         plan_.compute_operations += static_cast<double>(ResourceLiveness::bytes(output, c10::kByte))
             * shape[1] * shape[2] * shape[3] * 2.0;
-        return memory.tensor(output, dtype_);
+        auto result = memory.tensor(output, dtype_);
+        memory.scratch(native->workspace_bytes());
+        return result;
     }
     PlannedValue resblock(const PlannedValue& x, const std::string& name) {
         auto h = conv(pointwise(norm(x, name + ".norm1")), name + ".conv1");
@@ -245,6 +248,11 @@ public:
         ++plan_.operator_invocations;
         plan_.compute_operations += static_cast<double>(x.shape[0]) * tokens * tokens * x.shape[1] * 4.0;
         auto out = memory.tensor(x.shape, dtype_);
+        {
+            std::vector<PlannedValue> scratch;
+            for (const auto bytes : native->storage_allocations())
+                scratch.push_back(memory.tensor({static_cast<std::int64_t>(bytes)}, c10::kByte));
+        }
         // SDPA output is transposed back to NCHW; cuDNN requires contiguous
         // convolution input for the projection. Its copy overlaps output.
         const auto contiguous = memory.like(out);
@@ -320,9 +328,17 @@ public:
         auto accumulator = memory.tensor({x.shape[0], channels, oh, ow}, c10::kFloat);
         const auto blend = memory.tensor({1, 1, oh, ow}, c10::kFloat);
         const auto fh = encode ? th : th * 8, fw = encode ? tw : tw * 8;
-        const auto feather_h = memory.tensor({fh}, c10::kFloat);
-        const auto feather_w = memory.tensor({fw}, c10::kFloat);
-        memory.scratch(ResourceLiveness::bytes({2 * (std::max(fh, fw) / 2 + 1)}, c10::kFloat));
+        const auto make_feather = [&](std::int64_t extent) {
+            auto mask = memory.tensor({extent}, c10::kFloat);
+            if (overlap > 0) {
+                const auto fade = std::min<std::int64_t>(encode ? overlap : overlap * 8, extent / 2);
+                const auto ramp = memory.tensor({fade + 1}, c10::kFloat);
+                const auto reversed = memory.tensor({fade}, c10::kFloat);
+            }
+            return mask;
+        };
+        const auto feather_h = make_feather(fh);
+        const auto feather_w = make_feather(fw);
         const auto feather = memory.tensor({fh, fw}, c10::kFloat);
         const auto before_operations = plan_.compute_operations;
         const auto before_calls = plan_.operator_invocations;
@@ -335,11 +351,22 @@ public:
             const auto multiply = memory.tensor({x.shape[0], channels, fh, fw}, c10::kFloat);
             (void)multiply;
         };
-        trace_group(batch);
-        const auto group_operations = plan_.compute_operations - before_operations;
-        const auto group_calls = plan_.operator_invocations - before_calls;
-        plan_.compute_operations += group_operations * static_cast<double>(tiles / batch - 1);
-        plan_.operator_invocations += group_calls * static_cast<std::uint64_t>(tiles / batch - 1);
+        const auto full_groups = tiles / batch;
+        for (std::int64_t group = 0; group < full_groups; ++group) {
+            const auto before_pool = memory.graph_pool_bytes();
+            trace_group(batch);
+            if (before_pool == memory.graph_pool_bytes()) {
+                // Every group's temporaries are dead here. An unchanged pool
+                // has the same free size multiset, so all remaining identical
+                // groups reuse this exact set of slots.
+                const auto traced = static_cast<double>(group + 1);
+                const auto remaining = static_cast<std::uint64_t>(full_groups - group - 1);
+                plan_.compute_operations += (plan_.compute_operations - before_operations) / traced * remaining;
+                plan_.operator_invocations += (plan_.operator_invocations - before_calls)
+                    / static_cast<std::uint64_t>(group + 1) * remaining;
+                break;
+            }
+        }
         if (tiles % batch) trace_group(tiles % batch);
         return accumulator;
     }
@@ -429,11 +456,11 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 const auto output = trace.memory.cast(scaled, prepared.inference_dtype);
                 (void)output;
             } else {
-                auto input = trace.memory.tensor({1, 4, height / 8, width / 8}, prepared.inference_dtype);
+                auto input = trace.memory.external_tensor({1, 4, height / 8, width / 8}, prepared.inference_dtype);
                 auto z = trace.pointwise(trace.memory.cast(input, c10::kFloat));
                 auto image = trace.tiled(z, false, tile, overlap, batch);
                 // Returned image validation may normalize a strided output.
-                trace.memory.scratch(checked_resource_add(image.bytes(), aligned_device_tensor_bytes(sizeof(std::int32_t))));
+                trace.memory.scratch(sizeof(std::int32_t));
                 z = {}; // helper owns the scaled latent until its return
                 auto image01 = trace.pointwise(trace.pointwise(trace.pointwise(image)));
                 image01 = trace.overlay(image01, request);
@@ -441,11 +468,10 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 const auto packed = trace.memory.cast(rounded, c10::kByte);
                 (void)packed;
             }
-            // Stage outputs are parked on CPU. The trace includes every GPU
-            // output and temporary through its last use, excluding libraries.
-            const auto retained_input = encode ? 0 : aligned_device_tensor_bytes(
-                ResourceLiveness::bytes({1, 4, height / 8, width / 8}, prepared.inference_dtype));
-            plan.activation_bytes = trace.memory.peak_bytes() - retained_input;
+            // GPU outputs, temporaries and native scratch share the same
+            // per-execution workspace pool. Existing input storage is external.
+            plan.activation_bytes = trace.memory.peak_bytes();
+            plan.workspace_reuse_bytes = trace.memory.graph_pool_bytes();
             plan.complete = true;
             alternatives.push_back(std::move(plan));
             if (batch == 1) break;
@@ -463,7 +489,7 @@ public:
         register_clip(false);
         register_clip(true);
     }
-    ResourceLiveness memory;
+    ResourceLiveness memory{true};
     PlannedValue pointwise(const PlannedValue& input) {
         ++plan.operator_invocations;
         plan.compute_operations += ResourceLiveness::bytes(input.shape, c10::kByte);
@@ -515,6 +541,11 @@ public:
         ++plan.operator_invocations;
         plan.compute_operations += 4.0 * heads * input.shape[1] * input.shape[1] * 64;
         auto output = memory.like(input);
+        {
+            std::vector<PlannedValue> scratch;
+            for (const auto bytes : selected->storage_allocations())
+                scratch.push_back(memory.tensor({static_cast<std::int64_t>(bytes)}, c10::kByte));
+        }
         output = memory.like(output); // transpose then contiguous
         return linear(output, weights, name + ".out_proj");
     }
@@ -568,9 +599,13 @@ public:
         const auto fp32 = memory.cast(input, c10::kFloat);
         const auto workspace = fp32_reduction_workspace(card.cuda_index(), input.shape, -1);
         plan.library_workspace_bytes = std::max(plan.library_workspace_bytes, workspace);
-        memory.scratch(aligned_device_tensor_bytes(sizeof(float)));
+        const auto reduce = [&] {
+            const auto scalar = memory.tensor({}, c10::kFloat);
+            trace_reduction_storage(memory, card.cuda_index(), input.shape, -1, c10::kFloat);
+        };
+        reduce();
         auto weighted = pointwise(fp32);
-        memory.scratch(aligned_device_tensor_bytes(sizeof(float)));
+        reduce();
         weighted = pointwise(weighted);
         if (dtype == c10::kHalf) {
             const auto mask = memory.tensor(input.shape, c10::kBool);
@@ -663,6 +698,7 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
     ClipStorageTrace trace(plan, prepared, card);
     for (const auto& [text, prompt] : prompts.by_text) { (void)text; trace.prompt(prompt); }
     plan.activation_bytes = trace.memory.peak_bytes();
+    plan.workspace_reuse_bytes = trace.memory.graph_pool_bytes();
     plan.complete = prepared.baked || prepared.stack.empty();
     return {std::move(plan)};
 }
@@ -704,7 +740,7 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         torch::Tensor input;
         if (!inputs.empty()) input = at::empty(inputs.front().sizes(),
             inputs.front().options().device(at::kMeta));
-        MetaAllocationTraceScope trace(512);
+        MetaAllocationTraceScope trace(512, true);
         MetaOperatorPlanningScope operators(card.cuda_index(), plan,
             fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
         auto output = sdxl_denoise_metadata_forward(prepared, request, conditioning,
@@ -712,6 +748,7 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         plan.output_bytes = aligned_device_tensor_bytes(output.nbytes());
         const auto separated = checked_resource_add(plan.output_bytes, plan.library_workspace_bytes);
         plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
+        plan.workspace_reuse_bytes = trace.graph_pool_bytes();
         plan.complete = true;
         alternatives.push_back(std::move(plan));
         if (!query_tile) {

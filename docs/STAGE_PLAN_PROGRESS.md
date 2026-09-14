@@ -73,10 +73,34 @@ First protocol run after the rewrite (2026-09-14):
 - The seventh accumulated build completed compilation, linking and the direct
   StageBus consumption tripwire. Native planning context initialization fixes
   are in the final incremental build; real protocol acceptance remains open.
-- Deferred cancellation cleanup: if cancellation releases prepared weights while
-  SDXL checkpoint loading finishes, image preparation can report missing model
-  metadata instead of the existing cancellation signal. Add terminal-state checks
-  around the subsequent image/prompt work in the next workload-fix batch.
+- Cancellation cleanup now checks terminal state around image/prompt preparation
+  and before diagnosing a missing weak metadata publication. This prevents a
+  completed checkpoint read from reporting missing metadata after cancellation
+  has already released that attempt's ownership. The source needs rebuilding.
 - Concurrent component-load telemetry still uses a process-wide allocation delta,
   which can include another lane's allocations. Replace it with component-owned
   allocation accounting before trusting residency-size and H2D cost telemetry.
+
+Second protocol run (`02d379a0bae74a81aca557302593f68b`):
+
+- UNet materialization and concurrent CLIP loading passed their former failure
+  points. The canonical workload was stopped after 6 errors, 4 interruptions and
+  268 unrun jobs. No completed generation passed acceptance.
+- SDXL and LTX workspace commitments were exceeded during ordinary forward
+  allocations. Native convolution scratch is present in the SDXL Meta replay.
+  The allocator retains every ordinary free behind an event, including storage
+  used only by the same lane stream; immediate logical storage reuse represented
+  by the replay is currently implemented only for private graph pools. The
+  allocator owner is correcting this lifetime mismatch; no family margin was
+  added to conceal it.
+- SDXL text, denoise and VAE plans now declare the best-fit workspace-pool
+  capacity reached by their allocation replay. Native scratch participates in
+  that replay, with individual buffers and actual lifetimes. Retained inputs
+  remain outside the pool; stage-specific input copies are separately funded.
+- RRDB plans now execute the actual prepared-stride network on Meta tensors,
+  replacing the previous residual/dense/upsample coefficient arithmetic. Uniform
+  tile groups are replayed until the free-size multiset repeats, after which
+  identical groups add compute cost without redundant metadata execution.
+- Shared convolution metadata now mirrors the installed backend's input memory
+  format selection and normalization copy. These changes need the next combined
+  build and real workload; the previous failed run remains the latest evidence.

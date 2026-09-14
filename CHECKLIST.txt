@@ -2,7 +2,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 
 [ ] means unfinished or not yet proven. Mark [x] only when the stated work is complete, with supporting evidence recorded in docs/VRAM_REDESIGN.md.
 
-Current status: replacement build 6 compiled, linked and started with four runners on both GPUs. First new real workload was stopped after seven execution/planning failures (four cancelled, 267 not submitted). Combined corrective build 7 follows fixes to weight-slot accounting, shape-to-device binding and native video metadata. Local daemon stopped; automatic restarts disabled. No passing new workload yet.
+Current status: build 8 ran real SDXL text and LTX text stages, but denoising exposed the common asynchronous workspace lifetime mismatch. Canonical run stopped with six errors, four interrupted, 268 not run. Tagger requests exposed missing WS claim wiring. Those fixes and explicit native encoder shutdown are in the next coordinated build. Service is stopped with Restart=no; no passing new workload yet.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
 

@@ -73,10 +73,9 @@ std::size_t output_storage(const std::vector<torch::Tensor>& outputs) {
 void finish_trace(StageResourcePlan& plan, const MetaAllocationTraceScope& trace,
                   const std::vector<torch::Tensor>& outputs) {
     plan.output_bytes = output_storage(outputs);
+    plan.workspace_reuse_bytes = trace.graph_pool_bytes();
     const auto assigned = checked_resource_add(plan.output_bytes, plan.library_workspace_bytes);
     plan.activation_bytes = trace.peak_bytes() > assigned ? trace.peak_bytes() - assigned : 0;
-    plan.operator_invocations = std::max<std::uint64_t>(1, trace.allocation_count());
-    plan.compute_operations = static_cast<double>(trace.allocated_bytes());
     plan.complete = true;
 }
 std::string component_kind(ModelSubkind component) {
@@ -163,7 +162,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             plan.resident_weights_bytes = resident.bytes();
             std::vector<Storage> blocks;
             for (const auto& layer : *model->llm->layers) { Storage block; block.module(*layer); blocks.push_back(std::move(block)); }
-            MetaAllocationTraceScope trace(512);
+            MetaAllocationTraceScope trace(512, true);
             const auto output = model->encode(*cpu.text);
             finish_trace(plan, trace, {output.states, output.tags});
             return modes(plan, stage, *prepared, ModelSubkind::H3Text, dtype, blocks,
@@ -178,7 +177,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             model->load(weights, meta, torch::kFloat16);
             Storage resident; resident.module(*model); plan.resident_weights_bytes = resident.bytes();
             auto latent = stage.op_tag() == "h3_vae_decode" && inputs.size() == 1 ? inputs.front().to(meta) : torch::Tensor{};
-            MetaAllocationTraceScope trace(512);
+            MetaAllocationTraceScope trace(512, true);
             torch::Tensor output;
             if (stage.op_tag() == "h3_image_encode") {
                 std::vector<torch::Tensor> rows;
@@ -212,7 +211,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             Storage resident; resident.module(*model); plan.resident_weights_bytes = resident.bytes();
             if (inputs.size() != 1) throw std::logic_error("H3 audio decode input geometry missing");
             auto latent = inputs.front().to(meta);
-            MetaAllocationTraceScope trace(512);
+            MetaAllocationTraceScope trace(512, true);
             auto output = model->decode(latent).squeeze(0);
             finish_trace(plan, trace, {output});
             plan.initial_h2d_bytes = plan.resident_weights_bytes;
@@ -271,7 +270,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             if (inputs.size() < 2) throw std::logic_error("H3 DiT text inputs missing");
             const auto states = inputs[0].to(meta);
             const auto condition = inputs.size() > 2 ? inputs[2].to(meta) : torch::Tensor{};
-            MetaAllocationTraceScope trace(512);
+            MetaAllocationTraceScope trace(512, true);
             pack.mod_tag = pack.mod_tag.to(meta); pack.t_class = pack.t_class.to(meta);
             auto rope = minimax_h3_rope(pack.position_ids, model->rope_inv_freq, meta, dtype);
             auto text = model->refine_text(states[0].to(dtype));

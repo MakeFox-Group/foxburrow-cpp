@@ -216,3 +216,22 @@ First accumulated workload evidence, 2026-09-14:
   coordinated in the same fix batch.
 - This run did not establish successful H3 or tagger output. The source fixes
   above still require the next accumulated build and protocol workload.
+
+
+Second accumulated workload correction, 2026-09-14:
+
+- The rebuilt daemon progressed past source binding. Actual SDXL and LTX work
+  exposed a mismatch between metadata tensor liveness and asynchronous frees:
+  the allocator retained dead temporary storage until completion and allocated
+  fresh storage for subsequent operations on the same stream.
+- The arena now uses an execution-owned best-fit workspace pool when the
+  committed plan declares its replayed cache high-water. Same-stream reuse
+  preserves CUDA submission ordering; other streams retain completion fences.
+  Graph pools retain their separate identity and placement, while execution
+  pools remain workspace allocations. Closing an execution retires each dead
+  block independently, so a published output cannot retain all sibling scratch.
+- The real tagger workload also exposed a missing tag branch in the WebSocket
+  claim parser. That branch now constructs the ordinary admitted TagJob with
+  the requested model, image, threshold and result limit.
+- These are source corrections awaiting the next accumulated build and real
+  protocol workload. Neither feature is recorded as production-validated yet.

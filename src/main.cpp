@@ -80,9 +80,13 @@
 
 #include <chrono>
 #include <array>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
-#include <unistd.h>   // write / STDERR_FILENO for the async-signal-safe SIGINT handler
+#include <unistd.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <system_error>
 #include <filesystem>
 #include <iostream>
 #include <optional>
@@ -93,6 +97,66 @@
 #include <vector>
 
 namespace {
+
+class ShutdownSignals {
+public:
+    ShutdownSignals() {
+        descriptor_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (descriptor_ < 0) throw std::system_error(errno, std::generic_category(), "shutdown eventfd");
+        descriptor.store(descriptor_, std::memory_order_release);
+        struct sigaction action{};
+        action.sa_sigaction = notify;
+        action.sa_flags = SA_SIGINFO;
+        ::sigemptyset(&action.sa_mask);
+        if (::sigaction(SIGTERM, &action, &previous_term_) != 0 ||
+            ::sigaction(SIGINT, &action, &previous_int_) != 0)
+            throw std::system_error(errno, std::generic_category(), "shutdown signal handler");
+    }
+    ~ShutdownSignals() {
+        ::sigaction(SIGTERM, &previous_term_, nullptr);
+        ::sigaction(SIGINT, &previous_int_, nullptr);
+        descriptor.store(-1, std::memory_order_release);
+        ::close(descriptor_);
+    }
+    void watch(foxburrow::HttpServer& server, std::stop_token stop) const {
+        while (!stop.stop_requested()) {
+            struct pollfd event{descriptor_, POLLIN, 0};
+            const auto ready = ::poll(&event, 1, 250);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready < 0 || (event.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                spdlog::error("shutdown signal notifier failed; stopping service");
+                server.request_stop();
+                return;
+            }
+            if (!(event.revents & POLLIN)) continue;
+            const int signal = requested_signal.load(std::memory_order_acquire);
+            spdlog::info("shutdown requested by {} from pid {} uid {}; closing admission and draining work",
+                foxburrow::crash::signame(signal), sender_pid.load(std::memory_order_relaxed),
+                sender_uid.load(std::memory_order_relaxed));
+            server.request_stop();
+            return;
+        }
+    }
+private:
+    static_assert(std::atomic<int>::is_always_lock_free);
+    static inline std::atomic<int> descriptor{-1};
+    static inline std::atomic<int> requested_signal{0};
+    static inline std::atomic<int> sender_pid{0};
+    static inline std::atomic<int> sender_uid{0};
+    static void notify(int signal, siginfo_t* information, void*) noexcept {
+        const int saved_errno = errno;
+        sender_pid.store(information ? information->si_pid : 0, std::memory_order_relaxed);
+        sender_uid.store(information ? static_cast<int>(information->si_uid) : 0, std::memory_order_relaxed);
+        requested_signal.store(signal, std::memory_order_release);
+        const int fd = descriptor.load(std::memory_order_acquire);
+        const std::uint64_t wake = 1;
+        if (fd >= 0) (void)!::write(fd, &wake, sizeof(wake));
+        errno = saved_errno;
+    }
+    int descriptor_ = -1;
+    struct sigaction previous_term_{};
+    struct sigaction previous_int_{};
+};
 
 void usage() {
     std::cerr << "foxburrowd [--config PATH]\n"
@@ -134,6 +198,9 @@ void quiesce_device(int device) {
 }
 
 int main(int argc, char** argv) {
+    // The notifier is installed before worker threads start. Its handler only
+    // writes an eventfd; normal control flow owns cancellation and retirement.
+    ShutdownSignals shutdown_signals;
     // Reject runtime overrides before initializing library state. Configuration
     // comes from INI/API; a process environment must not change GPU selection,
     // logging, allocator policy, execution ordering, or thread counts.
@@ -181,8 +248,7 @@ int main(int argc, char** argv) {
     // The monitor owns a GLOBAL std::thread that nothing stopped on ANY exit
     // path: destroying it joinable at static destruction is std::terminate, so
     // every normal return from main -- --help, a bad INI, server disabled --
-    // ended in the FATAL terminate report (exit code 134). A systemd stop is
-    // different: the crash handler records SIGTERM by design and re-raises.
+    // ended in the FATAL terminate report (exit code 134).
     // RAII covers every return from main.
     struct HostMonitorGuard { ~HostMonitorGuard() { foxburrow::stop_host_monitor(); } } host_monitor_guard;
 
@@ -2544,25 +2610,11 @@ int main(int argc, char** argv) {
         spdlog::info("API authentication enabled (token configured)");
     }
 
-    // SIGINT (CTRL+C) / SIGTERM are handled by the crash reporter installed at the
-    // top of main — NOT by a separate silent fast-exit handler as they used to be.
-    //
-    // The old handler printed one line and _Exit(0)'d. That is precisely why
-    // Maltose's 2026-07-19 23:45 death was unattributable: an externally-delivered
-    // signal was indistinguishable from any other quiet exit, with no record of
-    // WHO sent it. The crash reporter writes the signal, the sending pid/uid, the
-    // in-flight GPU work and a stack trace to both stderr and foxburrowd.crash.log,
-    // then re-raises with the default disposition.
-    //
-    // The shutdown SEMANTICS are unchanged: it still does NOT drain in-flight work
-    // or run the graceful teardown below (that path joins runner/probe threads and
-    // can hang or race a live thread — the "futex facility returned an unexpected
-    // error" seen under load). Re-raising terminates the process immediately; the
-    // OS reaps every thread and the CUDA driver does per-process cleanup. The
-    // handler is async-signal-safe throughout (write + backtrace_symbols_fd, no
-    // spdlog, no locks), so it cannot deadlock against a logging thread.
-
+    std::jthread shutdown_watcher([&](std::stop_token stop) { shutdown_signals.watch(server, stop); });
     server.run();
+    shutdown_watcher.request_stop();
+    shutdown_watcher.join();
     teardown();   // see the lambda above the HttpServer construction
+    spdlog::info("shutdown complete");
     return 0;
 }

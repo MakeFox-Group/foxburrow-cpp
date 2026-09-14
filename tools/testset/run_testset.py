@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import re
 import signal
+import subprocess
+from fractions import Fraction
 import tempfile
 import threading
 import time
@@ -84,6 +86,27 @@ def save_result(job_id, payload, content_type):
     return {"artifact": str(target), "sha256": hashlib.sha256(payload).hexdigest()}
 
 
+def validate_video_result(path, job, timeout):
+    probe = subprocess.run([
+        "ffprobe", "-v", "error", "-count_frames", "-show_entries",
+        "stream=codec_type,width,height,nb_read_frames,r_frame_rate,sample_rate,channels",
+        "-of", "json", str(path)], capture_output=True, text=True, timeout=timeout)
+    if probe.returncode or probe.stderr.strip():
+        raise ValueError("video decode failed: " + probe.stderr.strip()[:1000])
+    streams = json.loads(probe.stdout).get("streams", [])
+    video = [stream for stream in streams if stream.get("codec_type") == "video"]
+    if len(video) != 1:
+        raise ValueError("result does not contain exactly one video stream")
+    stream = video[0]
+    if (stream.get("width"), stream.get("height")) != (job["width"], job["height"]):
+        raise ValueError("video dimensions differ from the request")
+    if int(stream.get("nb_read_frames", 0)) != job["frames"]:
+        raise ValueError("decoded video frame count differs from the request")
+    if Fraction(stream["r_frame_rate"]) != Fraction(str(job.get("fps", 24))):
+        raise ValueError("video frame rate differs from the request")
+    return {"decoded_streams": streams}
+
+
 async def attempt(job, url, job_id, req_id, deadline, payload):
     params = {k: v for k, v in job.items() if k != "kind"}
     stages, accepted, metadata = [], False, None
@@ -109,16 +132,24 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                         raise ValueError("binary result without successful metadata")
                     if len(frame) == 0 or len(frame) != metadata.get("bytes"):
                         raise ValueError("binary result size mismatch")
+                    content_type = metadata.get("content_type", "")
+                    artifact = save_result(job_id, frame, content_type)
                     if metadata.get("content_type", "").startswith("image/"):
                         from PIL import Image
                         with Image.open(io.BytesIO(frame)) as image:
                             image.load()
                             if image.width == 0 or image.height == 0:
                                 raise ValueError("empty decoded image")
-                    content_type = metadata.get("content_type", "")
+                            if job["kind"] == "generate":
+                                if image.size != (job["width"], job["height"]):
+                                    raise ValueError("generated image dimensions differ from the request")
+                                if all(low == high for low, high in image.convert("RGB").getextrema()):
+                                    raise ValueError("generated image is uniform; output correctness failed")
                     if job["kind"] == "tag":
                         validate_tag_result(json.loads(frame), job)
-                    artifact = save_result(job_id, frame, content_type)
+                    if content_type == "video/mp4":
+                        artifact.update(await asyncio.to_thread(validate_video_result, artifact["artifact"], job,
+                                                                max(0.1, deadline - time.monotonic())))
                     await ws.send(json.dumps({
                         "type": "result_ack", "job_id": job_id,
                         "result_token": metadata["result_token"]}))

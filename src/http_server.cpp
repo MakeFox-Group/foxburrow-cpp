@@ -7222,8 +7222,26 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
 
 HttpServer::~HttpServer() { stop(); }
 
+void HttpServer::request_stop() {
+    {
+        std::lock_guard lock(stop_mu_);
+        stop_.store(true, std::memory_order_release);
+    }
+    stop_cv_.notify_all();
+}
+
 void HttpServer::stop() {
-    stop_ = true;
+    std::lock_guard teardown_lock(teardown_mu_);
+    if (stopped_) return;
+    request_stop();
+    auto& queue = WorkQueue::instance();
+    queue.set_accepting(false);
+    for (const auto& job : queue.list_jobs()) queue.cancel(job->id());
+    asio::post(impl_->ioc, [this] {
+        beast::error_code ignored;
+        impl_->acceptor.cancel(ignored);
+        impl_->acceptor.close(ignored);
+    });
     // Stop the broadcasters FIRST. Both hold a raw Dispatcher* installed by this
     // server's ctor, and StatusBroadcaster's loop additionally reaches the global
     // scheduler_driver_instance() — both of which point at locals in main whose
@@ -7254,9 +7272,11 @@ void HttpServer::stop() {
     for (auto& t : threads_) if (t.joinable()) t.join();
     threads_.clear();
     if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
+    stopped_ = true;
 }
 
 void HttpServer::run() {
+    if (stop_.load(std::memory_order_acquire)) { stop(); return; }
     // The ACTUAL bound address, not a hardcoded "0.0.0.0" — that literal is what
     // made a mis-bound daemon look correctly configured in its own startup log.
     spdlog::info("http: listening on {}:{} ({} io threads)",
@@ -7330,9 +7350,14 @@ void HttpServer::run() {
             } catch (...) {
                 spdlog::error("io thread crashed: unknown");
             }
+            request_stop();
         });
     }
-    for (auto& t : threads_) if (t.joinable()) t.join();
+    {
+        std::unique_lock lock(stop_mu_);
+        stop_cv_.wait(lock, [this] { return stop_.load(std::memory_order_acquire); });
+    }
+    stop();
 }
 
 }  // namespace foxburrow

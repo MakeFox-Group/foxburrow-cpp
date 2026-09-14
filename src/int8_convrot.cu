@@ -474,7 +474,13 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
         qa = at::pad(qa, {0, Kp - K, 0, Mp - M});
     if (Kp != K || Np != N)
         wb = at::pad(wb, {0, Np - N, 0, Kp - K});
-    auto acc = at::_int_mm(qa.contiguous(), wb.contiguous());   // int32 [Mp, Np]
+    auto acc = [&] {
+        auto qa_dense = qa.contiguous();
+        auto wb_dense = wb.contiguous();
+        return input.is_meta()
+            ? at::empty({Mp, Np}, input.options().dtype(at::kInt))
+            : at::_int_mm(qa_dense, wb_dense);
+    }();
     if (Mp != M || Np != N)
         acc = acc.narrow(0, 0, M).narrow(1, 0, N);
     acc = acc.contiguous();

@@ -1067,3 +1067,12 @@ before native handle initialization and match VAE projection input contiguity.
 Build7 will compile the combined batch. The local daemon stopped after workload
 cancellation with no GPU stages in flight; automatic restart remains disabled.
 The failed run remains acceptance evidence and is not hidden by a later retry.
+
+The corrective batch also replaces fatal polite-signal handling with an
+async-safe notifier and ordinary-thread HTTP/work retirement. The existing
+stop path previously re-raised SIGTERM and skipped graceful teardown. This
+replacement still needs a real local stop under the workload. The protocol
+driver now retains artifacts before validation, verifies generated image
+geometry/nonuniformity, and decodes each returned video with ffprobe to verify
+its geometry, frame count and frame rate within the configured job deadline.
+These inspect actual daemon outputs and do not simulate inference.

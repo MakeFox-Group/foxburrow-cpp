@@ -4,7 +4,9 @@
 #include "foxburrow/event_bus.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -34,6 +36,8 @@ public:
 
     // Block this thread until the server is stopped (e.g. by SIGINT).
     void run();
+    // May be called by a normal control thread; teardown stays in run().
+    void request_stop();
     void stop();
 
 private:
@@ -45,6 +49,10 @@ private:
     int io_threads_;
     std::string api_token_;
     std::atomic<bool> stop_{false};
+    std::mutex stop_mu_;
+    std::condition_variable stop_cv_;
+    std::mutex teardown_mu_;
+    bool stopped_ = false;
     std::vector<std::thread> threads_;
     // 1 Hz heartbeat broadcaster (PLAN.md §3 / EXPECTATIONS §15).
     std::thread              heartbeat_thread_;

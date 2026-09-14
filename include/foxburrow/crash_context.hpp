@@ -254,11 +254,10 @@ inline void install_fatal_signal_handlers() {
     // event that can end the process at all. Catching it here would log nicely
     // and still die, which is strictly worse.
     //
-    // SIGINT/SIGTERM are included so an operator-initiated stop is recorded with
-    // its sender pid; the handler then re-raises with the default disposition.
-    // (There is no separate fast-exit handler in main() any more.)
+    // SIGINT/SIGTERM request ordinary shutdown through main's signal notifier.
+    // They must not bypass stream completion and thread retirement here.
     for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGHUP, SIGQUIT,
-                    SIGTERM, SIGINT, SIGXCPU, SIGXFSZ, SIGALRM,
+                    SIGXCPU, SIGXFSZ, SIGALRM,
                     SIGUSR1, SIGUSR2, SIGTRAP, SIGSYS})
         ::sigaction(sig, &sa, nullptr);
 }

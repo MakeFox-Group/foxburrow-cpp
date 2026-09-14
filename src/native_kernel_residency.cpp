@@ -4,7 +4,6 @@
 #include <cuda.h>
 #include <cupti.h>
 #include <cupti_driver_cbid.h>
-#include <generated_cuda_meta.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>

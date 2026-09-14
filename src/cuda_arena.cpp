@@ -951,8 +951,12 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     // what actually shredded the run, can no longer reach these addresses at
     // all.
 
+    // A weight slot stores the exact 512-byte-aligned tensor layout. Physical
+    // driver granules are charged by VmmSpace, including shared edge granules;
+    // padding each component to a ring-entry boundary would spend storage that
+    // is absent from the executable representation.
     if (idx < 0) {
-        const std::size_t want = align_up(bytes, kSlotAlign);
+        const std::size_t want = align_up(bytes);
         // UNDER PRESSURE, REFILL IN PLACE — the rule that keeps steady-state
         // model switches driver-call-free. A new slot may only be carved out
         // of genuinely UNCOMMITTED budget headroom. Once committed+pool
@@ -989,7 +993,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     }
 
     if (idx < 0) {
-        const std::size_t want = align_up(bytes, kSlotAlign);
+        const std::size_t want = align_up(bytes);
         // A NEW SLOT, while the budget can give the span. It goes in the
         // DURABLE band: a slot is the archetypal resident, kept mapped
         // whenever it fits because re-buying it costs a PCIe transfer.

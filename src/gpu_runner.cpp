@@ -195,6 +195,10 @@ void GpuRunner::loop() {
     {
         const int dev = lane_.card().cuda_index();
         c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(dev));
+        // A device guard may reuse the thread's cached ordinal without making
+        // its primary context current. Native handle creation requires the
+        // context, so initialize it explicitly before querying library state.
+        C10_CUDA_CHECK(cudaSetDevice(dev));
         fb::AllocOwnerScope owner("library_workspace lane " + std::to_string(lane_.index()));
         fb::LifetimeScope lifetime(fb::Lifetime::Workspace);
         for (const auto stream : {lane_.stream(), c10::cuda::getDefaultCUDAStream(dev)}) {

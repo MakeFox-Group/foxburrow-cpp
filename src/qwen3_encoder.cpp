@@ -1,4 +1,5 @@
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/qwen3_encoder.hpp"
 
 #include "foxburrow/nvfp4.hpp"
@@ -216,7 +217,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
             // Park an EMPTY weight so the parameter walk below skips this linear:
             // it was installing the full-width bf16 tensor on top of the packed
             // one, doubling per-layer VRAM and PCIe traffic on every streamed layer.
-            lin->weight.set_data(at::empty({0}, lin->weight.options()));
+            bind_inference_tensor(lin->weight, at::empty({0}, lin->weight.options()));
         }
     }
 
@@ -260,7 +261,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
 
             const float global_scale = g2.item<float>();
             lin->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2), global_scale);
-            lin->weight.set_data(at::empty({0}, lin->weight.options()));   // see the int8 arm above
+            bind_inference_tensor(lin->weight, at::empty({0}, lin->weight.options()));   // see the int8 arm above
         }
     }
 
@@ -280,7 +281,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         // reject a fp8 transition.
         const auto dst_sizes = dst.sizes().vec();
         auto tdt = at::isFloatingType(dst.scalar_type()) ? src.dtype : dst.scalar_type();
-        dst.set_data(at::empty(dst_sizes,
+        bind_inference_tensor(dst, at::empty(dst_sizes,
                                at::TensorOptions().device(src.device).dtype(tdt)));
 
         // Re-fetch scale lookups (used by NVFP4 + fp8 branches below).
@@ -435,10 +436,9 @@ void stream_unload_qwen_layer(torch::nn::Module& layer) {
         // Pin the GPU storage to the compute stream before dropping it, so the
         // allocator won't recycle it under an in-flight forward read.
         record_compute_stream_(t);
-        // Re-seat onto lazy-mmap CPU storage of same shape; the old GPU
-        // storage drops as soon as no other tensor references it.
-        t.set_data(at::empty(t.sizes(),
-                             at::TensorOptions().device(torch::kCPU).dtype(t.scalar_type())));
+        // Retain only shape metadata until the next admitted streamed upload.
+        bind_inference_tensor(t, at::empty(t.sizes(),
+                             at::TensorOptions().device(torch::kMeta).dtype(t.scalar_type())));
     }
     // Drop fp8-native scratch tensors held outside the Module's
     // parameter/buffer machinery. These are populated by the loader
@@ -465,7 +465,7 @@ void stream_unload_qwen_layer(torch::nn::Module& layer) {
             auto drop_buffer = [](torch::Tensor& t) {
                 if (!t.defined() || !t.is_cuda()) return;   // scale_2 lives on the host
                 record_compute_stream_(t);
-                t.set_data(at::empty({0}, t.options()));
+                bind_inference_tensor(t, at::empty({0}, t.options()));
             };
             drop_buffer(lin->weight_fp4);
             drop_buffer(lin->weight_scale_plain);

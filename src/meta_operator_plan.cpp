@@ -39,6 +39,22 @@ std::vector<at::Tensor> MetaOperatorPlanningScope::workspaces(const std::vector<
 }
 
 namespace {
+at::Tensor index_select_meta(const at::Tensor& input, std::int64_t dim,
+                             const at::Tensor& index) {
+    TORCH_CHECK(index.dim() <= 1, "index_select: index must be a vector or scalar");
+    TORCH_CHECK(index.scalar_type() == at::kInt || index.scalar_type() == at::kLong,
+                "index_select: index must have int32 or int64 dtype");
+    const auto rank = std::max<std::int64_t>(1, input.dim());
+    TORCH_CHECK(dim >= -rank && dim < rank, "index_select: dimension out of range");
+    if (dim < 0) dim += rank;
+    auto shape = input.sizes().vec();
+    if (input.dim() == 0) {
+        TORCH_CHECK(index.numel() == 1, "index_select: scalar input requires one index");
+    } else {
+        shape[static_cast<std::size_t>(dim)] = index.numel();
+    }
+    return at::empty(shape, input.options(), at::MemoryFormat::Contiguous);
+}
 at::Tensor convolution_meta_impl(const at::Tensor& input, const at::Tensor& weight,
     const std::optional<at::Tensor>& bias, at::IntArrayRef stride, at::IntArrayRef padding,
     at::IntArrayRef dilation, bool transposed, at::IntArrayRef output_padding, std::int64_t groups) {
@@ -106,6 +122,7 @@ void install_meta_operator_planning() {
     static std::once_flag installed;
     std::call_once(installed, [] {
         implementation->impl("convolution", TORCH_FN(convolution_meta));
+        implementation->impl("index_select", TORCH_FN(index_select_meta));
     });
 }
 }  // namespace foxburrow

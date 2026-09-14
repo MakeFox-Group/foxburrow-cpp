@@ -855,7 +855,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
         if (dt && t.scalar_type() != *dt) t = f.materialize_ready(key, *dt);
         h2d_bytes += static_cast<std::size_t>(t.nbytes());
         const auto x0 = std::chrono::steady_clock::now();
-        dst.set_data(t.to(device));
+        bind_inference_tensor(dst, t.to(device));
         h2d_ms += std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - x0).count();
         ++loaded;
@@ -891,7 +891,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
             const int64_t gs = (qd.size(1) * 2) / srel.size(1);
             l->use_w4a8(std::move(qd), std::move(srel), std::move(sch),
                         std::move(cb), gs, foxburrow::int8cr::kGroupSize);
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++quantised;
         } else if (we && se && se2 && we->dtype == "U8"
@@ -923,7 +923,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
             l->use_nvfp4(std::move(packed),
                          f.materialize(base + ".weight_scale").to(device),
                          std::move(g2));
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++quantised;
         } else if (we && se && we->dtype == "I8"
@@ -940,7 +940,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
             auto sc     = f.materialize(base + ".weight_scale")
                               .to(torch::kFloat32).to(device);
             l->use_int8_convrot(std::move(packed), std::move(sc), gs);
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++quantised;
         } else if (we && se && we->dtype == "F8_E4M3") {
@@ -967,7 +967,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
             // Dynamic (device-side) activation scale: the calibration pass that
             // would otherwise establish it never runs for a pre-quantised weight.
             l->use_prequantized_fp8();
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++quantised;
         } else if (we) {
@@ -1610,7 +1610,7 @@ void MinimaxH3DiTImpl::load_block(int i) {
             if (we->dtype == "U8")
                 throw std::runtime_error("minimax-h3: " + base + " is NVFP4-packed and this card has no "
                                          "fp4 tensor cores; dequantised H3 streaming is not supported");
-            l->weight.set_data(f.materialize(base + ".weight").to(dtype_).to(device_));
+            bind_inference_tensor(l->weight, f.materialize(base + ".weight").to(dtype_).to(device_));
         }
     };
     put_one(b->attn->qkv_proj, p + "attn.qkv_proj");
@@ -1664,7 +1664,7 @@ void MinimaxH3DiTImpl::free_block(int i) {
         if (!t.defined() || !t.is_cuda()) return;
         auto cs = at::cuda::getCurrentCUDAStream(t.device().index());
         c10::cuda::CUDACachingAllocator::recordStream(t.storage().data_ptr(), cs);
-        t.set_data(at::empty({0}, t.options()));
+        bind_inference_tensor(t, at::empty({0}, t.options()));
     };
     for (auto* l : {&b->attn->qkv_proj, &b->attn->out_proj, &b->mlp->fc1, &b->mlp->fc2}) {
         drop((*l)->weight_fp4);

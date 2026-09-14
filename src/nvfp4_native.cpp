@@ -94,6 +94,15 @@ std::shared_ptr<const LinearPlan> prepare_linear(int device, std::int64_t m,
     c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
     Matmul operation;
     configure_operation(operation, with_bias);
+    // The heuristic inspects pointer presence and alignment, without reading
+    // their contents. Vector block scaling rejects null scale pointers even
+    // during this descriptor-only query. Match the arena's 512-byte alignment;
+    // execution builds another descriptor with its actual device addresses.
+    alignas(512) static const std::uint8_t pointer_metadata[512]{};
+    const void* const aligned_pointer = pointer_metadata;
+    operation.set(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, aligned_pointer);
+    operation.set(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, aligned_pointer);
+    if (with_bias) operation.set(CUBLASLT_MATMUL_DESC_BIAS_POINTER, aligned_pointer);
     Layout a(CUDA_R_4F_E2M1, k, n, k), b(CUDA_R_4F_E2M1, k, m, k);
     Layout c(CUDA_R_16BF, n, m, n), d(CUDA_R_16BF, n, m, n);
     Preference preference;
@@ -101,8 +110,11 @@ std::shared_ptr<const LinearPlan> prepare_linear(int device, std::int64_t m,
         CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit)), "workspace limit");
     cublasLtMatmulHeuristicResult_t selected{};
     int count = 0;
-    checked(cublasLtMatmulAlgoGetHeuristic(at::cuda::getCurrentCUDABlasLtHandle(), operation.value,
-        a.value, b.value, c.value, d.value, preference.value, 1, &selected, &count), "algorithm selection");
+    const auto selection = cublasLtMatmulAlgoGetHeuristic(at::cuda::getCurrentCUDABlasLtHandle(), operation.value,
+        a.value, b.value, c.value, d.value, preference.value, 1, &selected, &count);
+    TORCH_CHECK(selection == CUBLAS_STATUS_SUCCESS, "nvfp4: algorithm selection failed for cuda:", device,
+        " ", m, "x", n, "x", k, " bias=", with_bias, " workspace_limit=", limit, ": ",
+        at::cuda::blas::_cublasGetErrorEnum(selection));
     TORCH_CHECK(count > 0 && selected.state == CUBLAS_STATUS_SUCCESS && selected.workspaceSize <= limit,
         "nvfp4: no supported planned GEMM algorithm for ", m, "x", n, "x", k);
     auto plan = std::make_shared<LinearPlan>();

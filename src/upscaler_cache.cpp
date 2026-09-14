@@ -1,3 +1,4 @@
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
 #include "foxburrow/residency.hpp"
 #include "foxburrow/upscaler_cache.hpp"
@@ -131,7 +132,7 @@ protected:
             for (auto& parameter : (*net)->named_parameters()) {
                 const auto* tensor = source->get(parameter.key());
                 TORCH_CHECK(tensor, "upscaler host source missing ", parameter.key());
-                parameter.value().set_data(at::empty_strided(tensor->sizes(), tensor->strides(),
+                bind_inference_tensor(parameter.value(), at::empty_strided(tensor->sizes(), tensor->strides(),
                     tensor->options().device(dev)));
             }
             const auto st = source->load_into(**net, dev, torch::kHalf);

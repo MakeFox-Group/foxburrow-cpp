@@ -949,7 +949,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 w.mul_(weight_scale_res.to(torch::kFloat32).reshape({-1, 1}));
             dense.copy_(w);
         }
-        weight.set_data(dense);
+        bind_inference_tensor(weight, dense);
         // Drop the fp8 copies: nothing reads them again and they are half a weight each.
         //
         // set_data, NOT assignment. These are REGISTERED BUFFERS: the module's buffer map
@@ -958,12 +958,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // came out at 6589.2 MiB instead of 4897.0, which is exactly dense plus the fp8
         // copy that should have gone. set_data swaps the storage on the SAME TensorImpl
         // the map references, which is why quantize_to_fp8's adopt8 uses it too.
-        weight_fp8.set_data(torch::empty({0}, torch::TensorOptions()
+        bind_inference_tensor(weight_fp8, torch::empty({0}, torch::TensorOptions()
                                                   .dtype(torch::kFloat8_e4m3fn).device(dev)));
-        weight_scale.set_data(torch::empty({0}, torch::TensorOptions()
+        bind_inference_tensor(weight_scale, torch::empty({0}, torch::TensorOptions()
                                                     .dtype(torch::kFloat32).device(dev)));
         if (weight_scale_res.defined())
-            weight_scale_res.set_data(torch::empty({0}, weight_scale_res.options()));
+            bind_inference_tensor(weight_scale_res, torch::empty({0}, weight_scale_res.options()));
         fp8_gemm_ = false;
         set_calibrating_(false);
     }
@@ -1000,7 +1000,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 construction_empty({N}, torch::TensorOptions().dtype(torch::kBFloat16)));
             fp8_res_registered_ = true;
         }
-        weight.set_data(construction_empty({0}, weight.options()));
+        bind_inference_tensor(weight, construction_empty({0}, weight.options()));
         fp8_gemm_ = true;
         set_calibrating_(load_act_scale_() <= 0.0f);
     }
@@ -1086,7 +1086,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             if (dst.defined() && src.defined()
                 && dst.scalar_type() == src.scalar_type()
                 && dst.device() == src.device()) {
-                dst.set_data(src);
+                bind_inference_tensor(dst, src);
             } else {
                 dst = src;
             }
@@ -1120,7 +1120,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         weight_scale_host = static_cast<float>(S);
         fp8_gemm_ = true;
         set_calibrating_(load_act_scale_() <= 0.0f);
-        weight.set_data(torch::empty({0}, torch::TensorOptions().dtype(weight.scalar_type()).device(dev)));
+        bind_inference_tensor(weight, torch::empty({0}, torch::TensorOptions().dtype(weight.scalar_type()).device(dev)));
     }
     // DYNAMIC per-call activation scale instead of the frozen calibrated one.
     //
@@ -1264,7 +1264,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         } else {
             auto buffers = named_buffers(false);
             auto packed = buffers["weight_fp8"], scale = buffers["weight_scale"];
-            packed.set_data(weight_fp8); scale.set_data(weight_scale);
+            bind_inference_tensor(packed, weight_fp8); bind_inference_tensor(scale, weight_scale);
             weight_fp8 = packed; weight_scale = scale;
         }
         fp8_gemm_ = true; fp8_dynamic_.store(true);
@@ -1277,7 +1277,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // REGISTERED AS BUFFERS, not held as loose members.
         //
         // These three ARE the weights on this path — use_nvfp4 immediately
-        // follows them with weight.set_data(at::empty({0})), so the registered
+        // follows them with bind_inference_tensor(weight, at::empty({0})), so the registered
         // `weight` becomes a zero-element placeholder and every generic
         // traversal of the module sees nothing of the ~9.8 GiB the GEMM
         // actually reads. Two things silently depended on that traversal:
@@ -1305,7 +1305,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             if (dst.defined() && src.defined()
                 && dst.scalar_type() == src.scalar_type()
                 && dst.device() == src.device()) {
-                dst.set_data(src);
+                bind_inference_tensor(dst, src);
             } else {
                 dst = src;   // first adoption, or a genuine type change
             }
@@ -1341,7 +1341,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             if (dst.defined() && src.defined()
                 && dst.scalar_type() == src.scalar_type()
                 && dst.device() == src.device()) {
-                dst.set_data(src);
+                bind_inference_tensor(dst, src);
             } else {
                 dst = src;
             }
@@ -1375,7 +1375,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             if (dst.defined() && src.defined()
                 && dst.scalar_type() == src.scalar_type()
                 && dst.device() == src.device()) {
-                dst.set_data(src);
+                bind_inference_tensor(dst, src);
             } else {
                 dst = src;
             }
@@ -1404,7 +1404,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             if (dst.defined() && src.defined()
                 && dst.scalar_type() == src.scalar_type()
                 && dst.device() == src.device()) {
-                dst.set_data(src);
+                bind_inference_tensor(dst, src);
             } else {
                 dst = src;
             }

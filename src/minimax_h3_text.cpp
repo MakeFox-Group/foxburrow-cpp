@@ -285,7 +285,7 @@ void MinimaxH3VisionImpl::load(const WeightSource& f, torch::Device device,
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; spdlog::warn("[h3-vision] missing {}", key); return; }
-        dst.set_data(upload_weight_tensor(f.materialize_ready(key, dt), device));
+        bind_inference_tensor(dst, upload_weight_tensor(f.materialize_ready(key, dt), device));
         ++loaded;
     };
     {
@@ -293,7 +293,7 @@ void MinimaxH3VisionImpl::load(const WeightSource& f, torch::Device device,
         // memory layout is already the flattened patch order preprocess()
         // produces, so it flattens straight into a matmul weight.
         auto w = f.materialize("visual.patch_embed.proj.weight");
-        patch_proj->weight.set_data(
+        bind_inference_tensor(patch_proj->weight,
             upload_weight_tensor(w.reshape({w.size(0), -1}).to(dtype), device));
         put(patch_proj->bias, "visual.patch_embed.proj.bias", dtype);
         ++loaded;
@@ -350,8 +350,8 @@ void MinimaxH3TextEncoderImpl::reset() {
         cfg_.num_heads, cfg_.num_kv_heads, static_cast<int>(cfg_.head_dim),
         static_cast<int>(cfg_.intermediate), cfg_.rope_theta));
     // H3 supplies its own quantized embedding and deliberately has no final norm.
-    llm->embed_tokens->weight.set_data(nn::construction_empty({0}));
-    llm->norm->weight.set_data(nn::construction_empty({0}));
+    bind_inference_tensor(llm->embed_tokens->weight, nn::construction_empty({0}));
+    bind_inference_tensor(llm->norm->weight, nn::construction_empty({0}));
     visual = register_module("visual", MinimaxH3Vision(cfg_));
 }
 
@@ -474,7 +474,7 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; spdlog::warn("[h3-text] missing {}", key); return; }
-        dst.set_data(upload_weight_tensor(f.materialize_ready(key, dt), device));
+        bind_inference_tensor(dst, upload_weight_tensor(f.materialize_ready(key, dt), device));
     };
 
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
@@ -494,7 +494,7 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
                           .to(torch::kFloat32), device);
             l->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2),
                 f.materialize(base + ".weight_scale_2").to(torch::kFloat32).item<float>());
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++packed;
         } else if (we && se && we->dtype == "I8"
@@ -508,7 +508,7 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
             auto sc = upload_weight_tensor(f.materialize(base + ".weight_scale")
                           .to(torch::kFloat32), device);
             l->use_int8_convrot(std::move(wq), std::move(sc), gs);
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++packed;
         } else if (we) {
@@ -573,7 +573,7 @@ void MinimaxH3TextEncoderImpl::load_llm_streaming(const WeightSource& f,
         auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;
         if (kv.key().rfind("layers.", 0) != 0) continue;   // only the streamed span
-        t.set_data(at::empty(t.sizes(),
+        bind_inference_tensor(t, at::empty(t.sizes(),
                              at::TensorOptions().device(torch::kMeta)
                                                 .dtype(t.scalar_type())));
     }
@@ -659,12 +659,12 @@ void MinimaxH3TextEncoderImpl::load(const WeightSource& f, const std::filesystem
     // scale; the NVFP4 one ships int8 rows plus a per-row scale. Loading the
     // absent scale would throw, and defaulting it to 1.0 would be worse — it
     // would silently treat bf16 rows as if they had been quantised.
-    embed_weight_i8.set_data(upload_weight_tensor(f.materialize("model.embed_tokens.weight"), device));
+    bind_inference_tensor(embed_weight_i8, upload_weight_tensor(f.materialize("model.embed_tokens.weight"), device));
     if (f.get("model.embed_tokens.weight_scale")) {
-        embed_scale.set_data(
+        bind_inference_tensor(embed_scale,
             upload_weight_tensor(f.materialize("model.embed_tokens.weight_scale").to(torch::kFloat32), device));
     } else {
-        embed_scale.set_data(at::empty({0},
+        bind_inference_tensor(embed_scale, at::empty({0},
             at::TensorOptions().device(device).dtype(torch::kFloat32)));
     }
 

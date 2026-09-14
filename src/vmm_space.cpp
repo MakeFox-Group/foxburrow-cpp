@@ -2390,7 +2390,17 @@ bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& 
     if (!owner) return true; // The selected span is checked before its mapping can begin.
     const auto found = execution_claims_.find(*owner);
     if (found == execution_claims_.end() || found->second.owner != owner) return false;
-    return bytes <= execution_remaining_locked_(found->second).bytes[static_cast<std::size_t>(kind)];
+    const auto remaining = execution_remaining_locked_(found->second);
+    const auto index = static_cast<std::size_t>(kind);
+    if (bytes <= remaining.bytes[index]) return true;
+    try {
+        const auto usage = execution_usage_.find(*owner);
+        const auto used = usage == execution_usage_.end() ? 0 : usage->second.bytes[index];
+        spdlog::error("[execution-plan] dev={} owner={} kind={} requested={} remaining={} budget={} used={} shared={} shared_owned={}",
+            device_, *owner, index, bytes, remaining.bytes[index], found->second.budget.bytes[index],
+            used, found->second.shared.bytes[index], found->second.shared_owned.bytes[index]);
+    } catch (...) {}
+    return false;
 }
 
 bool VmmSpace::fund_span_locked_(Span span, const std::string& resource) noexcept {

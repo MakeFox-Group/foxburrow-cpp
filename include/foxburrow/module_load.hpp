@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 
 // Shared module materialisation helpers.
 //
@@ -221,7 +222,7 @@ inline void allocate_storage_on(torch::nn::Module& m,
         auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;
         auto target_dtype = fb_keeps_own_dtype(t.scalar_type()) ? t.scalar_type() : float_dtype;
-        t.set_data(at::empty(t.sizes(),
+        bind_inference_tensor(t, at::empty(t.sizes(),
                              at::TensorOptions().device(dev).dtype(target_dtype)));
     }
     for (auto& kv : m.named_buffers(/*recurse=*/true)) {
@@ -229,7 +230,7 @@ inline void allocate_storage_on(torch::nn::Module& m,
         if (!t.defined() || t.numel() == 0) continue;
         auto target_dtype = (convert_buffers && !fb_keeps_own_dtype(t.scalar_type()))
                                 ? float_dtype : t.scalar_type();
-        t.set_data(at::empty(t.sizes(),
+        bind_inference_tensor(t, at::empty(t.sizes(),
                              at::TensorOptions().device(dev).dtype(target_dtype)));
     }
 }

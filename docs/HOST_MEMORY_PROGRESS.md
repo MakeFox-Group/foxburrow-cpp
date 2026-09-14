@@ -199,3 +199,20 @@ source/factor host aggregate admission, and stage-local replacement of the
 adaLN row-map thread cache. Existing model source funding does not yet account
 for every auxiliary CPU pixel/noise/token allocation. Production readiness is
 not established by the resource declarations or compilation alone.
+
+
+First accumulated workload evidence, 2026-09-14:
+
+- The daemon compiled, started all four GPU runners and served the canonical
+  protocol workload. Source reads progressed without a host-capacity failure in
+  the observed window; the H3 text checkpoint read 25.3 GiB in 6.19 seconds.
+- The run exposed a missing standalone-LibTorch Meta index_select kernel in H3
+  text planning. Shared metadata registration now derives and validates the
+  exact output shape and dtype for that operator.
+- SDXL execution exposed PyTorch's rejection of Meta-to-CUDA set_data. The
+  inference-only binding helper now preserves registered/member TensorImpl
+  identity while installing final dense storage across that backend boundary;
+  shared restoration and H3 loaders use it. Other family loader migrations are
+  coordinated in the same fix batch.
+- This run did not establish successful H3 or tagger output. The source fixes
+  above still require the next accumulated build and protocol workload.

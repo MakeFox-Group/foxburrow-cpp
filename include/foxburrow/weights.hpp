@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/host_storage_claim.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/component_id.hpp"        // §7.6.2 ComponentPayloadHash
 #include "foxburrow/state_dict_loader.hpp"   // LoadStats
 #include "foxburrow/io_meter.hpp"           // per-phase load accounting
@@ -416,7 +417,7 @@ inline LoadStats restore_module_from_host(torch::nn::Module& m, const Weights& w
     validate(m.named_buffers(true));
     const auto t_alloc0 = std::chrono::steady_clock::now();
     for (auto& [target, source] : bindings)
-        target.set_data(at::empty_strided(source->sizes(), source->strides(),
+        bind_inference_tensor(target, at::empty_strided(source->sizes(), source->strides(),
             at::TensorOptions().device(dev).dtype(source->scalar_type())));
     const double alloc_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t_alloc0).count();

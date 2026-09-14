@@ -1049,3 +1049,21 @@ and opened the loopback API with four runners. Automatic restart remains off.
 The unchanged 278-job protocol workload is now running; its result is pending.
 Startup logged missing-current-context messages before cuBLAS primary-context
 recovery; that initialization is under review. No workload pass is claimed.
+
+## First replacement workload findings and corrective batch
+
+Run 2c9b6420df534230ac31d2700f2a3270 was stopped on repeated structural
+failures: seven failed, four interrupted,267 not submitted; zero tripwires.
+Two SDXL text loads exceeded their claims because the allocator padded each
+weight slot to2MiB while the executable tensor layout used512-byte alignment.
+Weight slots now use that exact layout; VmmSpace continues to charge complete
+physical granules and actual fragmentation. Streaming-ring alignment is unchanged.
+The failed UNet loads exposed Meta-to-CUDA parameter binding rejected by ordinary
+set_data; all active family loaders now preserve parameter identity through
+shared inference-only binding. H3 lacked an exact index_select Meta implementation;
+LTX NVFP4 heuristic descriptors lacked mandatory non-null scale-pointer metadata.
+Both are corrected in source. Additional fixes establish runner CUDA context
+before native handle initialization and match VAE projection input contiguity.
+Build7 will compile the combined batch. The local daemon stopped after workload
+cancellation with no GPU stages in flight; automatic restart remains disabled.
+The failed run remains acceptance evidence and is not hidden by a later retry.

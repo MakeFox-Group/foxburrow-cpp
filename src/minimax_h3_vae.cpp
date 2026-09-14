@@ -382,7 +382,7 @@ void MinimaxH3VideoVAEImpl::load(const WeightSource& f, torch::Device device,
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; return; }
-        dst.set_data(f.materialize_ready(key, dt).to(device));
+        bind_inference_tensor(dst, f.materialize_ready(key, dt).to(device));
         ++loaded;
     };
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
@@ -405,7 +405,7 @@ void MinimaxH3VideoVAEImpl::load(const WeightSource& f, torch::Device device,
             l->use_int8_convrot(f.materialize(base + ".weight").to(device),
                                 f.materialize(base + ".weight_scale")
                                     .to(torch::kFloat32).to(device), gs);
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             if (l->bias.defined()) put(l->bias, base + ".bias", dtype);
             ++loaded;

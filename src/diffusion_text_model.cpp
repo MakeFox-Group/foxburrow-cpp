@@ -59,7 +59,7 @@ ComponentStore<Qwen3Model>::Loaded load_diffusion_qwen3(
                 if (!value || !value->defined() || value->sizes() != destination.sizes() ||
                     value->scalar_type() != target_dtype || !value->is_contiguous())
                     throw std::logic_error("diffusion text host representation differs from model: " + key);
-                destination.set_data(at::empty(value->sizes(), value->options().device(target)));
+                bind_inference_tensor(destination, at::empty(value->sizes(), value->options().device(target)));
                 PinnedStagingRing::instance().copy_h2d(destination.data_ptr(), value->const_data_ptr(),
                     value->nbytes(), at::cuda::getCurrentCUDAStream(target.index()).stream(), target.index());
             };

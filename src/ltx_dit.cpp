@@ -1,3 +1,4 @@
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/ltx_dit.hpp"
@@ -507,7 +508,7 @@ void LtxConnectorImpl::load(const WeightSource& f, torch::Device device, c10::Sc
         auto e = f.get(key);
         if (!e) { spdlog::warn("[ltx-conn] missing {}", key); ++missing; return; }
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
-        dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
+        bind_inference_tensor(dst, at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
         const auto& source = f.materialize_ready(key, dtype);
         if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), source.data_ptr(), source.nbytes(),
             at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
@@ -553,7 +554,7 @@ void LtxConnectorImpl::load(const WeightSource& f, torch::Device device, c10::Sc
             auto g2 = f.materialize_ready(P + base + ".weight_scale_2", torch::kFloat32)
                           .to(device);
             l->use_nvfp4(std::move(packed), std::move(sc), std::move(g2));
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++loaded;
             if (l->bias.defined()) put(l->bias, P + base + ".bias");
@@ -578,7 +579,7 @@ void LtxConnectorImpl::load(const WeightSource& f, torch::Device device, c10::Sc
                           .to(device, /*non_blocking=*/true);
             const float g = f.materialize_ready(P + base + ".weight_scale_2", torch::kFloat32).item<float>();
             auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
-            l->weight.set_data(bf.to(dtype));
+            bind_inference_tensor(l->weight, bf.to(dtype));
             l->weight_fp8   = torch::Tensor();
             l->weight_scale = torch::Tensor();
             l->fp8_gemm_    = false;
@@ -600,7 +601,7 @@ void LtxConnectorImpl::load(const WeightSource& f, torch::Device device, c10::Sc
                                        .device(device).dtype(torch::kFloat32));
             l->weight_scale_host = sc;
             l->use_prequantized_fp8();
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++loaded;
         } else {
@@ -969,7 +970,7 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
         auto e = S.has(key);
         if (!e) { ++missing; return; }
         std::vector<int64_t> sizes(e.shape.begin(), e.shape.end());
-        dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
+        bind_inference_tensor(dst, at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
         auto d = dst.data();
         stage(d, key, dtype);
         ++loaded;
@@ -1007,7 +1008,7 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
             auto g2 = S.ready(P + base + ".weight_scale_2", torch::kFloat32)
                           .to(device);
             l->use_nvfp4(std::move(packed), std::move(sc), std::move(g2));
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++loaded;
             if (l->bias.defined()) put(l->bias, P + base + ".bias");
@@ -1032,7 +1033,7 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
                           .to(device, /*non_blocking=*/true);
             const float g = S.ready(P + base + ".weight_scale_2", torch::kFloat32).item<float>();
             auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
-            l->weight.set_data(bf.to(dtype));
+            bind_inference_tensor(l->weight, bf.to(dtype));
             l->weight_fp8   = torch::Tensor();
             l->weight_scale = torch::Tensor();
             l->fp8_gemm_    = false;
@@ -1054,7 +1055,7 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
                                        .device(device).dtype(torch::kFloat32));
             l->weight_scale_host = sc;
             l->use_prequantized_fp8();
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++loaded; ++fp8n;
         } else {
@@ -1179,7 +1180,7 @@ void LtxDiTImpl::free_block(int idx) {
         // drops the storage (0 elements) while leaving dtype, device and
         // registration intact.
         auto release = [](torch::Tensor& t) {
-            if (t.defined()) t.set_data(torch::empty({0}, t.options()));
+            if (t.defined()) bind_inference_tensor(t, torch::empty({0}, t.options()));
         };
         release(l->weight_fp8);
         release(l->weight_scale);
@@ -1188,21 +1189,21 @@ void LtxDiTImpl::free_block(int idx) {
         release(l->weight_scale_2);
         l->fp8_gemm_ = false;
         l->nvfp4_gemm_ = false;
-        l->weight.set_data(torch::empty({0}, l->weight.options()));
-        if (l->bias.defined()) l->bias.set_data(torch::empty({0}, l->bias.options()));
+        bind_inference_tensor(l->weight, torch::empty({0}, l->weight.options()));
+        if (l->bias.defined()) bind_inference_tensor(l->bias, torch::empty({0}, l->bias.options()));
     };
     for (auto* a : {&blk->attn1, &blk->attn2}) {
         drop((*a)->to_q); drop((*a)->to_k); drop((*a)->to_v);
         drop((*a)->to_out0); drop((*a)->to_gate_logits);
         ltx_record_compute_stream((*a)->q_norm_w);
         ltx_record_compute_stream((*a)->k_norm_w);
-        (*a)->q_norm_w.set_data(torch::empty({0}, (*a)->q_norm_w.options()));
-        (*a)->k_norm_w.set_data(torch::empty({0}, (*a)->k_norm_w.options()));
+        bind_inference_tensor((*a)->q_norm_w, torch::empty({0}, (*a)->q_norm_w.options()));
+        bind_inference_tensor((*a)->k_norm_w, torch::empty({0}, (*a)->k_norm_w.options()));
     }
     drop(blk->ff_in); drop(blk->ff_out);
     auto clear = [](torch::Tensor& t) {
         ltx_record_compute_stream(t);
-        t.set_data(torch::empty({0}, t.options()));
+        bind_inference_tensor(t, torch::empty({0}, t.options()));
     };
     clear(blk->scale_shift_table);
     clear(blk->prompt_scale_shift_table);
@@ -1241,7 +1242,7 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
         const auto tdt = at::isFloatingType(stored) ? dtype : stored;
         const auto cpu = f.materialize_ready(key, tdt);
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
-        dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(tdt)));
+        bind_inference_tensor(dst, at::empty(sizes, at::TensorOptions().device(device).dtype(tdt)));
         if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), cpu.data_ptr(), cpu.nbytes(),
             at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
         ++loaded;
@@ -1268,7 +1269,7 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
                                        .device(device).dtype(torch::kFloat32));
             l->weight_scale_host = sc;
             l->use_prequantized_fp8();
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++loaded; ++fp8n;
         } else {

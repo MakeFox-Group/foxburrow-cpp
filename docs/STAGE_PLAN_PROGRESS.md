@@ -55,3 +55,19 @@ Remaining production gates:
 
 H3, LTX and auxiliary model integration have separate coordinated owners. The
 root checklist remains the authority for completed acceptance gates.
+
+First protocol run after the rewrite (2026-09-14):
+
+- The daemon started and completed real SDXL text-encoding stages. The canonical
+  278-job workload was stopped after 7 structural errors and 4 interrupted jobs;
+  267 jobs were not run. This is a failed integration run, not acceptance.
+- Fixed CPU image publications carrying GPU StageBus device tags.
+- UNet materialization exposed the prohibition on Meta-to-CUDA set_data.
+  The shared inference binding helper now preserves module tensor identities
+  while binding prepared physical storage; SDXL and common Linear use it.
+- Concurrent CLIP loads exposed weight-slot capacity rounded above the declared
+  tensor layout. The allocator owner removed unnecessary 2MiB padding for weight
+  slots; streaming rings retain their separate implemented alignment.
+- VAE attention now explicitly normalizes its projection input to the contiguous
+  layout already represented in its convolution declaration.
+- These fixes require the next accumulated build and real protocol rerun.

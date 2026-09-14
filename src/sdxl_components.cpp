@@ -360,7 +360,7 @@ SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dty
             const auto* source = representation.get(entry.key());
             if (!source || source->sizes() != target.sizes())
                 throw std::logic_error("UNet prepared representation mismatch: " + entry.key());
-            target.set_data(at::empty(source->sizes(), source->options().device(at::kMeta)));
+            bind_inference_tensor(target, at::empty(source->sizes(), source->options().device(at::kMeta)));
         }
     };
     shape(model->named_parameters(true));
@@ -414,7 +414,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             for (auto& tensor : tensors) {
                 auto& target = tensor.value();
                 if (target.defined() && target.numel())
-                    target.set_data(at::empty(target.sizes(), target.options().device(dev)));
+                    bind_inference_tensor(target, at::empty(target.sizes(), target.options().device(dev)));
             }
         };
         allocate((*model)->named_parameters(true));

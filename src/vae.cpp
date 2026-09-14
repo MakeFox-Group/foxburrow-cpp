@@ -61,7 +61,7 @@ torch::Tensor VAEAttnBlockImpl::forward(const torch::Tensor& x) {
         return t.reshape({B, C, HW}).permute({0, 2, 1}).unsqueeze(1).contiguous();
     };
     auto out = foxburrow::managed_attention(to_heads(qv), to_heads(kv), to_heads(vv));
-    out = out.squeeze(1).permute({0, 2, 1}).reshape({B, C, H, W});   // [B, C, H, W]
+    out = out.squeeze(1).permute({0, 2, 1}).reshape({B, C, H, W}).contiguous();   // [B, C, H, W]
     out = proj_out->forward(out);
     return x + out;
 }

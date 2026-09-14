@@ -1,3 +1,4 @@
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/gemma3_encoder.hpp"
@@ -240,7 +241,7 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
         if (!e) { spdlog::warn("[gemma3] missing {}", key); ++missing; return; }
         const auto cpu = f.materialize_ready(key, dtype);
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
-        dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
+        bind_inference_tensor(dst, at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
         if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), cpu.data_ptr(), cpu.nbytes(),
             at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
         ++loaded;
@@ -274,7 +275,7 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
             l->use_nvfp4(std::move(packed),
                          f.materialize(base + ".weight_scale").to(device),
                          f.materialize_ready(base + ".weight_scale_2", torch::kFloat32).to(device));
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++loaded; ++nvfp4n;
         } else if (se && se2 && e->dtype == "U8") {
@@ -287,7 +288,7 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
             auto u8 = f.materialize(wk).to(device, /*non_blocking=*/true);
             auto sc = f.materialize(base + ".weight_scale").to(device, /*non_blocking=*/true);
             const float g = f.materialize_ready(base + ".weight_scale_2", torch::kFloat32).item<float>();
-            l->weight.set_data(
+            bind_inference_tensor(l->weight,
                 dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true).to(dtype));
             (void)out_dim;
             ++loaded;
@@ -304,7 +305,7 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
                                        .device(device).dtype(torch::kFloat32));
             l->weight_scale_host = sc;
             l->use_prequantized_fp8();
-            l->weight.set_data(at::empty({0},
+            bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++loaded; ++fp8n;
         } else {

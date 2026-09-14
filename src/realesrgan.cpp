@@ -1,3 +1,4 @@
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/realesrgan.hpp"
 
 #include "foxburrow/pth_loader.hpp"
@@ -210,7 +211,7 @@ RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path,
         if (sit->second.sizes() != kv.value().sizes()) {
             throw std::runtime_error("rrdbnet: shape mismatch on " + kv.key());
         }
-        kv.value().set_data(sit->second.clone());
+        bind_inference_tensor(kv.value(), sit->second.clone());
         ++loaded;
     }
     if (missing > 0) {

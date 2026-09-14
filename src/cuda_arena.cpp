@@ -3125,8 +3125,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         }
         if (pool.execution_workspace && spdlog::should_log(spdlog::level::debug)) {
             try {
+                const auto& owner = ExecutionScope::current();
                 spdlog::debug("[execution-pool] dev={} owner={} grow={} blocks={} live={} stream={}",
-                    device_, ExecutionScope::current().value_or(""), s.bytes,
+                    device_, owner ? *owner : std::string{}, s.bytes,
                     pool.blocks.size(), pool.live_blocks, static_cast<const void*>(stream));
             } catch (...) {}
         }

@@ -1323,3 +1323,31 @@ snapshotted before return, and per-buffer completion events protect concurrent
 reuse. Missing boot staging is fatal rather than a hidden pageable driver
 allocation fallback. All cards now finish native preload before any card's
 capacity is measured. This batch remains unbuilt and unvalidated.
+
+
+## Build 19 remaining physical mapping storage
+
+The complete build at8e662bb8 passed. Canonical run
+33356e405e68473db913835f10fb892f returned5 valid images (SDXL0/2/3, RRDB9,
+background removal17),6 errors,265 not_run and2 interrupted, with6 tripwires.
+Concurrent tagger c2642ff02c034de1ba53004590144b3f passed12/12. H3 text and its
+corrected12031MiB resident DiT load passed; Anima denoising passed. The daemon
+again exited cleanly with Restart=no. Production acceptance remains open.
+
+Pageable masters removed the large mapping drift: approximately99GiB of data
+was prepared with zero model-pinning calls, and cuda0 residual growth fell
+from190MiB to4MiB. Native module-handle counts alone do not establish physical
+code growth. Installed NVIDIA UVM source allocates page tables through2MiB
+physical pools; its leaf-table geometry matches the remaining scale, but a
+temporary map/unmap warmup cannot retain fully unused pools.
+
+The pending boot-resource batch initializes every retained staging buffer with
+DMA and event completion, then establishes persistent read-only aliases over
+unused arena VA. One explicitly charged physical anchor granule backs those
+aliases. Real allocations replace them and released mappings restore them,
+so the full address-space page-table footprint is present before budget sealing.
+Existing real backing is preserved; cached allocation paths remain unchanged.
+Remapping adds driver calls, which still require workload performance evidence.
+Partial initialization aborts startup; failed runtime mapping restoration must
+quarantine the range. The allocator integration is still being implemented;
+this checkpoint is not a build or workload pass for the new mechanism.

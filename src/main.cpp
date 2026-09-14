@@ -2386,9 +2386,21 @@ int main(int argc, char** argv) {
         initialize_cudnn(cudnnGraphVersionCheck(), "graph");
         foxburrow::preload_registered_cuda_kernels(dev);
     }
-    // Native libraries can initialize process-wide state while another card's
-    // functions are resolved. Finish every card's preload before measuring any
-    // context, so no later boot preload can consume an already-sealed budget.
+    // Initialize actual DMA and completion-event state for every retained host
+    // buffer, then retain the page tables covering each arena's reserved VA.
+    // All cards finish this work before any physical budget is measured.
+    foxburrow::PinnedStagingRing::instance().initialize_transfers();
+    for (auto* card : foxburrow::Gpus::instance().all()) {
+        if (card->lane_indices().empty()) continue;
+        const int dev = card->cuda_index();
+        auto* arena = fb::FbCudaAllocator::instance().arena(dev);
+        if (!arena || !arena->carved()) continue;
+        c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev));
+        arena->prepare_address_space();
+    }
+    // Native libraries and address-space setup can initialize process-wide
+    // state. Finish them on every card before measuring any context, so later
+    // boot preparation cannot consume an already-sealed budget.
     for (auto* card : foxburrow::Gpus::instance().all()) {
         if (card->lane_indices().empty()) continue;
         const int dev = card->cuda_index();

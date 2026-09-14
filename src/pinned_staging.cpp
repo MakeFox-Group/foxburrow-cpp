@@ -1,6 +1,7 @@
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/h2d_transfer_scope.hpp"
 #include "foxburrow/vmm_space.hpp"
+#include "foxburrow/cuda_arena.hpp"
 
 #include <chrono>
 
@@ -10,6 +11,7 @@
 #include "foxburrow/gpus.hpp"      // local sticky-fault exclusion
 
 #include <c10/cuda/CUDAGuard.h>
+#include <ATen/ops/empty.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -111,6 +113,7 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
                     allocation_error = err;
                     break;
                 }
+                std::memset(dr->bufs[i].ptr, 0, buf_bytes_);
                 if (auto error = cudaEventCreateWithFlags(&dr->bufs[i].ev, cudaEventDisableTiming);
                     error != cudaSuccess) {
                     allocation_error = error;
@@ -136,6 +139,42 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
                      count_per_device_ * buf_bytes_ / (1024.0 * 1024.0 * 1024.0));
         rings_[dev] = std::move(dr);
     }
+}
+
+void PinnedStagingRing::initialize_transfers() {
+    if (transfers_initialized_) return;
+    fb::AllocOwnerScope owner("boot staging transfer initialization");
+    fb::LifetimeScope lifetime(fb::Lifetime::Workspace);
+    for (std::size_t device = 0; device < rings_.size(); ++device) {
+        auto* ring = rings_[device].get();
+        if (!ring) continue;
+        c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+        const auto start = std::chrono::steady_clock::now();
+        const auto stream = c10::cuda::getCurrentCUDAStream(device);
+        auto destination = at::empty({static_cast<int64_t>(buf_bytes_)},
+            at::TensorOptions().dtype(at::kByte).device(at::kCUDA, device));
+        const auto checked = [&](cudaError_t error, const char* operation) {
+            if (error == cudaSuccess) return;
+            ring->transfer_failed.store(true, std::memory_order_release);
+            throw_staging_cuda_error(static_cast<int>(device), operation, error);
+        };
+        // One scratch destination is reused sequentially. Full buffer ranges
+        // establish their actual DMA mappings; events remain owned by the ring.
+        for (auto& buffer : ring->bufs) {
+            checked(cudaMemcpyAsync(destination.data_ptr(), buffer.ptr, buf_bytes_,
+                cudaMemcpyHostToDevice, stream.stream()), "boot staging DMA");
+            checked(cudaEventRecord(buffer.ev, stream.stream()), "boot staging event record");
+            buffer.ev_pending = true;
+        }
+        for (auto& buffer : ring->bufs) {
+            checked(cudaEventSynchronize(buffer.ev), "boot staging event completion");
+            buffer.ev_pending = false;
+        }
+        spdlog::info("PinnedStagingRing[dev {}]: initialized {} buffers / {} MiB of DMA and event state in {:.3f}s",
+            device, ring->bufs.size(), ring->bufs.size() * buf_bytes_ / (1024 * 1024),
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    }
+    transfers_initialized_ = true;
 }
 
 PinnedStagingRing::DeviceRing* PinnedStagingRing::ring_for(int device_index) {

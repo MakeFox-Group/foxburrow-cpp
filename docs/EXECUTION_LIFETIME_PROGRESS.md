@@ -267,3 +267,27 @@ order subsequent computation; the ring snapshots each source chunk on the host
 and retains staging storage through DMA completion. No independent builds or
 workload runs were performed for this source batch; validation belongs to the
 next combined real-daemon workload.
+
+
+## Run 19 transfer validation and remaining physical allocation gap
+
+The combined build passed. Canonical run
+`33356e405e68473db913835f10fb892f` used log offset 1234156280 and started
+September 14 at 05:22:26 local time alongside the tagger workload. It finished
+with 5 successes, 6 errors, 2 interrupted fixtures and 265 not run. These counts
+are failed validation, not a production acceptance result.
+
+Background-removal fixture 17 produced a 2,457,819-byte PNG. Anima fixture 58
+completed denoising in 5,657 ms (4,428 ms compute, 1,228 ms load), then failed
+native VAE convolution at 05:22:47.356. The first physical `cuMemCreate` failure
+preceded that at 05:22:42.937; VAE loading subsequently reported repeated
+physical allocation failures. No staging-buffer failure or new input/metadata
+mismatch was present in this captured window.
+
+The prior large host-pinning drift is absent, but both cards gained approximately
+4 MiB outside tracked VMM and external claims. On cuda:0 the telemetry residual
+changed from `4527 - 194 - 288 = 4045 MiB` to
+`32605 - 28268 - 288 = 4049 MiB`; cuda:1 changed from 2428 MiB to 2432 MiB.
+The remaining driver/native ownership gap still exhausts physical capacity and
+must be resolved. Ring migration alone has not established safe pressure
+handling or successful Anima/VAE completion.

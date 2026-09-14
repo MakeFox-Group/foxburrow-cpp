@@ -2,7 +2,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 
 [ ] means unfinished or not yet proven. Mark [x] only when the stated work is complete, with supporting evidence recorded in docs/VRAM_REDESIGN.md.
 
-Current status: complete build 18 passes. Its mixed workload returned four validated outputs (SDXL, LTX, upscale and background removal), six errors, 266 not run and two interrupted. H3 and Anima denoising completed; their VAE stages failed after shared physical memory exhaustion. No new Xid appeared in the run window. Unbounded whole-model host pinning created GPU mapping storage on both cards: approximately 105 GiB pinned coincided with 190 MiB unaccounted device growth. The next coherent batch replaces pinned masters with pageable storage and routes uploads through boot-owned staging buffers. Tagger previously passed 12/12 in four runs. Service stopped cleanly with Restart=no. Production acceptance remains open.
+Current status: complete build19 passes; concurrent tagger12/12 passes. The mixed run returned5 valid images,6 errors,265 not run and2 interrupted. Pageable host masters removed the prior190MiB device drift, but an approximately4MiB native shortfall still caused failures. H3's resident DiT load and Anima denoising passed. The next batch initializes staging DMA/events and keeps native page-table coverage provisioned across arena VA before boot budget sealing. It is not yet built or proven. Service stopped cleanly with Restart=no. Production acceptance remains open.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
 

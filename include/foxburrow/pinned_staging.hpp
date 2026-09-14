@@ -36,6 +36,10 @@ public:
     // GpuRunners start consuming work.
     void preallocate(const std::vector<int>& device_nodes);
 
+    // Touch every retained buffer through DMA and record its event before the
+    // final boot measurement, including lazy transfer/mapping resources.
+    void initialize_transfers();
+
     // Stream `bytes` from PAGEABLE host `src` to `dst` on device `device_index`,
     // chunked through that device's ring on `stream` (async w.r.t. the host;
     // ordered on `stream`). The per-chunk host memcpy is synchronous, but each
@@ -106,6 +110,7 @@ private:
     std::vector<std::unique_ptr<DeviceRing>> rings_;
     std::size_t  count_per_device_ = 8;
     std::size_t  buf_bytes_        = 256ULL * 1024 * 1024;
+    bool transfers_initialized_ = false;
 };
 
 }  // namespace foxburrow

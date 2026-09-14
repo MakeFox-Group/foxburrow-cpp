@@ -388,3 +388,29 @@ Build18 evidence and pageable-master correction, 2026-09-14:
   inventory reporting is diagnostic only and does not adjust admission budgets.
 - These corrective sources have not yet been exercised. Full H3 output and
   removal of the observed physical exhaustion require the next daemon run.
+
+Build19 evidence and retained native initialization, 2026-09-14:
+
+- The pageable-master batch compiled and ran through the real daemon. The
+  concurrent tagger workload again completed 12/12 jobs with zero tripwires.
+  Evidence: logs/testset/c2642ff02c034de1ba53004590144b3f/.
+- H3 completed text encoding and its resident DiT load, including the exact
+  contiguous-slot correction. The first DiT projection then failed after
+  physical device memory was exhausted. This run did not produce an H3 output.
+  Evidence: logs/testset/33356e405e68473db913835f10fb892f/.
+- After 99.0 GiB of source reads, telemetry reported zero runtime host pinning
+  and 96.3 GiB of staged H2D. The former roughly 190 MiB unowned growth was
+  removed. The remaining driver-minus-owned delta rose by approximately 4 MiB
+  on each card, still enough to break a fully occupied physical budget.
+- Source audit found no missing VMM data-handle charge or upward budget
+  rounding. Driver page-table backing and first-use transfer/event state remain
+  distinct native costs. Installed NVIDIA UVM code releases fully unused
+  page-table allocation roots, so temporary mapping followed by unmapping is
+  not proof that capacity remains available for later mappings.
+- The next boot sequence initializes transfers through every retained staging
+  buffer and event, then retains read-only placeholder mappings across each
+  arena's reserved address space before measuring any card. Placeholder and
+  data mappings use matching allocation properties; the separate allocator
+  implementation replaces and restores aliases while retaining their backing.
+  Main integration is present. The underlying preparation APIs and their real
+  workload verification are still part of the pending coherent batch.

@@ -2428,6 +2428,7 @@ int main(int argc, char** argv) {
         // Initialize cuDNN sub-libraries before measuring their native storage.
         // These supported entry points preload library dependencies; later
         // runtime-compiled engines still need their own preparation/accounting.
+        C10_CUDA_CHECK(cudaSetDevice(dev));
         const auto initialize_cudnn = [dev](cudnnStatus_t status, const char* name) {
             if (status != CUDNN_STATUS_SUCCESS)
                 throw std::runtime_error(std::string("cuda:") + std::to_string(dev) +

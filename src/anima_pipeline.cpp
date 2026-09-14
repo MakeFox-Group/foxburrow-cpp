@@ -507,6 +507,9 @@ void AnimaPipeline::release_dit_handle() {
 }
 
 void AnimaPipeline::release_vae_handle() {
+    // Metadata owns the immutable stage representation. A second encode in the
+    // same stage reuses the already pinned physical component in execution.
+    if (impl_->device.is_meta()) return;
     impl_->vae = QwenImageVAE{nullptr};
     impl_->vae_loaded = false;
 }
@@ -748,7 +751,7 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
     return c;
 }
 
-torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
+AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateParams& req) {
     // Cosmos DiT patchifies the latent by patch_spatial=2, so BOTH latent dims
     // must be even (⇒ pixel dims a multiple of 16, not just /8). A /8-but-not-/16
     // request — e.g. 744px → latent 93 (odd) — would otherwise crash the patchify
@@ -785,7 +788,10 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
     // construction. This is the ONLY init difference between txt2img and img2img; every downstream
     // stage is identical, which is why the img2img base needs no new stage or DAG branch.
     if (req.init_image.empty())
-        return noise;
+        return {noise, {}};
+    InpaintConditioning inpaint_conditioning;
+    if (!req.init_mask.empty())
+        inpaint_conditioning = stage_inpaint_encode(req, Wlat * 8, Hlat * 8);
 
     torch::NoGradGuard ng;
     // 1. Decode the input bytes → drop alpha / expand gray → resize to the (snapped) pixel dims so
@@ -827,7 +833,9 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
 
     // 2. TILED VAE-encode → normalize to the DiT z-space (inverse of the decode's
     //    z_vae = x_final*std + mean): z0 = (encode(img) - mean) / std.
-    auto z0 = encode_image_to_latent(img_pm1, "vae_encode");   // [1,16,Hlat,Wlat]
+    auto z0 = inpaint_conditioning.clean.defined() && req.inpaint_fill != 0
+        ? inpaint_conditioning.clean
+        : encode_image_to_latent(img_pm1, "vae_encode");
 
     // fill 2/3: seed the masked region in the LATENT (downsample the repaint mask to the latent grid).
     if (inpaint && (req.inpaint_fill == 2 || req.inpaint_fill == 3) && fill_repaint.defined()) {
@@ -845,17 +853,64 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
     // 3. Mix noise + encoded latent at the truncated-schedule start sigma.
     const int steps = req.steps > 0 ? req.steps : 30;
     const double sigma_start = build_anima_schedule(req, steps).front();
-    return static_cast<float>(sigma_start) * noise
-         + static_cast<float>(1.0 - sigma_start) * z0;
+    return {static_cast<float>(sigma_start) * noise
+          + static_cast<float>(1.0 - sigma_start) * z0, std::move(inpaint_conditioning)};
+}
+
+AnimaPipeline::InpaintConditioning AnimaPipeline::stage_inpaint_encode(
+    const GenerateParams& req, int width, int height) {
+    torch::NoGradGuard no_grad;
+    if (req.init_image.empty() || req.init_mask.empty())
+        throw std::logic_error("inpaint conditioning requires an image and mask");
+    const int Hlat = height / 8, Wlat = width / 8;
+    const int Himg = Hlat * 8, Wimg = Wlat * 8;
+    InpaintConditioning result;
+    // Encode the original image once for the denoiser's preserved region.
+    auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
+    img_hwc = foxburrow::to_rgb_hwc(img_hwc);   // also covers C==2 (grey+alpha)
+    if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
+        img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
+    // Inpaint "only masked" (inpaint_full_res): crop the image AND mask to the SAME box, upscaled
+    // to the canvas, so z0 + the keep mask match the cropped latent the sampler denoises. The
+    // paste-back (stage_vae_decode) recomputes the same box and composites back. No-op whole-frame.
+    const auto box = anima_inpaint_box(req, Wimg, Himg);
+    if (box.full_res)
+        img_hwc = lanczos_resize_u8(
+            img_hwc.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
+    auto img_pm1 = img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
+                       .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
+    result.clean = encode_image_to_latent(img_pm1, "inpaint_vae_encode");   // [1,16,Hlat,Wlat]
+    // Mask → repaint prob (white=1=repaint) → feather-blur → bicubic to latent → keep = 1 - repaint.
+    auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
+    if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
+    if (mh.size(0) != Himg || mh.size(1) != Wimg)
+        mh = lanczos_resize_u8(mh, Himg, Wimg);
+    if (box.full_res)
+        mh = lanczos_resize_u8(
+            mh.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
+    auto repaint = mh.to(torch::kFloat32).div_(255.0f)
+                     .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);  // [1,1,Himg,Wimg]
+    if (req.mask_invert) repaint = (1.0 - repaint);   // consistent with box + paste-back overlay
+    if (req.mask_blur > 0)
+        repaint = mask_feather(repaint, static_cast<double>(req.mask_blur));
+    auto latmask = torch::nn::functional::interpolate(repaint,
+                       torch::nn::functional::InterpolateFuncOptions()
+                           .size(std::vector<int64_t>{Hlat, Wlat})
+                           .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f);
+    result.keep = (1.0 - latmask).to(impl_->device, result.clean.dtype()).contiguous();
+    result.clean = result.clean.to(result.keep.dtype());
+    spdlog::info("[anima] inpaint: mask→latent {}x{} (mask_blur={}, soft={})",
+                 Hlat, Wlat, req.mask_blur, req.soft_inpainting);
+    return result;
 }
 
 torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
                                               const TextCond& cond,
-                                              const torch::Tensor& x_init) {
+                                              const torch::Tensor& x_init, const InpaintConditioning& inpaint) {
     const int steps = req.steps > 0 ? req.steps : 30;
     // Base pass: full schedule for txt2img, denoising_strength-truncated for img2img.
     // Activation sized by the base request dims.
-    auto out = run_dit_sampler(req, cond, x_init, build_anima_schedule(req, steps),
+    auto out = run_dit_sampler(req, cond, x_init, inpaint, build_anima_schedule(req, steps),
                                req.width, req.height);
     // Sampling is done with the DiT; let go so the card can evict it if the next
     // stage or job needs the room. hires re-acquires it as a cache hit.
@@ -868,7 +923,7 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
 // working-set reservation. x_init MUST already sit at the sig.front() noise level.
 torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
                                              const TextCond& cond,
-                                             const torch::Tensor& x_init,
+                                             const torch::Tensor& x_init, const InpaintConditioning& inpaint,
                                              const std::vector<double>& sig,
                                              int /*act_w*/, int /*act_h*/,
                                              bool deterministic_refine) {
@@ -976,53 +1031,16 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
                  "per DiT forward (~2 per step)",
                  2 + pos_ctx.size() + neg_ctx.size() + comp_ctx.size());
 
-    // ── Inpaint (SDXL parity) ─────────────────────────────────────────────────────────
-    // A mask turns this into a masked img2img: lock the UNMASKED region to the ORIGINAL latent and
-    // regenerate ONLY the masked region. Prep here — before the DiT-activation reserve below, while
-    // the VAE can still load — z0 = clean VAE-encode of the source, keep = 1 where the mask preserves.
-    // Two blends per denoise step then apply it (mirrors SDXL's CFGDenoiser): see the denoise lambda.
     const bool inpaint_active = !req.init_mask.empty() && !req.init_image.empty();
-    torch::Tensor inpaint_z0, inpaint_keep;   // keep [1,1,Hlat,Wlat]: 1=preserve original, 0=repaint
+    auto inpaint_z0 = inpaint.clean;
+    auto inpaint_keep = inpaint.keep;
     if (inpaint_active) {
-        const int Hlat = static_cast<int>(x_init.size(2)), Wlat = static_cast<int>(x_init.size(3));
-        const int Himg = Hlat * 8, Wimg = Wlat * 8;
-        // z0: same decode→resize→[-1,1]→tiled-encode→normalize as stage_init_latent (re-encoded here
-        // because the CLEAN latent isn't threaded through the noised x_init — inpaint is the cold path).
-        auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-        img_hwc = foxburrow::to_rgb_hwc(img_hwc);   // also covers C==2 (grey+alpha)
-        if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
-            img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
-        // Inpaint "only masked" (inpaint_full_res): crop the image AND mask to the SAME box, upscaled
-        // to the canvas, so z0 + the keep mask match the cropped latent the sampler denoises. The
-        // paste-back (stage_vae_decode) recomputes the same box and composites back. No-op whole-frame.
-        const auto box = anima_inpaint_box(req, Wimg, Himg);
-        if (box.full_res)
-            img_hwc = lanczos_resize_u8(
-                img_hwc.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
-        auto img_pm1 = img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
-                           .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
-        inpaint_z0 = encode_image_to_latent(img_pm1, "inpaint_vae_encode");   // [1,16,Hlat,Wlat]
-        // Mask → repaint prob (white=1=repaint) → feather-blur → bicubic to latent → keep = 1 - repaint.
-        auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
-        if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
-        if (mh.size(0) != Himg || mh.size(1) != Wimg)
-            mh = lanczos_resize_u8(mh, Himg, Wimg);
-        if (box.full_res)
-            mh = lanczos_resize_u8(
-                mh.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
-        auto repaint = mh.to(torch::kFloat32).div_(255.0f)
-                         .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);  // [1,1,Himg,Wimg]
-        if (req.mask_invert) repaint = (1.0 - repaint);   // consistent with box + paste-back overlay
-        if (req.mask_blur > 0)
-            repaint = mask_feather(repaint, static_cast<double>(req.mask_blur));
-        auto latmask = torch::nn::functional::interpolate(repaint,
-                           torch::nn::functional::InterpolateFuncOptions()
-                               .size(std::vector<int64_t>{Hlat, Wlat})
-                               .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f);
-        inpaint_keep = (1.0 - latmask).to(impl_->device, inpaint_z0.dtype()).contiguous();
-        inpaint_z0   = inpaint_z0.to(inpaint_keep.dtype());
-        spdlog::info("[anima] inpaint: mask→latent {}x{} (mask_blur={}, soft={})",
-                     Hlat, Wlat, req.mask_blur, req.soft_inpainting);
+        TORCH_CHECK(inpaint_z0.defined() && inpaint_keep.defined(),
+                    "Anima inpaint denoise requires staged clean latent and keep mask");
+        TORCH_CHECK(inpaint_z0.sizes() == x_init.sizes() &&
+                    inpaint_keep.sizes() == at::IntArrayRef({x_init.size(0), 1, x_init.size(2), x_init.size(3)}) &&
+                    inpaint_z0.device() == x_init.device() && inpaint_keep.device() == x_init.device(),
+                    "Anima inpaint conditioning disagrees with the denoise input");
     }
     // Dedicated RNG for the per-step keep-region re-injection, kept independent of the sampler RNG so
     // it can't perturb sampler-noise reproducibility. Seed offset keeps the two streams apart.
@@ -1226,34 +1244,10 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
     auto slot = global_upscaler_cache().get_slot(up_name, dev);
     auto& net = slot.net;
 
-    // Tile budget: what the card could give this upscale after displacing
-    // everything it may, with the upscaler itself pinned so it cannot be
-    // sacrificed to fund its own tiles.
-    //
-    // This used to compute (available + evictable) * 0.90 by summing residency
-    // entries by hand and then call reserve_aux to hold that room through the
-    // forward -- evict-before-size, because the tiler had to malloc against
-    // space nobody could take back mid-run. max_available_bytes IS that sum,
-    // computed from bytes we handed out rather than from entries that could
-    // under-count, and the pin is what actually protects the upscaler.
-    TenancyPins aux_resv;
-    std::size_t budget = SIZE_MAX;
-    if (dev.is_cuda() && Gpus::instance().card(dev.index()).has_residency()) {
-        Gpu& card = Gpus::instance().card(dev.index());
-        if (slot.registry_token != kNoTenant)
-            aux_resv = card.pin(std::vector<TenantId>{slot.registry_token});
-        const std::size_t ceiling = card.max_available_bytes();
-        if (ceiling > 0)
-            budget = static_cast<std::size_t>(double(ceiling) * 0.90);
-    }
-    // Anima keeps nothing but the upscaler (esrgan_tiled_upscale adds its token), and its
-    // (avail+evictable)*0.90 budget + reserve_aux hold stay above — deliberately unlike
-    // SDXL's no-evict policy. channels_last stays FALSE here, as it always was.
     auto up_res = esrgan_tiled_upscale(
         dev, (dev.is_cuda() ? &Gpus::instance().card(dev.index()) : nullptr), slot, net,
-        img01, /*keep=*/{}, budget,
-        /*tile_batch=*/1, /*tile_pad=*/10, /*channels_last=*/false,
-        /*tile_size_override=*/0, /*self_pin=*/&aux_resv);
+        img01, /*keep=*/{}, /*unused_budget=*/0,
+        /*tile_batch=*/1, /*tile_pad=*/10, /*channels_last=*/false);
     torch::Tensor up01 = up_res.img01;
 
     // Resize the ESRGAN result (scale·in) to the exact hires target, then back to [-1,1].
@@ -1293,11 +1287,11 @@ torch::Tensor AnimaPipeline::stage_hires_encode(const GenerateParams& req,
 
 torch::Tensor AnimaPipeline::stage_dit_sample_hires(const GenerateParams& req,
                                                     const TextCond& cond,
-                                                    const torch::Tensor& x_hr_init) {
+                                                    const torch::Tensor& x_hr_init, const InpaintConditioning& inpaint) {
     // Activation sized by the hires latent dims (x_hr_init is /8 latent → *8 pixels).
     const int act_w = static_cast<int>(x_hr_init.size(3)) * 8;
     const int act_h = static_cast<int>(x_hr_init.size(2)) * 8;
-    auto out = run_dit_sampler(req, cond, x_hr_init, build_anima_hires_schedule(req),
+    auto out = run_dit_sampler(req, cond, x_hr_init, inpaint, build_anima_hires_schedule(req),
                            act_w, act_h, /*deterministic_refine=*/true);
     // Same release as the base pass. This path returns run_dit_sampler's
     // result directly, so it does NOT reach the release at the end of
@@ -1566,26 +1560,42 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
         torch::NoGradGuard no_grad;
         MetaAllocationTraceScope trace(512, true);
         torch::Tensor output;
+        InpaintConditioning inpaint_output;
         if (denoise) {
-            if (metadata.size() != 4) throw std::logic_error("Anima denoise requires four retained inputs");
+            const bool has_inpaint = !request.init_image.empty() && !request.init_mask.empty();
+            if (metadata.size() != (has_inpaint ? std::size_t{6} : std::size_t{4}))
+                throw std::logic_error("Anima denoise retained-input declaration is incomplete");
+            InpaintConditioning inpaint;
+            if (has_inpaint) inpaint = {metadata[4], metadata[5]};
             TextCond conditioning{metadata[0], metadata[1], metadata[2]};
             output = op.find("hires") != std::string::npos
-                ? pipeline.stage_dit_sample_hires(request, conditioning, metadata[3])
-                : pipeline.stage_dit_sample(request, conditioning, metadata[3]);
+                ? pipeline.stage_dit_sample_hires(request, conditioning, metadata[3], inpaint)
+                : pipeline.stage_dit_sample(request, conditioning, metadata[3], inpaint);
         } else if (decode) output = pipeline.stage_vae_decode(request, metadata.at(0));
         else if (op == "anima_hires_encode") output = pipeline.stage_hires_encode(request, metadata.at(0));
         else if (op == "anima_enhance_encode") output = pipeline.stage_encode_init_only(request);
-        else if (op == "anima_init_latent") output = pipeline.stage_init_latent(request);
+        else if (op == "anima_init_latent") {
+            auto initial = pipeline.stage_init_latent(request);
+            output = std::move(initial.noise);
+            inpaint_output = std::move(initial.inpaint);
+        } else if (op == "anima_inpaint_encode") {
+            inpaint_output = pipeline.stage_inpaint_encode(request, width, height);
+            output = inpaint_output.clean;
+        }
         else if (op == "anima_hires_latent") output = pipeline.stage_hires_init(request, metadata.at(0));
         else if (op == "anima_enhance_source") output = pipeline.stage_decode_init_pixels(request);
         else throw std::logic_error("Anima operation has no resource implementation: " + op);
         plan->output_bytes = aligned_device_tensor_bytes(output.nbytes());
+        if (inpaint_output.clean.defined() && !inpaint_output.clean.is_alias_of(output))
+            plan->output_bytes = checked_resource_add(plan->output_bytes,
+                aligned_device_tensor_bytes(inpaint_output.clean.nbytes()));
+        if (inpaint_output.keep.defined())
+            plan->output_bytes = checked_resource_add(plan->output_bytes,
+                aligned_device_tensor_bytes(inpaint_output.keep.nbytes()));
         const auto peak = trace.peak_bytes();
         const auto described = checked_resource_add(plan->output_bytes, plan->library_workspace_bytes);
         plan->activation_bytes = peak > described ? peak - described : 0;
         plan->workspace_reuse_bytes = trace.graph_pool_bytes();
-        plan->operator_invocations = trace.allocation_count();
-        plan->compute_operations += static_cast<double>(trace.allocated_bytes());
         if (denoise && runtime_tuning().anima.fp8_enabled) plan->complete = false;
         alternatives.push_back(*plan);
     }

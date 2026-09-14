@@ -133,13 +133,16 @@ public:
     TextCond stage_text_encode(const GenerateParams& req);
 
     // Initial noise latent [1, 16, H/8, W/8] fp32 on the pipeline's device.
-    torch::Tensor stage_init_latent(const GenerateParams& req);
+    struct InpaintConditioning { torch::Tensor clean, keep; };
+    struct InitLatentOutput { torch::Tensor noise; InpaintConditioning inpaint; };
+    InitLatentOutput stage_init_latent(const GenerateParams& req);
+    InpaintConditioning stage_inpaint_encode(const GenerateParams& req, int width, int height);
 
     // Rectified-flow Euler sampler with CFG. load_dit() invoked internally.
     // Returns the final NORMALIZED latent (fp32).
     torch::Tensor stage_dit_sample(const GenerateParams& req,
                                    const TextCond& cond,
-                                   const torch::Tensor& x_init);
+                                   const torch::Tensor& x_init, const InpaintConditioning& inpaint);
 
     // Wan2.1 latent un-normalize + VAE decode → image [1, 3, H, W] fp32 in ~[-1,1].
     torch::Tensor stage_vae_decode(const GenerateParams& req,
@@ -163,7 +166,7 @@ public:
                                      const torch::Tensor& up_pm1);
     torch::Tensor stage_dit_sample_hires(const GenerateParams& req,
                                          const TextCond& cond,
-                                         const torch::Tensor& x_hr_init);
+                                         const torch::Tensor& x_hr_init, const InpaintConditioning& inpaint);
 
     // Enhance base pixels: decode req.init_image → [1,3,H,W] [-1,1] at native size (NO
     // VAE). The supplied image IS the base; stage_esrgan_upscale scales it to hires.
@@ -187,7 +190,7 @@ private:
     // injected noise there's nothing to accumulate into speckle across passes. The BASE pass leaves
     // it false → full stochastic er_sde (the model's recommended base sampler).
     torch::Tensor run_dit_sampler(const GenerateParams& req, const TextCond& cond,
-                                  const torch::Tensor& x_init,
+                                  const torch::Tensor& x_init, const InpaintConditioning& inpaint,
                                   const std::vector<double>& sig,
                                   int act_w, int act_h,
                                   bool deterministic_refine = false);

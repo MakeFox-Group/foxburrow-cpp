@@ -1860,6 +1860,8 @@ constexpr int kSlotAnimaQh = 0;
 constexpr int kSlotAnimaT5 = 1;
 constexpr int kSlotAnimaT5w = 2;
 constexpr int kSlotAnimaInit    = 0;   // init_latent output
+constexpr int kSlotAnimaClean = 1;
+constexpr int kSlotAnimaKeep = 2;
 constexpr int kSlotAnimaXFinal  = 0;   // dit_sample output
 constexpr int kSlotAnimaImage   = 0;   // vae_decode output
 constexpr int kSlotAnimaBasePix  = 0;  // enhance-source / base-decode pixels [-1,1]
@@ -1902,10 +1904,14 @@ class AnimaInitLatentStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     AnimaInitLatentStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
-                         int consumers, int width, int height)
-        : Stage(jid, std::move(op), sc, std::move(m)), width_(width), height_(height)
+                         int consumers, int width, int height, bool inpaint)
+        : Stage(jid, std::move(op), sc, std::move(m)), width_(width), height_(height), inpaint_(inpaint)
     {
         declare_output({kSlotAnimaInit, consumers});
+        if (inpaint_) {
+            declare_output({kSlotAnimaClean, consumers});
+            declare_output({kSlotAnimaKeep, consumers});
+        }
     }
     StageRole role() const override { return StageRole::Head; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
@@ -1927,10 +1933,16 @@ public:
         auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        bus.publish(id(), kSlotAnimaInit, pipe->stage_init_latent(req), g.device());
+        auto output = pipe->stage_init_latent(req);
+        bus.publish(id(), kSlotAnimaInit, std::move(output.noise), g.device());
+        if (inpaint_) {
+            bus.publish(id(), kSlotAnimaClean, std::move(output.inpaint.clean), g.device());
+            bus.publish(id(), kSlotAnimaKeep, std::move(output.inpaint.keep), g.device());
+        }
     }
 private:
     int width_, height_;
+    bool inpaint_;
 };
 
 class AnimaDitSampleStage : public Stage {
@@ -1942,7 +1954,7 @@ public:
                         OutputRef qh,
                         OutputRef t5,
                         OutputRef t5w,
-                        OutputRef init_latent, int consumers, int width, int height)
+                        OutputRef init_latent, int consumers, int width, int height, bool inpaint)
         : Stage(jid, std::move(op), sc, std::move(m)), width_(width), height_(height)
     {
         declare_input(qh);
@@ -1952,6 +1964,10 @@ public:
         declare_input(t5w);
 
         declare_input(init_latent);
+        if (inpaint) {
+            declare_input({init_latent.producer_index, kSlotAnimaClean});
+            declare_input({init_latent.producer_index, kSlotAnimaKeep});
+        }
         declare_output({kSlotAnimaXFinal, consumers});
     }
     StageRole role() const override { return StageRole::Denoise; }
@@ -1985,7 +2001,10 @@ private:
         cond.t5w = take_or_cached(bus, 2, g.device());
 
         auto x_init  = take_or_cached(bus, 3, g.device());
-        auto x_final = pipe->stage_dit_sample(req, cond, x_init);
+        foxburrow::AnimaPipeline::InpaintConditioning inpaint;
+        if (inputs().size() == 6)
+            inpaint = {take_or_cached(bus, 4, g.device()), take_or_cached(bus, 5, g.device())};
+        auto x_final = pipe->stage_dit_sample(req, cond, x_init, inpaint);
         bus.publish(id(), kSlotAnimaXFinal, std::move(x_final), g.device());
     }
 };
@@ -2157,6 +2176,36 @@ private:
     int hr_w_, hr_h_;
 };
 
+class AnimaInpaintEncodeStage final : public Stage {
+public:
+    AnimaInpaintEncodeStage(JobId jid, SchedulingClass sc, ModelRef model,
+                           OutputRef after, int width, int height)
+        : Stage(jid, "anima_inpaint_encode", sc, std::move(model)), width_(width), height_(height) {
+        declare_after(after);
+        declare_output({kSlotAnimaClean, 1});
+        declare_output({kSlotAnimaKeep, 1});
+    }
+    StageRole role() const override { return StageRole::TailDrain; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {ModelSubkind::AnimaVae});
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, width_, height_);
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        auto job = generate_job_for(*this);
+        auto request = params_copy_for(*job, this);
+        auto* pipeline = ensure_anima_pipeline_for(lane, request);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        auto output = pipeline->stage_inpaint_encode(request, width_, height_);
+        bus.publish(id(), kSlotAnimaClean, std::move(output.clean), lane.card().device());
+        bus.publish(id(), kSlotAnimaKeep, std::move(output.keep), lane.card().device());
+    }
+private:
+    int width_, height_;
+};
+
 // Hires denoise: identical to AnimaDitSampleStage but at hires dims and reading the
 // re-noised hires latent (stage_dit_sample_hires walks the hires_denoise-truncated
 // schedule from the mix's sigma_start).
@@ -2169,7 +2218,7 @@ public:
                              OutputRef qh,
                              OutputRef t5,
                              OutputRef t5w,
-                             OutputRef x_hr_init, int consumers, int hr_width, int hr_height)
+                             OutputRef x_hr_init, int consumers, int hr_width, int hr_height, int inpaint_stage)
         : Stage(jid, std::move(op), sc, std::move(m)), hr_w_(hr_width), hr_h_(hr_height)
     {
         declare_input(qh);
@@ -2179,6 +2228,10 @@ public:
         declare_input(t5w);
 
         declare_input(x_hr_init);
+        if (inpaint_stage >= 0) {
+            declare_input({inpaint_stage, kSlotAnimaClean});
+            declare_input({inpaint_stage, kSlotAnimaKeep});
+        }
         declare_output({kSlotAnimaXFinalHr, consumers});
     }
     StageRole role() const override { return StageRole::Denoise; }
@@ -2212,7 +2265,10 @@ private:
         cond.t5w = take_or_cached(bus, 2, g.device());
 
         auto x_hr_init = take_or_cached(bus, 3, g.device());
-        auto x_final = pipe->stage_dit_sample_hires(req, cond, x_hr_init);
+        foxburrow::AnimaPipeline::InpaintConditioning inpaint;
+        if (inputs().size() == 6)
+            inpaint = {take_or_cached(bus, 4, g.device()), take_or_cached(bus, 5, g.device())};
+        auto x_final = pipe->stage_dit_sample_hires(req, cond, x_hr_init, inpaint);
         bus.publish(id(), kSlotAnimaXFinalHr, std::move(x_final), g.device());
     }
 };
@@ -2297,6 +2353,7 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     auto mk_dit = [&](ModelSubkind sk) { return ModelRef{ModelFamily::Anima, sk, dit_label}; };
     const int w = g.params().width;
     const int h = g.params().height;
+    const bool inpaint = !g.params().init_image.empty() && !g.params().init_mask.empty();
     const auto prepared = std::make_shared<PreparedGenerateModel>(mk(ModelSubkind::Unknown));
     std::vector<std::shared_ptr<Stage>> stages;
     stages.push_back(std::make_shared<GenerateHostPrepStage>(
@@ -2328,13 +2385,13 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         // txt2img / img2img base — init_latent + dit_sample read req.init_image
         // themselves, so one linear chain serves both (no branch).
         const int il  = push(std::make_shared<AnimaInitLatentStage>(
-            jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h));
+            jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h, inpaint));
         const int dit = push(std::make_shared<AnimaDitSampleStage>(
             jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
             OutputRef{te, kSlotAnimaQh},
             OutputRef{te, kSlotAnimaT5},
             OutputRef{te, kSlotAnimaT5w},
-            OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
+            OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h, inpaint));
         const int vae = push(std::make_shared<AnimaVaeDecodeStage>(
             jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
             OutputRef{dit, kSlotAnimaXFinal}, /*consumers=*/1, w, h));
@@ -2362,13 +2419,13 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             base_pix_slot = kSlotAnimaBasePix;
         } else {
             const int il  = push(std::make_shared<AnimaInitLatentStage>(
-                jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h));
+                jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h, inpaint));
             const int dit = push(std::make_shared<AnimaDitSampleStage>(
                 jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
                 OutputRef{te, kSlotAnimaQh},
                 OutputRef{te, kSlotAnimaT5},
                 OutputRef{te, kSlotAnimaT5w},
-                OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
+                OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h, inpaint));
             base_pix = push(std::make_shared<AnimaVaeDecodeStage>(
                 jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
                 OutputRef{dit, kSlotAnimaXFinal}, /*consumers=*/1, w, h));
@@ -2390,13 +2447,13 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             base_lat_slot = kSlotAnimaInit;
         } else {
             const int il  = push(std::make_shared<AnimaInitLatentStage>(
-                jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h));
+                jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h, inpaint));
             base_lat = push(std::make_shared<AnimaDitSampleStage>(
                 jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
                 OutputRef{te, kSlotAnimaQh},
                 OutputRef{te, kSlotAnimaT5},
                 OutputRef{te, kSlotAnimaT5w},
-                OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
+                OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h, inpaint));
             base_lat_slot = kSlotAnimaXFinal;
         }
         hr_init = push(std::make_shared<AnimaHiresLatentStage>(
@@ -2404,13 +2461,17 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             OutputRef{base_lat, base_lat_slot}, /*consumers=*/1, hr_w, hr_h));
     }
 
-    // Shared hires tail: hires denoise (reads text cond + x_hr_init) → decode → finalize.
+    const int inpaint_stage = inpaint
+        ? push(std::make_shared<AnimaInpaintEncodeStage>(jid, g.sched_class(),
+            mk(ModelSubkind::AnimaVae), OutputRef{hr_init, kSlotAnimaXHrInit}, hr_w, hr_h))
+        : -1;
+    // Shared hires tail: all clean conditioning is already published before denoise.
     const int dh = push(std::make_shared<AnimaDitSampleHiresStage>(
         jid, "anima_dit_sample_hires", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
         OutputRef{te, kSlotAnimaQh},
         OutputRef{te, kSlotAnimaT5},
         OutputRef{te, kSlotAnimaT5w},
-        OutputRef{hr_init, kSlotAnimaXHrInit}, /*consumers=*/1, hr_w, hr_h));
+        OutputRef{hr_init, kSlotAnimaXHrInit}, /*consumers=*/1, hr_w, hr_h, inpaint_stage));
     const int fvae = push(std::make_shared<AnimaVaeDecodeStage>(
         jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
         OutputRef{dh, kSlotAnimaXFinalHr}, /*consumers=*/1, hr_w, hr_h));

@@ -4,6 +4,7 @@
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/stage_model_identity.hpp"
 #include "foxburrow/tokenization.hpp"
+#include "foxburrow/runtime_tuning.hpp"
 
 #include <array>
 #include <functional>
@@ -30,7 +31,6 @@ struct PreparedSdxlWeights {
     std::string label;
     std::string stack_sig;
     std::string request_sig;
-    bool gpu_bake = false;
     bool baked = false;
     bool embedded_vae = true;
     std::string vae_commitment;
@@ -47,7 +47,10 @@ struct PreparedSdxlWeights {
     std::shared_ptr<const SDXLCheckpoint> checkpoint;
     std::vector<std::shared_ptr<ModelBase>> lora_masters;
     std::vector<std::pair<std::shared_ptr<const Weights>, float>> stack;
-    std::shared_ptr<const PreparedLoraFactors> clip_l_factors, clip_g_factors, unet_factors;
+    std::shared_ptr<ModelBase> unet_representation_owner;
+    std::shared_ptr<const Weights> unet_representation;
+    ContentKey unet_key;
+    SdxlTuning unet_tuning;
 };
 
 // Metadata survives for scheduling/diagnostics; all weight ownership belongs to
@@ -80,7 +83,6 @@ private:
     std::string commitment_;
     std::string stack_sig_;
     std::string vae_label_;
-    bool gpu_bake_ = false;
     bool baked_ = false;
     SDXLCheckpointPayloads payloads_;
 };

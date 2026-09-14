@@ -66,7 +66,7 @@ struct Gemma3Config {
 // RMSNorm with the (1 + w) gain convention and an fp32 reduction.
 struct Gemma3NormImpl : torch::nn::Cloneable<Gemma3NormImpl> {
     Gemma3NormImpl(int64_t dim = 1, double eps = 1e-6) : dim_(dim), eps_(eps) { reset(); }
-    void reset() override { weight = register_parameter("weight", torch::empty({dim_})); }
+    void reset() override { weight = register_parameter("weight", nn::construction_empty({dim_})); }
     torch::Tensor forward(const torch::Tensor& x);
     torch::Tensor weight;
     int64_t dim_;

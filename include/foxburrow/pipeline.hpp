@@ -21,8 +21,10 @@ namespace foxburrow {
 class Weights;
 class PreparedSdxlModel;
 class PreparedLoraPublication;
+class PreparedAnimaPublication;
 struct PreparedGenerateHost;
 struct PreparedAnimaText;
+struct PreparedH3Inputs;
 
 // ---------- Common request/response types (family-agnostic) ----------
 
@@ -420,11 +422,7 @@ public:
         ModelSource                             h3_adaln_curve_grid;
         std::string                             h3_auxiliary_identity;
         std::shared_ptr<const SDXLCheckpoint>   sdxl_ckpt;     // SDXL only; const is load-bearing
-        // GPU-RESIDENT bake (bake_backend=gpu): the LoRA stack (+ canonical sig) to merge W+=Δ straight
-        // into the resident device UNet in get_unet, on the denoise card — no host bag, no D2H/H2D
-        // round-trip. Empty = clean UNet (no LoRAs) or a cpu-baked variant already folded into sdxl_ckpt.
-        std::vector<std::pair<std::shared_ptr<const Weights>, float>> pending_bake_stack;
-        std::string                             pending_bake_sig;
+        std::shared_ptr<const struct PreparedSdxlWeights> sdxl_prepared;
     };
     virtual void set_bundle(Bundle bundle) = 0;
 
@@ -469,7 +467,9 @@ struct PreparedGenerateHost {
     // and execution. GPU placement never repeats BPE or prompt formatting.
     std::vector<std::int64_t> text_tokens;
     std::shared_ptr<const PreparedAnimaText> anima_text;
+    std::shared_ptr<const PreparedH3Inputs> h3_inputs;
     std::shared_ptr<PreparedLoraPublication> text_lora_factors;
+    std::shared_ptr<PreparedAnimaPublication> anima_dit_weights;
 };
 
 // Forge-style auto-detection on a SDXL checkpoint state_dict.

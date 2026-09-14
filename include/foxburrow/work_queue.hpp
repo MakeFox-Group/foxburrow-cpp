@@ -117,6 +117,7 @@ public:
     // call StageDecomposer::decompose + admit_stage_dag.
     std::vector<std::shared_ptr<Job>>   jobs_needing_decomposition() const;
     std::vector<std::shared_ptr<Stage>> ready_stages() const;
+    bool has_ready_preparation() const;
     std::vector<std::shared_ptr<Stage>> stages_of(const JobId& job_id) const;
 
     // Called with the runner inbox locked, before work becomes observable.

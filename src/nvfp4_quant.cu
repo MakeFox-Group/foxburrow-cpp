@@ -17,6 +17,9 @@
 // Multi-arch: compiled for sm_89 and sm_120 (see CMAKE_CUDA_ARCHITECTURES),
 // though NVFP4 only runs where has_nvfp4_tensorcores() is true (Blackwell).
 
+#include "foxburrow/nvfp4_native.hpp"
+#include "foxburrow/cuda_allocator.hpp"
+#include <algorithm>
 #include <torch/types.h>
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -27,6 +30,8 @@
 #include <cuda_fp8.h>
 
 #include "foxburrow/nvfp4_native.hpp"
+#include "foxburrow/cuda_allocator.hpp"
+#include <algorithm>
 
 namespace foxburrow::nvfp4 {
 
@@ -164,6 +169,17 @@ __global__ void pack_kernel(const __nv_bfloat16* __restrict__ x,
 // Returns {packed [M,K/2] u8, block_scale [M,NB] e4m3 (UNswizzled), global_scale [1] f32}.
 std::tuple<at::Tensor, at::Tensor, at::Tensor>
 quant_activation_cuda(const at::Tensor& x_bf16) {
+    if (x_bf16.is_meta()) {
+        const auto width = x_bf16.size(-1);
+        const auto input = x_bf16.reshape({-1, width}).contiguous();
+        const auto rows = input.size(0), blocks = width / 16;
+        const auto packed = at::empty({rows, width / 2}, input.options().dtype(at::kByte));
+        const auto scales = at::empty({rows, blocks}, input.options().dtype(c10::kFloat8_e4m3fn));
+        const auto amax = at::empty({rows, blocks}, input.options().dtype(at::kFloat));
+        const auto global = at::empty({1}, input.options().dtype(at::kFloat));
+        const auto bits = at::zeros({1}, input.options().dtype(at::kInt));
+        return {packed, scales, global};
+    }
     TORCH_CHECK(x_bf16.scalar_type() == torch::kBFloat16,
                 "quant_activation_cuda: input must be bf16");
     const int64_t K = x_bf16.size(-1);
@@ -218,3 +234,54 @@ quant_activation_cuda(const at::Tensor& x_bf16) {
 }
 
 }  // namespace foxburrow::nvfp4
+
+namespace foxburrow::nvfp4 {
+namespace {
+__global__ void dequantize_weight_kernel(const uint8_t* packed,
+    const __nv_fp8_e4m3* scale, __nv_bfloat16* output, float global,
+    int64_t rows, int64_t width, bool blocked) {
+    const int64_t columns = width / 16, column_blocks = (columns + 3) / 4;
+    for (int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < rows * width; index += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const auto row = index / width, column = index % width;
+        const auto byte = packed[row * (width / 2) + column / 2];
+        const int code = column % 2 ? byte & 15 : byte >> 4;
+        const int magnitude = code & 7;
+        float value = magnitude <= 4 ? magnitude * 0.5f : (magnitude == 5 ? 3.0f : (magnitude == 6 ? 4.0f : 6.0f));
+        if (code & 8) value = -value;
+        const auto scale_column = column / 16;
+        const auto scale_index = blocked
+            ? ((row / 128 * column_blocks + scale_column / 4) * 32 + row % 32) * 16
+                + row % 128 / 32 * 4 + scale_column % 4
+            : row * columns + scale_column;
+        output[index] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(value, static_cast<float>(scale[scale_index])), global));
+    }
+}
+}
+at::Tensor dequantize_cuda(const at::Tensor& packed, const at::Tensor& scale,
+    float global, std::int64_t width, bool blocked) {
+    if (packed.is_meta())
+        return at::empty({packed.size(0), width}, packed.options().dtype(at::kBFloat16));
+    TORCH_CHECK(packed.is_cuda() && packed.dim() == 2 && packed.scalar_type() == at::kByte &&
+                packed.is_contiguous() && scale.device() == packed.device() && scale.is_contiguous() &&
+                scale.scalar_type() == c10::kFloat8_e4m3fn && width > 0 && width % 16 == 0 &&
+                packed.size(1) * 2 == width, "NVFP4 dequantization requires its exact packed layout");
+    const auto rows = packed.size(0), columns = width / 16;
+    const auto scales = blocked ? ((rows + 127) / 128 * 128) * ((columns + 3) / 4 * 4) : rows * columns;
+    TORCH_CHECK(scale.numel() == scales, "NVFP4 block-scale storage has the wrong padded layout");
+    const c10::cuda::CUDAGuard device(packed.device());
+    auto* arena = fb::FbCudaAllocator::instance().arena(packed.get_device());
+    TORCH_CHECK(arena, "NVFP4 dequantization has no managed arena");
+    auto claim = arena->device_claim();
+    TORCH_CHECK(claim, "NVFP4 dequantization device is unavailable");
+    auto output = at::empty({rows, width}, packed.options().dtype(at::kBFloat16));
+    if (rows) {
+        const auto blocks = static_cast<unsigned>(std::min<int64_t>(65535, (rows * width + 255) / 256));
+        dequantize_weight_kernel<<<blocks, 256, 0, at::cuda::getCurrentCUDAStream(packed.get_device()).stream()>>>(
+            packed.data_ptr<uint8_t>(), reinterpret_cast<const __nv_fp8_e4m3*>(scale.const_data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(output.mutable_data_ptr()), global, rows, width, blocked);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return output;
+}
+}

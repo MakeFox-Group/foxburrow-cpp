@@ -6,9 +6,11 @@
 #include "foxburrow/stage_resource_plan.hpp"
 
 namespace foxburrow {
+class PreparedLoraFactors;
 
 ComponentPayloadHash diffusion_qwen3_payload(const ModelSource& source,
-                                            const StageResourcePlan& plan);
+                                            const StageResourcePlan& plan,
+                                            const PreparedLoraFactors* factors = nullptr);
 
 ComponentStore<Qwen3Model>::Loaded load_diffusion_qwen3(
     const ModelSource& source, ModelFamily family, torch::Device device,

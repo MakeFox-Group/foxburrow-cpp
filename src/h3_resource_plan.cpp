@@ -1,0 +1,290 @@
+#include "foxburrow/h3_resource_plan.hpp"
+#include "foxburrow/minimax_h3_pipeline.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/shape_module_construction.hpp"
+#include "foxburrow/component_id.hpp"
+#include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/dispatcher.hpp"
+#include "foxburrow/fbcache.hpp"
+#include "foxburrow/h3_vdn.hpp"
+#include "foxburrow/prepared_generate_model.hpp"
+#include "foxburrow/runtime_tuning.hpp"
+#include "foxburrow/size_class.hpp"
+#include "foxburrow/stage.hpp"
+#include "foxburrow/video_encoder.hpp"
+#include "foxburrow/work_queue.hpp"
+#include <algorithm>
+#include <sstream>
+#include <unordered_set>
+
+namespace foxburrow {
+namespace {
+const torch::Device meta(torch::kMeta);
+struct Storage {
+    std::vector<SlotTensor> tensors;
+    std::unordered_set<const c10::StorageImpl*> allocations;
+    void add(const std::string& name, const torch::Tensor& tensor) {
+        if (!tensor.defined() || !tensor.is_meta() || !tensor.numel()) return;
+        if (!allocations.insert(tensor.storage().unsafeGetStorageImpl()).second) return;
+        tensors.push_back({name, tensor.scalar_type(), tensor.sizes().vec(), 0, 0});
+    }
+    void module(torch::nn::Module& model, const std::string& prefix = {}) {
+        for (const auto& item : model.named_parameters(true)) add(prefix + item.key(), item.value());
+        for (const auto& item : model.named_buffers(true)) add(prefix + item.key(), item.value());
+        for (const auto& item : model.named_modules()) {
+            if (const auto linear = std::dynamic_pointer_cast<nn::LinearImpl>(item.value())) {
+                std::size_t index = 0;
+                for (const auto& factor : linear->loras) {
+                    const auto key = prefix + item.key() + ".lora." + std::to_string(index++);
+                    add(key + ".A", factor.A); add(key + ".B", factor.B);
+                    add(key + ".D", factor.D); add(key + ".bias", factor.bias_delta);
+                }
+            }
+            if (const auto adaln = std::dynamic_pointer_cast<H3AdalnProjImpl>(item.value())) {
+                add(prefix + item.key() + ".lora_a", adaln->lora_a);
+                add(prefix + item.key() + ".lora_b", adaln->lora_b);
+            }
+        }
+    }
+    std::size_t bytes() const { return tensor_layout(tensors).bytes; }
+};
+void add_branch(Storage& storage, const std::string& prefix, const H3VdnBranchImpl& branch) {
+    const std::vector<std::pair<std::string, torch::Tensor>> values = {
+        {"softmax_gate_w",branch.softmax_gate_w},{"softmax_gate_b",branch.softmax_gate_b},
+        {"to_out_linear_w",branch.to_out_linear_w},{"to_out_linear_fp8",branch.to_out_linear_fp8},
+        {"to_out_linear_scale",branch.to_out_linear_scale},{"alpha_down_w",branch.alpha_down_w},
+        {"alpha_up_w",branch.alpha_up_w},{"alpha_A_log",branch.alpha_A_log},{"alpha_dt_bias",branch.alpha_dt_bias},
+        {"beta_w",branch.beta_w},{"gate_down_w",branch.gate_down_w},{"gate_up_w",branch.gate_up_w},
+        {"gate_up_b",branch.gate_up_b},{"norm_w",branch.norm_w},{"k_sp_w",branch.k_sp_w},
+        {"k_tm_w",branch.k_tm_w},{"v_sp_w",branch.v_sp_w},{"v_tm_w",branch.v_tm_w}};
+    for (const auto& [name, tensor] : values) storage.add(prefix + name, tensor);
+}
+std::size_t output_storage(const std::vector<torch::Tensor>& outputs) {
+    Storage storage;
+    for (std::size_t i = 0; i < outputs.size(); ++i) storage.add(std::to_string(i), outputs[i]);
+    return storage.bytes();
+}
+void finish_trace(StageResourcePlan& plan, const MetaAllocationTraceScope& trace,
+                  const std::vector<torch::Tensor>& outputs) {
+    plan.output_bytes = output_storage(outputs);
+    const auto assigned = checked_resource_add(plan.output_bytes, plan.library_workspace_bytes);
+    plan.activation_bytes = trace.peak_bytes() > assigned ? trace.peak_bytes() - assigned : 0;
+    plan.operator_invocations = std::max<std::uint64_t>(1, trace.allocation_count());
+    plan.compute_operations = static_cast<double>(trace.allocated_bytes());
+    plan.complete = true;
+}
+std::string component_kind(ModelSubkind component) {
+    switch(component) {
+        case ModelSubkind::H3Text: return "h3_text";
+        case ModelSubkind::H3Dit: return "h3_dit";
+        case ModelSubkind::H3VideoVae: return "h3_video_vae";
+        case ModelSubkind::H3AudioVae: return "h3_audio_vae";
+        default: throw std::logic_error("invalid H3 representation component");
+    }
+}
+void identify(StageResourcePlan& plan, const Stage& stage, const PreparedGenerateHost& prepared,
+              ModelSubkind component, c10::ScalarType dtype) {
+    auto reference = stage.model_ref(); reference.subkind = component;
+    plan.retained_components = {{reference, component_representation_hash(
+        h3_component_payload(prepared, component, plan.streamed, plan.prefetch_depth),
+        dtype, component_kind(component))}};
+}
+std::vector<StageResourcePlan> modes(StageResourcePlan resident, const Stage& stage,
+    const PreparedGenerateHost& prepared, ModelSubkind component, c10::ScalarType dtype,
+    const std::vector<Storage>& blocks, int maximum_depth, bool force_stream) {
+    std::size_t streamed_bytes = 0;
+    ModuleLayout maximum;
+    for (const auto& block : blocks) {
+        const auto layout = tensor_layout(block.tensors);
+        streamed_bytes = checked_resource_add(streamed_bytes, layout.bytes);
+        if (layout.bytes > maximum.bytes) maximum = layout;
+    }
+    std::vector<StageResourcePlan> alternatives;
+    resident.initial_h2d_bytes = resident.resident_weights_bytes;
+    identify(resident, stage, prepared, component, dtype);
+    if (!force_stream) alternatives.push_back(resident);
+    for (int depth = 1; depth <= std::min<int>(maximum_depth, blocks.size()); ++depth) {
+        if (!maximum.bytes || streamed_bytes > resident.resident_weights_bytes) break;
+        auto streamed = resident;
+        streamed.streamed = true; streamed.prefetch_depth = depth;
+        streamed.representation += ":stream:" + std::to_string(depth);
+        streamed.resident_weights_bytes -= streamed_bytes;
+        streamed.streaming_layouts = {{component == ModelSubkind::H3Text ? "qwen3-layer" : "h3-block",
+                                        maximum.hash, maximum.bytes}};
+        streamed.streaming_ring_bytes = checked_resource_mul(maximum.bytes, static_cast<std::size_t>(depth + 1));
+        streamed.initial_h2d_bytes = streamed.resident_weights_bytes;
+        streamed.h2d_bytes_per_forward = streamed_bytes;
+        identify(streamed, stage, prepared, component, dtype);
+        alternatives.push_back(std::move(streamed));
+    }
+    return alternatives;
+}
+}
+
+std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& card,
+                                               const std::vector<torch::Tensor>& inputs) {
+    const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage.model_identity());
+    const auto prepared = identity ? identity->snapshot() : nullptr;
+    const auto job = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
+    const auto* dispatcher = dispatcher_for_generate();
+    if (!prepared || !prepared->h3_inputs || !job || !dispatcher)
+        throw std::logic_error("H3 resource planning requires prepared source and input metadata");
+    const auto& req = job->params();
+    const auto& cpu = *prepared->h3_inputs;
+    const auto geometry = MinimaxH3Pipeline::geometry_for(req);
+    const auto dtype = dispatcher->config().inference_dtype;
+    const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
+    std::ostringstream key;
+    key << stage.op_tag() << ':' << card.cuda_index() << ':' << static_cast<int>(dtype) << ':' << workspace;
+    key << ':' << prepared->request_signature << ':' << geometry.width << ':' << geometry.height
+        << ':' << geometry.frames << ':' << cpu.text->tokens << ':' << req.steps << ':' << req.sampler;
+    for (const auto& source : {prepared->bundle.primary, prepared->bundle.text_encoder,
+                              prepared->bundle.vae, prepared->bundle.audio_vae})
+        if (source) key << ':' << source.content_tag();
+    return stage.cached_resource_plans(key.str(), [&] {
+        torch::NoGradGuard no_grad;
+        StageResourcePlan plan;
+        plan.representation = stage.op_tag() + ":prepared";
+        MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
+        if (stage.op_tag() == "h3_text_encode") {
+            const auto& source = prepared->bundle.text_encoder;
+            auto host = h3_prepared_host_weights(source, ModelSubkind::H3Text, dtype);
+            const WeightSource weights(host);
+            MinimaxH3TextEncoder model{nullptr};
+            { ShapeModuleConstructionScope shape; model = MinimaxH3TextEncoder(MinimaxH3TextEncoderImpl::config_from_file(weights)); }
+            model->load(weights, source.path(), meta, dtype, false, 0);
+            Storage resident; resident.module(*model);
+            plan.resident_weights_bytes = resident.bytes();
+            std::vector<Storage> blocks;
+            for (const auto& layer : *model->llm->layers) { Storage block; block.module(*layer); blocks.push_back(std::move(block)); }
+            MetaAllocationTraceScope trace(512);
+            const auto output = model->encode(*cpu.text);
+            finish_trace(plan, trace, {output.states, output.tags});
+            return modes(plan, stage, *prepared, ModelSubkind::H3Text, dtype, blocks,
+                std::max(1, runtime_tuning().h3_text_prefetch_depth), runtime_tuning().h3_stream_text_encoder);
+        }
+        if (stage.op_tag() == "h3_image_encode" || stage.op_tag() == "h3_vae_decode") {
+            const auto& source = prepared->bundle.vae;
+            auto host = h3_prepared_host_weights(source, ModelSubkind::H3VideoVae, dtype);
+            const WeightSource weights(host);
+            MinimaxH3VideoVAE model{nullptr};
+            { ShapeModuleConstructionScope shape; model = MinimaxH3VideoVAE(MinimaxH3VideoVAEImpl::config_from_file(weights)); }
+            model->load(weights, meta, torch::kFloat16);
+            Storage resident; resident.module(*model); plan.resident_weights_bytes = resident.bytes();
+            MetaAllocationTraceScope trace(512);
+            torch::Tensor output;
+            if (stage.op_tag() == "h3_image_encode") {
+                std::vector<torch::Tensor> rows;
+                const auto config = MinimaxH3DiTImpl::config_from_file(prepared->bundle.primary.header());
+                for (const auto& frame : cpu.keyframes) {
+                    auto encoded = model->encode(frame.to(meta));
+                    auto row = minimax_h3_patchify_video(encoded.to(torch::kFloat32), config);
+                    auto noise = cpu.condition_noise.to(meta, row.scalar_type());
+                    rows.push_back(row * MinimaxH3Geom::kVisualCondTimestep + noise * (1.0 - MinimaxH3Geom::kVisualCondTimestep));
+                }
+                output = rows.size() == 1 ? rows.front() : torch::cat(rows, 0);
+            } else {
+                if (inputs.size() != 1) throw std::logic_error("H3 video decode input geometry missing");
+                auto pixels = model->decode(inputs.front().to(meta));
+                auto clip = pixels.squeeze(0).permute({1, 0, 2, 3}).add_(1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);
+                if (clip.size(0) > geometry.frames) clip = clip.narrow(0, 0, geometry.frames);
+                output = clip.contiguous();
+            }
+            finish_trace(plan, trace, {output});
+            plan.initial_h2d_bytes = plan.resident_weights_bytes;
+            identify(plan, stage, *prepared, ModelSubkind::H3VideoVae, dtype);
+            return std::vector<StageResourcePlan>{std::move(plan)};
+        }
+        if (stage.op_tag() == "h3_audio_decode") {
+            const auto& source = prepared->bundle.audio_vae;
+            auto host = h3_prepared_host_weights(source, ModelSubkind::H3AudioVae, dtype);
+            const WeightSource weights(host);
+            MinimaxH3AudioVAE model{nullptr};
+            { ShapeModuleConstructionScope shape; model = MinimaxH3AudioVAE(MinimaxH3AudioVAEImpl::config_from_file(weights)); }
+            model->load(weights, meta, torch::kFloat32);
+            Storage resident; resident.module(*model); plan.resident_weights_bytes = resident.bytes();
+            if (inputs.size() != 1) throw std::logic_error("H3 audio decode input geometry missing");
+            MetaAllocationTraceScope trace(512);
+            auto output = model->decode(inputs.front().to(meta)).squeeze(0);
+            finish_trace(plan, trace, {output});
+            plan.initial_h2d_bytes = plan.resident_weights_bytes;
+            identify(plan, stage, *prepared, ModelSubkind::H3AudioVae, dtype);
+            return std::vector<StageResourcePlan>{std::move(plan)};
+        }
+        if (stage.op_tag() == "h3_dit_sample") {
+            const auto& source = prepared->bundle.primary;
+            auto host = h3_prepared_host_weights(source, ModelSubkind::H3Dit, dtype);
+            const WeightSource weights(host);
+            const auto config = MinimaxH3DiTImpl::config_from_file(weights);
+            MinimaxH3DiT model{nullptr};
+            { ShapeModuleConstructionScope shape; model = MinimaxH3DiT(config); }
+            model->load(weights, source.path(), meta, dtype);
+            if (runtime_tuning().h3_vdn)
+                load_h3_vdn(*model, prepared->bundle.h3_vdn_branch, prepared->bundle.h3_vdn_adapter, meta, dtype);
+            torch::Tensor grid;
+            if (!prepared->loras.empty() && prepared->bundle.h3_adaln_curve_grid) {
+                const auto file = prepared->bundle.h3_adaln_curve_grid.read();
+                const auto keys = file->keys();
+                if (keys.size() != 1) throw std::logic_error("H3 adaLN grid must contain one tensor");
+                grid = file->materialize_ready(keys.front(), torch::kFloat32).to(meta);
+            }
+            for (const auto& [factors, scale] : prepared->loras)
+                model->apply_lora(WeightSource(*factors), scale, meta, dtype, grid);
+            Storage resident; resident.module(*model); resident.add("adaln_curve_grid", model->adaln_curve_grid_);
+            std::vector<Storage> blocks;
+            for (std::size_t i = 0; i < model->blocks_.size(); ++i) {
+                const auto& block = model->blocks_[i];
+                if (block->attn->vdn) add_branch(resident, "vdn." + std::to_string(i) + ".", *block->attn->vdn);
+                Storage streamed;
+                for (const auto& linear : {block->attn->qkv_proj, block->attn->out_proj, block->mlp->fc1, block->mlp->fc2}) {
+                    for (const auto& value : linear->named_parameters()) streamed.add(std::to_string(streamed.tensors.size()), value.value());
+                    for (const auto& value : linear->named_buffers()) streamed.add(std::to_string(streamed.tensors.size()), value.value());
+                }
+                blocks.push_back(std::move(streamed));
+            }
+            plan.resident_weights_bytes = resident.bytes();
+            plan.forward_count = cpu.sigmas.size() - 1;
+            auto pack = cpu.pack;
+            FBCache cache;
+            cache.active = req.fbcache_override >= 0 ? req.fbcache_override == 1 : runtime_tuning().h3_fbcache;
+            cache.threshold = runtime_tuning().h3_fbcache_threshold;
+            cache.warmup_steps = runtime_tuning().h3_fbcache_warmup;
+            cache.max_consec_skips = runtime_tuning().h3_fbcache_max_consec_skips;
+            cache.taylor_order = runtime_tuning().h3_fbcache_taylor_order;
+            cache.total_steps = static_cast<int>(cpu.sigmas.size()) - 1;
+            FBCacheScope cache_scope(&cache);
+            H3VdnCtx vdn;
+            vdn.enabled = runtime_tuning().h3_vdn && model->has_vdn() && geometry.lat_t >= runtime_tuning().h3_vdn_min_frames;
+            vdn.text_len = pack.text_len; vdn.video_start = pack.video_start; vdn.num_frames = geometry.lat_t;
+            vdn.tokens_per_frame = geometry.frame_rows(); vdn.grid_h = geometry.lat_h / config.patch_h;
+            vdn.grid_w = geometry.lat_w / config.patch_w;
+            H3VdnScope vdn_scope(&vdn);
+            const double shift_v = req.flow_shift > 0 ? req.flow_shift : MinimaxH3Geom::kSigmaShiftVideo;
+            if (inputs.size() < 2) throw std::logic_error("H3 DiT text inputs missing");
+            const auto states = inputs[0].to(meta);
+            const auto condition = inputs.size() > 2 ? inputs[2].to(meta) : torch::Tensor{};
+            MetaAllocationTraceScope trace(512);
+            pack.mod_tag = pack.mod_tag.to(meta); pack.t_class = pack.t_class.to(meta);
+            auto rope = minimax_h3_rope(pack.position_ids, model->rope_inv_freq, meta, dtype);
+            auto text = model->refine_text(states[0].to(dtype));
+            auto video = cpu.video_noise.to(meta), audio = cpu.audio_noise.to(meta);
+            auto output = h3_integrate_latents(video, audio, cpu.sigmas, req.sampler, 4.0,
+                [&](const torch::Tensor& v, const torch::Tensor& a, double sigma, int step) {
+                    cache.step = step;
+                    return model->forward(v, a, condition, text, pack, rope, sigma, shift_v, shift_v / 4.0);
+                });
+            finish_trace(plan, trace, {output.first, output.second});
+            return modes(plan, stage, *prepared, ModelSubkind::H3Dit, dtype, blocks,
+                config.prefetch_depth, runtime_tuning().stream_always("h3_dit"));
+        }
+        if (stage.op_tag() == "h3_encode_video") {
+            plan.external_bytes = video_encoder_surface_bytes(geometry.width, geometry.height, card.cuda_index());
+            // The opaque codec session must receive its own measured/queryable
+            // allocation declaration before this leaf can be admitted.
+            return std::vector<StageResourcePlan>{std::move(plan)};
+        }
+        throw std::logic_error("unknown H3 stage resource declaration: " + stage.op_tag());
+    });
+}
+}

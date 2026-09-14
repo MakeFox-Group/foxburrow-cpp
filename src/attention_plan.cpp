@@ -3,6 +3,8 @@
 
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
 
 #include <ATen/Functions.h>
 #include <ATen/cuda/CUDAContextLight.h>
@@ -297,6 +299,25 @@ at::Tensor managed_attention(const at::Tensor& q, const at::Tensor& k,
     double dropout, bool causal, std::optional<double> scale, bool gqa) {
     if (dropout != 0.0) throw std::invalid_argument("inference attention cannot use dropout");
     const auto geometry = geometry_of(q, k, v, mask, causal, gqa);
+    if (q.is_meta()) {
+        auto* scope = MetaOperatorPlanningScope::current();
+        if (!scope) throw std::logic_error("metadata attention requires native operator planning");
+        std::shared_ptr<const AttentionPlan> native;
+        for (const auto& existing : scope->plan().attention_plans)
+            if (existing->matches(scope->cuda_index(), geometry)) { native = existing; break; }
+        if (!native) {
+            MetaAllocationTracePause descriptors;
+            native = prepare_attention(scope->cuda_index(), geometry, scope->plan().attention_query_tile);
+        }
+        auto& plan = scope->plan();
+        if (std::find(plan.attention_plans.begin(), plan.attention_plans.end(), native) == plan.attention_plans.end())
+            plan.attention_plans.push_back(native);
+        auto output = at::empty({geometry.batch, geometry.heads, geometry.query_tokens, geometry.value_width}, q.options());
+        auto workspace = scope->workspaces(native->storage_allocations());
+        ++plan.operator_invocations;
+        plan.compute_operations += 4.0 * geometry.batch * geometry.heads * geometry.query_tokens * geometry.key_tokens * geometry.query_width;
+        return output;
+    }
     const auto stage = StageResourcePlanScope::current();
     if (!stage) throw std::logic_error("attention has no committed stage resource plan");
     for (const auto& plan : stage->attention_plans)
@@ -307,6 +328,11 @@ at::Tensor managed_attention(const at::Tensor& q, const at::Tensor& k,
 std::pair<at::Tensor, at::Tensor> managed_flash_attention_lse(const at::Tensor& q,
     const at::Tensor& k, const at::Tensor& v, bool causal, std::optional<double> scale) {
     const auto geometry = geometry_of(q, k, v, {}, causal, q.size(1) != k.size(1));
+    if (q.is_meta()) {
+        auto output = managed_attention(q, k, v, {}, 0.0, causal, scale, q.size(1) != k.size(1));
+        auto lse = at::empty({q.size(0), q.size(1), q.size(2)}, q.options().dtype(at::kFloat));
+        return {std::move(output), std::move(lse)};
+    }
     const auto stage = StageResourcePlanScope::current();
     if (!stage) throw std::logic_error("partial attention has no committed stage resource plan");
     for (const auto& plan : stage->attention_plans) {

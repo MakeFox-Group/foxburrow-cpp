@@ -337,6 +337,13 @@ std::vector<std::shared_ptr<Job>> WorkQueue::jobs_needing_decomposition() const 
     return out;
 }
 
+bool WorkQueue::has_ready_preparation() const {
+    std::lock_guard lock(mu_);
+    for (const auto& [id, entry] : stages_)
+        if (entry.stage->role() == StageRole::Prep && entry.stage->state() == StageState::Ready) return true;
+    return false;
+}
+
 std::vector<std::shared_ptr<Stage>> WorkQueue::ready_stages() const {
     std::vector<std::shared_ptr<Stage>> out;
     std::lock_guard lk(mu_);

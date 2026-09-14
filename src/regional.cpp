@@ -1,4 +1,5 @@
 #include "foxburrow/regional.hpp"
+#include "foxburrow/reduction_plan.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -282,7 +283,7 @@ static torch::Tensor gaussian_blur_hw(const torch::Tensor& m, double sigma) {
     auto idx = torch::arange(-radius, radius + 1,
                              torch::TensorOptions().dtype(torch::kFloat32).device(m.device()));
     auto g = torch::exp(-(idx * idx) / (2.0 * sigma * sigma));
-    g = g / g.sum();
+    g = g / (g.device().is_cpu() ? g.sum() : reduce_tensor(g, -1, Fp32Reduction::Sum));
     namespace F = torch::nn::functional;
     auto mf = m.to(torch::kFloat32);
     mf = F::conv2d(F::pad(mf, F::PadFuncOptions({0, 0, radius, radius}).mode(torch::kReplicate)),
@@ -321,9 +322,9 @@ torch::Tensor build_region_masks(const std::vector<RegionInfo>& regions,
     }
 
     // Rounding gaps: positions where no region voted → uniform 1/N.
-    auto mask_sum = masks.sum(/*dim=*/0, /*keepdim=*/true);   // [1, 1, h, w]
+    auto mask_sum = (masks.device().is_cpu() ? masks.sum(0, true) : reduce_tensor(masks.contiguous(), 0, Fp32Reduction::Sum, true));   // [1, 1, h, w]
     auto gaps = mask_sum.eq(0).to(dtype);                     // [1, 1, h, w]
-    if (gaps.any().item<bool>()) {
+    {
         auto fill = gaps.expand({N, -1, -1, -1}) * (1.0 / static_cast<double>(N));
         masks = masks + fill;
     }
@@ -336,7 +337,7 @@ torch::Tensor build_region_masks(const std::vector<RegionInfo>& regions,
         masks = gaussian_blur_hw(masks, sigma);
     }
     // Renormalise (handles overlaps + the feather spread).
-    mask_sum = masks.sum(0, /*keepdim=*/true).clamp_min(1e-8);
+    mask_sum = (masks.device().is_cpu() ? masks.sum(0, true) : reduce_tensor(masks.contiguous(), 0, Fp32Reduction::Sum, true)).clamp_min(1e-8);
     masks = masks / mask_sum;
     return masks;
 }
@@ -349,7 +350,7 @@ torch::Tensor RegionalAttnState::mask_for_seq_len(int64_t seq_len) {
     // Drop the cache when region_masks itself changed (a hires pass rebuilt it at a new
     // resolution): entries are derived from the PREVIOUS masks, so a colliding seq_len
     // would otherwise return a stale mask.
-    const void* cur = region_masks.defined() ? region_masks.data_ptr() : nullptr;
+    const void* cur = region_masks.defined() ? static_cast<const void*>(region_masks.unsafeGetTensorImpl()) : nullptr;
     if (cur != cache_basis_) { cache_.clear(); cache_basis_ = cur; }
     for (const auto& c : cache_) if (c.seq_len == seq_len) return c.mask;
 
@@ -396,7 +397,7 @@ torch::Tensor RegionalAttnState::mask_for_seq_len(int64_t seq_len) {
         torch::nn::functional::InterpolateFuncOptions()
             .size(std::vector<int64_t>{lh, lw})
             .mode(torch::kNearest));
-    auto s = resized.sum(0, /*keepdim=*/true).clamp_min(1e-8);
+    auto s = (resized.device().is_cpu() ? resized.sum(0, true) : reduce_tensor(resized.contiguous(), 0, Fp32Reduction::Sum, true)).clamp_min(1e-8);
     resized = resized / s;
 
     cache_.push_back({seq_len, resized});
@@ -423,7 +424,7 @@ torch::Tensor regional_composite(const torch::Tensor& region_out,
     const auto Lq    = region_out.size(1);
     const auto inner = region_out.size(2);
     auto m = mask.reshape({N, Lq, 1}).to(region_out.dtype());
-    auto out = (region_out * m).sum(/*dim=*/0, /*keepdim=*/true);   // [1, Lq, inner]
+    auto out = reduce_tensor((region_out * m).contiguous(), 0, Fp32Reduction::Sum, true);   // [1, Lq, inner]
     if (base_out.defined() && base_ratio > 0.0f)
         out = out * (1.0f - base_ratio) + base_out * base_ratio;
     (void)inner;

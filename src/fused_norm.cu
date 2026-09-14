@@ -187,6 +187,13 @@ torch::Tensor rms_norm_mod_fused(const torch::Tensor& x, const torch::Tensor& w,
                                  const torch::Tensor& shift_rows,
                                  const torch::Tensor& row_map)
 {
+    if (x.is_meta()) {
+        auto input = x.contiguous();
+        auto scale = scale_rows.to(torch::kFloat32).contiguous();
+        auto shift = shift_rows.to(torch::kFloat32).contiguous();
+        auto weight = w.defined() && w.numel() ? w.to(x.device()).to(torch::kFloat32).contiguous() : torch::Tensor();
+        return torch::empty_like(input);
+    }
     TORCH_CHECK(x.is_cuda(), "rms_norm_mod_fused: CUDA only");
     c10::cuda::CUDAGuard guard(x.device());
     auto xc = x.contiguous();
@@ -238,6 +245,13 @@ __global__ void swiglu_kernel(const T* __restrict__ h, T* __restrict__ out,
 
 torch::Tensor swiglu_fused(const torch::Tensor& h, int64_t ffn)
 {
+    if (h.is_meta()) {
+        auto input = h.contiguous();
+        auto shape = input.sizes().vec();
+        TORCH_CHECK(!shape.empty() && shape.back() == 2 * ffn, "SwiGLU shape mismatch");
+        shape.back() = ffn;
+        return torch::empty(shape, input.options());
+    }
     TORCH_CHECK(h.is_cuda() && h.size(-1) == 2 * ffn,
                 "swiglu_fused: expected [..., 2*ffn] CUDA tensor");
     c10::cuda::CUDAGuard guard(h.device());
@@ -276,6 +290,11 @@ torch::Tensor swiglu_fused(const torch::Tensor& h, int64_t ffn)
 torch::Tensor rms_norm_w_fused(const torch::Tensor& x, const torch::Tensor& w,
                                double eps)
 {
+    if (x.is_meta()) {
+        const auto input = x.contiguous();
+        const auto weight = w.defined() && w.numel() ? w.to(x.device()).to(torch::kFloat32).contiguous() : torch::Tensor();
+        return torch::empty_like(input);
+    }
     TORCH_CHECK(x.is_cuda(), "rms_norm_w_fused: CUDA tensors only");
     c10::cuda::CUDAGuard guard(x.device());
     auto xc = x.contiguous();

@@ -234,7 +234,7 @@ public:
 
     // Cold-path loader (the connector has a builder, so restores never run
     // this): reads the transient file the pipeline opened for this call.
-    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+    void load(const WeightSource& f, torch::Device device, c10::ScalarType dtype);
 
     // Per-block load/free, used by the streaming forward. `f` may be null:
     // with a host master installed (set_stream_host) the block is read from

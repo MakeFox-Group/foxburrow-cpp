@@ -1,4 +1,5 @@
 #include "foxburrow/fp8_native.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
 
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/fp8_quant.hpp"
@@ -52,6 +53,12 @@ bool device_supports_fp8(int device_idx) {
 }  // namespace
 
 bool has_fp8_tensorcores(torch::Device device) {
+    if (device.is_meta()) {
+        const auto* scope = MetaOperatorPlanningScope::current();
+        TORCH_CHECK(scope, "FP8 metadata hardware query requires a native planning scope");
+        return has_fp8_tensorcores(torch::Device(torch::kCUDA, scope->cuda_index()));
+    }
+
     if (!device.is_cuda()) return false;
     return device_supports_fp8(device.index());
 }

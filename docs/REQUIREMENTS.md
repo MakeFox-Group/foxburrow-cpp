@@ -223,6 +223,14 @@ across hosts.
     Tagger correctness, preparation, placement and performance remain in scope.
     Shared infrastructure work must serve the production workloads.
 
+32. **Immediate restoration scope is tagger, upscaler, background removal,
+    SDXL, Anima, H3 and LTX.** On September 14 the owner directed a working
+    local burrow within the next one to two hours. Prioritize completing,
+    building and proving those paths through the real daemon. Other families
+    can follow later. Preserve the full requirements and report any remaining
+    release work honestly; a runnable process alone is not passing workload
+    evidence.
+
 
 ## Continuity
 

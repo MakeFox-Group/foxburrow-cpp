@@ -572,12 +572,6 @@ std::optional<int> get_opt_int(const Section& s, const std::string& key) {
     return parse_int(s.qualified_key(key), it->second);
 }
 
-std::optional<bool> get_opt_bool(const Section& s, const std::string& key) {
-    auto it = s.values.find(key);
-    if (it == s.values.end()) return std::nullopt;
-    return parse_bool(s.qualified_key(key), it->second);
-}
-
 // `max_parallel = ltx:1, anima:2` -> {{"ltx",1},{"anima",2}}.
 //
 // An absent key yields an EMPTY map, which means "no type is capped" — every
@@ -943,7 +937,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
 
     if (auto* s = find_section(ini, "defaults")) {
         c.defaults.vae_tile_batch        = get_or<int>(*s, "vae_tile_batch",        c.defaults.vae_tile_batch);
-        c.defaults.ltx_tiled_decode      = get_or<bool>(*s, "ltx_tiled_decode",  c.defaults.ltx_tiled_decode);
         // RETIRED [defaults] VRAM knobs: parsed into fields nothing read, which
         // is the silent-default failure this parser exists to prevent (main.cpp
         // states the parser rejects them). Fail loudly and name the removal.
@@ -1125,8 +1118,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
                         c.scheduler.job_stall_deadline_seconds);
         c.scheduler.cpu_bake_slots =
             get_or<int>(*s, "cpu_bake_slots", c.scheduler.cpu_bake_slots);
-        c.scheduler.bake_backend =
-            get_or<std::string>(*s, "bake_backend", c.scheduler.bake_backend);
         c.scheduler.cpu_load_slots =
             get_or<int>(*s, "cpu_load_slots", c.scheduler.cpu_load_slots);
         c.scheduler.overprovision_slots =
@@ -1243,7 +1234,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         g.vae_tile_batch        = get_opt_int(s, "vae_tile_batch");
         // Per-card: may the LTX video decode TILE, or must it evict until an
         // untiled decode fits? Default (from [defaults]) is evict.
-        g.ltx_tiled_decode      = get_opt_bool(s, "ltx_tiled_decode");
         g.max_parallel          = parse_max_parallel(s, name);
         g.upscale_tile_batch    = get_opt_int(s, "upscale_tile_batch");
         g.cudnn_workspace_mib   = get_opt_int(s, "cudnn_workspace_mib");

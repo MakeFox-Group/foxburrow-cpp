@@ -6,6 +6,8 @@ Current status: redesign unbuilt and untested. Last completed workload: 60/278 p
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
 
+Immediate restoration scope, September 14: tagger, upscaler, background removal, SDXL, Anima, H3 and LTX. Complete and prove these working paths first, targeting the owner's next one to two hours. Other families are deferred. Outstanding broader implementation/release gates remain visible below.
+
 STAGE 1 — FINISH IMPLEMENTATION
 
 Completed source milestones (build and workload validation remain below):

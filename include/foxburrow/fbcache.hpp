@@ -34,31 +34,9 @@ struct FBCacheBranch {
     bool has_full  = false;              // ≥1 real compute happened (hist populated)
 
     void push_computed(const torch::Tensor& r, int step) {
-        // Re-home the retained residual into the Weights lifetime: it persists
-        // across steps, and keeping the Transient-band original alive pinned
-        // the middle's churn space (see minimax_h3_pipeline's setup scope).
-        //
-        // WHAT THIS TAG NOW MEANS. It was a PLACEMENT BIAS — the band's low
-        // edge, one shared free list — and under granule segregation it is
-        // TENANCY: Lifetime::Weights routes to the DURABLE band, beside the
-        // resident weight slots. This history is per-step and rotating at
-        // depth 3, so at H3's shapes it allocates and frees ~535 MiB inside
-        // the durable band on every computed step, which is transient churn
-        // in the one band that is supposed to have none.
-        //
-        // NOT retagged here, deliberately: the incident this re-home fixed is
-        // real and measured, the alternative regresses it inside the workspace
-        // band instead, and the H3 job that reproduces either runs on exactly
-        // one host. Arena::durable_unslotted() counts these bytes per device
-        // and reports them as dur_ns in [alloc-outcomes] so the retag decision
-        // is made against a measurement rather than an argument. Read that
-        // counter before changing this line.
-        torch::Tensor kept = r;
-        if (r.defined() && r.is_cuda()) {
-            fb::LifetimeScope _w(fb::Lifetime::Weights);
-            kept = r.clone();
-        }
-        return push_computed_homed(kept, step);
+        // Histories belong to the active stage and remain covered by its
+        // transient claim until every sampling operation has completed.
+        return push_computed_homed(r, step);
     }
     void push_computed_homed(const torch::Tensor& r, int step) {
         hist_r[2] = hist_r[1]; hist_s[2] = hist_s[1];

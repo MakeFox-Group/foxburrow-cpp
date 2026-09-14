@@ -1,6 +1,7 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/residency.hpp"
 #include "foxburrow/image_ops.hpp"
+#include "foxburrow/gpus.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 
 #include "foxburrow/bgremover_cache.hpp"

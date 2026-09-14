@@ -5,6 +5,7 @@
 #include <torch/types.h>
 
 namespace foxburrow {
+class PreparedLoraFactors;
 
 struct Qwen3Geometry {
     std::int64_t vocabulary = 151936;
@@ -23,6 +24,7 @@ ResourceLiveness::Value plan_qwen3_text_forward(
     ResourceLiveness& memory, StageResourcePlan& plan, int cuda_index,
     const Qwen3Geometry& model, std::int64_t batch, std::int64_t tokens,
     c10::ScalarType dtype, const std::vector<int>& capture_layers = {},
-    bool final_norm = false, std::int64_t attention_query_tile = 0);
+    bool final_norm = false, std::int64_t attention_query_tile = 0,
+    const PreparedLoraFactors* factors = nullptr);
 
 }  // namespace foxburrow

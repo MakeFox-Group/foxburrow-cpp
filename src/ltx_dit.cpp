@@ -46,7 +46,7 @@ torch::Tensor rms_norm_w(const torch::Tensor& x, const torch::Tensor& w, double 
     // One fused kernel on CUDA (H3's rms_norm_w_fused: fp32 accumulation, any
     // leading shape) — the torch chain below materialised three fp32
     // intermediates per call, ~5 calls per block, 48 blocks per step.
-    if (x.is_cuda())
+    if (x.is_cuda() || x.is_meta())
         return foxburrow::fused::rms_norm_w_fused(x, w, eps);
     auto xf = x.to(torch::kFloat32);
     auto n  = xf * torch::rsqrt(xf.pow(2).mean(-1, true) + eps);
@@ -93,8 +93,8 @@ void LtxAttentionImpl::reset() {
     to_v    = register_module("to_v",    nn::Linear(ctx_dim_, dim_, true));
     to_out0 = register_module("to_out0", nn::Linear(dim_, dim_, true));
     to_gate_logits = register_module("to_gate_logits", nn::Linear(dim_, heads_, true));
-    q_norm_w = register_parameter("q_norm_w", torch::empty({dim_}));
-    k_norm_w = register_parameter("k_norm_w", torch::empty({dim_}));
+    q_norm_w = register_parameter("q_norm_w", nn::construction_empty({dim_}));
+    k_norm_w = register_parameter("k_norm_w", nn::construction_empty({dim_}));
 }
 
 torch::Tensor LtxAttentionImpl::forward(const torch::Tensor& x, const torch::Tensor& context,
@@ -190,9 +190,9 @@ void LtxBlockImpl::reset() {
     ff_in  = register_module("ff_in",  nn::Linear(cfg_.dim, cfg_.ff_inner, true));
     ff_out = register_module("ff_out", nn::Linear(cfg_.ff_inner, cfg_.dim, true));
     scale_shift_table        = register_parameter("scale_shift_table",
-                                                  torch::empty({9, cfg_.dim}));
+                                                  nn::construction_empty({9, cfg_.dim}));
     prompt_scale_shift_table = register_parameter("prompt_scale_shift_table",
-                                                  torch::empty({2, cfg_.dim}));
+                                                  nn::construction_empty({2, cfg_.dim}));
 
     if (!cfg_.audio_branch) return;
     const int64_t ad = cfg_.audio_dim;
@@ -201,9 +201,9 @@ void LtxBlockImpl::reset() {
     audio_ff_in  = register_module("audio_ff_in",  nn::Linear(ad, cfg_.audio_ff_inner, true));
     audio_ff_out = register_module("audio_ff_out", nn::Linear(cfg_.audio_ff_inner, ad, true));
     audio_scale_shift_table = register_parameter("audio_scale_shift_table",
-                                                 torch::empty({9, ad}));
+                                                 nn::construction_empty({9, ad}));
     audio_prompt_scale_shift_table = register_parameter("audio_prompt_scale_shift_table",
-                                                        torch::empty({2, ad}));
+                                                        nn::construction_empty({2, ad}));
     // a2v: query comes from the VIDEO stream (dim 4096) and the output goes
     // back to it, while keys/values are audio (2048). v2a is the mirror.
     a2v_attn = register_module("a2v_attn", LtxAttention(ad, cfg_.audio_heads, cfg_.eps, ad));
@@ -236,8 +236,8 @@ void LtxBlockImpl::reset() {
     a2v_attn->to_gate_logits = a2v_attn->replace_module("to_gate_logits",
                             nn::Linear(cfg_.dim, cfg_.audio_heads, true));
     v2a_attn = register_module("v2a_attn", LtxAttention(ad, cfg_.audio_heads, cfg_.eps, cfg_.dim));
-    sst_a2v_ca_video = register_parameter("sst_a2v_ca_video", torch::empty({5, cfg_.dim}));
-    sst_a2v_ca_audio = register_parameter("sst_a2v_ca_audio", torch::empty({5, ad}));
+    sst_a2v_ca_video = register_parameter("sst_a2v_ca_video", nn::construction_empty({5, cfg_.dim}));
+    sst_a2v_ca_audio = register_parameter("sst_a2v_ca_audio", nn::construction_empty({5, ad}));
 }
 
 torch::Tensor LtxBlockImpl::forward(const torch::Tensor& x_in, const torch::Tensor& context,
@@ -462,7 +462,7 @@ LtxConnectorImpl::LtxConnectorImpl(const LtxDiTConfig& cfg, int64_t dim, bool au
         blocks_.push_back(register_module("conn" + std::to_string(i),
                                           LtxConnBlock(cfg_, dim_, ff, heads)));
     learnable_registers = register_parameter("learnable_registers",
-                                             torch::empty({cfg_.conn_registers, dim_}));
+                                             nn::construction_empty({cfg_.conn_registers, dim_}));
 }
 
 torch::Tensor LtxConnectorImpl::forward(const torch::Tensor& context) {
@@ -497,7 +497,7 @@ torch::Tensor LtxConnectorImpl::forward(const torch::Tensor& context) {
     return rms_norm_plain(x, cfg_.eps);
 }
 
-void LtxConnectorImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
+void LtxConnectorImpl::load(const WeightSource& f, torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     const std::string P = std::string("model.diffusion_model.") +
         (audio_ ? "audio_embeddings_connector." : "video_embeddings_connector.");
@@ -509,14 +509,14 @@ void LtxConnectorImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
         const auto& source = f.materialize_ready(key, dtype);
-        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), source.data_ptr(), source.nbytes(),
+        if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), source.data_ptr(), source.nbytes(),
             at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
         ++loaded;
     };
     // Same pinned-ring upload as the streaming loader — see load_block().
     auto stage = [&](torch::Tensor& dst, const std::string& key, c10::ScalarType dt) {
         const torch::Tensor& ready = f.materialize_ready(key, dt);
-        PinnedStagingRing::instance().copy_h2d(
+        if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(
             dst.data_ptr(), ready.data_ptr(), ready.nbytes(),
             at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
     };
@@ -638,7 +638,7 @@ LtxDiTImpl::LtxDiTImpl(const LtxDiTConfig& cfg) : cfg_(cfg) {
     pts_lin2  = register_module("pts_lin2",  nn::Linear(cfg_.dim, cfg_.dim, true));
     prompt_adaln_lin = register_module("prompt_adaln_lin",
                                        nn::Linear(cfg_.dim, 2 * cfg_.dim, true));
-    scale_shift_table = register_parameter("scale_shift_table", torch::empty({2, cfg_.dim}));
+    scale_shift_table = register_parameter("scale_shift_table", nn::construction_empty({2, cfg_.dim}));
     blocks_.reserve(cfg_.num_layers);
     for (int i = 0; i < cfg_.num_layers; ++i)
         blocks_.push_back(register_module("block" + std::to_string(i), LtxBlock(cfg_)));
@@ -667,7 +667,7 @@ LtxDiTImpl::LtxDiTImpl(const LtxDiTConfig& cfg) : cfg_(cfg) {
         v2ag2 = register_module("v2ag2", nn::Linear(AD, AD, true));
         v2ag  = register_module("v2ag",  nn::Linear(AD, AD, true));
         audio_scale_shift_table = register_parameter("audio_scale_shift_table",
-                                                     torch::empty({2, AD}));
+                                                     nn::construction_empty({2, AD}));
     }
 }
 
@@ -961,7 +961,7 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
     // nothing -- the connector loader's form, mirrored here.)
     auto stage = [&](torch::Tensor& dst, const std::string& key, c10::ScalarType dt) {
         const torch::Tensor& ready = S.ready(key, dt);
-        PinnedStagingRing::instance().copy_h2d(
+        if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(
             dst.data_ptr(), ready.data_ptr(), ready.nbytes(),
             at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
     };
@@ -1275,7 +1275,7 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
         const auto cpu = f.materialize_ready(key, tdt);
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(tdt)));
-        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), cpu.data_ptr(), cpu.nbytes(),
+        if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), cpu.data_ptr(), cpu.nbytes(),
             at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
         ++loaded;
     };
@@ -1294,7 +1294,7 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
             auto g8 = at::empty(sizes, at::TensorOptions().device(device)
                                            .dtype(c10::kFloat8_e4m3fn));
             const auto source = f.materialize(wk);
-            PinnedStagingRing::instance().copy_h2d(g8.data_ptr(), source.data_ptr(), source.nbytes(),
+            if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(g8.data_ptr(), source.data_ptr(), source.nbytes(),
                 at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
             l->weight_fp8        = std::move(g8);
             l->weight_scale      = torch::full({1}, sc, at::TensorOptions()
@@ -1740,7 +1740,9 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
     // skip, and the cache's ~40% step-skip is worth far more than the graph's
     // launch-overhead savings.
     auto* fb_ = foxburrow::current_fbcache();
-    if (cfg_.stream_blocks || !ltx_cuda_graph_enabled()
+    const auto execution_plan = StageResourcePlanScope::current();
+    if (x_in.is_meta() || cfg_.stream_blocks || !ltx_cuda_graph_enabled()
+        || !execution_plan || execution_plan->graph_storage_bytes == 0
         || (fb_ && fb_->active))
         return forward_av(x_in, ax_in, v_context, a_context, sigma, pos, frame_rate,
                           cond_tokens, cond_sigma);

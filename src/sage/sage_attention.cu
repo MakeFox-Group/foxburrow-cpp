@@ -8,6 +8,10 @@
 // smooth_k=true, smooth_v=false, per_warp granularity, no LSE.
 
 #include "foxburrow/sage_attention.hpp"
+#include "foxburrow/sage_resource_plan.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/reduction_plan.hpp"
+#include "foxburrow/cuda_allocator.hpp"
 
 #include "fused/fused.h"
 #include "qattn/attn_cuda_sm89.h"
@@ -36,6 +40,11 @@ std::atomic<bool> g_sage_warned[kSageMaxDevices];
 
 bool sage_fp8_supported(const torch::Device& device)
 {
+    if (device.is_meta()) {
+        const auto* scope = MetaOperatorPlanningScope::current();
+        TORCH_CHECK(scope, "Sage metadata hardware query requires a native planning scope");
+        return sage_fp8_supported(torch::Device(torch::kCUDA, scope->cuda_index()));
+    }
     if (!device.is_cuda()) return false;
 
     int idx = device.index();
@@ -87,6 +96,62 @@ sage_attn_impl(const torch::Tensor& q_in, const torch::Tensor& k_in,
             sm_scale_in > 0.0 ? std::optional<double>(sm_scale_in) : std::nullopt);
     }
 
+    if (q_in.is_meta()) {
+        auto* scope = MetaOperatorPlanningScope::current();
+        TORCH_CHECK(scope, "Sage metadata execution requires a native planning scope");
+        AttentionGeometry geometry;
+        geometry.batch = q_in.size(0); geometry.heads = q_in.size(1); geometry.kv_heads = k_in.size(1);
+        geometry.query_tokens = q_in.size(2); geometry.key_tokens = k_in.size(2);
+        geometry.query_width = q_in.size(3); geometry.value_width = v_in.size(3);
+        geometry.dtype = q_in.scalar_type(); geometry.causal = is_causal;
+        const auto selected = prepare_sage_attention(scope->cuda_index(), geometry, want_lse);
+        auto& declarations = scope->plan().sage_plans;
+        if (std::find(declarations.begin(), declarations.end(), selected) == declarations.end())
+            declarations.push_back(selected);
+        const auto q = q_in.contiguous(), k = k_in.contiguous(), v = v_in.contiguous();
+        const auto b = q.size(0), h = q.size(1), kh = k.size(1), ql = q.size(2), kl = k.size(2), d = q.size(3);
+        const auto f32 = q.options().dtype(torch::kFloat32);
+        const auto mean = reduce_tensor(k, 2, Fp32Reduction::Mean);
+        const auto q8 = torch::empty(q.sizes(), q.options().dtype(torch::kInt8));
+        const auto k8 = torch::empty(k.sizes(), k.options().dtype(torch::kInt8));
+        const auto qs = torch::empty({b, h, (ql + 127) / 128 * 4}, f32);
+        const auto ks = torch::empty({b, kh, (kl + 63) / 64}, f32);
+        const auto vt = torch::empty({b, kh, d, (kl + 63) / 64 * 64}, v.options());
+        const auto v8 = torch::empty(vt.sizes(), v.options().dtype(c10::kFloat8_e4m3fn));
+        const auto vs = torch::empty({b, kh, d}, f32);
+        const auto output = torch::empty(q.sizes(), q.options());
+        torch::Tensor lse;
+        if (want_lse) {
+            const auto lse2 = torch::empty({b, h, ql}, f32);
+            const auto expanded = h == kh ? mean : mean.repeat_interleave(h / kh, 1);
+            const auto shift = torch::matmul(q.to(torch::kFloat32), expanded.to(torch::kFloat32).unsqueeze(-1))
+                .squeeze(-1) * (sm_scale_in > 0 ? sm_scale_in : 1.0 / std::sqrt(static_cast<double>(d)));
+            lse = lse2 * static_cast<float>(M_LN2) + shift;
+        }
+        scope->plan().compute_operations += 4.0 * b * h * ql * kl * d;
+        scope->plan().operator_invocations += want_lse ? 18 : 10;
+        return {output, lse};
+    }
+
+    TORCH_CHECK(q_in.dim() == 4 && k_in.dim() == 4 && v_in.dim() == 4 &&
+                q_in.device() == k_in.device() && q_in.device() == v_in.device(),
+                "Sage requires CUDA operands with the same device and rank");
+    AttentionGeometry geometry;
+    geometry.batch = q_in.size(0); geometry.heads = q_in.size(1); geometry.kv_heads = k_in.size(1);
+    geometry.query_tokens = q_in.size(2); geometry.key_tokens = k_in.size(2);
+    geometry.query_width = q_in.size(3); geometry.value_width = v_in.size(3);
+    geometry.dtype = q_in.scalar_type(); geometry.causal = is_causal;
+    const auto stage = StageResourcePlanScope::current();
+    TORCH_CHECK(stage, "Sage execution requires a committed stage plan");
+    bool declared = false;
+    for (const auto& candidate : stage->sage_plans)
+        if (candidate && candidate->matches(q_in.get_device(), geometry, want_lse)) { declared = true; break; }
+    TORCH_CHECK(declared, "Sage attention geometry was omitted from the committed stage plan");
+    auto* arena = fb::FbCudaAllocator::instance().arena(q_in.get_device());
+    TORCH_CHECK(arena, "Sage has no physical device arena");
+    auto device_claim = arena->device_claim();
+    TORCH_CHECK(device_claim, "Sage device is unavailable");
+
     // The kernels require the calling thread's current CUDA device to be the tensors'
     // device (raw kernel launches with no stream arg → a wrong current device is a
     // cross-device launch / IMA). Mirror core.py's torch.cuda.set_device(v.device).
@@ -120,7 +185,7 @@ sage_attn_impl(const torch::Tensor& q_in, const torch::Tensor& k_in,
     constexpr int BLKQ = 128, WARPQ = 32, BLKK = 64;
     // Per-(head,channel) K mean over the seq dim → [B, H_kv, D] (3-D; the fuse_sub_mean kernel
     // requires dim==3 and broadcasts it over seq internally).
-    auto km = k.mean(/*dim=*/2, /*keepdim=*/false);         // [B, H_kv, D]  (q_per_kv==1 for Anima)
+    auto km = reduce_tensor(k, 2, Fp32Reduction::Mean);         // [B, H_kv, D]  (q_per_kv==1 for Anima)
 
     auto q_int8  = torch::empty(q.sizes(), q.options().dtype(torch::kInt8));
     auto k_int8  = torch::empty(k.sizes(), k.options().dtype(torch::kInt8));

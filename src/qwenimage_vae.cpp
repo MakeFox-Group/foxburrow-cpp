@@ -3,6 +3,7 @@
 // Reference: comfy/ldm/wan/vae.py. See qwenimage_vae.hpp for the overview.
 
 #include "foxburrow/qwenimage_vae.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 
@@ -66,9 +67,9 @@ CausalConv3d cconv(int64_t in_ch, int64_t out_ch,
 // ---------------------------------------------------------------------------
 void CausalConv3dImpl::reset() {
     weight = register_parameter(
-        "weight", torch::empty({out_ch_, in_ch_, kernel_[0], kernel_[1], kernel_[2]}));
+        "weight", nn::construction_empty({out_ch_, in_ch_, kernel_[0], kernel_[1], kernel_[2]}));
     if (with_bias_)
-        bias = register_parameter("bias", torch::empty({out_ch_}));
+        bias = register_parameter("bias", nn::construction_empty({out_ch_}));
     else
         bias = register_parameter("bias", {}, /*requires_grad=*/false);
 }
@@ -112,7 +113,7 @@ torch::Tensor CausalConv3dImpl::forward(const torch::Tensor& x) {
 void WanRMSNormImpl::reset() {
     std::vector<int64_t> shape = images_ ? std::vector<int64_t>{dim_, 1, 1}
                                          : std::vector<int64_t>{dim_, 1, 1, 1};
-    gamma = register_parameter("gamma", torch::empty(shape));
+    gamma = register_parameter("gamma", nn::construction_empty(shape));
 }
 
 torch::Tensor WanRMSNormImpl::forward(const torch::Tensor& x) {

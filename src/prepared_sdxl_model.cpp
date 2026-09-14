@@ -1,7 +1,9 @@
 #include "foxburrow/prepared_sdxl_model.hpp"
+#include <bit>
 
 #include "foxburrow/job.hpp"
 #include "foxburrow/lora.hpp"
+#include "foxburrow/lora_master.hpp"
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/sdxl_components.hpp"
@@ -73,7 +75,7 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
         throw CancelledSignal{};
     }
     auto old = snapshot();
-    if (old && (cached_only || old->metadata_ready) && (!require_bake || old->baked || old->gpu_bake || old->stack.empty())) return old;
+    if (old && (cached_only || old->metadata_ready) && (!require_bake || old->baked || old->stack.empty())) return old;
     auto next = build(old);
     if (!next) return old;
     if (!next->checkpoint || !next->checkpoint_master ||
@@ -84,23 +86,30 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     if (old && (old->base.sha256 != next->base.sha256 ||
                 old->stack_sig != next->stack_sig || old->request_sig != next->request_sig))
         throw std::logic_error("prepared SDXL attempt changed content");
-    if (!cached_only && next->metadata_ready && !next->baked && !next->stack.empty()) {
-        next->clip_l_factors = prepare_lora_factors(*next->checkpoint->clip_l, next->stack,
-            "lora_te1_text_model_", false, next->inference_dtype,
-            {ModelFamily::SDXL, ModelSubkind::SdxlClipL, next->label});
-        next->clip_g_factors = prepare_lora_factors(*next->checkpoint->clip_g, next->stack,
-            "lora_te2_", true, next->inference_dtype,
-            {ModelFamily::SDXL, ModelSubkind::SdxlClipG, next->label});
-        if (!next->gpu_bake)
-            next->unet_factors = prepare_lora_factors(*next->checkpoint->unet, next->stack,
-                "lora_unet_", false, next->inference_dtype,
-                {ModelFamily::SDXL, ModelSubkind::SdxlUnet, next->label});
+    if (!cached_only && next->metadata_ready && (next->baked || next->stack.empty())) {
+        next->unet_tuning = runtime_tuning().sdxl;
+        const auto base = unet_content_key(next->checkpoint->unet_payload, {}, next->inference_dtype, next->label);
+        next->unet_representation_owner = prepare_sdxl_fp8_host(base, next->label,
+            next->inference_dtype, *next->checkpoint->unet, next->unet_tuning);
+        if (auto promoted = std::dynamic_pointer_cast<LoraMasterModel>(next->unet_representation_owner))
+            next->unet_representation = promoted->bag();
+        else next->unet_representation = next->checkpoint->unet;
+        next->unet_key = base;
+        if (next->unet_representation_owner)
+            next->unet_key.hash = payload_hash_of(next->unet_representation_owner->key().hash.digest.hex() + ":device:" + std::to_string(static_cast<int>(next->inference_dtype)));
+        ContentDigest device_identity;
+        device_identity.field(next->unet_key.hash.digest.hex());
+        device_identity.integer(std::bit_cast<std::uint32_t>(next->unet_tuning.fp8_act_headroom));
+        device_identity.integer(next->unet_tuning.fp8_dynamic_act);
+        device_identity.integer(next->unet_tuning.fp8_calib_forwards);
+        next->unet_key.hash = payload_hash_of(device_identity.finish());
     }
     ContentDigest commitment;
     commitment.field("foxburrow-sdxl-commit-v1");
     commitment.field(next->base.sha256);
     commitment.field(next->stack_sig);
     commitment.field(next->vae_commitment);
+    commitment.field(next->unet_key.hash.digest.hex());
     commitment.integer(static_cast<std::uint64_t>(next->vae_dtype));
     auto key = commitment.finish();
     // All allocating metadata copies precede ownership publication.
@@ -108,9 +117,8 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     std::string sig = next->stack_sig;
     std::string vae_label = next->vae_label;
     SDXLCheckpointPayloads payloads;
-    if (next->gpu_bake || next->baked || next->stack.empty()) {
-        payloads.unet = unet_content_key(next->checkpoint->unet_payload,
-            next->gpu_bake ? next->stack_sig : std::string{}, next->inference_dtype, next->label).hash;
+    if (next->baked || next->stack.empty()) {
+        payloads.unet = next->unet_key.hash;
         payloads.clip_l = component_representation_hash(next->checkpoint->clip_l_payload, next->inference_dtype, "clip_l");
         payloads.clip_g = component_representation_hash(next->checkpoint->clip_g_payload, next->inference_dtype, "clip_g");
         if (next->embedded_vae)
@@ -128,7 +136,6 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
         stack_sig_.swap(sig);
         vae_label_.swap(vae_label);
         commitment_.swap(key);
-        gpu_bake_ = next->gpu_bake;
         baked_ = next->baked;
         payloads_ = payloads;
     }
@@ -147,7 +154,7 @@ std::size_t PreparedSdxlModel::component_bytes(
         case ModelSubkind::SdxlUnet: {
             // A GPU-baked stack owns a distinct representation; its clean
             // sibling's promoted bag cannot supply its size or sharing credit.
-            if (!weights->gpu_bake || weights->stack.empty()) {
+            if (weights->unet_representation) {
                 const auto key = unet_content_key(weights->checkpoint->unet_payload,
                     {}, weights->inference_dtype, weights->label);
                 if (const auto promoted = unet_fp8_master_bytes(key, device)) return promoted;
@@ -167,8 +174,7 @@ std::string PreparedSdxlModel::commitment() const {
 ModelRef PreparedSdxlModel::model_ref(const ModelRef& declared) const {
     std::lock_guard lock(mu_);
     ModelRef out = declared;
-    out.label = ((baked_ && declared.subkind != ModelSubkind::SdxlVae) ||
-                 (gpu_bake_ && declared.subkind == ModelSubkind::SdxlUnet))
+    out.label = (baked_ && declared.subkind != ModelSubkind::SdxlVae)
         ? baked_label(label_, stack_sig_) : label_;
     if (declared.subkind == ModelSubkind::SdxlVae && !vae_label_.empty())
         out.label = vae_label_;

@@ -10,6 +10,10 @@
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/lora.hpp"
+#include "foxburrow/sdxl_components.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/fp8_native.hpp"
 
 #include <ATen/Context.h>
 
@@ -439,7 +443,9 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             }
             // Stage outputs are parked on CPU. The trace includes every GPU
             // output and temporary through its last use, excluding libraries.
-            plan.activation_bytes = checked_resource_add(trace.memory.peak_bytes(), aligned_device_tensor_bytes(sizeof(float)));
+            const auto retained_input = encode ? 0 : aligned_device_tensor_bytes(
+                ResourceLiveness::bytes({1, 4, height / 8, width / 8}, prepared.inference_dtype));
+            plan.activation_bytes = trace.memory.peak_bytes() - retained_input;
             plan.complete = true;
             alternatives.push_back(std::move(plan));
             if (batch == 1) break;
@@ -453,8 +459,7 @@ class ClipStorageTrace {
 public:
     ClipStorageTrace(StageResourcePlan& plan, const PreparedSdxlWeights& prepared, const Gpu& card)
         : plan(plan), dtype(prepared.inference_dtype), card(card),
-          left(*prepared.checkpoint->clip_l), right(*prepared.checkpoint->clip_g),
-          left_factors(prepared.clip_l_factors), right_factors(prepared.clip_g_factors) {
+          left(*prepared.checkpoint->clip_l), right(*prepared.checkpoint->clip_g) {
         register_clip(false);
         register_clip(true);
     }
@@ -464,26 +469,7 @@ public:
         plan.compute_operations += ResourceLiveness::bytes(input.shape, c10::kByte);
         return memory.like(input);
     }
-    const std::vector<PreparedLoraFactor>& factors(const Weights& weights) const {
-        static const std::vector<PreparedLoraFactor> empty;
-        const auto& selected = &weights == &right ? right_factors : left_factors;
-        return selected ? selected->records : empty;
-    }
-    PlannedValue norm(const PlannedValue& input, const Weights& weights, const std::string& name) {
-        PlannedValue affine_weight, affine_bias;
-        for (const auto& factor : factors(weights)) {
-            if (factor.module_name != name) continue;
-            if (factor.D.defined()) {
-                PlannedValue scaled;
-                if (factor.scale != 1.0f) scaled = memory.tensor(factor.D.sizes().vec(), dtype);
-                affine_weight = memory.tensor(factor.D.sizes().vec(), dtype);
-            }
-            if (factor.bias_delta.defined()) {
-                PlannedValue scaled;
-                if (factor.scale != 1.0f) scaled = memory.tensor(factor.bias_delta.sizes().vec(), dtype);
-                affine_bias = memory.tensor(factor.bias_delta.sizes().vec(), dtype);
-            }
-        }
+    PlannedValue norm(const PlannedValue& input, const Weights&, const std::string&) {
         auto result = memory.like(input);
         const auto rows = input.shape[0] * input.shape[1];
         const auto mean = memory.tensor({rows}, c10::kFloat);
@@ -502,30 +488,6 @@ public:
         auto output = memory.tensor(out_shape, dtype);
         ++plan.operator_invocations;
         plan.compute_operations += ResourceLiveness::bytes(out_shape, c10::kByte) * shape[1] * 2.0;
-        const auto target_name = fused ? name.substr(0, name.size() - std::string(".in_proj").size()) : name;
-        for (const auto& factor : factors(weights)) {
-            if (factor.module_name != target_name) continue;
-            PlannedValue delta;
-            if (factor.A.defined() && factor.B.defined()) {
-                auto rank_shape = input.shape; rank_shape.back() = factor.A.size(0);
-                const auto projected = memory.tensor(rank_shape, dtype);
-                plan.compute_operations += double(ResourceLiveness::bytes(rank_shape, c10::kByte))
-                    * (shape[1] + factor.B.size(0)) * 2;
-                plan.operator_invocations += 2;
-                if (fused || factor.row_size > 0) {
-                    auto delta_shape = out_shape;
-                    delta_shape.back() = factor.B.size(0);
-                    delta = memory.tensor(delta_shape, dtype);
-                }
-            } else if (factor.D.defined()) {
-                auto delta_shape = out_shape; delta_shape.back() = factor.D.size(0);
-                delta = memory.tensor(delta_shape, dtype);
-                plan.compute_operations += double(ResourceLiveness::bytes(delta_shape, c10::kByte)) * shape[1] * 2;
-                ++plan.operator_invocations;
-            }
-            if (factor.bias_delta.defined() && factor.scale != 1.0f)
-                memory.scratch(ResourceLiveness::bytes(factor.bias_delta.sizes().vec(), dtype));
-        }
         return output;
     }
     PlannedValue attention(const PlannedValue& input, const Weights& weights,
@@ -687,7 +649,6 @@ private:
     const Gpu& card;
     const Weights& left;
     const Weights& right;
-    std::shared_ptr<const PreparedLoraFactors> left_factors, right_factors;
     int left_layers = 0, right_layers = 0;
 };
 }
@@ -699,19 +660,60 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
     StageResourcePlan plan;
     plan.representation = "sdxl-clip-" + std::to_string(static_cast<int>(prepared.inference_dtype));
     plan.retained_components = components;
-    for (const auto& factors : {prepared.clip_l_factors, prepared.clip_g_factors}) {
-        if (!factors) continue;
-        plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, factors->device_bytes);
-        for (const auto& factor : factors->records)
-            for (const auto* tensor : {&factor.A, &factor.B, &factor.D, &factor.bias_delta})
-                if (tensor->defined()) plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, tensor->nbytes());
-    }
     ClipStorageTrace trace(plan, prepared, card);
     for (const auto& [text, prompt] : prompts.by_text) { (void)text; trace.prompt(prompt); }
     plan.activation_bytes = trace.memory.peak_bytes();
-    plan.complete = prepared.baked || prepared.stack.empty()
-        || (prepared.clip_l_factors && prepared.clip_g_factors);
+    plan.complete = prepared.baked || prepared.stack.empty();
     return {std::move(plan)};
 }
 
 }  // namespace foxburrow
+
+namespace foxburrow {
+std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
+    const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,
+    const GenerateParams& request, const Gpu& card, bool hires, int width, int height,
+    const std::vector<torch::Tensor>& inputs) {
+    if (!prepared.unet_representation || !conditioning.valid()) return {};
+    torch::NoGradGuard no_grad;
+    std::vector<StageResourcePlan> alternatives;
+    for (const std::int64_t query_tile : {std::int64_t{0}, std::int64_t{128}}) {
+        auto model = make_sdxl_unet_shape(*prepared.unet_representation,
+            prepared.inference_dtype, prepared.unet_tuning);
+        StageResourcePlan plan;
+        plan.representation = "sdxl-unet:" + prepared.unet_key.hash.digest.hex();
+        plan.attention_query_tile = query_tile;
+        plan.retained_components = {prepared.unet_key};
+        plan.resident_weights_bytes = sdxl_unet_layout(model).bytes;
+        for (const auto& entry : prepared.unet_representation->keys())
+            plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes,
+                prepared.unet_representation->get(entry)->nbytes());
+        if (!fp8::has_fp8_tensorcores(card.device())) {
+            for (const auto& entry : model->named_modules()) {
+                auto* linear = dynamic_cast<nn::LinearImpl*>(entry.value().get());
+                if (!linear || !linear->weight_fp8.defined() || !linear->weight_fp8.numel()) continue;
+                MetaAllocationTraceScope expansion(512);
+                linear->expand_fp8_to_dense(prepared.inference_dtype);
+                const auto retained = expansion.live_bytes();
+                plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, retained);
+                plan.transient_load_bytes = std::max(plan.transient_load_bytes,
+                    expansion.peak_bytes() - retained);
+            }
+        }
+        torch::Tensor input;
+        if (!inputs.empty()) input = at::empty(inputs.front().sizes(),
+            inputs.front().options().device(at::kMeta));
+        MetaAllocationTraceScope trace(512);
+        MetaOperatorPlanningScope operators(card.cuda_index(), plan,
+            fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
+        auto output = sdxl_denoise_metadata_forward(prepared, request, conditioning,
+            model, hires, width, height, input);
+        plan.output_bytes = aligned_device_tensor_bytes(output.nbytes());
+        const auto separated = checked_resource_add(plan.output_bytes, plan.library_workspace_bytes);
+        plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
+        plan.complete = true;
+        alternatives.push_back(std::move(plan));
+    }
+    return alternatives;
+}
+}

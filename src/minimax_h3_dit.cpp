@@ -1,3 +1,4 @@
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
 #include "foxburrow/fused_norm.hpp"
@@ -98,7 +99,7 @@ torch::Tensor audio_grid(double cursor, int64_t t, double w_low, double w_high) 
 
 torch::Tensor video_grid(int64_t vt, const torch::Tensor& frame, double cursor) {
     const int64_t fr = frame.size(0);
-    auto g = torch::empty({vt, fr, 3}, torch::TensorOptions().dtype(torch::kFloat64));
+    auto g = nn::construction_empty({vt, fr, 3}, torch::TensorOptions().dtype(torch::kFloat64));
     g.index_put_({torch::indexing::Slice(), torch::indexing::Slice(), 0},
                  video_t_grid(vt, cursor).unsqueeze(1));
     g.index_put_({torch::indexing::Slice(), torch::indexing::Slice(),
@@ -136,7 +137,7 @@ torch::Tensor rms_norm_w(const torch::Tensor& x, const torch::Tensor& w, double 
     // Fused single-kernel path (fp32 accumulation, same arithmetic). The
     // torch-op chain below is kept for CPU tensors and as the reference the
     // kernel was validated against.
-    if (x.is_cuda()) return foxburrow::fused::rms_norm_w_fused(x, w, eps);
+    if (x.is_cuda() || x.is_meta()) return foxburrow::fused::rms_norm_w_fused(x, w, eps);
     auto f = x.to(torch::kFloat32);
     auto v = f.pow(2).mean(-1, /*keepdim=*/true);
     auto n = f * torch::rsqrt(v + eps);
@@ -156,8 +157,8 @@ void H3AttentionImpl::reset() {
     const int64_t inner = heads_ * head_dim_;
     qkv_proj = register_module("qkv_proj", nn::Linear(hidden_, inner * 3, false));
     out_proj = register_module("out_proj", nn::Linear(inner, hidden_, false));
-    q_norm_w = register_parameter("q_norm_w", torch::empty({head_dim_}));
-    k_norm_w = register_parameter("k_norm_w", torch::empty({head_dim_}));
+    q_norm_w = register_parameter("q_norm_w", nn::construction_empty({head_dim_}));
+    k_norm_w = register_parameter("k_norm_w", nn::construction_empty({head_dim_}));
 }
 
 torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
@@ -322,7 +323,7 @@ void H3MLPImpl::reset() {
 
 torch::Tensor H3MLPImpl::forward(const torch::Tensor& x) {
     auto h = fc1->forward(x);
-    if (h.is_cuda()) {
+    if (h.is_cuda() || h.is_meta()) {
         // One fused pass: silu(gate) * val reads h once and writes [S, ffn]
         // once, vs the silu-then-mul_ pair's two launches and three passes.
         return fc2->forward(foxburrow::fused::swiglu_fused(h, ffn_));
@@ -403,8 +404,8 @@ void H3RefinerBlockImpl::reset() {
     attn = register_module("attn",
         H3Attention(cfg_.hidden, cfg_.num_heads, cfg_.head_dim, cfg_.qk_norm_eps));
     mlp  = register_module("mlp", H3MLP(cfg_.hidden, cfg_.ffn));
-    norm1_w = register_parameter("norm1_w", torch::empty({cfg_.hidden}));
-    norm2_w = register_parameter("norm2_w", torch::empty({cfg_.hidden}));
+    norm1_w = register_parameter("norm1_w", nn::construction_empty({cfg_.hidden}));
+    norm2_w = register_parameter("norm2_w", nn::construction_empty({cfg_.hidden}));
 }
 
 torch::Tensor H3RefinerBlockImpl::forward(const torch::Tensor& x_in) {
@@ -423,8 +424,8 @@ void H3DiTBlockImpl::reset() {
     mlp  = register_module("mlp", H3MLP(cfg_.hidden, cfg_.ffn));
     adaln_proj = register_module("adaln_proj",
         H3AdalnProj(cfg_.time_embed_dim, cfg_.hidden, 6, 3));
-    norm1_w = register_parameter("norm1_w", torch::empty({cfg_.hidden}));
-    norm2_w = register_parameter("norm2_w", torch::empty({cfg_.hidden}));
+    norm1_w = register_parameter("norm1_w", nn::construction_empty({cfg_.hidden}));
+    norm2_w = register_parameter("norm2_w", nn::construction_empty({cfg_.hidden}));
 }
 
 std::size_t H3DiTBlockImpl::vram_bytes() const {
@@ -457,6 +458,7 @@ namespace {
 // read row 0.
 torch::Tensor seg_row_map(const std::vector<std::array<int64_t, 3>>& segs,
                           int64_t tokens, torch::Device dev) {
+    if (dev.is_meta()) return torch::empty({tokens}, torch::TensorOptions().dtype(torch::kInt).device(dev));
     // STAGE EPOCH, same guard as quantize_dynamic's scratch and
     // x_scale_epoch_/act_scale_epoch_.
     //
@@ -520,7 +522,7 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
     // modulate rides the norm's single write. Gates below stay as addcmul_
     // (already one kernel per segment).
     const auto rm = seg_row_map(segs, x_in.size(0), x_in.device());
-    auto h = x_in.is_cuda()
+    auto h = (x_in.is_cuda() || x_in.is_meta())
         ? foxburrow::fused::rms_norm_mod_fused(x_in, norm1_w, cfg_.norm_eps,
                                                m[1], m[0], rm)
         : [&]{ auto t = rms_norm_w(x_in, norm1_w, cfg_.norm_eps);
@@ -536,7 +538,7 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
          .addcmul_(attn_out.narrow(0, s[0], s[1] - s[0]), R[2]);      // gate
     }
 
-    h = x.is_cuda()
+    h = (x.is_cuda() || x.is_meta())
         ? foxburrow::fused::rms_norm_mod_fused(x, norm2_w, cfg_.norm_eps,
                                                m[4], m[3], rm)
         : [&]{ auto t = rms_norm_w(x, norm2_w, cfg_.norm_eps);
@@ -566,22 +568,22 @@ void MinimaxH3DiTImpl::reset() {
     condition_proj = register_module("condition_proj",
         nn::Linear(cfg_.text_dim, cfg_.hidden, true));
     adaln_t_table = register_buffer("adaln_t_table",
-        torch::empty({cfg_.adaln_grid, cfg_.time_embed_dim}, torch::kFloat32));
+        nn::construction_empty({cfg_.adaln_grid, cfg_.time_embed_dim}, torch::kFloat32));
     rope_inv_freq = register_buffer("rope_inv_freq",
-        torch::empty({cfg_.rope_inv_len}, torch::kFloat32));
+        nn::construction_empty({cfg_.rope_inv_len}, torch::kFloat32));
 
     refiner_.clear();
     for (int i = 0; i < cfg_.refiner_layers; ++i)
         refiner_.push_back(register_module("refiner" + std::to_string(i),
                                            H3RefinerBlock(cfg_)));
     refiner_final_norm_w = register_parameter("refiner_final_norm_w",
-                                              torch::empty({cfg_.hidden}));
+                                              nn::construction_empty({cfg_.hidden}));
 
     blocks_.clear();
     for (int i = 0; i < cfg_.num_layers; ++i)
         blocks_.push_back(register_module("block" + std::to_string(i), H3DiTBlock(cfg_)));
 
-    final_norm_w = register_parameter("final_norm_w", torch::empty({cfg_.hidden}));
+    final_norm_w = register_parameter("final_norm_w", nn::construction_empty({cfg_.hidden}));
     final_adaln  = register_module("final_adaln",
         H3AdalnProj(cfg_.time_embed_dim, cfg_.hidden, 2, 1));
     // The output heads are the checkpoint's fp32 island — they decode straight
@@ -850,13 +852,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
         // DMA fast path. Counted separately: if this number is large the fix is
         // to store the master at the dtype the module wants, not to chase the
         // link.
-        if (dt && t.scalar_type() != *dt) {
-            const auto c0 = std::chrono::steady_clock::now();
-            t = t.to(*dt);
-            cvt_ms += std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - c0).count();
-            ++h2d_converted;
-        }
+        if (dt && t.scalar_type() != *dt) t = f.materialize_ready(key, *dt);
         h2d_bytes += static_cast<std::size_t>(t.nbytes());
         const auto x0 = std::chrono::steady_clock::now();
         dst.set_data(t.to(device));
@@ -1126,7 +1122,7 @@ MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg,
                 "(asked for pixel index " + std::to_string(pixel_index) + " of " +
                 std::to_string(frame_count) + ")");
         }
-        auto kg = torch::empty({frame_rows, 3}, torch::TensorOptions().dtype(torch::kFloat64));
+        auto kg = nn::construction_empty({frame_rows, 3}, torch::TensorOptions().dtype(torch::kFloat64));
         kg.index_put_({torch::indexing::Slice(), 0}, cond_t);
         kg.index_put_({torch::indexing::Slice(), torch::indexing::Slice(1, 3)}, frame);
         pos.push_back(kg);
@@ -1321,7 +1317,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     auto video_embed = video_patch_proj->forward(all_video_rows).to(dtype);
     auto audio_embed = audio_patch_proj->forward(audio_rows).to(dtype);
 
-    auto h = torch::empty({pack.total, cfg_.hidden},
+    auto h = nn::construction_empty({pack.total, cfg_.hidden},
                           torch::TensorOptions().dtype(dtype).device(device));
     using torch::indexing::Slice;
     h.index_put_({Slice(0, pack.text_len)}, text_states);

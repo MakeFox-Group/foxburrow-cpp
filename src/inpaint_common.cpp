@@ -1,4 +1,5 @@
 #include "foxburrow/inpaint_common.hpp"
+#include "foxburrow/reduction_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -177,12 +178,11 @@ torch::Tensor apply_inpaint_blend(const torch::Tensor& denoised,
     auto t_64     = t.to(torch::kFloat64);
     auto one_t_64 = 1.0 - t_64;
     auto eps_t = torch::tensor(1.0e-5, a_f64.options());
-    auto current_mag = image_interp.to(torch::kFloat64)
-                          .norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
+    auto current_mag = reduce_tensor(image_interp.to(torch::kFloat64).contiguous(), 1, Fp32Reduction::NormTwo, true)
                           .add(eps_t);
-    auto a_mag = a_f64.norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
+    auto a_mag = reduce_tensor(a_f64.contiguous(), 1, Fp32Reduction::NormTwo, true)
                       .pow(detail) * one_t_64;   // init weight = 1-t
-    auto b_mag = b_f64.norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
+    auto b_mag = reduce_tensor(b_f64.contiguous(), 1, Fp32Reduction::NormTwo, true)
                       .pow(detail) * t_64;        // denoised weight = t
     auto desired_mag = (a_mag + b_mag).pow(1.0 / detail);
     auto scale_t = (desired_mag / current_mag).to(image_interp.dtype());

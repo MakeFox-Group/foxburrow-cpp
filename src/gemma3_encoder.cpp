@@ -1,4 +1,5 @@
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/gemma3_encoder.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
@@ -26,7 +27,7 @@ namespace foxburrow {
 torch::Tensor Gemma3NormImpl::forward(const torch::Tensor& x) {
     const auto dt = x.scalar_type();
     auto x32 = x.to(torch::kFloat32);
-    auto r = torch::rsqrt(x32.pow(2).mean(-1, /*keepdim=*/true) + eps_);
+    auto r = torch::rsqrt(reduce_tensor(x32.pow(2).contiguous(), x.dim() - 1, Fp32Reduction::Mean, true) + eps_);
     // (1 + w), not w — see the header. The gain is applied in fp32 so a
     // near-cancelling (1 + w) does not lose bits in bf16.
     return (x32 * r * (1.0 + weight.to(torch::kFloat32))).to(dt);
@@ -240,7 +241,7 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
         const auto cpu = f.materialize_ready(key, dtype);
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
-        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), cpu.data_ptr(), cpu.nbytes(),
+        if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), cpu.data_ptr(), cpu.nbytes(),
             at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
         ++loaded;
     };
@@ -268,7 +269,7 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
             auto packed = at::empty(sizes, at::TensorOptions().device(device)
                                                .dtype(torch::kUInt8));
             const auto source = f.materialize(wk);
-            PinnedStagingRing::instance().copy_h2d(packed.data_ptr(), source.data_ptr(), source.nbytes(),
+            if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(packed.data_ptr(), source.data_ptr(), source.nbytes(),
                 at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
             l->use_nvfp4(std::move(packed),
                          f.materialize(base + ".weight_scale").to(device),
@@ -296,7 +297,7 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
             auto g8 = at::empty(sizes, at::TensorOptions().device(device)
                                            .dtype(c10::kFloat8_e4m3fn));
             const auto source = f.materialize(wk);
-            PinnedStagingRing::instance().copy_h2d(g8.data_ptr(), source.data_ptr(), source.nbytes(),
+            if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(g8.data_ptr(), source.data_ptr(), source.nbytes(),
                 at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
             l->weight_fp8        = std::move(g8);
             l->weight_scale      = torch::full({1}, sc, at::TensorOptions()

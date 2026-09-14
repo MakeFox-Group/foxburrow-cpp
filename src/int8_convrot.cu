@@ -1,3 +1,4 @@
+#include "foxburrow/meta_operator_plan.hpp"
 // INT8 W8A8 + ConvRot. See include/foxburrow/int8_convrot.hpp for the format and
 // why the rotation is mathematically free.
 //
@@ -325,6 +326,11 @@ bool ensure_dynamic_smem(const void* fn, int device, std::size_t bytes) noexcept
 }  // namespace
 
 bool has_int8_tensorcores(torch::Device device) {
+    if (device.is_meta()) {
+        const auto* scope = MetaOperatorPlanningScope::current();
+        if (!scope) throw std::logic_error("INT8 Meta capability query requires a native target");
+        device = torch::Device(torch::kCUDA, scope->cuda_index());
+    }
     if (!device.is_cuda()) return false;
     const auto* p = at::cuda::getDeviceProperties(device.index());
     // int8 tensor cores (mma.s8) land on sm_75; every card in the fleet is well
@@ -350,7 +356,7 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
     auto xc = x.contiguous();
     auto q     = at::empty({M, K}, xc.options().dtype(torch::kInt8));
     auto scale = at::empty({M, 1}, xc.options().dtype(torch::kFloat32));
-    if (M == 0) return {q, scale};
+    if (M == 0 || x.is_meta()) return {q, scale};
 
     const c10::cuda::CUDAGuard guard(xc.device());
     auto stream = at::cuda::getCurrentCUDAStream(xc.device().index());
@@ -483,6 +489,7 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
     torch::Tensor bf;
     if (bias.defined() && bias.numel() > 0) bf = bias.to(torch::kFloat32).contiguous();
 
+    if (input.is_meta()) { shape.back() = N; return out.reshape(shape); }
     const c10::cuda::CUDAGuard guard(input.device());
     auto stream = at::cuda::getCurrentCUDAStream(input.device().index());
     const int64_t total = M * N;
@@ -601,9 +608,9 @@ torch::Tensor dequant_w4_grouped_to_int8(const torch::Tensor& qdata,
                                          const torch::Tensor& codebook,
                                          int64_t group_size)
 {
-    TORCH_CHECK(qdata.is_cuda() && qdata.dim() == 2 && qdata.dtype() == torch::kInt8,
+    TORCH_CHECK((qdata.is_cuda() || qdata.is_meta()) && qdata.dim() == 2 && qdata.dtype() == torch::kInt8,
                 "w4a8: qdata must be CUDA int8 [N, K/2]");
-    TORCH_CHECK(s_rel.is_cuda() && s_rel.dim() == 2
+    TORCH_CHECK((s_rel.is_cuda() || s_rel.is_meta()) && s_rel.dim() == 2
                 && s_rel.scalar_type() == at::kFloat8_e4m3fn,
                 "w4a8: s_rel must be CUDA float8_e4m3fn [N, K/group]");
     TORCH_CHECK(group_size > 0 && (group_size % 2) == 0,
@@ -612,11 +619,12 @@ torch::Tensor dequant_w4_grouped_to_int8(const torch::Tensor& qdata,
     TORCH_CHECK(s_rel.size(0) == n && s_rel.size(1) == (2 * k_half) / group_size,
                 "w4a8: s_rel shape mismatch");
     const bool has_cb = codebook.defined() && codebook.numel() == 16;
-    c10::cuda::CUDAGuard guard(qdata.device());
     auto qc = qdata.contiguous();
     auto sc = s_rel.contiguous();
     auto cb = has_cb ? codebook.to(torch::kFloat32).contiguous() : torch::Tensor();
     auto out = at::empty({n, 2 * k_half}, qdata.options());
+    if (qdata.is_meta()) return out;
+    c10::cuda::CUDAGuard guard(qdata.device());
     const long long total = static_cast<long long>(n) * k_half;
     const int blocks = static_cast<int>(std::min<long long>(
         (total + kThreads - 1) / kThreads, 65535));

@@ -39,6 +39,9 @@
 namespace foxburrow {
 struct MetaAllocationTraceState {
     std::size_t live = 0, peak = 0, alignment = 1, allocations = 0, allocated = 0;
+    std::size_t graph_pool = 0, graph_slots = 0;
+    bool capture = false;
+    std::vector<std::size_t> free_slots;
 };
 namespace {
 using MetaPreparationTrace = MetaAllocationTraceState;
@@ -49,7 +52,10 @@ class PreparationMetaAllocator final : public c10::Allocator {
         std::shared_ptr<MetaPreparationTrace> trace;
         std::size_t bytes;
         Allocation(std::shared_ptr<MetaPreparationTrace> owner, std::size_t n) : trace(std::move(owner)), bytes(n) {}
-        ~Allocation() { trace->live -= bytes; }
+        ~Allocation() {
+            trace->live -= bytes;
+            if (bytes && trace->capture) trace->free_slots.push_back(bytes);
+        }
     };
 public:
     c10::Allocator* fallback = nullptr;
@@ -58,6 +64,20 @@ public:
         auto& trace = *active_meta_trace;
         if (bytes > SIZE_MAX - (trace.alignment - 1)) throw std::overflow_error("Meta allocation alignment overflow");
         bytes = (bytes + trace.alignment - 1) / trace.alignment * trace.alignment;
+        if (trace.capture && bytes) {
+            auto selected = trace.free_slots.end();
+            for (auto it = trace.free_slots.begin(); it != trace.free_slots.end(); ++it)
+                if (*it >= bytes && (selected == trace.free_slots.end() || *it < *selected)) selected = it;
+            if (selected == trace.free_slots.end()) {
+                trace.free_slots.reserve(trace.graph_slots + 1);
+                if (bytes > SIZE_MAX - trace.graph_pool) throw std::overflow_error("Meta graph pool overflow");
+                trace.graph_pool += bytes;
+                ++trace.graph_slots;
+            } else {
+                bytes = *selected;
+                trace.free_slots.erase(selected);
+            }
+        }
         if (bytes > SIZE_MAX - trace.allocated) throw std::overflow_error("Meta allocation total overflow");
         trace.allocated += bytes;
         ++trace.allocations;
@@ -778,13 +798,14 @@ torch::Tensor lora_preparation_view(const torch::Tensor& source,
     return lora_preparation_view_impl(source, device, dtype);
 }
 
-MetaAllocationTraceScope::MetaAllocationTraceScope(std::size_t alignment)
+MetaAllocationTraceScope::MetaAllocationTraceScope(std::size_t alignment, bool graph_pool)
     : previous_(active_meta_trace), state_(std::make_shared<MetaAllocationTraceState>()) {
     if (!alignment || (alignment & (alignment - 1)))
         throw std::invalid_argument("Meta trace alignment must be a power of two");
     if (!preparation_meta_allocator_installed)
         throw std::logic_error("Meta allocator tracing was not initialized before planning");
     state_->alignment = alignment;
+    state_->capture = graph_pool;
     active_meta_trace = state_;
 }
 MetaAllocationTraceScope::~MetaAllocationTraceScope() { active_meta_trace = previous_; }
@@ -792,6 +813,10 @@ std::size_t MetaAllocationTraceScope::live_bytes() const noexcept { return state
 std::size_t MetaAllocationTraceScope::peak_bytes() const noexcept { return state_->peak; }
 std::size_t MetaAllocationTraceScope::allocation_count() const noexcept { return state_->allocations; }
 std::size_t MetaAllocationTraceScope::allocated_bytes() const noexcept { return state_->allocated; }
+
+std::size_t MetaAllocationTraceScope::graph_pool_bytes() const noexcept { return state_->graph_pool; }
+MetaAllocationTracePause::MetaAllocationTracePause() : previous_(active_meta_trace) { active_meta_trace.reset(); }
+MetaAllocationTracePause::~MetaAllocationTracePause() { active_meta_trace = previous_; }
 
 void initialize_lora_preparation_planner() {
     if (preparation_meta_allocator_installed) return;
@@ -803,7 +828,8 @@ void initialize_lora_preparation_planner() {
 
 
 int attach_prepared_lora(torch::nn::Module& module,
-                         const PreparedLoraFactors& prepared) {
+                         const PreparedLoraFactors& prepared,
+                         std::optional<torch::Device> target_device) {
     torch::NoGradGuard no_grad;
     const auto modules = module.named_modules(std::string(), true);
     int attached = 0;
@@ -832,9 +858,10 @@ int attach_prepared_lora(torch::nn::Module& module,
             if (attention) { target = &attention->in_proj_weight; records = &attention->qkv_loras; }
             break;
         }
-        if (!target || !target->defined() || !target->is_cuda() || !records)
+        if (!target || !target->defined() || !records)
             throw std::logic_error("prepared LoRA target kind mismatch: " + factor.module_name);
-        const auto device = target->device();
+        const auto device = target_device.value_or(target->device());
+        if (!device.is_cuda()) throw std::logic_error("prepared LoRA attachment requires a CUDA destination");
         const auto stream = c10::cuda::getCurrentCUDAStream(device.index());
         const auto upload = [&](const torch::Tensor& source) {
             if (!source.defined()) return torch::Tensor{};
@@ -955,20 +982,6 @@ static unsigned bake_threads() {
     if (budget > 0) return budget;
     const unsigned hw = std::thread::hardware_concurrency();
     return std::max(1u, std::min(hw ? hw : 4u, 16u));
-}
-
-// ---- Bake backend: CPU parallel host merge (default) vs GPU merge (low-core hosts) -----------------
-static std::atomic<int> g_bake_backend{static_cast<int>(BakeBackend::Cpu)};
-void set_bake_backend(BakeBackend backend) {
-    g_bake_backend.store(static_cast<int>(backend), std::memory_order_relaxed);
-}
-BakeBackend parse_bake_backend(const std::string& s) {
-    std::string t;
-    for (char c : s) t.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    return (t == "gpu") ? BakeBackend::Gpu : BakeBackend::Cpu;
-}
-bool bake_on_gpu() {
-    return static_cast<BakeBackend>(g_bake_backend.load(std::memory_order_relaxed)) == BakeBackend::Gpu;
 }
 
 // ---- Bake phase instrumentation (ALWAYS ON — logged at INFO so a slow / low-core prod bake shows WHERE
@@ -1769,7 +1782,7 @@ std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
         std::size_t destination_bytes = 0, device_bytes = 0;
         for (auto target : targets) {
             auto metadata = torch::empty(target.shape, torch::TensorOptions().dtype(dtype).device(torch::kMeta));
-            LoraFactorRowPlan row{std::move(target)};
+            LoraFactorRowPlan row{}; row.target = std::move(target);
             {
                 MetaTraceScope trace;
                 auto records = reconstruct_host_factors(metadata, row.target, stack, torch::kMeta, dtype);
@@ -1868,6 +1881,18 @@ std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
     if (!prepared) throw std::logic_error("LoRA factor cache identity collision");
     prepared->touch();
     return prepared;
+}
+
+Weights bake_loras_into_component(const Weights& clean,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
+    const std::string& prefix, ModelPool::Preparation& preparation) {
+    const auto plan = plan_host_bake_component(clean, prefix, stack, false);
+    if (plan.destination_bytes > SIZE_MAX - plan.scratch_bytes)
+        throw std::overflow_error("component LoRA preparation peak overflow");
+    preparation.reserve(plan.destination_bytes + plan.scratch_bytes);
+    BakeIntraopGuard intraop_guard;
+    BakeStats statistics;
+    return bake_host_component(clean, prefix, stack, false, plan, preparation, statistics);
 }
 
 SDXLCheckpoint bake_loras_into_weights(

@@ -4,16 +4,20 @@
 #include "foxburrow/qwen3_resource_plan.hpp"
 #include "foxburrow/qwen_host_weights.hpp"
 #include "foxburrow/stage_bus.hpp"
+#include "foxburrow/lora.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
 
 namespace foxburrow {
 
 ComponentPayloadHash diffusion_qwen3_payload(const ModelSource& source,
-                                            const StageResourcePlan& plan) {
+                                            const StageResourcePlan& plan,
+                                            const PreparedLoraFactors* factors) {
     const auto representation = plan.streamed
         ? ":streamed:" + std::to_string(plan.prefetch_depth) : std::string(":resident");
-    return payload_hash_of(source.content_tag() + ":qwen" + representation);
+    const auto adapters = factors && !factors->records.empty()
+        ? ":adapters:" + factors->key().hash.digest.hex() : std::string{};
+    return payload_hash_of(source.content_tag() + ":qwen" + representation + adapters);
 }
 
 ComponentStore<Qwen3Model>::Loaded load_diffusion_qwen3(
@@ -23,7 +27,15 @@ ComponentStore<Qwen3Model>::Loaded load_diffusion_qwen3(
     if (!plan || !plan->complete)
         throw std::logic_error("diffusion text loading requires a committed resource plan");
     const auto geometry = diffusion_qwen3_geometry(family);
-    const auto payload = diffusion_qwen3_payload(source, *plan);
+    std::shared_ptr<const PreparedLoraFactors> factors;
+    for (const auto& owner : plan->prepared_models)
+        if (const auto candidate = std::dynamic_pointer_cast<const PreparedLoraFactors>(owner)) {
+            if (factors) throw std::logic_error("diffusion text plan has multiple adapter stacks");
+            factors = candidate;
+        }
+    if (family == ModelFamily::Anima && !factors)
+        throw std::logic_error("Anima text loading requires its prepared adapter stack");
+    const auto payload = diffusion_qwen3_payload(source, *plan, factors.get());
     const bool streamed = plan->streamed;
     const int depth = plan->prefetch_depth;
     std::size_t total_layers = 0;
@@ -34,7 +46,8 @@ ComponentStore<Qwen3Model>::Loaded load_diffusion_qwen3(
         throw std::logic_error("diffusion text streaming layout is absent from committed plan");
     ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, label);
     return qwen_module_cache().get(payload, device, dtype, "qwen3", label, 1.0, source.path(),
-        [geometry, streamed, depth](Qwen3Model& model, torch::Device target, c10::ScalarType target_dtype,
+        [geometry, streamed, depth, needs_factors = family == ModelFamily::Anima, factor_owner = std::weak_ptr<const PreparedLoraFactors>(factors)]
+                                  (Qwen3Model& model, torch::Device target, c10::ScalarType target_dtype,
                                    const std::shared_ptr<const Weights>& prepared) {
             if (!prepared) throw std::logic_error("diffusion text loading has no prepared host master");
             model = Qwen3Model(geometry.vocabulary, geometry.hidden, geometry.layers,
@@ -58,6 +71,21 @@ ComponentStore<Qwen3Model>::Loaded load_diffusion_qwen3(
             blocks.is_fp8_mixed = prepared->get("model.layers.0.mlp.gate_proj.weight_scale") != nullptr;
             if (streamed) model->set_streaming_source(std::move(blocks));
             else model->materialize_diffusion_layers(blocks);
+            const auto factors = factor_owner.lock();
+            if (needs_factors && !factors) throw std::logic_error("Anima text factors expired before loading");
+            if (factors && !factors->records.empty()) {
+                ComponentLoadScope adapters_scope(StageKind::APPLY_LORA, "diffusion-text");
+                attach_prepared_lora(*model, *factors, target);
+                // Immutable adapter buffers belong to this exact component.
+                // Register aliases for residency and stream-lifetime traversal.
+                std::size_t index = 0;
+                for (const auto& entry : model->named_modules())
+                    if (const auto* linear = dynamic_cast<const nn::LinearImpl*>(entry.value().get()))
+                        for (const auto& record : linear->loras)
+                            for (const auto& tensor : {record.A, record.B, record.D, record.bias_delta})
+                                if (tensor.defined())
+                                    model->register_buffer("adapter_storage_" + std::to_string(index++), tensor);
+            }
         }, std::string(family_to_string(family)).c_str(), nullptr, {}, {},
         streamed ? total_layers : 0,
         [source](torch::Device, c10::ScalarType target_dtype) {

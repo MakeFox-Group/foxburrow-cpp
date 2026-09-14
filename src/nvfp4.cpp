@@ -1,4 +1,6 @@
 #include "foxburrow/nvfp4.hpp"
+#include "foxburrow/nvfp4_native.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -55,6 +57,9 @@ torch::Tensor dequant_nvfp4_to_bf16(const torch::Tensor& weight_u8,
                                     int64_t expected_in_dim,
                                     bool blocked_scale)
 {
+    if (weight_u8.is_cuda() || (weight_u8.is_meta() && MetaOperatorPlanningScope::current()))
+        return nvfp4::dequantize_cuda(weight_u8, weight_scale_fp8_in, global_scale,
+                                    expected_in_dim, blocked_scale);
     static const float kFp4Lut[16] = {
          0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
         -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f

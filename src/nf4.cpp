@@ -51,7 +51,7 @@ torch::Tensor dequant_nf4(const torch::Tensor& packed, const torch::Tensor& absm
     const auto count = state.shape[0] * state.shape[1];
     TORCH_CHECK(state.blocksize_outer > 0 && state.blocksize_nested > 0 && count % state.blocksize_outer == 0,
                 "dequant_nf4: invalid quantization block geometry");
-    TORCH_CHECK(packed.is_contiguous() && packed.nbytes() == count / 2 && count % 2 == 0,
+    TORCH_CHECK(packed.is_contiguous() && packed.nbytes() == static_cast<std::size_t>(count / 2) && count % 2 == 0,
                 "dequant_nf4: invalid packed matrix layout");
     for (const auto* value : {&absmax, &nested_absmax, &quant_map, &nested_quant_map})
         TORCH_CHECK(value->defined() && value->device() == packed.device() && value->is_contiguous(),

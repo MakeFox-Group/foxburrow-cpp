@@ -1,4 +1,12 @@
 #include "foxburrow/ltx_text.hpp"
+#include "foxburrow/reduction_plan.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/block_prefetcher.hpp"
+#include "foxburrow/pinned_staging.hpp"
+#include "foxburrow/cuda_allocator.hpp"
+#include <ATen/cuda/CUDAContext.h>
+#include <deque>
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/model_source.hpp"
@@ -25,25 +33,71 @@ namespace {
 // Gemma's 10.9 GiB does not fit on 16 GiB, so they stay host-resident and are
 // streamed in for their single matmul. At ~5 GB/s that is ~0.3 s, against 2.2
 // GiB of VRAM that the DiT needs far more than we do.
-torch::Tensor linear_streamed(nn::Linear& l, const torch::Tensor& x) {
-    auto w = l->weight, b = l->bias;
-    if (w.device() == x.device())
-        return torch::nn::functional::linear(x, w.to(x.scalar_type()), b.to(x.scalar_type()));
-
-    // Uploading the head whole would need a 1.44 GiB contiguous block, which is
-    // not there once Gemma is resident. Stream it in column slices instead and
-    // accumulate: peak is one slice (~200 MiB) regardless of head size.
-    const int64_t in_f = w.size(1);
-    const int64_t chunk = 16384;
-    auto out = b.to(x.device()).to(x.scalar_type()).expand({x.size(0), x.size(1), b.size(0)})
-                   .clone();
-    for (int64_t o = 0; o < in_f; o += chunk) {
-        const int64_t n = std::min(chunk, in_f - o);
-        auto ws = w.narrow(1, o, n).contiguous().to(x.device()).to(x.scalar_type());
-        out += torch::matmul(x.narrow(2, o, n), ws.transpose(0, 1));
+torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input) {
+    const auto* metadata = MetaOperatorPlanningScope::current();
+    const auto selected = StageResourcePlanScope::current();
+    const StageResourcePlan* plan = metadata ? &metadata->plan() : selected.get();
+    TORCH_CHECK(plan, "LTX projection requires a committed resource plan");
+    const auto rows = plan->linear_output_tile;
+    const auto weight = layer->weight, bias = layer->bias;
+    if (metadata) {
+        metadata->plan().compute_operations += 2.0 * input.numel() * weight.size(0);
+        ++metadata->plan().operator_invocations;
     }
-    return out;
+    if (rows == 0) {
+        TORCH_CHECK(weight.device() == input.device(), "LTX resident projection has no resident weights");
+        return torch::nn::functional::linear(input, weight, bias);
+    }
+    auto shape = input.sizes().vec(); shape.back() = weight.size(0);
+    auto result = torch::empty(shape, input.options());
+    if (input.is_meta()) {
+        for (std::int64_t offset = 0; offset < weight.size(0); offset += rows) {
+            const auto count = std::min(rows, weight.size(0) - offset);
+            // The declared streaming ring owns these weights outside the
+            // transient trace, just as a resident module owns its parameters.
+            const auto tile = torch::nn::functional::linear(input, weight.narrow(0, offset, count), bias.narrow(0, offset, count));
+            result.narrow(-1, offset, count).copy_(tile);
+        }
+        return result;
+    }
+    TORCH_CHECK(weight.device().is_cpu() && bias.device().is_cpu() && weight.is_contiguous() && bias.is_contiguous(),
+                "LTX projection streaming requires final contiguous CPU rows");
+    struct Slice { torch::Tensor weight, bias; std::int64_t offset = 0, rows = 0; };
+    BlockPrefetcher prefetch(input.device(), input.scalar_type());
+    prefetch.configure_lookahead(0, plan->prefetch_depth);
+    std::deque<std::shared_ptr<Slice>> pending;
+    const auto count = (weight.size(0) + rows - 1) / rows;
+    const auto issue = [&](std::int64_t index) {
+        if (index >= count) return;
+        auto slice = std::make_shared<Slice>();
+        slice->offset = index * rows; slice->rows = std::min(rows, weight.size(0) - slice->offset);
+        prefetch.prefetch_via_loader("ltx-projection", [slice, weight, bias, input] {
+            slice->weight = torch::empty({slice->rows, weight.size(1)}, input.options());
+            slice->bias = torch::empty({slice->rows}, input.options());
+            const auto stream = at::cuda::getCurrentCUDAStream(input.get_device()).stream();
+            PinnedStagingRing::instance().copy_h2d(slice->weight.mutable_data_ptr(),
+                weight.narrow(0, slice->offset, slice->rows).const_data_ptr(), slice->weight.nbytes(), stream, input.get_device());
+            PinnedStagingRing::instance().copy_h2d(slice->bias.mutable_data_ptr(),
+                bias.narrow(0, slice->offset, slice->rows).const_data_ptr(), slice->bias.nbytes(), stream, input.get_device());
+        });
+        pending.push_back(std::move(slice));
+    };
+    const auto depth = std::max(1, plan->prefetch_depth);
+    for (int index = 0; index < depth; ++index) issue(index);
+    for (std::int64_t index = 0; index < count; ++index) {
+        prefetch.wait_for_next();
+        const auto slice = pending.front(); pending.pop_front();
+        issue(index + depth);
+        const auto tile = torch::nn::functional::linear(input, slice->weight, slice->bias);
+        result.narrow(-1, slice->offset, slice->rows).copy_(tile);
+        const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
+        auto& allocator = fb::FbCudaAllocator::instance();
+        allocator.recordStream(slice->weight.storage().mutable_data_ptr(), stream);
+        allocator.recordStream(slice->bias.storage().mutable_data_ptr(), stream);
+    }
+    return result;
 }
+
 }  // namespace
 
 std::shared_ptr<const PreparedLtxText> prepare_ltx_text(
@@ -137,7 +191,7 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
 
     auto cfg = Gemma3EncoderImpl::config_from(gemma_f);
-    gemma = register_module("gemma", Gemma3Encoder(cfg));
+    { MetaAllocationTracePause pause; gemma = register_module("gemma", Gemma3Encoder(cfg)); }
     gemma->load(gemma_f, device, dtype);
 
     const std::string base = "text_embedding_projection.video_aggregate_embed";
@@ -150,21 +204,32 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
                                  " inputs but the encoder produces " +
                                  std::to_string(cfg.hidden * (cfg.layers + 1)));
 
-    video_aggregate_embed = register_module("video_aggregate_embed",
-                                            nn::Linear(in_f, out_f, true));
-    video_aggregate_embed->weight.set_data(proj_f.materialize_ready(base + ".weight", dtype));
-    video_aggregate_embed->bias.set_data(proj_f.materialize_ready(base + ".bias", dtype));
-
-    const std::string abase = "text_embedding_projection.audio_aggregate_embed";
-    if (auto ae = proj_f.get(abase + ".weight"); ae && ae->shape.size() == 2) {
-        audio_aggregate_embed = nn::Linear(ae->shape[1], ae->shape[0], true);
-        audio_aggregate_embed->weight.set_data(
-            proj_f.materialize_ready(abase + ".weight", dtype));
-        audio_aggregate_embed->bias.set_data(
-            proj_f.materialize_ready(abase + ".bias", dtype));
-        spdlog::info("[ltx-text] audio projection {} -> {} loaded",
-                     ae->shape[1], ae->shape[0]);
-    }
+    const auto* metadata = MetaOperatorPlanningScope::current();
+    const auto selected = StageResourcePlanScope::current();
+    const auto* plan = metadata ? &metadata->plan() : selected.get();
+    TORCH_CHECK(plan, "LTX text load requires its selected projection representation");
+    const auto make_projection = [&](const std::string& key, nn::Linear& linear, bool registered) {
+        const auto entry = proj_f.get(key + ".weight");
+        TORCH_CHECK(entry && entry->shape.size() == 2, "missing LTX text projection: ", key);
+        { MetaAllocationTracePause pause; linear = nn::Linear(entry->shape[1], entry->shape[0], true); }
+        if (registered) register_module("video_aggregate_embed", linear);
+        const auto install = [&] {
+            for (auto* tensor : {&linear->weight, &linear->bias}) {
+                const auto source = proj_f.materialize_ready(key + (tensor == &linear->weight ? ".weight" : ".bias"), dtype);
+                if (device.is_meta()) tensor->set_data(torch::empty(source.sizes(), source.options().device(torch::kMeta)));
+                else if (plan->linear_output_tile > 0) tensor->set_data(source);
+                else {
+                    tensor->set_data(torch::empty(source.sizes(), source.options().device(device)));
+                    PinnedStagingRing::instance().copy_h2d(tensor->mutable_data_ptr(), source.const_data_ptr(), source.nbytes(),
+                        at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
+                }
+            }
+        };
+        if (device.is_meta() && plan->linear_output_tile > 0) { MetaAllocationTracePause pause; install(); }
+        else install();
+    };
+    make_projection(base, video_aggregate_embed, true);
+    make_projection("text_embedding_projection.audio_aggregate_embed", audio_aggregate_embed, false);
 
     spdlog::info("[ltx-text] projection {} -> {} loaded ({} states x {})",
                  in_f, out_f, cfg.layers + 1, cfg.hidden);
@@ -182,7 +247,7 @@ torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden,
     auto x = hidden.movedim(1, -1).to(torch::kFloat32);
 
     // RMS-normalise each state's own 3840-vector independently (dim 2 is H).
-    auto r = torch::rsqrt(x.pow(2).mean(2, /*keepdim=*/true) + 1e-6);
+    auto r = torch::rsqrt(reduce_tensor(x.pow(2).contiguous(), 2, Fp32Reduction::Mean, true) + 1e-6);
     x = (x * r).flatten(2);                       // [B, T, H*states]
 
     // Zero the PADDING positions. Left padding means the pad block is the
@@ -219,7 +284,7 @@ torch::Tensor LtxTextEncoderImpl::encode_audio(const torch::Tensor& hidden,
     TORCH_CHECK(audio_aggregate_embed, "ltx-text: no audio_aggregate_embed loaded");
     TORCH_CHECK(hidden.defined(), "ltx-text: encode_audio needs encode()'s hidden stack");
     auto x = hidden.movedim(1, -1).to(torch::kFloat32);
-    auto r = torch::rsqrt(x.pow(2).mean(2, true) + 1e-6);
+    auto r = torch::rsqrt(reduce_tensor(x.pow(2).contiguous(), 2, Fp32Reduction::Mean, true) + 1e-6);
     x = (x * r).flatten(2);
     const double sc = std::sqrt(2048.0 / static_cast<double>(hidden.size(3)));
     return linear_streamed(audio_aggregate_embed, (x * sc).to(dtype));

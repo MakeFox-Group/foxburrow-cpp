@@ -34,6 +34,7 @@
 
 #include "foxburrow/module_load.hpp"
 #include "foxburrow/sdxl_components.hpp"
+#include "foxburrow/prepared_sdxl_model.hpp"
 
 namespace foxburrow {
 
@@ -812,48 +813,15 @@ SDXLUNet& SDXLPipeline::get_unet() {
         (void)card().unload_model(torn_tok);   // row of the torn copy dropped last pass
         torn_tok = kNoTenant;
     }
-    // GPU-RESIDENT bake: if the stack pending for this request differs from what is currently merged into
-    // the resident unet_ (a different LoRA set, or clean vs baked), the resident weights are dirty for this
-    // job — drop them so the block below reloads the CLEAN UNet and re-bakes. A matching sig reuses the
-    // resident baked UNet with NO reload and NO re-bake (the whole point of keeping it resident + tracked).
-    // A stack change no longer means "reload clean + rebake". Each whole stack is
-    // its own keyed master, so switching back to a stack that is still resident is
-    // a hit: no ~5 GiB H2D, no ~2.1 s bake. Just drop THIS manager's handle so the
-    // lookup below resolves the variant the request actually wants.
-    if (unet_loaded_ && pending_bake_sig_ != unet_baked_sig_) {
-        spdlog::info("[{}] UNet stack changed ('{}' -> '{}') — switching variant",
-                     device_.str(), unet_baked_sig_, pending_bake_sig_);
-        release_unet_handle();
-    }
-    // Did THIS call actually WRITE? The old test — the per-pipeline
-    // unet_loaded_ flag — answered a different question: "was THIS MANAGER's
-    // handle cold", which release_unet_handle makes true every variant switch
-    // and release_clip_handles' siblings make true every job, while the
-    // SHARED copy stays warm. A manager-cold/copy-warm reacquire then
-    // published a fence for writes that never happened. copy_on's fresh bit
-    // is the truth; see the writer-fence block comment below.
     bool unet_fresh = false;
     if (!unet_loaded_) {
-        std::string lbl = label_;
-        double evp = 1.0;
-        if (!pending_bake_sig_.empty()) {
-            lbl = baked_label(label_, pending_bake_sig_);
-            evp = baked_evict_priority_;   // <1.0 → baked variants evict first
-        }
-        if (!sdxl_ckpt_)
-            throw std::runtime_error("SDXLPipeline::get_unet: no SDXLCheckpoint bound");
-        if (pending_bake_sig_.empty() && !sdxl_ckpt_->resolved_lora_sig.empty()) {
-            lbl = baked_label(label_, sdxl_ckpt_->resolved_lora_sig);
-            evp = baked_evict_priority_;
-        }
-        // One master per (base weights, WHOLE stack). The clean UNet and every
-        // distinct stack coexist and evict independently, so returning to a stack
-        // that is still resident costs nothing.
-        const ContentKey key = unet_content_key(sdxl_ckpt_->unet_payload,
-                                                pending_bake_sig_, inference_dtype_, lbl);
-        auto model = unet_store().get_or_produce(key, lbl, inference_dtype_, evp,
-                                                 sdxl_ckpt_, pending_bake_stack_,
-                                                 pending_bake_sig_);
+        if (!prepared_unet_ || !prepared_unet_->unet_representation)
+            throw std::logic_error("UNet load preceded CPU representation preparation");
+        const std::string lbl = prepared_unet_->baked
+            ? baked_label(label_, prepared_unet_->stack_sig) : label_;
+        const double evp = prepared_unet_->baked ? baked_evict_priority_ : 1.0;
+        auto model = unet_store().get_or_produce(prepared_unet_->unet_key, lbl,
+            inference_dtype_, evp, prepared_unet_->unet_representation, prepared_unet_->unet_tuning);
         Gpu& card       = Gpus::instance().card(device_.index());
         // ONE owning snapshot, then read all four fields out of it. This used to
         // be four separate lookups (module_on / device_token_on / mutation_mu_on /
@@ -918,7 +886,6 @@ SDXLUNet& SDXLPipeline::get_unet() {
         // it. See SDXLPipeline::lock_unet_for_lora.
         unet_mu_        = copy.mutation_mu_ptr();
         unet_sig_       = copy.applied_lora_sig_ptr();
-        unet_baked_sig_ = pending_bake_sig_;
         unet_loaded_    = true;
     }
     // THE WRITER FENCE — THE fp8 MULTILANE NaN — IS NOW RECORDED AT THE TAIL
@@ -1393,7 +1360,6 @@ void SDXLPipeline::unload_unet() {
     release_unet_handle();
     const auto tok = tok_unet_;
     tok_unet_       = kNoTenant;
-    unet_baked_sig_.clear();
     if (tok) card().unload_model(tok);
 }
 void SDXLPipeline::unload_vae() {
@@ -1446,30 +1412,6 @@ std::size_t sdxl_component_bytes_on_device(
 std::size_t SDXLPipeline::real_size_for(ComponentKind k) {
     auto& cached = real_sizes_[static_cast<int>(k)];
 
-    // THE UNet IS ASKED EVERY TIME, AND IS NOT SERVED FROM `cached`.
-    //
-    // The clean checkpoint bag is bf16 and stays bf16 forever; the bag that
-    // actually transfers, once this checkpoint has been promoted for this
-    // card, is the pooled fp8 master. Memoising the first answer pinned the
-    // reservation at the bf16 figure for the life of the pipeline — measured
-    // on the glucose 5070 as `keep={UNet} ... [+unloaded-keep=4897]` for a
-    // UNet that is 3204.9 MiB, so every load reserved 1693 MiB it did not
-    // need and evicted the VAE and both CLIPs to find it. Those evictions are
-    // why they reloaded.
-    //
-    // The lookup is a pool hash lookup, not a file read, and it must stay
-    // per-call: the fp8 master does not exist until the first promotion, so
-    // an answer cached before that point is the wrong one for every job after.
-    if (k == ComponentKind::UNet && sdxl_ckpt_ && device_.is_cuda() && pending_bake_sig_.empty()) {
-        const ContentKey clean = unet_content_key(
-            sdxl_ckpt_->unet_payload, /*bake_sig=*/std::string(),
-            inference_dtype_, label_);
-        if (const std::size_t fp8 = unet_fp8_master_bytes(clean, device_);
-            fp8 > 0) {
-            return fp8;
-        }
-    }
-
     const auto target_dtype = k == ComponentKind::VAE
         ? global_vae_cache().effective_dtype(static_cast<bool>(vae_override_), vae_dtype_override_)
         : inference_dtype_;
@@ -1502,311 +1444,18 @@ std::size_t SDXLPipeline::real_size_for(ComponentKind k) {
 }
 
 TenancyPins SDXLPipeline::ensure_vram_for_stage(
-    std::size_t activation_bytes, const std::set<ComponentKind>& keep,
-    std::size_t out_pixels)
-{
+    std::size_t, const std::set<ComponentKind>& keep, std::size_t) {
     if (!device_.is_cuda()) return {};
-
-    // Re-sync a STALE tok_vae_ before anything below reads it. Unlike CLIP/UNet, this
-    // SDXLPipeline holds NO strong ref to its VAE — get_vae() returns by value and the
-    // global VAECache owns the module, shared N:1 across managers. So the cache's LRU can
-    // evict this CM's VAE between stages while tok_vae_ still names the erased entry. Every
-    // consumer below then reads that ghost as "resident": bytes_if_unloaded adds 0 reload
-    // bytes, so the next decode/encode reserves NO room for the reload that get_vae() is
-    // about to perform, and the ledger admits against space that isn't there — precisely the
-    // OOM the deterministic ledger exists to prevent, left to the reactive backstop to catch.
-    // (CLIP/UNet are immune: strong members keep use_count>1, and UNet additionally self-nulls
-    // via its eviction hook.) Tokens are monotonic and never recycled, so a missing entry means
-    // definitively gone. One re-sync here heals every downstream consumer consistently, and
-    // mirrors the lazy validation bytes_of() already does against its snapshot.
-    if (tok_vae_ != kNoTenant && !card().model_resident(tok_vae_)) {
-        tok_vae_ = kNoTenant;
-    }
-
-    const auto selected = StageResourcePlanScope::current();
-    if (!selected || !selected->complete)
-        throw std::logic_error("SDXL component access requires a committed stage plan");
-    (void)activation_bytes;
-    (void)out_pixels;
-    const bool unet_variant_changing = (pending_bake_sig_ != unet_baked_sig_);
-
-    // Two-tier active sets for the registry's eviction:
-    //   hard_active = LOADED keep components — never evict.
-    //   soft_active = OTHER LOADED same-model components — evict only after
-    //                 all stale (other-model) entries are exhausted.
-    // Other models' components are neither set → evicted first.
-    std::unordered_set<TenantId> hard_active;
-    std::unordered_set<TenantId> soft_active;
-    auto add_hard = [&](ComponentKind k, TenantId t) {
-        if (keep.count(k) && t != kNoTenant) hard_active.insert(t);
-    };
-    auto add_soft = [&](ComponentKind k, TenantId t) {
-        if (!keep.count(k) && t != kNoTenant) soft_active.insert(t);
-    };
-    add_hard(ComponentKind::CLIP_L, tok_clip_l_);
-    add_hard(ComponentKind::CLIP_G, tok_clip_g_);
-    add_hard(ComponentKind::UNet,   tok_unet_);
-    add_hard(ComponentKind::VAE,    tok_vae_);
-
-    // PIN BY NAME when the token is blind OR STALE. A freshly created pipeline
-    // has tok_unet_ == kNoTenant even when THIS checkpoint's UNet is already
-    // resident from an earlier job — and an unpinned resident UNet is legal
-    // prey for a concurrent same-layout load. Measured on the first dense
-    // prod-mix soak: novaFurry's denoise placed at .094, its resident UNet
-    // REFILLED with bananaSplitz's at .132, output a uniform black 1536x2048
-    // at HTTP 200 — the museum's black-render class, and the refill detector
-    // was rightly silent because no pin ever landed. Resolve the row by the
-    // tenant name this stage will actually reuse and pin THAT.
-    //
-    // STALE is the common warm case, and it used to be excluded. The handle is
-    // dropped after every denoise (release_unet_handle keeps only the token),
-    // so on the next job tok_unet_ names last job's row. If that row was
-    // evicted in the gap and the same variant re-materialised under a NEW token
-    // (a sibling lane loading the same checkpoint), the by-name row is exactly
-    // the copy get_unet() is about to hand back -- and it sat unpinned between
-    // this call and that acquisition. Pinning it here is what the stage pin is
-    // for; the displaced guard below then sees holds(by_name) and stays quiet.
-    // Fleet-measured before this: every "DISPLACED between load and pin" line
-    // (1,700+/day on sucrose) carried `load_pin held 0` -- i.e. the handle was
-    // already released and the "displacement" was this stale-token case.
-    //
-    // THE VARIANT'S OWN NAME. A baked UNet registers under
-    // baked_label(label_, sig), not label_ (see get_unet / UnetModel::
-    // alloc_owner_name), so resolving with the bare label found the CLEAN row
-    // for a LoRA job -- a row this stage was never going to use -- and the
-    // guard's verdict then depended on whether that unrelated copy happened to
-    // be resident. Resolve with the label the stage will actually run under.
-    // A variant change is no longer a reason to skip: with the right label the
-    // by-name row IS the target variant, and pinning it cannot block the swap
-    // (each stack is its own master; nothing is refilled in place).
-    const std::string host_bake_sig = sdxl_ckpt_ ? sdxl_ckpt_->resolved_lora_sig : std::string{};
-    const std::string unet_stage_label = baked_label(label_,
-        pending_bake_sig_.empty() ? host_bake_sig : pending_bake_sig_);
-    TenantId unet_by_name = kNoTenant;
-    if (keep.count(ComponentKind::UNet) != 0) {
-        auto& res = residency_of(device_.index());
-        unet_by_name = res.token_for_tenant(component_tenant(unet_stage_label, "unet"));
-        // A CLEAN fp8 UNet's row carries the fp8 master's label, not the
-        // bare component name (round-6 audit — see unet_fp8_tenant): without
-        // this second lookup the by-name pin was inert for every clean fp8
-        // UNet on the fleet, the warm copy went through make_room unpinned
-        // and displaced() logged a false DISPLACED every time.
-        if (unet_by_name == kNoTenant && pending_bake_sig_.empty())
-            unet_by_name = res.token_for_tenant(unet_fp8_tenant(unet_stage_label));
-        if (unet_by_name != kNoTenant && unet_by_name != tok_unet_)
-            hard_active.insert(unet_by_name);
-    }
-    // Same for the encoders and the VAE. Their handles are released the same
-    // way (release_clip_handles keeps tokens; the VAE re-fetches every call),
-    // their by-name row is the copy the getter will return, and their guard
-    // branch below is non-fatal -- so this only turns a logged re-acquire into
-    // a silent hit. Resolved by the same tenant naming each getter registers.
-    // Host-baked encoders use the exact stack label. VAE bytes are unchanged
-    // by the bake and retain their own cache identity and bare display label.
-    const std::string comp_label = baked_label(label_, host_bake_sig);
-    // The VAE is NOT baked: get_vae() registers it under the bare label_.
-    auto pin_by_name = [&](ComponentKind k, TenantId tok, const char* subkind) -> TenantId {
-        if (keep.count(k) == 0) return kNoTenant;
-        const std::string& lbl = (k == ComponentKind::VAE) ? label_ : comp_label;
-        const TenantId by_name = residency_of(device_.index())
-            .token_for_tenant(component_tenant(lbl, subkind));
-        if (by_name != kNoTenant && by_name != tok) hard_active.insert(by_name);
-        return by_name;
-    };
-    const TenantId clip_l_by_name = pin_by_name(ComponentKind::CLIP_L, tok_clip_l_, "clip_l");
-    const TenantId clip_g_by_name = pin_by_name(ComponentKind::CLIP_G, tok_clip_g_, "clip_g");
-    const TenantId vae_by_name    = pin_by_name(ComponentKind::VAE,    tok_vae_,    "vae");
-    add_soft(ComponentKind::CLIP_L, tok_clip_l_);
-    add_soft(ComponentKind::CLIP_G, tok_clip_g_);
-    add_soft(ComponentKind::UNet,   tok_unet_);
-    add_soft(ComponentKind::VAE,    tok_vae_);
-
-    std::string keep_summary;
-    auto kn = [&](ComponentKind k, const char* name) {
-        if (keep.count(k)) {
-            if (!keep_summary.empty()) keep_summary += ",";
-            keep_summary += name;
-        }
-    };
-    kn(ComponentKind::CLIP_L, "CLIP_L");
-    kn(ComponentKind::CLIP_G, "CLIP_G");
-    kn(ComponentKind::UNet,   "UNet");
-    kn(ComponentKind::VAE,    "VAE");
-    if (keep_summary.empty()) keep_summary = "<none>";
-
-    spdlog::debug("[{}] stage components model='{}' keep={{{}}} durable={} workspace={}",
-        device_.str(), label_, keep_summary, selected->durable_bytes(), selected->workspace_bytes());
-
-    // audit HIGH #2: pin the in-use components (the keep set + the at-output LoRA)
-    // BEFORE admission so a concurrent stage / OOM-recovery cannot evict them — and
-    // fire the unload hook's clear_loras(*unet_) — while this stage is mid-forward.
-    // The pins are released by the returned reservation's RAII (TenancyPins::
-    // release -> pin(false)) when the stage finishes; on a non-admit, immediately.
-    // (UNet/LoRA tokens start unpinned + one task per GPU, so the boolean pin is balanced.)
-    std::vector<TenantId> stage_pins;
-    for (auto t : hard_active) stage_pins.push_back(t);
-    {
-        // Snapshot under life_->m: forget_lora_victim_'s restore writes it
-        // there, and an unlocked read could see the pre-restore kNoTenant
-        // and leave the at-output row unpinned for the whole stage.
-        std::lock_guard<std::mutex> lk(life_->m);
-        if (tok_lora_ != kNoTenant) stage_pins.push_back(tok_lora_);
-    }
-
-    // Acquire lifetime protection before any eviction or allocator call.
-    // Components outside this stage remain eligible for cost-based eviction.
-    (void)soft_active;
-    auto stage_guard = card().pin(stage_pins);
-
-    // THE COLD-LOAD TWIN of the pin-by-name fix (run121 black render,
-    // 2026-08-10 14:49:47): a freshly-loaded UNet's slot was REFILLED by a
-    // concurrent same-layout load 22 ms after this job's placement — in the
-    // window between load-complete and THIS pin. The retired token's pin
-    // does not land, no snapshot exists (the documented hole), and the
-    // sample ran against another model's mid-overwrite bytes: x_final NaN,
-    // black 2048² at HTTP 200. If this stage declared UNet, BELIEVED it was
-    // loaded (a remembered token), and neither that token's pin nor the
-    // by-name row's landed, the weights are gone — fail honestly and let the
-    // retry reload. Cold loads (no remembered token, nothing by name) pass
-    // through untouched: the stage loads as always.
-    // The same run121 incident refilled the CLIP_G slot too: a displaced
-    // text encoder samples WRONG CONDITIONING and ships a valid-looking
-    // wrong image — no NaN, no tripwire, pure silent substitution. Same
-    // guard, same rule, all keep-declared components with remembered
-    // tokens: believed-loaded + pin didn't land + by-name row unpinnable
-    // ⇒ the weights are someone else's now ⇒ fail honestly, reload on
-    // retry. (VAE deliberately included: a displaced VAE decodes to a
-    // wrong-but-plausible image the tripwire cannot see either.)
-    const auto displaced = [&](ComponentKind k, TenantId& tok,
-                               TenantId by_name, const char* kname,
-                               bool fatal) {
-        if (keep.count(k) == 0 || tok == kNoTenant) return;
-        if (k == ComponentKind::UNet && unet_variant_changing) return;
-        if (stage_guard.holds(tok)) return;
-        // `by_name` was resolved and PINNED above (hard_active) under the name
-        // this stage will actually run -- so a landed pin here means the live
-        // row is ours for the stage and the getter will hand back that copy.
-        if (by_name != kNoTenant && stage_guard.holds(by_name)) return;
-        // CAN ANYTHING ALIAS? Only a HELD module handle can sample stale
-        // bytes. The UNet handle is dropped after every denoise
-        // (release_unet_handle: unet_ nulled, unet_loaded_ false, token
-        // kept as a hint), so at the next job's ensure there is no module,
-        // no load pin, and get_unet() is about to take its pinned cold path
-        // (copy_on -> pin-or-retry) regardless of what we decide here. In
-        // that state a "displacement" is a stale hint, nothing more.
-        const bool handle_held = (k == ComponentKind::UNet) ? unet_loaded_ : false;
-        const bool will_throw  = fatal && by_name != kNoTenant && handle_held;
-        spdlog::log(will_throw ? spdlog::level::err : spdlog::level::warn,
-                    "[{}] ensure_vram: {} '{}' DISPLACED between load and "
-                    "pin (token {} retired, by-name row {}, load_pin held "
-                    "{}, handle {}) — {}",
-                    device_.str(), kname, label_, tok,
-                    by_name == kNoTenant ? "gone" : "unpinnable",
-                    k == ComponentKind::UNet ? load_pin_unet_.count()
-                                             : std::size_t{0},
-                    handle_held ? "held" : "released",
-                    will_throw
-                        ? "failing the stage honestly instead of running "
-                          "on foreign bytes"
-                        : "clearing the stale handle so the stage reloads "
-                          "cold instead of aliasing");
-        tok = kNoTenant;   // the token names nothing we own any more
-        if (fatal) {
-            if (!will_throw) {
-                // Row GONE, or row live but NO HANDLE HELD. Either way there
-                // is nothing that could alias the slot: drop whatever handle
-                // state remains (a no-op when already released) so get_unet()
-                // re-acquires -- a cache hit while the master is resident, a
-                // cold load otherwise -- under its own landed pin. This is
-                // the same recovery the "gone" branch has always taken; the
-                // "unpinnable" split used to throw here, and every such throw
-                // measured in production carried `load_pin held 0`, i.e. this
-                // exact released-handle state -- a re-queue that bought no
-                // safety.
-                release_unet_handle();
-                return;
-            }
-            // Row EXISTS under the name, would not pin, AND this pipeline
-            // still holds a module handle from a load in this job -- the
-            // run121 shape, where the held module aliases a slot another load
-            // just refilled. Failing honestly stays the only safe answer.
-            throw std::runtime_error(
-                std::string(kname) +
-                " weights displaced during admission (slot refilled by a "
-                "concurrent load) — retriable, reload on retry");
-        }
-        // NON-FATAL (CLIP/VAE): clearing the token above is NOT enough. The
-        // module HANDLE (clip_l_/clip_g_) and its clip_*_loaded_ flag survive,
-        // so the next get_clip_*() sees loaded==true, SKIPS the reload this
-        // warning promises, and returns the stale module still pointing at the
-        // refilled slot — the encoder then emits a NaN context that flows to
-        // the denoise as a NaN latent (run226, 2026-08-11). Drop the handle so
-        // the reacquire is real: a cache hit while the shared master is still
-        // resident, a cold load otherwise. (VAE re-fetches from its cache every
-        // call, so token-clear alone suffices there.)
-        if (k == ComponentKind::CLIP_L || k == ComponentKind::CLIP_G)
-            release_clip_handles();
-    };
-    // UNet: throw — the denoise holds a module handle aliasing the refilled
-    // slot and would sample foreign bytes (run121, validated fix). CLIP/VAE:
-    // clear-and-warn — a remembered token that pinned nothing may also be a
-    // LEGITIMATE eviction (VAE dropped between denoise and decode is normal),
-    // where the stage's own reload path is the correct continuation; clearing
-    // the stale token forces that path instead of a false-positive failure.
-    displaced(ComponentKind::UNet,   tok_unet_,   unet_by_name,   "UNet",   true);
-    displaced(ComponentKind::CLIP_L, tok_clip_l_, clip_l_by_name, "CLIP_L", false);
-    displaced(ComponentKind::CLIP_G, tok_clip_g_, clip_g_by_name, "CLIP_G", false);
-    displaced(ComponentKind::VAE,    tok_vae_,    vae_by_name,    "VAE",    false);
-    // Pin handoff complete PER KIND: a stage's pin covers only its keep set,
-    // so only the load holds whose component this stage declared retire here
-    // — dropping the UNet's hold at the text encode would reopen the exact
-    // window the handoff closes, until the denoise. Releasing while the
-    // stage guard holds the same token is a refcount decrement, not an unpin.
-    if (keep.count(ComponentKind::UNet))   load_pin_unet_   = TenancyPins{};
-    if (keep.count(ComponentKind::CLIP_L)) load_pin_clip_l_ = TenancyPins{};
-    if (keep.count(ComponentKind::CLIP_G)) load_pin_clip_g_ = TenancyPins{};
-    if (keep.count(ComponentKind::VAE))    load_pin_vae_    = TenancyPins{};
-    return stage_guard;
+    const auto plan = StageResourcePlanScope::current();
+    if (!plan || !plan->complete)
+        throw std::logic_error("SDXL execution has no committed resource plan");
+    std::vector<TenantId> tokens;
+    if (keep.count(ComponentKind::UNet) && tok_unet_) tokens.push_back(tok_unet_);
+    if (keep.count(ComponentKind::CLIP_L) && tok_clip_l_) tokens.push_back(tok_clip_l_);
+    if (keep.count(ComponentKind::CLIP_G) && tok_clip_g_) tokens.push_back(tok_clip_g_);
+    if (keep.count(ComponentKind::VAE) && tok_vae_) tokens.push_back(tok_vae_);
+    return card().pin(tokens);
 }
-
-std::size_t SDXLPipeline::available_for_activations(
-    const std::set<ComponentKind>& keep)
-{
-    if (!device_.is_cuda()) return SIZE_MAX;
-
-    // Largest activation budget achievable if we evicted everything NOT in
-    // `keep`. Deterministic from the ledger budget (= total − CUDA ctx −
-    // safety margin), no cudaMemGetInfo poll: budget − cuDNN workspace −
-    // bytes_of(keep). bytes_of(keep) is the registry-measured size if loaded,
-    // else the header-derived real_size_for.
-    const std::size_t budget = card().arena_total_vram();
-    if (budget == 0) return SIZE_MAX;   // ledger unconfigured → treat as unlimited
-
-    std::size_t keep_bytes = 0;
-    // Snapshot the registry ONCE: bytes_of is invoked up to 4× below and each
-    // snapshot() takes a lock and deep-copies + scores every entry. We only read
-    // `bytes` (constant across these calls within one ensure), so a single
-    // snapshot is byte-identical to four.
-    const auto reg_snap = card().residency_snapshot();
-    auto bytes_of = [&](ComponentKind k, TenantId t) -> std::size_t {
-        if (t != kNoTenant) {
-            // Loaded — its measured bytes are in the registry entry.
-            for (const auto& e : reg_snap) {
-                if (e.token == t) return e.bytes;
-            }
-        }
-        return real_size_for(k);
-    };
-    if (keep.count(ComponentKind::CLIP_L)) keep_bytes += bytes_of(ComponentKind::CLIP_L, tok_clip_l_);
-    if (keep.count(ComponentKind::CLIP_G)) keep_bytes += bytes_of(ComponentKind::CLIP_G, tok_clip_g_);
-    if (keep.count(ComponentKind::UNet))   keep_bytes += bytes_of(ComponentKind::UNet,   tok_unet_);
-    if (keep.count(ComponentKind::VAE))    keep_bytes += bytes_of(ComponentKind::VAE,    tok_vae_);
-
-    const std::size_t reserved = cudnn_workspace_bytes_ + keep_bytes;
-    if (budget <= reserved) return 0;
-    return budget - reserved;
-}
-
 
 // SDXLPipeline's destructor. The dissolved class's ~SdxlComponentOwner did real
 // work -- it closes the cross-thread eviction-hook use-after-free -- so the

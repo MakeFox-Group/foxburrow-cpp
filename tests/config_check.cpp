@@ -55,7 +55,6 @@ int main(int argc, char** argv) {
         for (const std::string value : {"tru", "2", "falsey", "", "yes no"}) {
             fixture.rejects("[sdxl]\nfp8=" + value, "[sdxl] fp8", value);
             fixture.rejects("[scheduler]\nuse_predicted_free_ms=" + value, "[scheduler] use_predicted_free_ms", value);
-            fixture.rejects("[GPU-fixture]\nltx_tiled_decode=" + value, "[GPU-fixture] ltx_tiled_decode", value);
         }
         for (const std::string value : {"32garbage", "32.5", "0x10", "", "2147483648", "-2147483649"}) {
             fixture.rejects("[server]\nport=" + value, "[server] port", value);

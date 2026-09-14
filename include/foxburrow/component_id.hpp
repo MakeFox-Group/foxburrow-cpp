@@ -35,7 +35,8 @@ namespace foxburrow {
 struct Digest128 {
     std::uint64_t hi = 0;
     std::uint64_t lo = 0;
-    friend bool operator==(const Digest128&, const Digest128&) = default;
+    friend bool operator==(const Digest128& a, const Digest128& b) { return a.hi == b.hi && a.lo == b.lo; }
+    friend bool operator!=(const Digest128& a, const Digest128& b) { return !(a == b); }
     [[nodiscard]] bool is_zero() const noexcept { return hi == 0 && lo == 0; }
     [[nodiscard]] std::string hex() const;
 };
@@ -43,21 +44,24 @@ struct Digest128 {
 // Affinity key: human/stable logical name (e.g. "sdxl:unet:novaFurryXL_V160").
 struct LogicalId {
     std::string value;
-    friend bool operator==(const LogicalId&, const LogicalId&) = default;
+    friend bool operator==(const LogicalId& a, const LogicalId& b) { return a.value == b.value; }
+    friend bool operator!=(const LogicalId& a, const LogicalId& b) { return !(a == b); }
     [[nodiscard]] bool empty() const noexcept { return value.empty(); }
 };
 
 // Residency identity (SHA-256 over the complete component payload).
 struct ComponentPayloadHash {
     Digest128 digest;
-    friend bool operator==(const ComponentPayloadHash&, const ComponentPayloadHash&) = default;
+    friend bool operator==(const ComponentPayloadHash& a, const ComponentPayloadHash& b) { return a.digest == b.digest; }
+    friend bool operator!=(const ComponentPayloadHash& a, const ComponentPayloadHash& b) { return !(a == b); }
     [[nodiscard]] bool valid() const noexcept { return !digest.is_zero(); }
 };
 
 // Once-token referent (sha256 over latent ∥ stage_group, low 128 bits).
 struct ResultContentKey {
     Digest128 digest;
-    friend bool operator==(const ResultContentKey&, const ResultContentKey&) = default;
+    friend bool operator==(const ResultContentKey& a, const ResultContentKey& b) { return a.digest == b.digest; }
+    friend bool operator!=(const ResultContentKey& a, const ResultContentKey& b) { return !(a == b); }
     [[nodiscard]] bool valid() const noexcept { return !digest.is_zero(); }
 };
 

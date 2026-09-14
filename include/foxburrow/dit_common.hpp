@@ -14,7 +14,7 @@ namespace foxburrow {
 //   freqs = exp(-log(max_period) * arange(half) / half)        , half = dim/2
 //   emb   = cat[ cos(t_scaled ⊗ freqs), sin(t_scaled ⊗ freqs) ]
 //
-// cos FIRST — the OpenAI guided-diffusion / ComfyUI convention every checkpoint in
+// cos FIRST — the conditioning convention every checkpoint in
 // this tree was trained against. Do NOT reorder: it silently changes every model's
 // conditioning.
 //
@@ -27,18 +27,12 @@ namespace foxburrow {
 // 1000.0 (their models are trained on a [0,1000] range); SDXL and Cosmos/Anima leave
 // it at 1.0, where the multiply is skipped entirely.
 //
-// `cache`: the frequency table depends only on (half, max_period, device) — it is
-// invariant across denoise steps and shapes, yet was rebuilt (arange + exp) on every
-// call in three of the four backbones this replaces. It is memoised per key; the
-// cached tensor is only ever read (the multiply is out-of-place), so sharing is safe.
-// time_factor is correctly absent from the key since it scales t, not the freqs.
-//
-// An odd `dim` is zero-padded to `dim` (the OpenAI convention) rather than throwing.
+// Frequency storage belongs to each invocation and its stage resource plan.
+// An odd dimension is zero-padded to the requested width.
 torch::Tensor sinusoidal_timestep_embedding(const torch::Tensor& t,
                                             int dim,
                                             double max_period = 10000.0,
-                                            double time_factor = 1.0,
-                                            bool cache = true);
+                                            double time_factor = 1.0);
 
 // Affine-free LayerNorm (elementwise_affine=false) over the last dim, eps 1e-6.
 //

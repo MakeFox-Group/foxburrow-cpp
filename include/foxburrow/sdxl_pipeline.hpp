@@ -314,7 +314,7 @@ public:
     // Bytes available for activations IF only the components in `keep` were
     // resident on this device. Used by the pipeline to decide whether a
     // "keep UNet through VAE" strategy is feasible.
-    std::size_t available_for_activations(const std::set<ComponentKind>& keep);
+
 
     // Real bytes a component would occupy on this GPU under the bound
     // checkpoint. Cached per checkpoint; uses safetensors index.
@@ -388,17 +388,7 @@ public:
     // resident device UNet the next time get_unet (re)loads it — so the bake happens on the denoise card
     // with no host round-trip. Empty stack/sig = clean UNet (no bake). If the new sig differs from what is
     // currently merged into the resident unet_, get_unet reloads the clean UNet and re-bakes.
-    void set_pending_bake(
-        std::vector<std::pair<std::shared_ptr<const Weights>, float>> stack,
-        std::string sig) {
-        pending_bake_stack_ = std::move(stack);
-        pending_bake_sig_   = std::move(sig);
-    }
 
-    // True when a GPU-resident UNet bake is in effect for this request (the LoRA stack is merged W+=Δ into
-    // the resident unet_ by get_unet). The pipeline uses this to SKIP the at-output UNet LoRA apply — the
-    // deltas are already in the weights, so applying them again at-output would double them.
-    bool has_pending_bake() const { return !pending_bake_sig_.empty(); }
 
 private:
     // register_load is DELETED — see the note in component_manager.cpp. It was
@@ -436,9 +426,7 @@ private:
     // in get_unet, on the denoise card. The CM binds the CLEAN checkpoint and records here what stack is
     // pending (to bake on the next unet load) and what is currently merged into the resident unet_, so a
     // repeat same-stack request REUSES the resident baked UNet and a different stack reloads clean + rebakes.
-    std::vector<std::pair<std::shared_ptr<const Weights>, float>> pending_bake_stack_;
-    std::string pending_bake_sig_;   // sig to bake into unet_ on next (re)load ("" = clean, no bake)
-    std::string unet_baked_sig_;     // sig currently merged into the resident unet_ ("" = clean)
+    std::shared_ptr<const struct PreparedSdxlWeights> prepared_unet_;
 
     // Module holders. Null when unloaded; populated by get_*(). VAE no
     // longer lives here — it's served by the global VAECache (whether

@@ -258,7 +258,8 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
             // this is safe to leave registered.
             auto g2 = src_cpu(src, base + ".weight_scale_2").to(torch::kFloat32).contiguous();
 
-            lin->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2));
+            lin->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2),
+                f.materialize(base + ".weight_scale_2").to(torch::kFloat32).item<float>());
             lin->weight.set_data(at::empty({0}, lin->weight.options()));   // see the int8 arm above
         }
     }
@@ -470,7 +471,8 @@ void stream_unload_qwen_layer(torch::nn::Module& layer) {
             drop_buffer(lin->weight_scale_plain);
             drop_buffer(lin->weight_int8);
             drop_buffer(lin->weight_int8_scale);
-            lin->loras.clear();
+            // Prepared adapters are immutable component storage and are reused
+            // by every prompt forward, independently of streamed base weights.
         }
     }
 }

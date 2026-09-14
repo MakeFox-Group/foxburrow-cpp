@@ -1,3 +1,4 @@
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/minimax_h3_audio_vae.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
@@ -32,9 +33,9 @@ H3Conv1dImpl::H3Conv1dImpl(int64_t in_ch, int64_t out_ch, int64_t kernel,
 void H3Conv1dImpl::reset() {
     // ConvTranspose1d stores [in, out, k]; Conv1d stores [out, in, k].
     weight = register_parameter("weight", transposed_
-        ? torch::empty({in_ch_, out_ch_, kernel_})
-        : torch::empty({out_ch_, in_ch_, kernel_}));
-    bias = with_bias_ ? register_parameter("bias", torch::empty({out_ch_}))
+        ? nn::construction_empty({in_ch_, out_ch_, kernel_})
+        : nn::construction_empty({out_ch_, in_ch_, kernel_}));
+    bias = with_bias_ ? register_parameter("bias", nn::construction_empty({out_ch_}))
                       : register_parameter("bias", {}, /*requires_grad=*/false);
 }
 
@@ -51,8 +52,8 @@ H3SnakeBetaImpl::H3SnakeBetaImpl(int64_t channels) : channels_(channels) {
 }
 
 void H3SnakeBetaImpl::reset() {
-    alpha = register_parameter("alpha", torch::empty({channels_}));
-    beta  = register_parameter("beta",  torch::empty({channels_}));
+    alpha = register_parameter("alpha", nn::construction_empty({channels_}));
+    beta  = register_parameter("beta",  nn::construction_empty({channels_}));
 }
 
 torch::Tensor H3SnakeBetaImpl::forward(const torch::Tensor& x) {
@@ -73,8 +74,8 @@ H3Activation1dImpl::H3Activation1dImpl(int64_t channels, int64_t kernel_size,
 
 void H3Activation1dImpl::reset() {
     act = register_module("act", H3SnakeBeta(channels_));
-    up_filter   = register_buffer("up_filter",   torch::empty({1, 1, kernel_}));
-    down_filter = register_buffer("down_filter", torch::empty({1, 1, kernel_}));
+    up_filter   = register_buffer("up_filter",   nn::construction_empty({1, 1, kernel_}));
+    down_filter = register_buffer("down_filter", nn::construction_empty({1, 1, kernel_}));
 }
 
 torch::Tensor H3Activation1dImpl::forward(const torch::Tensor& x_in) {
@@ -193,8 +194,8 @@ void MinimaxH3AudioVAEImpl::reset() {
     dec_in_proj = register_module("dec_in_proj",
         H3Conv1d(cfg_.latent_ch, cfg_.latent_dim, 1));
     decoder = register_module("decoder", H3BigVGAN(cfg_));
-    latents_mean = register_buffer("latents_mean", torch::zeros({cfg_.latent_ch}));
-    latents_std  = register_buffer("latents_std",  torch::ones({cfg_.latent_ch}));
+    latents_mean = register_buffer("latents_mean", torch::zeros({cfg_.latent_ch}, nn::construction_options()));
+    latents_std  = register_buffer("latents_std",  torch::ones({cfg_.latent_ch}, nn::construction_options()));
 }
 
 MinimaxH3AudioVaeConfig MinimaxH3AudioVAEImpl::config_from_file(const WeightSource& f) {
@@ -226,7 +227,7 @@ void MinimaxH3AudioVAEImpl::load(const WeightSource& f, torch::Device device,
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; return; }
-        dst.set_data(f.materialize(key).to(dt).to(device));
+        dst.set_data(f.materialize_ready(key, dt).to(device));
         ++loaded;
     };
     auto put_conv = [&](H3Conv1d& c, const std::string& base) {

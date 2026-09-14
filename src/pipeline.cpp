@@ -2,6 +2,7 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/reduction_plan.hpp"
 
@@ -462,23 +463,20 @@ void check_conditioning_finite(
     const std::vector<std::pair<std::string, torch::Tensor>>& ts,
     torch::Device device, const char* where)
 {
-    std::vector<torch::Tensor> flags;
-    std::vector<const std::string*> names;
-    for (const auto& [n, t] : ts) {
-        if (!t.defined() || !t.is_floating_point()) continue;
-        flags.push_back(at::isfinite(t).all());
-        names.push_back(&n);
-    }
-    if (flags.empty()) return;
-    // ONE stack, ONE readback — not one .item() per tensor. Same rule the
-    // encode_prompts_only probe follows: this can run while the CLIP LoraScope
-    // is held EXCLUSIVELY, so a per-tensor block would make every sibling lane
-    // on the card wait out all of it.
-    const torch::Tensor probe = torch::stack(flags).to(torch::kCPU);
-    const bool* ok = probe.data_ptr<bool>();
     std::string bad;
-    for (std::size_t i = 0; i < names.size(); ++i)
-        if (!ok[i]) { if (!bad.empty()) bad += ", "; bad += *names[i]; }
+    auto flag = torch::full({1}, std::numeric_limits<int>::max(),
+        torch::TensorOptions().dtype(torch::kInt32).device(device));
+    for (const auto& [name, value] : ts) {
+        if (!value.defined() || !value.is_floating_point()) continue;
+        if (!value.is_meta()) {
+            flag.fill_(std::numeric_limits<int>::max());
+            fp8::nan_flag_first(value, 0, flag);
+            if (flag.item<int>() != std::numeric_limits<int>::max()) {
+                if (!bad.empty()) bad += ", ";
+                bad += name;
+            }
+        }
+    }
     if (bad.empty()) return;
     // NO PROMPT TEXT — same rule as the encode_prompts_only fingerprint: this is
     // an adult-content workload and this line lands in a log everyone greps.
@@ -522,7 +520,8 @@ static GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                          SdxlSplitDecodeOut* split_out = nullptr,
                                          const SdxlPreEncodedIn* pre = nullptr,
                                          const SdxlHiresLatentResume* hires_resume = nullptr,
-                                         const torch::Tensor& initial_latent_input = {});
+                                         const torch::Tensor& initial_latent_input = {},
+                                         SDXLUNet* metadata_unet = nullptr);
 
 }  // anonymous namespace
 
@@ -532,7 +531,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                   SdxlSplitDecodeOut* split_out,
                                   const SdxlPreEncodedIn* pre,
                                   const SdxlHiresLatentResume* hires_resume,
-                                  const torch::Tensor& initial_latent_input) {
+                                  const torch::Tensor& initial_latent_input, SDXLUNet* metadata_unet) {
     // Handles released on EVERY exit, throws included (D2). The staged
     // mid-function releases stay — they free bytes earlier on success; this
     // guarantees the floor.
@@ -561,16 +560,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     // residency. It reports whether an apply is still needed, and is told when
     // one has happened — the sig is never recorded for an apply that did not
     // occur, or the next lane would take the shared path against clean weights.
-    const std::string unet_at_output_sig =
-        (!req.resolved_loras.empty() && !mgr.has_pending_bake())
-            ? resolved_stack_sig(req.resolved_loras) : std::string{};
-    // ENGAGED WHERE THE COPY EXISTS, not here. access_unet() reads the guard and
-    // applied-sig that get_unet() cached on the manager, and get_unet() is lazy —
-    // only the denoise stage calls it, ~780 lines below. Acquiring the scope here
-    // therefore locked NOTHING on a cold manager (null handles yield a scope over
-    // nothing), and on a warm one it locked the PREVIOUS variant's copy, which a
-    // bake-sig change is about to replace. Either way it guarded the wrong object
-    // for the whole generate.
+    if (!req.resolved_loras.empty())
+        throw std::logic_error("SDXL LoRA stack was not baked during CPU preparation");
+    const std::string unet_at_output_sig;
     LoraScope unet_access;
     // Declared here, engaged where the CLIP factors are applied below. They
     // must outlive the ENCODE, not just the apply: the factors sit in the
@@ -638,18 +630,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             spdlog::info("auto-detected ztsnr from checkpoint state_dict marker");
     }
 
-    // How SDXL LoRAs reach the weights on this path, since the two spellings
-    // below are easy to mix up:
-    //   • CPU bake      — the dispatcher merges the stack into a whole baked
-    //                     SDXLCheckpoint variant and CLEARS resolved_loras.
-    //   • GPU-resident  — the stack is merged into its own keyed UNet master;
-    //     bake            resolved_loras is KEPT so the CLIPs, which are never
-    //                     baked, still get their factors at-output below.
-    // So resolved_loras is NOT always empty here — the CLIP at-output apply a few
-    // dozen lines down is reached on every GPU-resident bake. What IS always true
-    // is that the UNet needs no at-output apply for a baked stack, which is what
-    // has_pending_bake() gates.
-
     torch::NoGradGuard no_grad;
 
     // ---------- Stage 1: text encoding (positive + negative) ----------
@@ -708,6 +688,10 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             return found->second;
         const auto found = pre->by_text.find(text);
         if (found == pre->by_text.end()) throw std::logic_error("undeclared SDXL conditioning text");
+        if (auto* planning = MetaOperatorPlanningScope::current()) {
+            planning->plan().initial_h2d_bytes = checked_resource_add(planning->plan().initial_h2d_bytes,
+                checked_resource_add(found->second.sequence.nbytes(), found->second.pooled.nbytes()));
+        }
         EncodedSide side{found->second.sequence.to(device, dtype),
                          found->second.pooled.to(device, dtype), found->second.num_chunks};
         prepared_on_device.emplace(text, side);
@@ -1039,7 +1023,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     spdlog::info("sampler={} scheduler={}",
                  to_string(sampler_choice), to_string(scheduler_choice));
     auto sigmas = build_sigmas_for_sampler(sampler_choice, scheduler_choice,
-                                           req.steps, schedule, device)
+                                           req.steps, schedule, torch::Device(torch::kCPU))
                       .to(torch::kFloat32);
 
     const int64_t H_latent = req.height / 8;
@@ -1088,7 +1072,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
 
         // 6. Truncate the sigma schedule (Forge img2img t_enc math).
         sigmas = build_sigmas_for_sampler(sampler_choice, scheduler_choice,
-                                          req.steps, schedule_natural, device)
+                                          req.steps, schedule_natural, torch::Device(torch::kCPU))
                      .to(torch::kFloat32);
         const float strength = std::clamp(req.denoising_strength, 0.0f, 1.0f);
         const int total = static_cast<int>(sigmas.size(0));
@@ -1259,8 +1243,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     // The reference is bound to the manager's SLOT rather than to get_unet()'s
     // return, so it stays valid whether or not the load happens; get_unet() fills
     // that slot in place, which is the same property the hires reload relies on.
-    auto& unet = mgr.unet_slot();
-    {
+    auto& unet = metadata_unet ? *metadata_unet : mgr.unet_slot();
+    if (!metadata_unet) {
         vram_hold = mgr.ensure_vram_for_stage(
             sdxl_unet_activation_reservation(mgr, req.width, req.height,
                                              /*batch=*/1, /*hires=*/false),
@@ -1324,39 +1308,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // of the function: at-output factors sit in the weights until replaced, so
         // releasing after the apply would let another lane rewrite them mid-sample.
         unet_access = mgr.access_unet(unet_at_output_sig);
-    }
-
-    // ENFORCE the UNet's at-output stack — the scope answers "does this copy
-    // already carry the stack I want", and nothing used to act on the answer.
-    //
-    // On this path unet_at_output_sig is always EMPTY: a CPU bake clears
-    // resolved_loras and a GPU-resident bake merges the stack into its own keyed
-    // master, so the single-request path never applies UNet factors at-output.
-    // But "we never apply them" is not "they are not there" — the UNet is a
-    // SHARED content-keyed master, and the batch path does apply at-output to it.
-    // A batch job followed by a single job on the same card left the previous
-    // request's factors in the weights, and this denoise used them silently.
-    //
-    // needs_apply() is exactly the question "does the copy already carry the
-    // stack I want"; answering it and doing nothing is what made the scope
-    // decorative.
-    if (unet_access.needs_apply()) {
-        foxburrow::clear_loras(*unet);
-        if (!unet_at_output_sig.empty()) {
-            const std::size_t before = allocated_bytes_on(device);
-            const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
-            if (!prepared || !prepared->unet_factors)
-                throw std::logic_error("UNet LoRA execution preceded CPU factor preparation");
-            attach_prepared_lora(*unet, *prepared->unet_factors);
-            const std::size_t after = allocated_bytes_on(device);
-            mgr.register_lora_residency(SDXLPipeline::LoraSlot::Unet,
-                                        after > before ? after - before : 0,
-                                        &vram_hold);
-        } else {
-            mgr.register_lora_residency(SDXLPipeline::LoraSlot::Unet, 0,
-                                        &vram_hold);
-        }
-        unet_access.mark_applied();
     }
 
     const bool v_pred = (req.prediction == PredictionType::VPrediction);
@@ -1686,7 +1637,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         //    (full schedule); denoise=0 → start at sigma_min. A1111: keep the tail.
         auto sigmas_hr_full =
             build_sigmas_for_sampler(sampler_choice, scheduler_choice,
-                                     hr_steps, schedule_natural, device)
+                                     hr_steps, schedule_natural, torch::Device(torch::kCPU))
                 .to(torch::kFloat32);
         const int total = static_cast<int>(sigmas_hr_full.size(0));
         // FORGE t_enc math, the same expression img2img uses ~800 lines up.
@@ -1866,8 +1817,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
 
     auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
         x_final.options().dtype(torch::kInt32));
-    fp8::nan_flag_first(x_final, 0, first_bad);
-    if (first_bad.item<int>() != std::numeric_limits<int>::max())
+    if (!x_final.is_meta()) fp8::nan_flag_first(x_final, 0, first_bad);
+    if (!x_final.is_meta() && first_bad.item<int>() != std::numeric_limits<int>::max())
         throw std::runtime_error("SDXL denoise produced nonfinite latent");
 
     // Denoise is done with the UNet -- drop this manager's handle before the
@@ -1889,6 +1840,25 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
 
 }  // anonymous namespace
 
+torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
+    GenerateParams request, const SDXLPipeline::EncodedPrompts& conditioning,
+    SDXLUNet& unet, bool hires, int width, int height, const torch::Tensor& input) {
+    static const ClipBPE unused_tokenizer;
+    SDXLPipeline pipeline(torch::Device(torch::kMeta), prepared.inference_dtype, unused_tokenizer);
+    if (request.prediction == PredictionType::Epsilon && prepared.checkpoint->v_pred)
+        request.prediction = PredictionType::VPrediction;
+    if (request.zsnr < 0) request.zsnr = prepared.checkpoint->ztsnr ? 1 : 0;
+    SdxlSplitDecodeOut output;
+    SdxlHiresLatentResume resume{input, width, height};
+    if (!hires) {
+        if (request.hires_upscale > 1.001f) request.inpaint_full_res = false;
+        request.hires_upscale = 1.0f;
+    }
+    (void)sdxl_generate_impl(pipeline, request, &output, &conditioning,
+        hires ? &resume : nullptr, hires ? torch::Tensor{} : input, &unet);
+    return output.x_final;
+}
+
 // ---------- SDXLPipeline class ----------
 
 SDXLPipeline::SDXLPipeline(torch::Device device, c10::ScalarType inference_dtype,
@@ -1907,11 +1877,11 @@ void SDXLPipeline::set_bundle(Bundle bundle) {
             "populate bundle.sdxl_ckpt via sdxl_checkpoint_cache().get_or_load)");
     }
     (*this).set_sdxl_checkpoint(std::move(bundle.sdxl_ckpt));
-    // GPU-RESIDENT bake: hand the LoRA stack + sig to the CM so get_unet merges it W+=Δ into the resident
-    // UNet on the denoise card (order matters: set AFTER set_sdxl_checkpoint, which may have kept the
-    // resident unet_ when rebinding the same clean checkpoint — get_unet then compares this sig against
-    // what's currently baked in and reloads+rebakes only on a mismatch). Empty for clean / cpu-baked jobs.
-    (*this).set_pending_bake(std::move(bundle.pending_bake_stack), std::move(bundle.pending_bake_sig));
+    if (!bundle.sdxl_prepared || !bundle.sdxl_prepared->unet_representation)
+        throw std::logic_error("SDXL execution requires prepared UNet representation");
+    if (!prepared_unet_ || prepared_unet_->unet_key.hash != bundle.sdxl_prepared->unet_key.hash)
+        release_unet_handle();
+    prepared_unet_ = std::move(bundle.sdxl_prepared);
     // bundle.vae is optional — null means "use the VAE embedded in the
     // checkpoint", non-null means a standalone VAE file (e.g.
     // sdxl-vae-fp16-fix) supplied by the dispatcher per request.
@@ -1984,52 +1954,10 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
         {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
     auto& clip_l = (*this).get_clip_l();
     auto& clip_g = (*this).get_clip_g();
-    // GPU-SPLIT GUARD. This is the COMMON text-encode path and it had no guard at
-    // all -- only the regional/advanced-cond fallback did. The CLIP copies are
-    // shared content-keyed masters and CLIP LoRA is always at-output, so this
-    // block rewrites weights every other lane on this card is using.
-    //
-    // The scope is taken UNCONDITIONALLY, including for a request with no LoRAs:
-    // an empty want-sig against a copy still carrying someone's factors is a
-    // MISMATCH, so it goes exclusive and the clear below actually runs. Guarding
-    // this on `!resolved_loras.empty()` is what would let a clean request inherit
-    // the previous request's conditioning.
-    //
-    // Each encoder is judged on ITS OWN scope: they are independent copies with
-    // independent applied-sigs, and mutating one because the other needed it
-    // would write through a shared_lock.
-    const std::string clip_sig = req.resolved_loras.empty()
-        ? std::string{} : resolved_stack_sig(req.resolved_loras);
-    LoraScope clip_l_access = (*this).access_clip_l(clip_sig);
-    LoraScope clip_g_access = (*this).access_clip_g(clip_sig);
-    const std::size_t lora_before = allocated_bytes_on((*this).device());
-    if (clip_l_access.needs_apply()) {
-        foxburrow::clear_loras(*clip_l);  // apply exactly this request's set
-        if (!req.resolved_loras.empty()) {
-            const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
-            if (!prepared || !prepared->clip_l_factors)
-                throw std::logic_error("CLIP-L execution preceded CPU LoRA factor preparation");
-            attach_prepared_lora(*clip_l, *prepared->clip_l_factors);
-        }
-        clip_l_access.mark_applied();
-    }
-    if (clip_g_access.needs_apply()) {
-        foxburrow::clear_loras(*clip_g);
-        if (!req.resolved_loras.empty()) {
-            const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
-            if (!prepared || !prepared->clip_g_factors)
-                throw std::logic_error("CLIP-G execution preceded CPU LoRA factor preparation");
-            attach_prepared_lora(*clip_g, *prepared->clip_g_factors);
-        }
-        clip_g_access.mark_applied();
-    }
-    {
-        const std::size_t after = allocated_bytes_on((*this).device());
-        (*this).register_lora_residency(
-            SDXLPipeline::LoraSlot::Clip,
-            after > lora_before ? after - lora_before : 0,
-            &vram_hold);
-    }
+    if (!req.resolved_loras.empty())
+        throw std::logic_error("CLIP execution requires a CPU-baked LoRA stack");
+    LoraScope clip_l_access = access_clip_l({});
+    LoraScope clip_g_access = access_clip_g({});
     torch::NoGradGuard no_grad;
     for (const auto& [text, chunks] : req.prepared_prompts->by_text) {
         const auto side = encode_prepared_prompt(clip_l, clip_g, chunks, device());

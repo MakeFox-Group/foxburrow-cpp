@@ -8,6 +8,7 @@
 #include <torch/torch.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -98,9 +99,14 @@ std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
     c10::ScalarType dtype, ModelRef role);
 
+Weights bake_loras_into_component(const Weights& clean,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
+    const std::string& prefix, ModelPool::Preparation& preparation);
+
 // Attach an immutable CPU-prepared stack to matching live module kinds.
 // The caller holds the component's mutation guard through all subsequent uses.
-int attach_prepared_lora(torch::nn::Module& module, const PreparedLoraFactors& prepared);
+int attach_prepared_lora(torch::nn::Module& module, const PreparedLoraFactors& prepared,
+                         std::optional<torch::Device> target_device = {});
 
 // Drop all at-output LoRA factors from a module (releases their GPU memory;
 // the base weight is untouched). Returns the number of factors cleared.

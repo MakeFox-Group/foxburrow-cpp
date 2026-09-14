@@ -30,17 +30,14 @@
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/unet.hpp"
+#include "foxburrow/runtime_tuning.hpp"
+#include "foxburrow/size_class.hpp"
 
 namespace foxburrow {
 
 class Weights;
 
 class Gpu;
-
-// One spelling for the residency payload of a GPU-baked UNet. Host-baked
-// checkpoints supply their actual changed payload with an empty GPU signature.
-ComponentPayloadHash sdxl_unet_residency_payload(
-    const ComponentPayloadHash& clean, const std::string& gpu_bake_sig);
 
 // One master per (payload, dtype) for a single encoder slot.
 template <class Encoder>
@@ -117,15 +114,11 @@ ClipStore<CLIPGEncoder>& clip_g_store();
 // stacks two resident 5 GiB copies where they can share one.
 class UnetModel final : public Model<SDXLUNet> {
 public:
-    using BakeStack = std::vector<std::pair<std::shared_ptr<const Weights>, float>>;
-
     UnetModel(ContentKey key, std::string label, c10::ScalarType dtype, double evict_priority,
-              std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
-              BakeStack bake_stack, std::string bake_sig);
+              std::shared_ptr<const Weights> representation, SdxlTuning tuning);
 
     // host_bytes() is Model<>'s amortised default — see ClipModel.
     const std::string& label() const noexcept { return label_; }
-    const std::string& bake_sig() const noexcept { return bake_sig_; }
 
     // ONE key space — see ClipModel above; a UNet's subkind is always
     // 'unet', the same string residency registers.
@@ -140,21 +133,19 @@ private:
     std::string                           label_;
     c10::ScalarType                       dtype_;
     double                                evict_priority_;
-    // Captured at construction rather than read back off the bag: this master no
-    // longer pins the checkpoint, and the ledger entry needs the clean payload to
-    // derive its own (clean, or clean+":bake:"+sig for a baked variant).
-    ComponentPayloadHash                  unet_payload_{};
-    BakeStack                             bake_stack_;
-    std::string                           bake_sig_;
+    SdxlTuning tuning_;
 };
+
+SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dtype,
+                             const SdxlTuning& tuning);
+ModuleLayout sdxl_unet_layout(SDXLUNet& model);
 
 class UnetStore {
 public:
     // `bake_sig` empty => the clean UNet.
     std::shared_ptr<UnetModel> get_or_produce(
         const ContentKey& key, const std::string& label, c10::ScalarType dtype,
-        double evict_priority, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
-        const UnetModel::BakeStack& bake_stack, const std::string& bake_sig);
+        double evict_priority, const std::shared_ptr<const Weights>& representation, SdxlTuning tuning);
 
 
     // No map and no mutex -- see ClipStore.
@@ -179,7 +170,8 @@ ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,
 // which is what then made them reload. Same class of error as the slot carve
 // that sized an fp8 module at the inference dtype.
 std::shared_ptr<ModelBase> prepare_sdxl_fp8_host(
-    const ContentKey& base, const std::string& label, c10::ScalarType dtype);
+    const ContentKey& base, const std::string& label, c10::ScalarType dtype, const Weights& clean,
+    const SdxlTuning& tuning);
 
 std::size_t unet_fp8_master_bytes(const ContentKey& clean_key,
                                   const torch::Device& dev);

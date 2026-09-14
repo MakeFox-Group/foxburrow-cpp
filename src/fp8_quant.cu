@@ -210,6 +210,12 @@ at::Tensor quantize_static(const at::Tensor& x_in, float inv_scale) {
 }
 
 DynQuant quantize_dynamic(const at::Tensor& x_in) {
+    if (x_in.is_meta()) {
+        const auto x = x_in.contiguous();
+        const auto out = at::empty(x.sizes(), x.options().dtype(c10::kFloat8_e4m3fn));
+        const auto scalars = at::zeros({3}, x.options().dtype(at::kFloat));
+        return {out, scalars.narrow(0, 2, 1)};
+    }
     check_in(x_in);
     auto x = x_in.contiguous();
     auto out = make_out(x);

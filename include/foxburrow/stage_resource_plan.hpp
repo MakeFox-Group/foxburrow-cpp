@@ -17,6 +17,7 @@ namespace foxburrow {
 class Gpu;
 class ConvolutionPlan;
 class AttentionPlan;
+struct SageAttentionPlan;
 class ModelBase;
 namespace nvfp4 { struct LinearPlan; }
 
@@ -50,6 +51,7 @@ struct StageResourcePlan {
     std::vector<std::shared_ptr<const ConvolutionPlan>> convolution_plans;
     std::vector<std::shared_ptr<const nvfp4::LinearPlan>> nvfp4_plans;
     std::vector<std::shared_ptr<const AttentionPlan>> attention_plans;
+    std::vector<std::shared_ptr<const SageAttentionPlan>> sage_plans;
     std::vector<std::shared_ptr<ModelBase>> prepared_models;
     std::size_t resident_weights_bytes = 0;
     std::size_t streaming_ring_bytes = 0;
@@ -69,6 +71,7 @@ struct StageResourcePlan {
     int tile_batch = 1;
     std::int64_t attention_query_tile = 0;
     int prefetch_depth = 0;
+    std::int64_t linear_output_tile = 0;
     std::uint64_t forward_count = 1;
     std::size_t initial_h2d_bytes = 0;
     std::size_t h2d_bytes_per_forward = 0;

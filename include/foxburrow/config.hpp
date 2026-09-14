@@ -252,24 +252,6 @@ struct DefaultsConfig {
     // benchmarking).
     int vae_tile_batch        = 2;   // bench: tb=2 optimal on both 4070S+5080;
                                      // tb=4 ~3x slower @2048 tiling, tb=8 OOMs.
-    // MAY THE LTX VIDEO DECODE TILE? Default NO — evict until it fits instead.
-    //
-    // Tiling the LTX VAE is not free quality. The decoder's convs use
-    // padding({0,1,1}), i.e. ZERO spatial padding, so every tile computes its
-    // border against zeros rather than its neighbour's content; the feather
-    // hides the seam but not the border error, and the damage grows as the tile
-    // shrinks. Observed directly: a 20-latent tile looked fine and a 14-latent
-    // tile (same clip, less free VRAM) was visibly softer.
-    //
-    // The decode is also the LAST stage of the job — the DiT, connectors and
-    // text encoder are all finished by then, so there is 15+ GiB of dead weight
-    // on the card that can simply be evicted. Preferring eviction over tiling
-    // costs one reload on the NEXT job and buys a full-quality decode on this
-    // one, which is the right trade for video.
-    //
-    // Set true per card to restore the old behaviour on a card too small to
-    // ever hold an untiled decode, where tiling is the only way to finish.
-    bool ltx_tiled_decode     = false;
     // PER-JOB-TYPE PARALLELISM CAP, on top of parallel_stages.
     //
     //   [GPU-<uuid>]
@@ -934,12 +916,6 @@ struct SchedulerConfig {
     // in-flight − queued) as the "cpu_bake" slot lane so the bot won't over-send bake-needing jobs.
     int cpu_bake_slots = 2;
 
-    // LoRA bake backend: "cpu" (parallel host merge — the default) or "gpu" (merge on the worker GPU,
-    // inline on the job's own busy card, then pull the baked weights back to host + cache identically —
-    // set this on hosts whose CPUs are too slow / low-core to bake quickly). On a "gpu" host the off-GPU
-    // cpu_bake prep stage is not emitted (the cpu_bake slot lane then stays fully free).
-    std::string bake_backend = "cpu";
-
     // Bounded PARALLEL CPU clean-checkpoint disk-load lane width (daemon-global): at most this many cold
     // checkpoint disk reads run concurrently off-GPU; the rest wait. Symmetric to cpu_bake_slots. A WARM
     // checkpoint hits the cache instantly and barely holds a slot; only genuinely-cold disk loads queue
@@ -1100,7 +1076,6 @@ struct GpuConfig {
 
     // Per-card overrides — std::nullopt = inherit from [defaults]
     std::optional<int> vae_tile_batch;
-    std::optional<bool> ltx_tiled_decode;   // see DefaultsConfig::ltx_tiled_decode
     // Per-card `max_parallel = ltx:1, anima:2`. MERGED over [defaults] rather
     // than replacing it, so a card can cap one extra type without restating the
     // fleet-wide ones. An unlisted type stays uncapped (= parallel_stages).
@@ -1290,9 +1265,7 @@ void finalize_gpu_model_gates(
 inline int eff_vae_tile_batch(const GpuConfig& g, const DefaultsConfig& d) {
     return g.vae_tile_batch.value_or(d.vae_tile_batch);
 }
-inline bool eff_ltx_tiled_decode(const GpuConfig& g, const DefaultsConfig& d) {
-    return g.ltx_tiled_decode.value_or(d.ltx_tiled_decode);
-}
+
 // MERGE, not replace: [defaults] supplies the fleet-wide caps and the card adds
 // or overrides individual types. A type absent from ALL THREE layers is uncapped
 // and simply inherits parallel_stages.

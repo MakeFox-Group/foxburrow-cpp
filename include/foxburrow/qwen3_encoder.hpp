@@ -23,7 +23,7 @@ struct RMSNormImpl : torch::nn::Cloneable<RMSNormImpl> {
         RMSNormImpl::reset();
     }
     void reset() override {
-        weight = register_parameter("weight", torch::empty({dim_}));
+        weight = register_parameter("weight", nn::construction_empty({dim_}));
     }
     torch::Tensor forward(const torch::Tensor& x) {
         // Cast to fp32 for the variance calc, then cast back — matches HF.

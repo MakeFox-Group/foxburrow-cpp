@@ -986,3 +986,22 @@ acceptance evidence. Do not run more isolated checks or another workload while
 implementing the replacement scheduler and resource admission mechanisms.
 Preserve progress with frequent commits and pushes on main, including incomplete
 code, and keep the actual remaining scope explicit.
+
+## Local restoration implementation, 2026-09-14 06:13 UTC
+
+Owner narrowed immediate restoration to tagger, upscaler, background removal,
+SDXL, Anima, H3 and LTX. Z-Image/Flux and unused captioning are deferred. The
+shared stage/resource rewrite and family integrations are now being compiled
+as one accumulated batch. The first build completed with integration errors;
+fixes are in progress. No new daemon workload has run. The local service stays
+stopped with automatic restart disabled; the last completed canonical workload
+remains 60/278 passed and is failed acceptance evidence.
+
+Shared Meta allocation tracing now follows actual sampler/model operators and
+queries their native library workspace. SDXL, Anima, H3 and LTX integrations
+are converging on that common mechanism. Immutable CPU-prepared text adapters
+and baked DiT masters replace stage-local factor mutation and GPU bake guesses.
+Anima DiT/VAE metadata replay and strict prepared loaders are newly landed and
+unbuilt. SDXL block streaming, general intrinsic host oversize, and opaque
+NVENC session storage remain explicit gaps. Final release status requires the
+real multi-lane workload and tagger coverage, with no hidden successful retry.

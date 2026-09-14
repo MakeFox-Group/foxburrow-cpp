@@ -211,7 +211,7 @@ bool SchedulerDriver::try_begin_warm(bool job_origin) {
             ok = loads + warms + 1 < load_lane_limit_          // never the lane's last permit
               && gate_ok;
         } else {
-            ok = loads == 0 && warms == 0 && !prep_pending_.load(std::memory_order_acquire)
+            ok = loads == 0 && warms == 0 && !WorkQueue::instance().has_ready_preparation()
               && gate_ok;
         }
         if (!ok) return false;

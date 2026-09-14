@@ -169,6 +169,18 @@ private:
 };
 TORCH_MODULE(MinimaxH3Vision);
 
+struct PreparedH3Text {
+    struct Image { torch::Tensor patches; int64_t grid_h = 0, grid_w = 0; };
+    struct Piece { torch::Tensor ids; int image = -1; };
+    std::vector<Image> images;
+    std::vector<Piece> pieces;
+    torch::Tensor positions, tags, visual_mask;
+    int64_t tokens = 0;
+};
+std::shared_ptr<const PreparedH3Text> prepare_h3_text(
+    const std::string& prompt, const std::vector<torch::Tensor>& images,
+    const MinimaxH3TextConfig& config, const Qwen3Tokenizer& tokenizer);
+
 class MinimaxH3TextEncoderImpl : public torch::nn::Cloneable<MinimaxH3TextEncoderImpl> {
 public:
     explicit MinimaxH3TextEncoderImpl(const MinimaxH3TextConfig& cfg = {});
@@ -207,11 +219,9 @@ public:
 
     // fl2va: `images` are the keyframes, in presentation order, each [H, W, 3]
     // float in [0,1]. Empty for t2va.
-    Encoded encode(const std::string& prompt,
-                   const std::vector<torch::Tensor>& images);
+    Encoded encode(const PreparedH3Text& prepared);
 
     const MinimaxH3TextConfig& config() const { return cfg_; }
-    void set_tokenizer(std::shared_ptr<const Qwen3Tokenizer> t) { tok_ = std::move(t); }
 
     // INT8 embedding with a per-ROW F32 scale. Not a plain Embedding: the
     // dequantisation is per token id, so it has to happen after the lookup.
@@ -234,7 +244,6 @@ private:
     MinimaxH3TextConfig cfg_;
     torch::Device  device_{torch::kCPU};
     c10::ScalarType dtype_ = torch::kBFloat16;
-    std::shared_ptr<const Qwen3Tokenizer> tok_;
 };
 TORCH_MODULE(MinimaxH3TextEncoder);
 

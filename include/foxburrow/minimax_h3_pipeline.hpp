@@ -86,6 +86,28 @@ std::size_t h3_measured_keep_bytes(bool fp4_cores, std::size_t card_bytes = 0);
 std::size_t h3_text_resident_bytes(torch::Device device,
                                    const std::string& override_name = std::string());
 
+struct PreparedH3Inputs {
+    std::shared_ptr<const PreparedH3Text> text;
+    std::vector<torch::Tensor> keyframes;
+    MinimaxH3Pack pack;
+    torch::Tensor video_noise, audio_noise, condition_noise;
+    std::vector<double> sigmas;
+};
+std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
+    const GenerateParams& req, const Pipeline::Bundle& bundle);
+
+c10::ScalarType h3_prepared_tensor_dtype(std::string_view key, c10::ScalarType stored,
+    ModelSubkind component, c10::ScalarType inference);
+Weights h3_prepared_host_weights(const ModelSource& source, ModelSubkind component,
+                                c10::ScalarType inference);
+using H3VelocityFn = std::function<std::pair<torch::Tensor, torch::Tensor>(
+    const torch::Tensor&, const torch::Tensor&, double, int)>;
+std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
+    torch::Tensor video, torch::Tensor audio, const std::vector<double>& sigmas,
+    const std::string& sampler, double audio_scale, const H3VelocityFn& velocity);
+ComponentPayloadHash h3_component_payload(const PreparedGenerateHost& prepared,
+    ModelSubkind component, bool streamed = false, int depth = 0);
+
 class MinimaxH3Pipeline : public Pipeline {
 public:
     MinimaxH3Pipeline(torch::Device device, c10::ScalarType inference_dtype);
@@ -141,7 +163,7 @@ public:
     // 27 s, TORCH COOLDOWN, job bounced (glucose 04:27:01, 0f0d005), while
     // the release that would have freed it ran 5 ms later. Idempotent: the
     // second call inside stage_dit_sample unloads nothing and settles 0.
-    void release_for_dit_sample();
+
     SampleOut stage_dit_sample(const GenerateParams& req, const Geometry& geo,
                                const torch::Tensor& text_states,
                                const torch::Tensor& text_tags,
@@ -242,7 +264,6 @@ private:
     // What load_dit() decided this job costs, so the denoise can tell whether it
     // is about to fill the card without recomputing the fit.
     std::size_t   dit_weight_bytes_     = 0;
-    std::size_t   job_activation_bytes_ = 0;
     TenantId vvae_token_ = kNoTenant;
     TenantId avae_token_ = kNoTenant;
 };

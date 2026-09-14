@@ -2,6 +2,7 @@
 #include "foxburrow/reduction_plan.hpp"
 
 #include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <ATen/CPUGeneratorImpl.h>
 
 #include <algorithm>
 #include <mutex>
@@ -9,7 +10,8 @@
 namespace foxburrow {
 
 at::Generator make_job_generator(c10::Device device, uint64_t seed) {
-    auto gen = at::cuda::detail::createCUDAGenerator(device.index());
+    auto gen = device.is_cuda() ? at::cuda::detail::createCUDAGenerator(device.index())
+                                : at::detail::createCPUGenerator(seed);
     {
         std::lock_guard<std::mutex> lock(gen.mutex());
         gen.set_current_seed(seed);
@@ -31,7 +33,8 @@ torch::Tensor slerp_noise(float val,
     auto high_norm = high / reduce_fp32(high, 2, Fp32Reduction::NormTwo, true)
                                 .clamp_min(1e-12f);
     auto dot = reduce_fp32(low_norm * high_norm, 2, Fp32Reduction::Sum);
-    const float dot_mean = reduce_fp32(dot, -1, Fp32Reduction::Mean).item<float>();
+    const auto mean = reduce_fp32(dot, -1, Fp32Reduction::Mean);
+    const float dot_mean = mean.is_meta() ? 0 : mean.item<float>();
     if (dot_mean > 0.9995f) {
         return low * val + high * (1.0f - val);
     }

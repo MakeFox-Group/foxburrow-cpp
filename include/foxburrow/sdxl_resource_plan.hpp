@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/sdxl_pipeline.hpp"
 
 namespace foxburrow {
 struct PreparedSdxlWeights;
@@ -27,5 +28,13 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     const GenerateParams& request, bool source_prepared_pixels = false);
 std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeights& prepared,
     const PreparedSdxlPrompts& prompts, const Gpu& card, const std::vector<ContentKey>& components);
+
+torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
+    GenerateParams request, const SDXLPipeline::EncodedPrompts& conditioning,
+    SDXLUNet& unet, bool hires, int width, int height, const torch::Tensor& input);
+std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
+    const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,
+    const GenerateParams& request, const Gpu& card, bool hires, int width, int height,
+    const std::vector<torch::Tensor>& inputs);
 
 }

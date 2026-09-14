@@ -23,7 +23,6 @@
 #include "foxburrow/job_params.hpp"
 #include "foxburrow/ltx_dit.hpp"
 #include "foxburrow/ltx_tae.hpp"
-#include "foxburrow/ltx_upsampler.hpp"
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/ltx_text.hpp"
 #include "foxburrow/model_family.hpp"
@@ -145,31 +144,6 @@ std::filesystem::path ltx_dir();
 void ltx_set_cuda_graph(bool on);
 bool ltx_cuda_graph_enabled();
 
-// Per-CARD: may the LTX video decode tile, or must it evict until an untiled
-// decode fits? [GPU-...] ltx_tiled_decode, defaulting to [defaults]. Set at
-// startup; default false (evict rather than tile — tiling costs real quality
-// because the decoder's convs zero-pad at every tile border).
-void ltx_set_tiled_decode_allowed(int cuda_index, bool allowed);
-bool ltx_tiled_decode_allowed(int cuda_index);
-
-// The tenants an LTX stage's reserve may SACRIFICE: every live "ltx"-family
-// residency row on `cuda_index` EXCEPT the subkinds the stage itself is about
-// to use (`stage_subkinds`, the strings the ltx_*_cache().get calls mint:
-// "ltx_gemma", "ltx_connector", "ltx_audio_connector", "ltx_tae", "ltx_dit",
-// "ltx_ups"). Resolved from the residency snapshot, never a pipeline handle
-// (those are null-by-design between stages, see the sticky-residency
-// comments). Passed to reserve_stage_run's `sacrificial` parameter: spent
-// ONLY at the last rung before a torch, so the store-warmth these components
-// exist for (tae at decode, gemma for the next job) survives every routine
-// reserve — this job's and everyone else's. Measured classes: glucose
-// 04:09-04:26, 5 of 6 torches were dit_sample hot-vetoing gemma/connectors/
-// tae; lactose 05:57:37, connect hot-vetoing gemma+tae (10230 MiB) and, 240
-// ms later, dit_sample hot-vetoing the connectors (3845 MiB) into the torch
-// cooldown — every torch dropping exactly those rows with 0 peers killed.
-[[nodiscard]] std::unordered_set<TenantId>
-ltx_sacrificial_for_stage(int cuda_index,
-                          std::initializer_list<const char*> stage_subkinds);
-
 // ---------------------------------------------------------------------------
 // LtxPipeline — the staged (production) LTX-2.3 path.
 //
@@ -246,6 +220,9 @@ public:
     torch::Tensor stage_dit_sample(const GenerateParams& req, const Geometry& geo,
                                    const torch::Tensor& ctx,
                                    const torch::Tensor& cond = {});   // -> latent
+    static torch::Tensor sample_dit(const GenerateParams& req, const Geometry& geo,
+        const torch::Tensor& ctx, const torch::Tensor& cond, LtxDiT& dit,
+        torch::Device device, c10::ScalarType dtype);
     torch::Tensor stage_vae_decode(const GenerateParams& req, const Geometry& geo,
                                    const torch::Tensor& latent);  // -> [t,3,H,W] in [0,1]
     std::vector<std::uint8_t> stage_encode_video(const GenerateParams& req,
@@ -263,19 +240,6 @@ public:
     // than leaving the decode to discover a full card afterwards.
     LtxVideoVAE&    load_tae();
     void unload_tae();   bool tae_loaded()   const;
-    LtxLatentUpsampler& load_ups(); void unload_ups();  bool ups_loaded()   const;
-    // Drop every component HANDLE this pipeline holds except the subkinds
-    // named (the same strings ltx_sacrificial_for_stage takes). A handle is
-    // an adopted holder: the store's unload hook DECLINES while one exists,
-    // so a stage that names a component sacrificial while its own pipeline
-    // still holds it (the DiT at vae_decode — stage_dit_sample keeps dit_,
-    // load_tae only drops it INSIDE the stage, after the reserve) would have
-    // its sacrifice decline and torch anyway. Called by the decomposer
-    // before each stage's reserve. Handles only — the store keeps every
-    // copy warm, and each load_* re-resolves through it (a warm hit, no
-    // transfer), exactly as the stage-end releases already rely on.
-    void drop_handles_except(std::initializer_list<const char*> subkinds);
-
     // Return freed blocks to the driver, not just to the caching allocator.
     void release_free_vram();
 
@@ -288,7 +252,6 @@ private:
     LtxConnector   conn_{nullptr};
     LtxDiT         dit_{nullptr};
     LtxVideoVAE    tae_{nullptr};
-    LtxLatentUpsampler ups_{nullptr};
     // The DiT is mutated by the at-output LoRA stack, so a LoRA'd DiT is a
     // DISTINCT residency identity — see the Wan decomposer's dit_label note.
     std::string    dit_lora_key_;
@@ -357,7 +320,6 @@ private:
     TenantId aconn_token_ = kNoTenant;
     TenantId dit_token_  = kNoTenant;
     TenantId tae_token_  = kNoTenant;
-    TenantId ups_token_  = kNoTenant;
 };
 
 }  // namespace foxburrow

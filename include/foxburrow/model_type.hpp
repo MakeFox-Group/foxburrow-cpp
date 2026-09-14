@@ -90,7 +90,8 @@ struct ModelType {
     ModelFamily family = ModelFamily::Unknown;
     ModelRole   role   = ModelRole::Checkpoint;
 
-    friend bool operator==(const ModelType&, const ModelType&) = default;
+    friend bool operator==(const ModelType& a, const ModelType& b) { return a.family == b.family && a.role == b.role; }
+    friend bool operator!=(const ModelType& a, const ModelType& b) { return !(a == b); }
 
     // Pool resolution from an identity alone. The subkind decides the role: a
     // model is a LoRA / VAE override / upscaler because of WHAT IT IS, never

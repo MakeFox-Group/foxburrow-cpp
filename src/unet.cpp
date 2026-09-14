@@ -317,7 +317,7 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
         auto qx = to_q->fp8_prequantize(x);
         // Same storage => same bytes => reuse rather than re-quantise. Self-attention
         // hits this; cross-attention does not and pays one extra quantise for the context.
-        const bool same = ctx.is_same(x) || ctx.const_data_ptr() == x.const_data_ptr();
+        const bool same = ctx.is_same(x) || (!ctx.is_meta() && ctx.const_data_ptr() == x.const_data_ptr());
         auto qc = same ? qx : to_k->fp8_prequantize(ctx);
         q = to_q->fp8_gemm_pre(qx).view({B, Tq, H, D}).transpose(1, 2);
         k = to_k->fp8_gemm_pre(qc).view({B, Tk, H, D}).transpose(1, 2);

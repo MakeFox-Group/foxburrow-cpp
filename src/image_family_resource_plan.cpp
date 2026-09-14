@@ -2,6 +2,8 @@
 
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/anima_text.hpp"
+#include "foxburrow/anima_pipeline.hpp"
+#include "foxburrow/job.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/prepared_generate_model.hpp"
@@ -9,6 +11,7 @@
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/work_queue.hpp"
+#include "foxburrow/lora.hpp"
 
 #include <algorithm>
 #include <sstream>
@@ -95,7 +98,8 @@ TextStorage text_storage(const ModelSource& source, const Qwen3Geometry& geometr
 }
 
 std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
-    const PreparedGenerateHost& prepared, c10::ScalarType dtype, int max_depth) {
+    const PreparedGenerateHost& prepared, c10::ScalarType dtype, int max_depth,
+    const PreparedLoraFactors* factors) {
     const bool anima = prepared.family == ModelFamily::Anima;
     if ((anima && !prepared.anima_text) || (!anima && prepared.text_tokens.empty()))
         throw std::logic_error("diffusion text resource planning preceded prompt preparation");
@@ -138,7 +142,7 @@ std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
             const auto output = tokens
                 ? plan_qwen3_text_forward(memory, operators, card.cuda_index(), model,
                     1, tokens, dtype, prepared.family == ModelFamily::Flux2
-                        ? std::vector<int>{8, 17, 26} : std::vector<int>{}, anima, query_tile)
+                        ? std::vector<int>{8, 17, 26} : std::vector<int>{}, anima, query_tile, factors)
                 : memory.tensor({1, 0, model.hidden}, dtype);
             if (anima) {
                 const auto ids = memory.tensor({1, t5_tokens}, c10::kLong);
@@ -148,7 +152,7 @@ std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
         operators.activation_bytes = memory.peak_bytes() - operators.output_bytes;
         // At-output factors add both retained storage and forward operators;
         // their CPU preparation is integrated separately from base weights.
-        operators.complete = !anima || prepared.loras.empty();
+        operators.complete = !anima || factors;
         // Replay operators once per tile geometry, independent of residency.
         // Depth zero materializes every layer; streamed alternatives retain
         // only their declared ring slots.
@@ -159,7 +163,7 @@ std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
                 ":query-tile:" + std::to_string(query_tile);
             plan.streamed = depth > 0;
             plan.prefetch_depth = depth;
-            const auto payload = diffusion_qwen3_payload(prepared.bundle.text_encoder, plan);
+            const auto payload = diffusion_qwen3_payload(prepared.bundle.text_encoder, plan, factors);
             plan.retained_components = {{reference, component_representation_hash(payload, dtype, "qwen3")}};
             plan.resident_weights_bytes = storage.resident;
             plan.initial_h2d_bytes = storage.initial_upload;
@@ -174,6 +178,12 @@ std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
                 plan.initial_h2d_bytes = checked_resource_add(storage.initial_upload, storage.layer_upload);
             }
             plan.transient_load_bytes = storage.conversion_peak;
+            if (factors) {
+                plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, factors->device_bytes);
+                for (const auto& record : factors->records)
+                    for (const auto& tensor : {record.A, record.B, record.D, record.bias_delta})
+                        if (tensor.defined()) plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, tensor.nbytes());
+            }
             alternatives.push_back(std::move(plan));
         }
     }
@@ -191,6 +201,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     if (!dispatcher) throw std::logic_error("image resource planning has no dispatcher");
     const auto dtype = dispatcher->config().inference_dtype;
     const int max_depth = std::max(1, dispatcher->defaults().prefetch_depth);
+    const auto factors = prepared->text_lora_factors ? prepared->text_lora_factors->snapshot() : nullptr;
     std::ostringstream key;
     key << card.cuda_index() << ':' << static_cast<int>(dtype) << ':' << max_depth
         << ':' << width << ':' << height << ':' << stage.op_tag()
@@ -198,17 +209,34 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     for (const auto& source : {prepared->bundle.primary, prepared->bundle.text_encoder, prepared->bundle.vae})
         if (source) key << ':' << source.content_tag();
     key << ':' << prepared->text_tokens.size();
+    if (factors) key << ':' << factors->key().hash.digest.hex();
     for (const auto& tensor : inputs) {
         key << ':' << static_cast<int>(tensor.scalar_type());
         for (const auto extent : tensor.sizes()) key << ',' << extent;
     }
-    return stage.cached_resource_plans(key.str(), [&] {
+    auto plans = stage.cached_resource_plans(key.str(), [&] {
         if (stage.op_tag().find("text_encode") != std::string::npos)
-            return text_plans(stage, card, *prepared, dtype, max_depth);
+            return text_plans(stage, card, *prepared, dtype, max_depth, factors.get());
+        if (prepared->family == ModelFamily::Anima) {
+            const auto owner = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
+            if (!owner) throw std::logic_error("Anima resource planning lost its owning job");
+            auto request = owner->params();
+            request.prepared_host = prepared;
+            request.resolved_loras = prepared->loras;
+            return AnimaPipeline::resource_plans(stage, card, inputs, request, width, height);
+        }
         StageResourcePlan pending;
         pending.representation = "image-family-operator-migration";
         return std::vector<StageResourcePlan>{std::move(pending)};
     });
+    if (factors && stage.op_tag().find("text_encode") != std::string::npos)
+        for (auto& plan : plans) plan.prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
+    if (prepared->family == ModelFamily::Anima && stage.op_tag().find("dit_sample") != std::string::npos) {
+        const auto weights = prepared->anima_dit_weights ? prepared->anima_dit_weights->snapshot() : nullptr;
+        if (!weights) throw std::logic_error("Anima plan lost prepared DiT ownership");
+        for (auto& plan : plans) plan.prepared_models.push_back(weights);
+    }
+    return plans;
 }
 
 }  // namespace foxburrow

@@ -1,3 +1,4 @@
+#include "foxburrow/reduction_plan.hpp"
 // First-Block-Cache — see include/foxburrow/fbcache.hpp.
 
 #include "foxburrow/fbcache.hpp"
@@ -21,9 +22,20 @@ bool FBCache::decide_skip(const torch::Tensor& first_now) {
     bool skip = false;
     if (!rail_block) {
         // Relative L1: mean|Δ(block0 residual)| / mean|prev block0 residual|, accumulated in fp32.
-        auto diff = (first_now - b.prev_first_residual).abs().mean(torch::kFloat32);
-        auto mag  = b.prev_first_residual.abs().mean(torch::kFloat32).clamp_min(1e-8);
-        const float rel = (diff / mag).item<float>();
+        auto diff = reduce_fp32((first_now - b.prev_first_residual).abs(), -1, Fp32Reduction::Mean);
+        auto mag  = reduce_fp32(b.prev_first_residual.abs(), -1, Fp32Reduction::Mean).clamp_min(1e-8);
+        auto relative = diff / mag;
+        if (first_now.is_meta()) {
+            // Both paths are represented: a computed step is executed after
+            // tracing the retained-history forecast at its actual lifetime.
+            auto forecast = b.forecast(step, taylor_order);
+            auto skipped_output = first_now + forecast;
+            (void)skipped_output;
+            b.prev_first_residual = first_now;
+            b.consec_skips = 0;
+            return false;
+        }
+        const float rel = relative.item<float>();
         skip = (rel < threshold);
         spdlog::info("[fbcache] step {}/{} rel={:.4f} thr={:.3f} -> {}",
                      step, total_steps, rel, threshold,

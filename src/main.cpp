@@ -1,3 +1,4 @@
+#include "foxburrow/meta_operator_plan.hpp"
 // foxburrow-cpp daemon entry point.
 //
 //   foxburrowd [--config PATH]
@@ -12,7 +13,6 @@
 #include "foxburrow/shared_module_guard.hpp"   // poison_device from the D52 reaper
 #include "foxburrow/ltx_tae.hpp"
 #include "foxburrow/ltx_vae.hpp"
-#include "foxburrow/ltx_upsampler.hpp"
 #include "foxburrow/ltx_dit.hpp"
 #include "foxburrow/cuda_graph_session.hpp"
 #include "foxburrow/gemma3_tokenizer.hpp"
@@ -850,6 +850,7 @@ int main(int argc, char** argv) {
         // and both paths stay coherent for the whole process lifetime.
         if (const int rc = install_allocator(); rc != 0) return rc;
         foxburrow::install_managed_convolutions();
+        foxburrow::install_meta_operator_planning();
         foxburrow::initialize_lora_preparation_planner();
 
         if (!ini.server.enabled) {
@@ -1674,13 +1675,6 @@ int main(int argc, char** argv) {
         for (const auto& c : ini.gpus) {
             if (c.uuid == g_uuid) { gcfg = &c; break; }
         }
-        // Per-card LTX tiled-decode permission. Resolved once here so the
-        // decode stage asks a cheap map instead of reaching into Config on
-        // the hot path. Default false: evict rather than tile.
-        foxburrow::ltx_set_tiled_decode_allowed(
-            enabled_cuda_index[i],
-            gcfg ? foxburrow::eff_ltx_tiled_decode(*gcfg, ini.defaults)
-                 : ini.defaults.ltx_tiled_decode);
         // Per-job-type lane caps, [defaults] merged under [GPU-...]. A type with
         // no entry stays uncapped and inherits parallel_stages.
         g.set_max_parallel(gcfg ? foxburrow::eff_max_parallel(*gcfg, ini.defaults)
@@ -2352,11 +2346,6 @@ int main(int argc, char** argv) {
     }
     for (auto* card : foxburrow::Gpus::instance().all())
         if (!card->lane_indices().empty()) card->start_nvml_probe();
-    // LoRA bake backend (cpu / gpu / auto). auto → GPU on hosts whose CPU lacks AVX512 (old prod boxes
-    // that host-merge at ~20s/LoRA), CPU on AVX512 hosts (Silver). Resolved once here for the whole daemon.
-    foxburrow::set_bake_backend(foxburrow::parse_bake_backend(ini.scheduler.bake_backend));
-    spdlog::info("lora-bake backend: config='{}' → {}", ini.scheduler.bake_backend,
-                 foxburrow::bake_on_gpu() ? "GPU (inline on worker card)" : "CPU (off-GPU bake lane)");
     foxburrow::set_use_predicted_free_ms(ini.scheduler.use_predicted_free_ms);   // §S.3.1 (default off)
     // §U.7 SLA force budgets → urgency broker (no premium > 2 min, no free > 5 min by default).
     foxburrow::broker_instance().set_urgency_budgets(ini.scheduler.urgency_premium_budget_ms,

@@ -437,6 +437,7 @@ add_library(foxburrow_core STATIC
     src/ltx_pixel_norm.cu
     src/ltx_vae_resource_plan.cpp
     src/ltx_resource_plan.cpp
+    src/sage_resource_plan.cpp
     src/realesrgan.cpp
     src/regional.cpp
     src/qwen3_tokenizer.cpp
@@ -455,6 +456,7 @@ add_library(foxburrow_core STATIC
     src/block_prefetcher.cpp
     src/fp8_native.cpp
     src/sampler_resource_plan.cpp
+    src/meta_operator_plan.cpp
     src/sampler.cpp
     src/brownian_tree.cpp
     src/siglip2.cpp
@@ -474,7 +476,6 @@ add_library(foxburrow_core STATIC
     src/ltx_text.cpp
     src/ltx_tae.cpp
     src/ltx_vae.cpp
-    src/ltx_upsampler.cpp
     src/ltx_dit.cpp
     src/cuda_graph_session.cpp
     src/minimax_h3_dit.cpp
@@ -487,6 +488,7 @@ add_library(foxburrow_core STATIC
     src/minimax_h3_audio_vae.cpp
     src/minimax_h3_text.cpp
     src/minimax_h3_pipeline.cpp
+    src/h3_resource_plan.cpp
     src/ltx_pipeline.cpp
     src/shared_module_guard.cpp
     src/nvfp4.cpp

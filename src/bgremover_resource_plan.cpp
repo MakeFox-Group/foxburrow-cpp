@@ -91,7 +91,8 @@ public:
         return tensor(std::move(shape), inputs.front().dtype);
     }
     Value mask(std::int64_t height, std::int64_t width, int window) {
-        const auto windows = height / window * (width / window), tokens = window * window;
+        const auto windows = height / window * (width / window);
+        const auto tokens = static_cast<std::int64_t>(window) * window;
         const auto labels = tensor({1, height, width, 1}, c10::kFloat);
         const auto partition = live.like(labels);
         auto differences = tensor({windows, tokens, tokens}, c10::kFloat);

@@ -64,6 +64,10 @@ at::Tensor nvfp4_linear(const at::Tensor& x_bf16,
                         const at::Tensor& bias);
 
 
+// Fused device dequantization; CPU/Meta conversion remains in nvfp4.cpp.
+at::Tensor dequantize_cuda(const at::Tensor& packed, const at::Tensor& scale,
+                          float global_scale, std::int64_t input_width, bool blocked_scale);
+
 // Fused activation quantisation (nvfp4_quant.cu). Returns
 //   {packed [M,K/2] u8, block_scale [M,NB] e4m3 UNswizzled, global_scale [1] f32}
 // -- the block scale is NOT yet in the hardware's blocked layout; the caller

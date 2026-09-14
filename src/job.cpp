@@ -316,9 +316,9 @@ public:
     }
     void run(Lane& lane, StageBus& bus) override {
         PreparedTaggerInput input;
-        input.image = take_or_cached(bus, inputs()[0], lane.card().device());
-        input.coordinates = take_or_cached(bus, inputs()[1], lane.card().device());
-        input.valid = take_or_cached(bus, inputs()[2], lane.card().device());
+        input.image = take_or_cached(bus, 0, lane.card().device());
+        input.coordinates = take_or_cached(bus, 1, lane.card().device());
+        input.valid = take_or_cached(bus, 2, lane.card().device());
         input.grid_height = grid_height_; input.grid_width = grid_width_;
         TagParams params;
         params.tagger_name = prepared_model()->key().ref.label;
@@ -498,7 +498,7 @@ public:
         return {bgremover_resource_plan(prepared_model(), card)};
     }
     void run(Lane& lane, StageBus& bus) override {
-        const auto input = take_or_cached(bus, inputs().front(), lane.card().device());
+        const auto input = take_or_cached(bus, 0, lane.card().device());
         auto result = run_bgremove(prepared_model()->key().ref.label, lane.card().device(), input);
         bus.publish(id(), 0, std::move(result), lane.card().device());
     }
@@ -542,8 +542,8 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     void run(Lane&, StageBus& bus) override {
-        const auto logit = take_or_cached(bus, inputs()[0], torch::Device(torch::kCPU));
-        const auto image = take_or_cached(bus, inputs()[1], torch::Device(torch::kCPU));
+        const auto logit = take_or_cached(bus, 0, torch::Device(torch::kCPU));
+        const auto image = take_or_cached(bus, 1, torch::Device(torch::kCPU));
         JobResult result;
         result.content_type = "image/png";
         result.bytes = finalize_bgremove(image, logit, format_);
@@ -595,7 +595,7 @@ public:
         UpscaleParams params;
         params.upscaler_name = prepared_model()->key().ref.label;
         params.tile_pad = tile_pad_;
-        const auto input = take_or_cached(bus, inputs().front(), lane.card().device());
+        const auto input = take_or_cached(bus, 0, lane.card().device());
         auto result = run_upscale(params, lane.card().device(), input);
         JobResult output;
         output.content_type = "image/png";

@@ -75,6 +75,7 @@ struct FileVersion {
         if (::fstat(fd, &s) != 0 || !S_ISREG(s.st_mode)) return std::nullopt;
         return FileVersion{s.st_dev, s.st_ino, s.st_size, s.st_mtim, s.st_ctim};
     }
+    friend bool operator!=(const FileVersion& a, const FileVersion& b) { return !(a == b); }
     friend bool operator==(const FileVersion& a, const FileVersion& b) {
         return a.device == b.device && a.inode == b.inode && a.size == b.size &&
             a.modified.tv_sec == b.modified.tv_sec && a.modified.tv_nsec == b.modified.tv_nsec &&

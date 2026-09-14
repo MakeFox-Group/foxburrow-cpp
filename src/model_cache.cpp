@@ -552,7 +552,7 @@ void ModelPool::HostReservation::bind(const void* identity) {
 void ModelPool::HostReservation::retire_locked_() noexcept {
     if (!ledger_) return;
     if (identity_) {
-        const auto erased = ledger_->allocations.erase(identity_);
+        [[maybe_unused]] const auto erased = ledger_->allocations.erase(identity_);
         assert(erased == 1);
     } else {
         assert(ledger_->pending >= bytes_);

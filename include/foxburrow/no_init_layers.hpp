@@ -1,4 +1,5 @@
 #pragma once
+#include "foxburrow/meta_operator_plan.hpp"
 
 // foxburrow::nn::{Linear, Conv2d, LayerNorm, GroupNorm, Embedding}
 //
@@ -23,6 +24,7 @@
 // GPU via set_data(), then the safetensors loader writes real weights there.
 
 #include "foxburrow/cuda_arena.hpp"   // fb::current_lane / kMaxLanes
+#include "foxburrow/shape_module_construction.hpp"
 
 #include <array>
 #include <mutex>
@@ -155,9 +157,9 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
 
     void reset() override {
         weight = register_parameter(
-            "weight", torch::empty({out_features_, in_features_}));
+            "weight", construction_empty({out_features_, in_features_}));
         if (with_bias_) {
-            bias = register_parameter("bias", torch::empty({out_features_}));
+            bias = register_parameter("bias", construction_empty({out_features_}));
         } else {
             bias = register_parameter("bias", {}, /*requires_grad=*/false);
         }
@@ -265,6 +267,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     }
 
     torch::Tensor forward_impl(const torch::Tensor& input_raw) {
+        if (input_raw.is_meta()) {
+            auto* scope = MetaOperatorPlanningScope::current();
+            TORCH_CHECK(scope, "linear metadata execution requires a native planning scope");
+            const auto outputs = weight_fp4.defined() && weight_fp4.numel() ? weight_fp4.size(0)
+                : (weight_fp8.defined() && weight_fp8.numel() ? weight_fp8.size(0) : out_features_);
+            scope->plan().compute_operations += 2.0 * input_raw.numel() * outputs;
+            ++scope->plan().operator_invocations;
+        }
         const torch::Tensor input = pre_quant_scale.defined()
             ? input_raw * pre_quant_scale.to(input_raw.scalar_type())
             : input_raw;
@@ -557,7 +567,9 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         const bool poison = foxburrow::fp8::nan_trace_amax_on()
                             && tr_p.armed.load(std::memory_order_relaxed)
                             && work_dt == torch::kHalf;
-        if (poison) {
+        if (q.x_fp8.is_meta()) {
+            out2 = at::empty(sizes_out, q.x_fp8.options().dtype(work_dt));
+        } else if (poison) {
             out2 = at::empty(sizes_out, q.x_fp8.options().dtype(work_dt));
             foxburrow::fp8::poison_fp16(out2);
             at::_scaled_mm_out(out2, q.x_fp8, weight_fp8.t(), q.x_scale,
@@ -925,7 +937,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         torch::NoGradGuard ng;
         const auto dev = weight_fp8.device();
         auto w = weight_fp8.to(torch::kFloat32);                       // (N,K)
-        w.mul_(weight_scale.reshape({1}).to(torch::kFloat32).item<float>());
+        const auto scale = weight_scale.reshape({1}).to(torch::kFloat32);
+        w.mul_(scale.is_meta() ? 1.0f : scale.item<float>());
         if (weight_scale_res.defined() && weight_scale_res.numel() > 0)
             w.mul_(weight_scale_res.to(torch::kFloat32).reshape({-1, 1}));   // per-channel
         weight.set_data(w.to(dt).contiguous());
@@ -969,17 +982,17 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         const auto f8  = torch::TensorOptions().dtype(torch::kFloat8_e4m3fn);
         const auto f32 = torch::TensorOptions().dtype(torch::kFloat32);
         if (!fp8_registered_) {
-            weight_fp8   = register_buffer("weight_fp8",   torch::empty({N, K}, f8));
-            weight_scale = register_buffer("weight_scale", torch::empty({1},    f32));
+            weight_fp8   = register_buffer("weight_fp8",   construction_empty({N, K}, f8));
+            weight_scale = register_buffer("weight_scale", construction_empty({1},    f32));
             fp8_registered_ = true;
         }
         if (per_channel && !fp8_res_registered_) {
             weight_scale_res = register_buffer(
                 "weight_scale_res",
-                torch::empty({N}, torch::TensorOptions().dtype(torch::kBFloat16)));
+                construction_empty({N}, torch::TensorOptions().dtype(torch::kBFloat16)));
             fp8_res_registered_ = true;
         }
-        weight.set_data(torch::empty({0}, weight.options()));
+        weight.set_data(construction_empty({0}, weight.options()));
         fp8_gemm_ = true;
         set_calibrating_(load_act_scale_() <= 0.0f);
     }
@@ -1303,7 +1316,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // Takes the UNSWIZZLED [N, K/16] scale (nvfp4_unswizzle_scale), because the
     // kernel indexes it per element.
     void use_nvfp4_weight_only(torch::Tensor packed, torch::Tensor plain_scale,
-                               torch::Tensor global_scale) {
+                               torch::Tensor global_scale, float global_scale_host) {
         auto adopt = [](torch::Tensor& dst, const torch::Tensor& src) {
             if (dst.defined() && src.defined()
                 && dst.scalar_type() == src.scalar_type()
@@ -1325,7 +1338,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             adopt(weight_scale_plain, plain_scale);
             adopt(weight_scale_2,     global_scale);
         }
-        weight_scale_2_host_ = global_scale.to(torch::kFloat32).item<float>();   // once, here
+        weight_scale_2_host_ = global_scale_host;
         nvfp4_w4a16_ = true;
     }
 
@@ -1657,11 +1670,11 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
 
     void reset() override {
         weight = register_parameter(
-            "weight", torch::empty({out_channels_,
+            "weight", construction_empty({out_channels_,
                                     in_channels_ / groups_,
                                     kernel_size_, kernel_size_}));
         if (with_bias_) {
-            bias = register_parameter("bias", torch::empty({out_channels_}));
+            bias = register_parameter("bias", construction_empty({out_channels_}));
         } else {
             bias = register_parameter("bias", {}, /*requires_grad=*/false);
         }
@@ -1724,8 +1737,8 @@ struct LayerNormImpl : torch::nn::Cloneable<LayerNormImpl> {
 
     void reset() override {
         if (affine_) {
-            weight = register_parameter("weight", torch::empty(normalized_shape_));
-            bias   = register_parameter("bias",   torch::empty(normalized_shape_));
+            weight = register_parameter("weight", construction_empty(normalized_shape_));
+            bias   = register_parameter("bias",   construction_empty(normalized_shape_));
         } else {
             weight = register_parameter("weight", {}, /*requires_grad=*/false);
             bias   = register_parameter("bias",   {}, /*requires_grad=*/false);
@@ -1733,6 +1746,17 @@ struct LayerNormImpl : torch::nn::Cloneable<LayerNormImpl> {
     }
 
     torch::Tensor forward(const torch::Tensor& input) {
+        if (input.is_meta()) {
+            const auto contiguous = input.contiguous();
+            const auto output = at::empty(contiguous.sizes(), contiguous.options());
+            int64_t columns = 1;
+            for (const auto n : normalized_shape_) columns *= n;
+            const auto options = input.options().dtype(input.scalar_type() == at::kDouble ? at::kDouble : at::kFloat);
+            [[maybe_unused]] const auto mean = at::empty({input.numel() / columns}, options);
+            [[maybe_unused]] const auto rstd = at::empty({input.numel() / columns}, options);
+            return output;
+        }
+
         if (loras.empty())
             return at::layer_norm(input, normalized_shape_, weight, bias, eps_,
                                   /*cudnn_enable=*/true);
@@ -1774,8 +1798,8 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
 
     void reset() override {
         if (affine_) {
-            weight = register_parameter("weight", torch::empty({num_channels_}));
-            bias   = register_parameter("bias",   torch::empty({num_channels_}));
+            weight = register_parameter("weight", construction_empty({num_channels_}));
+            bias   = register_parameter("bias",   construction_empty({num_channels_}));
         } else {
             weight = register_parameter("weight", {}, /*requires_grad=*/false);
             bias   = register_parameter("bias",   {}, /*requires_grad=*/false);
@@ -1783,6 +1807,25 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
     }
 
     torch::Tensor forward(const torch::Tensor& input) {
+        if (input.is_meta()) {
+            const auto contiguous = input.contiguous();
+            const auto output = at::empty(contiguous.sizes(), contiguous.options());
+            const auto n = input.size(0), c = input.size(1);
+            [[maybe_unused]] const auto mean = at::empty({n, num_groups_}, input.options());
+            [[maybe_unused]] const auto rstd = at::empty({n, num_groups_}, input.options());
+            const auto options = input.options().dtype(input.scalar_type() == at::kDouble ? at::kDouble : at::kFloat);
+            std::vector<at::Tensor> scratch;
+            if (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16) {
+                scratch.push_back(at::empty({n, num_groups_}, options));
+                scratch.push_back(at::empty({n, num_groups_}, options));
+            }
+            if (input.numel() / (n * c) > 1 && affine_) {
+                scratch.push_back(at::empty({n, c}, options));
+                scratch.push_back(at::empty({n, c}, options));
+            }
+            return output;
+        }
+
         if (loras.empty())
             return at::group_norm(input, num_groups_, weight, bias, eps_,
                                   /*cudnn_enabled=*/true);
@@ -1821,7 +1864,7 @@ struct EmbeddingImpl : torch::nn::Cloneable<EmbeddingImpl> {
 
     void reset() override {
         weight = register_parameter(
-            "weight", torch::empty({num_embeddings_, embedding_dim_}));
+            "weight", construction_empty({num_embeddings_, embedding_dim_}));
     }
 
     torch::Tensor forward(const torch::Tensor& input) {

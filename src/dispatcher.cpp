@@ -1,3 +1,4 @@
+#include "foxburrow/lora.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/cuda_allocator.hpp"   // emptyStockCache on family switch
 #include "foxburrow/runtime_tuning.hpp"
@@ -1268,7 +1269,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
                 if (!qwen_tok) throw std::runtime_error("Anima requested but Qwen3 tokenizer not loaded");
                 if (!t5_tok)   throw std::runtime_error("Anima requested but T5 tokenizer not loaded");
                 // Resident-load pipeline (no DiT streaming/prefetch).
-                auto ap = std::make_unique<AnimaPipeline>(w->device, c10::kBFloat16, *qwen_tok, *t5_tok);
+                auto ap = std::make_unique<AnimaPipeline>(w->device, c10::kBFloat16);
                 // Share SDXL's host-RAM checkpoint pool so a baked DiT survives VRAM eviction.
                 p = std::move(ap);
                 break;
@@ -1768,7 +1769,6 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             next->base = *source;
             next->label = entry->name;
             next->inference_dtype = config_.inference_dtype;
-            next->gpu_bake = bake_on_gpu();
             next->request_sig = lora_request_identity(req.loras);
             const std::string chosen = req.vae_override == "embedded" ? std::string{}
                 : !req.vae_override.empty() ? req.vae_override : config_.vae_sdxl_default;
@@ -1814,7 +1814,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             next->stack_sig = resolved_stack_sig(next->stack);
             // A warm host bake can outlive the clean checkpoint. Reuse it
             // directly instead of requiring or reloading the clean bag first.
-            if (!next->gpu_bake && !next->stack.empty()) {
+            if (!next->stack.empty()) {
                 const auto key = pool_key(next->base, next->stack_sig);
                 next->checkpoint_master = ModelCache::system().pool_for(key.type()).get(key);
                 next->baked = static_cast<bool>(next->checkpoint_master);
@@ -1836,7 +1836,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             if (!next->checkpoint || next->checkpoint->source_sha256 != next->base.sha256)
                 throw std::runtime_error("SDXL source changed during preparation: " + next->base.path.string());
         }
-        if (require_bake && !next->gpu_bake && !next->baked && !next->stack.empty()) {
+        if (require_bake && !next->baked && !next->stack.empty()) {
             const auto key = pool_key(next->base, next->stack_sig);
             auto& pool = ModelCache::system().pool_for(key.type());
             const auto clean = next->checkpoint;
@@ -1899,11 +1899,6 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
         }
         owner.add_hold(result->verified_vae_source.prepare(
             ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, result->vae_label}, conversions));
-    }
-    if (!cached_only && result) {
-        const auto base = unet_content_key(result->checkpoint->unet_payload,
-            result->gpu_bake ? result->stack_sig : std::string{}, result->inference_dtype, result->label);
-        if (auto fp8 = prepare_sdxl_fp8_host(base, result->label, result->inference_dtype)) owner.add_hold(fp8);
     }
     return result;
 }
@@ -1995,7 +1990,7 @@ void Dispatcher::wire_pool_eviction() {
 PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
     if (req.prepared_sdxl && (!prepared || !prepared->metadata_ready ||
-        (!prepared->gpu_bake && !prepared->baked && !prepared->stack.empty())))
+        (!prepared->baked && !prepared->stack.empty())))
         throw std::logic_error("SDXL GPU execution preceded CPU preparation");
     if (prepared && prepared->request_sig != lora_request_identity(req.loras))
         throw std::logic_error("SDXL request changed after content preparation");
@@ -2254,10 +2249,8 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             throw std::logic_error("SDXL execution requires a prepared model identity");
         bundle.vae = prepared->verified_vae_source;
         bundle.sdxl_ckpt = prepared->checkpoint;
-        if (prepared->gpu_bake) {
-            bundle.pending_bake_stack = prepared->stack;
-            bundle.pending_bake_sig = prepared->stack_sig;
-        } else if (prepared->baked) {
+        bundle.sdxl_prepared = prepared;
+        if (prepared->baked) {
             req.resolved_loras.clear();
         }
     }
@@ -2268,9 +2261,12 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     result.request_signature = lora_request_identity(req.loras);
     result.bundle = std::move(bundle);
     result.loras = req.resolved_loras;
+    if (family == ModelFamily::MinimaxH3)
+        result.h3_inputs = prepare_h3_inputs(req, result.bundle);
     if (family == ModelFamily::Anima) {
         if (!qwen_tok_ || !t5_tok_) throw std::runtime_error("Anima tokenizers are not initialized");
         result.anima_text = prepare_anima_text(req, *qwen_tok_, *t5_tok_);
+        result.anima_dit_weights = std::make_shared<PreparedAnimaPublication>();
     }
     if (family == ModelFamily::ZImage || family == ModelFamily::Flux2) {
         if (!qwen_tok_) throw std::runtime_error("diffusion text preparation has no Qwen3 tokenizer");
@@ -2345,6 +2341,12 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
             const auto entry = source->get(key);
             if (!entry) throw std::logic_error("prepared source lost a header entry");
             const auto dtype = safetensors_dtype_to_torch(entry->dtype);
+            if (prepared.family == ModelFamily::MinimaxH3) {
+                const auto component = source == &prepared.bundle.text_encoder ? ModelSubkind::H3Text :
+                    source == &prepared.bundle.vae ? ModelSubkind::H3VideoVae :
+                    source == &prepared.bundle.audio_vae ? ModelSubkind::H3AudioVae : ModelSubkind::H3Dit;
+                conversions.emplace_back(key, h3_prepared_tensor_dtype(key, dtype, component, config_.inference_dtype));
+            }
             if (source == &prepared.bundle.text_encoder &&
                 (prepared.family == ModelFamily::ZImage || prepared.family == ModelFamily::Flux2 ||
                  prepared.family == ModelFamily::Anima))
@@ -2383,6 +2385,13 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
         storage->prepared_inputs.push_back(factors);
         prepared.text_lora_factors->publish(factors);
     }
+    if (prepared.family == ModelFamily::Anima &&
+        std::find(components.begin(), components.end(), ModelSubkind::AnimaDit) != components.end()) {
+        if (!prepared.anima_dit_weights) throw std::logic_error("Anima preparation has no DiT publication");
+        auto weights = prepare_anima_dit_weights(prepared, config_.inference_dtype);
+        storage->owners.push_back(weights);
+        prepared.anima_dit_weights->publish(weights);
+    }
     return storage;
 }
 
@@ -2395,7 +2404,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     if (req.prepared_sdxl) {
         const auto sdxl = req.prepared_sdxl->snapshot();
         if (!sdxl || !sdxl->metadata_ready ||
-            (!sdxl->gpu_bake && !sdxl->baked && !sdxl->stack.empty()))
+            (!sdxl->baked && !sdxl->stack.empty()))
             throw std::logic_error("SDXL GPU execution preceded CPU preparation");
         if (sdxl->request_sig != lora_request_identity(req.loras))
             throw std::logic_error("SDXL request changed after host preparation");
@@ -2403,10 +2412,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         prepared.label = sdxl->label;
         prepared.bundle.vae = sdxl->verified_vae_source;
         prepared.bundle.sdxl_ckpt = sdxl->checkpoint;
-        if (sdxl->gpu_bake) {
-            prepared.bundle.pending_bake_stack = sdxl->stack;
-            prepared.bundle.pending_bake_sig = sdxl->stack_sig;
-        }
+        prepared.bundle.sdxl_prepared = sdxl;
         req.resolved_loras = sdxl->baked ? decltype(req.resolved_loras){} : sdxl->stack;
     } else {
         if (!req.prepared_host || req.prepared_host->attempt_id != stage_load_attempt_id())

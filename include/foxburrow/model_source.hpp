@@ -132,6 +132,7 @@ public:
     std::shared_ptr<ModelBase> prepare(const ModelRef& role,
         const SafetensorsFile::TensorPreparations& tensors = {}) const;
 
+
 private:
     // The process cache owns current headers; this source retains exactly its
     // captured snapshot. Copies share the hold so returned references survive

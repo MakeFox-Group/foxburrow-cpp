@@ -2,6 +2,7 @@
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/Exceptions.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -119,6 +120,11 @@ std::shared_ptr<const LinearPlan> prepare_linear(int device, std::int64_t m,
 }
 
 bool has_nvfp4_tensorcores(torch::Device device) {
+    if (device.is_meta()) {
+        const auto* scope = MetaOperatorPlanningScope::current();
+        TORCH_CHECK(scope, "NVFP4 metadata hardware query requires a native planning scope");
+        device = torch::Device(torch::kCUDA, scope->cuda_index());
+    }
     if (!device.is_cuda()) return false;
     std::lock_guard lock(caps_mutex);
     const int index = device.index();
@@ -132,6 +138,25 @@ bool has_nvfp4_tensorcores(torch::Device device) {
 at::Tensor nvfp4_linear(const at::Tensor& input, const at::Tensor& weight,
                        const at::Tensor& weight_blocks, const at::Tensor& weight_global,
                        const at::Tensor& bias) {
+    if (input.is_meta()) {
+        auto* scope = MetaOperatorPlanningScope::current();
+        TORCH_CHECK(scope, "NVFP4 metadata execution requires a native planning scope");
+        const auto k = input.size(-1), n = weight.size(0), m = input.numel() / k;
+        const auto selected = prepare_linear(scope->cuda_index(), m, n, k,
+            bias.defined() && bias.numel(), scope->workspace_limit());
+        auto& declarations = scope->plan().nvfp4_plans;
+        if (std::find(declarations.begin(), declarations.end(), selected) == declarations.end())
+            declarations.push_back(selected);
+        auto [packed, scales, global] = quant_activation_cuda(input);
+        const auto blocked = to_blocked(scales);
+        const auto alpha = (global * weight_global.to(torch::kFloat32)).contiguous();
+        const auto beta = torch::zeros({1}, alpha.options());
+        auto result = torch::empty({m, n}, input.options());
+        const auto bias_value = bias.defined() ? bias.to(torch::kBFloat16).contiguous() : at::Tensor();
+        const auto workspace = scope->workspace(selected->workspace_bytes);
+        auto shape = input.sizes().vec(); shape.back() = n;
+        return result.reshape(shape);
+    }
     TORCH_CHECK(input.is_cuda() && input.scalar_type() == torch::kBFloat16 && input.dim() >= 2,
                 "nvfp4: input must be a CUDA bf16 tensor of rank >= 2");
     const auto device = input.device();

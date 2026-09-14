@@ -1,3 +1,4 @@
+#include "foxburrow/h3_resource_plan.hpp"
 #include "foxburrow/stage_decomposers.hpp"
 
 #include "foxburrow/cost_model.hpp"   // vram_coeff coefficient home
@@ -15,6 +16,7 @@
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/stage.hpp"
+#include "foxburrow/size_class.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/prepared_generate_model.hpp"
@@ -226,7 +228,7 @@ public:
             const auto negative = req.cfg_scale > 1.0 && !req.negative_prompt.empty()
                 ? std::optional<std::string>(req.negative_prompt) : std::nullopt;
             storage->prepared_inputs.push_back(prepare_ltx_text(prepared->bundle.text_encoder,
-                                                               req.prompt, negative));
+                                                               req.positive_prompt, negative));
         }
         if (target->op_tag() == "ltx_image_encode") {
             const auto image = LtxPipeline::prepare_image(job->params(),
@@ -819,12 +821,19 @@ public:
     std::size_t footprint_edge() const override {
         return static_cast<std::size_t>(std::max({0, width_, height_}));
     }
-    std::size_t expected_vram_cost(const Gpu& gpu) const override {
-        // UNet + activations at this pass's resolution. CLIPs are NOT counted: the denoise reservation
-        // keeps only {UNet}, so the CLIPs used by a local re-encode are evicted before the activation peak.
-        return sdxl_component_storage(*this, gpu, {ModelSubkind::SdxlUnet})
-             + activation_bytes_for(width_, height_,
-                                    kSdxlActivationBytesPerPixel);
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        auto job = generate_job_for(*this);
+        auto request = params_copy_for(*job, this);
+        const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
+        const auto context = SdxlBaseContextRegistry::instance().get(job->attempt_id());
+        if (!prepared || !context || !context->encoded.valid()) return {};
+        const auto key = card.uuid() + ":" + request.prepared_sdxl->commitment()
+            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
+        return cached_resource_plans(key, [&] {
+            return sdxl_denoise_resource_plans(*prepared, context->encoded, request,
+                card, hires_, width_, height_, inputs);
+        });
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         torch::Tensor latent;
@@ -1318,7 +1327,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // runs INLINE on the job's own busy card (prepare_pipeline_for_generate on w->device) — a fast burst
     // that needs no pre-warm ahead of text_encode — so the cpu_bake lane stays entirely free and
     // text_encode orders after the load prep directly.
-    if (baked && !foxburrow::bake_on_gpu()) {
+    if (baked) {
         const int prep = push(std::make_shared<SdxlBakePrepStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1, load_ref));
         prep_ref = OutputRef{prep, kSlotSdxlBakeReady};
@@ -2988,14 +2997,10 @@ public:
     }
     StageRole role() const override { return StageRole::Head; }
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu& g) const override {
-        // The override travels on the request, so the cost has to be asked for
-        // the encoder THIS job named -- see h3_text_resident_bytes.
-        // Look the job up directly: generate_job_for THROWS when the parent has
-        // left the queue, and a cost query must not throw into the scheduler.
-        auto gj = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(id()));
-        return foxburrow::h3_text_resident_bytes(
-            g.device(), gj ? params_copy_for(*gj, this).text_encoder_override : std::string());
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return h3_resource_plans(*this, card, inputs);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
@@ -3005,9 +3010,6 @@ public:
         // The H3 text encoder is 14,956 MiB — the single largest resident the
         // fleet holds, and therefore reclaim's first choice every time it is
         // left unpinned. See LtxDitSampleStage::run.
-        TenancyPins stage_hold = reserve_stage_run(
-            g.device(), "h3", "text_encode", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0);
         auto out = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotH3States, out.states, g.device());
         bus.publish(id(), kSlotH3Tags,   out.tags,   g.device());
@@ -3031,21 +3033,16 @@ public:
     }
     StageRole role() const override { return StageRole::Head; }
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // One or two still frames through the encoder: scales with AREA alone,
-        // unlike every other H3 stage, which scale with area x frames.
-        return vram_coeff::kH3VideoVaeBytes
-             + static_cast<std::size_t>(geo_.width) *
-               static_cast<std::size_t>(geo_.height) * 96ull;
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return h3_resource_plans(*this, card, inputs);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        TenancyPins stage_hold = reserve_stage_run(
-            g.device(), "h3", "image_encode", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0);
         bus.publish(id(), kSlotH3Cond, pipe->stage_image_encode(req, geo_), g.device());
     }
 private:
@@ -3078,93 +3075,10 @@ public:
     std::size_t footprint_edge() const override {
         return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
     }
-    std::size_t expected_vram_cost(const Gpu& g) const override {
-        // COST WHAT THIS CARD WILL ACTUALLY DO. The DiT stays PACKED at ~4 bits
-        // only where there are fp4 tensor cores; elsewhere it dequantises on
-        // load, which COSTS four times the VRAM rather than saving any.
-        const bool fp4 = foxburrow::nvfp4::has_nvfp4_tensorcores(g.device());
-        // THE CHECKPOINT THIS JOB NAMED, not a constant picked from silicon.
-        //
-        // kH3DitBytesNvfp4 describes the ~11.7 GiB quantised builds. The bf16 HQ
-        // checkpoint is 37.5 GiB -- 3.2x larger -- and choosing between the two
-        // constants on `has_nvfp4_tensorcores` asks about the CARD when the
-        // question is about the FILE. On a 5090 (fp4-capable) a bf16 job was
-        // costed at 12200 MiB, which then passed can_ever_fit and reserved the
-        // resident price for a job that was always going to stream: measured
-        // `stage reserve (h3/dit_sample): need=23093 MiB ... available=16374`,
-        // and the job died on an OOM it did not have to hit.
-        //
-        // MEASURED FROM THE FILE, both the resident form and the streamed one.
-        // The header gives the whole checkpoint and the per-block share, which
-        // is all the streamed footprint is: everything that is not a block,
-        // plus the two blocks a minimum window holds.
-        std::size_t resident_w = 0, streamed_w = 0;
-        {
-            struct Sizes { std::size_t resident, streamed; };
-            static std::mutex mu;
-            static std::unordered_map<std::string, Sizes> cache;
-            const std::string& label = model_ref().label;
-            bool have = false;
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                if (auto it = cache.find(label); it != cache.end()) {
-                    resident_w = it->second.resident;
-                    streamed_w = it->second.streamed;
-                    have = true;
-                }
-            }
-            if (!have) {
-                try {
-                    const auto p = foxburrow::h3_dir() / (label + ".safetensors");
-                    auto h = foxburrow::SafetensorsFile::open_header(p);
-                    const std::size_t file_b   = h->sum_bytes_with_prefix("");
-                    const std::size_t blocks_b = h->sum_bytes_with_prefix("blocks.");
-                    const int layers =
-                        foxburrow::MinimaxH3DiTImpl::config_from_file(*h).num_layers;
-                    const std::size_t per_block =
-                        blocks_b / static_cast<std::size_t>(std::max(1, layers));
-                    resident_w = file_b;
-                    streamed_w = (file_b > blocks_b ? file_b - blocks_b : 0)
-                               + per_block * 2;   // in-use + in-flight
-                } catch (const std::exception&) {
-                    resident_w = 0; streamed_w = 0;
-                }
-                std::lock_guard<std::mutex> lk(mu);
-                cache[label] = {resident_w, streamed_w};
-            }
-        }
-        if (resident_w == 0) {
-            // Header unreadable: fall back to the family constants rather than
-            // guessing zero, which would read as "free".
-            resident_w = fp4 ? vram_coeff::kH3DitBytesNvfp4
-                             : vram_coeff::kH3DitBytesDequant;
-            streamed_w = resident_w;
-        }
-        // No dequantisation factor: an NVFP4 checkpoint on a card without fp4
-        // cores is refused by the loader, so the bytes that load are the bytes
-        // in the file (same rule as h3_measured_keep_bytes and load_dit).
-        std::size_t weights = resident_w;
-        // Attention over the packed sequence dominates, and the pack is one
-        // sequence: text + 2*audio_t + video_tokens rows at hidden 5376.
-        const std::size_t rows = static_cast<std::size_t>(geo_.video_tokens())
-                               + static_cast<std::size_t>(geo_.audio_t) * 2ull + 2048ull;
-        const std::size_t act = rows * 5376ull * 2ull * 24ull;
-        // A DiT THAT CANNOT BE RESIDENT DOES NOT COST THE RESIDENT PRICE.
-        //
-        // Both constants above are whole-checkpoint footprints. When the
-        // resident form does not fit the card, the pipeline streams the blocks
-        // (minimax_h3_pipeline.cpp: stream_component), and what stays on the
-        // card is the residue plus a two-block window -- about 3.2 GiB, not
-        // 12.2 or 48.8. Costing the resident price anyway made this a gate on
-        // a configuration the job was never going to use: a 12 GiB card was
-        // refused at placement (12200 > 10496 ceiling) for a five-frame clip
-        // that streams comfortably in ~2.1 GiB plus activation.
-        //
-        // Asked of the card, not assumed: if the resident form fits, that is
-        // what will run and that is what is charged.
-        if (!g.can_ever_fit(weights + act))
-            weights = streamed_w;
-        return weights + act;
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return h3_resource_plans(*this, card, inputs);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
@@ -3184,10 +3098,6 @@ public:
         // and the torch gate counted the job's OWN encoder as an
         // unreachable 11,388 MiB shortfall — second torch in 27 s, TORCH
         // COOLDOWN, job bounced (glucose 04:27:01, 0f0d005).
-        pipe->release_for_dit_sample();
-        TenancyPins stage_hold = reserve_stage_run(
-            g.device(), "h3", "dit_sample", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0);
         auto states = take_or_cached(bus, 0, g.device());
         auto tags   = take_or_cached(bus, 1, g.device());
         auto cond   = has_cond_ ? take_or_cached(bus, 2, g.device()) : torch::Tensor();
@@ -3221,28 +3131,16 @@ public:
     std::size_t footprint_edge() const override {
         return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
     }
-    std::size_t expected_vram_cost(const Gpu& g) const override {
-        // COST WHAT THE STAGE WILL DO, NOT ITS UPPER BOUND. The ViT decoder runs
-        // in overlapping temporal WINDOWS, so its working set is bounded by the
-        // window rather than by the clip; only the output buffer scales with the
-        // whole thing. Declaring the untiled peak here would make it the job's
-        // whole admission cost and serialise a multi-lane card for nothing.
-        const std::size_t window = vram_coeff::kH3VideoVaeBytes
-            + static_cast<std::size_t>(geo_.width) *
-              static_cast<std::size_t>(geo_.height) * 20ull * 6ull;
-        const std::size_t total = window + h3_clip_bytes(geo_);
-        const std::size_t ceiling = g.arena_total_vram();
-        if (ceiling == 0 || total <= ceiling) return total;
-        return std::min(total, vram_coeff::kH3VideoVaeBytes + (ceiling / 3) * 2);
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return h3_resource_plans(*this, card, inputs);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        TenancyPins stage_hold = reserve_stage_run(
-            g.device(), "h3", "vae_decode", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0);
         auto latent = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotH3Clip,
                     pipe->stage_vae_decode(req, geo_, latent), g.device());
@@ -3268,22 +3166,16 @@ public:
     }
     StageRole role() const override { return StageRole::TailDrain; }
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // BigVGAN upsamples 800x, so the widest intermediate is ~1024 channels
-        // at the latent rate and the final one is 8 channels at 32 kHz. Both are
-        // small; the vocoder's cost is its weights plus a few seconds of audio.
-        const std::size_t samples =
-            static_cast<std::size_t>(geo_.audio_t) * 800ull * 2ull;
-        return vram_coeff::kH3AudioVaeBytes + samples * 4ull * 40ull;
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return h3_resource_plans(*this, card, inputs);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        TenancyPins stage_hold = reserve_stage_run(
-            g.device(), "h3", "audio_decode", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0);
         auto latent = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotH3Wave,
                     pipe->stage_audio_decode(req, geo_, latent), g.device());
@@ -3308,25 +3200,10 @@ public:
     StageRole role() const override { return StageRole::TailDrain; }
     // Retain decoded clip and audio through a bounded retry of this stage.
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu& gpu) const override {
-        // NVENC ALLOCATES OUTSIDE THE TORCH CACHING ALLOCATOR, so none of this is
-        // visible to the ledger unless the stage declares it: the NV12 input
-        // surface, the decoded-picture buffer, and the driver-side session.
-        // Under-declaring costs the whole job after minutes of sampling; over-
-        // declaring costs one eviction.
-        constexpr std::size_t kNvencBppFloor     = 16ull;
-        // MEASURED (2026-08-10, sucrose, 2,837 encode windows / 2.7 h prod
-        // video, §5.1 amendment): driver-side session cost at ~0.8 MP is
-        // bounded <= 20 MiB — the old 320 MiB floor was ~16x over and cost
-        // a needless eviction per encode. 32 MiB keeps a 60%% margin over
-        // the measurement; the per-pixel term above carries the
-        // frame-size-scaled share (DPB grows with resolution).
-        constexpr std::size_t kNvencSessionFloor = 32ull * 1024 * 1024;
-        return h3_clip_bytes(geo_)
-             + static_cast<std::size_t>(geo_.width) *
-               static_cast<std::size_t>(geo_.height) * kNvencBppFloor
-             + kNvencSessionFloor
-             + video_encoder_surface_bytes(geo_.width, geo_.height, gpu.cuda_index());
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return h3_resource_plans(*this, card, inputs);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
@@ -3337,9 +3214,6 @@ public:
         // allocator, so without a reservation here nothing evicts the DiT/VAE
         // still resident from sampling and the session opens against scraps.
         // keep_set() is empty BY DESIGN — the encode needs no model weights.
-        TenancyPins enc_hold = reserve_stage_run(
-            g.device(), "h3", "encode_video", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0);
 
         auto clip = take_or_cached(bus, 0, g.device());
         auto wave = take_or_cached(bus, 1, g.device());

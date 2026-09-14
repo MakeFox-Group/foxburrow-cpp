@@ -1,3 +1,4 @@
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_text.hpp"
 #include "foxburrow/weight_transfer.hpp"
@@ -77,10 +78,10 @@ void H3VisionBlockImpl::reset() {
     proj = register_module("proj", nn::Linear(hidden_, hidden_, true));
     fc1  = register_module("fc1",  nn::Linear(hidden_, intermediate_, true));
     fc2  = register_module("fc2",  nn::Linear(intermediate_, hidden_, true));
-    norm1_w = register_parameter("norm1_w", torch::empty({hidden_}));
-    norm1_b = register_parameter("norm1_b", torch::empty({hidden_}));
-    norm2_w = register_parameter("norm2_w", torch::empty({hidden_}));
-    norm2_b = register_parameter("norm2_b", torch::empty({hidden_}));
+    norm1_w = register_parameter("norm1_w", nn::construction_empty({hidden_}));
+    norm1_b = register_parameter("norm1_b", nn::construction_empty({hidden_}));
+    norm2_w = register_parameter("norm2_w", nn::construction_empty({hidden_}));
+    norm2_b = register_parameter("norm2_b", nn::construction_empty({hidden_}));
 }
 
 torch::Tensor H3VisionBlockImpl::forward(const torch::Tensor& x_in,
@@ -126,8 +127,8 @@ void H3VisionMergerImpl::reset() {
     const int64_t nw = post_shuffle_ ? merge_dim_ : hidden_;
     fc1 = register_module("fc1", nn::Linear(merge_dim_, merge_dim_, true));
     fc2 = register_module("fc2", nn::Linear(merge_dim_, out_hidden_, true));
-    norm_w = register_parameter("norm_w", torch::empty({nw}));
-    norm_b = register_parameter("norm_b", torch::empty({nw}));
+    norm_w = register_parameter("norm_w", nn::construction_empty({nw}));
+    norm_b = register_parameter("norm_b", nn::construction_empty({nw}));
 }
 
 torch::Tensor H3VisionMergerImpl::forward(const torch::Tensor& x) {
@@ -147,7 +148,7 @@ void MinimaxH3VisionImpl::reset() {
     const int64_t patch_in = 3 * cfg_.temporal_patch * cfg_.patch_size * cfg_.patch_size;
     patch_proj = register_module("patch_proj", nn::Linear(patch_in, cfg_.vis_hidden, true));
     pos_embed_w = register_buffer("pos_embed_w",
-        torch::empty({cfg_.num_pos_embed, cfg_.vis_hidden}));
+        nn::construction_empty({cfg_.num_pos_embed, cfg_.vis_hidden}));
     blocks_.clear();
     for (int i = 0; i < cfg_.vis_depth; ++i)
         blocks_.push_back(register_module("vblock" + std::to_string(i),
@@ -284,7 +285,7 @@ void MinimaxH3VisionImpl::load(const WeightSource& f, torch::Device device,
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; spdlog::warn("[h3-vision] missing {}", key); return; }
-        dst.set_data(upload_weight_tensor(f.materialize(key).to(dt), device));
+        dst.set_data(upload_weight_tensor(f.materialize_ready(key, dt), device));
         ++loaded;
     };
     {
@@ -341,13 +342,16 @@ MinimaxH3TextEncoderImpl::MinimaxH3TextEncoderImpl(const MinimaxH3TextConfig& cf
 
 void MinimaxH3TextEncoderImpl::reset() {
     embed_weight_i8 = register_buffer("embed_weight_i8",
-        torch::empty({cfg_.vocab, cfg_.hidden}, torch::kInt8));
+        nn::construction_empty({cfg_.vocab, cfg_.hidden}, torch::kInt8));
     embed_scale = register_buffer("embed_scale",
-        torch::empty({cfg_.vocab, 1}, torch::kFloat32));
+        nn::construction_empty({cfg_.vocab, 1}, torch::kFloat32));
     llm = register_module("llm", Qwen3Model(
         static_cast<int>(cfg_.vocab), static_cast<int>(cfg_.hidden), cfg_.num_layers,
         cfg_.num_heads, cfg_.num_kv_heads, static_cast<int>(cfg_.head_dim),
         static_cast<int>(cfg_.intermediate), cfg_.rope_theta));
+    // H3 supplies its own quantized embedding and deliberately has no final norm.
+    llm->embed_tokens->weight.set_data(nn::construction_empty({0}));
+    llm->norm->weight.set_data(nn::construction_empty({0}));
     visual = register_module("visual", MinimaxH3Vision(cfg_));
 }
 
@@ -435,7 +439,7 @@ torch::Tensor MinimaxH3TextEncoderImpl::embed_ids(const torch::Tensor& ids) cons
     const bool per_row = embed_scale.dim() >= 1
                       && embed_scale.size(0) == embed_weight_i8.size(0);
     if (!per_row)
-        return (rows * embed_scale.reshape({-1})[0].item<double>()).to(dtype_);
+        return (rows * embed_scale.reshape({-1})[0]).to(dtype_);
 
     // Per-ROW int8 scale: the dequantisation depends on which token was looked
     // up, so it cannot be folded into a single tensor-wide factor.
@@ -470,7 +474,7 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; spdlog::warn("[h3-text] missing {}", key); return; }
-        dst.set_data(upload_weight_tensor(f.materialize(key).to(dt), device));
+        dst.set_data(upload_weight_tensor(f.materialize_ready(key, dt), device));
     };
 
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
@@ -488,7 +492,8 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
                           .contiguous();
             auto g2 = upload_weight_tensor(f.materialize(base + ".weight_scale_2")
                           .to(torch::kFloat32), device);
-            l->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2));
+            l->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2),
+                f.materialize(base + ".weight_scale_2").to(torch::kFloat32).item<float>());
             l->weight.set_data(at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++packed;
@@ -692,39 +697,36 @@ void MinimaxH3TextEncoderImpl::load(const WeightSource& f, const std::filesystem
                  cfg_.vis_hidden);
 }
 
-MinimaxH3TextEncoderImpl::Encoded
-MinimaxH3TextEncoderImpl::encode(const std::string& prompt,
-                                 const std::vector<torch::Tensor>& images) {
+std::shared_ptr<const PreparedH3Text> prepare_h3_text(
+    const std::string& prompt, const std::vector<torch::Tensor>& images,
+    const MinimaxH3TextConfig& cfg_, const Qwen3Tokenizer& tokenizer) {
     torch::NoGradGuard ng;
-    if (!tok_) throw std::runtime_error("minimax-h3 text: no tokenizer set");
-
-    // ---- run the vision tower first: its output length decides the layout --
-    std::vector<H3VisionOutput> vis;
-    vis.reserve(images.size());
-    for (const auto& img : images) {
-        auto [patches, grid] = MinimaxH3VisionImpl::preprocess(img, cfg_);
-        vis.push_back(visual->forward(patches, grid.first, grid.second));
+    auto prepared = std::make_shared<PreparedH3Text>();
+    auto& vis = prepared->images;
+    for (const auto& image : images) {
+        if (!image.device().is_cpu()) throw std::logic_error("H3 text image preparation requires CPU pixels");
+        auto [patches, grid] = MinimaxH3VisionImpl::preprocess(image, cfg_);
+        vis.push_back({std::move(patches), grid.first, grid.second});
     }
-
     // ---- assemble the presentation ----------------------------------------
     // RAW TEXT IDS, NO CHAT TEMPLATE, NO SPECIAL TOKENS. See the header.
-    std::vector<torch::Tensor> pieces;      // embedding rows, in order
+    std::vector<PreparedH3Text::Piece> pieces;      // embedding rows, in order
     std::vector<int64_t> tags;              // 1 prose / 0 vision block
     struct ImageSpan { int64_t start, size; std::size_t which; };
     std::vector<ImageSpan> spans;
     int64_t cursor = 0;
 
     auto add_text = [&](const std::string& s) {
-        auto ids = tok_->encode(s);
+        auto ids = tokenizer.encode(s);
         if (ids.empty()) return;
-        auto t = torch::tensor(ids, torch::TensorOptions().dtype(torch::kLong)).to(device_);
-        pieces.push_back(embed_ids(t));
+        auto t = torch::tensor(ids, torch::TensorOptions().dtype(torch::kLong));
+        pieces.push_back({t, -1});
         tags.insert(tags.end(), ids.size(), 1);
         cursor += static_cast<int64_t>(ids.size());
     };
     auto add_id = [&](std::int64_t id) {
-        auto t = torch::tensor({id}, torch::TensorOptions().dtype(torch::kLong)).to(device_);
-        pieces.push_back(embed_ids(t));
+        auto t = torch::tensor({id}, torch::TensorOptions().dtype(torch::kLong));
+        pieces.push_back({t, -1});
         tags.push_back(0);          // the flanking tokens belong to the block
         cursor += 1;
     };
@@ -732,9 +734,9 @@ MinimaxH3TextEncoderImpl::encode(const std::string& prompt,
     for (std::size_t i = 0; i < vis.size(); ++i) {
         add_text("<Picture " + std::to_string(i + 1) + ">: ");
         add_id(kH3VisionStart);
-        const int64_t n = vis[i].merged.size(0);
+        const int64_t n = vis[i].grid_h * vis[i].grid_w / (cfg_.merge_size * cfg_.merge_size);
         spans.push_back({cursor, n, i});
-        pieces.push_back(vis[i].merged.to(dtype_));
+        pieces.push_back({{}, static_cast<int>(i)});
         tags.insert(tags.end(), static_cast<std::size_t>(n), 0);
         cursor += n;
         add_id(kH3VisionEnd);
@@ -742,8 +744,7 @@ MinimaxH3TextEncoderImpl::encode(const std::string& prompt,
     add_text(prompt);
     if (pieces.empty()) add_id(kH3Pad);
 
-    auto embeds = torch::cat(pieces, 0).unsqueeze(0);      // [1, L, hidden]
-    const int64_t L = embeds.size(1);
+    const int64_t L = cursor;
 
     // ---- MRoPE positions ---------------------------------------------------
     // Text runs sequentially; an image span takes a rectangle of (t, h, w) and
@@ -752,7 +753,6 @@ MinimaxH3TextEncoderImpl::encode(const std::string& prompt,
     auto pos = torch::arange(L, torch::TensorOptions().dtype(torch::kFloat32))
                    .unsqueeze(0).repeat({3, 1});
     torch::Tensor visual_mask;
-    std::vector<torch::Tensor> deepstack;
     if (!spans.empty()) {
         visual_mask = torch::zeros({1, L}, torch::TensorOptions().dtype(torch::kBool));
         int64_t offset = 0;
@@ -783,27 +783,41 @@ MinimaxH3TextEncoderImpl::encode(const std::string& prompt,
 
             visual_mask.index_put_({0, Slice(start, end)}, true);
         }
-        visual_mask = visual_mask.to(device_);
-        // DeepStack features from every image, concatenated in span order — the
-        // masked scatter consumes them in the same order the mask selects.
+        visual_mask = visual_mask;
+    }
+
+    prepared->pieces = std::move(pieces);
+    prepared->positions = std::move(pos);
+    prepared->visual_mask = std::move(visual_mask);
+    prepared->tags = torch::tensor(tags, torch::TensorOptions().dtype(torch::kLong));
+    prepared->tokens = L;
+    return prepared;
+}
+
+MinimaxH3TextEncoderImpl::Encoded
+MinimaxH3TextEncoderImpl::encode(const PreparedH3Text& prepared) {
+    torch::NoGradGuard ng;
+    std::vector<H3VisionOutput> vis;
+    for (const auto& image : prepared.images)
+        vis.push_back(visual->forward(image.patches.to(device_, dtype_), image.grid_h, image.grid_w));
+    std::vector<torch::Tensor> pieces;
+    for (const auto& piece : prepared.pieces)
+        pieces.push_back(piece.image >= 0 ? vis.at(piece.image).merged.to(dtype_)
+                                         : embed_ids(piece.ids.to(device_)));
+    auto embeds = torch::cat(pieces, 0).unsqueeze(0);
+    std::vector<torch::Tensor> deepstack;
+    if (!vis.empty()) {
         for (std::size_t k = 0; k < cfg_.deepstack_layers.size(); ++k) {
             std::vector<torch::Tensor> parts;
-            for (const auto& sp : spans) parts.push_back(vis[sp.which].deepstack[k]);
+            for (const auto& image : vis) parts.push_back(image.deepstack.at(k));
             deepstack.push_back(torch::cat(parts, 0).to(dtype_));
         }
     }
-
-    auto rope = minimax_h3_mrope(pos, cfg_.head_dim, cfg_.rope_theta, cfg_.rope_dims,
-                                 device_, dtype_);
-
-    // Layer 50's raw output. NO final norm — the checkpoint is truncated here.
-    auto states = llm->encode_embeds_mrope(embeds, rope[0], rope[1],
-                                           deepstack, visual_mask);
-
-    Encoded out;
-    out.states = states;
-    out.tags = torch::tensor(tags, torch::TensorOptions().dtype(torch::kLong)).to(device_);
-    return out;
+    auto rope = minimax_h3_mrope(prepared.positions, cfg_.head_dim, cfg_.rope_theta,
+                                cfg_.rope_dims, device_, dtype_);
+    auto mask = prepared.visual_mask.defined() ? prepared.visual_mask.to(device_) : torch::Tensor{};
+    auto states = llm->encode_embeds_mrope(embeds, rope[0], rope[1], deepstack, mask);
+    return {states, prepared.tags.to(device_)};
 }
 
 }  // namespace foxburrow

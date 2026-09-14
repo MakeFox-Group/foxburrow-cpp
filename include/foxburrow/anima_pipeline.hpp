@@ -1,6 +1,8 @@
 #pragma once
 
 #include "foxburrow/anima_text.hpp"
+#include "foxburrow/model_base.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 
 #include "foxburrow/pipeline.hpp"
 
@@ -16,10 +18,27 @@ class PreparedLoraFactors;
 std::shared_ptr<const PreparedLoraFactors> prepare_anima_text_lora(
     const PreparedGenerateHost& prepared, c10::ScalarType dtype);
 
-// fwd (defined in cache.hpp / checkpoint.hpp; the .cpp includes them). A pointer to the
-// shared host checkpoint pool is all this interface needs.
-template <typename> class Cache;
-struct Checkpoint;
+class PreparedAnimaWeights final : public HostOnlyModel {
+public:
+    PreparedAnimaWeights(ContentKey key, Weights value)
+        : HostOnlyModel(std::move(key)), weights(std::move(value)) {}
+    const Weights weights;
+    std::size_t host_bytes() const noexcept override { return weights.bytes(); }
+    void for_each_host_alloc(const HostAllocationVisitor& visitor) const override {
+        weights.for_each_host_alloc(visitor);
+    }
+};
+class PreparedAnimaPublication {
+public:
+    void publish(const std::shared_ptr<PreparedAnimaWeights>& value) { std::lock_guard lock(mu_); value_ = value; }
+    std::shared_ptr<PreparedAnimaWeights> snapshot() const { std::lock_guard lock(mu_); return value_.lock(); }
+private:
+    mutable std::mutex mu_;
+    std::weak_ptr<PreparedAnimaWeights> value_;
+};
+std::shared_ptr<PreparedAnimaWeights> prepare_anima_dit_weights(
+    const PreparedGenerateHost& prepared, c10::ScalarType dtype);
+class Stage;
 
 // Forward declarations (real definitions in their own headers).
 struct Qwen3Tokenizer;
@@ -40,17 +59,14 @@ class  QwenImageVAEImpl;  struct QwenImageVAE;
 //   vae          → Qwen-Image VAE safetensors       (bare keys)
 //   text_encoder → Qwen3-0.6B safetensors           (prefix model.)
 //
-// NOTE (vs ZImagePipeline): this is a RESIDENT-LOAD pipeline — it does NOT use
-// the GpuLedger / BlockPrefetcher streaming / SdxlComponentOwner machinery.
-// The full stack is only ~5.5 GB, so all three components load resident. LoRA,
-// variation-seed slerp, img2img and hires are NOT implemented (TODO). See .cpp.
 class AnimaPipeline : public Pipeline {
 public:
     AnimaPipeline(torch::Device device,
-                  c10::ScalarType inference_dtype,
-                  const Qwen3Tokenizer& qwen_tokenizer,
-                  const T5Tokenizer& t5_tokenizer);
+                  c10::ScalarType inference_dtype);
     ~AnimaPipeline() override;
+
+    static std::vector<StageResourcePlan> resource_plans(const Stage& stage, const Gpu& card,
+        const std::vector<torch::Tensor>& inputs, const GenerateParams& req, int width, int height);
 
     ModelFamily family() const override { return ModelFamily::Anima; }
     void set_bundle(Bundle bundle) override;

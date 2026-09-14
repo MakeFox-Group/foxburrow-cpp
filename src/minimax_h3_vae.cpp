@@ -1,3 +1,4 @@
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_vae.hpp"
 #include "foxburrow/int8_convrot.hpp"
@@ -158,10 +159,10 @@ H3VaeBlockImpl::H3VaeBlockImpl(const MinimaxH3VaeConfig& cfg) : cfg_(cfg) {
 void H3VaeBlockImpl::reset() {
     attn = register_module("attn", H3VaeAttention(cfg_.heads, cfg_.dim_head, cfg_.eps));
     ff   = register_module("ff", H3VaeFeedForward(cfg_.dim, cfg_.ff_inner));
-    norm1_w = register_parameter("norm1_w", torch::empty({cfg_.dim}));
-    norm2_w = register_parameter("norm2_w", torch::empty({cfg_.dim}));
-    scale1  = register_parameter("scale1",  torch::empty({cfg_.dim}));
-    scale2  = register_parameter("scale2",  torch::empty({cfg_.dim}));
+    norm1_w = register_parameter("norm1_w", nn::construction_empty({cfg_.dim}));
+    norm2_w = register_parameter("norm2_w", nn::construction_empty({cfg_.dim}));
+    scale1  = register_parameter("scale1",  nn::construction_empty({cfg_.dim}));
+    scale2  = register_parameter("scale2",  nn::construction_empty({cfg_.dim}));
 }
 
 torch::Tensor H3VaeBlockImpl::forward(const torch::Tensor& x_in,
@@ -186,8 +187,8 @@ H3CausalConv3dImpl::H3CausalConv3dImpl(int64_t in_ch, int64_t out_ch, int64_t ke
 
 void H3CausalConv3dImpl::reset() {
     weight = register_parameter("weight",
-        torch::empty({out_ch_, in_ch_, kernel_, kernel_, kernel_}));
-    bias = register_parameter("bias", torch::empty({out_ch_}));
+        nn::construction_empty({out_ch_, in_ch_, kernel_, kernel_, kernel_}));
+    bias = register_parameter("bias", nn::construction_empty({out_ch_}));
 }
 
 torch::Tensor H3CausalConv3dImpl::forward(const torch::Tensor& x_in) {
@@ -225,10 +226,10 @@ H3VaeResnetBlockImpl::H3VaeResnetBlockImpl(int64_t in_ch, int64_t out_ch)
 void H3VaeResnetBlockImpl::reset() {
     conv1 = register_module("conv1", H3CausalConv3d(in_ch_,  out_ch_, 3, 1, 1, 1, 1));
     conv2 = register_module("conv2", H3CausalConv3d(out_ch_, out_ch_, 3, 1, 1, 1, 1));
-    norm1_w = register_parameter("norm1_w", torch::empty({in_ch_}));
-    norm1_b = register_parameter("norm1_b", torch::empty({in_ch_}));
-    norm2_w = register_parameter("norm2_w", torch::empty({out_ch_}));
-    norm2_b = register_parameter("norm2_b", torch::empty({out_ch_}));
+    norm1_w = register_parameter("norm1_w", nn::construction_empty({in_ch_}));
+    norm1_b = register_parameter("norm1_b", nn::construction_empty({in_ch_}));
+    norm2_w = register_parameter("norm2_w", nn::construction_empty({out_ch_}));
+    norm2_b = register_parameter("norm2_b", nn::construction_empty({out_ch_}));
     if (in_ch_ != out_ch_)
         nin_shortcut = register_module("nin_shortcut",
             H3CausalConv3d(in_ch_, out_ch_, 1, 1, 1, 0, 0));
@@ -289,8 +290,8 @@ void H3VaeEncoderImpl::reset() {
         levels_.push_back(register_module("level" + std::to_string(i),
             H3VaeDownLevel(i == 0 ? mid[0] : mid[i - 1], mid[i], cfg_.num_res_blocks,
                            cfg_.time_down[i], cfg_.space_down[i])));
-    norm_out_w = register_parameter("norm_out_w", torch::empty({mid[n - 1]}));
-    norm_out_b = register_parameter("norm_out_b", torch::empty({mid[n - 1]}));
+    norm_out_w = register_parameter("norm_out_w", nn::construction_empty({mid[n - 1]}));
+    norm_out_b = register_parameter("norm_out_b", nn::construction_empty({mid[n - 1]}));
     // double_z: the head emits mean and logvar interleaved on the channel axis.
     conv_out = register_module("conv_out",
         H3CausalConv3d(mid[n - 1], 2 * cfg_.latent_ch, 3, 1, 1, 1, 1));
@@ -313,9 +314,9 @@ void MinimaxH3VideoVAEImpl::reset() {
     proj_out   = register_module("proj_out",
         nn::Linear(cfg_.dim, cfg_.out_ch * cfg_.patch_t * cfg_.patch * cfg_.patch, true));
     register_tokens = register_parameter("register_tokens",
-        torch::empty({1, cfg_.register_tokens, cfg_.dim}));
-    norm_out_w = register_parameter("norm_out_w", torch::empty({cfg_.dim}));
-    norm_out_b = register_parameter("norm_out_b", torch::empty({cfg_.dim}));
+        nn::construction_empty({1, cfg_.register_tokens, cfg_.dim}));
+    norm_out_w = register_parameter("norm_out_w", nn::construction_empty({cfg_.dim}));
+    norm_out_b = register_parameter("norm_out_b", nn::construction_empty({cfg_.dim}));
     blocks_.clear();
     for (int i = 0; i < cfg_.num_layers; ++i)
         blocks_.push_back(register_module("block" + std::to_string(i), H3VaeBlock(cfg_)));
@@ -324,8 +325,8 @@ void MinimaxH3VideoVAEImpl::reset() {
         H3CausalConv3d(cfg_.latent_ch * 2, cfg_.latent_ch * 2, 1, 1, 1, 0, 0));
     post_quant_conv = register_module("post_quant_conv",
         H3CausalConv3d(cfg_.latent_ch, cfg_.latent_ch, 1, 1, 1, 0, 0));
-    latents_mean = register_buffer("latents_mean", torch::zeros({cfg_.latent_ch}));
-    latents_std  = register_buffer("latents_std",  torch::ones({cfg_.latent_ch}));
+    latents_mean = register_buffer("latents_mean", torch::zeros({cfg_.latent_ch}, nn::construction_options()));
+    latents_std  = register_buffer("latents_std",  torch::ones({cfg_.latent_ch}, nn::construction_options()));
     // PIXEL NORMALISATION IS IMAGENET, NOT [-1,1]. These are plain constants in
     // the reference rather than checkpoint tensors, so they must be right here —
     // nothing in the file will correct them, and a symmetric 0.5/0.5 pair
@@ -380,7 +381,7 @@ void MinimaxH3VideoVAEImpl::load(const WeightSource& f, torch::Device device,
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; return; }
-        dst.set_data(f.materialize(key).to(dt).to(device));
+        dst.set_data(f.materialize_ready(key, dt).to(device));
         ++loaded;
     };
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
@@ -510,18 +511,10 @@ namespace {
 // 17-frame temporal chunks), so autotune runs once per shape and every later
 // tile hits the cache — and nsys showed the heuristic choice landing on
 // sm80-era cutlass f16 kernels (5.7s/job of a ~9s decode) on a Blackwell card.
-struct ScopedCudnnBenchmark {
-    bool prev;
-    ScopedCudnnBenchmark() : prev(at::globalContext().benchmarkCuDNN()) {
-        at::globalContext().setBenchmarkCuDNN(true);
-    }
-    ~ScopedCudnnBenchmark() { at::globalContext().setBenchmarkCuDNN(prev); }
-};
 }  // namespace
 
 torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in) {
     torch::NoGradGuard ng;
-    ScopedCudnnBenchmark _bench;
     // Undo the sampler's normalisation before the decoder sees the latents.
     auto lm = latents_mean.view({1, -1, 1, 1, 1}).to(z_in.options());
     auto ls = latents_std.view({1, -1, 1, 1, 1}).to(z_in.options());
@@ -668,7 +661,7 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode_tiles(const torch::Tensor& z) {
                 auto shape = tile.sizes().vec();
                 shape[3] = height;
                 shape[4] = width;
-                canvas = torch::empty(shape, tile.options());
+                canvas = nn::construction_empty(shape, tile.options());
             }
             canvas.narrow(3, out_y, tile.size(3)).narrow(4, out_x, tile.size(4)).copy_(tile);
             out_x += tile.size(4);
@@ -713,7 +706,7 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode_temporal(const torch::Tensor& z_in) 
         if (!dec.defined()) {
             auto shape = part.sizes().vec();
             shape[2] = out_frames;
-            dec = torch::empty(shape, part.options());
+            dec = nn::construction_empty(shape, part.options());
         }
         const int64_t n = std::min(part.size(2), std::max<int64_t>(0, out_frames - write_pos));
         if (n <= 0) return;

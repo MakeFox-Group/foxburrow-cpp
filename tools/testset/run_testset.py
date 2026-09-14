@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Run the frozen workload through the local burrow's claim protocol."""
 import argparse
+import math
+import hashlib
 import asyncio
 import collections
 import configparser
@@ -21,6 +23,7 @@ import websockets
 HERE = Path(__file__).resolve().parent
 _fixtures, _fixture_lock = {}, threading.Lock()
 FIXTURE_DIR = None
+RESULT_DIR = None
 TRIPWIRE = re.compile(
     r"\[nan-retry\]|(?:mean|std|min|max)\s*[:=]\s*[-+]?nan\b|"
     r"NaN (?:decode|latent)|degenerate latent|ILLEGAL GRANULE TRANSITION|"
@@ -50,6 +53,35 @@ def fixture(w, h):
     with _fixture_lock:
         _fixtures[key] = path
     return path
+
+
+def validate_tag_result(result, job):
+    if not isinstance(result, dict) or not isinstance(result.get("tags"), list):
+        raise ValueError("tagger result has no tag array")
+    tags = result["tags"]
+    if result.get("count") != len(tags) or len(tags) > int(job.get("top_k", 250)):
+        raise ValueError("tagger result count differs from requested limit")
+    if job.get("model") and result.get("model") != job["model"]:
+        raise ValueError("tagger result belongs to another model")
+    previous = float("inf")
+    for tag in tags:
+        if not isinstance(tag, dict) or not isinstance(tag.get("tag"), str) or not tag["tag"]:
+            raise ValueError("tagger returned an invalid label")
+        score = tag.get("score")
+        if not isinstance(score, (int, float)) or not math.isfinite(score) or not 0 <= score <= 1:
+            raise ValueError("tagger returned an invalid confidence")
+        if score > previous or score < float(job.get("threshold", 0.2)):
+            raise ValueError("tagger confidences violate threshold or ordering")
+        previous = score
+    if float(job.get("threshold", 0.2)) == 0 and not tags:
+        raise ValueError("tagger returned no scores at zero threshold")
+
+
+def save_result(job_id, payload, content_type):
+    suffix = ".png" if content_type == "image/png" else ".mp4" if content_type == "video/mp4" else ".json" if content_type == "application/json" else ".bin"
+    target = RESULT_DIR / (job_id + suffix)
+    target.write_bytes(payload)
+    return {"artifact": str(target), "sha256": hashlib.sha256(payload).hexdigest()}
 
 
 async def attempt(job, url, job_id, req_id, deadline, payload):
@@ -83,10 +115,14 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                             image.load()
                             if image.width == 0 or image.height == 0:
                                 raise ValueError("empty decoded image")
+                    content_type = metadata.get("content_type", "")
+                    if job["kind"] == "tag":
+                        validate_tag_result(json.loads(frame), job)
+                    artifact = save_result(job_id, frame, content_type)
                     await ws.send(json.dumps({
                         "type": "result_ack", "job_id": job_id,
                         "result_token": metadata["result_token"]}))
-                    return {"status": "ok", "bytes": len(frame), "stages": stages}
+                    return {"status": "ok", "bytes": len(frame), "stages": stages, **artifact}
                 event = json.loads(frame)
                 kind = event.get("type")
                 if kind in ("claim_error", "error"):
@@ -114,10 +150,13 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                                 "error": event.get("error", event.get("reason", "job failed")),
                                 "error_class": event.get("error_class"), "stages": stages}
                     if event.get("result") is not None:
+                        if job["kind"] == "tag":
+                            validate_tag_result(event["result"], job)
+                        artifact = save_result(job_id, json.dumps(event["result"]).encode(), "application/json")
                         await ws.send(json.dumps({
                             "type": "result_ack", "job_id": job_id,
                             "result_token": event["result_token"]}))
-                        return {"status": "ok", "stages": stages}
+                        return {"status": "ok", "stages": stages, **artifact}
                     if event.get("transport") == "rest":
                         raise ValueError("unexpected REST handoff without negotiation")
                     metadata = event
@@ -231,7 +270,7 @@ async def run(jobs, cfg, output, run_id):
 
 
 def main():
-    global FIXTURE_DIR
+    global FIXTURE_DIR, RESULT_DIR
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, default=HERE / "testset.ini")
     args = parser.parse_args()
@@ -257,6 +296,8 @@ def main():
     run_id = uuid.uuid4().hex
     directory = root / cfg["output_dir"] / run_id
     directory.mkdir(parents=True)
+    RESULT_DIR = directory / "results"
+    RESULT_DIR.mkdir()
     log_path = (root / cfg["daemon_log"]).resolve()
     with log_path.open("rb") as daemon_log:
         start_stat = os.fstat(daemon_log.fileno())

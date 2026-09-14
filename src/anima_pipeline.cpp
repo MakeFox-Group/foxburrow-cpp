@@ -1381,7 +1381,7 @@ torch::Tensor AnimaPipeline::stage_encode_init_only(const GenerateParams& req) {
 }
 
 torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1,
-                                                    const char* stage) {
+                                                    const char* /*stage*/) {
     torch::NoGradGuard ng;
     // Report the calling stage as VAE_ENCODE for the stage log. img2img folds this encode into the
     // INIT_LATENT stage (there is no separate encode stage), so without this the encode would be

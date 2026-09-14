@@ -85,3 +85,23 @@ separate init-image VAE execution, H3 representations/operator replay, and LTX
 resource declarations. LTX is now a separate coordinated implementation scope.
 The new paths have not been compiled or exercised; no production claim follows
 from this source-only progress.
+
+2026-09-14 integration checkpoint:
+- Removed the obsolete Job/Stage scalar memory-estimate API and all leaf overrides.
+  A leaf without executable resource alternatives is deferred explicitly.
+- SDXL UNet alternatives now run the actual denoise pipeline and sampler on Meta
+  tensors, including conditioning, CFG, DeepCache, inpaint and hires ownership.
+  Native attention/convolution/reduction declarations are retained with the plan.
+- SDXL LoRA stacks use the funded shared CPU bake. The old GPU-bake selection,
+  pending stack state and mutable CLIP/UNet factor paths were removed.
+- FP8 UNet weights are prepared once into a funded immutable CPU artifact, keyed
+  by source and quantization policy. Device representation also includes activation
+  policy. Loading preserves each tensor's actual dtype and uses one exact layout.
+- Native LayerNorm/GroupNorm Meta paths account for the installed kernel's
+  statistics and scratch. Typed reductions cover FP16/BF16/FP32 and FP64 inpaint.
+- Removed SDXL diagnostic weight hashing from component acquisition. Pinned
+  storage generations and writer/reader fences govern storage safety.
+- Source validation remains in progress. The accumulated daemon build is running;
+  no production-shaped workload has passed this source tranche yet.
+- SDXL block streaming remains a gap. Resident and attention-tile alternatives
+  exist; this checkpoint does not close the production acceptance gates.

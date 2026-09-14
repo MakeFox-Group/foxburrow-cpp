@@ -112,9 +112,11 @@ void SDXLPipeline::destroy_components() {
 
 void SDXLPipeline::set_sdxl_checkpoint(std::shared_ptr<const SDXLCheckpoint> ckpt) {
     if (sdxl_ckpt_ == ckpt) return;
-    invalidate_loaded();
+    release_clip_handles();
+    release_unet_handle();
+    release_load_pins();
+    release_host_sources();
     sdxl_ckpt_ = std::move(ckpt);
-    real_sizes_.fill(0);
     // Markers come straight off the typed checkpoint (the loader probed the
     // safetensors top-level keys once at construction; no file IO here).
     v_pred_detected_ = sdxl_ckpt_ && sdxl_ckpt_->v_pred;
@@ -134,7 +136,6 @@ void SDXLPipeline::set_vae_override(ModelSource vae) {
     // VAE file). The cache's LRU evictor handles cleanup.
     vae_override_ = std::move(vae);
     tok_vae_ = kNoTenant;
-    real_sizes_[static_cast<std::size_t>(ComponentKind::VAE)] = 0;
 }
 
 void SDXLPipeline::set_label(std::string label) {
@@ -142,20 +143,12 @@ void SDXLPipeline::set_label(std::string label) {
 }
 
 bool SDXLPipeline::any_component_pinned() {
-    auto p = [this](TenantId t) {
-        return t != kNoTenant && card().model_pinned(t);
-    };
-    // tok_lora_ is written under life_->m (the hook, forget_lora_victim_'s
-    // restore); read it under the same lock, and OUTSIDE any residency lock
-    // (p() takes s.mu), so the order life_->m -> s.mu is preserved.
-    TenantId lora;
-    { std::lock_guard<std::mutex> lk(life_->m); lora = tok_lora_; }
-    return p(tok_clip_l_) || p(tok_clip_g_) || p(tok_unet_)
-        || p(tok_vae_)    || p(lora);
+    for (const auto token : {tok_clip_l_, tok_clip_g_, tok_unet_, tok_vae_})
+        if (token && card().model_pinned(token)) return true;
+    return false;
 }
 
 void SDXLPipeline::invalidate_components() {
-    clear_loras_all();
     if (clip_l_loaded_) unload_clip_l();
     if (clip_g_loaded_) unload_clip_g();
     if (unet_loaded_)   unload_unet();
@@ -168,251 +161,6 @@ void SDXLPipeline::invalidate_components() {
         fb::FbCudaAllocator::instance().emptyStockCache();
     }
 }
-
-// Eviction-priority for the LoRA residency entry. Well below 1 so a LoRA
-// always loses the keep-score tie to the checkpoint/UNet it decorates and
-// is evicted first under pressure (EXPECTATIONS §3: LoRAs have a SHORTER
-// effective lifetime because their per-byte reuse probability is low).
-static constexpr double kLoraEvictPriority = 0.10;
-
-void SDXLPipeline::clear_loras_all() {
-    // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
-    // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
-    // lane's hard_teardown) and reads these exact fields — the holders, their
-    // loaded flags, tok_lora_ and the slot bytes. The mutex used to guard only
-    // destruction, so the hook could read clip_l_loaded_ as true and then
-    // dereference *clip_l_ while this thread nulled it.
-    TenantId victim = kNoTenant;
-    {
-        std::lock_guard<std::mutex> _life_lk(life_->m);
-        // Deliberately does NOT clear_loras() the modules any more.
-        //
-        // clip_l_/clip_g_/unet_ are SHARED content-keyed device copies. Stripping
-        // their factors from here mutated weights other lanes on this card are using,
-        // with no exclusive guard held, and — like the release paths — left each
-        // copy's applied_lora_sig claiming a stack that was no longer there, so the
-        // next request with that stack took the SHARED path and ran against clean
-        // weights.
-        //
-        // What this function legitimately owns is THIS manager's LoRA accounting, so
-        // that is all it touches. The factors themselves belong to the copy and are
-        // governed by its sig: the next requester's LoraScope clears and re-applies
-        // under an exclusive guard whenever the stack differs.
-        // ZERO THE ROW'S BYTES FIRST — the same rule as drop_lora_slot_locked_,
-        // applied at the hand-over site this path uses. A row handed over
-        // with stale bytes and then pinned-declined (terminal-OOM unwind,
-        // shed) is quoted by the lister at those bytes, grants on the next
-        // shortfall having nothing to clear, and credits the ladder with
-        // memory it did not free (round-6 audit, HIGH).
-        // Guarded on a live token: the no-LoRA path through here (every
-        // shed, ~9/min fleet-wide) must not take the residency lock or reach
-        // Gpus::card() — which throws on a bad ordinal — for nothing.
-        if (tok_lora_ != kNoTenant) (void)card().set_model_bytes(tok_lora_, 0);
-        std::swap(victim, tok_lora_);
-        lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
-    }
-    // OUTSIDE life_->m: forget_model runs the entry's unload hook SYNCHRONOUSLY,
-    // and that hook takes life_->m — calling it under the guard above deadlocked
-    // the thread against itself and wedged the lane (glucose 2026-08-26 02:24).
-    // The token and bytes are already cleared, so the hook sees no factors of
-    // ours and retires the row without touching the modules.
-    forget_lora_victim_(victim);   // restores the token on a pinned decline
-}
-
-void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
-                                               TenancyPins* hold) {
-    // Guarded by life_->m like the other mutators — it writes lora_slot_bytes_
-    // and tok_lora_, the SAME fields the at-output unload hook writes under that
-    // mutex. set_model_bytes and register_model never invoke this manager's
-    // hook, so they are safe under the guard — but forget_model DOES run the
-    // hook synchronously, and the hook takes life_->m, so the forget is
-    // deferred to AFTER the guard drops (same-thread deadlock otherwise —
-    // glucose 2026-08-26 02:24 wedged a lane exactly here via the
-    // clear_loras_all twin of this call).
-    TenantId victim = kNoTenant;
-    {
-        std::lock_guard<std::mutex> _life_lk(life_->m);
-        lora_slot_bytes_[static_cast<int>(slot)] = bytes;   // REPLACE this slot
-        const std::size_t total = lora_slot_bytes_[0] + lora_slot_bytes_[1];
-
-        if (tok_lora_ != kNoTenant) {
-            if (total == 0) {                // nothing attached anywhere
-                (void)card().set_model_bytes(tok_lora_, 0);   // no stale credit
-                std::swap(victim, tok_lora_);
-            } else {
-                // RESIZE IN PLACE — never forget+re-register a live entry here.
-                // ensure_vram_for_stage pins the tok_lora_ it observes at
-                // admission and transfers that exact token to the stage's
-                // TenancyPins, which unpins precisely that token on release.
-                // Swapping in a fresh (unpinned) token afterwards would leave the
-                // LoRA factors evictable for the whole denoise: an OOM inside the
-                // forward runs recover_one_oom, which skips only pinned+active
-                // entries, and this entry's evict_priority of 0.10 makes it the
-                // lowest-scored thing on the card. Its unload hook calls
-                // clear_loras() on the live modules, so the retry and every
-                // remaining sampler step would silently run on a CLEAN UNet and the
-                // job would report success with the LoRA missing from the output.
-                if (card().set_model_bytes(tok_lora_, total)) return;
-                // Refused: the row is retiring (a forget is in flight) or
-                // gone. ZERO ITS BYTES before dropping the token — the
-                // in-flight forget's hook grants without clearing (stale
-                // generation) and retire_row_and_vacate_ would credit the
-                // ladder with the row's old bytes, which the successor row
-                // re-bills (round-7 audit, HIGH). set_bytes lands a zero on
-                // a retiring row even though it returns false.
-                (void)card().set_model_bytes(tok_lora_, 0);
-                tok_lora_ = kNoTenant;   // evicted under us → re-register
-            }
-        }
-        if (total > 0) {
-            // A new registration: bump the generation the hook captures, so
-            // any hook still in flight for a previous row of this manager
-            // grants without touching the factors this one describes.
-            ++lora_reg_gen_;
-            ComponentTenancy e;
-            e.family         = "lora";
-            // ONE ROW PER PIPELINE OBJECT, not per checkpoint label. The
-            // tenant name is label + "." + subkind, and with parallel_stages
-            // > 1 several lanes share one cuda ordinal, so two pipelines for
-            // the same checkpoint on one card addressed ONE row: B's adopt()
-            // took A's token and replaced A's unload hook with B's, and A's
-            // deferred forget then ran B's hook and stripped B's live
-            // factors mid-stage (round-4 audit). The instance id makes
-            // the row this manager's alone; it also makes adopt() unable to
-            // hand a new pipeline a dead pipeline's orphan — because the id
-            // is a process-monotonic counter, never an address: a 24-bit
-            // address slice collided mod 16 MiB and, worse, RECURRED, since
-            // make_unique on the same size class routinely returns the block
-            // the previous pipeline just freed (round-5 audit).
-            e.subkind        = "at_output#" + std::to_string(instance_id_);
-            e.label          = label_;     // the checkpoint these LoRAs decorate
-            e.bytes          = total;
-            // loaded_at / last_used / access_count / pinned are no longer declared by
-            // the caller. They are the residency's own bookkeeping, stamped when it
-            // adopts the tenancy and updated on touch() and pin() -- a caller that set
-            // them was asserting facts about a record it did not own, and could get
-            // them wrong without anything noticing.
-            e.evict_priority = kLoraEvictPriority;
-            // On eviction the registry calls this; drop the at-output factors so the
-            // decorated components revert to clean base (no reload — the weights were
-            // never mutated). Clears the token so a later clear_loras_all is a no-op.
-            e.unload = [this, life = life_, gen = lora_reg_gen_]() -> bool {
-                std::lock_guard<std::mutex> lk(life->m);
-                if (!life->alive) return true;   // SDXLPipeline destroyed — no-op, not UAF
-                // REGISTRATION IDENTITY. This hook can run for an OLD row after
-                // a NEWER registration on the same manager: forget() sets
-                // retiring, drops its lock, and blocks on life->m while our
-                // register (set_bytes refused the retiring row) mints a fresh
-                // row. Without this check the old row's hook read the NEW
-                // slot bytes and holders and could strip the factors just
-                // applied (the only thing preventing it was the caller's
-                // LoraScope, an invariant documented nowhere). A stale row
-                // describes nothing this manager tracks: grant, clear nothing.
-                if (gen != lora_reg_gen_) return true;
-                // Clear a component's factors and its applied-sig TOGETHER, or neither.
-                //
-                // Two things have to hold for a clear to be legitimate here:
-                //
-                //  (1) WE MUST STILL HOLD THE HANDLE. The clears used to be gated on the
-                //      loaded flags while the sig resets were unconditional — so in the
-                //      normal between-stages state (handles released, flags false) this
-                //      hook cleared NO factors and reset EVERY sig, leaving a dirty copy
-                //      advertising "clean". The next request with no LoRA then matched the
-                //      emptied sig, took LoraScope's SHARED path, skipped the clear, and
-                //      encoded through the previous request's factors. That is the exact
-                //      inverse of the lie the release paths were fixed for.
-                //
-                //  (2) WE MUST OWN THE COPY EXCLUSIVELY. These are SHARED content-keyed
-                //      device copies; under parallel_stages > 1 a sibling lane can be
-                //      mid-forward on the very factors we are about to strip. try_lock,
-                //      not lock: eviction is reachable from inside a stage that already
-                //      holds this same guard through its own LoraScope, so blocking here
-                //      would self-deadlock. Failing to acquire means someone is using it,
-                //      which is itself the answer.
-                //
-                // Anything we cannot clear is still physically resident, so its bytes are
-                // still real and the honest answer is to DECLINE rather than let the
-                // ledger debit memory that was never freed. The next stage re-acquires the
-                // handles, so a later attempt succeeds.
-                // PER SLOT, not per component. A slot carrying ZERO bytes has no factors
-                // of ours attached, so there is nothing to clear and it must not block
-                // the unload — requiring CLIP-L, CLIP-G and UNet to be simultaneously
-                // loaded made this hook unable to EVER return true, because no SDXL path
-                // produces that state: the CLIPs are released before get_unet() runs, on
-                // both the single and batch paths, and encode_prompts_only is CLIP-only.
-                //
-                // A slot that carries bytes but whose handle is gone still declines
-                // here — but that state is no longer reachable between stages:
-                // release_*_handle zero the slot when they drop the handle (see
-                // drop_lora_slot_locked_), precisely because a row that can only
-                // decline is a permanent phantom. The decline survives for the
-                // one window that remains legitimate: a handle held by a running
-                // stage whose copy guard is busy (the try_to_lock arm below).
-                const bool clip_has_factors = lora_slot_bytes_[static_cast<int>(LoraSlot::Clip)] > 0;
-                const bool unet_has_factors = lora_slot_bytes_[static_cast<int>(LoraSlot::Unet)] > 0;
-                bool all_cleared = true;
-                auto clear_one = [&](auto& holder, bool loaded, bool has_factors,
-                                     const std::shared_ptr<std::shared_mutex>& mu,
-                                     const std::shared_ptr<std::string>& sig) {
-                    if (!has_factors) return;                    // nothing of ours here
-                    if (!loaded || !holder) { all_cleared = false; return; }
-                    if (mu) {
-                        std::unique_lock<std::shared_mutex> ex(*mu, std::try_to_lock);
-                        if (!ex.owns_lock()) { all_cleared = false; return; }
-                        foxburrow::clear_loras(*holder);
-                        if (sig) sig->clear();
-                        return;
-                    }
-                    foxburrow::clear_loras(*holder);
-                    if (sig) sig->clear();
-                };
-                clear_one(clip_l_, clip_l_loaded_, clip_has_factors, clip_l_mu_, clip_l_sig_);
-                clear_one(clip_g_, clip_g_loaded_, clip_has_factors, clip_g_mu_, clip_g_sig_);
-                clear_one(unet_,   unet_loaded_,   unet_has_factors, unet_mu_,   unet_sig_);
-                if (!all_cleared) return false;   // bytes still resident — do not lie
-                tok_lora_ = kNoTenant;
-                // Factors are gone from every component; a later apply starts fresh.
-                lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
-                return true;
-            };
-            // PIN AT CREATE when the caller has a live stage guard.
-            //
-            // ensure_vram_for_stage builds its pin set from the tok_lora_ it can SEE at
-            // that moment, and on a stage's first at-output apply that token does not
-            // exist yet — the factors are applied, and only then does this function mint
-            // the entry. Registering it unpinned left it evictable for the whole
-            // encode/denoise it decorates, and with evict_priority 0.10 it is the
-            // lowest-scored thing on the card, i.e. the first victim. Its unload hook
-            // strips the factors from the live modules, so the rest of the sampler would
-            // run on a CLEAN UNet and the job would report success with the LoRA missing.
-            //
-            // adopt() is what keeps it balanced: the guard takes the pin and drops it on
-            // release, so there is exactly one owner of this pin rather than a flag on
-            // the tenancy that someone else has to remember to clear.
-            tok_lora_ = card().register_model(std::move(e));
-            if (hold) hold->adopt(card().cuda_index(), tok_lora_);
-        }   // total > 0
-    }   // life_->m scope
-    // OUTSIDE life_->m — see the header comment: forget_model runs the unload
-    // hook synchronously and the hook takes life_->m.
-    forget_lora_victim_(victim);   // restores the token on a pinned decline
-}
-
-// SDXLPipeline::register_load is DELETED — it was dead, and it did not
-// compile.
-//
-// It was the UNet's single-owner registration path. The UNet moved to a
-// Model<Module> master (sdxl_components.cpp registers subkind="unet" now), and
-// this was left behind with ZERO call sites. Because it is a template member,
-// its body was never instantiated and therefore never type-checked — which hid
-// the fact that its `(...)()` call passes a
-// GpuLedger& to a parameter that became `Gpu&` during the ledger funnel. Any
-// future edit that called it would have hit a confusing type error in code it
-// did not write.
-//
-// That is exactly the "no dead function a future edit might extend" case, with
-// the added twist that an uninstantiated template can rot silently. Worth
-// remembering: a green build does NOT prove an unused template still compiles.
 
 namespace {
 // §7.6.2 process-wide content-addressed CLIP caches: a byte-identical CLIP-L/CLIP-G
@@ -464,95 +212,6 @@ void await_retire(int dev, TenantId t) {
                  kBudget.count());
 }
 
-// ---- WEIGHT-TEAR CHECKSUM (job 31823940) --------------------------------
-// A strided bit-pattern sample of the resident device weights. Bit-pattern,
-// not value: the tear class delivers foreign bytes that often decode as
-// perfectly finite floats, and NaN payloads must compare unequal to
-// themselves' float form. One host sync per call (the final item()), a few
-// ms on the UNet — paid once per manager-cold acquire, which is the exact
-// window the 31823940 tear survived twice.
-std::uint64_t sample_hash_of(const torch::nn::Module& m, torch::Device dev) {
-    torch::NoGradGuard ng;
-    c10::cuda::CUDAGuard g(dev);
-    std::vector<torch::Tensor> sums;
-    sums.reserve(512);
-    std::int64_t i = 0;
-    for (const auto& p : m.parameters(/*recurse=*/true)) {
-        if (!p.defined() || !p.is_cuda()) continue;
-        const std::int64_t n = p.numel();
-        if (n == 0) continue;
-        auto sample = p.detach().reshape({-1})
-                       .index({torch::indexing::Slice(0, n, 64)});
-        torch::Tensor bits;
-        switch (sample.element_size()) {
-            case 1: bits = sample.view(torch::kInt8);  break;
-            case 2: bits = sample.view(torch::kInt16); break;
-            case 4: bits = sample.view(torch::kInt32); break;
-            case 8: bits = sample.view(torch::kInt64); break;
-            default: continue;
-        }
-        // Position-weighted so two tensors exchanging bytes cannot cancel.
-        sums.push_back(bits.sum() * (2 * i + 1));
-        ++i;
-    }
-    if (sums.empty()) return 0x9e3779b97f4a7c15ull;
-    const auto total = torch::stack(sums).sum().item<std::int64_t>();
-    return 0x9e3779b97f4a7c15ull ^ static_cast<std::uint64_t>(total);
-}
-
-// On a confirmed tear the caller drops the WHOLE card slot (drop_from), not
-// one lane's handle — deliberate: the copy is shared, so torn bytes are torn
-// for every lane, and letting peers keep reading them is strictly worse than
-// the cold-reload storm the drop costs. False positives are bounded by the
-// writer-epoch gate. Audit M-5 disposed.
-//
-// Verify-or-stamp for one shared component copy. Returns false ONLY on a
-// CONFIRMED tear: the resident bytes changed while writer_epoch — bumped by
-// every exclusive fence_acquire, i.e. every legitimate mutation intent
-// (LoRA apply/clear, bake, restore) — did not. A changed epoch or a fresh
-// materialisation re-stamps instead of verifying, so legitimate writes can
-// never read as tears. The shared lock held across the hash keeps a writer
-// from starting mid-sample; the read fence orders the sample after a peer
-// lane's still-in-flight load writes.
-bool verify_or_stamp_weights(const char* what, torch::Device dev,
-                             const torch::nn::Module& m,
-                             const DeviceCopy& copy,
-                             const std::shared_ptr<std::shared_mutex>& mu,
-                             bool fresh) {
-    const auto& st = copy.weight_stamp();
-    if (!st) return true;
-    std::shared_lock<std::shared_mutex> lk;
-    if (mu) lk = std::shared_lock<std::shared_mutex>(*mu);
-    fence_acquire(mu, dev, /*exclusive=*/false);
-    const std::uint64_t ep = writer_epoch(mu);
-    std::uint64_t h = 0;
-    try {
-        h = sample_hash_of(m, dev);
-    } catch (const std::exception& e) {
-        // A dying context must degrade to "unverified", never to a spurious
-        // tear or a thrown getter.
-        spdlog::warn("[{}] weight-stamp hash failed on {} — skipping: {}",
-                     dev.str(), what, e.what());
-        return true;
-    }
-    if (!fresh && st->stamped.load(std::memory_order_acquire) &&
-        st->epoch.load(std::memory_order_acquire) == ep) {
-        const std::uint64_t want = st->hash.load(std::memory_order_acquire);
-        if (want != h) {
-            spdlog::error("[{}] WEIGHT TEAR CONFIRMED on {}: resident bytes "
-                          "changed with no writer (stamp {:016x} != now "
-                          "{:016x}, epoch {}) — dropping copy for cold "
-                          "re-materialise",
-                          dev.str(), what, want, h, ep);
-            return false;
-        }
-        return true;
-    }
-    st->hash.store(h, std::memory_order_release);
-    st->epoch.store(ep, std::memory_order_release);
-    st->stamped.store(true, std::memory_order_release);
-    return true;
-}
 }  // namespace
 
 CLIPLEncoder& SDXLPipeline::get_clip_l() {
@@ -571,18 +230,12 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
   // module's control block (holders_on > 0 -> decline). Stash the token and
   // retire it at the top of the NEXT pass, once copies_ is erased and the
   // local copy destroyed — weak.lock() then fails and the hook grants.
-  TenantId torn_tok = kNoTenant;
   for (int attempt = 0; ; ++attempt) {
-    if (torn_tok != kNoTenant) {
-        (void)card().unload_model(torn_tok);   // row of the torn copy dropped last pass
-        torn_tok = kNoTenant;
-    }
     // See get_unet: the fence must fire only on a real WRITE. Gating on
     // clip_l_loaded_ was the fence-clobber bug: release_clip_handles resets
     // that flag every job while the shared copy stays warm, so every job
     // start republished a fence on its own idle stream over a peer lane's
     // live one. copy_on's fresh bit is the truth.
-    bool clip_l_fresh = false;
     if (!clip_l_loaded_) {
         if (!sdxl_ckpt_)
             throw std::runtime_error("SDXLPipeline::get_clip_l: no SDXLCheckpoint bound");
@@ -602,7 +255,6 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
         // ONE owning snapshot — see get_unet for why four separate lookups was a
         // race rather than four reads of the same thing.
         const DeviceCopy copy = model->copy_on(card);
-        clip_l_fresh   = copy.freshly_materialised();
         // PIN BEFORE VERIFY/PUBLISH — the UNet's load-handoff fix (get_unet's
         // 'PIN BEFORE PUBLISH' block), applied to the encoder it was still
         // missing from. The pin used to land only at the tail of this
@@ -632,18 +284,6 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
         // and converts the next incident from failed jobs into one cold
         // reload. See verify_or_stamp_weights. Runs with the load pin
         // already held, so the bytes cannot be refilled mid-sample.
-        if (!verify_or_stamp_weights("CLIP-L", device_,
-                                     *copy.as<CLIPLEncoder>(), copy,
-                                     copy.mutation_mu_ptr(), clip_l_fresh)) {
-            load_pin_clip_l_ = TenancyPins{};   // release before the drop
-            if (attempt >= 2)
-                throw std::runtime_error(
-                    "CLIP_L resident weights torn (checksum mismatch with no "
-                    "writer) — retriable, cold reload on retry");
-            torn_tok = copy.token();   // retired at the top of the next pass (round-6)
-            model->drop_from(card);
-            continue;
-        }
         // Publish under life_->m — the LoRA unload hook reads these exact
         // fields from a foreign evictor thread. Scoped to the ASSIGNMENTS, never
         // across the load above, so an evictor is not blocked for seconds.
@@ -697,15 +337,9 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
   // module's control block (holders_on > 0 -> decline). Stash the token and
   // retire it at the top of the NEXT pass, once copies_ is erased and the
   // local copy destroyed — weak.lock() then fails and the hook grants.
-  TenantId torn_tok = kNoTenant;
   for (int attempt = 0; ; ++attempt) {
-    if (torn_tok != kNoTenant) {
-        (void)card().unload_model(torn_tok);   // row of the torn copy dropped last pass
-        torn_tok = kNoTenant;
-    }
     // See get_clip_l: the fence gates on copy_on's fresh bit, never on the
     // per-pipeline loaded flag that resets every job.
-    bool clip_g_fresh = false;
     if (!clip_g_loaded_) {
         if (!sdxl_ckpt_)
             throw std::runtime_error("SDXLPipeline::get_clip_g: no SDXLCheckpoint bound");
@@ -722,7 +356,6 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
         Gpu& card      = Gpus::instance().card(device_.index());
         // ONE owning snapshot — see get_unet.
         const DeviceCopy copy = model->copy_on(card);
-        clip_g_fresh   = copy.freshly_materialised();
         // PIN BEFORE VERIFY/PUBLISH — see get_clip_l: the load pin lands at
         // the copy_on return, not after the checksum + publish, closing the
         // pins=0 span the backstop's hot-eviction incident rode.
@@ -740,18 +373,6 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
             continue;
         }
         // WEIGHT-TEAR CHECKSUM — see get_clip_l. Runs with the load pin held.
-        if (!verify_or_stamp_weights("CLIP-G", device_,
-                                     *copy.as<CLIPGEncoder>(), copy,
-                                     copy.mutation_mu_ptr(), clip_g_fresh)) {
-            load_pin_clip_g_ = TenancyPins{};   // release before the drop
-            if (attempt >= 2)
-                throw std::runtime_error(
-                    "CLIP_G resident weights torn (checksum mismatch with no "
-                    "writer) — retriable, cold reload on retry");
-            torn_tok = copy.token();   // retired at the top of the next pass (round-6)
-            model->drop_from(card);
-            continue;
-        }
         // Publish under life_->m — the LoRA unload hook reads these exact
         // fields from a foreign evictor thread. Scoped to the ASSIGNMENTS, never
         // across the load above, so an evictor is not blocked for seconds.
@@ -807,13 +428,7 @@ SDXLUNet& SDXLPipeline::get_unet() {
   // module's control block (holders_on > 0 -> decline). Stash the token and
   // retire it at the top of the NEXT pass, once copies_ is erased and the
   // local copy destroyed — weak.lock() then fails and the hook grants.
-  TenantId torn_tok = kNoTenant;
   for (int attempt = 0; ; ++attempt) {
-    if (torn_tok != kNoTenant) {
-        (void)card().unload_model(torn_tok);   // row of the torn copy dropped last pass
-        torn_tok = kNoTenant;
-    }
-    bool unet_fresh = false;
     if (!unet_loaded_) {
         if (!prepared_unet_ || !prepared_unet_->unet_representation)
             throw std::logic_error("UNet load preceded CPU representation preparation");
@@ -830,7 +445,6 @@ SDXLUNet& SDXLPipeline::get_unet() {
         // copy and a token or guard from another -- or from none. copy_on() takes
         // the handle once, under that lock, and keeps the weights alive.
         const DeviceCopy copy = model->copy_on(card);
-        unet_fresh = copy.freshly_materialised();
         // PIN BEFORE PUBLISH (the handoff's real window, measured): the tail
         // pin sat after this life_->m scope, and that lock can stall tens of
         // ms behind a foreign evictor's hook — long enough for a concurrent
@@ -863,18 +477,6 @@ SDXLUNet& SDXLPipeline::get_unet() {
         }
         // WEIGHT-TEAR CHECKSUM — see get_clip_l. Runs with the load pin
         // already held, so the bytes cannot be refilled mid-sample.
-        if (!verify_or_stamp_weights("UNet", device_,
-                                     *copy.as<SDXLUNet>(), copy,
-                                     copy.mutation_mu_ptr(), unet_fresh)) {
-            load_pin_unet_ = TenancyPins{};   // release before the drop
-            if (attempt >= 2)
-                throw std::runtime_error(
-                    "UNet resident weights torn (checksum mismatch with no "
-                    "writer) — retriable, cold reload on retry");
-            torn_tok = copy.token();   // retired at the top of the next pass (round-6)
-            model->drop_from(card);
-            continue;
-        }
         // Publish under life_->m — the LoRA unload hook reads these exact
         // fields from a foreign evictor thread. Scoped to the ASSIGNMENTS, never
         // across the load above, so an evictor is not blocked for seconds.
@@ -1057,262 +659,31 @@ void SDXLPipeline::release_load_pins() {
     load_pin_vae_    = TenancyPins{};
 }
 
-// THE AT-OUTPUT ROW FOLLOWS THE HANDLE. Called under life_->m by every
-// release_*_handle; returns the tenant the CALLER must forget OUTSIDE the
-// lock (forget_model runs the unload hook synchronously and the hook takes
-// life_->m — the same deferral register_lora_residency documents).
-//
-// Why the row must go when the handle goes, against the argument the
-// release functions used to make ("the factors really are resident on the
-// shared copy, so reporting them freed under-counts the card"):
-//
-//   The unload hook (register_lora_residency's `clear_one`) can only clear
-//   the factors through the handle. Once the handle is released it declines
-//   — and it is PINNED for exactly the window in which the handle is held.
-//   So the row is never simultaneously unpinned and clearable: it declines
-//   on every eviction attempt for the rest of the pipeline's life. That is
-//   not a theory. maltose dev=8, 2026-09-04: 17 pipelines, 17 "*.at_output"
-//   rows, 3481 MiB claimed, every one DECLINED on every sweep for up to 12
-//   hours, 646,828 decline lines in three days on that card alone — while
-//   the arena reported 34 MiB live. The bytes were long gone (the shared
-//   copies had been evicted, and their factors with them); the rows were
-//   phantoms, quoted FIRST by the eviction market because a small single
-//   cover is the cheapest quote, declining every time, and making every
-//   reclaim on the card read "0 MiB freed".
-//
-//   The under-count the old argument feared is real but bounded and
-//   self-correcting: while the shared copy stays resident its factors are
-//   unbilled (tens to a few hundred MiB per model), and the moment the copy
-//   is evicted — which its own row permits, normally — the factors go with
-//   it. A permanent phantom row is neither bounded nor self-correcting.
-//
-// A forget that fails because a stage's TenancyPins still holds the token
-// (release_clip_handles runs mid-stage, before get_unet) leaves tok_lora_
-// set, so the next release retries; the last release of a stage runs after
-// its pins drop (HandleScope is declared before the pins), and
-// destroy_components covers a pipeline that never releases again.
-// THE DEFERRED FORGET, WITH THE TOKEN RESTORED ON A DECLINE. The first form
-// swapped tok_lora_ out BEFORE the forget outcome was known; on the pinned
-// decline — the NORMAL case, because release_clip_handles runs mid-stage
-// while the stage's TenancyPins still holds the row — the manager lost its
-// only reference and the row survived as an orphan: no later release could
-// retry (both slots 0, tok_lora_ == kNoTenant), and the next apply
-// re-adopted the orphan by NAME while a concurrent forget could strip the
-// freshly applied factors (round-4 audit, HIGH). Now a declined forget hands
-// the token back, so the next release retries; the last release of a stage
-// runs after its pins drop, and destroy_components covers a pipeline that
-// never releases again. Called OUTSIDE life_->m (the hook takes it).
-void SDXLPipeline::forget_lora_victim_(TenantId victim) {
-    if (victim == kNoTenant) return;
-    // PINNED = EXPECTED, NOT A WEDGE. release_clip_handles runs mid-stage
-    // while the stage's TenancyPins still holds the row, so the forget
-    // would decline every time and gpu.cpp would print "DECLINED
-    // retirement" — the very line that exists to make real wedges visible —
-    // once or twice per LoRA job. Check first and restore quietly; the pin
-    // is advisory (it can drop right after), and a lost race only costs the
-    // same warn we would have printed anyway.
-    bool forgot = false;
-    const bool pinned = card().model_pinned(victim);
-    if (!pinned) (void)card().unload_model(victim, &forgot);
-    // A PIN AT DESTROY IS A LEAK, and the quiet pre-check must not hide the
-    // one signal a leaked at-output pin has left (the 646,828-line class
-    // this file's notes cite). No stage can legitimately hold the row once
-    // the pipeline is being destroyed, so say so. Fires once per release
-    // path that finds the pin still held (a few lines per destroy, since
-    // each restore hands the token to the next release) — count leaks by
-    // tenant, not by line.
-    bool alive_now = true;
-    { std::lock_guard<std::mutex> lk(life_->m); alive_now = life_->alive; }
-    if (pinned && !alive_now)
-        spdlog::warn("[cuda:{}] at-output row {} still PINNED at destroy — "
-                     "leaked pin, row will not retire until the holder drops",
-                     device_.index(), victim);
-    if (forgot) return;                       // granted, or already gone
-    std::lock_guard<std::mutex> _life_lk(life_->m);
-    // Still ours. Restore only if a register did not land in the gap.
-    if (tok_lora_ == kNoTenant) tok_lora_ = victim;
-}
-
-TenantId SDXLPipeline::drop_lora_slot_locked_(LoraSlot slot) {
-    lora_slot_bytes_[static_cast<int>(slot)] = 0;
-    const std::size_t total = lora_slot_bytes_[0] + lora_slot_bytes_[1];
-    if (tok_lora_ == kNoTenant) return kNoTenant;
-    if (total == 0) {
-        // ZERO THE ROW'S BYTES BEFORE HANDING IT OVER. The hook grants
-        // without clearing anything (both slots zero), and the retire then
-        // returned the row's STALE bytes as "freed" into every reclaim
-        // ladder's tally — the "0 MiB freed" pathology inverted: a market
-        // that believed it had freed 125 MiB it had not, and passed over a
-        // genuinely evictable component (round-5 audit). Result ignored:
-        // a false here means the row is gone or retiring, and the forget
-        // below reports that itself.
-        (void)card().set_model_bytes(tok_lora_, 0);
-        TenantId victim = kNoTenant;
-        std::swap(victim, tok_lora_);
-        return victim;
-    }
-    // The other slot still carries factors behind a held handle: resize in
-    // place, never forget+re-register (the pin-transfer argument at
-    // register_lora_residency).
-    // A REFUSED resize (the row is retiring — the write of `total` still
-    // landed — or already gone) KEEPS the token: dropping it here orphaned a
-    // live, current-gen row billed at `total` that the next eviction pass
-    // credited without clearing (round-9 audit). With the token kept, the
-    // next total==0 release hands it over through forget_lora_victim_, and a
-    // dead row's later unload_model reports "already gone" (granted, 0).
-    (void)card().set_model_bytes(tok_lora_, total);
-    return kNoTenant;
-}
-
 void SDXLPipeline::release_unet_handle() {
-    // Pin handoff: the handle is going away, so the load-time hold goes
-    // first — released BEFORE life_->m for the same lock-order reason it
-    // was taken outside it (unpin takes the residency lock an evictor may
-    // hold while waiting on life_->m).
     load_pin_unet_ = TenancyPins{};
-    TenantId lora_victim = kNoTenant;
-    {
-    // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
-    // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
-    // lane's hard_teardown) and reads these exact fields — the holders, their
-    // loaded flags, tok_lora_ and the slot bytes. The mutex used to guard only
-    // destruction, so the hook could read clip_l_loaded_ as true and then
-    // dereference *clip_l_ while this thread nulled it.
-    std::lock_guard<std::mutex> _life_lk(life_->m);
-    // No early return on !unet_loaded_: the slot drop below must run even
-    // when the handle is already gone, or a path that cleared the loaded
-    // flag without the slot would leave the row declining forever again
-    // (round-4 audit). The holder work is guarded instead.
-    const bool had_unet = unet_loaded_;
-    // The at-output factors are deliberately LEFT ON THE COPY.
-    //
-    // This used to clear_loras() here, reasoning that leaving them on a SHARED
-    // master would hand the next requester someone else's conditioning. The
-    // clear itself was the bug: it stripped the factors without resetting the
-    // copy's applied_lora_sig, so the copy then advertised a stack it no longer
-    // carried. The next request wanting that same stack matched the sig, took
-    // LoraScope's SHARED path, skipped the re-apply as redundant, and denoised
-    // against CLEAN weights — a LoRA silently doing nothing, with no error and
-    // no log line.
-    //
-    // It also could not be fixed by clearing the sig here: release runs inside
-    // the caller's own LoraScope, which may hold the guard SHARED, and writing
-    // the sig under a shared_lock is the very race this guard exists to stop.
-    //
-    // Leaving them is correct because the sig is the source of truth. Every
-    // at-output site now takes a scope and acts on needs_apply(), including
-    // requests with NO LoRA (empty want-sig vs a dirty copy is a mismatch, so it
-    // goes exclusive and clears). A requester wanting this exact stack reuses the
-    // factors — which is the parallelism the shared path was built for.
-    // (Baked LoRAs were never touched here: they are part of the variant's identity.)
-    if (had_unet) {
-        unet_        = SDXLUNet(nullptr);
-        unet_loaded_ = false;
-    }
-    // The at-output row's UNet slot goes with the handle — see
-    // drop_lora_slot_locked_. The factors themselves stay on the shared copy
-    // (the sig argument above is unchanged); only this manager's CLAIM on
-    // them ends, because it can no longer clear or verify them.
-    lora_victim = drop_lora_slot_locked_(LoraSlot::Unet);
-    // tok_unet_ and unet_baked_sig_ are deliberately KEPT, exactly as the CLIP
-    // release keeps its tokens: any_component_pinned() reads the token, and the
-    // sig records which variant this manager last resolved.
-    }   // life_->m
-    // OUTSIDE life_->m — forget_model runs the unload hook, which takes it.
-    forget_lora_victim_(lora_victim);
+    std::lock_guard lock(life_->m);
+    unet_ = SDXLUNet(nullptr);
+    unet_loaded_ = false;
 }
-
 void SDXLPipeline::release_clip_handles() {
-    // Pin handoff holds go first, BEFORE life_->m (lock order — see
-    // release_unet_handle).
     load_pin_clip_l_ = TenancyPins{};
     load_pin_clip_g_ = TenancyPins{};
-    TenantId lora_victim = kNoTenant;
-    {
-    // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
-    // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
-    // lane's hard_teardown) and reads these exact fields — the holders, their
-    // loaded flags, tok_lora_ and the slot bytes. The mutex used to guard only
-    // destruction, so the hook could read clip_l_loaded_ as true and then
-    // dereference *clip_l_ while this thread nulled it.
-    std::lock_guard<std::mutex> _life_lk(life_->m);
-    // Handles only -- no cache drop. See the header for why.
-    //
-    // The MODULE reference is what has to go: it is the use_count() > 1 the
-    // cache's unload hook trips on. Clearing the loaded flags forces the next
-    // get_clip_*() to re-acquire (a cache hit while still resident).
-    //
-    // The TOKENS are deliberately kept. any_component_pinned() reads them to
-    // decide whether the dispatcher may shed this pipeline, and a live stage's
-    // reservation pins by token -- so zeroing them here would make a pipeline
-    // with pinned components look unpinned for the rest of the stage. A stale
-    // token is harmless: is_pinned() looks the entry up and returns false once
-    // it is gone. The next load overwrites them.
-    // The at-output FACTORS are deliberately LEFT ON THE COPIES; the CLIP
-    // slot ACCOUNTING is dropped with the handles (below).
-    //
-    // This used to clear_loras() both encoders. The clear stripped the
-    // factors without resetting each copy's applied_lora_sig, so the copies
-    // advertised a stack they no longer carried; the next request with that
-    // same stack matched the sig, took LoraScope's SHARED path, skipped the
-    // re-apply, and encoded against CLEAN weights. Clearing the sig here is
-    // not available either: release runs inside the caller's own LoraScope,
-    // which may hold the guard SHARED. So the factors stay, and every
-    // at-output site takes a scope and acts on needs_apply().
-    //
-    // The slot accounting used to stay too, on the argument that zeroing it
-    // "reported ~125 MiB of factors gone while still resident, mis-aiming
-    // eviction". That argument lost to the measurement: a row this manager
-    // cannot clear (no handle) and cannot retire (the hook declines without
-    // the handle) is a permanent phantom, quoted first by the eviction
-    // market and declining every time — see drop_lora_slot_locked_. The
-    // bounded under-count it feared is accepted; the row goes with the
-    // handles.
-    clip_l_        = CLIPLEncoder(nullptr);
-    clip_g_        = CLIPGEncoder(nullptr);
-    clip_l_loaded_ = false;
-    clip_g_loaded_ = false;
-    // Both encoder handles are gone, so this manager's claim on the CLIP
-    // at-output slot ends with them — see drop_lora_slot_locked_. The old
-    // reasoning ("zeroing the slot reported ~125 MiB gone while still
-    // resident") traded a bounded, self-correcting under-count for a row
-    // that could never retire again; the measurement chose.
-    lora_victim = drop_lora_slot_locked_(LoraSlot::Clip);
-    }   // life_->m
-    forget_lora_victim_(lora_victim);
+    std::lock_guard lock(life_->m);
+    clip_l_ = CLIPLEncoder(nullptr);
+    clip_g_ = CLIPGEncoder(nullptr);
+    clip_l_loaded_ = clip_g_loaded_ = false;
 }
-
-// Single-encoder variants for the pin-miss retry paths — see the header:
-// nulling the SIBLING holder there invalidated references the caller had
-// already taken from an earlier get_clip_*() (the "Accessing empty
-// ModuleHolder" crash after "CLIP-G load pin did NOT land"). Same handle
-// discipline as release_clip_handles: pin first (lock order), then holder +
-// flag together under life_->m; tokens kept; factors left on the copy; the
-// shared CLIP slot is dropped only when the LAST encoder handle goes.
 void SDXLPipeline::release_clip_l_handle() {
     load_pin_clip_l_ = TenancyPins{};
-    TenantId lora_victim = kNoTenant;
-    {
-        std::lock_guard<std::mutex> _life_lk(life_->m);
-        clip_l_        = CLIPLEncoder(nullptr);
-        clip_l_loaded_ = false;
-        // CLIP-L and CLIP-G share ONE at-output slot; the claim ends only
-        // when the LAST encoder handle goes (see drop_lora_slot_locked_).
-        if (!clip_g_loaded_) lora_victim = drop_lora_slot_locked_(LoraSlot::Clip);
-    }
-    forget_lora_victim_(lora_victim);
+    std::lock_guard lock(life_->m);
+    clip_l_ = CLIPLEncoder(nullptr);
+    clip_l_loaded_ = false;
 }
-
 void SDXLPipeline::release_clip_g_handle() {
     load_pin_clip_g_ = TenancyPins{};
-    TenantId lora_victim = kNoTenant;
-    {
-        std::lock_guard<std::mutex> _life_lk(life_->m);
-        clip_g_        = CLIPGEncoder(nullptr);
-        clip_g_loaded_ = false;
-        if (!clip_l_loaded_) lora_victim = drop_lora_slot_locked_(LoraSlot::Clip);
-    }
-    forget_lora_victim_(lora_victim);
+    std::lock_guard lock(life_->m);
+    clip_g_ = CLIPGEncoder(nullptr);
+    clip_g_loaded_ = false;
 }
 
 void SDXLPipeline::unload_clip_l() {
@@ -1407,40 +778,6 @@ std::size_t sdxl_component_bytes_on_device(
         total += numel * elem;
     }
     return total;
-}
-
-std::size_t SDXLPipeline::real_size_for(ComponentKind k) {
-    auto& cached = real_sizes_[static_cast<int>(k)];
-
-    const auto target_dtype = k == ComponentKind::VAE
-        ? global_vae_cache().effective_dtype(static_cast<bool>(vae_override_), vae_dtype_override_)
-        : inference_dtype_;
-    if (k != ComponentKind::VAE && cached > 0) return cached;
-
-    // VAE override path keeps the safetensors-based estimator — a
-    // standalone .safetensors file is still the source.
-    if (k == ComponentKind::VAE && vae_override_) {
-        const std::size_t total = sdxl_component_bytes_on_device(
-            vae_override_.header(), k, target_dtype, /*vae_from_override=*/true);
-        if (total == 0) throw std::runtime_error("SDXL component has no tensor storage");
-        cached = total;
-        return cached;
-    }
-
-    if (!sdxl_ckpt_) throw std::logic_error("SDXL component sizing requires a prepared checkpoint");
-
-    std::size_t total = 0;
-    switch (k) {
-        case ComponentKind::CLIP_L: total = sdxl_ckpt_->clip_l->bytes_as(target_dtype); break;
-        case ComponentKind::CLIP_G: total = sdxl_ckpt_->clip_g->bytes_as(target_dtype); break;
-        case ComponentKind::UNet:   total = sdxl_ckpt_->unet->bytes_as(target_dtype);   break;
-        case ComponentKind::VAE:
-            total = sdxl_ckpt_->vae ? sdxl_ckpt_->vae->bytes_as(target_dtype) : 0;
-            break;
-    }
-    if (total == 0) throw std::runtime_error("SDXL component has no tensor storage");
-    cached = total;
-    return cached;
 }
 
 TenancyPins SDXLPipeline::ensure_vram_for_stage(

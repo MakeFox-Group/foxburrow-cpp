@@ -1,7 +1,6 @@
 #include "foxburrow/h3_resource_plan.hpp"
 #include "foxburrow/stage_decomposers.hpp"
 
-#include "foxburrow/cost_model.hpp"   // vram_coeff coefficient home
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -10,7 +9,6 @@
 #include "foxburrow/image_family_resource_plan.hpp"
 #include "foxburrow/upscaler_cache.hpp"
 #include "foxburrow/image_io.hpp"     // decode_image_bytes (Enhance source stage)
-#include "foxburrow/lora_bake.hpp"    // bake_on_gpu (gate the off-GPU CPU bake prep stage)
 #include "foxburrow/flux2_pipeline.hpp"
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/png_writer.hpp"
@@ -154,7 +152,6 @@ public:
           prepared_(std::move(prepared)) { set_model_identity(prepared_); }
     StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
         plan.representation = "host-preparation";
@@ -187,7 +184,6 @@ public:
     }
     StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
         plan.representation = "stage-host-storage";
@@ -232,7 +228,7 @@ public:
         }
         if (target->op_tag() == "ltx_image_encode") {
             const auto image = LtxPipeline::prepare_image(job->params(),
-                LtxPipeline::geometry_for(job->params()), dispatcher->config().inference_dtype);
+                LtxPipeline::geometry_for(job->params()), torch::kBFloat16);
             bus.publish(id(), 0, image, torch::Device(torch::kCPU));
         }
         target->set_host_preparation(std::move(storage));
@@ -253,7 +249,6 @@ public:
     }
     StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
@@ -328,19 +323,6 @@ sdxl_keep_keys(const Stage& stage, std::initializer_list<SdxlComp> comps)
         return identity->component_keys(kinds);
     }
     return {};
-}
-
-std::size_t sdxl_component_storage(const Stage& stage, const Gpu& gpu,
-                                   std::initializer_list<ModelSubkind> components) {
-    const auto prepared = std::dynamic_pointer_cast<const PreparedSdxlModel>(stage.model_identity());
-    if (!prepared) throw std::logic_error("SDXL stage has no prepared model identity");
-    std::size_t total = 0;
-    for (const auto component : components) {
-        const auto bytes = prepared->component_bytes(component, gpu.device());
-        if (bytes > SIZE_MAX - total) throw std::overflow_error("SDXL stage weight byte overflow");
-        total += bytes;
-    }
-    return total;
 }
 
 // KEEP-SET KEYS BY REFERENCE — "pin MY components", the question a keep set asks.
@@ -456,7 +438,6 @@ foxburrow::GeneratedImage image_from_tensor(const torch::Tensor& t) {
     return img;
 }
 
-constexpr std::size_t kMiB = 1024ull * 1024ull;
 
 }  // namespace
 
@@ -475,72 +456,6 @@ namespace {
 class ScaffoldStage;
 
 constexpr int kSlotImageBytes = 0;  // shared slot id for image tensors
-
-// ---- VRAM cost formulas (EXPECTATIONS.md §2.2) -----------------------------
-//
-// `expected_vram_cost` returns a TRUE value derived from the activation
-// memory model rather than a constant of convenience. The figures
-// below combine: (model weights resident on the card) + (per-pixel
-// activation footprint × image area × peak_multiplier).
-//
-// bytes/pixel calibrations come from prior empirical measurements (see
-// memory: project_foxburrow_session_2026_05_19). Once the model is
-// resident the GpuLedger's measured `bytes` supersedes our estimate
-// (per §2 "real residency must be measured via cudaMemGetInfo delta").
-
-// Placement-GATE coefficients sourced from the ONE coefficient home
-// (vram_coeff). These are the capability/advertise gate (steady-state) — the
-// scheduler decides "can this card host the job?"; real run-time safety is
-// enforced by the ledger reservation + eviction, which use the pessimistic
-// *_seed_bpp. Sourcing both from vram_coeff guarantees gate and seed can't
-// silently drift into an "advertise a fit the reservation can't honor" gap.
-constexpr double kSdxlActivationBytesPerPixel  = vram_coeff::kSdxlUnetGateBpp;
-constexpr double kEsrganActivationBytesPerPixel = vram_coeff::kEsrganGateBpp;
-constexpr double kZImageActivationBytesPerPixel = vram_coeff::kZImageDitGateBpp;
-constexpr double kFlux2ActivationBytesPerPixel  = vram_coeff::kFlux2DitGateBpp;
-// Placement-gate activation multiplier. MUST match what the runtime
-// actually reserves (pipeline.cpp ensure_vram_for_stage uses the raw
-// per-pixel coefficient with NO peak multiplier) and what pixel_limits
-// advertises — otherwise the scheduler gate is stricter than reality and
-// falsely rejects jobs that fit and that the bot was told to send. The
-// transient activation peak above this is absorbed by the caching
-// allocator + the OOM-recovery escalation, NOT by inflating the gate.
-constexpr double kPeakMultiplier = 1.0;
-
-constexpr std::size_t kEsrganWeightsBytes     = 67ull   * kMiB;   // x4-UltraSharp
-// Shared with FamilyTraits::keep_estimate via cost_model.hpp — see the note
-// there. Keeping a second copy here is what let the two disagree by 3x.
-constexpr std::size_t kZImageQwen3WeightsBytes = vram_coeff::kZImageQwen3WeightsBytes;
-constexpr std::size_t kZImageDitWeightsBytes  = 1057ull * kMiB;
-constexpr std::size_t kZImageVaeWeightsBytes  = 189ull  * kMiB;
-// Flux2 streamed-RESIDENT-PEAK footprints (NOT the full model file size).
-//
-// Both the Qwen3-8B text encoder and the klein-9b DiT are BLOCK-STREAMED via
-// the BlockPrefetcher: only the persistent head/tail params stay resident, plus
-// a window of (prefetch_depth + 1) in-flight blocks (default depth 2 -> conc 3).
-// The full file is NEVER co-resident, so the placement GATE must size by the
-// streamed peak — sizing it by the full ~27/34 GiB file made EVERY card fail
-// whole-DAG feasibility and the scheduler returned cold_infeasible for a job
-// that actually runs in ~3-4 GiB and has run on a 12 GiB card. The runtime
-// ledger now measures the real resident footprint via the content-addressed
-// caches (qwen_module_cache() / flux2_dit_cache(), 3c), and the never-OOM runner
-// backstop is the real safety net; this gate just has to reflect the true
-// streamed peak, not the file size.
-//
-//   Qwen3-8B fp8-mixed: resident ~1187 MiB x2 (bf16 inflate) + 3 x ~232 MiB x2
-//                       per-layer (fp8->bf16) ~= 3766 MiB -> 4000 with margin.
-//   klein-9b DiT (bf16): resident ~676 MiB + 3 x ~832 MiB (largest double block)
-//                       ~= 3172 MiB -> 3400 with margin.
-constexpr std::size_t kFlux2Qwen3StreamPeakBytes = 4000ull * kMiB;  // streamed Qwen3-8B resident peak
-constexpr std::size_t kFlux2DitStreamPeakBytes   = 3400ull * kMiB;  // streamed klein-9b DiT resident peak
-constexpr std::size_t kFlux2VaeWeightsBytes      = 330ull  * kMiB;
-
-std::size_t activation_bytes_for(int width, int height, double bpp) {
-    return static_cast<std::size_t>(
-        kPeakMultiplier * bpp *
-        static_cast<double>(std::max(0, width)) *
-        static_cast<double>(std::max(0, height)));
-}
 
 // ---------------------------------------------------------------------------
 // SDXL base generation is split into four spec-named stages per
@@ -625,7 +540,6 @@ public:
         if (load_ref) declare_after(*load_ref);
     }
     StageRole role() const override { return StageRole::Prep; }   // off-GPU cpu_bake lane
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
@@ -661,7 +575,6 @@ public:
         // cache is the real handoff). Roots the DAG — no inputs, no `after`.
     }
     StageRole role() const override { return StageRole::Prep; }   // off-GPU cpu_load lane
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
@@ -717,9 +630,6 @@ public:
     // series, 2026-09); the census caveat above is resolved — no run() body
     // in this file may call bus.take() directly (build tripwire enforces it).
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu& gpu) const override {
-        return sdxl_component_storage(*this, gpu, {ModelSubkind::SdxlClipL, ModelSubkind::SdxlClipG});
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         const auto req = params_copy_for(*generate_job_for(*this), this);
@@ -832,7 +742,7 @@ public:
             + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
         return cached_resource_plans(key, [&] {
             return sdxl_denoise_resource_plans(*prepared, context->encoded, request,
-                card, hires_, width_, height_, inputs);
+                card, hires_, width_, height_, inputs, dispatcher_for_generate()->clip_tokenizer());
         });
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
@@ -907,7 +817,6 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return sdxl_keep_keys(*this, {SdxlComp::Vae});
     }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         return sdxl_vae_plans_for(*this, card, width_, height_, true, true);
@@ -939,14 +848,6 @@ public:
         declare_output({out_slot, consumers});
     }
     StageRole role() const override { return StageRole::TailDrain; }
-    std::size_t expected_vram_cost(const Gpu& gpu) const override {
-        // weights + the activation for THIS decode's output resolution (base OR hires). The old separate
-        // hires stage dropped the activation term entirely because it never carried its dims — fixed by
-        // passing the hires dims through, so the larger hires decode is no longer footprint-under-counted.
-        return sdxl_component_storage(*this, gpu, {ModelSubkind::SdxlVae})
-             + activation_bytes_for(width_, height_,
-                                    kSdxlActivationBytesPerPixel / 4.0);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         return sdxl_vae_plans_for(*this, card, width_, height_, false);
@@ -986,9 +887,6 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     StageRole role() const override { return StageRole::Atomic; }   // single-shot CPU decode, home-stapled
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        return 16ull * kMiB;                            // CPU decode; negligible
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
@@ -1063,22 +961,6 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     StageRole role() const override { return StageRole::Atomic; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // ESRGAN tiles to fit: pick_rrdbnet_tile_size adapts the tile to the
-        // free VRAM budget and never OOMs, so its activation peak is bounded
-        // by ONE tile — NOT the full frame. Costing width×height estimated a
-        // 2048²+ hires/Enhance at ~18 GiB and falsely rejected it, even though
-        // ESRGAN runs it tiled in a few GiB on any card. Cost a single ~1024²
-        // tile (the size the runtime picks when there's room); on tighter
-        // cards the runtime tiler simply uses a smaller tile.
-        constexpr long long kEsrganTilePx = 1024LL * 1024LL;
-        const long long px = std::min<long long>(
-            1LL * width_ * height_, kEsrganTilePx);
-        return kEsrganWeightsBytes
-             + static_cast<std::size_t>(kPeakMultiplier
-                   * kEsrganActivationBytesPerPixel
-                   * static_cast<double>(px));
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         const auto job = generate_job_for(*this);
@@ -1148,12 +1030,6 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     StageRole role() const override { return StageRole::TailDrain; }
-    std::size_t expected_vram_cost(const Gpu& gpu) const override {
-        // VAE weights + per-pixel activation at hires resolution.
-        return sdxl_component_storage(*this, gpu, {ModelSubkind::SdxlVae})
-             + activation_bytes_for(width_, height_,
-                                    kSdxlActivationBytesPerPixel / 4.0);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         return sdxl_vae_plans_for(*this, card, width_, height_, true);
@@ -1208,13 +1084,6 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     StageRole role() const override { return StageRole::TailDrain; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // Two latents (source + resized) at hires: 4 channels, 2 bytes, /8 grid.
-        const std::size_t lat = static_cast<std::size_t>(std::max(0, width_) / 8)
-                              * static_cast<std::size_t>(std::max(0, height_) / 8)
-                              * 4 * 2;
-        return 2 * lat;
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>& inputs) const override {
         if (inputs.size() != 1 || !inputs[0].defined()) return {};
@@ -1258,9 +1127,6 @@ public:
         declare_input(img_ref);
     }
     StageRole role() const override { return StageRole::TailDrain; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        return 16ull * kMiB;
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
@@ -1528,12 +1394,6 @@ public:
         declare_output({kSlotTextHidden, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // Qwen3-4B streamed weights + ~200 MiB activations (length-bounded;
-        // no per-pixel scaling because text encode is sequence-length
-        // bounded, not image-area bounded).
-        return kZImageQwen3WeightsBytes + 200ull * kMiB;
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, 0, 0);
@@ -1561,15 +1421,6 @@ public:
         declare_output({kSlotInitLatent, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // 16 channels × (H/8) × (W/8) × fp32 = ~3 MiB per megapixel.
-        // Tiny — bounded to a floor for the allocator overhead.
-        const std::size_t latent_bytes =
-            static_cast<std::size_t>(16) *
-            static_cast<std::size_t>(std::max(1, width_) / 8) *
-            static_cast<std::size_t>(std::max(1, height_) / 8) * 4;
-        return std::max<std::size_t>(latent_bytes * 2, 16ull * kMiB);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         if (width_ <= 0 || height_ <= 0 || width_ % 16 || height_ % 16)
@@ -1614,13 +1465,6 @@ public:
     std::size_t footprint_edge() const override {
         return static_cast<std::size_t>(std::max({0, width_, height_}));
     }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // S3-DiT streamed weights + block-streaming activations
-        // (per-pixel coefficient calibrated empirically).
-        return kZImageDitWeightsBytes
-             + activation_bytes_for(width_, height_,
-                                    kZImageActivationBytesPerPixel);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, width_, height_);
@@ -1655,13 +1499,6 @@ public:
         declare_output({kSlotImageFp32, consumers});
     }
     StageRole role() const override { return StageRole::TailDrain; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // Flux VAE weights + decode activation (~4500 bytes/pixel for
-        // the fp32 decode path; tiled when budget tight).
-        return kZImageVaeWeightsBytes
-             + activation_bytes_for(width_, height_,
-                                    kEsrganActivationBytesPerPixel);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, width_, height_);
@@ -1690,9 +1527,6 @@ public:
         declare_input(img_ref);
     }
     StageRole role() const override { return StageRole::TailDrain; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        return 16ull * kMiB;
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>& inputs) const override {
         return {image_pack_resource_plan(inputs, 3)};
@@ -1797,11 +1631,6 @@ public:
         declare_output({kSlotF2TextHidden, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // Qwen3-8B is BLOCK-STREAMED (only embed/norm resident + a window of
-        // in-flight layers), so gate by the streamed peak, not the ~27 GiB file.
-        return kFlux2Qwen3StreamPeakBytes + 400ull * kMiB;
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, 0, 0);
@@ -1829,14 +1658,6 @@ public:
         declare_output({kSlotF2InitNoise, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // Flux2 latent: B × (H/16 × W/16) × 128 channels × fp16.
-        const std::size_t lat_bytes =
-            128ull *
-            static_cast<std::size_t>(std::max(1, width_) / 16) *
-            static_cast<std::size_t>(std::max(1, height_) / 16) * 2;
-        return std::max<std::size_t>(lat_bytes * 2, 16ull * kMiB);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         if (width_ <= 0 || height_ <= 0 || width_ % 16 || height_ % 16)
@@ -1881,15 +1702,6 @@ public:
     std::size_t footprint_edge() const override {
         return static_cast<std::size_t>(std::max({0, width_, height_}));
     }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // klein-9b DiT is BLOCK-STREAMED: only the persistent head/tail params
-        // plus a (prefetch_depth + 1)-deep window of in-flight blocks are ever
-        // co-resident, NOT the whole ~34 GiB file. Gate by the streamed peak so a
-        // job that runs in ~3 GiB is not falsely rejected cold_infeasible.
-        return kFlux2DitStreamPeakBytes
-             + activation_bytes_for(width_, height_,
-                                    kFlux2ActivationBytesPerPixel);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, width_, height_);
@@ -1925,12 +1737,6 @@ public:
         declare_output({kSlotF2ImageFp32, consumers});
     }
     StageRole role() const override { return StageRole::TailDrain; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // Flux2 VAE weights + per-pixel decode activations.
-        return kFlux2VaeWeightsBytes
-             + activation_bytes_for(width_, height_,
-                                    kEsrganActivationBytesPerPixel);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, width_, height_);
@@ -1960,9 +1766,6 @@ public:
         declare_input(img_ref);
     }
     StageRole role() const override { return StageRole::TailDrain; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        return 16ull * kMiB;
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>& inputs) const override {
         return {image_pack_resource_plan(inputs, 3)};
@@ -2050,9 +1853,6 @@ constexpr int kSlotAnimaUpPix    = 0;  // esrgan upscaled pixels [-1,1]
 constexpr int kSlotAnimaXHrInit  = 0;  // hires_encode output (re-noised hires latent)
 constexpr int kSlotAnimaXFinalHr = 0;  // dit_sample_hires output
 
-constexpr std::size_t kAnimaQwenBytes = 1400ull * kMiB;   // Qwen3-0.6B bf16 + activations
-constexpr std::size_t kAnimaDitBytes  = 4400ull * kMiB;   // Anima DiT bf16 (incl. llm_adapter)
-constexpr std::size_t kAnimaVaeBytes  =  600ull * kMiB;   // Qwen-Image VAE fp32 + decode scratch
 
 class AnimaTextEncodeStage : public Stage {
 public:
@@ -2067,9 +1867,6 @@ public:
         declare_output({kSlotAnimaT5w, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        return kAnimaQwenBytes;   // sequence-bounded; no per-pixel scaling
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, 0, 0);
@@ -2097,13 +1894,6 @@ public:
         declare_output({kSlotAnimaInit, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        const std::size_t latent_bytes =
-            static_cast<std::size_t>(16) *
-            static_cast<std::size_t>(std::max(1, width_) / 8) *
-            static_cast<std::size_t>(std::max(1, height_) / 8) * 4;
-        return std::max<std::size_t>(latent_bytes * 2, 16ull * kMiB);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         int h = height_ / 8, w = width_ / 8;
@@ -2161,12 +1951,6 @@ public:
     std::size_t footprint_edge() const override {
         return static_cast<std::size_t>(std::max({0, width_, height_}));
     }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // Whole resident stack is live during sampling (qwen hidden held for CFG,
-        // DiT resident, VAE loads next); plus modest per-pixel activations.
-        return kAnimaQwenBytes + kAnimaDitBytes + kAnimaVaeBytes
-             + activation_bytes_for(width_, height_, vram_coeff::kAnimaDitGateBpp);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, width_, height_);
@@ -2207,15 +1991,6 @@ public:
     // Full-frame VAE decode can OOM against a fragmented pool; retry in place.
     bool retriable() const override { return true; }
     StageRole role() const override { return StageRole::TailDrain; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // The Wan/Qwen VAE decode is NOT tiled (full-frame decoder->forward), so the activation
-        // scales with the frame: the decoder tail is ~1.2 GB at a 1024² image (~1150 B/px). 2048
-        // B/px (~1.8× that, generous margin) is realistic; the old 4500 B/px estimated ~18 GB at
-        // 2048² and false-rejected (cold_infeasible) a decode that actually peaks near ~5 GB. The
-        // gate over-reserves at every size (gate > real), and run_dit_sampler's ensure_stage_vram
-        // + the never-OOM runner backstop catch any surprise, so this can't drive a hard OOM.
-        return kAnimaVaeBytes + activation_bytes_for(width_, height_, 2048.0);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, width_, height_);
@@ -2242,7 +2017,6 @@ public:
         declare_input(img);
     }
     StageRole role() const override { return StageRole::TailDrain; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 16ull * kMiB; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>& inputs) const override {
         return {image_pack_resource_plan(inputs, 2)};
@@ -2278,7 +2052,6 @@ public:
         declare_output({kSlotAnimaBasePix, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 16ull * kMiB; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, 0, 0);
@@ -2309,13 +2082,6 @@ public:
     // Backstop retriable: an OOM in the forward propagates here (there is no in-forward recovery wrapper).
     bool retriable() const override { return true; }
     StageRole role() const override { return StageRole::Atomic; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        constexpr long long kTilePx = 1024LL * 1024LL;
-        const long long px = std::min<long long>(
-            1LL * std::max(1, hr_w_) * std::max(1, hr_h_), kTilePx);
-        return 512ull * kMiB   // RRDBNet weights + cuDNN scratch (kept resident by token)
-             + static_cast<std::size_t>(64.0 * static_cast<double>(px));  // ~one-tile activation
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         if (inputs.size() != 1 || !inputs.front().defined()) return {};
@@ -2360,9 +2126,6 @@ public:
     // pool) instead of failing the whole job. Takes its input via take_or_cached.
     bool retriable() const override { return true; }
     StageRole role() const override { return StageRole::TailDrain; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        return kAnimaVaeBytes + activation_bytes_for(hr_w_, hr_h_, 4500.0 / 4.0);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, hr_w_, hr_h_);
@@ -2415,18 +2178,6 @@ public:
     std::size_t footprint_edge() const override {
         return static_cast<std::size_t>(std::max({0, hr_w_, hr_h_}));
     }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // Resident-during-denoise working set = DiT + VAE (the VAE is kept warm for the very
-        // next stage, the final decode). The Qwen MODEL is NOT counted: it's used only in
-        // text_encode, and run_dit_sampler drops it from the keep-set so the allocator evicts it
-        // IFF the big-latent activation needs the room (base gens keep it warm — no reload). The
-        // full ~6.4 GB stack (as the base stage counts for its fast small DAG) made 2048² hires
-        // fail whole-DAG feasibility (cold_infeasible) on a 15 GB card after its ~1.4 GB pinned
-        // tagger — the "size by the real working set, not the whole pipeline" rule the Flux2
-        // stream-peak gate follows.
-        return kAnimaDitBytes + kAnimaVaeBytes
-             + activation_bytes_for(hr_w_, hr_h_, vram_coeff::kAnimaDitGateBpp);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, hr_w_, hr_h_);
@@ -2466,7 +2217,6 @@ public:
         declare_output({kSlotAnimaInit, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return kAnimaVaeBytes; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, 0, 0);
@@ -2496,13 +2246,6 @@ public:
         declare_output({kSlotAnimaXHrInit, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        const std::size_t latent_bytes =
-            static_cast<std::size_t>(16) *
-            static_cast<std::size_t>(std::max(1, hr_w_) / 8) *
-            static_cast<std::size_t>(std::max(1, hr_h_) / 8) * 4;
-        return std::max<std::size_t>(latent_bytes * 4, 16ull * kMiB);
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, hr_w_, hr_h_);
@@ -2736,7 +2479,6 @@ class LtxStage : public Stage {
 public:
     using Stage::Stage;
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return ltx_resource_plans(*this, card, inputs);
@@ -2976,12 +2718,6 @@ ensure_h3_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
     return hp;
 }
 
-// Bytes the decoded clip occupies as fp32 RGB.
-std::size_t h3_clip_bytes(const foxburrow::MinimaxH3Pipeline::Geometry& g) {
-    return static_cast<std::size_t>(g.frames) * static_cast<std::size_t>(g.width) *
-           static_cast<std::size_t>(g.height) * 3ull * 4ull;
-}
-
 // Qwen3-VL-32B -> [1, L, 5120] plus the token tags. The 50 decoder layers stream,
 // so what this stage actually holds is the prefetch window, not the file.
 class H3TextEncodeStage : public Stage {
@@ -2997,7 +2733,6 @@ public:
     }
     StageRole role() const override { return StageRole::Head; }
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return h3_resource_plans(*this, card, inputs);
@@ -3033,7 +2768,6 @@ public:
     }
     StageRole role() const override { return StageRole::Head; }
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return h3_resource_plans(*this, card, inputs);
@@ -3075,7 +2809,6 @@ public:
     std::size_t footprint_edge() const override {
         return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
     }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return h3_resource_plans(*this, card, inputs);
@@ -3131,7 +2864,6 @@ public:
     std::size_t footprint_edge() const override {
         return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
     }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return h3_resource_plans(*this, card, inputs);
@@ -3166,7 +2898,6 @@ public:
     }
     StageRole role() const override { return StageRole::TailDrain; }
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return h3_resource_plans(*this, card, inputs);
@@ -3200,7 +2931,6 @@ public:
     StageRole role() const override { return StageRole::TailDrain; }
     // Retain decoded clip and audio through a bounded retry of this stage.
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return h3_resource_plans(*this, card, inputs);

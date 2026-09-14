@@ -67,7 +67,6 @@ public:
     void prepare_image_inputs(Job& owner, const GenerateParams& req, const ClipBPE& tokenizer);
     std::shared_ptr<const PreparedSdxlPrompts> prompt_inputs() const;
     std::shared_ptr<const PreparedInpaint> image_inputs() const;
-    std::size_t component_bytes(ModelSubkind component, const torch::Device& device) const;
     ModelRef model_ref(const ModelRef& declared) const override;
     std::vector<ContentKey> component_keys(
         const std::vector<ModelSubkind>& components) const override;

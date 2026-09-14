@@ -473,6 +473,8 @@ struct DefaultsConfig {
     // Concurrent NVENC encode sessions. GeForce caps at 8; default 6 leaves room for
     // other processes. Runtime-configurable via the INI (never an env var).
     int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions
+    int nvenc_max_width = 4096;
+    int nvenc_max_height = 4096;
     // [defaults] always_stream: components that stream their blocks REGARDLESS
     // of whether the checkpoint would fit resident. Names are the vram-registry
     // labels, e.g. `always_stream = h3_dit`.

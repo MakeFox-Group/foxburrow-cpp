@@ -1234,39 +1234,6 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
     const std::string P = "model.diffusion_model.";
     int loaded = 0, missing = 0, fp8n = 0;
 
-    // CONTIGUOUS SLOT for the resident DiT (see minimax_h3_dit.cpp) — one
-    // span the 900+ mixed-precision per-tensor loads bump within, so ~10 GiB
-    // of DiT weights don't scatter the middle band into holes too small for
-    // the dit_sample activation (fragmentation OOM, run233).
-    //
-    // Sized from what THIS loader materializes: the P prefix MINUS the two
-    // embeddings connectors, which nest under P in the file but are loaded by
-    // their own components (ltx_connect stage) and are typically EVICTED
-    // before dit_sample runs. Carving the whole prefix committed and pinned
-    // a 3.8 GiB tail of never-filled granules — 14672 of lactose's 15146 MiB
-    // budget, 97% of the card — and dit_sample's own 143 MiB transient was
-    // refused beside it (2026-08-26 06:21, job 31702197 errored off the
-    // burrow). The fit decision already used the honest blocks measure and
-    // said RESIDENT fits; the carve was the one place still summing the raw
-    // prefix. Under-sizing spills safely (bump overflow goes to the band).
-    //
-    // Gated on streaming like H3's carve: a streamed DiT has no fixed home,
-    // so a slot for it is pure waste (pre-VMM the banded arena silently
-    // refused the span; VMM would happily commit it).
-    // NOTE: closed enumeration — if a future checkpoint nests ANOTHER
-    // component under P that this loader does not materialize, the slot
-    // re-widens (safely, but wastefully) until its prefix is subtracted
-    // here too.
-    const std::size_t _dit_slot_bytes =
-        cfg_.stream_blocks
-            ? 0
-            : f.sum_bytes_with_prefix(P) -
-                  f.sum_bytes_with_prefix(P + "video_embeddings_connector.") -
-                  f.sum_bytes_with_prefix(P + "audio_embeddings_connector.");
-    WeightFillGuard _dit_fill = begin_weight_fill(
-        device, weight_fill_key(fb::WeightTenantScope::current()),
-        _dit_slot_bytes);
-
     auto put = [&](torch::Tensor dst, const std::string& key) {
         auto e = f.get(key);
         if (!e) { spdlog::warn("[ltx-dit] missing {}", key); ++missing; return; }

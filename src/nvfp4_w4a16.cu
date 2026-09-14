@@ -185,6 +185,7 @@ __global__ void nvfp4_dequant_kernel(const unsigned char* __restrict__ wq,
     const int64_t K = w_fp4.size(1) * 2;
     auto out = at::empty({N, K}, w_fp4.options().dtype(torch::kBFloat16));
 
+    if (w_fp4.is_meta()) return out;
     const c10::cuda::CUDAGuard guard(w_fp4.device());
     auto stream = at::cuda::getCurrentCUDAStream(w_fp4.device().index());
 
@@ -303,7 +304,7 @@ at::Tensor nvfp4_w4a16_linear(const at::Tensor& x_bf16,
                               float global_scale,
                               const at::Tensor& bias)
 {
-    TORCH_CHECK(x_bf16.is_cuda() && w_fp4.is_cuda(), "nvfp4_w4a16: CUDA only");
+    TORCH_CHECK((x_bf16.is_cuda() && w_fp4.is_cuda()) || (x_bf16.is_meta() && w_fp4.is_meta()), "nvfp4_w4a16: CUDA only");
     TORCH_CHECK(w_fp4.dim() == 2, "nvfp4_w4a16: weight must be 2-D");
 
     const int64_t N = w_fp4.size(0);
@@ -357,6 +358,10 @@ at::Tensor nvfp4_w4a16_linear(const at::Tensor& x_bf16,
     sizes.back() = N;
     auto y = at::empty({M, N}, x2.options());
 
+    if (x_bf16.is_meta()) {
+        auto bias_bf16 = bias.defined() && bias.numel() ? bias.to(torch::kBFloat16).contiguous() : at::Tensor();
+        return y.reshape(sizes);
+    }
     const c10::cuda::CUDAGuard guard(x_bf16.device());
     auto stream = at::cuda::getCurrentCUDAStream(x_bf16.device().index());
 

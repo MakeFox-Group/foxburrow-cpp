@@ -278,9 +278,6 @@ TagJob::TagJob(JobId id, ModelRef tagger,
       image_(std::move(image_bytes)),
       threshold_(threshold), top_k_(top_k) {}
 
-std::size_t TagJob::expected_vram_cost(const Gpu&) const {
-    return 0; // Admission uses its prepared operator/storage declaration.
-}
 
 namespace {
 class TagStage final : public Stage {
@@ -307,7 +304,6 @@ public:
         return storage && !storage->owners.empty()
             ? std::vector<ContentKey>{storage->owners.front()->key()} : std::vector<ContentKey>{};
     }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& input) const override {
         if (input.size() != 3 || !input.front().defined())
@@ -346,7 +342,6 @@ public:
     }
     StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();
         if (!target) throw std::logic_error("tagger preparation lost its target stage");
@@ -403,7 +398,6 @@ public:
         if (!result) throw std::logic_error("caption sequence was not prepared");
         return result;
     }
-    std::size_t expected_vram_cost(const Gpu&) const override { return sequence()->kv_bytes; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
         const auto prepared = sequence();
@@ -455,7 +449,6 @@ public:
     }
     StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();
         auto* dispatcher = dispatcher_for_generate();
@@ -490,7 +483,6 @@ public:
         return storage && !storage->owners.empty()
             ? std::vector<ContentKey>{storage->owners.front()->key()} : std::vector<ContentKey>{};
     }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& input) const override {
         if (input.size() != 1 || input.front().sizes() != torch::IntArrayRef({1, 3, 1024, 1024}))
@@ -513,7 +505,6 @@ public:
     }
     StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();
         if (!target) throw std::logic_error("background preparation lost its target stage");
@@ -540,7 +531,6 @@ public:
     StageRole role() const override { return StageRole::Prep; }
     torch::Device input_device(const Gpu&, std::size_t) const override { return torch::Device(torch::kCPU); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     void run(Lane&, StageBus& bus) override {
         const auto logit = take_or_cached(bus, 0, torch::Device(torch::kCPU));
         const auto image = take_or_cached(bus, 1, torch::Device(torch::kCPU));
@@ -571,7 +561,6 @@ public:
         return storage && !storage->owners.empty()
             ? std::vector<ContentKey>{storage->owners.front()->key()} : std::vector<ContentKey>{};
     }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         if (inputs.size() != 1 || !inputs.front().defined())
@@ -614,7 +603,6 @@ public:
           target_(target), image_(std::move(image)) { declare_output({0, 1}); }
     StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();
         if (!target) throw std::logic_error("upscale preparation lost its target stage");
@@ -649,9 +637,6 @@ CaptionJob::CaptionJob(JobId id, ModelRef vlm,
       max_new_tokens_(max_new_tokens),
       temperature_(temperature), top_p_(top_p), seed_(seed) {}
 
-std::size_t CaptionJob::expected_vram_cost(const Gpu& /*g*/) const {
-    return 0; // GPU admission uses its prepared stage resource alternatives.
-}
 
 std::vector<std::shared_ptr<Stage>> TagJob::decompose(const StageDecomposerCtx&) {
     auto tag = std::make_shared<TagStage>(id(), tagger_, threshold_, top_k_);
@@ -674,7 +659,6 @@ BgremoveJob::BgremoveJob(JobId id, ModelRef bgrem,
       image_(std::move(image_bytes)),
       output_format_(std::move(output_format)) {}
 
-std::size_t BgremoveJob::expected_vram_cost(const Gpu&) const { return 0; }
 
 std::vector<std::shared_ptr<Stage>> BgremoveJob::decompose(const StageDecomposerCtx&) {
     auto remove = std::make_shared<BgremoveStage>(id(), bgrem_);
@@ -694,9 +678,6 @@ UpscaleJob::UpscaleJob(JobId id, ModelRef upscaler,
       tile_pad_(tile_pad),
       tile_batch_override_(tile_batch_override) {}
 
-std::size_t UpscaleJob::expected_vram_cost(const Gpu& /*g*/) const {
-    return 0; // Admission uses prepared RRDB geometry and native operator plans.
-}
 
 std::vector<std::shared_ptr<Stage>> UpscaleJob::decompose(const StageDecomposerCtx&) {
     auto upscale = std::make_shared<UpscaleStage>(id(), upscaler_, tile_size_override_,
@@ -774,41 +755,6 @@ ModelRef GenerateJob::primary_model() const {
     return ModelRef{family_, sk, params_.model};
 }
 
-std::size_t GenerateJob::expected_vram_cost(const Gpu& g) const {
-    // Derived from the Stage DAG: the worst single-stage footprint
-    // dominates because stages on the same job run sequentially. We
-    // ask the family's StageDecomposer for the DAG once, then take the
-    // max of per-stage expected_vram_cost. Per EXPECTATIONS.md §2 the
-    // numbers are formula-derived inside each Stage subclass — see
-    // stage_decomposers.cpp for the activation-bytes calculations.
-    auto pipe = StageDecomposerRegistry::instance().for_family(family_);
-    if (!pipe) {
-        // NO GUESS. The eight-literal family table that used to sit here is
-        // deleted (plan step 8).
-        //
-        // It could only ever run for a family with NO decomposer registered --
-        // and decompose(), thirty lines below, THROWS for exactly that family.
-        // So the table's whole effect was to hand the scheduler a plausible
-        // upper bound for work the daemon was about to refuse: the job placed,
-        // occupied a card, and failed at decomposition instead of failing at
-        // admission where the reason is legible.
-        //
-        // Zero rather than SIZE_MAX, deliberately. SIZE_MAX makes can_ever_fit
-        // false on every card, so the job DEFERS forever -- an unregistered
-        // family would look like a capacity problem on a fleet with plenty of
-        // room. Zero lets it place and fail immediately with decompose()'s own
-        // message, which names the missing family.
-        return 0;
-    }
-    StageDecomposerCtx ctx{id(), sched_class()};
-    // decompose() is purely combinatorial — no I/O, no kernel.
-    auto stages = pipe->decompose(*this, ctx);
-    std::size_t peak = 0;
-    for (const auto& s : stages) {
-        peak = std::max(peak, s->expected_vram_cost(g));
-    }
-    return peak;
-}
 
 std::vector<std::shared_ptr<Stage>>
 GenerateJob::decompose(const StageDecomposerCtx& ctx) {

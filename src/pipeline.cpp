@@ -244,41 +244,6 @@ std::string baked_label(const std::string& stem, const std::string& sig) {
 namespace {
 
 // ── Stage activation figures ────────────────────────────────────────────────
-// Each returns the TRANSIENT activation bytes for a stage. Weight bytes are
-// separate: the component is in ensure_vram_for_stage's keep set and sized via
-// real_size_for. No inline byte guesses.
-//
-// These used to be max(measured_max, formula_seed) through vram_cost::resolve.
-// The measured half is gone with the peak meter, and for these two stages it was
-// never doing anything anyway: the UNet's and CLIP's activation peak occurs
-// MID-forward and is freed by the time the call returns, so a before/after probe
-// sees ~0 and the max() always fell through to the seed. The formulas are the
-// authority now, which is what they already were in practice.
-//
-// The seeds are pessimistic on purpose and that is affordable: they fit
-// physically at base and batch resolution, and the over-estimate at hires costs
-// nothing real -- with one runner per GPU there is no second job those bytes
-// could have gone to, and the arena hands them back at stage end regardless.
-
-std::size_t sdxl_unet_activation_reservation(SDXLPipeline& mgr,
-                                             int width, int height,
-                                             int batch, bool hires) {
-    return cost_formulas::sdxl_unet_activation_bytes(
-        batch, height, width, mgr.inference_dtype(), hires);
-}
-
-std::size_t sdxl_clip_activation_reservation(SDXLPipeline& mgr, int batch) {
-    // Conservative seq seed (77×8 ≈ 8 chunks) covers typical prompts. The
-    // formula sums CLIP-L + CLIP-G (both encoders run) and over-counts layers
-    // (not all coexist), so it's a safe upper bound — and it replaced a flat
-    // 128 MiB that actually UNDER-sized long multi-chunk prompts.
-    constexpr int kSeedSeq = 77 * 8;
-    return cost_formulas::clip_text_encode_activation_bytes(
-               batch, kSeedSeq, mgr.inference_dtype(), false)
-         + cost_formulas::clip_text_encode_activation_bytes(
-               batch, kSeedSeq, mgr.inference_dtype(), true);
-}
-
 // Convert a vector<int32_t> of token ids into a [1, T] int64 tensor on device.
 torch::Tensor ids_to_tensor(const std::vector<int32_t>& ids, torch::Device device) {
     std::vector<int64_t> v(ids.begin(), ids.end());
@@ -1245,11 +1210,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     // that slot in place, which is the same property the hires reload relies on.
     auto& unet = metadata_unet ? *metadata_unet : mgr.unet_slot();
     if (!metadata_unet) {
-        vram_hold = mgr.ensure_vram_for_stage(
-            sdxl_unet_activation_reservation(mgr, req.width, req.height,
-                                             /*batch=*/1, /*hires=*/false),
-            {ComponentKind::UNet},
-            static_cast<std::size_t>(req.width) * req.height);
+        vram_hold = mgr.ensure_vram_for_stage(0, {ComponentKind::UNet});
         (void)mgr.get_unet();
         // PIN THE UNet NOW IT EXISTS.
         //
@@ -1842,9 +1803,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
 
 torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
     GenerateParams request, const SDXLPipeline::EncodedPrompts& conditioning,
-    SDXLUNet& unet, bool hires, int width, int height, const torch::Tensor& input) {
-    static const ClipBPE unused_tokenizer;
-    SDXLPipeline pipeline(torch::Device(torch::kMeta), prepared.inference_dtype, unused_tokenizer);
+    SDXLUNet& unet, bool hires, int width, int height, const torch::Tensor& input, const ClipBPE& tokenizer) {
+    SDXLPipeline pipeline(torch::Device(torch::kMeta), prepared.inference_dtype, tokenizer);
     if (request.prediction == PredictionType::Epsilon && prepared.checkpoint->v_pred)
         request.prediction = PredictionType::VPrediction;
     if (request.zsnr < 0) request.zsnr = prepared.checkpoint->ztsnr ? 1 : 0;
@@ -1950,7 +1910,7 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     // the CLIP handles and wedged the tenant against eviction.
     SDXLPipeline::HandleScope _handles{this};
     auto vram_hold = (*this).ensure_vram_for_stage(
-        sdxl_clip_activation_reservation((*this), /*batch=*/1),
+        0,
         {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
     auto& clip_l = (*this).get_clip_l();
     auto& clip_g = (*this).get_clip_g();
@@ -2067,6 +2027,7 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
 GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
                                                 const GenerateParams& req)
 {
+    HandleScope handles{this};
     // hires_pre is purely pixel-space: load the base image as a tensor,
     // run RealESRGAN tile-batched on this worker's device, then bicubic
     // to the requested hires target. Returns the upscaled RGB image so

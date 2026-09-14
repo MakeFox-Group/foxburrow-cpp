@@ -199,7 +199,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     if (!prepared) throw std::logic_error("image resource planning preceded host metadata preparation");
     const auto* dispatcher = dispatcher_for_generate();
     if (!dispatcher) throw std::logic_error("image resource planning has no dispatcher");
-    const auto dtype = dispatcher->config().inference_dtype;
+    const auto dtype = prepared->family == ModelFamily::Anima ? c10::kBFloat16 : dispatcher->config().inference_dtype;
     const int max_depth = std::max(1, dispatcher->defaults().prefetch_depth);
     const auto factors = prepared->text_lora_factors ? prepared->text_lora_factors->snapshot() : nullptr;
     std::ostringstream key;

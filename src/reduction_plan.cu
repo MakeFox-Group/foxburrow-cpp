@@ -143,6 +143,11 @@ at::Tensor reduce_tensor(const at::Tensor& input, int axis,
             throw std::logic_error("Meta reduction lacks physical-device planning context");
         auto output = at::empty(output_shape(input.sizes().vec(), axis), input.options());
         auto iter = at::TensorIterator::reduce_op(output, input);
+        {
+            const c10::cuda::CUDAGuard device(scope->cuda_index());
+            scope->plan().library_workspace_bytes = std::max(scope->plan().library_workspace_bytes,
+                workspace_for(iter, input.scalar_type()));
+        }
         if (input.scalar_type() == at::kDouble) replay_meta_iterator<double>(*scope, iter);
         else if (input.scalar_type() == at::kFloat) replay_meta_iterator<float>(*scope, iter);
         else if (input.scalar_type() == at::kHalf) replay_meta_iterator<at::Half>(*scope, iter);

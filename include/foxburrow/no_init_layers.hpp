@@ -1248,7 +1248,19 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // (E4M3 + per-tensor scale straight out of the checkpoint). Selects the
     // device-side dynamic activation scale, because the calibration pass that
     // normally establishes that scale never runs on this path.
-    void use_prequantized_fp8() { fp8_gemm_ = true; fp8_dynamic_.store(true); }
+    void use_prequantized_fp8() {
+        if (!fp8_registered_) {
+            weight_fp8 = register_buffer("weight_fp8", weight_fp8);
+            weight_scale = register_buffer("weight_scale", weight_scale);
+            fp8_registered_ = true;
+        } else {
+            auto buffers = named_buffers(false);
+            auto packed = buffers["weight_fp8"], scale = buffers["weight_scale"];
+            packed.set_data(weight_fp8); scale.set_data(weight_scale);
+            weight_fp8 = packed; weight_scale = scale;
+        }
+        fp8_gemm_ = true; fp8_dynamic_.store(true);
+    }
 
     /// Adopt pre-quantised NVFP4 weights and use the native Blackwell GEMM.
     /// `block_scale` must be passed in the layout it was STORED in (swizzled);

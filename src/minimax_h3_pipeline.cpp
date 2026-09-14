@@ -58,9 +58,20 @@ ComponentStore<MinimaxH3AudioVAE>& h3_avae_cache() {
 }
 
 // The tokenizer is a pure CPU table shared by every lane; load it once.
-const Qwen3Tokenizer& h3_tokenizer() {
-    static const Qwen3Tokenizer tok = Qwen3Tokenizer::load(h3_tokenizer_path());
-    return tok;
+std::shared_ptr<const Qwen3Tokenizer> h3_tokenizer() {
+    static std::mutex mutex;
+    static std::filesystem::path cached_path;
+    static FileVersion cached_version;
+    static std::shared_ptr<const Qwen3Tokenizer> cached;
+    const auto path = h3_tokenizer_path();
+    const auto version = FileVersion::read(path);
+    std::lock_guard lock(mutex);
+    if (cached && cached_path == path && cached_version == version) return cached;
+    auto tokenizer = std::make_shared<Qwen3Tokenizer>(Qwen3Tokenizer::load(path));
+    if (FileVersion::read(path) != version)
+        throw std::runtime_error("H3 tokenizer changed during CPU preparation");
+    cached_path = path; cached_version = version; cached = std::move(tokenizer);
+    return cached;
 }
 
 // budget_fraction_is_large() is deleted. It gated "is this ask a big enough
@@ -994,7 +1005,7 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     add_image(req.init_image, false);
     add_image(req.end_image, true);
     result->text = prepare_h3_text(req.positive_prompt, images,
-        MinimaxH3TextEncoderImpl::config_from_file(bundle.text_encoder.header()), h3_tokenizer());
+        MinimaxH3TextEncoderImpl::config_from_file(bundle.text_encoder.header()), *h3_tokenizer());
     std::vector<int64_t> keyframes;
     if (!req.init_image.empty()) keyframes.push_back(0);
     if (!req.end_image.empty()) keyframes.push_back(geo.frames - 1);

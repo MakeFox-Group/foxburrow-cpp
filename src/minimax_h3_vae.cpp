@@ -1,3 +1,4 @@
+#include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_vae.hpp"
@@ -19,7 +20,7 @@ using torch::indexing::Slice;
 
 torch::Tensor rms_norm_affine(const torch::Tensor& x, const torch::Tensor& w, double eps) {
     auto f = x.to(torch::kFloat32);
-    auto n = f * torch::rsqrt(f.pow(2).mean(-1, /*keepdim=*/true) + eps);
+    auto n = f * torch::rsqrt(reduce_fp32(f.pow(2), static_cast<int>(f.dim()) - 1, Fp32Reduction::Mean, true) + eps);
     if (w.defined() && w.numel() > 0) n = n * w.to(torch::kFloat32);
     return n.to(x.scalar_type());
 }
@@ -27,7 +28,7 @@ torch::Tensor rms_norm_affine(const torch::Tensor& x, const torch::Tensor& w, do
 torch::Tensor layer_norm_affine(const torch::Tensor& x, const torch::Tensor& w,
                                 const torch::Tensor& b, double eps) {
     auto f = x.to(torch::kFloat32);
-    auto mu = f.mean(-1, /*keepdim=*/true);
+    auto mu = reduce_fp32(f, static_cast<int>(f.dim()) - 1, Fp32Reduction::Mean, true);
     auto var = f.var(-1, /*unbiased=*/false, /*keepdim=*/true);
     auto n = (f - mu) * torch::rsqrt(var + eps);
     n = n * w.to(torch::kFloat32) + b.to(torch::kFloat32);

@@ -788,7 +788,7 @@ std::shared_ptr<const PreparedH3Text> prepare_h3_text(
 
     prepared->pieces = std::move(pieces);
     prepared->positions = std::move(pos);
-    prepared->visual_mask = std::move(visual_mask);
+    prepared->visual_mask = visual_mask.defined() ? visual_mask.nonzero().select(1, 1).contiguous() : torch::Tensor{};
     prepared->tags = torch::tensor(tags, torch::TensorOptions().dtype(torch::kLong));
     prepared->tokens = L;
     return prepared;

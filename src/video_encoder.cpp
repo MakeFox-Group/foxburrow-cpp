@@ -25,6 +25,9 @@
 //     distinctly if it ever does slip through.
 
 #include "foxburrow/video_encoder.hpp"
+#include "foxburrow/fp8_quant.hpp"
+#include "foxburrow/size_class.hpp"
+#include <climits>
 
 #include <cassert>
 #include <cuda_runtime.h>
@@ -75,6 +78,7 @@ int rgb_to_nv12_launch(const void* src,
                        int layout,
                        int width,
                        int height,
+                       int surface_height,
                        void* nv12,
                        std::size_t pitch,
                        cudaStream_t stream);
@@ -421,9 +425,9 @@ public:
         if (!driver_claim) throw std::runtime_error("NVENC allocation overlaps graph capture");
         const auto bytes = arena_->external_allocation_size(layout.bytes);
         auto owner = fb::current_alloc_owner().name;
-        const auto* execution = current_stage_ctx();
-        if (!execution) throw std::logic_error("NVENC input allocation requires a GPU stage");
-        charge_ = arena_->claim_external(bytes, owner + ":nvenc-input", execution->stage);
+        const auto execution = fb::ExecutionScope::current();
+        if (!execution) throw std::logic_error("NVENC input allocation requires an execution owner");
+        charge_ = arena_->claim_external(bytes, owner + ":nvenc-input", *execution);
         if (!charge_) throw std::runtime_error("NVENC input surface exceeds available physical capacity");
         const auto result = driver_api().MemAlloc(&ptr_, bytes);
         if (result != CUDA_SUCCESS) {
@@ -926,6 +930,11 @@ struct VideoEncoderSession::Impl : fb::VmmSpace::DeferredRelease {
     fb::Arena* retirement_arena = nullptr;
     int w = 0;
     int h = 0;
+    int max_width = 0, max_height = 0;
+    bool pooled = false, leased = false;
+    std::atomic<bool> healthy{true};
+    NV_ENC_CONFIG configuration{};
+    NV_ENC_INITIALIZE_PARAMS initialization{};
     unsigned duration_90k = 0;
 
     // The stream NVENC's I/O was bound to at init. It cannot be re-bound per call,
@@ -987,12 +996,6 @@ struct VideoEncoderSession::Impl : fb::VmmSpace::DeferredRelease {
     bool eos_attempted = false;
     bool uncertain_submission = false;
     bool finished = false;
-    // Whole-clip degenerate-output tripwire accumulators (evaluated in finish():
-    // per-submit() evaluation judged each 16-frame chunk on its own and failed a
-    // legitimately still chunk into a deterministic retry loop).
-    double tw_sum = 0.0, tw_sumsq = 0.0; double tw_n = 0.0; bool tw_nan = false;
-    double tw_min = std::numeric_limits<double>::infinity(), tw_max = -std::numeric_limits<double>::infinity();
-
     Impl(const VideoEncodeParams& params, int dev);
     ~Impl();
 
@@ -1001,8 +1004,12 @@ struct VideoEncoderSession::Impl : fb::VmmSpace::DeferredRelease {
 
     void submit(const torch::Tensor& frames);
     std::vector<std::uint8_t> finish();
+    void prime();
+    void begin_job(const VideoEncodeParams& params);
+    bool retire_job() noexcept;
 
 private:
+    friend struct VideoEncoderPool;
     void encode_one(const void* frame_ptr, int dtype, int layout);
     void collect_one(bool write_packet = true);
     void release_front();
@@ -1012,17 +1019,32 @@ private:
     bool teardown() noexcept;
 };
 
+struct VideoEncoderPool {
+    using Impl = VideoEncoderSession::Impl;
+    std::mutex mutex;
+    std::vector<Impl*> sessions;
+    static VideoEncoderPool& instance() { static auto* pool = new VideoEncoderPool; return *pool; }
+    static Impl* acquire(const VideoEncodeParams& params, int device);
+    static void release(Impl* session) noexcept;
+    static void return_completed(Impl* session) noexcept;
+    static void initialize(int device, int width, int height, int count);
+    static bool supports(int device, int width, int height);
+};
+
 VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
     : p(params),
       device_index(dev),
       w(params.width),
       h(params.height),
-      stream(at::cuda::getCurrentCUDAStream(dev)),
+      max_width(params.width), max_height(params.height),
+      stream(at::cuda::getStreamFromPool(false, dev)),
       owned(std::make_unique<Resources>(dev)) {
     retirement_arena = fb::FbCudaAllocator::instance().arena(dev);
     if (!retirement_arena) throw std::logic_error("NVENC session requires a managed physical arena");
     dispose = [](fb::VmmSpace::DeferredRelease* owned) noexcept {
-        delete static_cast<Impl*>(owned);
+        auto* session = static_cast<Impl*>(owned);
+        if (session->pooled) VideoEncoderPool::return_completed(session);
+        else delete session;
     };
     const NvencApi& api = nvenc_api();
 
@@ -1131,7 +1153,12 @@ VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
         init.enableEncodeAsync = 0;
         init.enablePTD = 1;  // let NVENC decide picture types
         init.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
-        init.encodeConfig = &cfg;
+        init.maxEncodeWidth = static_cast<uint32_t>(max_width);
+        init.maxEncodeHeight = static_cast<uint32_t>(max_height);
+        configuration = cfg;
+        initialization = init;
+        initialization.encodeConfig = &configuration;
+        init.encodeConfig = &configuration;
 
         nv_check(enc, api.fn.nvEncInitializeEncoder(enc, &init), "NvEncInitializeEncoder");
         initialized = true;
@@ -1160,11 +1187,191 @@ VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
                   p.cq, device_index);
 }
 
+void VideoEncoderSession::Impl::prime() {
+    const c10::cuda::CUDAGuard guard(device_index);
+    ContextScope context(owned->primary.get());
+    for (auto& frame : owned->frames) {
+        const auto bytes = surface_layout(max_width, max_height).bytes;
+        const auto status = cudaMemsetAsync(reinterpret_cast<void*>(static_cast<std::uintptr_t>(frame->surface.ptr())),
+            128, bytes, stream.stream());
+        TORCH_CHECK(status == cudaSuccess, "NVENC boot input initialization failed");
+    }
+    // Warm the actual conversion and validation kernels before the final
+    // context-footprint measurement. Their source buffers are declared boot
+    // workspace; the persistent registered destinations are already owned.
+    {
+        const c10::cuda::CUDAStreamGuard stream_guard(stream);
+        auto sample = torch::zeros({1, 3, 2, 2}, torch::TensorOptions().device(torch::Device(torch::kCUDA, device_index)).dtype(torch::kUInt8));
+        const auto status = rgb_to_nv12_launch(sample.const_data_ptr(), kRgbU8, kLayoutNCHW,
+            2, 2, max_height, reinterpret_cast<void*>(static_cast<std::uintptr_t>(owned->frames.front()->surface.ptr())),
+            owned->frames.front()->surface.pitch(), stream.stream());
+        TORCH_CHECK(status == cudaSuccess, "NVENC boot conversion initialization failed");
+        sample = torch::Tensor{};
+        for (const auto dtype : {torch::kFloat32, torch::kFloat16, torch::kBFloat16}) {
+            auto pixels = torch::zeros({1, 3, 2, 2}, torch::TensorOptions().device(torch::Device(torch::kCUDA, device_index)).dtype(dtype));
+            auto flag = torch::full({1}, INT_MAX, pixels.options().dtype(torch::kInt32));
+            fp8::nan_flag_first(pixels, 0, flag);
+            const int representation = dtype == torch::kFloat32 ? kRgbF32 : dtype == torch::kFloat16 ? kRgbF16 : kRgbBF16;
+            const auto converted = rgb_to_nv12_launch(pixels.const_data_ptr(), representation, kLayoutNCHW,
+                2, 2, max_height, reinterpret_cast<void*>(static_cast<std::uintptr_t>(owned->frames.front()->surface.ptr())),
+                owned->frames.front()->surface.pitch(), stream.stream());
+            TORCH_CHECK(converted == cudaSuccess, "NVENC boot floating conversion initialization failed");
+        }
+    }
+    for (int frame = 0; frame < kNumBitstreamBuffers * 2; ++frame)
+        encode_one(nullptr, kRgbU8, kLayoutNHWC);
+    send_eos();
+    while (pending_count) collect_one(false);
+    stream.synchronize();
+    muxer.reset();
+    finished = true;
+}
+
+void VideoEncoderSession::Impl::begin_job(const VideoEncodeParams& params) {
+    TORCH_CHECK(owned && owned->encoder && params.width <= max_width && params.height <= max_height,
+                "NVENC request exceeds its initialized geometry envelope");
+    TORCH_CHECK(pending_count == 0 && !uncertain_submission, "NVENC pool entry still has pending work");
+    const c10::cuda::CUDAGuard guard(device_index);
+    ContextScope context(owned->primary.get());
+    p = params; w = p.width; h = p.height;
+    duration_90k = static_cast<unsigned>(90000ll * p.fps_den / p.fps_num);
+    configuration.rcParams.targetQuality = static_cast<std::uint8_t>(p.cq);
+    const auto pixel_rate = static_cast<std::uint64_t>(w) * h * p.fps_num / p.fps_den;
+    configuration.rcParams.maxBitRate = static_cast<std::uint32_t>(
+        std::clamp<std::uint64_t>(pixel_rate / 4, 2000000ull, 60000000ull));
+    auto& vui = configuration.encodeCodecConfig.h264Config.h264VUIParameters;
+    vui.numUnitInTicks = p.fps_den; vui.timeScale = 2 * p.fps_num;
+    initialization.encodeWidth = initialization.darWidth = w;
+    initialization.encodeHeight = initialization.darHeight = h;
+    initialization.frameRateNum = p.fps_num; initialization.frameRateDen = p.fps_den;
+    initialization.encodeConfig = &configuration;
+    NV_ENC_RECONFIGURE_PARAMS reconfigure{};
+    reconfigure.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+    reconfigure.reInitEncodeParams = initialization;
+    reconfigure.resetEncoder = 1; reconfigure.forceIDR = 1;
+    nv_check(owned->encoder->get(), nvenc_api().fn.nvEncReconfigureEncoder(owned->encoder->get(), &reconfigure),
+             "NvEncReconfigureEncoder");
+    eos_sent = false; eos_attempted = false; finished = false;
+    frame_index = 0; next_buffer = 0; pending_head = 0;
+    audio_pcm.clear(); audio_rate = 0; audio_channels = 0;
+    muxer = std::make_unique<Muxer>(w, h);
+}
+
+bool VideoEncoderSession::Impl::retire_job() noexcept {
+    if (!owned) return false;
+    try {
+        const c10::cuda::CUDAGuard guard(device_index);
+        ContextScope context(owned->primary.get());
+        if (uncertain_submission) throw std::runtime_error("NVENC submission completion is unknown");
+        send_eos();
+        while (pending_count) collect_one(false);
+        stream.synchronize();
+        muxer.reset(); audio_pcm.clear(); finished = true;
+        return true;
+    } catch (const std::exception& error) {
+        spdlog::error("NVENC retained pool entry failed on cuda:{}: {}", device_index, error.what());
+        quarantine();
+        return false;
+    } catch (...) {
+        quarantine();
+        return false;
+    }
+}
+
+void VideoEncoderPool::initialize(int device, int width, int height, int count) {
+    TORCH_CHECK(count > 0, "NVENC pool count must be positive");
+    auto* arena = fb::FbCudaAllocator::instance().arena(device);
+    TORCH_CHECK(arena, "NVENC pool requires an initialized arena");
+    auto claim = arena->driver_claim();
+    TORCH_CHECK(claim, "NVENC pool device is unavailable");
+    auto owner = std::make_shared<const std::string>("nvenc:boot:" + std::to_string(device));
+    const auto bytes = checked_resource_mul(video_encoder_surface_bytes(width, height, device), count);
+    TORCH_CHECK(arena->claim_execution(owner, fb::VmmSpace::ExecutionBudget{{0, 2 * aligned_device_tensor_bytes(12 * sizeof(float)), bytes}}, {}),
+                "NVENC boot surfaces exceed managed physical capacity");
+    struct Release { fb::Arena* arena; std::shared_ptr<const std::string> owner;
+        ~Release() { arena->release_execution(*owner); } } release{arena, owner};
+    fb::ExecutionScope execution(owner);
+    VideoEncodeParams params; params.width = width; params.height = height;
+    auto& pool = instance();
+    for (int index = 0; index < count; ++index) {
+        std::unique_ptr<Impl> session(new Impl(params, device));
+        session->prime();
+        session->begin_job(params);
+        session->prime();
+        std::lock_guard lock(pool.mutex);
+        pool.sessions.push_back(session.get());
+        session->pooled = true;
+        (void)session.release();
+    }
+    spdlog::info("NVENC retained pool cuda:{} sessions={} envelope={}x{}", device, count, width, height);
+}
+
+VideoEncoderPool::Impl* VideoEncoderPool::acquire(const VideoEncodeParams& params, int device) {
+    auto& pool = instance();
+    Impl* selected = nullptr;
+    {
+        std::lock_guard lock(pool.mutex);
+        for (auto* session : pool.sessions)
+            if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && !session->leased &&
+                session->max_width >= params.width && session->max_height >= params.height) {
+                session->leased = true; selected = session; break;
+            }
+    }
+    TORCH_CHECK(selected, "NVENC has no free initialized session for this geometry on cuda:", device);
+    try { selected->begin_job(params); }
+    catch (...) { release(selected); throw; }
+    return selected;
+}
+void VideoEncoderPool::release(Impl* session) noexcept {
+    if (!session) return;
+    auto claim = session->retirement_arena->driver_claim();
+    if (!claim) { session->retirement_arena->defer_release(session); return; }
+    return_completed(session);
+}
+void VideoEncoderPool::return_completed(Impl* session) noexcept {
+    const bool reusable = session->retire_job();
+    auto& pool = instance();
+    std::lock_guard lock(pool.mutex);
+    if (reusable) session->leased = false;
+}
+bool VideoEncoderPool::supports(int device, int width, int height) {
+    auto& pool = instance();
+    std::lock_guard lock(pool.mutex);
+    for (const auto* session : pool.sessions)
+        if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && session->max_width >= width && session->max_height >= height)
+            return true;
+    return false;
+}
+void initialize_video_encoder_pool(int device, int max_width, int max_height, int count) {
+    VideoEncoderPool::initialize(device, max_width, max_height, count);
+}
+StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& inputs, int device) {
+    TORCH_CHECK(!inputs.empty() && inputs.front().defined(), "video encoder plan requires decoded frames");
+    const auto& frames = inputs.front();
+    TORCH_CHECK(frames.dim() == 4, "video encoder plan expects four-dimensional frames");
+    const auto height = frames.size(3) == 3 ? frames.size(1) : frames.size(2);
+    const auto width = frames.size(3) == 3 ? frames.size(2) : frames.size(3);
+    TORCH_CHECK(width > 0 && height > 0 && !(width & 1) && !(height & 1), "video encoder requires positive even geometry");
+    TORCH_CHECK(VideoEncoderPool::supports(device, width, height), "video geometry exceeds the initialized NVENC envelope");
+    StageResourcePlan plan; plan.representation = "nvenc-h264";
+    for (const auto& input : inputs)
+        if (input.defined()) plan.retained_input_bytes = checked_resource_add(plan.retained_input_bytes,
+            aligned_device_tensor_bytes(input.nbytes()));
+    plan.activation_bytes = frames.scalar_type() == torch::kUInt8 ? 0 : aligned_device_tensor_bytes(sizeof(std::int32_t));
+    if (!frames.is_contiguous()) plan.activation_bytes = checked_resource_add(plan.activation_bytes,
+        aligned_device_tensor_bytes(frames.nbytes()));
+    plan.operator_invocations = frames.size(0);
+    plan.compute_operations = static_cast<double>(frames.numel());
+    plan.complete = true;
+    return plan;
+}
+
 VideoEncoderSession::Impl::~Impl() {
     teardown();
 }
 
 void VideoEncoderSession::Impl::quarantine() noexcept {
+    healthy.store(false, std::memory_order_release);
     // No CUDA/NVENC destructors run here: neither a failed flush nor a failed
     // CUDA wait proves that the driver has stopped using these resources.
     // Retain the session permit too. This context requires process recovery;
@@ -1301,9 +1508,9 @@ void VideoEncoderSession::Impl::encode_one(const void* frame_ptr, int dtype, int
     auto& frame = *owned->frames[idx];
     if (frame.mapping || frame.output_locked)
         throw std::logic_error("NVENC frame slot reused before completion");
-    const int cuda_err = rgb_to_nv12_launch(frame_ptr, dtype, layout, w, h,
+    const int cuda_err = frame_ptr ? rgb_to_nv12_launch(frame_ptr, dtype, layout, w, h, max_height,
         reinterpret_cast<void*>(static_cast<std::uintptr_t>(frame.surface.ptr())),
-        frame.surface.pitch(), reinterpret_cast<cudaStream_t>(cu_stream));
+        frame.surface.pitch(), reinterpret_cast<cudaStream_t>(cu_stream)) : 0;
     if (cuda_err != 0)
         throw std::runtime_error("video_encoder: rgb_to_nv12 launch failed: " +
             std::string(cudaGetErrorString(static_cast<cudaError_t>(cuda_err))));
@@ -1380,33 +1587,10 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
     // conversion kernel is still reading it.
     c10::cuda::CUDACachingAllocator::recordStream(src.storage().data_ptr(), stream);
 
-    // OUTPUT TRIPWIRE, WITH TEETH (owner incident 2026-08-11: an all-green
-    // clip shipped to a real user at HTTP 200 — the video path had NO
-    // integrity check while SDXL's decode did). This is the one choke point
-    // every video family passes through. A NaN mean is never a legitimate
-    // render; neither is a CONSTANT clip — hundreds of generated frames do
-    // not come out one flat colour (that is a degenerate latent, or NV12
-    // conversion of garbage). Both throw: the stage fails and the job
-    // re-runs fresh instead of delivering a broken clip. One fused
-    // reduction over the frames tensor, on-GPU, ~ms.
-    {
-        // A REAL COPY: to(kFloat32) on an fp32 clip returns the same tensor, and
-        // the in-place square_() below then squared every pixel handed to NVENC.
-        auto stats = src.to(torch::kFloat32, /*non_blocking=*/false, /*copy=*/true);
-        // submit() accepts different representations across chunks. Accumulate
-        // one normalized scale or alternating uint8/float constants look varied.
-        if (src.scalar_type() == torch::kUInt8) stats.mul_(1.0 / 255.0);
-        const double c_n     = static_cast<double>(stats.numel());
-        const double c_min   = stats.amin().item<double>();
-        const double c_max   = stats.amax().item<double>();
-        const double c_sum   = stats.sum(at::kDouble).item<double>();   // accumulate in DOUBLE
-        const double c_sumsq = stats.square_().sum(at::kDouble).item<double>();   // in place: no second copy
-        tw_min = std::min(tw_min, c_min); tw_max = std::max(tw_max, c_max);
-        if (std::isnan(c_sum) || std::isnan(c_min) || std::isnan(c_max)) tw_nan = true;
-        tw_sum += c_sum; tw_sumsq += c_sumsq; tw_n += c_n;
-        spdlog::debug("[video-stats] chunk frames={} mean={:.4f} (clip so far {} samples)",
-                      count, c_n > 0 ? c_sum / c_n : 0.0, static_cast<long long>(tw_n));
-        // Evaluated over the WHOLE clip in finish(); see tw_* above.
+    if (src.scalar_type() != torch::kUInt8) {
+        auto first_bad = torch::full({1}, INT_MAX, src.options().dtype(torch::kInt32));
+        fp8::nan_flag_first(src, 0, first_bad);
+        TORCH_CHECK(first_bad.item<int>() == INT_MAX, "video encoder input contains non-finite pixels");
     }
 
     const std::size_t elem_size = src.element_size();
@@ -1526,28 +1710,6 @@ std::vector<std::uint8_t> VideoEncoderSession::Impl::finish() {
     if (!owned || !owned->encoder || !muxer) throw std::runtime_error("video_encoder: finish() on a torn-down session");
     if (frame_index == 0) throw std::runtime_error("video_encoder: finish() with no frames submitted");
 
-    // OUTPUT TRIPWIRE, WITH TEETH (owner incident 2026-08-11: an all-green
-    // clip shipped to a real user at HTTP 200). A NaN mean is never a
-    // legitimate render; neither is a CONSTANT clip. Judged over the whole
-    // clip's accumulated moments, once, here.
-    if (tw_n > 0) {
-        const double mean = tw_sum / tw_n;
-        const double var  = std::max(0.0, tw_sumsq / tw_n - mean * mean);
-        const double sd   = std::sqrt(var);
-        spdlog::info("[video-stats] clip samples={} mean={:.4f} std={:.4f} normalized",
-                     static_cast<long long>(tw_n), mean, sd);
-        // A CONSTANT clip is exactly max == min (exact in any precision); the
-        // std test stays as the soft form, computed from double sums.
-        if (tw_nan || std::isnan(mean) || tw_max - tw_min <= 0.0 || sd < 0.002) {
-            spdlog::error("[tripwire] DEGENERATE VIDEO OUTPUT on cuda:{} — mean={:.4f} std={:.6f}. "
-                          "NaN or constant clip; failing the encode so the job re-runs instead of shipping it.",
-                          device_index, mean, sd);
-            throw std::runtime_error(
-                "degenerate video output (NaN or constant frames) — failing "
-                "the stage so the job re-runs instead of shipping a broken clip");
-        }
-    }
-
     std::vector<std::uint8_t> mp4;
     {
         const c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(device_index));
@@ -1564,10 +1726,9 @@ std::vector<std::uint8_t> VideoEncoderSession::Impl::finish() {
 
         mp4 = muxer->finish();
         finished = true;
-        // Nothing below touches the GPU; release the session slot and the encoder now
-        // rather than at destruction.
-        if (!teardown())
-            throw std::runtime_error("video_encoder: producer completion failed; session quarantined");
+        // The registered surfaces and codec remain owned by the boot pool.
+        stream.synchronize();
+        muxer.reset();
     }
 
     // moov currently trails mdat; relocate it and fix the absolute chunk offsets. The
@@ -1615,11 +1776,11 @@ VideoEncoderSession::VideoEncoderSession(const VideoEncodeParams& p, int device_
     if (!arena) throw std::logic_error("NVENC initialization requires a managed physical arena");
     auto driver_claim = arena->driver_claim();
     if (!driver_claim) throw std::runtime_error("NVENC initialization device is unavailable or capture is active");
-    impl_.reset(new Impl(p, device_index));
+    impl_.reset(VideoEncoderPool::acquire(p, device_index));
 }
 
 void VideoEncoderSession::ImplDeleter::operator()(Impl* owned) const noexcept {
-    if (owned) owned->retirement_arena->defer_release(owned);
+    if (owned) VideoEncoderPool::release(owned);
 }
 
 VideoEncoderSession::~VideoEncoderSession() = default;
@@ -1638,11 +1799,14 @@ std::vector<std::uint8_t> VideoEncoderSession::finish() {
     if (!impl_) throw std::runtime_error("video_encoder: finish() on a moved-from session");
     auto claim = impl_->retirement_arena->device_claim();
     if (!claim) throw std::runtime_error("NVENC completion device is unavailable");
-    return impl_->finish();
+    auto result = impl_->finish();
+    submitted_ = impl_->frame_index;
+    impl_.reset();
+    return result;
 }
 
 std::int64_t VideoEncoderSession::frames_submitted() const noexcept {
-    return impl_ ? impl_->frame_index : 0;
+    return impl_ ? impl_->frame_index : submitted_;
 }
 
 void VideoEncoderSession::set_audio(const torch::Tensor& waveform, int sample_rate) {

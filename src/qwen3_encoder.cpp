@@ -258,8 +258,8 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
             // this is safe to leave registered.
             auto g2 = src_cpu(src, base + ".weight_scale_2").to(torch::kFloat32).contiguous();
 
-            lin->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2),
-                f.materialize(base + ".weight_scale_2").to(torch::kFloat32).item<float>());
+            const float global_scale = g2.item<float>();
+            lin->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2), global_scale);
             lin->weight.set_data(at::empty({0}, lin->weight.options()));   // see the int8 arm above
         }
     }
@@ -669,7 +669,7 @@ torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids)
         // Named BEFORE configure_lookahead, which is where the ring is claimed.
         prefetcher_->set_tenant(streamer_.tenant);
         prefetcher_->configure_host(streamer_.host.get(), /*mapper=*/{});
-        prefetcher_->configure_lookahead(*layers[0], streamer_.prefetch_depth);
+        prefetcher_->configure_lookahead(0, streamer_.prefetch_depth);
     }
 
     if (!streamer_.enabled() || !prefetcher_) {
@@ -772,7 +772,7 @@ torch::Tensor Qwen3ModelImpl::encode_concat_layers(
             streamer_.device, streamer_.dtype);
         prefetcher_->set_tenant(streamer_.tenant);
         prefetcher_->configure_host(streamer_.host.get(), /*mapper=*/{});
-        prefetcher_->configure_lookahead(*layers[0], streamer_.prefetch_depth);
+        prefetcher_->configure_lookahead(0, streamer_.prefetch_depth);
     }
 
     if (!streamer_.enabled() || !prefetcher_) {
@@ -839,15 +839,16 @@ torch::Tensor Qwen3ModelImpl::encode_embeds_mrope(
         if (i >= deepstack.size() || !deepstack[i].defined()) return;
         TORCH_CHECK(visual_mask.defined(),
                     "encode_embeds_mrope: deepstack features without a visual mask");
-        auto rows = h.index({visual_mask});
-        h.index_put_({visual_mask}, rows + deepstack[i].to(rows.options()));
+        auto flattened = h.view({-1, h.size(-1)});
+        auto rows = flattened.index_select(0, visual_mask);
+        flattened.index_copy_(0, visual_mask, rows + deepstack[i].to(rows.options()));
     };
 
     if (streamer_.enabled() && !prefetcher_ && N > 0) {
         prefetcher_ = std::make_unique<BlockPrefetcher>(streamer_.device, streamer_.dtype);
         prefetcher_->set_tenant(streamer_.tenant);
         prefetcher_->configure_host(streamer_.host.get(), /*mapper=*/{});
-        prefetcher_->configure_lookahead(*layers[0], streamer_.prefetch_depth);
+        prefetcher_->configure_lookahead(0, streamer_.prefetch_depth);
     }
 
     if (!streamer_.enabled() || !prefetcher_) {

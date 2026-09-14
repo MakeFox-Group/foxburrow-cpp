@@ -19,7 +19,6 @@ class ProbeJob final : public Job {
 public:
     explicit ProbeJob(std::string id) : Job(std::move(id), JobKind::Tag, SchedulingClass::Tag) {}
     ModelRef primary_model() const override { return {}; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx&) override { return {}; }
 };
 class ProbeStage final : public Stage {
@@ -29,7 +28,6 @@ public:
         if (dependent) declare_after({0, 0, {}});
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     void run(Lane&, StageBus&) override {}
 };
 

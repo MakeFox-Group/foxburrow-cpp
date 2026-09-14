@@ -125,7 +125,6 @@ public:
     virtual ModelRef primary_model() const = 0;
 
     // Cost (true value; for composite jobs derived from the DAG).
-    virtual std::size_t expected_vram_cost(const Gpu& g) const = 0;
 
     // State is observable atomically; transitions and timing snapshots share mu_.
     JobState         state()        const { return state_.load(std::memory_order_acquire); }
@@ -275,7 +274,6 @@ public:
 
     ModelRef primary_model() const override { return tagger_; }
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
-    std::size_t expected_vram_cost(const Gpu& g) const override;
 
 
 private:
@@ -297,7 +295,6 @@ public:
                std::uint64_t seed = 0);
 
     ModelRef primary_model() const override { return vlm_; }
-    std::size_t expected_vram_cost(const Gpu& g) const override;
 
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
@@ -317,7 +314,6 @@ public:
                 std::string output_format = "rgba");
 
     ModelRef primary_model() const override { return bgrem_; }
-    std::size_t expected_vram_cost(const Gpu& g) const override;
 
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
@@ -336,7 +332,6 @@ public:
                int tile_batch_override = 0);
 
     ModelRef primary_model() const override { return upscaler_; }
-    std::size_t expected_vram_cost(const Gpu& g) const override;
 
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
@@ -364,7 +359,6 @@ public:
     const GenerateParams& params()   const { return params_; }
 
     ModelRef primary_model() const override;
-    std::size_t expected_vram_cost(const Gpu& g) const override;
 
     std::vector<std::shared_ptr<Stage>>
         decompose(const StageDecomposerCtx& ctx) override;

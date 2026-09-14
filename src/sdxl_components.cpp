@@ -280,23 +280,7 @@ bool master_holds_fp8(const std::shared_ptr<const Weights>& w) {
     return false;
 }
 
-// Fetch the pooled fp8 master for a key, if it is still resident.
-std::shared_ptr<const Weights> fp8_master_of(const ContentKey& k) {
-    auto& pool = ModelCache::system().pool_for(k.type());
-    if (auto base = pool.get(k))
-        if (auto* lm = dynamic_cast<LoraMasterModel*>(base.get())) return lm->bag();
-    return {};
-}
-
 }  // namespace
-
-std::size_t unet_fp8_master_bytes(const ContentKey& clean_key,
-                                  const torch::Device& dev) {
-    if (!dev.is_cuda()) return 0;
-    if (auto w = fp8_master_of(unet_fp8_key(clean_key, runtime_tuning().sdxl)))
-        return w->bytes();
-    return 0;
-}
 
 std::shared_ptr<ModelBase> prepare_sdxl_fp8_host(
     const ContentKey& base, const std::string& label, c10::ScalarType dtype,

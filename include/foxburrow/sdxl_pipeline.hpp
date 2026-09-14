@@ -181,6 +181,12 @@ public:
     // 18x across 13 incoming loads; 20 GiB unevictable at the canary
     // terminal). Both releases are idempotent; this only guarantees they
     // run on every exit.
+    void release_host_sources() noexcept {
+        prepared_unet_.reset();
+        sdxl_ckpt_.reset();
+        tok_unet_ = tok_clip_l_ = tok_clip_g_ = tok_vae_ = kNoTenant;
+    }
+
     struct HandleScope {
         SDXLPipeline* p;
         explicit HandleScope(SDXLPipeline* pp) noexcept : p(pp) {}
@@ -204,6 +210,7 @@ public:
                 try { spdlog::error("[handle-scope] release_load_pins "
                                     "threw: {}", e.what()); } catch (...) {}
             } catch (...) {}
+            p->release_host_sources();
         }
     };
 
@@ -220,62 +227,6 @@ public:
     void unload_clip_g();
     void unload_unet();
     void unload_vae();
-
-    // ---- At-output LoRA residency (EXPECTATIONS §3) -----------------------
-    // LoRAs are applied at-output (foxburrow::apply_lora pushes low-rank
-    // factors onto each LinearImpl) so the base weights stay pristine. The
-    // factors are tracked as ONE separate GpuLedger entry (family="lora")
-    // with a shorter-TTL evict_priority, so under pressure they are evicted
-    // before the checkpoint/UNet they decorate, and switching LoRA sets needs
-    // no checkpoint reload.
-
-    // Release this manager's at-output LoRA residency row and zero its slot
-    // accounting. Deliberately does NOT touch the factors on the shared
-    // component copies (see the definition: the sig is the source of truth
-    // and every apply site acts on needs_apply()). Call before applying a
-    // new (or empty) set, and from destroy.
-    void clear_loras_all();
-
-    // Which group of components a batch of at-output factors was applied to.
-    // The pipeline always clears and re-applies a whole group at once (both
-    // CLIP encoders together; the UNet on its own), so a group is the unit
-    // that can be independently replaced.
-    enum class LoraSlot { Clip = 0, Unet = 1 };
-    // Zero one at-output LoRA slot under life_->m when its handle is
-    // released; returns the tenant the caller must hand to
-    // forget_lora_victim_ OUTSIDE the lock (kNoTenant if the other slot
-    // still carries factors, or no row). See the definition for why the row
-    // must follow the handle. Not noexcept: card() can throw.
-    TenantId drop_lora_slot_locked_(LoraSlot slot);
-    // The deferred forget; restores tok_lora_ when the row declined (pinned
-    // by a running stage) so the next release retries. Call with NO locks.
-    void forget_lora_victim_(TenantId victim);
-
-    // Record that `bytes` of at-output factors are now attached to `slot`,
-    // REPLACING whatever that slot held before, and re-register the LoRA
-    // residency entry at the new total across slots.
-    //
-    // Per-slot replacement (not a running sum) is what makes this correct:
-    // callers drop the old factors with foxburrow::clear_loras() on the
-    // modules directly, which cannot reset any counter held here, so summing
-    // would re-add the same stack on every job — measured growing 55 -> 110 ->
-    // 165 -> 220 MiB across four identical jobs. Slots are still needed
-    // because CLIP and UNet are applied at different points in a job, so one
-    // must not clobber the other. Pass bytes==0 to empty a slot; when every
-    // slot is empty the entry is released. Slots also reset in
-    // clear_loras_all() and when the registry evicts the entry.
-    // Record what this slot's at-output factors cost on-device, and keep the
-    // ledger entry sized at the sum across slots.
-    //
-    // `hold` is the CALLER'S LIVE STAGE RESERVATION, and passing it is what makes
-    // a first-time registration safe: admission pins the tok_lora_ it can see,
-    // but on a stage's first apply the token does not exist yet, so the entry was
-    // minted unpinned and — at evict_priority 0.10, the lowest score on the card
-    // — was the first thing evicted, mid-forward, silently stripping the factors.
-    // With a reservation the entry is born pinned and that pin is released with
-    // the reservation. Pass nullptr only where no stage reservation is in scope.
-    void register_lora_residency(LoraSlot slot, std::size_t bytes,
-                                 TenancyPins* hold = nullptr);
 
     // free_vram() is GONE: no callers, and it polled the driver, which after the
     // carve describes the slice we did NOT take rather than this card's
@@ -318,7 +269,6 @@ public:
 
     // Real bytes a component would occupy on this GPU under the bound
     // checkpoint. Cached per checkpoint; uses safetensors index.
-    std::size_t real_size_for(ComponentKind k);
 
     torch::Device device() const { return device_; }
     c10::ScalarType inference_dtype() const { return inference_dtype_; }
@@ -355,7 +305,6 @@ public:
     // evict_priority (0.10) makes it the first victim otherwise. Evicting it
     // strips the factors from the live modules, so the retry would complete
     // successfully with the LoRA silently absent from the output.
-    TenantId token_lora()   const { return tok_lora_; }
 
     // True if any of this manager's loaded components is currently pinned (an
     // in-flight stage holds it). Lets the dispatcher decide whether an idle
@@ -421,11 +370,6 @@ private:
     std::string label_;   // e.g. checkpoint short-name
     double baked_evict_priority_ = 1.0;   // <1.0 → baked variants evict first
 
-    // GPU-RESIDENT LoRA bake state (bake_backend=gpu). Instead of baking into a host Weights bag and
-    // re-H2D'ing it (the round-trip), the LoRA stack is merged W+=Δ straight into the resident device UNet
-    // in get_unet, on the denoise card. The CM binds the CLEAN checkpoint and records here what stack is
-    // pending (to bake on the next unet load) and what is currently merged into the resident unet_, so a
-    // repeat same-stack request REUSES the resident baked UNet and a different stack reloads clean + rebakes.
     std::shared_ptr<const struct PreparedSdxlWeights> prepared_unet_;
 
     // Module holders. Null when unloaded; populated by get_*(). VAE no
@@ -468,25 +412,9 @@ private:
     TenancyPins load_pin_clip_g_;
     TenancyPins load_pin_vae_;
     TenantId tok_vae_    = kNoTenant;
-    TenantId tok_lora_   = kNoTenant;
-    // Bumped under life_->m on every fresh at-output registration and
-    // captured by that row's unload hook; a hook whose captured generation
-    // no longer matches is for a stale row and grants without clearing.
-    std::uint64_t lora_reg_gen_ = 0;
-    // Process-monotonic id, keys this pipeline's at-output residency row so
-    // two pipelines for one checkpoint on one card never share a row, and a
-    // new pipeline can never adopt a dead one's orphan by name. A counter,
-    // not the object address: addresses recur.
-    static inline std::atomic<std::uint64_t> next_instance_id_{1};
-    const std::uint64_t instance_id_ = next_instance_id_.fetch_add(1);
-    // At-output LoRA factor bytes currently attached, per LoraSlot. The
-    // registry entry is sized at the sum (see register_lora_residency).
-    std::size_t         lora_slot_bytes_[2] = {0, 0};
-
     bool v_pred_detected_ = false;
     bool ztsnr_detected_  = false;
 
-    std::array<std::size_t, kComponentCount> real_sizes_{};
 
     std::size_t cudnn_workspace_bytes_ = 256ULL * 1024 * 1024;
 

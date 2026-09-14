@@ -159,31 +159,10 @@ ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,
                             c10::ScalarType dtype,
                             const std::string& label);
 
-// The bytes a UNet will ACTUALLY transfer to `dev`, when that is knowable:
-// the pooled fp8 master's size if this checkpoint has been promoted for this
-// card's architecture, else 0 meaning "nothing measured — use your own bag".
-//
-// Reservation sizing must not read the CLEAN checkpoint bag once fp8 is in
-// play. Measured on the glucose 5070: sdxl_ckpt_->unet->bytes() is 4897 MiB
-// (bf16) while the bag that actually lands is 3204.9 MiB, so every UNet load
-// reserved 1693 MiB it did not need and evicted the VAE and CLIPs to get it —
-// which is what then made them reload. Same class of error as the slot carve
-// that sized an fp8 module at the inference dtype.
 std::shared_ptr<ModelBase> prepare_sdxl_fp8_host(
     const ContentKey& base, const std::string& label, c10::ScalarType dtype, const Weights& clean,
     const SdxlTuning& tuning);
 
-std::size_t unet_fp8_master_bytes(const ContentKey& clean_key,
-                                  const torch::Device& dev);
-
-// THE ONE SPELLING of the clean fp8 UNet's tenant name (round-6 audit). A
-// clean fp8 UNet's residency row and arena slot carry the fp8 master bag's
-// label, "unet-fp8:<label>", NOT component_tenant(label, "unet") — the bare
-// name is used only for baked stacks (fill_tenant) and the bf16 path.
-// ensure_vram_for_stage's by-name pin/guard resolved the bare name and was
-// therefore inert for every clean fp8 UNet on the fleet (false DISPLACED
-// warns, warm copy unpinned across make_room). Both sides now derive the
-// string here so the two spellings cannot drift.
 inline std::string unet_fp8_tenant(const std::string& label) {
     return "unet-fp8:" + label;
 }

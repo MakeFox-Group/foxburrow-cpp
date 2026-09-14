@@ -1670,6 +1670,8 @@ void MinimaxH3DiTImpl::free_block(int i) {
         drop((*l)->weight_fp4);
         drop((*l)->weight_scale_blocked);
         drop((*l)->weight_scale_plain);
+        drop((*l)->weight_scale_2);
+        drop((*l)->weight_scale);
         drop((*l)->weight_int8);
         drop((*l)->weight_int8_scale);
         // W4A8 + streamed-FP8 storage was MISSING from this list: free_block

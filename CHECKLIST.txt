@@ -2,7 +2,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 
 [ ] means unfinished or not yet proven. Mark [x] only when the stated work is complete, with supporting evidence recorded in docs/VRAM_REDESIGN.md.
 
-Current status: redesign unbuilt and untested. Last completed workload: 60/278 passed; 218 failed. Burrow stopped; automatic restarts disabled. Implementation comes before the build and workload stages below.
+Current status: core restoration paths implemented; accumulated build and integration fixes in progress. Two compile attempts exposed errors, with the third running. No new workload has run. Last completed workload: 60/278 passed; 218 failed. Burrow stopped; automatic restarts disabled.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
 
@@ -20,6 +20,10 @@ Completed source milestones (build and workload validation remain below):
 [x] Add explicit convolution, attention and NVFP4 operator plans and enforce declared geometry at execution.
 [x] Move tagger and background-removal source/image preparation into CPU stages; remove their private GPU admission and card-wide forward serialization.
 [x] Separate private per-lane model identities and restrict reuse credit to the selected lane.
+[x] Replay actual SDXL, Anima, H3 and LTX operations on metadata tensors to collect native workspace and storage lifetimes.
+[x] Remove the obsolete expected_vram_cost API and its guessed leaf-stage declarations.
+[x] Replace Anima GPU LoRA baking with shared, funded CPU master preparation and immutable component loading.
+[x] Retain real workload output artifacts and add separate JTP-3 protocol fixtures with confidence validation.
 
 These milestones describe implemented mechanisms, not completed release gates.
 

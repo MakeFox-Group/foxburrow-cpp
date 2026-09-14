@@ -1,6 +1,4 @@
 #include "foxburrow/prepared_sdxl_model.hpp"
-#include <bit>
-
 #include "foxburrow/job.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/lora_master.hpp"
@@ -141,29 +139,6 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     }
     if (old) owner.drop_hold(std::const_pointer_cast<PreparedSdxlWeights>(old));
     return next;
-}
-
-std::size_t PreparedSdxlModel::component_bytes(
-    ModelSubkind component, const torch::Device& device) const {
-    const auto weights = snapshot();
-    if (!weights || !weights->metadata_ready)
-        throw std::logic_error("SDXL component storage requested before CPU preparation");
-    switch (component) {
-        case ModelSubkind::SdxlClipL: return weights->component_bytes[0];
-        case ModelSubkind::SdxlClipG: return weights->component_bytes[1];
-        case ModelSubkind::SdxlUnet: {
-            // A GPU-baked stack owns a distinct representation; its clean
-            // sibling's promoted bag cannot supply its size or sharing credit.
-            if (weights->unet_representation) {
-                const auto key = unet_content_key(weights->checkpoint->unet_payload,
-                    {}, weights->inference_dtype, weights->label);
-                if (const auto promoted = unet_fp8_master_bytes(key, device)) return promoted;
-            }
-            return weights->component_bytes[2];
-        }
-        case ModelSubkind::SdxlVae: return weights->component_bytes[3];
-        default: throw std::invalid_argument("not an SDXL component");
-    }
 }
 
 std::string PreparedSdxlModel::commitment() const {

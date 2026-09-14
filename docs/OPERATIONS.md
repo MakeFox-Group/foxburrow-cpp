@@ -119,3 +119,11 @@ Temporary local runtime drop-in:
 exclusive GPU checks. Remove that specific drop-in and daemon-reload when normal
 service recovery is deliberately restored. Do not remove unrelated overrides.
 No remote service has been modified. Preserve the loopback listener.
+
+Local restoration configuration, 2026-09-14: the 5090 permits tag/tagging
+for the requested JTP-3 workload; the 5080 tagging prohibition remains. Both
+cards retain their existing family prohibitions and lane counts. Local INI
+sets [defaults] nvenc_max_width=4096 and nvenc_max_height=4096 for persistent
+encoder initialization. Automatic service restarting remains disabled during
+validation. Encoder pool reuse and late-allocation behavior still need real
+workload evidence.

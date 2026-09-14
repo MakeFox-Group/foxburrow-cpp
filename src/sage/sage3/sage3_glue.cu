@@ -1,3 +1,5 @@
+#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/reduction_plan.hpp"
 // SageAttention3 orchestration -- C++ port of sageattn3/api.py's
 // sageattn3_blackwell(). See include/foxburrow/sage3.hpp.
 
@@ -11,6 +13,7 @@
 #include <cuda_bf16.h>
 
 #include <vector>
+#include <optional>
 
 // Vendored entry points (api.cu / fp4_quantization_4d.cu).
 std::vector<at::Tensor>
@@ -69,6 +72,11 @@ torch::Tensor pad128(const torch::Tensor& x) {
 }  // namespace
 
 bool available(torch::Device device) {
+    if (device.is_meta()) {
+        const auto* scope = MetaOperatorPlanningScope::current();
+        TORCH_CHECK(scope, "Sage3 metadata hardware query needs native target");
+        device = torch::Device(torch::kCUDA, scope->cuda_index());
+    }
     if (!device.is_cuda()) return false;
     const auto* p = at::cuda::getDeviceProperties(device.index());
     return p->major == 12 && (p->minor == 0 || p->minor == 1);
@@ -79,13 +87,14 @@ torch::Tensor attention(const torch::Tensor& q_in, const torch::Tensor& k_in,
 {
     TORCH_CHECK(q_in.dim() == 4 && q_in.size(-1) <= 128,
                 "sage3: expected [B, H, L, D<=128]");
-    c10::cuda::CUDAGuard guard(q_in.device());
+    std::optional<c10::cuda::CUDAGuard> guard;
+    if (q_in.is_cuda()) guard.emplace(q_in.device());
     const auto QL = q_in.size(2);
     const auto KL = k_in.size(2);
     const bool is_bf16 = q_in.scalar_type() == torch::kBFloat16;
 
     // preprocess_qkv: centre K along tokens, pad everything to 128.
-    auto k = k_in - k_in.mean(-2, /*keepdim=*/true);
+    auto k = k_in - foxburrow::reduce_tensor(k_in, 2, foxburrow::Fp32Reduction::Mean, true);
     auto q = pad128(q_in);
     k = pad128(k);
     auto v = pad128(v_in);
@@ -96,7 +105,7 @@ torch::Tensor attention(const torch::Tensor& q_in, const torch::Tensor& k_in,
     const auto groups = L / kGroup;
     auto q_out = at::empty_like(q);
     auto qm = at::empty({B, H, groups, D}, q.options());
-    {
+    if (!q.is_meta()) {
         dim3 grid(static_cast<unsigned>(B * H), static_cast<unsigned>(groups));
         auto stream = at::cuda::getCurrentCUDAStream(q.device().index());
         if (is_bf16) {
@@ -134,6 +143,7 @@ torch::Tensor attention(const torch::Tensor& q_in, const torch::Tensor& k_in,
             sf     = at::empty({b, h, n, d / 16},
                                x.options().dtype(at::kFloat8_e4m3fn));
         }
+        if (x.is_meta()) return std::make_pair(packed, sf);
         if (mode == 0)      scaled_fp4_quant(x, packed, sf, 1);
         else if (mode == 1) scaled_fp4_quant_permute(x, packed, sf, 1);
         else                scaled_fp4_quant_trans(x, packed, sf, 1);
@@ -167,6 +177,13 @@ torch::Tensor attention(const torch::Tensor& q_in, const torch::Tensor& k_in,
                            .contiguous();
         c10::optional<at::Tensor> out_opt;   // kernel allocates
         auto q4c = q4.narrow(1, h0, hn);     // mha_fwd takes q by non-const ref
+        if (q4c.is_meta()) {
+            auto output = at::empty({B, hn, q4c.size(2), D}, q.options());
+            auto lse = at::empty({B, hn, q4c.size(2)}, q.options().dtype(at::kFloat));
+            auto semaphore = at::empty({1}, q.options().dtype(at::kInt));
+            ochunks.push_back(std::move(output));
+            continue;
+        }
         auto outs = mha_fwd(q4c, k4.narrow(1, h0, hn),
                             v4.narrow(1, h0, hn), qs.narrow(1, h0, hn),
                             ks.narrow(1, h0, hn), vs.narrow(1, h0, hn),

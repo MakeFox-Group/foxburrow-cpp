@@ -5,6 +5,7 @@
 #include "foxburrow/qwen_host_weights.hpp"
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/lora.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
 
@@ -50,6 +51,7 @@ ComponentStore<Qwen3Model>::Loaded load_diffusion_qwen3(
                                   (Qwen3Model& model, torch::Device target, c10::ScalarType target_dtype,
                                    const std::shared_ptr<const Weights>& prepared) {
             if (!prepared) throw std::logic_error("diffusion text loading has no prepared host master");
+            ShapeModuleConstructionScope shape;
             model = Qwen3Model(geometry.vocabulary, geometry.hidden, geometry.layers,
                 geometry.heads, geometry.kv_heads, geometry.head_width, geometry.intermediate);
             const auto upload = [&](torch::Tensor& destination, const std::string& key) {

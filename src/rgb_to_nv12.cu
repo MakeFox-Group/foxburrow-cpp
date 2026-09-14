@@ -87,6 +87,7 @@ template <typename T, int LAYOUT>
 __global__ void rgb_to_nv12_kernel(const T* __restrict__ src,
                                    int width,
                                    int height,
+                                   int surface_height,
                                    std::uint8_t* __restrict__ nv12,
                                    std::size_t pitch) {
     const int qx = blockIdx.x * blockDim.x + threadIdx.x;  // quad coords
@@ -134,7 +135,7 @@ __global__ void rgb_to_nv12_kernel(const T* __restrict__ src,
     // NV12: full-height luma plane at `pitch` stride, then a half-height plane of
     // interleaved Cb,Cr pairs at the SAME pitch. NVENC derives the chroma plane
     // offset as pitch*height, so the allocation must be pitch*(height*3/2).
-    std::uint8_t* uv_plane = nv12 + pitch * static_cast<std::size_t>(height);
+    std::uint8_t* uv_plane = nv12 + pitch * static_cast<std::size_t>(surface_height);
     std::uint8_t* uv = uv_plane + static_cast<std::size_t>(qy) * pitch + static_cast<std::size_t>(qx) * 2u;
     uv[0] = clamp_u8(bt709_cb(ar, ag, ab), 16.0f, 240.0f);
     uv[1] = clamp_u8(bt709_cr(ar, ag, ab), 16.0f, 240.0f);
@@ -145,6 +146,7 @@ cudaError_t dispatch_layout(const void* src,
                             int layout,
                             int width,
                             int height,
+                            int surface_height,
                             void* nv12,
                             std::size_t pitch,
                             cudaStream_t stream) {
@@ -154,9 +156,9 @@ cudaError_t dispatch_layout(const void* src,
     auto* dst = static_cast<std::uint8_t*>(nv12);
 
     if (layout == kLayoutNHWC) {
-        rgb_to_nv12_kernel<T, kLayoutNHWC><<<grid, block, 0, stream>>>(typed, width, height, dst, pitch);
+        rgb_to_nv12_kernel<T, kLayoutNHWC><<<grid, block, 0, stream>>>(typed, width, height, surface_height, dst, pitch);
     } else {
-        rgb_to_nv12_kernel<T, kLayoutNCHW><<<grid, block, 0, stream>>>(typed, width, height, dst, pitch);
+        rgb_to_nv12_kernel<T, kLayoutNCHW><<<grid, block, 0, stream>>>(typed, width, height, surface_height, dst, pitch);
     }
     return cudaGetLastError();
 }
@@ -178,6 +180,7 @@ int rgb_to_nv12_launch(const void* src,
                        int layout,
                        int width,
                        int height,
+                       int surface_height,
                        void* nv12,
                        std::size_t pitch,
                        cudaStream_t stream) {
@@ -186,16 +189,16 @@ int rgb_to_nv12_launch(const void* src,
     cudaError_t err;
     switch (dtype) {
         case kRgbU8:
-            err = dispatch_layout<std::uint8_t>(src, layout, width, height, nv12, pitch, stream);
+            err = dispatch_layout<std::uint8_t>(src, layout, width, height, surface_height, nv12, pitch, stream);
             break;
         case kRgbF16:
-            err = dispatch_layout<__half>(src, layout, width, height, nv12, pitch, stream);
+            err = dispatch_layout<__half>(src, layout, width, height, surface_height, nv12, pitch, stream);
             break;
         case kRgbBF16:
-            err = dispatch_layout<__nv_bfloat16>(src, layout, width, height, nv12, pitch, stream);
+            err = dispatch_layout<__nv_bfloat16>(src, layout, width, height, surface_height, nv12, pitch, stream);
             break;
         case kRgbF32:
-            err = dispatch_layout<float>(src, layout, width, height, nv12, pitch, stream);
+            err = dispatch_layout<float>(src, layout, width, height, surface_height, nv12, pitch, stream);
             break;
         default:
             err = cudaErrorInvalidValue;

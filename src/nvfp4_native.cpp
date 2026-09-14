@@ -8,6 +8,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cublasLt.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <mutex>
 #include <map>
 #include <tuple>

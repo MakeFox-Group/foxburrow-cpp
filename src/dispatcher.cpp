@@ -2300,6 +2300,7 @@ void Dispatcher::prepare_generate_host(GenerateParams& req, Job& owner) {
 
 std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
     const PreparedGenerateHost& prepared, const std::vector<ModelSubkind>& components) {
+    const auto family_dtype = prepared.family == ModelFamily::Anima ? c10::kBFloat16 : config_.inference_dtype;
     auto storage = std::make_shared<PreparedHostStorage>();
     std::vector<const ModelSource*> sources;
     const auto add = [&](const ModelSource& source) {
@@ -2345,26 +2346,26 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 const auto component = source == &prepared.bundle.text_encoder ? ModelSubkind::H3Text :
                     source == &prepared.bundle.vae ? ModelSubkind::H3VideoVae :
                     source == &prepared.bundle.audio_vae ? ModelSubkind::H3AudioVae : ModelSubkind::H3Dit;
-                conversions.emplace_back(key, h3_prepared_tensor_dtype(key, dtype, component, config_.inference_dtype));
+                conversions.emplace_back(key, h3_prepared_tensor_dtype(key, dtype, component, torch::kBFloat16));
             }
             if (source == &prepared.bundle.text_encoder &&
                 (prepared.family == ModelFamily::ZImage || prepared.family == ModelFamily::Flux2 ||
                  prepared.family == ModelFamily::Anima))
                 conversions.emplace_back(key,
-                    qwen_host_tensor_dtype(source->header(), key, config_.inference_dtype));
+                    qwen_host_tensor_dtype(source->header(), key, family_dtype));
             if (source == &prepared.bundle.primary) {
                 if (prepared.family == ModelFamily::ZImage || prepared.family == ModelFamily::Flux2)
                     conversions.emplace_back(key, torch::kBFloat16);
                 else if (prepared.family == ModelFamily::MinimaxH3 && h3_host_fp32_weight(key, dtype))
                     conversions.emplace_back(key, torch::kFloat32);
                 else if (prepared.family == ModelFamily::Anima && c10::isFloatingType(dtype))
-                    conversions.emplace_back(key, config_.inference_dtype);
+                    conversions.emplace_back(key, family_dtype);
             }
             if (prepared.family == ModelFamily::LTX &&
                 (source == &prepared.bundle.primary || source == &prepared.bundle.text_encoder ||
                  source == &prepared.bundle.text_projection || source == &prepared.bundle.text_connectors))
                 conversions.emplace_back(key,
-                    ltx_host_tensor_dtype(source->header(), key, config_.inference_dtype));
+                    ltx_host_tensor_dtype(source->header(), key, torch::kBFloat16));
             if (source == &prepared.bundle.vae &&
                 (prepared.family == ModelFamily::ZImage || prepared.family == ModelFamily::Flux2 ||
                  prepared.family == ModelFamily::Anima) && c10::isFloatingType(dtype))
@@ -2373,7 +2374,7 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 c10::isFloatingType(dtype))
                 conversions.emplace_back(key,
                     key == "per_channel_statistics.mean-of-means" ||
-                    key == "per_channel_statistics.std-of-means" ? torch::kFloat32 : config_.inference_dtype);
+                    key == "per_channel_statistics.std-of-means" ? torch::kFloat32 : torch::kBFloat16);
         }
         storage->owners.push_back(source->prepare(ModelRef{prepared.family, ModelSubkind::Unknown, prepared.label}, conversions));
     }
@@ -2381,14 +2382,14 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
         std::find(components.begin(), components.end(), ModelSubkind::AnimaQwen3) != components.end()) {
         if (!prepared.text_lora_factors)
             throw std::logic_error("Anima preparation has no text factor publication");
-        auto factors = prepare_anima_text_lora(prepared, config_.inference_dtype);
+        auto factors = prepare_anima_text_lora(prepared, family_dtype);
         storage->prepared_inputs.push_back(factors);
         prepared.text_lora_factors->publish(factors);
     }
     if (prepared.family == ModelFamily::Anima &&
         std::find(components.begin(), components.end(), ModelSubkind::AnimaDit) != components.end()) {
         if (!prepared.anima_dit_weights) throw std::logic_error("Anima preparation has no DiT publication");
-        auto weights = prepare_anima_dit_weights(prepared, config_.inference_dtype);
+        auto weights = prepare_anima_dit_weights(prepared, family_dtype);
         storage->owners.push_back(weights);
         prepared.anima_dit_weights->publish(weights);
     }

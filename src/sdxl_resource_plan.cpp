@@ -673,7 +673,7 @@ namespace foxburrow {
 std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,
     const GenerateParams& request, const Gpu& card, bool hires, int width, int height,
-    const std::vector<torch::Tensor>& inputs) {
+    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer) {
     if (!prepared.unet_representation || !conditioning.valid()) return {};
     torch::NoGradGuard no_grad;
     std::vector<StageResourcePlan> alternatives;
@@ -681,7 +681,8 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         auto model = make_sdxl_unet_shape(*prepared.unet_representation,
             prepared.inference_dtype, prepared.unet_tuning);
         StageResourcePlan plan;
-        plan.representation = "sdxl-unet:" + prepared.unet_key.hash.digest.hex();
+        plan.representation = "sdxl-unet:" + prepared.unet_key.hash.digest.hex()
+            + ":attention-tile=" + std::to_string(query_tile);
         plan.attention_query_tile = query_tile;
         plan.retained_components = {prepared.unet_key};
         plan.resident_weights_bytes = sdxl_unet_layout(model).bytes;
@@ -707,12 +708,24 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         MetaOperatorPlanningScope operators(card.cuda_index(), plan,
             fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
         auto output = sdxl_denoise_metadata_forward(prepared, request, conditioning,
-            model, hires, width, height, input);
+            model, hires, width, height, input, tokenizer);
         plan.output_bytes = aligned_device_tensor_bytes(output.nbytes());
         const auto separated = checked_resource_add(plan.output_bytes, plan.library_workspace_bytes);
         plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
         plan.complete = true;
         alternatives.push_back(std::move(plan));
+        if (!query_tile) {
+            MetaAllocationTracePause descriptors;
+            bool dominated = true;
+            for (const auto& native : alternatives.back().attention_plans) {
+                const auto tiled = prepare_attention(card.cuda_index(), native->geometry(), 128);
+                if (tiled->workspace_bytes() < native->workspace_bytes()) {
+                    dominated = false;
+                    break;
+                }
+            }
+            if (dominated) break;
+        }
     }
     return alternatives;
 }

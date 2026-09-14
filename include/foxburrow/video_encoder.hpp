@@ -15,12 +15,18 @@
 // the colour-space rationale (BT.709 limited + matching VUI).
 
 #include <torch/torch.h>
+#include "foxburrow/stage_resource_plan.hpp"
 
 #include <cstdint>
 #include <memory>
 #include <vector>
 
 namespace foxburrow {
+
+struct VideoEncoderPool;
+
+void initialize_video_encoder_pool(int device, int max_width, int max_height, int count);
+StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& inputs, int device);
 
 struct VideoEncodeParams {
     int width = 0;
@@ -119,9 +125,11 @@ public:
     void set_audio(const torch::Tensor& waveform, int sample_rate);
 
 private:
+    friend struct VideoEncoderPool;
     struct Impl;
     struct ImplDeleter { void operator()(Impl*) const noexcept; };
     std::unique_ptr<Impl, ImplDeleter> impl_;
+    std::int64_t submitted_ = 0;
 };
 
 // True when libnvidia-encode.so.1 is present AND the driver's max supported NVENC

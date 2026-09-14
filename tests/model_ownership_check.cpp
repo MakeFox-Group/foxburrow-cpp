@@ -146,7 +146,6 @@ public:
     }
     using Stage::take_or_cached;
     std::vector<foxburrow::ContentKey> keep_set(const foxburrow::Gpu&) const override { return {}; }
-    std::size_t expected_vram_cost(const foxburrow::Gpu&) const override { return 0; }
     void run(foxburrow::Lane&, foxburrow::StageBus&) override {}
 };
 

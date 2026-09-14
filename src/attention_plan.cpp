@@ -329,8 +329,32 @@ std::pair<at::Tensor, at::Tensor> managed_flash_attention_lse(const at::Tensor& 
     const at::Tensor& k, const at::Tensor& v, bool causal, std::optional<double> scale) {
     const auto geometry = geometry_of(q, k, v, {}, causal, q.size(1) != k.size(1));
     if (q.is_meta()) {
-        auto output = managed_attention(q, k, v, {}, 0.0, causal, scale, q.size(1) != k.size(1));
-        auto lse = at::empty({q.size(0), q.size(1), q.size(2)}, q.options().dtype(at::kFloat));
+        auto* scope = MetaOperatorPlanningScope::current();
+        if (!scope) throw std::logic_error("partial attention metadata requires native planning");
+        std::shared_ptr<const AttentionPlan> native;
+        for (const auto& candidate : scope->plan().attention_plans)
+            if (candidate->backend() == AttentionBackend::Flash && candidate->matches(scope->cuda_index(), geometry)) {
+                native = candidate;
+                break;
+            }
+        if (!native) {
+            MetaAllocationTracePause descriptors;
+            native = prepare_attention(scope->cuda_index(), geometry);
+            if (native->backend() != AttentionBackend::Flash)
+                throw std::logic_error("partial attention requires a supported Flash kernel");
+            scope->plan().attention_plans.push_back(native);
+        }
+        auto output = at::empty({geometry.batch, geometry.heads, geometry.query_tokens, geometry.value_width}, q.options());
+        auto lse = at::empty({geometry.batch, geometry.heads, geometry.query_tokens}, q.options().dtype(at::kFloat));
+        auto allocations = native->storage_allocations();
+        const auto lse_index = geometry.normalize_inputs ? 3u : 0u;
+        if (allocations.size() <= lse_index || allocations[lse_index] != aligned_device_tensor_bytes(lse.nbytes()))
+            throw std::logic_error("Flash LSE storage differs from its native resource plan");
+        allocations.erase(allocations.begin() + lse_index);
+        auto temporary = scope->workspaces(allocations);
+        scope->plan().library_workspace_bytes = std::max(scope->plan().library_workspace_bytes, native->workspace_bytes());
+        ++scope->plan().operator_invocations;
+        scope->plan().compute_operations += 4.0 * geometry.batch * geometry.heads * geometry.query_tokens * geometry.key_tokens * geometry.query_width;
         return {std::move(output), std::move(lse)};
     }
     const auto stage = StageResourcePlanScope::current();

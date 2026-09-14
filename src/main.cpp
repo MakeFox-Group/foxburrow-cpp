@@ -1,3 +1,4 @@
+#include "foxburrow/video_encoder.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 // foxburrow-cpp daemon entry point.
 //
@@ -958,6 +959,8 @@ int main(int argc, char** argv) {
             rt.video_model_sticky_ms        = ini.defaults.video_model_sticky_ms;
             rt.test_fault_inject            = ini.defaults.test_fault_inject;
             rt.nvenc_max_sessions           = ini.defaults.nvenc_max_sessions;
+            rt.nvenc_max_width = ini.defaults.nvenc_max_width;
+            rt.nvenc_max_height = ini.defaults.nvenc_max_height;
             rt.thermal_trace_path           = ini.defaults.thermal_trace;
             rt.always_stream                = ini.defaults.always_stream;
             rt.h3_text_encoder              = ini.minimax_h3.text_encoder;
@@ -2324,6 +2327,21 @@ int main(int argc, char** argv) {
         std::chrono::seconds(ini.scheduler.job_stall_deadline_seconds),
         ini.scheduler.cpu_bake_slots,
         ini.scheduler.cpu_load_slots);
+    // Keep native encoder contexts and their registered resources alive before
+    // sealing the physical budget. Each execution lane has an available session;
+    // encoding never waits on an unaccounted runtime session creation.
+    if (foxburrow::nvenc_available()) {
+        std::size_t encoder_lanes = 0;
+        for (auto* card : foxburrow::Gpus::instance().all()) encoder_lanes += card->lane_indices().size();
+        if (encoder_lanes > static_cast<std::size_t>(ini.defaults.nvenc_max_sessions))
+            throw std::runtime_error("[defaults] nvenc_max_sessions is smaller than the enabled GPU lane count");
+        for (auto* card : foxburrow::Gpus::instance().all()) {
+            if (card->lane_indices().empty()) continue;
+            foxburrow::initialize_video_encoder_pool(card->cuda_index(),
+                ini.defaults.nvenc_max_width, ini.defaults.nvenc_max_height,
+                static_cast<int>(card->lane_indices().size()));
+        }
+    }
     // Runner construction waits for every execution thread's library handles
     // and workspace allocations. This is the final boot measurement, before
     // driver.start() and before the network listener accepts any work.
@@ -2336,7 +2354,8 @@ int main(int argc, char** argv) {
         c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev));
         std::size_t free_bytes = 0, total_bytes = 0;
         C10_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        const auto owned = arena->space_stats().physical;
+        const auto physical = arena->space_stats();
+        const auto owned = foxburrow::checked_resource_add(physical.physical, physical.external);
         const auto capacity = std::min(total_bytes, free_bytes + owned);
         arena->seal_boot_budget(capacity);
         card->raise_ctx_overhead(total_bytes - capacity);

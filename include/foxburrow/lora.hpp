@@ -1,3 +1,4 @@
+#include "foxburrow/model_cache.hpp"
 #pragma once
 
 #include "foxburrow/safetensors.hpp"

@@ -29,12 +29,8 @@ std::string compute_fit_key(int device, const StageResourcePlan& plan) {
 }
 
 std::vector<StageResourcePlan> Stage::resource_plans(
-    const Gpu& card, const std::vector<torch::Tensor>&) const {
-    StageResourcePlan plan;
-    plan.representation = op_tag();
-    plan.retained_components = keep_set(card);
-    plan.activation_bytes = expected_vram_cost(card);
-    return {std::move(plan)};
+    const Gpu&, const std::vector<torch::Tensor>&) const {
+    return {};
 }
 
 std::vector<StageResourcePlan> Stage::cached_resource_plans(const std::string& key,

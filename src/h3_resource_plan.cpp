@@ -1,3 +1,5 @@
+#include "foxburrow/gpu.hpp"
+#include "foxburrow/job.hpp"
 #include "foxburrow/h3_resource_plan.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
@@ -27,7 +29,10 @@ struct Storage {
     void add(const std::string& name, const torch::Tensor& tensor) {
         if (!tensor.defined() || !tensor.is_meta() || !tensor.numel()) return;
         if (!allocations.insert(tensor.storage().unsafeGetStorageImpl()).second) return;
-        tensors.push_back({name, tensor.scalar_type(), tensor.sizes().vec(), 0, 0});
+        auto shape = tensor.sizes().vec();
+        if (tensor.storage().nbytes() != tensor.nbytes())
+            shape = {static_cast<int64_t>(tensor.storage().nbytes() / tensor.element_size())};
+        tensors.push_back({name, tensor.scalar_type(), std::move(shape), 0, 0});
     }
     void module(torch::nn::Module& model, const std::string& prefix = {}) {
         for (const auto& item : model.named_parameters(true)) add(prefix + item.key(), item.value());
@@ -133,7 +138,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     const auto& req = job->params();
     const auto& cpu = *prepared->h3_inputs;
     const auto geometry = MinimaxH3Pipeline::geometry_for(req);
-    const auto dtype = dispatcher->config().inference_dtype;
+    const auto dtype = torch::kBFloat16;
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     std::ostringstream key;
     key << stage.op_tag() << ':' << card.cuda_index() << ':' << static_cast<int>(dtype) << ':' << workspace;
@@ -172,6 +177,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             { ShapeModuleConstructionScope shape; model = MinimaxH3VideoVAE(MinimaxH3VideoVAEImpl::config_from_file(weights)); }
             model->load(weights, meta, torch::kFloat16);
             Storage resident; resident.module(*model); plan.resident_weights_bytes = resident.bytes();
+            auto latent = stage.op_tag() == "h3_vae_decode" && inputs.size() == 1 ? inputs.front().to(meta) : torch::Tensor{};
             MetaAllocationTraceScope trace(512);
             torch::Tensor output;
             if (stage.op_tag() == "h3_image_encode") {
@@ -186,7 +192,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 output = rows.size() == 1 ? rows.front() : torch::cat(rows, 0);
             } else {
                 if (inputs.size() != 1) throw std::logic_error("H3 video decode input geometry missing");
-                auto pixels = model->decode(inputs.front().to(meta));
+                auto pixels = model->decode(latent);
                 auto clip = pixels.squeeze(0).permute({1, 0, 2, 3}).add_(1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);
                 if (clip.size(0) > geometry.frames) clip = clip.narrow(0, 0, geometry.frames);
                 output = clip.contiguous();
@@ -205,8 +211,9 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             model->load(weights, meta, torch::kFloat32);
             Storage resident; resident.module(*model); plan.resident_weights_bytes = resident.bytes();
             if (inputs.size() != 1) throw std::logic_error("H3 audio decode input geometry missing");
+            auto latent = inputs.front().to(meta);
             MetaAllocationTraceScope trace(512);
-            auto output = model->decode(inputs.front().to(meta)).squeeze(0);
+            auto output = model->decode(latent).squeeze(0);
             finish_trace(plan, trace, {output});
             plan.initial_h2d_bytes = plan.resident_weights_bytes;
             identify(plan, stage, *prepared, ModelSubkind::H3AudioVae, dtype);

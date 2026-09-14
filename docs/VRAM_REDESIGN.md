@@ -1005,3 +1005,25 @@ Anima DiT/VAE metadata replay and strict prepared loaders are newly landed and
 unbuilt. SDXL block streaming, general intrinsic host oversize, and opaque
 NVENC session storage remain explicit gaps. Final release status requires the
 real multi-lane workload and tagger coverage, with no hidden successful retry.
+
+## Accumulated build and local acceptance preparation, 2026-09-14
+
+The third accumulated build is running in logs/redesign-build-3.log. Source
+fixes from the first two attempts cover removed APIs, immutable host ownership,
+family BF16 preparation, CUDA compilation, and the native metadata collectors.
+No successful new binary or daemon workload has been claimed yet.
+
+Native video sessions now have an implementation that retains maximum-geometry
+resources initialized before the final boot budget seal, then reconfigures for
+individual jobs. Boot accounting includes explicit encoder surface claims once.
+This still requires driver-specific verification of EOS reuse, color/geometry,
+and absence of late native allocation; the SDK offers no general no-growth
+promise. General reclaimability of idle native encoder resources remains an
+open efficiency requirement. It must not be hidden by a passing short clip.
+
+The canonical 278-job fixture remains unchanged. A separate twelve-job JTP-3
+fixture covers portrait/landscape geometry and concurrent protocol operation.
+The driver now preserves actual result artifacts and checks tagger label/score
+structure, model identity, finite confidence, sorting and threshold/top-k.
+The local 5090 tagging ban was removed for this owner-requested validation;
+the 5080's explicit tagging ban remains.

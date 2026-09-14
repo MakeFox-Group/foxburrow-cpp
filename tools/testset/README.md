@@ -45,3 +45,9 @@ and reclamation, fences, quarantine, budget accounting, and mapped reuse on
 the devices selected in its INI. Stop the local burrow before running it so
 it has exclusive test capacity. This suite does not establish scheduler,
 engine, streaming, tiling, or whole-job correctness.
+
+The separate `tagger.ini` workload submits twelve JTP-3 jobs across square,
+landscape and portrait input shapes on the same real protocol. It validates
+model identity, label/count structure, finite ordered confidence values and
+the requested threshold/top-k limits. Successful outputs from both workloads
+are retained in each run's `results` directory with their content digest.

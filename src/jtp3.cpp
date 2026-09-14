@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/jtp3.hpp"
 
 #include "foxburrow/image_io.hpp"
@@ -138,7 +139,7 @@ torch::Tensor NaFlexAttentionImpl::forward(const torch::Tensor& x,
     torch::Tensor mask_opt;
     if (attn_mask.defined()) mask_opt = attn_mask;
 
-    auto attn = at::scaled_dot_product_attention(
+    auto attn = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/mask_opt, /*dropout_p=*/0.0, /*is_causal=*/false);
     attn = attn.transpose(1, 2).contiguous().view({B, S, kJTP3EmbedDim});
     return proj->forward(attn);
@@ -240,7 +241,7 @@ torch::Tensor HydraPoolImpl::forward(const torch::Tensor& x,
     torch::Tensor mask_opt;
     if (attn_mask.defined()) mask_opt = attn_mask;
 
-    auto attn = at::scaled_dot_product_attention(
+    auto attn = foxburrow::managed_attention(
         q_b, k, v, /*attn_mask=*/mask_opt, /*dropout_p=*/0.0, /*is_causal=*/false);
     // attn: [B, H, n_classes, D] → [B, n_classes, attn_dim]
     auto a = attn.transpose(1, 2).contiguous()

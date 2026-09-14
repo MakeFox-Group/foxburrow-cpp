@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 // Flux2DiT — Klein-9B[-kv] rectified-flow DiT. Mirrors
 // black-forest-labs/flux2 src/flux2/model.py.
 //
@@ -235,7 +236,7 @@ qkv_split(const torch::Tensor& qkv, int num_heads)
 torch::Tensor flux2_sdpa(const torch::Tensor& q, const torch::Tensor& k,
                          const torch::Tensor& v)
 {
-    auto out = at::scaled_dot_product_attention(
+    auto out = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/std::nullopt,
         /*dropout_p=*/0.0, /*is_causal=*/false);
     const int64_t B = out.size(0);

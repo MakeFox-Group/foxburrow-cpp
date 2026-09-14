@@ -1,4 +1,5 @@
 #include "foxburrow/noise_blend.hpp"
+#include "foxburrow/reduction_plan.hpp"
 
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 
@@ -25,12 +26,12 @@ torch::Tensor slerp_noise(float val,
                           const torch::Tensor& low,
                           const torch::Tensor& high)
 {
-    auto low_norm  = low  / low .norm(2, /*dim=*/2, /*keepdim=*/true)
+    auto low_norm  = low  / reduce_fp32(low, 2, Fp32Reduction::NormTwo, true)
                                 .clamp_min(1e-12f);
-    auto high_norm = high / high.norm(2, /*dim=*/2, /*keepdim=*/true)
+    auto high_norm = high / reduce_fp32(high, 2, Fp32Reduction::NormTwo, true)
                                 .clamp_min(1e-12f);
-    auto dot = (low_norm * high_norm).sum(/*dim=*/2);
-    const float dot_mean = dot.mean().item<float>();
+    auto dot = reduce_fp32(low_norm * high_norm, 2, Fp32Reduction::Sum);
+    const float dot_mean = reduce_fp32(dot, -1, Fp32Reduction::Mean).item<float>();
     if (dot_mean > 0.9995f) {
         return low * val + high * (1.0f - val);
     }

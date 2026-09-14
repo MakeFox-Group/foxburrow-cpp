@@ -1377,40 +1377,35 @@ namespace {
 // The master lives in the same [cache-3] forever pool as the other auxiliaries.
 class VlmModel final : public Model<VLMModel> {
 public:
-    VlmModel(ContentKey key, DirectoryContentIdentity source, std::string name,
-             bool is_qwen)
-        : Model<VLMModel>(std::move(key)),
-          source_(std::make_shared<const DirectoryContentIdentity>(std::move(source))),
-          name_(std::move(name)), is_qwen_(is_qwen) {}
-
-    // A content-key hit can arrive through a new path or byte-identical file
-    // replacement. Publish its verified source without invalidating residency.
-    void refresh_source(DirectoryContentIdentity source, bool is_qwen) {
-        auto next = std::make_shared<const DirectoryContentIdentity>(std::move(source));
-        std::lock_guard lock(source_mu_);
-        if (is_qwen != is_qwen_ || next->file_set != source_->file_set ||
-            next->sha256 != source_->sha256)
-            throw std::logic_error("vlm: source refresh changes model content");
-        // Validate under the publication lock: an earlier resolver delayed by
-        // another request must not overwrite its replacement with stale versions.
-        next->require_current();
-        source_.swap(next);
+    VlmModel(ContentKey key, std::string name,
+             std::shared_ptr<const JoyCaption::ShardSet> joy,
+             std::shared_ptr<const Qwen25VLCaptioner::ShardSet> qwen)
+        : Model<VLMModel>(std::move(key)), name_(std::move(name)),
+          joy_(std::move(joy)), qwen_(std::move(qwen)) {
+        if (static_cast<bool>(joy_) == static_cast<bool>(qwen_))
+            throw std::logic_error("vlm: exactly one prepared backend is required");
     }
 
-    // NO HOST MASTER, and this one cannot have one even in principle -- it is
-    // not a deferral.
-    //
-    // build_from_shards streams straight to the device and the shards close
-    // behind it, so there is never a host-side module to capture. Nor is the
-    // result a torch::nn::Module: VLMModel wraps a JoyCaption or a
-    // Qwen25VLCaptioner, so capture_module_to_host has no named_parameters to
-    // walk. The master owns identity and device copies; host bytes are genuinely
-    // zero rather than unaccounted, which is the distinction that matters now
-    // that the pool charges every other family for real.
-    //
-    // Qwen2.5-VL additionally quantises per-arch to fit, so it would need the
-    // FinishFn split on top of a host phase that does not exist.
-    [[nodiscard]] std::size_t host_bytes() const noexcept override { return 0; }
+    [[nodiscard]] std::size_t host_bytes() const noexcept override {
+        std::size_t bytes = 0;
+        const auto& shards = qwen_ ? qwen_->shards : joy_->shards;
+        for (const auto& shard : shards) bytes += shard->host_bytes();
+        return bytes;
+    }
+    void for_each_host_alloc(const HostAllocationVisitor& visit) const override {
+        const auto& shards = qwen_ ? qwen_->shards : joy_->shards;
+        for (const auto& shard : shards) shard->for_each_host_alloc(visit);
+    }
+
+    CaptionSequencePlan sequence_plan(std::int64_t image_height, std::int64_t image_width,
+        const std::string& system_prompt, const std::string& user_prompt, int max_new_tokens) const {
+        if (!qwen_) return JoyCaption::sequence_plan(joy_->tok, system_prompt, user_prompt, max_new_tokens);
+        const auto grid = Qwen25VLCaptioner::image_grid(image_height, image_width);
+        auto plan = Qwen25VLCaptioner::sequence_plan(qwen_->tok, (grid[0] / 2) * (grid[1] / 2),
+            system_prompt, user_prompt, max_new_tokens);
+        plan.vision_grid_h = grid[0]; plan.vision_grid_w = grid[1];
+        return plan;
+    }
 
 protected:
     DeviceCopy materialise(Gpu& g) override {
@@ -1419,44 +1414,18 @@ protected:
         ComponentLoadScope load_scope(StageKind::LOAD_VLM, stage_model_or(name_));
         spdlog::info("vlm: loading {} on {}", name_, device.str());
 
-        // Gate split, as before: the SERIAL disk read (open_shards) holds a
-        // global disk-loader permit, which drops before the parallel-safe GPU
-        // phase. Model::on()'s latch only serialises the SAME model on the SAME
-        // card, so this gate is still what bounds cold reads across cards.
-        auto gate = model_loader_gate().acquire();
-        // Select after waiting for the gate so intervening refreshes are visible.
-        // Retain one immutable manifest across tokenizer/shard reads and checks;
-        // another card may publish a newer source while this load is in flight.
-        const auto source = source_snapshot();
-
-        std::shared_ptr<JoyCaption>        jc;
+        std::shared_ptr<JoyCaption> jc;
         std::shared_ptr<Qwen25VLCaptioner> qc;
-        std::size_t total_bytes = 0;
+        std::size_t total_bytes;
         std::string subkind;
-        source->require_current();
-        const auto verify_shards = [&source](const auto& shards) {
-            for (const auto& shard : shards)
-                source->require_member(shard->path(), shard->source_version());
-            source->require_current();
-        };
-        if (is_qwen_) {
-            auto ss = Qwen25VLCaptioner::open_shards(source->root, source.get());
-            verify_shards(ss.shards);
-            gate.release();
-            c10::cuda::CUDAGuard cg(device);
-            auto uniq = Qwen25VLCaptioner::build_from_shards(std::move(ss), device);
-            qc.reset(uniq.release());
-            // 7B bf16 (~15.3 GiB) + vision tower (~1.3 GiB) + KV/prefill transient.
-            total_bytes = std::size_t{20} << 30;
+        c10::cuda::CUDAGuard cg(device);
+        if (qwen_) {
+            qc = Qwen25VLCaptioner::build_from_shards(*qwen_, device);
+            total_bytes = qc->resident_bytes();
             subkind = "qwen25vl";
         } else {
-            auto ss = JoyCaption::open_shards(source->root, source.get());
-            verify_shards(ss.shards);
-            gate.release();
-            c10::cuda::CUDAGuard cg(device);
-            auto uniq = JoyCaption::build_from_shards(std::move(ss), device);
-            jc.reset(uniq.release());
-            total_bytes = std::size_t{6} << 30;
+            jc = JoyCaption::build_from_shards(*joy_, device);
+            total_bytes = jc->resident_bytes();
             subkind = "joycaption";
         }
 
@@ -1499,15 +1468,9 @@ protected:
     }
 
 private:
-    std::shared_ptr<const DirectoryContentIdentity> source_snapshot() {
-        std::lock_guard lock(source_mu_);
-        return source_;
-    }
-
-    std::mutex source_mu_;
-    std::shared_ptr<const DirectoryContentIdentity> source_;
-    std::string           name_;
-    bool                  is_qwen_ = false;
+    std::string name_;
+    std::shared_ptr<const JoyCaption::ShardSet> joy_;
+    std::shared_ptr<const Qwen25VLCaptioner::ShardSet> qwen_;
 };
 
 }  // namespace
@@ -1524,40 +1487,108 @@ SDXLCheckpointPayloads Dispatcher::sdxl_payloads_for(std::string_view label) con
     return payloads_for_path(*registry_, e->path, config_.inference_dtype);
 }
 
-std::shared_ptr<const VLMModel> Dispatcher::load_vlm_pooled(
-    torch::Device device, const std::string& model_name) {
+std::shared_ptr<ModelBase> Dispatcher::prepare_vlm_host(const std::string& model_name) {
     const std::filesystem::path root = config_.vlm_dir;
     if (root.empty()) throw std::runtime_error("vlm: vlm_dir not configured");
-
-    const std::string mname = model_name.empty() ? std::string(kVlmModelName)
-                                                 : model_name;
-    // Route by name: anything containing "qwen" (case-insensitive) → Qwen2.5-VL
-    // from the `vlm_dir/<model_name>` subdirectory; otherwise JoyCaption
-    // (legacy) from vlm_dir directly.
-    std::string lc = mname;
-    for (auto& ch : lc) ch = (char)std::tolower((unsigned char)ch);
-    const bool is_qwen = lc.find("qwen") != std::string::npos;
-    const std::filesystem::path load_root = is_qwen ? (root / mname) : root;
-
-    // Directory manifests cover every source file with verified full digests.
-    // Device, display name and absolute location do not identify the bytes.
+    const std::string name = model_name.empty() ? std::string(kVlmModelName) : model_name;
+    std::string lower = name;
+    for (auto& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const bool is_qwen = lower.find("qwen") != std::string::npos;
+    const auto load_root = is_qwen ? root / name : root;
     const auto source = directory_content_identity(load_root, DirectoryFileSet::CaptionShards);
-    ContentKey key;
-    key.ref  = ModelRef{ModelFamily::Unknown, ModelSubkind::Vlm, mname};
-    key.hash = payload_hash_of(source.sha256 + (is_qwen ? ":qwen25vl" : ":joycaption"));
+    ContentKey key{ModelRef{ModelFamily::Unknown, ModelSubkind::Vlm, name},
+                   payload_hash_of(source.sha256 + (is_qwen ? ":qwen25vl" : ":joycaption"))};
+    auto& pool = ModelCache::system().pool_for(key.type());
+    return pool.get_or_prepare(key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
+        source.require_current();
+        std::vector<std::shared_ptr<SafetensorsFile>> headers;
+        std::size_t bytes = 0;
+        for (const auto& member : source.files) {
+            const auto filename = member.path.filename().string();
+            if (!filename.starts_with("model-") || !filename.ends_with(".safetensors")) continue;
+            auto header = SafetensorsFile::open_header_selected(member.path, {""}, member.version);
+            if (header->planned_storage_bytes() > SIZE_MAX - bytes)
+                throw std::overflow_error("vlm: prepared shard storage size overflow");
+            bytes += header->planned_storage_bytes();
+            if (!is_qwen) {
+                for (const auto& tensor_key : header->keys()) {
+                    const bool vision_plain = tensor_key.starts_with("vision_tower.vision_model.") &&
+                        (tensor_key.find("embeddings.") != std::string::npos ||
+                         tensor_key.find("layer_norm1.") != std::string::npos ||
+                         tensor_key.find("layer_norm2.") != std::string::npos);
+                    const auto entry = header->get(tensor_key);
+                    if (!vision_plain || !entry || entry->dtype == "BF16") continue;
+                    const auto elements = entry->bytes / safetensors_dtype_size(entry->dtype);
+                    if (elements > SIZE_MAX / 2) throw std::overflow_error("vlm: conversion size overflow");
+                    const auto converted = HostWeightSlab::aligned_bytes(elements * 2);
+                    if (converted > SIZE_MAX - bytes) throw std::overflow_error("vlm: preparation size overflow");
+                    bytes += converted;
+                }
+            }
+            headers.push_back(std::move(header));
+        }
+        if (headers.empty()) throw std::runtime_error("vlm: no model shards in " + load_root.string());
+        // Claim the complete concurrent source layout before allocating the first
+        // shard. A partial load cannot pin half the budget while waiting for itself.
+        preparation.reserve(bytes);
+        auto gate = model_loader_gate().acquire();
+        std::vector<std::shared_ptr<SafetensorsFile>> shards;
+        for (const auto& header : headers) {
+            auto shard = SafetensorsFile::open_selected(header->path(), {""}, header->source_version(),
+                [&](const SafetensorsFile&, std::size_t storage_bytes) {
+                    if (storage_bytes != header->planned_storage_bytes())
+                        throw std::logic_error("vlm: source layout changed during preparation");
+                    return preparation.storage(storage_bytes);
+                });
+            shard->set_storage_allocator([&preparation](std::size_t n) { return preparation.storage(n); });
+            shards.push_back(std::move(shard));
+        }
+        const auto tokenizer = load_root / "tokenizer.json";
+        std::shared_ptr<JoyCaption::ShardSet> joy;
+        std::shared_ptr<Qwen25VLCaptioner::ShardSet> qwen;
+        if (is_qwen) {
+            qwen = std::make_shared<Qwen25VLCaptioner::ShardSet>();
+            qwen->shards = std::move(shards);
+            qwen->tok = Qwen3Tokenizer::load(tokenizer, source.member_version(tokenizer));
+        } else {
+            joy = std::make_shared<JoyCaption::ShardSet>();
+            joy->shards = std::move(shards);
+            joy->tok = Llama3Tokenizer::load(tokenizer, source.member_version(tokenizer));
+        }
+        gate.release();
+        if (joy) {
+            for (const auto& file : joy->shards) {
+                std::vector<std::pair<std::string, c10::ScalarType>> conversions;
+                for (const auto& tensor_key : file->keys()) {
+                    const bool vision_plain = tensor_key.starts_with("vision_tower.vision_model.") &&
+                        (tensor_key.find("embeddings.") != std::string::npos ||
+                         tensor_key.find("layer_norm1.") != std::string::npos ||
+                         tensor_key.find("layer_norm2.") != std::string::npos);
+                    if (vision_plain) conversions.emplace_back(tensor_key, at::kBFloat16);
+                }
+                file->prepare_tensors(conversions);
+            }
+        }
+        for (const auto& file : (joy ? joy->shards : qwen->shards))
+            file->set_storage_allocator(pool.storage_allocator(key));
+        source.require_current();
+        return std::make_shared<VlmModel>(key, name, std::move(joy), std::move(qwen));
+    });
+}
 
-    auto master = ModelCache::system().pool_for(key.type()).get_or_produce(
-        key, [&]() -> std::shared_ptr<ModelBase> {
-            return std::make_shared<VlmModel>(key, source, mname, is_qwen);
-        });
-    auto vlm_master = std::dynamic_pointer_cast<VlmModel>(master);
-    if (!vlm_master) throw std::logic_error("vlm: content key belongs to another model type");
-    vlm_master->refresh_source(source, is_qwen);
-    // copy_on: on() releases the master's lock at return, so even this single
-    // expression reads ptr_as through a reference an eviction may already have
-    // erased. A caption runs for seconds, so the owning handle matters twice over.
-    return master->copy_on(Gpus::instance().card(device.index()))
-                 .ptr_as<const VLMModel>();
+CaptionSequencePlan Dispatcher::vlm_sequence_plan(const std::shared_ptr<ModelBase>& prepared,
+    std::int64_t image_height, std::int64_t image_width, const std::string& system_prompt,
+    const std::string& user_prompt, int max_new_tokens) const {
+    const auto master = std::dynamic_pointer_cast<VlmModel>(prepared);
+    if (!master) throw std::logic_error("vlm: sequence planning requires its prepared host master");
+    return master->sequence_plan(image_height, image_width, system_prompt, user_prompt, max_new_tokens);
+}
+
+std::shared_ptr<const VLMModel> Dispatcher::load_vlm_pooled(
+    torch::Device device, const std::shared_ptr<ModelBase>& prepared) {
+    const auto master = std::dynamic_pointer_cast<VlmModel>(prepared);
+    if (!master) throw std::logic_error("vlm: GPU execution requires its prepared host master");
+    return master->copy_on(Gpus::instance().card(device.index())).ptr_as<const VLMModel>();
 }
 
 namespace {
@@ -1706,10 +1737,9 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                 rows.emplace_back(req.loras[i].name, stack[i].first->bytes());
             auto master = pool.get_or_prepare(key,
                 [key, clean, stack, display, rows](ModelPool::Preparation& preparation) {
-                    preparation.reserve(clean->bytes());
                     LoraBakeScope scope(rows);
                     auto baked = std::make_shared<const SDXLCheckpoint>(
-                        bake_loras_into_weights(*clean, stack, display, torch::kCPU));
+                        bake_loras_into_weights(*clean, stack, display, preparation));
                     return std::make_shared<SdxlCheckpointModel>(key, std::move(baked));
                 });
             next->checkpoint_master = master;
@@ -2059,6 +2089,19 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
                      req.text_encoder_override.empty() ? "INI default" : "per-request override");
         bundle.vae          = ModelSource(foxburrow::h3_video_vae_path());
         bundle.audio_vae    = ModelSource(foxburrow::h3_audio_vae_path());
+        if (runtime_tuning().h3_vdn) {
+            const auto dir = foxburrow::h3_dir() / runtime_tuning().h3_vdn_dir;
+            bundle.h3_vdn_branch = ModelSource(dir / "linear_branch" / "model.safetensors");
+            bundle.h3_vdn_adapter = ModelSource(dir / "adapters" / "default" / "adapter_model.safetensors");
+            bundle.h3_auxiliary_identity = ":vdn:" + bundle.h3_vdn_branch.content_tag() +
+                ":" + bundle.h3_vdn_adapter.content_tag() +
+                (runtime_tuning().h3_vdn_fp8_out ? ":fp8-out" : ":native-out");
+        }
+        const auto grid = foxburrow::h3_adaln_curve_grid_path();
+        if (!req.resolved_loras.empty() && std::filesystem::exists(grid)) {
+            bundle.h3_adaln_curve_grid = ModelSource(grid);
+            (void)bundle.h3_adaln_curve_grid.content_tag();
+        }
     } else if (family == ModelFamily::LTX) {
         // LoRAs are a NON-DISTILLED-only feature (owner policy): the distilled
         // checkpoint's 8-step guidance-free ladder is not what these LoRAs
@@ -2141,8 +2184,13 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
             case ModelSubkind::LtxConnector:
                 add(prepared.bundle.text_connectors); break;
             case ModelSubkind::ZImageS3Dit: case ModelSubkind::Flux2Dit:
-            case ModelSubkind::AnimaDit: case ModelSubkind::LtxDit: case ModelSubkind::H3Dit:
+            case ModelSubkind::AnimaDit: case ModelSubkind::LtxDit:
                 add(prepared.bundle.primary); break;
+            case ModelSubkind::H3Dit:
+                add(prepared.bundle.primary);
+                add(prepared.bundle.h3_vdn_branch);
+                add(prepared.bundle.h3_vdn_adapter);
+                add(prepared.bundle.h3_adaln_curve_grid); break;
             case ModelSubkind::ZImageVae: case ModelSubkind::Flux2Vae:
             case ModelSubkind::AnimaVae: case ModelSubkind::LtxTae: case ModelSubkind::H3VideoVae:
                 add(prepared.bundle.vae); break;

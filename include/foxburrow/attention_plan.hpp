@@ -1,0 +1,74 @@
+#pragma once
+
+#include <ATen/core/Tensor.h>
+#include <c10/core/ScalarType.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace foxburrow {
+
+struct AttentionGeometry {
+    std::int64_t batch = 1, heads = 1, kv_heads = 1;
+    std::int64_t query_tokens = 0, key_tokens = 0;
+    std::int64_t query_width = 0, value_width = 0;
+    c10::ScalarType dtype = c10::ScalarType::Half;
+    bool causal = false, has_mask = false, boolean_mask = false, gqa = false;
+    std::vector<std::int64_t> mask_shape;
+    // Storage for normalizing non-contiguous inputs is explicitly funded.
+    bool normalize_inputs = true;
+};
+
+enum class AttentionBackend { Flash, Efficient, Math };
+
+class AttentionPlan final {
+public:
+    const AttentionGeometry& geometry() const noexcept { return geometry_; }
+    AttentionBackend backend() const noexcept { return backend_; }
+    std::size_t workspace_bytes() const noexcept { return workspace_; }
+    std::size_t output_bytes() const noexcept { return output_; }
+    std::int64_t query_tile() const noexcept { return query_tile_; }
+    bool matches(int device, const AttentionGeometry& geometry) const noexcept;
+    at::Tensor execute(const at::Tensor& q, const at::Tensor& k,
+                       const at::Tensor& v, const std::optional<at::Tensor>& mask,
+                       std::optional<double> scale) const;
+private:
+    int device_ = -1;
+    AttentionGeometry geometry_;
+    AttentionBackend backend_ = AttentionBackend::Math;
+    std::size_t workspace_ = 0, output_ = 0;
+    std::int64_t query_tile_ = 0;
+    friend std::shared_ptr<const AttentionPlan> prepare_attention(
+        int, const AttentionGeometry&, std::int64_t);
+};
+
+std::shared_ptr<const AttentionPlan> prepare_attention(
+    int cuda_index, const AttentionGeometry& geometry, std::int64_t query_tile = 0);
+
+// Production attention executes the already committed backend and geometry.
+// Dropout is unsupported for inference; no backend changes after admission.
+at::Tensor managed_attention(const at::Tensor& query, const at::Tensor& key,
+    const at::Tensor& value, const std::optional<at::Tensor>& mask = {},
+    double dropout = 0.0, bool causal = false,
+    std::optional<double> scale = {}, bool gqa = false);
+
+std::pair<at::Tensor, at::Tensor> managed_flash_attention_lse(
+    const at::Tensor& query, const at::Tensor& key, const at::Tensor& value,
+    bool causal, std::optional<double> scale = {});
+
+// Metadata from the installed native efficient-attention kernel templates.
+// No kernel is launched and no device allocation is performed by this query.
+struct EfficientAttentionStorage {
+    bool supported = false;
+    bool accumulator = false;
+};
+EfficientAttentionStorage efficient_attention_storage(
+    int cuda_index, c10::ScalarType dtype, std::int64_t query_width,
+    std::int64_t value_width, std::int64_t query_tokens,
+    std::int64_t key_tokens, bool has_mask);
+
+}  // namespace foxburrow

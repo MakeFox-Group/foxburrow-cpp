@@ -4,8 +4,7 @@
 // pixels, run the vision tower (qwen25_vl_vision), splice the merged vision
 // embeddings into the Qwen2.5 decoder (qwen25_vl) at the <|image_pad|> tokens,
 // build 3-D M-RoPE positions (get_rope_index), prefill + autoregressive decode,
-// and detokenize. Mirrors JoyCaption's public surface (open_shards /
-// build_from_shards / caption) so it drops into the same VlmModel gate split.
+// and detokenize. CPU preparation supplies immutable shards and tokenizer.
 
 #include "foxburrow/joycaption.hpp"          // JoyCaptionOptions (shared gen knobs)
 #include "foxburrow/qwen25_vl.hpp"
@@ -26,27 +25,26 @@ struct DirectoryContentIdentity;
 
 class Qwen25VLCaptioner {
 public:
-    static std::unique_ptr<Qwen25VLCaptioner> load(
-        const std::filesystem::path& model_dir, torch::Device device);
-
-    // Split-phase load for the VlmModel disk gate (mirrors JoyCaption).
+    // CPU preparation owns immutable shards and tokenizer across GPU copies.
     struct ShardSet {
         std::vector<std::shared_ptr<SafetensorsFile>> shards;
         Qwen3Tokenizer                                tok;
-        std::filesystem::path                         dir;
     };
-    static ShardSet open_shards(const std::filesystem::path& model_dir,
-                               const DirectoryContentIdentity* source = nullptr);
     static std::unique_ptr<Qwen25VLCaptioner> build_from_shards(
-        ShardSet&& shards, torch::Device device);
+        const ShardSet& shards, torch::Device device);
+
+    static std::array<std::int64_t, 2> image_grid(std::int64_t height, std::int64_t width);
+    static CaptionSequencePlan sequence_plan(const Qwen3Tokenizer& tokenizer,
+        std::int64_t image_tokens, const std::string& system_prompt,
+        const std::string& user_prompt, int max_new_tokens);
+    [[nodiscard]] std::size_t resident_bytes() const;
+    static torch::Tensor prepare_image(const torch::Tensor& image_hwc_u8);
 
     // Caption one image (raw PNG/JPEG/WebP bytes). const + thread-safe: all
     // mutable per-call state (KV cache, RNG) is local, so one cached instance
     // serves concurrent captions on different threads without locking.
-    std::string caption(const std::vector<std::uint8_t>& image_bytes,
-                        const std::string& system_prompt,
-                        const std::string& user_prompt,
-                        const JoyCaptionOptions& opts = {}) const;
+    std::string caption_prepared(const torch::Tensor& pixel_values,
+        const CaptionSequencePlan& sequence, const JoyCaptionOptions& opts) const;
 
     torch::Device device() const { return device_; }
 
@@ -57,8 +55,6 @@ private:
     // bytes → (pixel_values [num_patches,1176] on device, grid_h, grid_w in
     // patch units). Replicates Qwen2VLImageProcessor: smart_resize → normalize →
     // temporal tile → merge-block patchify.
-    torch::Tensor preprocess_image_(const std::vector<std::uint8_t>& bytes,
-                                    int64_t& grid_h, int64_t& grid_w) const;
 
     mutable Qwen25Model     llm_{nullptr};
     mutable Qwen25VLVision  vision_{nullptr};
@@ -69,14 +65,14 @@ private:
     c10::ScalarType         dt_ = at::kBFloat16;
 
     // Qwen2VLImageProcessor knobs.
-    int    patch_size_     = 14;
-    int    temporal_patch_ = 2;
-    int    merge_size_     = 2;
-    int    min_pixels_     = 3136;        // 4 * 28 * 28
-    int    max_pixels_     = 1003520;     // 1280 * 28 * 28 — bounded for captioning
+    static constexpr int patch_size_ = 14;
+    static constexpr int temporal_patch_ = 2;
+    static constexpr int merge_size_ = 2;
+    static constexpr int min_pixels_ = 3136;        // 4 * 28 * 28
+    static constexpr int max_pixels_ = 1003520;     // 1280 * 28 * 28 — bounded for captioning
     // CLIP normalization (Qwen2.5-VL image_mean/std).
-    std::array<double, 3> image_mean_ = {0.48145466, 0.4578275, 0.40821073};
-    std::array<double, 3> image_std_  = {0.26862954, 0.26130258, 0.27577711};
+    static constexpr std::array<double, 3> image_mean_ = {0.48145466, 0.4578275, 0.40821073};
+    static constexpr std::array<double, 3> image_std_  = {0.26862954, 0.26130258, 0.27577711};
     double repetition_penalty_ = 1.05;    // from generation_config.json
 };
 

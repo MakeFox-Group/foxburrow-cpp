@@ -16,7 +16,8 @@ namespace {
 thread_local std::shared_ptr<const StageResourcePlan> current_plan;
 }
 
-std::vector<StageResourcePlan> Stage::resource_plans(const Gpu& card) const {
+std::vector<StageResourcePlan> Stage::resource_plans(
+    const Gpu& card, const std::vector<torch::Tensor>&) const {
     StageResourcePlan plan;
     plan.representation = op_tag();
     plan.retained_components = keep_set(card);
@@ -26,16 +27,17 @@ std::vector<StageResourcePlan> Stage::resource_plans(const Gpu& card) const {
 
 std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     const Gpu& card, const std::vector<torch::Tensor>& inputs) const {
-    auto plans = resource_plans(card);
+    auto plans = resource_plans(card, inputs);
     std::unordered_set<const void*> retained;
     std::size_t retained_bytes = 0, copy_bytes = 0;
-    for (const auto& input : inputs) {
+    for (std::size_t index = 0; index < inputs.size(); ++index) {
+        const auto& input = inputs[index];
         if (!input.defined() || input.numel() == 0) continue;
         if (input.device() == card.device()) {
             const auto storage = input.storage();
             if (retained.insert(storage.unsafeGetStorageImpl()).second)
                 retained_bytes = checked_resource_add(retained_bytes, storage.nbytes());
-        } else {
+        } else if (input_device(card, index) == card.device()) {
             // Distinct bus inputs may be separate views of one source. Each
             // migration produces its own contiguous destination tensor.
             copy_bytes = checked_resource_add(copy_bytes, input.nbytes());

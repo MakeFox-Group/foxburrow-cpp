@@ -2,6 +2,7 @@
 
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/sdxl_checkpoint.hpp"
+#include "foxburrow/model_cache.hpp"
 
 #include <memory>
 #include <string>
@@ -22,17 +23,14 @@ class Weights;
 // VAE + metadata are shared/copied verbatim. `stack_signature` (canonical
 // "name:scale|…") is stored on the result's `baked_lora_sig`.
 //
-// The merge backend is chosen by set_bake_backend / bake_on_gpu(): CPU (parallel across cores, fp32 —
-// the fleet fast path on AVX512 CPUs) or GPU (staged on `device`, then pulled back to host). Either way
-// the RESULT is host-resident so the SDXLCheckpoint caches identically. When GPU-baking, `device` must be
-// the CUDA device to merge on (the inline path passes w->device); a CPU `device` always merges on CPU.
-// GPU vs CPU f32 GEMM differ in reduction order → NOT bit-identical across backends (visually identical).
-// SDXL (bf16) only — fp8 families (Z-Image/Flux2) keep at-output.
+// CPU preparation traces the same reconstruction on metadata tensors, claims
+// touched destination storage plus simultaneous worker temporaries, and copies
+// directly into funded immutable host slabs. GPU in-place baking is separate.
 SDXLCheckpoint bake_loras_into_weights(
     const SDXLCheckpoint& clean,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
     const std::string& stack_signature,
-    torch::Device device);
+    ModelPool::Preparation& preparation);
 
 // Set the per-bake INTER-op worker thread budget. The bounded CPU bake lane divides the cores across N
 // concurrent bakes (floor(cores/N)) so they don't oversubscribe. 0 = auto (min(hardware_concurrency,16)).

@@ -212,6 +212,12 @@ across hosts.
     they cannot stand in for successful real workloads. Prioritize fixing the
     failures observed under that workload.
 
+30. **Production CPUs are slower than the development host.** Performance is
+    a primary concern throughout the redesign. Share and reuse expensive
+    preparation, keep scheduling and allocation paths inexpensive, and account
+    for CPU work and synchronization when evaluating throughput and latency.
+    Local CPU speed must not conceal production bottlenecks.
+
 
 ## Continuity
 

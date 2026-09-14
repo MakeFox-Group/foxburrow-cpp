@@ -1,6 +1,7 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/qwen25_vl_caption.hpp"
 #include "foxburrow/content_digest.hpp"
+#include "foxburrow/module_bytes.hpp"
 
 #include "foxburrow/image_io.hpp"
 
@@ -88,37 +89,8 @@ Qwen25VLCaptioner::Qwen25VLCaptioner(Qwen25Model llm, Qwen25VLVision vision,
     : llm_(std::move(llm)), vision_(std::move(vision)), tok_(std::move(tok)),
       device_(dev) {}
 
-Qwen25VLCaptioner::ShardSet
-Qwen25VLCaptioner::open_shards(const fs::path& model_dir, const DirectoryContentIdentity* source) {
-    ShardSet out;
-    out.dir = model_dir;
-    out.tok = Qwen3Tokenizer::load(model_dir / "tokenizer.json",
-        source ? std::optional<FileVersion>{source->member_version(model_dir / "tokenizer.json")}
-               : std::nullopt);
-
-    std::vector<fs::path> shard_paths;
-    for (auto& entry : fs::directory_iterator(model_dir)) {
-        const auto& p = entry.path();
-        const auto name = p.filename().string();
-        if (name.rfind("model-", 0) == 0 &&
-            name.find(".safetensors") != std::string::npos)
-            shard_paths.push_back(p);
-    }
-    std::sort(shard_paths.begin(), shard_paths.end());
-    if (shard_paths.empty())
-        throw std::runtime_error("Qwen25VL: no model-*.safetensors in " + model_dir.string());
-    for (const auto& p : shard_paths) {
-        out.shards.push_back(SafetensorsFile::open(p,
-            source ? std::optional<FileVersion>{source->member_version(p)} : std::nullopt));
-        spdlog::info("Qwen25VL: opened shard {} ({} tensors, {} MiB)",
-                     p.filename().string(), out.shards.back()->tensor_count(),
-                     out.shards.back()->file_size() / (1024 * 1024));
-    }
-    return out;
-}
-
 std::unique_ptr<Qwen25VLCaptioner>
-Qwen25VLCaptioner::build_from_shards(ShardSet&& ss, torch::Device device) {
+Qwen25VLCaptioner::build_from_shards(const ShardSet& ss, torch::Device device) {
     Qwen25Config cfg;
     Qwen25VLVisionConfig vcfg;
 
@@ -133,27 +105,66 @@ Qwen25VLCaptioner::build_from_shards(ShardSet&& ss, torch::Device device) {
 
     return std::unique_ptr<Qwen25VLCaptioner>(
         new Qwen25VLCaptioner(std::move(llm), std::move(vision),
-                              std::move(ss.tok), device));
+                              ss.tok, device));
 }
 
-std::unique_ptr<Qwen25VLCaptioner>
-Qwen25VLCaptioner::load(const fs::path& model_dir, torch::Device device) {
-    return build_from_shards(open_shards(model_dir), device);
+std::array<std::int64_t, 2> Qwen25VLCaptioner::image_grid(std::int64_t height, std::int64_t width) {
+    if (height <= 0 || width <= 0) throw std::invalid_argument("Qwen25VL: invalid image geometry");
+    std::int64_t resized_h, resized_w;
+    smart_resize(height, width, patch_size_ * merge_size_, min_pixels_, max_pixels_, resized_h, resized_w);
+    return {resized_h / patch_size_, resized_w / patch_size_};
+}
+
+CaptionSequencePlan Qwen25VLCaptioner::sequence_plan(const Qwen3Tokenizer& tokenizer,
+    std::int64_t image_tokens, const std::string& system_prompt,
+    const std::string& user_prompt, int max_new_tokens) {
+    if (image_tokens <= 0) throw std::invalid_argument("Qwen25VL: empty image token sequence");
+    const Qwen25Config cfg;
+    const auto encoded = tokenizer.encode("<|im_start|>system\n" + system_prompt +
+        "<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>" +
+        user_prompt + "<|im_end|>\n<|im_start|>assistant\n");
+    CaptionSequencePlan plan;
+    plan.qwen = true;
+    plan.image_position = -1;
+    for (const auto token : encoded) {
+        if (token == cfg.image_token_id) {
+            if (plan.image_position >= 0) throw std::runtime_error("Qwen25VL: multiple image placeholders");
+            plan.image_position = static_cast<std::int64_t>(plan.prompt_ids.size());
+            plan.prompt_ids.insert(plan.prompt_ids.end(), static_cast<std::size_t>(image_tokens), token);
+        } else plan.prompt_ids.push_back(token);
+    }
+    if (plan.image_position < 0) throw std::runtime_error("Qwen25VL: image token missing");
+    plan.image_tokens = image_tokens;
+    plan.prefill_tokens = static_cast<std::int64_t>(plan.prompt_ids.size());
+    plan.max_new_tokens = std::max(1, max_new_tokens);
+    plan.kv_tokens = plan.prefill_tokens + plan.max_new_tokens;
+    plan.hidden_size = cfg.hidden_size; plan.vocab_size = cfg.vocab_size;
+    plan.layers = cfg.num_layers; plan.heads = cfg.num_heads;
+    plan.kv_heads = cfg.num_kv_heads; plan.head_dim = cfg.head_dim;
+    const std::size_t per_token = std::size_t{2} * cfg.num_layers * cfg.num_kv_heads * cfg.head_dim * 2;
+    if (plan.kv_tokens < 0 || static_cast<std::uint64_t>(plan.kv_tokens) > SIZE_MAX / per_token)
+        throw std::overflow_error("Qwen25VL: KV storage size overflow");
+    plan.kv_bytes = static_cast<std::size_t>(plan.kv_tokens) * per_token;
+    return plan;
+}
+
+std::size_t Qwen25VLCaptioner::resident_bytes() const {
+    return resident_module_bytes(*llm_, device_) +
+           resident_module_bytes(*vision_, device_);
 }
 
 torch::Tensor
-Qwen25VLCaptioner::preprocess_image_(const std::vector<std::uint8_t>& bytes,
-                                     int64_t& grid_h, int64_t& grid_w) const {
-    auto hwc = decode_image_bytes(bytes, /*prefer_rgba=*/false);   // [H,W,C] u8 CPU
+Qwen25VLCaptioner::prepare_image(const torch::Tensor& image_hwc_u8) {
+    TORCH_CHECK(image_hwc_u8.device().is_cpu(), "Qwen caption image preparation requires CPU storage");
+    auto hwc = image_hwc_u8;
     // 1/2/3/4 channels -> RGB. This handled ONLY C==4, so a greyscale (C==1) or
     // grey+alpha (C==2) upload reached the patch embedder as a non-3-channel
     // buffer that it reads H*W*3 bytes from.
     hwc = foxburrow::to_rgb_hwc(hwc);
     const int64_t H = hwc.size(0), W = hwc.size(1);
 
-    const int factor = patch_size_ * merge_size_;   // 28
-    int64_t rh, rw;
-    smart_resize(H, W, factor, min_pixels_, max_pixels_, rh, rw);
+    const auto grid = image_grid(H, W);
+    const auto rh = grid[0] * patch_size_, rw = grid[1] * patch_size_;
 
     auto resized = lanczos_resize_u8(hwc, (int)rh, (int)rw);       // [rh,rw,3] u8
     auto f = resized.to(at::kFloat).div_(255.0);                  // [rh,rw,3]
@@ -164,8 +175,8 @@ Qwen25VLCaptioner::preprocess_image_(const std::vector<std::uint8_t>& bytes,
     f = (f - mean) / std;                                         // normalize
     auto chw = f.permute({2, 0, 1}).contiguous();                // [3,rh,rw]
 
-    grid_h = rh / patch_size_;
-    grid_w = rw / patch_size_;
+    const auto grid_h = rh / patch_size_;
+    const auto grid_w = rw / patch_size_;
     const int m = merge_size_, p = patch_size_, tp = temporal_patch_;
     // temporal tile → [1, tp, 3, rh, rw]
     auto t2 = chw.unsqueeze(0).repeat({tp, 1, 1, 1}).unsqueeze(0);
@@ -174,58 +185,31 @@ Qwen25VLCaptioner::preprocess_image_(const std::vector<std::uint8_t>& bytes,
     pv = pv.permute({0, 3, 6, 4, 7, 2, 1, 5, 8}).contiguous();
     // rows in merge-block order; cols = [channel, temporal, patch_h, patch_w]
     auto flat = pv.reshape({grid_h * grid_w, 3 * tp * p * p});    // [N,1176]
-    return flat.to(device_, dt_);
+    return flat.to(at::kBFloat16);
 }
 
-std::string Qwen25VLCaptioner::caption(const std::vector<std::uint8_t>& image_bytes,
-                                       const std::string& system_prompt,
-                                       const std::string& user_prompt,
+std::string Qwen25VLCaptioner::caption_prepared(const torch::Tensor& pixel_values,
+                                       const CaptionSequencePlan& sequence,
                                        const JoyCaptionOptions& opts) const {
     torch::NoGradGuard ng;
     c10::cuda::OptionalCUDAGuard g(device_.is_cuda()
                                        ? c10::optional<c10::Device>(device_)
                                        : c10::nullopt);
 
-    // 1. Vision: preprocess → tower → merged embeddings [num_merged, hidden].
-    int64_t grid_h = 0, grid_w = 0;
-    auto pixel_values = preprocess_image_(image_bytes, grid_h, grid_w);
+    TORCH_CHECK(pixel_values.device() == device_ && pixel_values.scalar_type() == dt_,
+                "Qwen caption requires prepared pixels on its selected device");
+    TORCH_CHECK(sequence.qwen, "Qwen caption received another captioner's prepared sequence");
+    const auto grid_h = sequence.vision_grid_h, grid_w = sequence.vision_grid_w;
     auto image_embeds = vision_->forward(pixel_values, /*t=*/1, grid_h, grid_w);
     const int64_t llm_h = grid_h / merge_size_, llm_w = grid_w / merge_size_;
     const int64_t num_img = llm_h * llm_w;                 // == image_embeds.size(0)
 
-    // 2. Build the chat-templated prompt with a SINGLE image_pad placeholder,
-    //    then expand it to num_img copies in the id stream.
-    const std::string img_pad = "<|image_pad|>";
-    std::string prompt;
-    prompt += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
-    prompt += "<|im_start|>user\n<|vision_start|>" + img_pad +
-              "<|vision_end|>" + user_prompt + "<|im_end|>\n";
-    prompt += "<|im_start|>assistant\n";
-
-    auto enc = tok_.encode(prompt);                       // ids with ONE image_pad
-    std::vector<int64_t> ids;
-    ids.reserve(enc.size() + num_img);
-    int64_t img_start = -1;
-    for (int64_t id : enc) {
-        if (id == cfg_.image_token_id) {
-            img_start = (int64_t)ids.size();
-            for (int64_t k = 0; k < num_img; ++k) ids.push_back(cfg_.image_token_id);
-        } else {
-            ids.push_back(id);
-        }
-    }
-    if (img_start < 0)
-        throw std::runtime_error("Qwen25VL: image_pad token not found in prompt");
-    const int64_t T = (int64_t)ids.size();
-    // CLAMPED, not just floored — the same clamp joycaption.cpp applies, under a
-    // comment naming this exact failure: the KV cache AND the generation loop are
-    // sized from this value while admission reserves a FLAT budget, so an
-    // unclamped caller value OOMs the card. The wire value is only floored at all
-    // three parse sites and carried verbatim through JobParams, so a request
-    // asking for 500000 tokens reached alloc_kv_cache on this path.
-    // 4096 covers any real caption.
-    const int max_new = static_cast<int>(std::clamp<int64_t>(opts.max_new_tokens, 1, 4096));
-    const int64_t Tfull = T + max_new;
+    TORCH_CHECK(num_img == sequence.image_tokens, "Qwen caption prepared image geometry changed");
+    const auto& ids = sequence.prompt_ids;
+    const auto img_start = sequence.image_position;
+    const auto T = sequence.prefill_tokens;
+    const auto Tfull = sequence.kv_tokens;
+    const auto max_new = sequence.max_new_tokens;
 
     // 3. get_rope_index → [3, Tfull] positions (text=sequential; image=t/h/w grid).
     auto pos = torch::zeros({3, Tfull}, torch::TensorOptions().dtype(at::kLong));
@@ -250,7 +234,7 @@ std::string Qwen25VLCaptioner::caption(const std::vector<std::uint8_t>& image_by
     auto [cos, sin] = llm_->build_mrope_tables(pos, device_, dt_);
 
     // 4. Embed + splice vision features at the image_pad positions.
-    auto id_tensor = torch::from_blob(ids.data(), {1, T}, at::kLong).clone().to(device_);
+    auto id_tensor = torch::from_blob(const_cast<std::int64_t*>(ids.data()), {1, T}, at::kLong).clone().to(device_);
     auto emb = llm_->embed(id_tensor);                    // [1,T,hidden]
     emb.slice(1, img_start, img_start + num_img)
         .copy_(image_embeds.unsqueeze(0).to(emb.dtype()));

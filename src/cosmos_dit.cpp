@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 // cosmos_dit.cpp — Anima (Cosmos-Predict2-2B MiniTrainDIT + llm_adapter). See cosmos_dit.hpp.
 //
 // Faithful port of comfy/ldm/cosmos/predict2.py + comfy/ldm/anima/model.py.
@@ -115,7 +116,7 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
                           .transpose(1, 2).contiguous();                              // [N,H,Lq,Dh]
             k = k.transpose(1, 2).contiguous();
             v = v.transpose(1, 2).contiguous();
-            auto o = at::scaled_dot_product_attention(q, k, v);                       // [N,H,Lq,Dh]
+            auto o = foxburrow::managed_attention(q, k, v);                       // [N,H,Lq,Dh]
             // Merge heads BEFORE compositing so the shared regional_composite (which the
             // SDXL UNet also uses) can do the mask blend + ADDBASE. Bit-identical: the
             // reduction is over dim 0 across the same N values, so the head layout can't
@@ -136,7 +137,7 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
                               .transpose(1, 2).contiguous();
                 auto vb = v_proj->forward(rs->base_embeds).view({1, Lb, n_heads_, head_dim_})
                               .transpose(1, 2).contiguous();
-                auto ob = at::scaled_dot_product_attention(qb, kb, vb);               // [1,H,Lq,Dh]
+                auto ob = foxburrow::managed_attention(qb, kb, vb);               // [1,H,Lq,Dh]
                 ob_m = ob.transpose(1, 2).contiguous().reshape({1, Lq, inner});       // [1,Lq,inner]
             }
             // Mask composite + ADDBASE blend, shared with the SDXL UNet.
@@ -169,7 +170,7 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
         && (head_dim_ == 64 || head_dim_ == 128)) {
         o = foxburrow::sage_attn_fp8(q, k, v, /*is_causal=*/false);   // [B, H, Lq, Dh]
     } else {
-        o = at::scaled_dot_product_attention(q, k, v);   // [B, H, Lq, Dh]
+        o = foxburrow::managed_attention(q, k, v);   // [B, H, Lq, Dh]
     }
     o = o.transpose(1, 2).reshape({B, Lq, static_cast<int64_t>(n_heads_) * head_dim_});
     return out_proj->forward(o);

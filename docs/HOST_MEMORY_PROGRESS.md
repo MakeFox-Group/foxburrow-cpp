@@ -73,3 +73,51 @@ Second source tranche:
   parameter independently.
 
 No checklist item is marked complete by this source checkpoint.
+
+Third source tranche:
+
+- Caption models now prepare an immutable shard/tokenizer master on a CPU
+  stage. A single pool producer validates every header and reserves the complete
+  exact selected source layout before the first shard allocation. GPU copies
+  share that host storage; directory discovery, hashing and full shard reads
+  were removed from materialisation. Root integration owns CaptionJob's CPU DAG.
+- Caption sequence planning and execution now call the same tokenizer template
+  and image-grid functions. The plan exposes exact prompt/vision geometry and
+  KV storage for the requested token limit. The former silent upper token clamp
+  was removed. This does not establish complete caption activation admission.
+- H3 VDN branch/default-adapter and adaLN curve-grid files are frozen bundle
+  sources, prepared with the denoise source stage. GPU loaders use resident
+  source views. VDN contents and output representation distinguish DiT cache
+  identity; curve-grid contents distinguish the mutable LoRA state. Existing
+  malformed curve-grid files fail explicitly instead of silently dropping them.
+- VDN representation sizing reads retained source headers and accounts for
+  explicit fp32 controls and quantized output scales rather than reopening files.
+
+Remaining host work still includes scoped exact LoRA reconstruction planning,
+other auxiliary family CPU transforms, and oversized source streaming. No build
+or workload validation has run for these changes.
+
+Fourth source tranche:
+
+- CPU SDXL LoRA baking now runs its actual per-row reconstruction over metadata
+  tensors before physical work. A scoped Meta-device allocator records tensor
+  allocation lifetimes; known source aliases remain uncharged. The selected
+  destination slabs and simultaneous worker temporary peak are reserved before
+  fan-out. Physical workers execute the same row function and convert directly
+  into the final owned host slab. Metadata backend coverage and opaque library
+  workspace still require validation in the accumulated workload batch.
+- FP32 accumulators always get private storage, including an already-FP32 clean
+  checkpoint. This prevents in-place updates from modifying immutable clean
+  weights. The obsolete GPU-to-host bulk bake and OOM fallback are removed;
+  the separate resident GPU in-place bake remains.
+- Host bake sanitization scans storage directly, without whole-tensor boolean
+  temporaries. Shared clean slab identities follow only retained source views.
+- Weights::load_into no longer allocates a private host packing slab or keeps
+  a device scatter scratch for every batch. It uses the shared transfer ring
+  directly into final tensors on the stage's tracked stream. Prepared source
+  dtype/strides must match destination storage; per-upload CPU conversion is
+  removed. Auxiliary/family preparation must satisfy that contract.
+
+The trace runs only in the host checkpoint's single preparation producer;
+cache hits and GPU lanes do not trace. Preservation across eviction is still
+being considered separately from this physical preparation batch.

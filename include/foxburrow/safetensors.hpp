@@ -71,6 +71,12 @@ public:
     // this file" would be a multi-GiB read per question. Any materialize() on
     // a header-only object throws.
     static std::shared_ptr<SafetensorsFile> open_header(const std::filesystem::path& path);
+    static std::shared_ptr<SafetensorsFile> open_header_selected(
+        const std::filesystem::path& path, const std::vector<std::string>& prefixes,
+        std::optional<FileVersion> expected_version);
+    [[nodiscard]] std::size_t planned_storage_bytes() const noexcept {
+        return planned_storage_bytes_;
+    }
     ~SafetensorsFile();
 
     SafetensorsFile(const SafetensorsFile&) = delete;
@@ -168,6 +174,7 @@ private:
                                                       const BeforeRead& before_read = {});
     bool header_only_ = false;
 
+    std::size_t planned_storage_bytes_ = 0;
     std::size_t header_bytes_ = 0;
     std::size_t map_size_ = 0;          // whole-file size (header + data), for file_size()
 

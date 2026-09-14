@@ -16,6 +16,8 @@
 
 namespace foxburrow {
 
+struct CaptionSequencePlan;
+
 // Run tagging. Returns the JSON shape served by /tag:
 //   {"model","architecture","device","count","tags":[{"tag","score"}...]}
 nlohmann::json run_tag(const TagParams& params, torch::Device device);
@@ -29,6 +31,7 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
 //   {"model","device","caption","tokens_generated","total_ms"}.
 // `dispatcher` resolves the captioner through load_vlm_pooled().
 nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
-                           Dispatcher& dispatcher);
+                           Dispatcher& dispatcher, const std::shared_ptr<ModelBase>& prepared_vlm,
+                           const torch::Tensor& pixels, const CaptionSequencePlan& sequence);
 
 }  // namespace foxburrow

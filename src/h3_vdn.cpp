@@ -1,4 +1,6 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/h3_vdn.hpp"
+#include "foxburrow/model_source.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/weight_source.hpp"
@@ -191,7 +193,7 @@ torch::Tensor H3VdnBranchImpl::window_softmax_(
     auto out = torch::empty_like(qT);
     auto attn = [&](const torch::Tensor& qq, const torch::Tensor& kk, const torch::Tensor& vv) {
         return sage ? sage_attn_fp8(qq, kk, vv, /*is_causal=*/false)
-                    : at::scaled_dot_product_attention(qq, kk, vv);
+                    : foxburrow::managed_attention(qq, kk, vv);
     };
     auto attn_lse = [&](const torch::Tensor& qq, const torch::Tensor& kk, const torch::Tensor& vv) {
         return sage_attn_fp8_lse(qq, kk, vv, /*is_causal=*/false);   // falls back with LSE too
@@ -500,7 +502,7 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
     if (full_cover) {
         // A window that covers every frame IS the original attention; the
         // linear branch would double count and stays off.
-        auto o = at::scaled_dot_product_attention(q.transpose(0, 1).unsqueeze(0),
+        auto o = foxburrow::managed_attention(q.transpose(0, 1).unsqueeze(0),
                                                   k.transpose(0, 1).unsqueeze(0),
                                                   v.transpose(0, 1).unsqueeze(0));
         softmax_out = o.squeeze(0).transpose(0, 1);
@@ -551,40 +553,45 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
 }
 
 // ---------------------------------------------------------------------------
-std::size_t h3_vdn_resident_bytes(const std::filesystem::path& dir, bool fp8_out,
-                                  c10::ScalarType dtype, const torch::Device& device) {
-    // Shape arithmetic from the two files' headers: the branch file as stored,
-    // less half of every to_out_linear weight when it WILL be quantised to fp8
-    // at load -- the same predicate load_h3_vdn applies (fp8_out knob AND bf16
-    // AND fp8 tensor cores on the target card), or the figure drifts ~1.9 GiB
-    // low on a card that keeps the bf16 copy -- plus the default LoRA.
-    const bool halves = fp8_out && dtype == torch::kBFloat16 && sage_fp8_supported(device);
-    const auto bpath = dir / "linear_branch" / "model.safetensors";
-    const auto apath = dir / "adapters" / "default" / "adapter_model.safetensors";
-    const std::string kOut = "to_out_linear.weight";
-    std::size_t n = 0;
-    if (std::filesystem::exists(bpath)) {
-        auto h = SafetensorsFile::open_header(bpath);
-        n += h->sum_bytes_with_prefix("");
-        if (halves)
-            for (const auto& k : h->keys())
-                if (k.size() >= kOut.size() && k.compare(k.size() - kOut.size(), kOut.size(), kOut) == 0)
-                    n -= h->sum_bytes_with_prefix(k) / 2;
+std::size_t h3_vdn_resident_bytes(const ModelSource& branch, const ModelSource& adapter,
+                                  bool fp8_out, c10::ScalarType dtype,
+                                  const torch::Device& device) {
+    if (!branch || !adapter) throw std::logic_error("h3-vdn: missing prepared source identity");
+    const bool quantize = fp8_out && dtype == torch::kBFloat16 && sage_fp8_supported(device);
+    std::size_t bytes = 0;
+    const auto add = [&](const TensorEntry& entry, std::size_t element_bytes) {
+        std::size_t elements = 1;
+        for (auto dim : entry.shape) {
+            if (dim < 0 || (dim && elements > SIZE_MAX / static_cast<std::size_t>(dim)))
+                throw std::overflow_error("h3-vdn: tensor shape overflow");
+            elements *= static_cast<std::size_t>(dim);
+        }
+        if (element_bytes && elements > (SIZE_MAX - bytes) / element_bytes)
+            throw std::overflow_error("h3-vdn: tensor storage overflow");
+        bytes += elements * element_bytes;
+    };
+    const auto b = branch.header();
+    for (const auto& key : b->keys()) {
+        const auto entry = b->get(key).value();
+        const bool fp32 = key.ends_with("alpha.A_log") || key.ends_with("alpha.dt_bias");
+        const bool fp8 = quantize && key.ends_with("to_out_linear.weight");
+        add(entry, fp32 ? 4 : fp8 ? 1 : c10::elementSize(dtype));
+        if (fp8) bytes += 4; // one retained FP32 scale for each quantized projection
     }
-    if (std::filesystem::exists(apath))
-        n += SafetensorsFile::open_header(apath)->sum_bytes_with_prefix("");
-    return n;
+    const auto a = adapter.header();
+    for (const auto& key : a->keys()) add(a->get(key).value(), c10::elementSize(dtype));
+    return bytes;
 }
 
-int load_h3_vdn(MinimaxH3DiTImpl& dit, const std::filesystem::path& dir,
+int load_h3_vdn(MinimaxH3DiTImpl& dit, const ModelSource& branch, const ModelSource& adapter,
                 torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     const auto& cfg = dit.config();
     const int64_t H = cfg.num_heads, d = cfg.head_dim, C = H * d;
 
     // --- branch weights ------------------------------------------------------
-    const auto bpath = dir / "linear_branch" / "model.safetensors";
-    auto bfile = SafetensorsFile::open(bpath);
+    const auto& bpath = branch.path();
+    auto bfile = branch.read();
     WeightSource bw(*bfile);
     auto want = [&](const std::string& key, std::initializer_list<int64_t> shape,
                     c10::ScalarType dt) {
@@ -624,8 +631,8 @@ int load_h3_vdn(MinimaxH3DiTImpl& dit, const std::filesystem::path& dir,
     }
 
     // --- the default LoRA: part of the architecture, kept across clear_loras
-    const auto apath = dir / "adapters" / "default" / "adapter_model.safetensors";
-    auto afile = SafetensorsFile::open(apath);
+    const auto& apath = adapter.path();
+    auto afile = adapter.read();
     WeightSource aw(*afile);
     dit.vdn_loras_.clear();
     const std::string a_suf = ".lora_A.default.weight", b_suf = ".lora_B.default.weight";

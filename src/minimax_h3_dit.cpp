@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
 #include "foxburrow/fused_norm.hpp"
 
@@ -302,7 +303,7 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
         && (head_dim_ == 64 || head_dim_ == 128)) {
         o = foxburrow::sage_attn_fp8(q, k, v, /*is_causal=*/false);
     } else {
-        o = at::scaled_dot_product_attention(q, k, v);
+        o = foxburrow::managed_attention(q, k, v);
     }
     o = o.squeeze(0).transpose(0, 1).reshape({s, inner});
     return out_proj->forward(o);

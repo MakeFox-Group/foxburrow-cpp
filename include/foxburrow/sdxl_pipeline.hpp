@@ -662,8 +662,7 @@ public:
     // Regional / advanced-cond prompts ignore it exactly as the denoise
     // phase does.
     HiresEncodeResult hires_vae_encode_only(const GeneratedImage& upscaled,
-                                            const GenerateParams& req,
-                                            const EncodedPrompts* pre = nullptr);
+                                            const GenerateParams& req);
 
     // Run JUST the hires noise-add + UNet denoise. Returns x_final on
     // CPU so SdxlVaeDecodeFinalHiresStage on a different GPU can

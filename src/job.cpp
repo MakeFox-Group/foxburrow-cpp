@@ -7,6 +7,9 @@
 #include "foxburrow/config.hpp"     // DefaultsConfig / GpuConfig
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/image_ops.hpp"
+#include "foxburrow/image_io.hpp"
+#include "foxburrow/pipeline.hpp"
+#include "foxburrow/vlm_model.hpp"
 #include "foxburrow/job.hpp"         // legacy TagParams etc.
 #include "foxburrow/stage_decomposer.hpp"    // legacy GenerateParams + GeneratedImage
 #include "foxburrow/png_writer.hpp"
@@ -308,22 +311,51 @@ private:
 
 class VlmStage : public Stage {
 public:
-    // Atomic aux stages own their model for the whole call and protect it with
-    // their own keep-set at the forward (run_caption / bgremove / upscale each
-    // build one from the live residency snapshot). They are single-model and
-    // single-shot, so there is no cross-stage residency to declare here.
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    VlmStage(JobId jid, ModelRef model, std::vector<std::uint8_t> image,
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return {prepared_model()->key()};
+    }
+    VlmStage(JobId jid, ModelRef model,
              std::string system_prompt, std::string user_prompt,
              int max_new_tokens, double temperature, double top_p, std::uint64_t seed)
         : Stage(jid, "caption", SchedulingClass::Caption, std::move(model)),
-          image_(std::move(image)), system_prompt_(std::move(system_prompt)),
+          system_prompt_(std::move(system_prompt)),
           user_prompt_(std::move(user_prompt)), max_new_tokens_(max_new_tokens),
-          temperature_(temperature), top_p_(top_p), seed_(seed) {}
-    std::size_t expected_vram_cost(const Gpu&) const override { return 9ull * 1024 * 1024 * 1024; }
-    void run(Lane& lane, foxburrow::StageBus&) override { Gpu& g = lane.card();
+          temperature_(temperature), top_p_(top_p), seed_(seed) {
+        declare_input(OutputRef{0, 0});
+    }
+    std::shared_ptr<ModelBase> prepared_model() const {
+        const auto storage = retain_host_preparation();
+        if (!storage || storage->owners.size() != 1)
+            throw std::logic_error("caption stage has no prepared host master");
+        return storage->owners.front();
+    }
+    void prepare(Dispatcher& dispatcher, const std::shared_ptr<ModelBase>& model,
+                 std::int64_t height, std::int64_t width) {
+        auto sequence = std::make_shared<const CaptionSequencePlan>(dispatcher.vlm_sequence_plan(
+            model, height, width, system_prompt_, user_prompt_, max_new_tokens_));
+        auto storage = std::make_shared<PreparedHostStorage>();
+        storage->owners.push_back(model);
+        sequence_.store(std::move(sequence), std::memory_order_release);
+        set_host_preparation(std::move(storage));
+    }
+    std::shared_ptr<const CaptionSequencePlan> sequence() const {
+        auto result = sequence_.load(std::memory_order_acquire);
+        if (!result) throw std::logic_error("caption sequence was not prepared");
+        return result;
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override { return sequence()->kv_bytes; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>&) const override {
+        StageResourcePlan plan;
+        const auto prepared = sequence();
+        plan.representation = prepared->qwen ? "qwen25vl-caption" : "joycaption-nf4";
+        plan.retained_components = {prepared_model()->key()};
+        plan.activation_bytes = prepared->kv_bytes;
+        // KV layout is known; native layer/vision/quantized-weight declarations
+        // must also be supplied before this stage can enter GPU execution.
+        return {std::move(plan)};
+    }
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         foxburrow::CaptionParams params;
-        params.input          = image_;
         params.model          = model_ref().label;
         params.system_prompt  = system_prompt_;
         params.user_prompt    = user_prompt_;
@@ -337,7 +369,9 @@ public:
                 "VlmStage::run: no Dispatcher set "
                 "(set_dispatcher_for_generate not called from main)");
         }
-        auto json = foxburrow::run_caption(params, g.device(), *disp);
+        const auto pixels = take_or_cached(bus, 0, g.device());
+        auto json = foxburrow::run_caption(params, g.device(), *disp,
+            prepared_model(), pixels, *sequence());
         auto body = json.dump();
         JobResult r;
         r.content_type = "application/json";
@@ -345,11 +379,38 @@ public:
         set_job_result(std::move(r));
     }
 private:
-    std::vector<std::uint8_t> image_;
+    std::atomic<std::shared_ptr<const CaptionSequencePlan>> sequence_;
     std::string system_prompt_, user_prompt_;
     int max_new_tokens_;
     double temperature_, top_p_;
     std::uint64_t seed_;
+};
+
+class CaptionHostPrepStage final : public Stage {
+public:
+    CaptionHostPrepStage(const std::shared_ptr<VlmStage>& target, std::vector<std::uint8_t> image)
+        : Stage(target->job_id(), "caption_load", SchedulingClass::Caption, target->model_ref()),
+          target_(target), image_(std::move(image)) {
+        declare_output({0, 1});
+    }
+    StageRole role() const override { return StageRole::Prep; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    void run(Lane&, StageBus& bus) override {
+        const auto target = target_.lock();
+        auto* dispatcher = dispatcher_for_generate();
+        if (!target || !dispatcher) throw std::logic_error("caption preparation lost its stage or dispatcher");
+        const auto model = dispatcher->prepare_vlm_host(model_ref().label);
+        const auto image = decode_image_bytes(image_);
+        target->prepare(*dispatcher, model, image.size(0), image.size(1));
+        const auto sequence = target->sequence();
+        auto pixels = sequence->qwen ? Qwen25VLCaptioner::prepare_image(image)
+                                     : JoyCaption::prepare_image(image);
+        bus.publish(id(), 0, std::move(pixels), torch::Device(torch::kCPU));
+    }
+private:
+    std::weak_ptr<VlmStage> target_;
+    std::vector<std::uint8_t> image_;
 };
 
 class BgremoveStage : public Stage {
@@ -420,8 +481,7 @@ CaptionJob::CaptionJob(JobId id, ModelRef vlm,
       temperature_(temperature), top_p_(top_p), seed_(seed) {}
 
 std::size_t CaptionJob::expected_vram_cost(const Gpu& /*g*/) const {
-    // JoyCaption: NF4 ~8 GiB weights + KV cache for max_new_tokens.
-    return 9ull * 1024 * 1024 * 1024;
+    return 0; // GPU admission uses its prepared stage resource alternatives.
 }
 
 std::vector<std::shared_ptr<Stage>> TagJob::decompose(const StageDecomposerCtx&) {
@@ -429,11 +489,10 @@ std::vector<std::shared_ptr<Stage>> TagJob::decompose(const StageDecomposerCtx&)
 }
 
 std::vector<std::shared_ptr<Stage>> CaptionJob::decompose(const StageDecomposerCtx& /*ctx*/) {
-    std::vector<std::shared_ptr<Stage>> stages;
-    stages.push_back(std::make_shared<VlmStage>(
-        id(), vlm_, std::move(image_), std::move(system_prompt_), std::move(user_prompt_),
-        max_new_tokens_, temperature_, top_p_, seed_));
-    return stages;
+    auto caption = std::make_shared<VlmStage>(id(), vlm_, std::move(system_prompt_),
+        std::move(user_prompt_), max_new_tokens_, temperature_, top_p_, seed_);
+    auto preparation = std::make_shared<CaptionHostPrepStage>(caption, std::move(image_));
+    return {std::move(preparation), std::move(caption)};
 }
 
 BgremoveJob::BgremoveJob(JobId id, ModelRef bgrem,

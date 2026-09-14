@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/vae.hpp"
 #include "foxburrow/vae_common.hpp"
 
@@ -59,7 +60,7 @@ torch::Tensor VAEAttnBlockImpl::forward(const torch::Tensor& x) {
         // [B, C, H, W] -> [B, 1, HW, C]  (single head, head_dim=C)
         return t.reshape({B, C, HW}).permute({0, 2, 1}).unsqueeze(1).contiguous();
     };
-    auto out = at::scaled_dot_product_attention(to_heads(qv), to_heads(kv), to_heads(vv));
+    auto out = foxburrow::managed_attention(to_heads(qv), to_heads(kv), to_heads(vv));
     out = out.squeeze(1).permute({0, 2, 1}).reshape({B, C, H, W});   // [B, C, H, W]
     out = proj_out->forward(out);
     return x + out;

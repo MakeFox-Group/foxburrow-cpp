@@ -32,6 +32,7 @@
 #include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/lora_bake.hpp"
+#include "foxburrow/lora.hpp"
 #include "foxburrow/model_loader_gate.hpp"
 #include "foxburrow/sdxl_checkpoint_loader.hpp"
 #include "foxburrow/dtype.hpp"
@@ -849,6 +850,7 @@ int main(int argc, char** argv) {
         // and both paths stay coherent for the whole process lifetime.
         if (const int rc = install_allocator(); rc != 0) return rc;
         foxburrow::install_managed_convolutions();
+        foxburrow::initialize_lora_preparation_planner();
 
         if (!ini.server.enabled) {
             spdlog::error("{}: [server] enabled=false — refusing to start. Set "

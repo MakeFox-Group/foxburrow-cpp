@@ -32,12 +32,11 @@ struct VLMModel {
 
     std::size_t bytes() const noexcept { return vram_bytes; }
 
-    std::string caption(const std::vector<std::uint8_t>& image_bytes,
-                        const std::string& system_prompt,
-                        const std::string& user_prompt,
+    std::string caption_prepared(const torch::Tensor& pixel_values,
+                        const CaptionSequencePlan& sequence,
                         const JoyCaptionOptions& opts) const {
-        if (qwen) return qwen->caption(image_bytes, system_prompt, user_prompt, opts);
-        return jc->caption(image_bytes, system_prompt, user_prompt, opts);
+        if (qwen) return qwen->caption_prepared(pixel_values, sequence, opts);
+        return jc->caption_prepared(pixel_values, sequence, opts);
     }
 };
 

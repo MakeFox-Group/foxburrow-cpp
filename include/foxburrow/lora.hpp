@@ -13,6 +13,9 @@
 
 namespace foxburrow {
 
+// Install before worker startup; metadata traces never allocate tensor payloads.
+void initialize_lora_preparation_planner();
+
 // Apply a single LoRA file in-place to a module's parameters.
 //
 // LoRA convention (kohya / A1111): for each target parameter

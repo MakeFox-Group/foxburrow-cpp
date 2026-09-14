@@ -372,19 +372,14 @@ public:
 
     const std::filesystem::path& vlm_dir() const { return config_.vlm_dir; }
 
-    // Resolve the VLM for (`device`, `model_name`), loading it if this card does
-    // not have it yet. Routes to the JoyCaption or Qwen2.5-VL backend by name.
-    //
-    // vlm_cache()/vlm_key()/make_vlm_loader() are GONE. The VLM is a
-    // Model<VLMModel> master in the [cache-3] forever pool with one DeviceCopy
-    // per card, so the device is no longer part of the key and the registry
-    // Token lives on the copy instead of in a side map.
-    //
-    // The caller is expected to HOLD the returned handle for the whole caption:
-    // it is what keeps the weights alive across a concurrent eviction, and what
-    // the unload hook counts to decide whether the bytes are really free.
-    std::shared_ptr<const VLMModel> load_vlm_pooled(torch::Device device,
-                                                    const std::string& model_name);
+    // Resolve and prepare one shared immutable host master on a CPU stage.
+    std::shared_ptr<ModelBase> prepare_vlm_host(const std::string& model_name);
+    CaptionSequencePlan vlm_sequence_plan(const std::shared_ptr<ModelBase>& prepared,
+        std::int64_t image_height, std::int64_t image_width, const std::string& system_prompt,
+        const std::string& user_prompt, int max_new_tokens) const;
+    // GPU binding consumes the prepared master; no source I/O occurs here.
+    std::shared_ptr<const VLMModel> load_vlm_pooled(
+        torch::Device device, const std::shared_ptr<ModelBase>& prepared);
 
     // vram_registry(int) is GONE. It handed callers a raw GpuLedger* out of
     // the Dispatcher, which is how /vram, /gpus, /taggers, /upscalers,

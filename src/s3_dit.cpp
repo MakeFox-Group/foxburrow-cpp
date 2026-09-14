@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/s3_dit.hpp"
 #include "foxburrow/weight_source.hpp"
 #include "foxburrow/runtime_tuning.hpp"   // block_probe diagnostic gate
@@ -567,7 +568,7 @@ torch::Tensor ZAttentionImpl::forward(const torch::Tensor& x,
         mask_opt = add;
     }
 
-    auto attn = at::scaled_dot_product_attention(
+    auto attn = foxburrow::managed_attention(
         q, k, v, mask_opt, /*dropout_p=*/0.0, /*is_causal=*/false);
 
 

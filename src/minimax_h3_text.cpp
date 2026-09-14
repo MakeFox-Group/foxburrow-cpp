@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_text.hpp"
 #include "foxburrow/weight_transfer.hpp"
 
@@ -99,7 +100,7 @@ torch::Tensor H3VisionBlockImpl::forward(const torch::Tensor& x_in,
     k = apply_split_half_rope(k, cos, sin);
 
     // Full attention over the whole image: one frame, one sequence.
-    auto o = at::scaled_dot_product_attention(q.transpose(0, 1).unsqueeze(0),
+    auto o = foxburrow::managed_attention(q.transpose(0, 1).unsqueeze(0),
                                               k.transpose(0, 1).unsqueeze(0),
                                               v.transpose(0, 1).unsqueeze(0));
     o = o.squeeze(0).transpose(0, 1).reshape({S, hidden_});

@@ -310,6 +310,20 @@ find_library(FOXBURROW_CUDNN_LIBRARY NAMES cudnn libcudnn.so.9
 find_path(FOXBURROW_CUDNN_INCLUDE_DIR cudnn.h
     HINTS /usr/include /usr/local/cuda/include "${_fb_torch_root}/include" REQUIRED)
 
+# Operator resource declarations depend on the installed native allocation
+# layouts. A library upgrade requires reviewing those declarations together.
+file(READ "${_fb_torch_root}/build-hash" FOXBURROW_TORCH_REVISION)
+string(STRIP "${FOXBURROW_TORCH_REVISION}" FOXBURROW_TORCH_REVISION)
+if(NOT FOXBURROW_TORCH_REVISION STREQUAL "cf30153c4c131c8164ee7798e5022d810682e2cb")
+    message(FATAL_ERROR "libtorch allocation-layout revision is not reviewed: ${FOXBURROW_TORCH_REVISION}")
+endif()
+include(FetchContent)
+FetchContent_Declare(cutlass_attention
+    URL https://github.com/NVIDIA/cutlass/archive/da5e086dab31d63815acafdac9a9c5893b1c69e2.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SOURCE_SUBDIR include)
+FetchContent_MakeAvailable(cutlass_attention)
+
 add_library(foxburrow_core STATIC
     src/checksum.cpp
     src/content_digest.cpp
@@ -319,6 +333,8 @@ add_library(foxburrow_core STATIC
     src/sdxl_component_owner.cpp
     src/cost_model.cpp
     src/stage_resource_plan.cpp
+    src/attention_plan.cpp
+    src/attention_kernel_plan.cu
     src/convolution_plan.cpp
     src/sdxl_resource_plan.cpp
     src/demand_tracker.cpp
@@ -359,6 +375,7 @@ add_library(foxburrow_core STATIC
     src/lora_master.cpp
     src/model_registry.cpp
     src/noise_blend.cpp
+    src/reduction_plan.cu
     src/flow_match_sampler.cpp
     src/flux_vae.cpp
     src/pipeline.cpp
@@ -486,6 +503,8 @@ target_include_directories(foxburrow_core PUBLIC include)
 target_include_directories(foxburrow_core PRIVATE ${FDK_AAC_INCLUDE_DIR})
 target_include_directories(foxburrow_core PRIVATE ${FOXBURROW_CUDNN_INCLUDE_DIR})
 target_include_directories(foxburrow_core SYSTEM PRIVATE third_party)
+set_property(SOURCE src/attention_kernel_plan.cu APPEND PROPERTY
+    INCLUDE_DIRECTORIES "${cutlass_attention_SOURCE_DIR}/include")
 target_link_libraries(foxburrow_core PUBLIC
     ${TORCH_LIBRARIES}
     ${FOXBURROW_CUDNN_LIBRARY}

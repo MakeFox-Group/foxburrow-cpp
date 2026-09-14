@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/ltx_dit.hpp"
 
 #include "foxburrow/block_prefetcher.hpp"
@@ -136,7 +137,7 @@ torch::Tensor LtxAttentionImpl::forward(const torch::Tensor& x, const torch::Ten
         && (hd == 64 || hd == 128)) {
         o = foxburrow::sage_attn_fp8(qh, kh, vh, /*is_causal=*/false);
     } else {
-        o = at::scaled_dot_product_attention(qh, kh, vh);          // [B,H,Lq,hd]
+        o = foxburrow::managed_attention(qh, kh, vh);          // [B,H,Lq,hd]
     }
     o = o.transpose(1, 2);                                          // [B,Lq,H,hd]
 
@@ -170,7 +171,7 @@ torch::Tensor LtxAttentionImpl::forward_cross(const torch::Tensor& x,
     auto qh = q.view({B, Lq, heads_, hd}).transpose(1, 2);
     auto kh = k.view({B, Lk, heads_, hd}).transpose(1, 2);
     auto vh = v.view({B, Lk, heads_, hd}).transpose(1, 2);
-    auto o  = at::scaled_dot_product_attention(qh, kh, vh).transpose(1, 2);
+    auto o  = foxburrow::managed_attention(qh, kh, vh).transpose(1, 2);
 
     auto gates = 2.0 * torch::sigmoid(to_gate_logits->forward(x));
     o = o * gates.unsqueeze(-1);

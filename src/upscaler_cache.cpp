@@ -3,6 +3,10 @@
 #include "foxburrow/upscaler_cache.hpp"
 
 #include "foxburrow/content_digest.hpp"
+#include "foxburrow/convolution_plan.hpp"
+#include "foxburrow/cuda_allocator.hpp"
+#include <ATen/Context.h>
+#include <climits>
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_cache.hpp"
 
@@ -72,8 +76,12 @@ public:
         auto w = std::make_shared<Weights>(label_, /*prefix=*/"",
                                            torch::kHalf, /*home_node=*/-1);
         auto stash = [&](auto named) {
-            for (const auto& kv : named)
-                w->insert(kv.key(), kv.value().detach().to(torch::kHalf).contiguous());
+            for (const auto& kv : named) {
+                auto tensor = kv.value().detach().to(torch::kHalf);
+                tensor = tensor.dim() == 4
+                    ? tensor.contiguous(at::MemoryFormat::ChannelsLast) : tensor.contiguous();
+                w->insert(kv.key(), std::move(tensor));
+            }
         };
         stash(net->named_parameters());
         stash(net->named_buffers());
@@ -110,8 +118,6 @@ protected:
         // wants, so each copy_ is a straight H2D.
         auto net = std::make_shared<RRDBNet>(
             arch_.scale, 3, 3, arch_.num_feat, arch_.num_block, arch_.num_grow_ch);
-        (*net)->to(dev);
-        (*net)->to(torch::kHalf);
         (*net)->eval();
         // Weights::load_into, NOT a hand-rolled copy_ loop: it DMAs through
         // PinnedStagingRing::copy_h2d (a copy_ loop bypasses the pinned staging
@@ -120,20 +126,19 @@ protected:
         // instead of silently half-filling it.
         {
             torch::NoGradGuard ng;
-            const auto st = master()->load_into(**net, dev, torch::kHalf);
+            const auto source = master();
+            for (auto& parameter : (*net)->named_parameters()) {
+                const auto* tensor = source->get(parameter.key());
+                TORCH_CHECK(tensor, "upscaler host source missing ", parameter.key());
+                parameter.value().set_data(at::empty_strided(tensor->sizes(), tensor->strides(),
+                    tensor->options().device(dev)));
+            }
+            const auto st = source->load_into(**net, dev, torch::kHalf);
             TORCH_CHECK(st.missing.empty(),
                         "upscaler '", label_, "': host master is missing ",
                         st.missing.size(), " tensor(s), first '",
                         st.missing.front(), "' -- phase A and phase B disagree "
                         "about the module's shape");
-        }
-        if (dev.is_cuda()) {
-            for (auto& kv : (*net)->named_parameters()) {
-                if (kv.value().dim() == 4) {
-                    kv.value().set_data(
-                        kv.value().contiguous(at::MemoryFormat::ChannelsLast));
-                }
-            }
         }
         const std::size_t footprint = resident_module_bytes(**net, dev);
 
@@ -233,38 +238,20 @@ std::filesystem::path UpscalerCache::resolve(const std::string& name) const {
     return {};
 }
 
-UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device device) {
-    // Graceful-fallback resolve runs IN FRONT of the cache get: resolve the
-    // requested name to an installed, loadable (.pth/.pt) file, degrading to the
-    // first installed upscaler if the requested one is missing/unsupported. Only
-    // then does the load/register/publish bookkeeping run (in the template).
+std::shared_ptr<ModelBase> UpscalerCache::prepare(const std::string& requested) {
+    if (fb::ExecutionScope::current())
+        throw std::logic_error("upscaler disk preparation cannot run inside a GPU execution");
     std::string name = requested;
-    auto path = resolve(name);
-    if (path.empty() || (path.extension() != ".pth" && path.extension() != ".pt")) {
-        std::string fb;
-        std::filesystem::path fb_path;
-        for (const auto& cand : available_names()) {
-            auto cp = resolve(cand);
-            if (!cp.empty() && (cp.extension() == ".pth" || cp.extension() == ".pt")) {
-                fb = cand;
-                fb_path = cp;
-                break;
-            }
-        }
-        if (fb.empty()) {
-            std::size_t ndirs;
-            { std::shared_lock lk(meta_mu_); ndirs = dirs_.size(); }
-            throw std::runtime_error("upscaler not found: " + requested +
-                " (checked " + std::to_string(ndirs) + " dir(s)); no "
-                "installed .pth/.pt upscaler to fall back to");
-        }
-        if (fb != requested) {
-            spdlog::warn("UpscalerCache: upscaler '{}' unavailable — falling back "
-                         "to installed '{}'", requested, fb);
-        }
-        name = fb;
-        path = fb_path;
+    if (name.empty()) {
+        const auto names = available_names();
+        if (names.empty()) throw std::runtime_error("no upscalers are installed");
+        const auto preferred = std::find(names.begin(), names.end(), "RealESRGAN_x2plus");
+        name = preferred == names.end() ? names.front() : *preferred;
     }
+    const auto path = resolve(name);
+    if (path.empty()) throw std::runtime_error("upscaler not found: " + name);
+    if (path.extension() != ".pth" && path.extension() != ".pt")
+        throw std::runtime_error("unsupported RRDB source format: " + path.string());
 
     // LIVE pin predicate, not a snapshot: the master outlives this call and is
     // reused across cards and across evict/reload cycles, so it must ask the
@@ -282,11 +269,10 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
     //
     // The device copy is what the registry tracks, and its token is what the
     // callers' keep-sets use, so nothing above this line changes.
-    auto& gpu = Gpus::instance().card(device.index());
     const auto source = file_content_identity(path);
     ContentKey key;
     key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler, name};
-    key.hash = payload_hash_of(source.sha256 + ":" + std::string(to_string(key.ref.subkind)));
+    key.hash = payload_hash_of(source.sha256 + ":rrdbnet:fp16:channels-last");
 
     // §6: "Model<Module>::produce opens, converts, closes." The host master is
     // filled HERE, inside the producer, not lazily on first materialise --
@@ -306,13 +292,32 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
             return m;
         });
 
+    return master;
+}
+
+UpscalerSlot UpscalerCache::get_slot(const std::string& name, torch::Device device) {
+    if (!device.is_cuda()) throw std::invalid_argument("upscaler device copy requires CUDA");
+    std::shared_ptr<ModelBase> master;
+    if (const auto plan = StageResourcePlanScope::current()) {
+        for (const auto& candidate : plan->prepared_models) {
+            if (candidate && candidate->key().ref.subkind == ModelSubkind::Upscaler &&
+                (name.empty() || candidate->key().ref.label == name)) {
+                master = candidate;
+                break;
+            }
+        }
+        if (!master) throw std::logic_error("upscaler GPU stage has no prepared source owner");
+    } else {
+        master = prepare(name);
+    }
+    auto& gpu = Gpus::instance().card(device.index());
     UpscalerSlot out;
     // OWNING copy — on() returns a reference into the master's map and releases
     // its lock at return, so reading through it races an eviction erasing the node.
     const DeviceCopy copy = master->copy_on(gpu);
     out.net            = copy.as<RRDBNet>();
     out.registry_token = copy.token();
-    out.tenant         = component_tenant(name, "rrdbnet");
+    out.tenant         = component_tenant(master->key().ref.label, "rrdbnet");
     return out;
 }
 
@@ -353,6 +358,158 @@ bool UpscalerCache::has(const std::string& name, torch::Device device) const {
 UpscalerCache& global_upscaler_cache() {
     static UpscalerCache inst;
     return inst;
+}
+
+namespace {
+std::size_t rrdb_bytes(std::initializer_list<std::int64_t> dimensions, std::size_t element_size) {
+    std::size_t value = element_size;
+    for (const auto dimension : dimensions) {
+        if (dimension <= 0) throw std::invalid_argument("invalid RRDB storage geometry");
+        value = checked_resource_mul(value, static_cast<std::size_t>(dimension));
+    }
+    return value;
+}
+std::vector<std::int64_t> rrdb_nhwc(std::int64_t channels, std::int64_t h, std::int64_t w) {
+    return {static_cast<std::int64_t>(rrdb_bytes({channels, h, w}, 1)), 1, w * channels, channels};
+}
+}
+
+std::vector<StageResourcePlan> upscaler_resource_plans(
+    const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
+    const std::vector<std::int64_t>& shape, c10::ScalarType caller_dtype,
+    int tile_pad, int max_tile_batch, int tile_override, bool channels_last) {
+    const auto model = std::dynamic_pointer_cast<Model<RRDBNet>>(prepared);
+    const auto weights = model ? model->master() : nullptr;
+    if (!weights) throw std::logic_error("RRDB planning requires its prepared host master");
+    if (shape.size() != 4 || shape[1] != 3 || tile_pad < 0 || max_tile_batch < 1)
+        throw std::invalid_argument("invalid RRDB stage geometry");
+    for (const auto dimension : shape)
+        if (dimension <= 0 || dimension > INT_MAX)
+            throw std::invalid_argument("RRDB dimension outside native geometry range");
+    const auto* first = weights->get("conv_first.weight");
+    const auto* growth = weights->get("body.0.rdb1.conv1.weight");
+    if (!first || !growth || first->dim() != 4 || growth->dim() != 4)
+        throw std::logic_error("RRDB host master is missing architecture tensors");
+    const auto f = first->size(0), g = growth->size(0);
+    const int unshuffle = first->size(1) == 3 ? 1 : first->size(1) == 12 ? 2 : first->size(1) == 48 ? 4 : 0;
+    if (!unshuffle) throw std::invalid_argument("unsupported RRDB input channel geometry");
+    const int scale = 4 / unshuffle;
+    const auto b = shape[0], h = shape[2], w = shape[3];
+    const auto element = c10::elementSize(weights->dtype());
+    const auto caller_element = c10::elementSize(caller_dtype);
+    const auto limit = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
+    std::vector<int> tiles;
+    if (tile_override <= 0) {
+        tiles.push_back(0);
+        for (int tile = static_cast<int>(std::max(h, w) / 2); tile > 0; tile /= 2)
+            tiles.push_back(tile);
+    } else {
+        tiles.push_back(tile_override);
+    }
+    std::vector<StageResourcePlan> alternatives;
+    for (const int tile : tiles) {
+        const bool tiled = tile > 0 && (h > tile || w > tile);
+        const auto th = !tiled || h <= tile + std::int64_t(tile_pad) ? h : std::int64_t(tile);
+        const auto tw = !tiled || w <= tile + std::int64_t(tile_pad) ? w : std::int64_t(tile);
+        const auto ty = (h + th - 1) / th, tx = (w + tw - 1) / tw;
+        const auto tile_count = checked_resource_mul(static_cast<std::size_t>(ty), static_cast<std::size_t>(tx));
+        const auto pmy = tiled ? std::min<std::int64_t>(tile_pad, h - 1) : 0;
+        const auto pmx = tiled ? std::min<std::int64_t>(tile_pad, w - 1) : 0;
+        const auto tile_h = th + 2 * pmy, tile_w = tw + 2 * pmx;
+        for (int tile_batch = static_cast<int>(std::min<std::size_t>(max_tile_batch, tile_count));;
+             tile_batch = std::max(1, tile_batch / 2)) {
+            StageResourcePlan plan;
+            plan.representation = tiled ? "rrdb-fp16-tiled" : "rrdb-fp16-resident";
+            plan.retained_components = {prepared->key()};
+            plan.prepared_models = {prepared};
+            plan.resident_weights_bytes = weights->bytes();
+            plan.initial_h2d_bytes = weights->bytes();
+            plan.tile_width = tiled ? tile : 0;
+            plan.tile_height = tiled ? tile : 0;
+            plan.tile_batch = tile_batch;
+            plan.forward_count = (tile_count + tile_batch - 1) / tile_batch;
+            const auto output = rrdb_bytes({b, 3, h * scale, w * scale}, caller_element);
+            plan.output_bytes = output;
+            const auto padded_input = tiled
+                ? rrdb_bytes({b, 3, ty * th + 2 * pmy, tx * tw + 2 * pmx}, caller_element) : 0;
+            const auto padded_output = tiled
+                ? rrdb_bytes({b, 3, ty * th * scale, tx * tw * scale}, element) : 0;
+            // Each tile batch keeps its caller-dtype stack, compute conversion,
+            // padded unshuffle source and the source itself through the forward.
+            const auto nb = b * tile_batch;
+            const auto ph = ((tile_h + unshuffle - 1) / unshuffle) * unshuffle;
+            const auto pw = ((tile_w + unshuffle - 1) / unshuffle) * unshuffle;
+            const auto ih = ph / unshuffle, iw = pw / unshuffle;
+            std::size_t outside = checked_resource_add(padded_input, padded_output);
+            for (const auto bytes : {
+                    rrdb_bytes({nb, 3, tile_h, tile_w}, caller_element),
+                    rrdb_bytes({nb, 3, tile_h, tile_w}, element),
+                    rrdb_bytes({nb, 3, ph, pw}, element),
+                    rrdb_bytes({nb, 3, ph, pw}, element)})
+                outside = checked_resource_add(outside, bytes);
+            // Dense blocks retain the enclosing network residual, the RRDB
+            // residual, two nested RDB results and four growth outputs. The
+            // largest convolution overlaps concatenated input, normalization
+            // copy and its result. No count depends on checkpoint family lore.
+            const auto residuals = rrdb_bytes({nb, 4 * f + 4 * g, ih, iw}, element);
+            const auto dense_input = rrdb_bytes({nb, f + 4 * g, ih, iw}, element);
+            const auto dense_output = rrdb_bytes({nb, f, ih, iw}, element);
+            const auto dense_peak = checked_resource_add(residuals,
+                checked_resource_add(checked_resource_mul(dense_input, 2), dense_output));
+            // At the largest spatial scale, input, layout normalization and
+            // output feature maps overlap. Pointwise activations are in-place.
+            const auto up_peak = rrdb_bytes({nb, 3 * f, 4 * ih, 4 * iw}, element);
+            const auto network_output = rrdb_bytes({nb, 3, 4 * ih, 4 * iw}, element);
+            const auto crop_output = rrdb_bytes({nb, 3, tile_h * scale, tile_w * scale}, element);
+            plan.activation_bytes = checked_resource_add(outside,
+                checked_resource_add(std::max(dense_peak, up_peak),
+                    checked_resource_add(network_output, crop_output)));
+            // The canvas crop, clamp, finite mask and standard-deviation
+            // reductions overlap the final caller-dtype output. A reduction's
+            // partial storage is bounded by one value per input element.
+            const auto postprocess = checked_resource_add(checked_resource_mul(output, 3),
+                rrdb_bytes({b, 3, h * scale, w * scale}, 3));
+            plan.activation_bytes = std::max(plan.activation_bytes,
+                checked_resource_add(checked_resource_add(padded_input, padded_output), postprocess));
+            std::vector<std::int64_t> batches{nb};
+            const auto remainder = tile_count % tile_batch;
+            if (remainder) batches.push_back(b * static_cast<std::int64_t>(remainder));
+            for (const auto batch : batches) {
+                for (const auto& name : weights->keys()) {
+                    const auto* weight = weights->get(name);
+                    if (!weight || weight->dim() != 4) continue;
+                    std::int64_t ch = ih, cw = iw;
+                    if (name.starts_with("conv_up1.")) { ch *= 2; cw *= 2; }
+                    else if (name.starts_with("conv_up2.") || name.starts_with("conv_hr.") ||
+                             name.starts_with("conv_last.")) { ch *= 4; cw *= 4; }
+                    else if (!name.starts_with("conv_first.") && !name.starts_with("conv_body.") &&
+                             !name.starts_with("body."))
+                        throw std::logic_error("unrecognized RRDB convolution: " + name);
+                    ConvolutionGeometry geometry;
+                    geometry.input_shape = {batch, weight->size(1), ch, cw};
+                    geometry.weight_shape = weight->sizes().vec();
+                    geometry.input_strides = rrdb_nhwc(weight->size(1), ch, cw);
+                    geometry.weight_strides = weight->strides().vec();
+                    geometry.dtype = weights->dtype();
+                    geometry.padding = {weight->size(2) / 2, weight->size(3) / 2};
+                    geometry.deterministic = at::globalContext().deterministicCuDNN();
+                    geometry.allow_tf32 = at::globalContext().allowTF32CuDNN();
+                    const auto selected = prepare_convolution(card.cuda_index(), geometry, limit);
+                    if (std::find(plan.convolution_plans.begin(), plan.convolution_plans.end(), selected) ==
+                        plan.convolution_plans.end())
+                        plan.convolution_plans.push_back(selected);
+                    plan.library_workspace_bytes = std::max(plan.library_workspace_bytes, selected->workspace_bytes());
+                }
+            }
+            // Weights are preformatted NHWC; convolution therefore normalizes
+            // to NHWC regardless of the caller's initial image format.
+            (void)channels_last;
+            plan.complete = true;
+            alternatives.push_back(std::move(plan));
+            if (!tiled || tile_batch == 1) break;
+        }
+    }
+    return alternatives;
 }
 
 }  // namespace foxburrow

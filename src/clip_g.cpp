@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/clip_g.hpp"
 
 #include "foxburrow/state_dict_loader.hpp"
@@ -51,7 +52,7 @@ torch::Tensor CLIPGAttentionImpl::forward(const torch::Tensor& x) {
     auto k = qkv.slice(-1, H,  2*H).contiguous().view({B, T, num_heads_, head_dim_}).transpose(1, 2);
     auto v = qkv.slice(-1, 2*H, 3*H).contiguous().view({B, T, num_heads_, head_dim_}).transpose(1, 2);
 
-    auto out = at::scaled_dot_product_attention(
+    auto out = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/true);
 
     out = out.transpose(1, 2).contiguous().view({B, T, H});

@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 // foxburrow::QwenImageVAE — ComfyUI Wan 2.1 3D-causal VAE, T=1 (image) path.
 // Reference: comfy/ldm/wan/vae.py. See qwenimage_vae.hpp for the overview.
 
@@ -168,7 +169,7 @@ torch::Tensor WanAttentionBlockImpl::forward(const torch::Tensor& x) {
         return t.reshape({BT, C, HW}).permute({0, 2, 1}).unsqueeze(1).contiguous();
     };
     auto q = to_heads(parts[0]), k = to_heads(parts[1]), v = to_heads(parts[2]);
-    auto out = at::scaled_dot_product_attention(q, k, v);   // [BT,1,HW,C], scale 1/sqrt(C)
+    auto out = foxburrow::managed_attention(q, k, v);   // [BT,1,HW,C], scale 1/sqrt(C)
     out = out.squeeze(1).permute({0, 2, 1}).reshape({BT, C, H, W});
     out = proj->forward(out);
     out = out.reshape({B, T, C, H, W}).permute({0, 2, 1, 3, 4});

@@ -1,5 +1,6 @@
 #include "foxburrow/joycaption.hpp"
 #include "foxburrow/content_digest.hpp"
+#include "foxburrow/module_bytes.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 
@@ -30,51 +31,8 @@ JoyCaption::JoyCaption(SigLIP2Vision vision, LlavaProjector proj,
       device_(dev)
 {}
 
-// SERIAL disk-read phase: tokenizer + mmap/parse of every shard. VlmModel's
-// materialise() runs this under the global disk-loader gate, then releases the
-// permit before build_from_shards (the parallel-safe GPU phase).
-JoyCaption::ShardSet JoyCaption::open_shards(
-    const std::filesystem::path& model_dir, const DirectoryContentIdentity* source)
-{
-    namespace fs = std::filesystem;
-
-    ShardSet out;
-    // 1. Tokenizer.
-    out.tok = Llama3Tokenizer::load(model_dir / "tokenizer.json",
-        source ? std::optional<FileVersion>{source->member_version(model_dir / "tokenizer.json")}
-               : std::nullopt);
-
-    // 2. Discover + open safetensors shards.
-    std::vector<fs::path> shard_paths;
-    for (auto& entry : fs::directory_iterator(model_dir)) {
-        const auto& p = entry.path();
-        const auto name = p.filename().string();
-        if (name.rfind("model-", 0) == 0 &&
-            name.find(".safetensors") != std::string::npos)
-        {
-            shard_paths.push_back(p);
-        }
-    }
-    std::sort(shard_paths.begin(), shard_paths.end());
-    if (shard_paths.empty()) {
-        throw std::runtime_error("JoyCaption: no model-*.safetensors in " + model_dir.string());
-    }
-    for (const auto& p : shard_paths) {
-        out.shards.push_back(SafetensorsFile::open(p,
-            source ? std::optional<FileVersion>{source->member_version(p)} : std::nullopt));
-        spdlog::info("JoyCaption: opened shard {} ({} tensors, {} MiB)",
-                     p.filename().string(),
-                     out.shards.back()->tensor_count(),
-                     out.shards.back()->file_size() / (1024 * 1024));
-    }
-    return out;
-}
-
-// Parallel-safe GPU phase: build modules, ->to(device, bf16), load_from, sync.
-// Runs AFTER the disk gate is released so a cold load doesn't hold a global
-// permit through the H2D copies + dtype conversion.
 std::unique_ptr<JoyCaption> JoyCaption::build_from_shards(
-    ShardSet&& ss, torch::Device device)
+    const ShardSet& ss, torch::Device device)
 {
     torch::NoGradGuard ng;
     // WEIGHTS, not Transient (section 0.1). The nested load_from calls carry
@@ -90,16 +48,13 @@ std::unique_ptr<JoyCaption> JoyCaption::build_from_shards(
 
     SigLIP2Config vcfg;
     auto vision = SigLIP2Vision(vcfg);
-    vision->to(device, at::kBFloat16);
     vision->load_from(shards, device);
 
     auto proj = LlavaProjector(vcfg.hidden_size, 4096);
-    proj->to(device, at::kBFloat16);
     proj->load_from(shards, device);
 
     Llama3Config lcfg;
     auto llm = Llama3Model(lcfg);
-    llm->to(device, at::kBFloat16);
     llm->load_from(shards, device);
 
     if (device.is_cuda()) {
@@ -111,18 +66,41 @@ std::unique_ptr<JoyCaption> JoyCaption::build_from_shards(
     spdlog::info("JoyCaption loaded onto {} in {} ms", device.str(), ms);
 
     return std::unique_ptr<JoyCaption>(
-        new JoyCaption(vision, proj, llm, std::move(ss.tok), device));
+        new JoyCaption(vision, proj, llm, ss.tok, device));
 }
 
-std::unique_ptr<JoyCaption> JoyCaption::load(
-    const std::filesystem::path& model_dir,
-    torch::Device device)
-{
-    auto ss = open_shards(model_dir);
-    return build_from_shards(std::move(ss), device);
+CaptionSequencePlan JoyCaption::sequence_plan(const Llama3Tokenizer& tokenizer,
+    const std::string& system_prompt, const std::string& user_prompt, int max_new_tokens) {
+    CaptionSequencePlan plan;
+    const Llama3Config cfg;
+    const SigLIP2Config vision;
+    plan.prompt_ids = tokenizer.apply_joycaption_template(system_prompt, user_prompt);
+    const auto image = std::find(plan.prompt_ids.begin(), plan.prompt_ids.end(), tokenizer.image_token_id());
+    if (image == plan.prompt_ids.end()) throw std::runtime_error("JoyCaption: image token missing");
+    plan.image_position = image - plan.prompt_ids.begin();
+    plan.vision_grid_h = plan.vision_grid_w = vision.image_size / vision.patch_size;
+    plan.image_tokens = plan.vision_grid_h * plan.vision_grid_w;
+    plan.prefill_tokens = static_cast<std::int64_t>(plan.prompt_ids.size()) - 1 + plan.image_tokens;
+    plan.max_new_tokens = std::max(1, max_new_tokens);
+    plan.kv_tokens = plan.prefill_tokens + plan.max_new_tokens + 8;
+    plan.hidden_size = cfg.hidden_size; plan.vocab_size = cfg.vocab_size;
+    plan.layers = cfg.num_layers; plan.heads = cfg.num_heads;
+    plan.kv_heads = cfg.num_kv_heads; plan.head_dim = cfg.head_dim;
+    const std::size_t per_token = std::size_t{2} * cfg.num_layers * cfg.num_kv_heads * cfg.head_dim * 2;
+    if (plan.kv_tokens < 0 || static_cast<std::uint64_t>(plan.kv_tokens) > SIZE_MAX / per_token)
+        throw std::overflow_error("JoyCaption: KV storage size overflow");
+    plan.kv_bytes = static_cast<std::size_t>(plan.kv_tokens) * per_token;
+    return plan;
 }
 
-torch::Tensor JoyCaption::preprocess_image_(const torch::Tensor& hwc_u8) const {
+std::size_t JoyCaption::resident_bytes() const {
+    return resident_module_bytes(*vision_, device_) +
+           resident_module_bytes(*proj_, device_) +
+           resident_module_bytes(*llm_, device_);
+}
+
+torch::Tensor JoyCaption::prepare_image(const torch::Tensor& hwc_u8) {
+    TORCH_CHECK(hwc_u8.device().is_cpu(), "JoyCaption image preparation requires CPU storage");
     TORCH_CHECK(hwc_u8.dim() == 3, "JoyCaption: image must be HWC");
     TORCH_CHECK(hwc_u8.scalar_type() == at::kByte, "JoyCaption: image must be uint8");
     // Normalise to 3 channels. Covered 4 and 1 but fell through on 2
@@ -136,7 +114,7 @@ torch::Tensor JoyCaption::preprocess_image_(const torch::Tensor& hwc_u8) const {
     // To bf16 [-1, 1], BCHW.
     auto f = resized.to(at::kFloat).div_(255.0).sub_(0.5).div_(0.5);
     f = f.permute({2, 0, 1}).contiguous().unsqueeze(0);  // [1, 3, 384, 384]
-    return f.to(device_, at::kBFloat16);
+    return f.to(at::kBFloat16);
 }
 
 torch::Tensor JoyCaption::encode_image_(const torch::Tensor& pixel_values) const {
@@ -195,47 +173,25 @@ static torch::Tensor sample_top_p_dev(const torch::Tensor& logits,
     return sorted_indices.index_select(0, pick).squeeze();
 }
 
-std::string JoyCaption::caption(
-    const std::vector<std::uint8_t>& image_bytes,
-    const std::string& system_prompt,
-    const std::string& user_prompt,
-    const JoyCaptionOptions& opts) const
-{
-    auto img = decode_image_bytes(image_bytes, /*prefer_rgba=*/false);
-    return caption_from_tensor(img, system_prompt, user_prompt, opts);
-}
-
-std::string JoyCaption::caption_from_tensor(
-    const torch::Tensor& image_hwc_u8,
-    const std::string& system_prompt,
-    const std::string& user_prompt,
+std::string JoyCaption::caption_prepared(
+    const torch::Tensor& pixel_values,
+    const CaptionSequencePlan& sequence,
     const JoyCaptionOptions& opts) const
 {
     torch::NoGradGuard ng;
     auto t_total0 = std::chrono::steady_clock::now();
 
-    // ---- Preprocess image ----
-    auto pixel_values = preprocess_image_(image_hwc_u8);
+    TORCH_CHECK(pixel_values.device() == device_ && pixel_values.scalar_type() == at::kBFloat16,
+                "JoyCaption requires prepared pixels on its selected device");
+    TORCH_CHECK(!sequence.qwen, "JoyCaption received another captioner's prepared sequence");
 
     // ---- Vision + projector ----
     auto t_v0 = std::chrono::steady_clock::now();
     auto image_features = encode_image_(pixel_values);   // [1, 729, 4096]
     auto t_v1 = std::chrono::steady_clock::now();
 
-    // ---- Tokenize prompt ----
-    auto prompt_ids = tok_.apply_joycaption_template(system_prompt, user_prompt);
-
-    // Find the image token position (single occurrence of 128077).
-    int64_t image_pos = -1;
-    for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
-        if (prompt_ids[i] == tok_.image_token_id()) {
-            image_pos = static_cast<int64_t>(i);
-            break;
-        }
-    }
-    if (image_pos < 0) {
-        throw std::runtime_error("JoyCaption: image token id 128077 not in prompt");
-    }
+    const auto& prompt_ids = sequence.prompt_ids;
+    const auto image_pos = sequence.image_position;
 
     // ---- Build prefill input embeddings ----
     // Replace the single image token at image_pos with num_image_tokens
@@ -253,13 +209,9 @@ std::string JoyCaption::caption_from_tensor(
     auto prefill_embeds = torch::cat({pre, image_features, post}, /*dim=*/1);
     const int64_t T_prefill = prefill_embeds.size(1);
 
-    // ---- KV cache: size for prefill + max_new_tokens ----
-    // Clamp max_new_tokens: the KV cache AND the generation loop are sized from it, but
-    // admission reserves a flat budget — an unclamped caller value would OOM the card.
-    // 4096 covers any real caption.
-    const int64_t max_new = std::clamp<int64_t>(opts.max_new_tokens, 1, 4096);
-    const int64_t max_seq = T_prefill + max_new + 8;
-    auto caches = llm_->alloc_kv_cache(/*batch=*/1, max_seq, device_);
+    TORCH_CHECK(T_prefill == sequence.prefill_tokens, "JoyCaption: prepared prompt geometry changed");
+    const int64_t max_new = sequence.max_new_tokens;
+    auto caches = llm_->alloc_kv_cache(/*batch=*/1, sequence.kv_tokens, device_);
 
     // ---- Prefill ----
     auto t_p0 = std::chrono::steady_clock::now();

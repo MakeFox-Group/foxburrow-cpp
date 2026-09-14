@@ -100,7 +100,9 @@ double transfer_ms(int source_gpu, int target_gpu,
     // (through the shared switch, or up to the CPU and back down), so the bottleneck is
     // the slower of the two topology paths.
     if (source_gpu >= 0) {
-        const double bw = std::min(card_pcie_gbps(source_gpu), card_pcie_gbps(target_gpu));
+        const double bw = target_gpu >= 0
+            ? std::min(card_pcie_gbps(source_gpu), card_pcie_gbps(target_gpu))
+            : card_pcie_gbps(source_gpu);
         return kPerTransferFixedMs + gb * 1000.0 / bw;
     }
     // Source is host memory. Use the target card's real topology bandwidth.
@@ -411,10 +413,14 @@ PlacementDecision Scheduler::place(const Stage& stage,
     };
     s.output_pixels = stage.footprint_pixels();
     s.output_edge = stage.footprint_edge();
-    for (const auto& tensor : inputs) {
+    for (std::size_t index = 0; index < inputs.size(); ++index) {
+        const auto& tensor = inputs[index];
         if (!tensor.defined()) continue;
         s.inputs.push_back({tensor.is_cuda() ? tensor.device().index() : -1,
-                            static_cast<std::size_t>(tensor.nbytes())});
+            static_cast<std::size_t>(tensor.nbytes()), [&stage, index](const Gpu& card) {
+                const auto destination = stage.input_device(card, index);
+                return destination.is_cuda() ? destination.index() : -1;
+            }});
     }
     return score_and_pick(s);
 }
@@ -685,7 +691,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         const double pcie = selected_plan.transfer_cost_ms;
         double input_xfer = 0.0;
         for (const auto& in : sch.inputs) {
-            input_xfer += transfer_ms(in.source_gpu, g.cuda_index(),
+            input_xfer += transfer_ms(in.source_gpu,
+                                      in.destination_for ? in.destination_for(g) : g.cuda_index(),
                                       in.bytes_pcie, g,
                                       sch.model_ref.label);
         }

@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 // SageAttention2++ wrapper — see include/foxburrow/sage_attention.hpp.
 //
 // Ports thu-ml/SageAttention's sageattn_qk_int8_pv_fp8_cuda (sm89/sm120 path) to a
@@ -74,18 +75,16 @@ sage_attn_impl(const torch::Tensor& q_in, const torch::Tensor& k_in,
                          "(needs sm_89+) — using bf16/fp16 SDPA instead", idx);
         }
         if (!want_lse)
-            return {at::scaled_dot_product_attention(
+            return {foxburrow::managed_attention(
                         q_in, k_in, v_in, /*attn_mask=*/{}, /*dropout_p=*/0.0, is_causal,
                         // honour the caller's scale on the fallback too (the LSE
                         // branch below already did; this one silently dropped it)
                         sm_scale_in > 0.0 ? std::optional<double>(sm_scale_in) : std::nullopt),
                     torch::Tensor{}};
         // The flash kernel exposes its logsumexp (natural log, [B,H,L] fp32).
-        auto r = at::_scaled_dot_product_flash_attention(
-            q_in.contiguous(), k_in.contiguous(), v_in.contiguous(),
-            /*dropout_p=*/0.0, is_causal, /*return_debug_mask=*/false,
+        return foxburrow::managed_flash_attention_lse(
+            q_in, k_in, v_in, is_causal,
             sm_scale_in > 0.0 ? std::optional<double>(sm_scale_in) : std::nullopt);
-        return {std::get<0>(r), std::get<1>(r).to(torch::kFloat32)};
     }
 
     // The kernels require the calling thread's current CUDA device to be the tensors'

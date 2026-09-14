@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_vae.hpp"
 #include "foxburrow/int8_convrot.hpp"
 
@@ -141,7 +142,7 @@ torch::Tensor H3VaeAttentionImpl::forward(const torch::Tensor& x,
         k = apply(k);
     }
 
-    auto o = at::scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2),
+    auto o = foxburrow::managed_attention(q.transpose(1, 2), k.transpose(1, 2),
                                               v.transpose(1, 2));
     o = o.transpose(1, 2).reshape({b, s, heads_ * dim_head_});
     // The reference nan_to_num_s here: the zero sink row can produce NaN under

@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 // Flux2VAE — Black Forest Labs FLUX.2 autoencoder, diffusers-format weights.
 //
 // The file we load (Comfy-Org/flux2-klein-9b/split_files/vae/flux2-vae.safetensors)
@@ -103,7 +104,7 @@ torch::Tensor Flux2VAEAttentionImpl::forward(const torch::Tensor& x) {
     auto qh = q.unsqueeze(1);
     auto kh = k.unsqueeze(1);
     auto vh = v.unsqueeze(1);
-    auto attn = at::scaled_dot_product_attention(
+    auto attn = foxburrow::managed_attention(
         qh, kh, vh, /*attn_mask=*/std::nullopt,
         /*dropout_p=*/0.0, /*is_causal=*/false);
     // [B, 1, H*W, C] → [B, H*W, C]

@@ -59,6 +59,14 @@ complete leaf resource declarations remain active implementation work. The
 checklist now separates completed source milestones from the still-open build,
 workload and release gates. Local execution remains stopped and unvalidated.
 
+Operator preparation details are now in OPERATOR_MEMORY_PROGRESS.md. Native
+convolution and NVFP4 execution consume prepared algorithms; generic attention
+calls consume declared native backend geometry. Caption source/image/token
+preparation is split into a CPU stage with a prepared-pixel bus output. The
+LoRA metadata allocator initializer is wired before worker startup. Exact full
+family and auxiliary liveness declarations remain in progress; these changes
+are another unbuilt source checkpoint, not permission to resume production.
+
 ## Stage-dispatch replacement in progress
 
 The current source removes whole-DAG home-card acceptance, whole-job exclusive

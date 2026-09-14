@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/qwen25_vl.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
@@ -108,11 +109,11 @@ torch::Tensor Qwen25AttentionImpl::forward(const torch::Tensor& x,
     const bool gqa = (cfg_.num_heads != cfg_.num_kv_heads);
     torch::Tensor out;
     if (attn_mask.defined())
-        out = at::scaled_dot_product_attention(q, fk, fv, attn_mask, 0.0, false, c10::nullopt, gqa);
+        out = foxburrow::managed_attention(q, fk, fv, attn_mask, 0.0, false, c10::nullopt, gqa);
     else if (T > 1 && (!cache || cache->seen == T))
-        out = at::scaled_dot_product_attention(q, fk, fv, {}, 0.0, true, c10::nullopt, gqa);
+        out = foxburrow::managed_attention(q, fk, fv, {}, 0.0, true, c10::nullopt, gqa);
     else
-        out = at::scaled_dot_product_attention(q, fk, fv, {}, 0.0, false, c10::nullopt, gqa);
+        out = foxburrow::managed_attention(q, fk, fv, {}, 0.0, false, c10::nullopt, gqa);
 
     out = out.transpose(1, 2).contiguous().view({B, T, cfg_.num_heads * cfg_.head_dim});
     return o_proj->forward(out);

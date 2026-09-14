@@ -369,15 +369,6 @@ ComponentStore<QwenImageVAE>& anima_vae_cache() {
 // coexisting clean DiT is the natural victim and gets reclaimed here.
 constexpr std::size_t kStageChurnFloorBytes = 1024ull * 1024 * 1024;   // 1 GiB
 
-// VAE-ENCODE OOM fix (hires_encode / init_latent / enhance). kMaxEncodeTileLatent caps the encode
-// tile at 64 latent (512 px) ⇒ a single ~256 MiB peak conv activation, well under max_split_size_mb:
-// 512. The encode ALWAYS tiles (never whole-frame), so the allocator never needs a ≥1.5 GiB
-// CONTIGUOUS run — the fragmentation fault (inactive-split, emptyCache-frees-0) cannot occur; the
-// small tile is served from the fragmented reserved-but-free pool or a small driver hole. The OOM
-// was a fragmentation problem, not capacity (models are ~5 GiB on a 12 GiB card), so bounding the
-// alloc — NOT evicting a model — is the fix.
-constexpr int kMaxEncodeTileLatent = 64;    // 512 px tile → ~256 MiB peak
-
 // Per-stage check-and-evict. Reserves the stage's activation working set PLUS a
 // churn-avoidance floor, evicting LRU non-active entries only as far as needed to
 // reach that target (never over-evicting past it). If the activation itself can't
@@ -1745,47 +1736,12 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     SharedModuleGuard vae_lk(impl_->vae_mu, impl_->device,
                              SharedModuleGuard::Mode::Shared);
     record_module_stream(*vae, impl_->device);
-    const int Himg = static_cast<int>(img_pm1.size(2));
-    const int Wimg = static_cast<int>(img_pm1.size(3));
-    // Smart tile selection (SDXL's cost-scored selector, now shared): pick the fastest tile that
-    // fits free_vram (DRIVER truth), NEVER whole-frame, capped at kMaxEncodeTileLatent — so the
-    // peak stays small and the fragmented reserved-but-free pool serves it without a big contiguous
-    // alloc. Anima's DiT/Qwen are HOT (is_hot_component), so the selector never evicts them; it
-    // shrinks the tile instead. The DiT stays resident for the following dit_sample.
-    int tile = kMaxEncodeTileLatent, enc_tile_batch = 1;
-    if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_residency()) {
-        // No pool reclaim needed before reading free space. That call existed
-        // because the reserved-but-free caching pool bloated, so the poll had
-        // to be preceded by handing segments back or it over-credited. The
-        // arena's figure needs no such preparation to be true.
-        // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
-        // master across checkpoints, so its ledger label is frozen at the FIRST
-        // requester and keep_set() resolves EMPTY for every later one.
-        const std::unordered_set<TenantId> active_sel = stage_keep_with({impl_->vae_token});
-        // The STAGE declares what it keeps; this used to be rebuilt here from
-        // impl_->*_token, one of six per-family re-inventions of one idea.
-        // Largest contiguous, same as the decode side -- a tile is one buffer.
-        auto choice = pick_vae_tile_encode(card, card.arena_max_contiguous(), Himg, Wimg,
-                                           /*requested_tile_batch=*/1, active_sel,
-                                           kMaxEncodeTileLatent, /*allow_whole_frame=*/false);
-        tile = choice.tile_size;
-        enc_tile_batch = choice.tile_batch;
-    }
-    TenancyPins stage_hold;   // VAE pin must outlive this block (tiled encode below)
-    {   // reserve the per-TILE encode activation + the latent blend accumulator only.
-        // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
-        // master across checkpoints, so its ledger label is frozen at the FIRST
-        // requester and keep_set() resolves EMPTY for every later one.
-        const std::unordered_set<TenantId> active = stage_keep_with({impl_->vae_token});
-        // The STAGE declares what it keeps; this used to be rebuilt here from
-        // impl_->*_token, one of six per-family re-inventions of one idea.
-        const double full_px = static_cast<double>(Himg) * static_cast<double>(Wimg);
-        const double tile_px = (tile <= 0) ? full_px
-            : static_cast<double>(tile) * 8.0 * static_cast<double>(tile) * 8.0;
-        stage_hold = reserve_stage_run(impl_->device, "anima", stage,
-                          static_cast<std::size_t>(1024.0 * tile_px + 4.0 * full_px),
-                          active, kStageChurnFloorBytes);
-    }
+    const auto selected = selected_vae_tiles();
+    const int tile = selected.tile_size;
+    const int enc_tile_batch = selected.tile_batch;
+    const auto plan = StageResourcePlanScope::current();
+    auto stage_hold = reserve_stage_run(impl_->device, "anima", stage,
+        plan->workspace_bytes(), stage_keep_with({impl_->vae_token}), 0);
     auto opt  = torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device);
     auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
     auto std  = torch::tensor(kLatStd,  opt).reshape({1, 16, 1, 1});
@@ -1810,56 +1766,12 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     record_module_stream(*vae, impl_->device);
     const int Hlat = static_cast<int>(x_final.size(2));
     const int Wlat = static_cast<int>(x_final.size(3));
-    // Smart tile selection (shared SDXL selector): fastest tile that fits free_vram (DRIVER truth).
-    // Whole-frame is allowed for decode (it's not the OOM path and is faster when it genuinely fits
-    // driver-free), capped at 96 latent. Anima DiT/Qwen are HOT so the selector never evicts them —
-    // it shrinks the tile under pressure. 0 ⇒ whole-frame.
-    int tile = 0, dec_tile_batch = 1;
-    if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_residency()) {
-        // No pool reclaim needed before reading free space. That call existed
-        // because the reserved-but-free caching pool bloated, so the poll had
-        // to be preceded by handing segments back or it over-credited. The
-        // arena's figure needs no such preparation to be true.
-        // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
-        // master across checkpoints, so its ledger label is frozen at the FIRST
-        // requester and keep_set() resolves EMPTY for every later one.
-        const std::unordered_set<TenantId> active_sel = stage_keep_with({impl_->vae_token});
-        // The STAGE declares what it keeps; this used to be rebuilt here from
-        // impl_->*_token, one of six per-family re-inventions of one idea.
-        // Pass Anima's OWN per-tile-pixel cost. The selector defaulted to the
-        // SDXL figure (1100 B/px) while the reservation twelve lines below
-        // charges 2048 for the same tile — so it sized against a budget ~1.9x
-        // looser than admission would enforce and could choose a tile the
-        // reservation then refused. One constant now feeds both.
-        // LARGEST CONTIGUOUS, not free bytes -- a tile is ONE buffer, and free
-        // bytes are a sum over a scattered free list. See the note at the SDXL
-        // caller: sizing against the sum picked tiles the arena could not serve.
-        auto choice = pick_vae_tile_decode(card, card.arena_max_contiguous(), Hlat * 8, Wlat * 8,
-                                           /*requested_tile_batch=*/1, active_sel,
-                                           /*max_tile_latent=*/96, /*allow_whole_frame=*/true,
-                                           vram_coeff::kAnimaVaeDecodeTilePxBpp);
-        tile = choice.tile_size;
-        dec_tile_batch = choice.tile_batch;
-    }
-    TenancyPins stage_hold;   // VAE pin must outlive this block (tiled decode below)
-    {   // Reserve the per-TILE decode activation + the full-frame fp32 blend accumulator ONLY —
-        // not the whole-frame decode, so a 2048² decode admits on a card a full-frame decode wouldn't.
-        // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
-        // master across checkpoints, so its ledger label is frozen at the FIRST
-        // requester and keep_set() resolves EMPTY for every later one.
-        const std::unordered_set<TenantId> active = stage_keep_with({impl_->vae_token});
-        // The STAGE declares what it keeps; this used to be rebuilt here from
-        // impl_->*_token, one of six per-family re-inventions of one idea.
-        const double full_px = static_cast<double>(Hlat) * 8.0 * static_cast<double>(Wlat) * 8.0;
-        const double tile_px = (tile <= 0) ? full_px
-            : static_cast<double>(tile) * 8.0 * static_cast<double>(tile) * 8.0;
-        stage_hold = reserve_stage_run(
-                          impl_->device, "anima", "vae_decode",
-                          static_cast<std::size_t>(
-                              vram_coeff::kAnimaVaeDecodeTilePxBpp * tile_px
-                              + 16.0 * full_px),
-                          active, kStageChurnFloorBytes);
-    }
+    const auto selected = selected_vae_tiles();
+    const int tile = selected.tile_size;
+    const int dec_tile_batch = selected.tile_batch;
+    const auto plan = StageResourcePlanScope::current();
+    auto stage_hold = reserve_stage_run(impl_->device, "anima", "vae_decode",
+        plan->workspace_bytes(), stage_keep_with({impl_->vae_token}), 0);
     auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device);
     auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
     auto std  = torch::tensor(kLatStd, opt).reshape({1, 16, 1, 1});

@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/hydra35.hpp"
 
 #include "foxburrow/state_dict_loader.hpp"
@@ -80,7 +81,7 @@ torch::Tensor Hydra35MidBlockImpl::forward(const torch::Tensor& x,
     torch::Tensor mask_opt;
     if (attn_mask.defined()) mask_opt = attn_mask;
 
-    auto a = at::scaled_dot_product_attention(
+    auto a = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/mask_opt, /*dropout_p=*/0.0, /*is_causal=*/false);
     a = a.transpose(1, 2).contiguous().view({B, C, attn_dim});
 
@@ -130,7 +131,7 @@ torch::Tensor Hydra35PoolImpl::forward(const torch::Tensor& x,
     torch::Tensor mask_opt;
     if (attn_mask.defined()) mask_opt = attn_mask;
 
-    auto a = at::scaled_dot_product_attention(
+    auto a = foxburrow::managed_attention(
         q_b, k, v, /*attn_mask=*/mask_opt, /*dropout_p=*/0.0, /*is_causal=*/false);
     auto h = a.transpose(1, 2).contiguous()
               .view({B, cfg_.n_classes, cfg_.attn_dim});

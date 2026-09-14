@@ -39,30 +39,37 @@ struct JoyCaptionOptions {
     std::int64_t seed = -1;
 };
 
+struct CaptionSequencePlan {
+    std::vector<std::int64_t> prompt_ids;
+    std::int64_t image_position = 0;
+    std::int64_t image_tokens = 0;
+    std::int64_t prefill_tokens = 0;
+    std::int64_t kv_tokens = 0;
+    std::int64_t max_new_tokens = 0;
+    std::int64_t hidden_size = 0, vocab_size = 0;
+    std::int64_t vision_grid_h = 0, vision_grid_w = 0;
+    bool qwen = false;
+    int layers = 0, heads = 0, kv_heads = 0, head_dim = 0;
+    std::size_t kv_bytes = 0;
+};
+
 class JoyCaption {
 public:
-    // Load all components onto `device`. Discovers the model shards under
-    // `model_dir/model-*.safetensors`. Requires:
-    //   - model_dir/tokenizer.json
-    //   - model_dir/config.json (just for sanity / version checks)
-    //   - model_dir/model-*-of-*.safetensors
-    static std::unique_ptr<JoyCaption> load(
-        const std::filesystem::path& model_dir,
-        torch::Device device);
-
-    // Split-phase load for the disk-loader gate (VlmModel::materialise).
-    // `open_shards` performs the SERIAL disk-read phase: tokenizer + the
-    // mmap/parse of every model-*.safetensors shard. The cache loader releases
-    // the gate after this and calls `build_from_shards` (the parallel-safe
-    // GPU phase: ->to(device,bf16)/load_from/stream-sync).
+    // CPU preparation owns immutable shards and tokenizer across GPU copies.
     struct ShardSet {
         std::vector<std::shared_ptr<SafetensorsFile>> shards;
         Llama3Tokenizer                               tok;
     };
-    static ShardSet open_shards(const std::filesystem::path& model_dir,
-                               const DirectoryContentIdentity* source = nullptr);
     static std::unique_ptr<JoyCaption> build_from_shards(
-        ShardSet&& shards, torch::Device device);
+        const ShardSet& shards, torch::Device device);
+
+    static CaptionSequencePlan sequence_plan(const Llama3Tokenizer& tokenizer,
+        const std::string& system_prompt, const std::string& user_prompt, int max_new_tokens);
+    [[nodiscard]] std::size_t resident_bytes() const;
+
+    static torch::Tensor prepare_image(const torch::Tensor& image_hwc_u8);
+    std::string caption_prepared(const torch::Tensor& pixel_values,
+        const CaptionSequencePlan& sequence, const JoyCaptionOptions& opts) const;
 
     // Caption one image. The image arrives as raw bytes (PNG/JPEG/WebP).
     // The pipeline:
@@ -81,27 +88,12 @@ public:
     // to the call, so a single cached instance serves concurrent captions on
     // different threads without locking. The sampler's RNG is a per-call
     // generator seeded from opts.seed — no global default-generator mutation.
-    std::string caption(
-        const std::vector<std::uint8_t>& image_bytes,
-        const std::string& system_prompt,
-        const std::string& user_prompt,
-        const JoyCaptionOptions& opts = {}) const;
-
-    // Lower-level: caption from an already-decoded HWC uint8 image.
-    std::string caption_from_tensor(
-        const torch::Tensor& image_hwc_u8,
-        const std::string& system_prompt,
-        const std::string& user_prompt,
-        const JoyCaptionOptions& opts = {}) const;
 
     torch::Device device() const { return device_; }
 
 private:
     JoyCaption(SigLIP2Vision vision, LlavaProjector proj, Llama3Model llm,
                Llama3Tokenizer tok, torch::Device dev);
-
-    // Build the bf16 [1, 3, 384, 384] tensor on device from a HWC uint8 image.
-    torch::Tensor preprocess_image_(const torch::Tensor& hwc_u8) const;
 
     // Run the vision tower + projector on an already-preprocessed image
     // batch. Returns [B, 729, 4096] bf16 on device.

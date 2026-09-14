@@ -9,6 +9,7 @@
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/stage_bus.hpp"   // lora_read_gate_active / add_lora_read_us (bake read timing)
 
+#include <c10/core/Allocator.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -19,6 +20,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -32,6 +34,67 @@
 namespace foxburrow {
 
 namespace {
+
+struct MetaPreparationTrace {
+    std::size_t live = 0, peak = 0;
+};
+thread_local std::shared_ptr<MetaPreparationTrace> active_meta_trace;
+
+class PreparationMetaAllocator final : public c10::Allocator {
+    struct Allocation {
+        std::shared_ptr<MetaPreparationTrace> trace;
+        std::size_t bytes;
+        Allocation(std::shared_ptr<MetaPreparationTrace> owner, std::size_t n) : trace(std::move(owner)), bytes(n) {}
+        ~Allocation() { trace->live -= bytes; }
+    };
+public:
+    c10::Allocator* fallback = nullptr;
+    c10::DataPtr allocate(std::size_t bytes) override {
+        if (!active_meta_trace) return fallback->allocate(bytes);
+        auto& trace = *active_meta_trace;
+        if (bytes > SIZE_MAX - trace.live) throw std::overflow_error("LoRA preparation peak overflow");
+        auto allocation = std::make_unique<Allocation>(active_meta_trace, bytes);
+        trace.live += bytes;
+        trace.peak = std::max(trace.peak, trace.live);
+        return {nullptr, allocation.release(), [](void* p) { delete static_cast<Allocation*>(p); },
+                c10::Device(c10::DeviceType::Meta)};
+    }
+    void copy_data(void* destination, const void* source, std::size_t bytes) const override {
+        fallback->copy_data(destination, source, bytes);
+    }
+};
+PreparationMetaAllocator preparation_meta_allocator;
+bool preparation_meta_allocator_installed = false;
+
+struct MetaTraceScope {
+    std::shared_ptr<MetaPreparationTrace> previous = active_meta_trace;
+    std::shared_ptr<MetaPreparationTrace> trace = std::make_shared<MetaPreparationTrace>();
+    MetaTraceScope() {
+        if (!preparation_meta_allocator_installed)
+            throw std::logic_error("LoRA preparation planner was not initialized before workers");
+        active_meta_trace = trace;
+    }
+    ~MetaTraceScope() { active_meta_trace = previous; }
+};
+
+// Existing CPU tensors with the requested representation consume no additional
+// storage. Their metadata stand-ins must preserve that aliasing credit.
+torch::Tensor lora_factor(const WeightSource& source, const std::string& key,
+                          torch::Device device, c10::ScalarType dtype) {
+    auto value = source.materialize(key);
+    if (device.type() == c10::DeviceType::Meta && value.device().is_cpu() && value.scalar_type() == dtype) {
+        auto previous = std::move(active_meta_trace);
+        try {
+            auto result = torch::empty_strided(value.sizes(), value.strides(), value.options().device(device));
+            active_meta_trace = std::move(previous);
+            return result;
+        } catch (...) {
+            active_meta_trace = std::move(previous);
+            throw;
+        }
+    }
+    return value.to(device, dtype);
+}
 
 bool suffix_eq(const std::string& s, const std::string& suffix) {
     if (suffix.size() > s.size()) return false;
@@ -345,7 +408,7 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
     const auto run_dtype = target.scalar_type();
     const bool is2d = target.dim() == 2;
     auto mat = [&](const std::string& k) {
-        return lora.materialize(k).to(dev, torch::kFloat32);
+        return lora_factor(lora, k, dev, torch::kFloat32);
     };
     // Scalar reads (alpha, on_input, …) must NOT round-trip through `mat`:
     // mat() pushes the (CPU-resident) tensor to the device, and the callers
@@ -353,7 +416,7 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
     // apply. Read the scalar straight off the materialized CPU tensor in fp32.
     // Byte-identical: same source bytes, same fp32 cast, no device hop.
     auto host_scalar = [&](const std::string& k) -> float {
-        return lora.materialize(k).to(torch::kFloat32).item<float>();
+        return lora.materialize(k).item<float>();
     };
 
     // Forge weight_decompose (DoRA). `add` = α·Δ reshaped to W. Output axis uses
@@ -574,9 +637,10 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
                 if (has(stem + ".alpha")) {
                     float a = host_scalar(stem + ".alpha");
                     float constraint = a * static_cast<float>(out_dim);
-                    float nrm = Q.norm().item<float>();
-                    if (constraint != 0.0f)
-                        Q = Q * ((std::min(nrm, constraint) + 1e-8f) / (nrm + 1e-8f));
+                    if (constraint != 0.0f) {
+                        auto norm = Q.norm();
+                        Q = Q * ((norm.clamp_max(constraint) + 1e-8f) / (norm + 1e-8f));
+                    }
                 }
                 auto I = torch::eye(m, Q.options());
                 R = at::matmul(I + Q, at::linalg_inv(I - Q));
@@ -690,6 +754,15 @@ int build_module_cands(const std::string& prefix, const std::string& mod_name,
 }
 
 }  // namespace
+
+void initialize_lora_preparation_planner() {
+    if (preparation_meta_allocator_installed) return;
+    preparation_meta_allocator.fallback = c10::GetAllocator(c10::DeviceType::Meta);
+    if (!preparation_meta_allocator.fallback) throw std::logic_error("Meta allocator unavailable");
+    c10::SetAllocator(c10::DeviceType::Meta, &preparation_meta_allocator, 255);
+    preparation_meta_allocator_installed = true;
+}
+
 
 int apply_lora(torch::nn::Module& module, const WeightSource& lora,
                const std::string& prefix, float scale,
@@ -1073,15 +1146,15 @@ static bool try_plain_addmm(torch::Tensor& running, const WeightSource& lora,
     if (up_k.empty()) return false;
     ensure();   // a plain LoRA lands on this module → upcast running to f32 NOW (lazy: untouched skip it)
     auto _rd0 = std::chrono::steady_clock::now();
-    auto up   = lora.materialize(up_k).to(running.device(), running.scalar_type());
-    auto down = lora.materialize(down_k).to(running.device(), running.scalar_type());
+    auto up   = lora_factor(lora, up_k, running.device(), running.scalar_type());
+    auto down = lora_factor(lora, down_k, running.device(), running.scalar_type());
     g_tl_bake.read_ns += ns_elapsed(_rd0);
     if (up.dim() != 2 || down.dim() != 2) return false;
     if (up.size(0) != running.size(0) || down.size(1) != running.size(1) ||
         up.size(1) != down.size(0)) return false;
     float aor = 1.0f;
     if (has(stem + ".alpha")) {
-        float a = lora.materialize(stem + ".alpha").to(torch::kCPU).item<float>();
+        float a = lora.materialize(stem + ".alpha").item<float>();
         const float r = static_cast<float>(down.size(0));
         if (r > 0.0f) aor = a / r;
     }
@@ -1141,7 +1214,7 @@ static bool bake_module_into(
             for (int ci = 0; ci < nc; ++ci) {
                 if (lsrc.get(cands[ci] + ".w_norm")) {
                     ensure();
-                    auto D = lsrc.materialize(cands[ci] + ".w_norm").to(running.device(), running.scalar_type());
+                    auto D = lora_factor(lsrc, cands[ci] + ".w_norm", running.device(), running.scalar_type());
                     if (D.numel() == numel) { running.add_(D.reshape(running.sizes()), ls); touched = true; }
                     break;
                 }
@@ -1151,7 +1224,7 @@ static bool bake_module_into(
             for (int ci = 0; ci < nc; ++ci) {
                 if (lsrc.get(cands[ci] + ".b_norm")) {
                     ensure();
-                    auto b = lsrc.materialize(cands[ci] + ".b_norm").to(running.device(), running.scalar_type()).flatten();
+                    auto b = lora_factor(lsrc, cands[ci] + ".b_norm", running.device(), running.scalar_type()).flatten();
                     if (b.numel() == numel) { running.add_(b, ls); touched = true; }
                     matched_b = true;
                     break;
@@ -1168,8 +1241,7 @@ static bool bake_module_into(
                 for (int ci = 0; ci < nc; ++ci) {
                     if (lsrc.get(cands[ci] + ".diff_b")) {
                         ensure();
-                        auto b = lsrc.materialize(cands[ci] + ".diff_b")
-                                     .to(running.device(), running.scalar_type()).flatten();
+                        auto b = lora_factor(lsrc, cands[ci] + ".diff_b", running.device(), running.scalar_type()).flatten();
                         if (b.numel() == numel) { running.add_(b, ls); touched = true; }
                         break;
                     }
@@ -1213,45 +1285,51 @@ static bool bake_module_into(
 static void sanitize_baked_component(const Weights& baked, const Weights& clean,
                                      const std::string& sig) {
     int dormant = 0, clamped = 0;
-    for (const auto& k : baked.keys()) {
-        const torch::Tensor* t = baked.get(k);
-        if (!t || !t->defined()) continue;
-        const auto st = t->scalar_type();
-        if (st != torch::kHalf && st != torch::kBFloat16
-         && st != torch::kFloat && st != torch::kDouble) continue;
-        if (torch::isfinite(*t).all().item<bool>()) continue;
-
-        const torch::Tensor* c = clean.get(k);
-        const bool base_bad = c && c->defined()
-            && !torch::isfinite(*c).all().item<bool>();
-        if (base_bad) {   // case 1: it was broken before we touched it
-            if (++dormant <= 3)
-                spdlog::warn("[bake] '{}' tensor '{}' is non-finite in the CLEAN "
-                             "checkpoint (dormant corruption, e.g. an unused "
-                             "clip-skip layer) — tolerated, not the bake's doing",
-                             baked.label(), k);
+    for (const auto& key : baked.keys()) {
+        const auto* tensor = baked.get(key);
+        if (!tensor || !tensor->defined()) continue;
+        const auto dtype = tensor->scalar_type();
+        if (dtype != torch::kHalf && dtype != torch::kBFloat16 &&
+            dtype != torch::kFloat && dtype != torch::kDouble) continue;
+        if (!tensor->device().is_cpu() || !tensor->is_contiguous())
+            throw std::logic_error("LoRA sanitization requires contiguous host storage");
+        bool bad = false, nan = false, base_bad = false;
+        AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "lora_check_finite", [&] {
+            const auto* data = tensor->data_ptr<scalar_t>();
+            for (std::int64_t i = 0; i < tensor->numel(); ++i) {
+                const auto value = static_cast<double>(data[i]);
+                bad |= !std::isfinite(value);
+                nan |= std::isnan(value);
+            }
+        });
+        if (!bad) continue;
+        if (const auto* original = clean.get(key); original && original->defined()) {
+            AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, original->scalar_type(), "lora_check_base", [&] {
+                const auto* data = original->data_ptr<scalar_t>();
+                for (std::int64_t i = 0; i < original->numel(); ++i)
+                    if (!std::isfinite(static_cast<double>(data[i]))) { base_bad = true; break; }
+            });
+        }
+        if (base_bad) {
+            if (++dormant <= 3) spdlog::warn("[bake] '{}' tensor '{}' already contains non-finite clean weights", baked.label(), key);
             continue;
         }
-        if (torch::isnan(*t).any().item<bool>()) {   // case 3
-            throw std::invalid_argument(
-                "lora bake produced non-finite weights: '" + baked.label() +
-                "' tensor '" + k + "' -- the merge introduced NaN into a tensor "
-                "the clean checkpoint holds finite (sig=" + sig + ")");
-        }
-        // case 2: Inf only — saturate to the dtype's finite range, in place.
-        // get() is const because readers never mutate; this is the loader-side
-        // fixup running before publication, mutating the storage is the point.
-        double fmax = st == torch::kHalf ? 65504.0
-                    : st == torch::kBFloat16 ? 3.3895313892515355e38
-                    : std::numeric_limits<float>::max();
-        const_cast<torch::Tensor*>(t)->nan_to_num_(0.0, fmax, -fmax);
-        if (++clamped <= 3)
-            spdlog::warn("[bake] '{}' tensor '{}' overflowed {} during the merge "
-                         "— clamped to ±{:.5g} (sig={})",
-                         baked.label(), k, c10::toString(st), fmax, sig);
+        if (nan) throw std::invalid_argument("lora bake produced non-finite weights: '" + baked.label() +
+            "' tensor '" + key + "' -- merge introduced NaN (sig=" + sig + ")");
+        const double limit = dtype == torch::kHalf ? 65504.0 : dtype == torch::kBFloat16 ? 3.3895313892515355e38 :
+            dtype == torch::kDouble ? std::numeric_limits<double>::max() : std::numeric_limits<float>::max();
+        AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "lora_clamp_finite", [&] {
+            auto* data = tensor->data_ptr<scalar_t>();
+            for (std::int64_t i = 0; i < tensor->numel(); ++i) {
+                const auto value = static_cast<double>(data[i]);
+                if (std::isinf(value)) data[i] = static_cast<scalar_t>(value > 0 ? limit : -limit);
+            }
+        });
+        if (++clamped <= 3) spdlog::warn("[bake] '{}' tensor '{}' overflowed {}; clamped to finite range (sig={})",
+                                       baked.label(), key, c10::toString(dtype), sig);
     }
-    if (dormant > 3) spdlog::warn("[bake] ... and {} more dormant non-finite tensors", dormant - 3);
-    if (clamped > 3) spdlog::warn("[bake] ... and {} more clamped tensors", clamped - 3);
+    if (dormant > 3) spdlog::warn("[bake] {} additional clean tensors contain non-finite values", dormant - 3);
+    if (clamped > 3) spdlog::warn("[bake] {} additional tensors clamped to finite range", clamped - 3);
 }
 
 int bake_module_inplace(
@@ -1399,299 +1477,200 @@ int bake_module_inplace(
     return patched;
 }
 
-// CPU-parallel fallback (used if the GPU bulk bake OOMs).
-static Weights bake_component_cpu(
-    const Weights& clean, const std::string& prefix,
-    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
-    BakeStats& bs)
-{
-    Weights baked(clean.label(), clean.prefix(), clean.dtype(), clean.home_node());
-    const std::vector<std::string> keys = clean.keys();
-    std::vector<torch::Tensor> out(keys.size());
-    std::atomic<std::size_t> next{0};
-    auto worker = [&]() {
-        torch::NoGradGuard nograd;
-        std::size_t scratch = 0;
-        auto _w0 = std::chrono::steady_clock::now();          // per-worker wall (→ thread_ns)
-        unsigned long long l_stage = 0, l_mods = 0, l_tch = 0;
-        for (std::size_t i = next.fetch_add(1); i < keys.size(); i = next.fetch_add(1)) {
-            const std::string& key = keys[i];
-            const torch::Tensor* tp = clean.get(key);
-            if (!tp || !tp->defined()) { if (tp) out[i] = *tp; continue; }
-            const torch::Tensor& t0 = *tp;
-            const bool is_w = suffix_eq(key, ".weight");
-            const bool is_b = suffix_eq(key, ".bias");
-            const bool is_wt = is_w && (t0.dim() == 2 || t0.dim() == 4);
-            const bool is_nw = is_w && t0.dim() == 1;
-            if (!is_wt && !is_nw && !is_b) { out[i] = t0; continue; }
-            ++l_mods;
-            // Lazy + touched-only f32 upcast: share t0 (bf16) and convert to a private f32 buffer ONLY when
-            // a LoRA actually lands on this module. ~half the UNet's weights carry no LoRA, so the old eager
-            // t0.to(f32) for EVERY module was ~9.9 GiB of wasted convert traffic. Touched modules run the
-            // identical f32 math (ensure() fires before the first add/addmm) => byte-identical output.
-            // DO NOT merge in bf16 here: Silver's Xeon 4114 (Skylake-SP) has NO AVX512-BF16, so torch's CPU
-            // bf16 addmm_ falls back to an emulated scalar path ~10x slower (measured 3.4s -> 33s). f32 GEMM
-            // uses AVX512 and is the fast path on this fleet; the "halve the working set" idea regressed.
-            torch::Tensor running = t0;
-            bool converted = false;
-            auto ensure = [&]{ if (!converted) { auto _s = std::chrono::steady_clock::now();
-                                                 running = t0.to(torch::kFloat32);
-                                                 l_stage += ns_elapsed(_s); converted = true; } };
-            const bool touched = bake_module_into(running, key, prefix, stack, is_wt, is_nw, scratch, ensure);
-            if (touched) {
-                ++l_tch;
-                auto _s = std::chrono::steady_clock::now();
-                out[i] = running.to(t0.scalar_type()).contiguous();   // f32 → bf16 downcast (→ stage)
-                l_stage += ns_elapsed(_s);
-            } else {
-                out[i] = t0;
-            }
-        }
-        // Fold this worker's buckets into the global once (no per-op atomic contention). read/compute come
-        // from the thread_local set by bake_module_into's plain/generic paths on THIS worker thread.
-        bs.stage_ns   += l_stage;
-        bs.modules    += l_mods;
-        bs.touched    += l_tch;
-        bs.thread_ns  += ns_elapsed(_w0);
-        bs.read_ns    += g_tl_bake.read_ns;
-        bs.compute_ns += g_tl_bake.compute_ns;
-        g_tl_bake = {};
-    };
-    // run_pool rethrows the first worker exception ON THIS THREAD. Previously
-    // these were raw std::threads, so a c10::Error inside `worker` (host allocator
-    // exhaustion on the f32 upcast, a shape mismatch against a mismatched LoRA, a
-    // malformed safetensors) escaped the thread entry and hit std::terminate. The
-    // caller's catch could never fire: it sits on the thread blocked in join().
-    run_pool(bake_threads(), worker, "lora-bake-cpu");
-    for (std::size_t i = 0; i < keys.size(); ++i) baked.insert(keys[i], out[i]);
-    baked.finalize();
-    return baked;
-}
-
-// GPU merge: stage each LoRA-TOUCHED module on `device` and run the IDENTICAL bake_module_into math there,
-// then pull the result back to host (bf16) so the cached SDXLCheckpoint is host-resident exactly like the
-// CPU path. Single-threaded — GPU ops serialise on the stream and one issuing thread keeps the CUDA
-// context clean (the prior multi-thread GPU experiments thrashed). Staging is LAZY (ensure() fires only
-// when a LoRA actually lands), so ~half the UNet — the untouched modules — never crosses the bus; the
-// stage is bf16 H2D + an on-card f32 upcast (half the bytes of a host f32 upcast), and the pull-back
-// downcasts on-card before the D2H (half again). This wins on hosts whose CPU lacks the AVX512 f32-GEMM
-// fast path: the merge compute (reconstruct Δ + addmm) runs on the GPU instead of the ~10x-slower CPU.
-static Weights bake_component_gpu(
-    const Weights& clean, const std::string& prefix,
-    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
-    torch::Device device, BakeStats& bs)
-{
-    c10::cuda::CUDAGuard guard(device);
-    torch::NoGradGuard nograd;
-    g_tl_bake = {};                                       // instrumentation: this thread's read/compute
-    auto _w0 = std::chrono::steady_clock::now();
-    Weights baked(clean.label(), clean.prefix(), clean.dtype(), clean.home_node());
-    const std::vector<std::string> keys = clean.keys();
-    std::vector<torch::Tensor> out(keys.size());
+// Return the private fp32 accumulator when a contribution lands. The metadata
+// planner and physical CPU workers execute this same reconstruction function.
+static torch::Tensor bake_host_row(const torch::Tensor& t0, const std::string& key,
+    const std::string& prefix,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack, bool clip_g) {
     std::size_t scratch = 0;
-
-    // VRAM cap. Each touched module is staged as a DISTINCT-shaped f32 buffer that the caching allocator
-    // can't reuse across shapes, so freed stagings pile up as reserved cache — for a broad LoRA stack
-    // (union of targets ≈ the whole UNet) that climbs to the entire component in f32 (~10 GiB for SDXL,
-    // measured), OOMing the fleet's 8-12 GiB cards. So release the cache to the OS once the f32 bytes
-    // staged since the last release exceed a budget, capping the bake's extra footprint at ~budget + one
-    // module. Budget = half the currently-free VRAM (clamped 1..4 GiB) so big cards release rarely (fast)
-    // and tight cards release often (safe). This is the "bake a chunk, evict, continue" idea per-module.
-    //
-    // ARENA TRUTH, not a driver poll. Once we own the card the driver counts the
-    // WHOLE arena as used, so cudaMemGetInfo reports roughly the slice we did
-    // not take -- on a 12 GiB card that is ~1 GiB, the budget collapses to its
-    // 1 GiB floor, and a broad stack flushes several times as often as it needs
-    // to. The poll is kept only for a card we are not the allocator for, where
-    // it still means what it says.
-    std::size_t free_b = 0;
-    if (::foxburrow::Gpu& card = ::foxburrow::Gpus::instance().card(device.index());
-        card.has_residency() && card.available_bytes() != SIZE_MAX) {
-        free_b = card.available_bytes();
-    } else {
-        std::size_t total_b = 0;
-        (void)cudaMemGetInfo(&free_b, &total_b);
+    if (!clip_g) {
+        const bool weight = suffix_eq(key, ".weight");
+        const bool bias = suffix_eq(key, ".bias");
+        const bool matrix = weight && (t0.dim() == 2 || t0.dim() == 4);
+        const bool norm = weight && t0.dim() == 1;
+        if (!matrix && !norm && !bias) return {};
+        auto running = t0;
+        bool copied = false;
+        auto ensure = [&] {
+            if (!copied) { running = t0.to(torch::kFloat32, false, true); copied = true; }
+        };
+        if (bake_module_into(running, key, prefix, stack, matrix, norm, scratch, ensure)) return running;
+        return {};
     }
-    const std::size_t budget = std::clamp<std::size_t>(free_b / 2,
-                                   1024ull * 1024 * 1024, 4096ull * 1024 * 1024);
-    std::size_t staged_since_release = 0;
-    unsigned long long l_stage = 0;   // H2D (ensure) + D2H (pull-back) device-transfer time → stage bucket
-
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-        const std::string& key = keys[i];
-        const torch::Tensor* tp = clean.get(key);
-        if (!tp || !tp->defined()) { if (tp) out[i] = *tp; continue; }
-        const torch::Tensor& t0 = *tp;
-        const bool is_w  = suffix_eq(key, ".weight");
-        const bool is_b  = suffix_eq(key, ".bias");
-        const bool is_wt = is_w && (t0.dim() == 2 || t0.dim() == 4);
-        const bool is_nw = is_w && t0.dim() == 1;
-        if (!is_wt && !is_nw && !is_b) { out[i] = t0; continue; }
-        // running starts as the shared host bf16 tensor; ensure() stages it to the card (bf16 H2D → f32
-        // upcast on-device) the first time a LoRA lands, so untouched modules never leave host. Time the
-        // H2D (blocking for a pageable host tensor) into the stage/transfer bucket.
-        torch::Tensor running = t0;
-        bool staged = false;
-        auto ensure = [&]{ if (!staged) { auto _hs = std::chrono::steady_clock::now();
-                                          running = t0.to(device).to(torch::kFloat32);
-                                          l_stage += ns_elapsed(_hs); staged = true; } };
-        const bool touched = bake_module_into(running, key, prefix, stack, is_wt, is_nw, scratch, ensure);
-        if (!touched) { out[i] = t0; continue; }
-        // Pull back to host: downcast on-card (halves the D2H), then the blocking D2H copy (→ transfer).
-        staged_since_release += static_cast<std::size_t>(running.numel()) * sizeof(float);
-        auto _ds = std::chrono::steady_clock::now();
-        out[i] = running.to(t0.scalar_type()).to(torch::kCPU).contiguous();
-        l_stage += ns_elapsed(_ds);
-        running = torch::Tensor();   // drop the GPU f32 now so the release below can reclaim it
-        if (staged_since_release >= budget) {
-            // STOCK only — see bake_module_inplace's flush comment.
-            fb::FbCudaAllocator::instance().emptyStockCache();
-            staged_since_release = 0;
-        }
-    }
-    bs.read_ns    += g_tl_bake.read_ns;         // fold this bake's buckets (single-threaded path)
-    bs.compute_ns += g_tl_bake.compute_ns;
-    bs.stage_ns   += l_stage;                   // H2D + D2H device transfers (GPU path)
-    bs.thread_ns  += ns_elapsed(_w0);
-    g_tl_bake = {};
-    for (std::size_t i = 0; i < keys.size(); ++i) baked.insert(keys[i], out[i]);
-    baked.finalize();
-    return baked;
-}
-
-// Bake `stack` into one UNet/CLIP-L component. Dispatches to the GPU merge (bake_on_gpu() AND a CUDA
-// `device`) or the parallel CPU merge. A CUDA OOM in the GPU path falls back to CPU for THIS component
-// (same output modulo GEMM reduction order). Both share bake_module_into so the math never diverges.
-static Weights bake_component(
-    const Weights& clean, const std::string& prefix,
-    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
-    torch::Device device, BakeStats& bs)
-{
-    if (device.is_cuda() && bake_on_gpu()) {
-        try {
-            return bake_component_gpu(clean, prefix, stack, device, bs);
-        } catch (const c10::Error& e) {
-            spdlog::warn("lora-bake: GPU merge of '{}' failed ({}) — falling back to CPU",
-                         clean.label(), e.what());
-            c10::cuda::CUDACachingAllocator::emptyCache();
-            return bake_component_cpu(clean, prefix, stack, bs);
-        }
-    }
-    return bake_component_cpu(clean, prefix, stack, bs);
-}
-
-// Bake `stack` into CLIP-G (OpenCLIP fused-qkv), CPU + parallel across modules:
-// mirrors apply_lora_clip_g but adds the reconstructed delta into the weight
-// (q/k/v onto in_proj row-slices). Untouched tensors shared; touched cloned.
-// No BakeStats parameter: this path records none (it never folded into the old
-// global either), so taking one would be an unused argument rather than a
-// measurement. Its cost is simply absent from the phase breakdown, as before.
-static Weights bake_clip_g_component(
-    const Weights& clean,
-    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack)
-{
-    Weights baked(clean.label(), clean.prefix(), clean.dtype(), clean.home_node());
-    const std::vector<std::string> keys = clean.keys();
-    std::vector<torch::Tensor> out(keys.size());
-    std::atomic<std::size_t> next{0};
     const char* qkv[3] = {"q", "k", "v"};
-    auto worker = [&]() {
-        torch::NoGradGuard nograd;
-        std::size_t scratch = 0;
-        for (std::size_t i = next.fetch_add(1); i < keys.size(); i = next.fetch_add(1)) {
-            const std::string& key = keys[i];
-            const torch::Tensor* tp = clean.get(key);
-            if (!tp || !tp->defined()) { if (tp) out[i] = *tp; continue; }
-            const torch::Tensor& t0 = *tp;
-            const bool inproj = suffix_eq(key, ".attn.in_proj_weight") &&
-                                t0.dim() == 2 && t0.size(0) == 3 * t0.size(1);
-            const bool lin    = (suffix_eq(key, ".out_proj.weight") ||
-                                 suffix_eq(key, ".mlp.c_fc.weight") ||
-                                 suffix_eq(key, ".mlp.c_proj.weight")) && t0.dim() == 2;
-            const bool lnw    = (suffix_eq(key, ".ln_1.weight") || suffix_eq(key, ".ln_2.weight")) && t0.dim() == 1;
-            const bool lnb    = (suffix_eq(key, ".ln_1.bias")   || suffix_eq(key, ".ln_2.bias"))   && t0.dim() == 1;
-            if (!inproj && !lin && !lnw && !lnb) { out[i] = t0; continue; }
-
-            torch::Tensor running;   // f32 accumulator; undefined => untouched (shared)
-            auto ensure = [&]() { if (!running.defined()) running = t0.to(torch::kFloat32); };
-            if (inproj) {
-                const std::string mod = key.substr(0, key.size() - std::strlen(".in_proj_weight"));
-                const int64_t H = t0.size(1);
-                for (int qi = 0; qi < 3; ++qi) {
-                    const std::string infix = clip_g_te2_infix(mod, qkv[qi]);
-                    if (infix.empty()) break;
-                    for (const auto& [lf, ls] : stack) {
-                    if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
-                    const WeightSource lsrc(*lf);
-                        for (const auto& c : clip_g_te2_cands(infix)) {
-                            foxburrow::nn::LinearImpl::LoraRec rec;
-                            auto slice = (running.defined() ? running : t0)
-                                             .slice(0, qi * H, qi * H + H).contiguous();
-                            if (reconstruct_lora(lsrc, c, slice, ls, /*allow_factored=*/false, rec, scratch)) {
-                                if (rec.D.defined()) {
-                                    ensure();
-                                    running.slice(0, qi * H, qi * H + H) += rec.scale * rec.D.to(torch::kFloat32);
-                                }
-                                break;
-                            }
+    const bool inproj = suffix_eq(key, ".attn.in_proj_weight") &&
+                        t0.dim() == 2 && t0.size(0) == 3 * t0.size(1);
+    const bool lin    = (suffix_eq(key, ".out_proj.weight") ||
+                         suffix_eq(key, ".mlp.c_fc.weight") ||
+                         suffix_eq(key, ".mlp.c_proj.weight")) && t0.dim() == 2;
+    const bool lnw    = (suffix_eq(key, ".ln_1.weight") || suffix_eq(key, ".ln_2.weight")) && t0.dim() == 1;
+    const bool lnb    = (suffix_eq(key, ".ln_1.bias")   || suffix_eq(key, ".ln_2.bias"))   && t0.dim() == 1;
+    if (!inproj && !lin && !lnw && !lnb) return {};
+    
+    torch::Tensor running;   // f32 accumulator; undefined => untouched (shared)
+    auto ensure = [&]() { if (!running.defined()) running = t0.to(torch::kFloat32, false, true); };
+    if (inproj) {
+        const std::string mod = key.substr(0, key.size() - std::strlen(".in_proj_weight"));
+        const int64_t H = t0.size(1);
+        for (int qi = 0; qi < 3; ++qi) {
+            const std::string infix = clip_g_te2_infix(mod, qkv[qi]);
+            if (infix.empty()) break;
+            for (const auto& [lf, ls] : stack) {
+            if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
+            const WeightSource lsrc(*lf);
+                for (const auto& c : clip_g_te2_cands(infix)) {
+                    foxburrow::nn::LinearImpl::LoraRec rec;
+                    auto slice = (running.defined() ? running : t0)
+                                     .slice(0, qi * H, qi * H + H).contiguous();
+                    if (reconstruct_lora(lsrc, c, slice, ls, /*allow_factored=*/false, rec, scratch)) {
+                        if (rec.D.defined()) {
+                            ensure();
+                            running.slice(0, qi * H, qi * H + H) += rec.scale * rec.D.to(torch::kFloat32);
                         }
+                        break;
                     }
                 }
-            } else if (lin) {
-                const std::string mod = key.substr(0, key.size() - std::strlen(".weight"));
-                const std::string infix = clip_g_te2_infix(mod, nullptr);
-                if (!infix.empty())
-                    for (const auto& [lf, ls] : stack) {
-                    if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
-                    const WeightSource lsrc(*lf);
-                        for (const auto& c : clip_g_te2_cands(infix)) {
-                            foxburrow::nn::LinearImpl::LoraRec rec;
-                            if (reconstruct_lora(lsrc, c, running.defined() ? running : t0, ls,
-                                                 /*allow_factored=*/false, rec, scratch)) {
-                                if (rec.D.defined()) { ensure(); running += rec.scale * rec.D.to(torch::kFloat32); }
-                                break;
-                            }
-                        }
-                    }
-            } else if (lnw) {
-                const std::string mod = key.substr(0, key.size() - std::strlen(".weight"));
-                const std::string infix = clip_g_te2_infix(mod, nullptr);
-                if (!infix.empty())
-                    for (const auto& [lf, ls] : stack) {
-                    if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
-                    const WeightSource lsrc(*lf);
-                        for (const auto& c : clip_g_te2_cands(infix)) {
-                            if (lsrc.get(c + ".w_norm")) {
-                                auto D = lsrc.materialize(c + ".w_norm").to(torch::kFloat32);
-                                if (D.numel() == t0.numel()) { ensure(); running += ls * D.reshape(t0.sizes()); }
-                                break;
-                            }
-                        }
-                    }
-            } else {  // lnb
-                const std::string mod = key.substr(0, key.size() - std::strlen(".bias"));
-                const std::string infix = clip_g_te2_infix(mod, nullptr);
-                if (!infix.empty())
-                    for (const auto& [lf, ls] : stack) {
-                    if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
-                    const WeightSource lsrc(*lf);
-                        for (const auto& c : clip_g_te2_cands(infix)) {
-                            if (lsrc.get(c + ".b_norm")) {
-                                auto b = lsrc.materialize(c + ".b_norm").to(torch::kFloat32).flatten();
-                                if (b.numel() == t0.numel()) { ensure(); running += ls * b; }
-                                break;
-                            }
-                        }
-                    }
             }
-            out[i] = running.defined() ? running.to(t0.scalar_type()).contiguous() : t0;
         }
+    } else if (lin) {
+        const std::string mod = key.substr(0, key.size() - std::strlen(".weight"));
+        const std::string infix = clip_g_te2_infix(mod, nullptr);
+        if (!infix.empty())
+            for (const auto& [lf, ls] : stack) {
+            if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
+            const WeightSource lsrc(*lf);
+                for (const auto& c : clip_g_te2_cands(infix)) {
+                    foxburrow::nn::LinearImpl::LoraRec rec;
+                    if (reconstruct_lora(lsrc, c, running.defined() ? running : t0, ls,
+                                         /*allow_factored=*/false, rec, scratch)) {
+                        if (rec.D.defined()) { ensure(); running += rec.scale * rec.D.to(torch::kFloat32); }
+                        break;
+                    }
+                }
+            }
+    } else if (lnw) {
+        const std::string mod = key.substr(0, key.size() - std::strlen(".weight"));
+        const std::string infix = clip_g_te2_infix(mod, nullptr);
+        if (!infix.empty())
+            for (const auto& [lf, ls] : stack) {
+            if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
+            const WeightSource lsrc(*lf);
+                for (const auto& c : clip_g_te2_cands(infix)) {
+                    if (lsrc.get(c + ".w_norm")) {
+                        auto D = lora_factor(lsrc, c + ".w_norm", t0.device(), torch::kFloat32);
+                        if (D.numel() == t0.numel()) { ensure(); running += ls * D.reshape(t0.sizes()); }
+                        break;
+                    }
+                }
+            }
+    } else {  // lnb
+        const std::string mod = key.substr(0, key.size() - std::strlen(".bias"));
+        const std::string infix = clip_g_te2_infix(mod, nullptr);
+        if (!infix.empty())
+            for (const auto& [lf, ls] : stack) {
+            if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
+            const WeightSource lsrc(*lf);
+                for (const auto& c : clip_g_te2_cands(infix)) {
+                    if (lsrc.get(c + ".b_norm")) {
+                        auto b = lora_factor(lsrc, c + ".b_norm", t0.device(), torch::kFloat32).flatten();
+                        if (b.numel() == t0.numel()) { ensure(); running += ls * b; }
+                        break;
+                    }
+                }
+            }
+    }
+    return running;
+}
+
+struct HostBakeRowPlan {
+    std::string key;
+    bool touched = false;
+    std::size_t scratch_peak = 0;
+};
+struct HostBakeComponentPlan {
+    std::vector<HostBakeRowPlan> rows;
+    std::size_t destination_bytes = 0, scratch_bytes = 0;
+    unsigned workers = 1;
+};
+
+static HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::string& prefix,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack, bool clip_g) {
+    HostBakeComponentPlan plan;
+    plan.workers = bake_threads();
+    auto keys = clean.keys();
+    std::sort(keys.begin(), keys.end());
+    std::vector<std::size_t> peaks;
+    for (const auto& key : keys) {
+        const auto& source = *clean.get(key);
+        if (!source.device().is_cpu() || !source.is_contiguous())
+            throw std::logic_error("LoRA host preparation requires contiguous CPU weights");
+        auto metadata = torch::empty_strided(source.sizes(), source.strides(), source.options().device(torch::kMeta));
+        HostBakeRowPlan row{key};
+        {
+            MetaTraceScope trace;
+            auto result = bake_host_row(metadata, key, prefix, stack, clip_g);
+            row.touched = result.defined();
+            row.scratch_peak = trace.trace->peak;
+        }
+        g_tl_bake = {};
+        if (row.touched) {
+            const auto bytes = HostWeightSlab::aligned_bytes(static_cast<std::size_t>(source.nbytes()));
+            if (bytes > SIZE_MAX - plan.destination_bytes)
+                throw std::overflow_error("LoRA destination storage overflow");
+            plan.destination_bytes += bytes;
+        }
+        peaks.push_back(row.scratch_peak);
+        plan.rows.push_back(std::move(row));
+    }
+    std::sort(peaks.begin(), peaks.end(), std::greater<>());
+    for (std::size_t i = 0; i < std::min<std::size_t>(peaks.size(), plan.workers); ++i) {
+        if (peaks[i] > SIZE_MAX - plan.scratch_bytes)
+            throw std::overflow_error("LoRA worker storage overflow");
+        plan.scratch_bytes += peaks[i];
+    }
+    return plan;
+}
+
+static Weights bake_host_component(const Weights& clean, const std::string& prefix,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
+    bool clip_g, const HostBakeComponentPlan& plan, ModelPool::Preparation& preparation, BakeStats& stats) {
+    Weights baked(clean.label(), clean.prefix(), clean.dtype(), clean.home_node());
+    if (plan.destination_bytes) {
+        baked.retain_preparation(preparation.storage(plan.destination_bytes));
+        if (!baked.reserve_storage(plan.destination_bytes))
+            throw std::runtime_error("LoRA: cannot allocate admitted destination layout");
+    }
+    std::vector<torch::Tensor> outputs(plan.rows.size());
+    std::atomic<std::size_t> next{0};
+    auto worker = [&] {
+        torch::NoGradGuard no_grad;
+        g_tl_bake = {};
+        const auto begin = std::chrono::steady_clock::now();
+        std::size_t touched = 0;
+        for (std::size_t i = next.fetch_add(1); i < plan.rows.size(); i = next.fetch_add(1)) {
+            const auto& row = plan.rows[i];
+            const auto& source = *clean.get(row.key);
+            auto result = bake_host_row(source, row.key, prefix, stack, clip_g);
+            if (result.defined() != row.touched)
+                throw std::logic_error("LoRA reconstruction changed from its preparation plan: " + row.key);
+            if (row.touched) {
+                const auto stage_begin = std::chrono::steady_clock::now();
+                outputs[i] = baked.stage_host(result, source.scalar_type());
+                stats.stage_ns += ns_elapsed(stage_begin);
+                ++touched;
+            } else outputs[i] = source;
+        }
+        stats.thread_ns += ns_elapsed(begin);
+        stats.read_ns += g_tl_bake.read_ns;
+        stats.compute_ns += g_tl_bake.compute_ns;
+        stats.touched += touched;
+        g_tl_bake = {};
     };
-    // Same hazard as the UNet pool above, and this one runs for EVERY SDXL LoRA
-    // bake with no GPU alternative path.
-    run_pool(bake_threads(), worker, "lora-bake-clipg");
-    for (std::size_t i = 0; i < keys.size(); ++i) baked.insert(keys[i], out[i]);
+    run_pool(plan.workers, worker, "lora-bake-cpu");
+    for (std::size_t i = 0; i < plan.rows.size(); ++i) baked.insert(plan.rows[i].key, std::move(outputs[i]));
+    baked.retain_shared_storage(clean);
     baked.finalize();
+    stats.modules += plan.rows.size();
     return baked;
 }
 
@@ -1699,11 +1678,9 @@ SDXLCheckpoint bake_loras_into_weights(
     const SDXLCheckpoint& clean,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
     const std::string& stack_signature,
-    torch::Device device)
+    ModelPool::Preparation& preparation)
 {
     torch::NoGradGuard nograd;
-    c10::cuda::OptionalCUDAGuard guard;
-    if (device.is_cuda()) guard.set_device(device);
     const auto t0 = std::chrono::steady_clock::now();
     // LoRA READ (→ LOAD_LORA, split out of BAKE_LORA's merge): force the delta bytes into RAM up front in
     // The LoRA deltas are RAM-resident masters (LoraMasterModel) by the time
@@ -1714,6 +1691,15 @@ SDXLCheckpoint bake_loras_into_weights(
     double prefetch_ms = 0.0;
     // Force torch's intra-op pool to 1 for the bake so our inter-op worker threads don't each spawn an
     // intra-op pool (N×N thrash). Ref-counted across concurrent bakes on the bounded CPU lane (see guard).
+    const auto unet_plan = plan_host_bake_component(*clean.unet, "lora_unet_", stack, false);
+    const auto clip_l_plan = plan_host_bake_component(*clean.clip_l, "lora_te1_text_model_", stack, false);
+    const auto clip_g_plan = plan_host_bake_component(*clean.clip_g, "", stack, true);
+    std::size_t peak = std::max({unet_plan.scratch_bytes, clip_l_plan.scratch_bytes, clip_g_plan.scratch_bytes});
+    for (const auto bytes : {unet_plan.destination_bytes, clip_l_plan.destination_bytes, clip_g_plan.destination_bytes}) {
+        if (bytes > SIZE_MAX - peak) throw std::overflow_error("LoRA preparation peak overflow");
+        peak += bytes;
+    }
+    preparation.reserve(peak);
     BakeIntraopGuard intraop_guard;
     BakeStats bake_stats;   // phase-timer buckets for THIS bake (folded by the component workers)
     // Copies metadata/flags and SHARES the slice pointers. The three baked
@@ -1722,11 +1708,11 @@ SDXLCheckpoint bake_loras_into_weights(
     // aliasing copy the inline members used to do.
     SDXLCheckpoint baked = clean;
     baked.unet   = std::make_shared<Weights>(
-        bake_component(*clean.unet,   "lora_unet_",           stack, device, bake_stats));
+        bake_host_component(*clean.unet, "lora_unet_", stack, false, unet_plan, preparation, bake_stats));
     baked.clip_l = std::make_shared<Weights>(
-        bake_component(*clean.clip_l, "lora_te1_text_model_", stack, device, bake_stats));
+        bake_host_component(*clean.clip_l, "lora_te1_text_model_", stack, false, clip_l_plan, preparation, bake_stats));
     baked.clip_g = std::make_shared<Weights>(
-        bake_clip_g_component(*clean.clip_g, stack));
+        bake_host_component(*clean.clip_g, "", stack, true, clip_g_plan, preparation, bake_stats));
     // §7.6.2 the baked components have DIFFERENT bytes than the clean checkpoint, so
     // their content payloads MUST be recomputed here — `baked = clean` copied the
     // CLEAN hashes, and leaving them would let the content-addressed component reuse
@@ -1744,20 +1730,16 @@ SDXLCheckpoint bake_loras_into_weights(
     baked.resolved_lora_sig = resolved_stack_sig(stack);
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0).count();
-    const bool used_gpu = device.is_cuda() && bake_on_gpu();
     spdlog::info("lora-bake: baked {} LoRA(s) into '{}' on {} ({}) in {:.0f}ms (sig={})",
-                 stack.size(), clean.unet->label(), device.str(), used_gpu ? "GPU" : "CPU",
+                 stack.size(), clean.unet->label(), "cpu", "CPU",
                  ms, stack_signature);
-    // Phase breakdown (unet + clip_l; clip_g excluded — small). fileLoad = upfront prefetch of the LoRA
-    // files; read = per-module factor materialize; compute = reconstruct Δ + W += Δ math; stage = the
-    // base-weight bf16↔f32 casts (CPU path) OR the H2D+D2H device transfers (GPU path). Σthread = summed
-    // worker wall; par = Σthread/wall ≈ effective parallelism (→1 = core-bound, why low-core prod is slow).
+    // All three components contribute worker and reconstruction timing.
     constexpr double kNsToMs = 1e-6;
     const auto& bs = bake_stats;
     spdlog::info("lora-bake breakdown: fileLoad={:.0f}ms read={:.0f}ms compute={:.0f}ms "
                  "stage({})={:.0f}ms | Sthread={:.0f}ms par={:.1f}x | touched={}/{} modules",
                  prefetch_ms, bs.read_ns.load() * kNsToMs, bs.compute_ns.load() * kNsToMs,
-                 used_gpu ? "xfer" : "cast", bs.stage_ns.load() * kNsToMs, bs.thread_ns.load() * kNsToMs,
+                 "cast", bs.stage_ns.load() * kNsToMs, bs.thread_ns.load() * kNsToMs,
                  ms > 0.0 ? (bs.thread_ns.load() * kNsToMs) / ms : 0.0,
                  bs.touched.load(), bs.modules.load());
     return baked;

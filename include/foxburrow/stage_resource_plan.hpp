@@ -16,6 +16,9 @@ namespace foxburrow {
 
 class Gpu;
 class ConvolutionPlan;
+class AttentionPlan;
+class ModelBase;
+namespace nvfp4 { struct LinearPlan; }
 
 inline std::size_t checked_resource_add(std::size_t a, std::size_t b) {
     if (b > std::numeric_limits<std::size_t>::max() - a)
@@ -38,6 +41,9 @@ struct StageResourcePlan {
     // streamed alternative cannot retain a full resident module by label.
     std::vector<ContentKey> retained_components;
     std::vector<std::shared_ptr<const ConvolutionPlan>> convolution_plans;
+    std::vector<std::shared_ptr<const nvfp4::LinearPlan>> nvfp4_plans;
+    std::vector<std::shared_ptr<const AttentionPlan>> attention_plans;
+    std::vector<std::shared_ptr<ModelBase>> prepared_models;
     std::size_t resident_weights_bytes = 0;
     std::size_t streaming_ring_bytes = 0;
     std::size_t graph_storage_bytes = 0;

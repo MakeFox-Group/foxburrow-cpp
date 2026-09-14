@@ -162,21 +162,10 @@ torch::Tensor dequant_nf4(
 LinearNF4Impl::LinearNF4Impl(NF4QuantState state, int64_t bias_dim, bool cache_dequant)
     : cache_dequant_(cache_dequant), state_(std::move(state))
 {
-    // Register buffers so torch::nn parameter/buffer walks discover them
-    // (GpuLedger sums bytes via the buffer iterator). In cached mode we
-    // register only `weight`; in fly mode we register the packed buffers.
-    if (cache_dequant_) {
-        weight_ = register_buffer("weight", torch::Tensor());
-    } else {
-        packed_           = register_buffer("packed",           torch::Tensor());
-        absmax_           = register_buffer("absmax",           torch::Tensor());
-        nested_absmax_    = register_buffer("nested_absmax",    torch::Tensor());
-        quant_map_        = register_buffer("quant_map",        torch::Tensor());
-        nested_quant_map_ = register_buffer("nested_quant_map", torch::Tensor());
-    }
-    if (bias_dim > 0) {
-        bias_ = register_buffer("bias", torch::Tensor());
-    }
+    (void)bias_dim;
+    // Buffers are registered with their actual dtype/device on first load.
+    // Undefined placeholder handles cannot be adopted into the module registry.
+
 }
 
 namespace {
@@ -221,34 +210,30 @@ void LinearNF4Impl::load_from(SafetensorsFile& f,
     auto qmap          = require_tensor(f, weight_key + ".quant_map",        device);
     auto nest_qmap     = require_tensor(f, weight_key + ".nested_quant_map", device);
 
-    // NOTE on Module buffer accounting:
-    //   register_buffer() inserts an empty Tensor handle into the
-    //   internal buffer dict and returns it; we assign that handle into
-    //   the member and then reassign the member to the loaded tensor. The
-    //   buffer-dict slot still points at the (empty) ORIGINAL handle, so
-    //   torch::nn::Module::buffers() walks won't surface the real bytes.
-    //   That's fine: GpuLedger for JoyCaption is fed by direct numel()
-    //   accounting in joycaption.cpp, not the Module walk. Switching the
-    //   API to set_data() would propagate via the shared TensorImpl, but
-    //   only after we initialize the slot to a non-empty placeholder — not
-    //   worth the complication for v1.
+    const auto adopt = [&](torch::Tensor& slot, const char* name, torch::Tensor value) {
+        if (slot.defined()) {
+            if (slot.scalar_type() != value.scalar_type() || slot.device() != value.device())
+                throw std::logic_error("NF4 buffer representation changed on reload");
+            slot.set_data(value);
+        } else slot = register_buffer(name, std::move(value));
+    };
     if (cache_dequant_) {
-        weight_ = dequant_nf4(packed, absmax, nested_absmax, qmap, nest_qmap, state_);
+        adopt(weight_, "weight", dequant_nf4(packed, absmax, nested_absmax, qmap, nest_qmap, state_));
         // packed/absmax/etc. fall out of scope; the caching allocator
         // reclaims their CUDA storage shortly after.
     } else {
-        packed_           = std::move(packed);
-        absmax_           = std::move(absmax);
-        nested_absmax_    = std::move(nested_absmax);
-        quant_map_        = std::move(qmap);
-        nested_quant_map_ = std::move(nest_qmap);
+        adopt(packed_, "packed", std::move(packed));
+        adopt(absmax_, "absmax", std::move(absmax));
+        adopt(nested_absmax_, "nested_absmax", std::move(nested_absmax));
+        adopt(quant_map_, "quant_map", std::move(qmap));
+        adopt(nested_quant_map_, "nested_quant_map", std::move(nest_qmap));
     }
 
     const std::string bias_key = weight_key.substr(
         0, weight_key.size() - std::string(".weight").size()) + ".bias";
     auto bias_entry = f.get(bias_key);
     if (bias_entry) {
-        bias_ = require_tensor(f, bias_key, device).to(at::kBFloat16);
+        adopt(bias_, "bias", require_tensor(f, bias_key, device).to(at::kBFloat16));
     }
 }
 

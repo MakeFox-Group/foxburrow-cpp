@@ -347,10 +347,9 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
 }
 
 nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
-                           Dispatcher& dispatcher) {
-    if (params.input.empty()) {
-        throw std::runtime_error("empty body (expected image bytes)");
-    }
+                           Dispatcher& dispatcher, const std::shared_ptr<ModelBase>& prepared_vlm,
+                           const torch::Tensor& pixels, const CaptionSequencePlan& sequence) {
+    if (!pixels.defined()) throw std::runtime_error("caption pixels were not prepared");
     if (!device.is_cuda()) {
         throw std::runtime_error("caption requires a CUDA device");
     }
@@ -388,7 +387,7 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
     // so eviction correctly DECLINES while the caption is in flight.
     const std::string model_name = params.model.empty() ? std::string(kVlmModelName)
                                                          : params.model;
-    auto vlm = dispatcher.load_vlm_pooled(device, model_name);
+    auto vlm = dispatcher.load_vlm_pooled(device, prepared_vlm);
 
     JoyCaptionOptions opts;
     opts.max_new_tokens = params.max_new_tokens;
@@ -396,8 +395,7 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
     opts.top_p          = params.top_p;
     opts.seed           = params.seed;
 
-    auto run = [&]{ return vlm->caption(params.input, params.system_prompt,
-                                        params.user_prompt, opts); };
+    auto run = [&]{ return vlm->caption_prepared(pixels, sequence, opts); };
     std::string caption;
     if (reg) {
         Gpu& card = Gpus::instance().card(device.index());

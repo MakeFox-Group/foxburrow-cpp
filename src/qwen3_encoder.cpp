@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/qwen3_encoder.hpp"
 
 #include "foxburrow/nvfp4.hpp"
@@ -612,7 +613,7 @@ torch::Tensor Qwen3AttentionImpl::forward(const torch::Tensor& x,
     // Actually: Qwen3 was trained as a causal LM. For text encoding for
     // diffusion, both diffusers' usage and Z-Image expect the standard
     // causal mask. We pass is_causal=true.
-    auto attn = at::scaled_dot_product_attention(
+    auto attn = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/true);
 
     attn = attn.transpose(1, 2).contiguous().view({B, T, num_heads_ * head_dim_});

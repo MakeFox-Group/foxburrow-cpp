@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/tagger.hpp"
 
 #include "foxburrow/image_io.hpp"
@@ -46,7 +47,7 @@ torch::Tensor SigLIPBlockImpl::forward(const torch::Tensor& x) {
     auto q = split[0].view({B, N, num_heads_, head_dim_}).transpose(1, 2);
     auto k = split[1].view({B, N, num_heads_, head_dim_}).transpose(1, 2);
     auto v = split[2].view({B, N, num_heads_, head_dim_}).transpose(1, 2);
-    auto attn = at::scaled_dot_product_attention(
+    auto attn = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
     // [B, H, N, d] -> [B, N, H, d] -> [B, N, D]
     attn = attn.transpose(1, 2).contiguous().view({B, N, num_heads_ * head_dim_});
@@ -94,7 +95,7 @@ torch::Tensor AttentionPoolLatentImpl::forward(const torch::Tensor& x) {
     auto k_proj = kv_proj[0];
     auto v_proj = kv_proj[1];
 
-    auto attn = at::scaled_dot_product_attention(
+    auto attn = foxburrow::managed_attention(
         q_proj, k_proj, v_proj, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
     // [B, H, 1, d] → [B, 1, H, d] → [B, 1, D]
     attn = attn.transpose(1, 2).contiguous().view({B, 1, D});

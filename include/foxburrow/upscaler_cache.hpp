@@ -2,6 +2,7 @@
 
 #include "foxburrow/residency.hpp"
 #include "foxburrow/realesrgan.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 
 #include <torch/torch.h>
 
@@ -15,6 +16,9 @@
 #include <vector>
 
 namespace foxburrow {
+
+class ModelBase;
+class Gpu;
 
 // One slot in the cache — holds the libtorch RRDBNet for an upscaler
 // model on a specific device. All upscale forwards go through
@@ -53,6 +57,9 @@ public:
     // Find the on-disk path for `name`. Returns empty path if not found.
     std::filesystem::path resolve(const std::string& name) const;
 
+    // CPU preparation owns the immutable, converted source before GPU placement.
+    std::shared_ptr<ModelBase> prepare(const std::string& name);
+
     // Get (loading on first use) the RRDBNet for `name` placed on `device`.
     // Per-(device,name) caching; thread-safe.
     RRDBNet get(const std::string& name, torch::Device device);
@@ -76,5 +83,11 @@ private:
 
 // Process-global singleton accessor.
 UpscalerCache& global_upscaler_cache();
+
+std::vector<StageResourcePlan> upscaler_resource_plans(
+    const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
+    const std::vector<std::int64_t>& input_shape, c10::ScalarType input_dtype,
+    int tile_pad, int max_tile_batch, int tile_override = 0,
+    bool channels_last = true);
 
 }  // namespace foxburrow

@@ -26,12 +26,12 @@ ResidualDenseBlockImpl::ResidualDenseBlockImpl(int num_feat, int num_grow_ch) {
 }
 
 torch::Tensor ResidualDenseBlockImpl::forward(const torch::Tensor& x) {
-    auto x1 = torch::leaky_relu(conv1->forward(x), 0.2);
-    auto x2 = torch::leaky_relu(conv2->forward(torch::cat({x, x1}, 1)), 0.2);
-    auto x3 = torch::leaky_relu(conv3->forward(torch::cat({x, x1, x2}, 1)), 0.2);
-    auto x4 = torch::leaky_relu(conv4->forward(torch::cat({x, x1, x2, x3}, 1)), 0.2);
+    auto x1 = conv1->forward(x).leaky_relu_(0.2);
+    auto x2 = conv2->forward(torch::cat({x, x1}, 1)).leaky_relu_(0.2);
+    auto x3 = conv3->forward(torch::cat({x, x1, x2}, 1)).leaky_relu_(0.2);
+    auto x4 = conv4->forward(torch::cat({x, x1, x2, x3}, 1)).leaky_relu_(0.2);
     auto x5 = conv5->forward(torch::cat({x, x1, x2, x3, x4}, 1));
-    return x5.mul(0.2).add(x);
+    return x5.mul_(0.2).add_(x);
 }
 
 // ---------- RRDB ----------
@@ -44,7 +44,7 @@ RRDBImpl::RRDBImpl(int num_feat, int num_grow_ch) {
 
 torch::Tensor RRDBImpl::forward(const torch::Tensor& x) {
     auto out = rdb3->forward(rdb2->forward(rdb1->forward(x)));
-    return out.mul(0.2).add(x);
+    return out.mul_(0.2).add_(x);
 }
 
 // ---------- RRDBNet ----------
@@ -123,19 +123,22 @@ torch::Tensor RRDBNetImpl::forward(const torch::Tensor& x_in) {
     else                  feat = x;
 
     feat = conv_first->forward(feat);
-    auto body_feat = conv_body->forward(body->forward(feat));
-    feat = feat + body_feat;
+    {
+        auto body_feat = conv_body->forward(body->forward(feat));
+        feat.add_(body_feat);
+    }
 
     // Two stages of 2× nearest-neighbour upsample + 3x3 conv + LeakyReLU.
     feat = F::interpolate(feat,
         F::InterpolateFuncOptions().scale_factor(std::vector<double>{2.0, 2.0})
             .mode(torch::kNearest));
-    feat = torch::leaky_relu(conv_up1->forward(feat), 0.2);
+    feat = conv_up1->forward(feat).leaky_relu_(0.2);
     feat = F::interpolate(feat,
         F::InterpolateFuncOptions().scale_factor(std::vector<double>{2.0, 2.0})
             .mode(torch::kNearest));
-    feat = torch::leaky_relu(conv_up2->forward(feat), 0.2);
-    auto out = conv_last->forward(torch::leaky_relu(conv_hr->forward(feat), 0.2));
+    feat = conv_up2->forward(feat).leaky_relu_(0.2);
+    feat = conv_hr->forward(feat).leaky_relu_(0.2);
+    auto out = conv_last->forward(feat);
     // Crop the upscaled padding margin so the result is exactly the original
     // dims × net_scale (no-op when the input was already aligned).
     if (padH || padW) {

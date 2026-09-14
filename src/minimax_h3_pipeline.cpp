@@ -939,7 +939,8 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
 
     // Identity of the LoRA stack this job wants, used only to decide whether the
     // loaded module's stack has to be re-applied.
-    const std::string lkey = resolved_stack_sig(req.resolved_loras);
+    const std::string lkey = resolved_stack_sig(req.resolved_loras) +
+        (bundle_.h3_adaln_curve_grid ? ":grid:" + bundle_.h3_adaln_curve_grid.content_tag() : "");
 
     // PAYLOAD IS THE WEIGHTS, NOT THE LORA STACK.
     //
@@ -953,7 +954,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     //
     // The LoRA is applied to the loaded module below instead, and cleared when
     // the stack changes -- which is what clear_loras() exists for.
-    const auto payload = payload_hash_of(ds.content_tag() + ":h3_dit");
+    const auto payload = payload_hash_of(ds.content_tag() + ":h3_dit" + bundle_.h3_auxiliary_identity);
 
     // ACTIVATION THIS JOB WILL ACTUALLY NEED, from its own geometry. Same rule
     // and same reason as LTX's job_act_bytes (ltx_pipeline.cpp): whether the
@@ -1003,7 +1004,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     }();
     const bool vdn_runs = runtime_tuning().h3_vdn && geo_for_fit.lat_t > 2 && !vdn_full_cover
         && geo_for_fit.lat_t >= runtime_tuning().h3_vdn_min_frames
-        && std::filesystem::exists(g_h3_dir / runtime_tuning().h3_vdn_dir / "linear_branch" / "model.safetensors");
+        && static_cast<bool>(bundle_.h3_vdn_branch);
     const std::size_t act_vdn_extra = vdn_runs
         ? cfg_for_fit.activation_bytes(static_cast<std::int64_t>(act_rows), elem_b,
                                        runtime_tuning().h3_sage, /*vdn=*/true, geo_for_fit.lat_t) - act_seed
@@ -1109,7 +1110,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         // VDN branch weights are resident alongside the DiT whether or not the
         // blocks stream (h3_vdn_resident_bytes: sized from the files' headers).
         const std::size_t vdn_w = runtime_tuning().h3_vdn
-            ? foxburrow::h3_vdn_resident_bytes(g_h3_dir / runtime_tuning().h3_vdn_dir,
+            ? foxburrow::h3_vdn_resident_bytes(bundle_.h3_vdn_branch, bundle_.h3_vdn_adapter,
                                                runtime_tuning().h3_vdn_fp8_out, dtype_, device_)
             : 0;
         std::size_t dit_need = file_bytes + vdn_w + job_act_bytes;
@@ -1193,7 +1194,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
             payload, device_, dtype_, "h3_dit", "H3-DiT",
             // Highest retention: 11.9 GiB that runs every step of every job.
             /*evict_priority=*/0.9, ds.path(),
-            [ds, job_act_bytes](MinimaxH3DiT& m, torch::Device dev, c10::ScalarType dt,
+            [ds, job_act_bytes, branch = bundle_.h3_vdn_branch, adapter = bundle_.h3_vdn_adapter](MinimaxH3DiT& m, torch::Device dev, c10::ScalarType dt,
                  const std::shared_ptr<const Weights>& host_w) {
                 ComponentLoadScope _ls(StageKind::LOAD_DIT, "H3-DiT");
                 // MASTER FIRST -- see the LTX DiT. Only the first cold load reads
@@ -1293,7 +1294,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // the fit: leaving them out let a 15 s clip go RESIDENT with the
                 // card full (401 s in the arena's harvest loop vs 177 s streamed).
                 const std::size_t vdn_w = runtime_tuning().h3_vdn
-                    ? foxburrow::h3_vdn_resident_bytes(g_h3_dir / runtime_tuning().h3_vdn_dir,
+                    ? foxburrow::h3_vdn_resident_bytes(branch, adapter,
                                                        runtime_tuning().h3_vdn_fp8_out, dt, dev)
                     : 0;
                 dcfg.stream_blocks =
@@ -1347,7 +1348,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // branch was trained with the adapted projections), so unlike a
                 // user stack they load here and live with the module.
                 if (runtime_tuning().h3_vdn)
-                    foxburrow::load_h3_vdn(*m, g_h3_dir / runtime_tuning().h3_vdn_dir, dev, dt);
+                    foxburrow::load_h3_vdn(*m, branch, adapter, dev, dt);
                 // NO USER LORA HERE, deliberately. The build must produce the
                 // plain weights and nothing else, so this entry is valid for
                 // every job regardless of stack; the stack is applied to the
@@ -1403,17 +1404,13 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         if (!dit_sig_ || *dit_sig_ != lkey) {
             dit_->clear_loras();
             torch::Tensor curve_grid;
-            if (!req.resolved_loras.empty()
-                && std::filesystem::exists(h3_adaln_curve_grid_path())) {
-                try {
-                    auto gf = SafetensorsFile::open(h3_adaln_curve_grid_path());
-                    for (const auto& k : gf->keys()) {
-                        curve_grid = gf->materialize(k).to(device_).to(torch::kFloat32);
-                        break;
-                    }
-                } catch (const std::exception& e) {
-                    spdlog::warn("[minimax-h3] adaLN curve grid unreadable ({})", e.what());
-                }
+            if (!req.resolved_loras.empty() && bundle_.h3_adaln_curve_grid) {
+                auto file = bundle_.h3_adaln_curve_grid.read();
+                auto keys = file->keys();
+                std::sort(keys.begin(), keys.end());
+                if (keys.size() != 1)
+                    throw std::runtime_error("h3: adaLN curve grid must contain exactly one tensor");
+                curve_grid = file->materialize(keys.front()).to(device_, torch::kFloat32);
             }
             for (const auto& [bag, scale] : req.resolved_loras) {
                 ComponentLoadScope _lr(StageKind::APPLY_LORA, bag->label());
@@ -1435,7 +1432,7 @@ void MinimaxH3Pipeline::unload_dit() {
     {
         const ModelSource ds = bundle_.primary ? bundle_.primary : ModelSource(h3_dit_path());
         const auto tag = ds.known_content_tag();
-        const auto want = tag ? payload_hash_of(*tag + ":h3_dit") : ComponentPayloadHash{};
+        const auto want = tag ? payload_hash_of(*tag + ":h3_dit" + bundle_.h3_auxiliary_identity) : ComponentPayloadHash{};
         if (want.valid()) h3_dit_cache().drop(want, device_, dtype_);
         if (dit_payload_ != ComponentPayloadHash{} && dit_payload_ != want)
             h3_dit_cache().drop(dit_payload_, device_, dtype_);

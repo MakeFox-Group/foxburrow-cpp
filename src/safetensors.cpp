@@ -283,6 +283,12 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_selected(
     return open_impl(path, true, expected_version, &prefixes, before_read);
 }
 
+std::shared_ptr<SafetensorsFile> SafetensorsFile::open_header_selected(
+    const std::filesystem::path& path, const std::vector<std::string>& prefixes,
+    std::optional<FileVersion> expected_version) {
+    return open_impl(path, false, expected_version, &prefixes);
+}
+
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open_header(const std::filesystem::path& path) {
     return open_impl(path, /*read_data=*/false, std::nullopt);
 }
@@ -646,6 +652,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
     }
 
     storage_bytes = HostWeightSlab::aligned_bytes(storage_bytes);
+    self->planned_storage_bytes_ = storage_bytes;
     auto claim = read_data && before_read ? before_read(*self, storage_bytes) : nullptr;
     if (storage_bytes > 0 && read_data) {
         const numa::AllocSteer steer(storage_bytes);

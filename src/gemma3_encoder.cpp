@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/gemma3_encoder.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
@@ -81,7 +82,7 @@ torch::Tensor Gemma3AttentionImpl::forward(const torch::Tensor& x, const torch::
 
     // Scale is 1/sqrt(head_dim); Gemma 3 12B's query_pre_attn_scalar equals
     // head_dim, so the default is already correct.
-    auto o = at::scaled_dot_product_attention(q, k, v, mask);
+    auto o = foxburrow::managed_attention(q, k, v, mask);
     o = o.transpose(1, 2).reshape({B, T, H * D});
     return o_proj->forward(o);
 }

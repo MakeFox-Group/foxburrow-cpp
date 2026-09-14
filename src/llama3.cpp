@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/llama3.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
@@ -125,15 +126,15 @@ torch::Tensor Llama3AttentionImpl::forward(const torch::Tensor& x,
     // For decode (T == 1) we attend over all cached positions, no mask needed.
     torch::Tensor out;
     if (attn_mask.defined()) {
-        out = at::scaled_dot_product_attention(
+        out = foxburrow::managed_attention(
             q, full_k, full_v, attn_mask, /*dropout_p=*/0.0,
             /*is_causal=*/false, /*scale=*/c10::nullopt, /*enable_gqa=*/gqa);
     } else if (T > 1 && (!cache || cache->seen == T)) {
-        out = at::scaled_dot_product_attention(
+        out = foxburrow::managed_attention(
             q, full_k, full_v, /*attn_mask=*/{}, 0.0,
             /*is_causal=*/true, c10::nullopt, gqa);
     } else {
-        out = at::scaled_dot_product_attention(
+        out = foxburrow::managed_attention(
             q, full_k, full_v, /*attn_mask=*/{}, 0.0,
             /*is_causal=*/false, c10::nullopt, gqa);
     }
@@ -176,7 +177,7 @@ torch::Tensor Llama3AttentionImpl::forward_decode(
 
     // Attention over the full cache slab; attn_mask gates valid positions.
     const bool gqa = (cfg_.num_heads != cfg_.num_kv_heads);
-    auto out = at::scaled_dot_product_attention(
+    auto out = foxburrow::managed_attention(
         q, cache->k, cache->v, attn_mask, /*dropout_p=*/0.0,
         /*is_causal=*/false, /*scale=*/c10::nullopt, /*enable_gqa=*/gqa);
 
@@ -417,10 +418,6 @@ void Llama3ModelImpl::load_from(
         auto t = find_and_load(shards, p + "lm_head.weight", device, true);
         lm_head_.set_data(t);
     }
-
-    // 5. Precompute RoPE for a reasonable default length. Captions rarely
-    //    exceed 1k tokens; pre-build to 4096 to avoid mid-generation rebuild.
-    precompute_rope_(/*max_seq_len=*/4096, device);
 
     spdlog::info("Llama3 loaded: {} layers, hidden={}, vocab={}, device={}",
                  cfg_.num_layers, cfg_.hidden_size, cfg_.vocab_size,

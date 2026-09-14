@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/unet.hpp"
 #include <atomic>
@@ -188,7 +189,7 @@ torch::Tensor CrossAttentionImpl::forward_regional_single_(
     k = k.view({N, -1,      H, D}).transpose(1, 2);       // [N, H, 77, D]
     v = v.view({N, -1,      H, D}).transpose(1, 2);
 
-    auto attn = at::scaled_dot_product_attention(
+    auto attn = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
     // [N, H, seq, D] → [N, seq, H*D]
     attn = attn.transpose(1, 2).contiguous().view({N, seq_len, inner});
@@ -224,7 +225,7 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
                 auto q = to_q->forward(qsrc).view({1, Tq, H, D}).transpose(1, 2);
                 auto k = to_k->forward(bex).view({1, Tk, H, D}).transpose(1, 2);
                 auto v = to_v->forward(bex).view({1, Tk, H, D}).transpose(1, 2);
-                auto a = at::scaled_dot_product_attention(
+                auto a = foxburrow::managed_attention(
                     q, k, v, /*attn_mask=*/{}, 0.0, /*is_causal=*/false);
                 return a.transpose(1, 2).contiguous().view({1, Tq, H * D});
             };
@@ -259,7 +260,7 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
                     auto q = to_q->forward(uncond_hs).view({1, Tq, H, D}).transpose(1, 2);
                     auto k = to_k->forward(utx).view({1, Tk, H, D}).transpose(1, 2);
                     auto v = to_v->forward(utx).view({1, Tk, H, D}).transpose(1, 2);
-                    auto a = at::scaled_dot_product_attention(
+                    auto a = foxburrow::managed_attention(
                         q, k, v, /*attn_mask=*/{}, 0.0, /*is_causal=*/false);
                     uncond_out = a.transpose(1, 2).contiguous()
                                    .view({1, Tq, H * D});
@@ -387,7 +388,7 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
         }
     }
 
-    auto out = at::scaled_dot_product_attention(
+    auto out = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
 
     {

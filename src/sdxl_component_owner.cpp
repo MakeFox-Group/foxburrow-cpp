@@ -1522,43 +1522,12 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
         tok_vae_ = kNoTenant;
     }
 
-    // Components in `keep` that are NOT YET LOADED need cleared room NOW —
-    // they'll register as resident immediately after this returns. Already-
-    // loaded keep components are tracked by the registry (resident_bytes_), so
-    // the ledger's available_bytes() already accounts for them; don't add them.
-    std::size_t unloaded_keep_bytes = 0;
-    auto bytes_if_unloaded = [&](ComponentKind k, TenantId t) {
-        if (keep.count(k) == 0) return;
-        // A NON-NULL TOKEN IS NOT PROOF OF RESIDENCY.
-        //
-        // release_unet_handle() and the CLIP releases deliberately KEEP their
-        // tokens after dropping the module handle (any_component_pinned reads
-        // them, and unet_baked_sig_ records which variant was last resolved),
-        // and the entry may have been evicted since. Treating the token as
-        // "resident" charged 0 for a component that then loaded ~5 GiB.
-        if (t != kNoTenant && card().model_resident(t)) return;
-        unloaded_keep_bytes += real_size_for(k);
-    };
-    bytes_if_unloaded(ComponentKind::CLIP_L, tok_clip_l_);
-    bytes_if_unloaded(ComponentKind::CLIP_G, tok_clip_g_);
-    bytes_if_unloaded(ComponentKind::VAE,    tok_vae_);
-    // UNet, with the extra case that broke this: a PENDING STACK CHANGE means
-    // the resident variant is not the one this stage will run. get_unet() drops
-    // it and resolves a DIFFERENT keyed master (clean and each baked stack are
-    // separate masters), so a full ~5 GiB load lands immediately after this
-    // reservation returns. Charging 0 because "a UNet is resident" reserved the
-    // activation only -- measured as `keep={UNet} hold=1536 MiB room=1536 MiB`
-    // followed by "loading UNet (...#bake=...)" and an OOM at 19 MiB free.
-    //
-    // Same shape as the Flux2 under-reservation the plan documents: reserve,
-    // then load on the next line, having charged nothing for the load.
+    const auto selected = StageResourcePlanScope::current();
+    if (!selected || !selected->complete)
+        throw std::logic_error("SDXL component access requires a committed stage plan");
+    (void)activation_bytes;
+    (void)out_pixels;
     const bool unet_variant_changing = (pending_bake_sig_ != unet_baked_sig_);
-    if (keep.count(ComponentKind::UNet) != 0 &&
-        (unet_variant_changing ||
-         tok_unet_ == kNoTenant ||
-         !card().model_resident(tok_unet_))) {
-        unloaded_keep_bytes += real_size_for(ComponentKind::UNet);
-    }
 
     // Two-tier active sets for the registry's eviction:
     //   hard_active = LOADED keep components — never evict.
@@ -1664,30 +1633,8 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     kn(ComponentKind::VAE,    "VAE");
     if (keep_summary.empty()) keep_summary = "<none>";
 
-    // hold = transient peak kept reserved for the stage (activations + cuDNN
-    //        workspace). room = hold + components about to load.
-    const std::size_t hold = activation_bytes + cudnn_workspace_bytes_;
-    const std::size_t room = hold + unloaded_keep_bytes;
-
-    spdlog::info("[{}] ensure_vram (ledger): model='{}' keep={{{}}} hold={:.0f} MiB "
-                 "[act={:.0f}+cudnn={:.0f}] room={:.0f} MiB [+unloaded-keep={:.0f}] "
-                 "available={:.0f} MiB",
-                 device_.str(), label_, keep_summary,
-                 hold / (1024.0 * 1024.0),
-                 activation_bytes / (1024.0 * 1024.0),
-                 cudnn_workspace_bytes_ / (1024.0 * 1024.0),
-                 room / (1024.0 * 1024.0),
-                 unloaded_keep_bytes / (1024.0 * 1024.0),
-                 card().available_bytes() / (1024.0 * 1024.0));
-
-    std::size_t required = room;
-    for (const auto& component : card().residency_snapshot())
-        if ((component.token == tok_unet_ && keep.count(ComponentKind::UNet))
-            || (component.token == tok_vae_ && keep.count(ComponentKind::VAE))
-            || (component.token == tok_clip_l_ && keep.count(ComponentKind::CLIP_L))
-            || (component.token == tok_clip_g_ && keep.count(ComponentKind::CLIP_G)))
-            required += component.bytes;
-    require_stage_capacity(card(), required);
+    spdlog::debug("[{}] stage components model='{}' keep={{{}}} durable={} workspace={}",
+        device_.str(), label_, keep_summary, selected->durable_bytes(), selected->workspace_bytes());
 
     // audit HIGH #2: pin the in-use components (the keep set + the at-output LoRA)
     // BEFORE admission so a concurrent stage / OOM-recovery cannot evict them — and
@@ -1709,8 +1656,6 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // Components outside this stage remain eligible for cost-based eviction.
     (void)soft_active;
     auto stage_guard = card().pin(stage_pins);
-    if (device_.is_cuda() && room > 0)
-        (void)fb::FbCudaAllocator::make_room(device_.index(), room);
 
     // THE COLD-LOAD TWIN of the pin-by-name fix (run121 black render,
     // 2026-08-10 14:49:47): a freshly-loaded UNet's slot was REFILLED by a

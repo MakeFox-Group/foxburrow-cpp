@@ -389,8 +389,8 @@ public:
         // dispatcher; when SafetensorsFile stopped being an mmap and became a
         // full RAM read that meant ~34 GiB read per H3 submission just to
         // carry four handles around. A ModelSource is a path with a lazily
-        // parsed header (no data read, no fd kept). Loaders that go cold call
-        // .read() for a transient full read and let it die. See model_source.hpp.
+        // parsed header (no data read, no fd kept). CPU stages prepare selected
+        // storage; .read() only returns that retained storage. See model_source.hpp.
         ModelSource                             primary;       // ZImage/Flux2/LTX/H3 DiT (NOT used by SDXL)
         ModelSource                             vae;           // ZImage/Flux2/LTX/H3 VAE — OR — SDXL standalone override
         ModelSource                             text_encoder;  // ZImage/Flux2/LTX/H3
@@ -402,6 +402,10 @@ public:
         // MiniMax-H3 only: the audio autoencoder. Its own slot because H3 has
         // TWO autoencoders that are separately evictable components.
         ModelSource                             audio_vae;
+        ModelSource                             h3_vdn_branch;
+        ModelSource                             h3_vdn_adapter;
+        ModelSource                             h3_adaln_curve_grid;
+        std::string                             h3_auxiliary_identity;
         std::shared_ptr<const SDXLCheckpoint>   sdxl_ckpt;     // SDXL only; const is load-bearing
         // GPU-RESIDENT bake (bake_backend=gpu): the LoRA stack (+ canonical sig) to merge W+=Δ straight
         // into the resident device UNet in get_unet, on the denoise card — no host bag, no D2H/H2D

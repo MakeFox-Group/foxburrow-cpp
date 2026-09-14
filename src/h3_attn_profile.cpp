@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 // Attention-sparsity profiler for the MiniMax-H3 DiT — see the header.
 
 #include "foxburrow/h3_attn_profile.hpp"
@@ -125,12 +126,12 @@ torch::Tensor h3_windowed_attention(const torch::Tensor& q, const torch::Tensor&
     // They are ~2% of the sequence and are what conditions the whole clip; the
     // saving is in the video rows and the risk is not worth the rounding error.
     if (vs > 0) {
-        out.narrow(2, 0, vs) = at::scaled_dot_product_attention(
+        out.narrow(2, 0, vs) = foxburrow::managed_attention(
             q.narrow(2, 0, vs), k, v);
     }
     const int64_t tail = S - (vs + ctx.video_rows);
     if (tail > 0) {
-        out.narrow(2, vs + ctx.video_rows, tail) = at::scaled_dot_product_attention(
+        out.narrow(2, vs + ctx.video_rows, tail) = foxburrow::managed_attention(
             q.narrow(2, vs + ctx.video_rows, tail), k, v);
     }
 
@@ -156,7 +157,7 @@ torch::Tensor h3_windowed_attention(const torch::Tensor& q, const torch::Tensor&
             vv = torch::cat({v.narrow(2, 0, pre_end),
                              v.narrow(2, win_lo, win_hi - win_lo)}, 2);
         }
-        out.narrow(2, vs + f * L, L) = at::scaled_dot_product_attention(
+        out.narrow(2, vs + f * L, L) = foxburrow::managed_attention(
             q.narrow(2, vs + f * L, L), kk, vv);
     }
     return out;

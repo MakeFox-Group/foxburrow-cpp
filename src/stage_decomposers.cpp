@@ -2,6 +2,9 @@
 
 #include "foxburrow/cost_model.hpp"   // vram_coeff coefficient home
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/gpus.hpp"
+#include "foxburrow/sdxl_resource_plan.hpp"
+#include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/image_io.hpp"     // decode_image_bytes (Enhance source stage)
 #include "foxburrow/lora_bake.hpp"    // bake_on_gpu (gate the off-GPU CPU bake prep stage)
 #include "foxburrow/flux2_pipeline.hpp"
@@ -78,6 +81,61 @@ std::shared_ptr<GenerateJob> generate_job_for(const Stage& s)
     return gj;
 }
 
+std::size_t tensor_storage_bytes(const std::vector<std::int64_t>& shape,
+                                 c10::ScalarType dtype) {
+    std::size_t elements = 1;
+    for (const auto extent : shape) {
+        if (extent <= 0) throw std::invalid_argument("nonpositive stage tensor extent");
+        elements = checked_resource_mul(elements, static_cast<std::size_t>(extent));
+    }
+    return checked_resource_mul(elements, c10::elementSize(dtype));
+}
+
+StageResourcePlan noise_resource_plan(const Stage& stage, const Gpu& card,
+    const std::vector<std::int64_t>& shape, c10::ScalarType output_dtype) {
+    const auto job = generate_job_for(stage);
+    const auto fp32 = tensor_storage_bytes(shape, c10::kFloat);
+    StageResourcePlan plan;
+    plan.representation = "seeded-noise";
+    plan.output_bytes = tensor_storage_bytes(shape, output_dtype);
+    if (job->params().subseed_strength > 0.0f) {
+        auto reduced_shape = shape;
+        reduced_shape.erase(reduced_shape.begin() + 2);
+        const auto reduced = tensor_storage_bytes(reduced_shape, c10::kFloat);
+        // slerp holds low/high, both normalized tensors, two scaled products,
+        // and their sum; dot, omega, sine and both blend factors stay live.
+        const auto blend_peak = checked_resource_add(checked_resource_mul(fp32, 7),
+            checked_resource_mul(reduced, 5));
+        plan.activation_bytes = blend_peak - plan.output_bytes;
+        plan.library_workspace_bytes = std::max(
+            fp32_reduction_workspace(card.cuda_index(), shape, 2),
+            fp32_reduction_workspace(card.cuda_index(), reduced_shape, -1));
+        if (output_dtype != c10::kFloat)
+            plan.activation_bytes = std::max(plan.activation_bytes, fp32);
+    } else if (output_dtype != c10::kFloat) {
+        plan.activation_bytes = fp32;
+    }
+    plan.complete = true;
+    return plan;
+}
+
+StageResourcePlan image_pack_resource_plan(const std::vector<torch::Tensor>& inputs,
+                                          std::size_t simultaneous_float_buffers) {
+    if (inputs.size() != 1 || !inputs.front().defined())
+        throw std::logic_error("image packing plan has no source image");
+    const auto& image = inputs.front();
+    if (!at::isFloatingType(image.scalar_type()))
+        throw std::logic_error("image packing requires floating point image input");
+    StageResourcePlan plan;
+    plan.representation = "rgb-u8-pack";
+    // Pointwise transforms preserve input dtype. The converted byte image
+    // remains live until its blocking host transfer has completed.
+    plan.activation_bytes = checked_resource_mul(image.nbytes(), simultaneous_float_buffers);
+    plan.output_bytes = static_cast<std::size_t>(image.numel());
+    plan.complete = true;
+    return plan;
+}
+
 class GenerateHostPrepStage final : public Stage {
 public:
     GenerateHostPrepStage(JobId job, SchedulingClass sc, ModelRef model,
@@ -87,7 +145,7 @@ public:
     StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
-    std::vector<StageResourcePlan> resource_plans(const Gpu&) const override {
+    std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
         plan.representation = "host-preparation";
         plan.complete = true;
@@ -119,7 +177,7 @@ public:
     StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
-    std::vector<StageResourcePlan> resource_plans(const Gpu&) const override {
+    std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
         plan.representation = "stage-host-storage";
         plan.complete = true;
@@ -525,6 +583,14 @@ public:
     }
     StageRole role() const override { return StageRole::Prep; }   // off-GPU cpu_bake lane
     std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&,
+        const std::vector<torch::Tensor>&) const override {
+        StageResourcePlan plan;
+        plan.representation = "host-tensor-operation";
+        plan.complete = true;
+        return {std::move(plan)};
+    }
+
     std::size_t footprint_pixels() const override { return 0; }
     void run(Lane&, foxburrow::StageBus&) override {
         auto gj  = generate_job_for(*this);
@@ -553,6 +619,14 @@ public:
     }
     StageRole role() const override { return StageRole::Prep; }   // off-GPU cpu_load lane
     std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&,
+        const std::vector<torch::Tensor>&) const override {
+        StageResourcePlan plan;
+        plan.representation = "host-tensor-operation";
+        plan.complete = true;
+        return {std::move(plan)};
+    }
+
     std::size_t footprint_pixels() const override { return 0; }
     void run(Lane&, foxburrow::StageBus&) override {
         auto gj  = generate_job_for(*this);
@@ -662,6 +736,8 @@ private:
 // unlike the VRAM-driven VAE_DECODE_TILED).
 class SdxlDenoiseStage : public Stage {
 public:
+    torch::Device input_device(const Gpu&, std::size_t) const override { return torch::kCPU; }
+
     // UNet only. The CLIPs are deliberately NOT kept: text_encode has already
     // run and its output is on the CPU, so a card holding only the CLIP pair
     // saves this stage nothing -- which is exactly the over-credit the
@@ -764,6 +840,8 @@ private:
 // when it actually tiled.
 class SdxlVaeDecodeFinalStage : public Stage {
 public:
+    torch::Device input_device(const Gpu&, std::size_t) const override { return torch::kCPU; }
+
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return sdxl_keep_keys(*this, {SdxlComp::Vae});
     }
@@ -836,6 +914,14 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return 16ull * kMiB;                            // CPU decode; negligible
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&,
+        const std::vector<torch::Tensor>&) const override {
+        StageResourcePlan plan;
+        plan.representation = "host-tensor-operation";
+        plan.complete = true;
+        return {std::move(plan)};
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
@@ -884,6 +970,8 @@ public:
 // capability is `upscale` (not `sdxl_hires`).
 class SdxlEsrganStage : public Stage {
 public:
+    torch::Device input_device(const Gpu&, std::size_t) const override { return torch::kCPU; }
+
     // The upscaler is not an SDXL component and is addressed by its own file
     // identity, so it is not expressible through sdxl_keep_keys(). Its
     // residency is protected at the forward by esrgan_common's keep-set. See
@@ -945,6 +1033,8 @@ private:
 // GPU through SdxlBaseContext.
 class SdxlVaeEncodeHiresStage : public Stage {
 public:
+    torch::Device input_device(const Gpu&, std::size_t) const override { return torch::kCPU; }
+
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return sdxl_keep_keys(*this, {SdxlComp::Vae});
     }
@@ -983,15 +1073,7 @@ public:
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(generate_job_for(*this));
-        // Pull upscaled image from upstream Esrgan stage's ctx slot.
-        // Hand over the base TextEncode's prompts exactly as SdxlDenoiseStage
-        // does: this phase never reads the conditioning, and without `pre`
-        // the pipeline re-encoded the whole prompt (CLIP load + LoRA apply +
-        // every chunk) just to discard it. Empty encoded (regional) → the
-        // pipeline falls back to its local encode as before.
-        const SDXLPipeline::EncodedPrompts* pre =
-            ctx->encoded.pos_sequence.defined() ? &ctx->encoded : nullptr;
-        auto enc = pipe->hires_vae_encode_only(ctx->hires_upscaled, req, pre);
+        auto enc = pipe->hires_vae_encode_only(ctx->hires_upscaled, req);
         ctx->hires_x_pre_noise = enc.x_hr_pre_noise;
         ctx->hires_width       = enc.hr_width;
         ctx->hires_height      = enc.hr_height;
@@ -1020,6 +1102,8 @@ private:
 // interpolate is microseconds, so keep_set is empty and the cost is the tensor.
 class SdxlLatentUpscaleHiresStage : public Stage {
 public:
+    torch::Device input_device(const Gpu&, std::size_t) const override { return torch::kCPU; }
+
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     SdxlLatentUpscaleHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
                                 OutputRef base_ref, int consumers,
@@ -1047,6 +1131,15 @@ public:
                               * 4 * 2;
         return 2 * lat;
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&,
+        const std::vector<torch::Tensor>&) const override {
+        StageResourcePlan plan;
+        plan.representation = "host-latent-resize";
+        plan.output_bytes = sizeof(float); // Completion marker; resize itself is on the host.
+        plan.complete = true;
+        return {std::move(plan)};
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         (void)take_or_cached(bus, 0, torch::kCPU);
         auto ctx = SdxlBaseContextRegistry::instance().get_or_create(generate_job_for(*this));
@@ -1080,6 +1173,8 @@ private:
 
 class SdxlFinalizeStage : public Stage {
 public:
+    torch::Device input_device(const Gpu&, std::size_t) const override { return torch::kCPU; }
+
     // Touches no GPU weights (expected_vram_cost is ~16 MiB of image buffer).
     // NOTE: this stage inherits the job's ModelRef including the UNet subkind,
     // which is what earned it a phantom full-UNet affinity bonus under the old
@@ -1098,6 +1193,14 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return 16ull * kMiB;
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&,
+        const std::vector<torch::Tensor>&) const override {
+        StageResourcePlan plan;
+        plan.representation = "host-tensor-operation";
+        plan.complete = true;
+        return {std::move(plan)};
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto img_t = take_or_cached(bus, 0, torch::kCPU);
@@ -1383,6 +1486,13 @@ public:
             static_cast<std::size_t>(std::max(1, height_) / 8) * 4;
         return std::max<std::size_t>(latent_bytes * 2, 16ull * kMiB);
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        if (width_ <= 0 || height_ <= 0 || width_ % 16 || height_ % 16)
+            throw std::invalid_argument("Z-Image noise geometry must be divisible by 16");
+        return {noise_resource_plan(*this, card, {1, 16, height_ / 8, width_ / 8}, c10::kFloat)};
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
@@ -1489,6 +1599,11 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return 16ull * kMiB;
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return {image_pack_resource_plan(inputs, 3)};
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
@@ -1623,6 +1738,14 @@ public:
             static_cast<std::size_t>(std::max(1, height_) / 16) * 2;
         return std::max<std::size_t>(lat_bytes * 2, 16ull * kMiB);
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        if (width_ <= 0 || height_ <= 0 || width_ % 16 || height_ % 16)
+            throw std::invalid_argument("Flux2 noise geometry must be divisible by 16");
+        const auto tokens = checked_resource_mul(height_ / 16, width_ / 16);
+        return {noise_resource_plan(*this, card, {1, static_cast<std::int64_t>(tokens), 128}, c10::kBFloat16)};
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
@@ -1731,6 +1854,11 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return 16ull * kMiB;
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return {image_pack_resource_plan(inputs, 3)};
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
@@ -1871,6 +1999,16 @@ public:
             static_cast<std::size_t>(std::max(1, height_) / 8) * 4;
         return std::max<std::size_t>(latent_bytes * 2, 16ull * kMiB);
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        int h = height_ / 8, w = width_ / 8;
+        h += h & 1; w += w & 1;
+        auto plan = noise_resource_plan(*this, card, {1, 16, h, w}, c10::kFloat);
+        if (!generate_job_for(*this)->params().init_image.empty())
+            plan.complete = false; // Image conditioning also needs its prepared VAE operation.
+        return {std::move(plan)};
+    }
+
     // img2img/enhance VAE-encodes the init image here (can allocate ~3 GiB); the cheap txt2img
     // noise path can't OOM. Retriable so a fragmentation OOM re-runs deterministically (no bus
     // input — re-reads req) instead of failing the job outright.
@@ -1990,6 +2128,11 @@ public:
     }
     StageRole role() const override { return StageRole::TailDrain; }
     std::size_t expected_vram_cost(const Gpu&) const override { return 16ull * kMiB; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return {image_pack_resource_plan(inputs, 2)};
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);

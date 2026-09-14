@@ -1,10 +1,14 @@
 #include "foxburrow/nvfp4_native.hpp"
+#include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/Exceptions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 #include <mutex>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 
 namespace foxburrow::nvfp4 {
@@ -40,6 +44,19 @@ struct Preference {
     Preference(const Preference&) = delete;
 };
 
+void configure_operation(Matmul& operation, bool with_bias) {
+    operation.set(CUBLASLT_MATMUL_DESC_TRANSA, CUBLAS_OP_T);
+    operation.set(CUBLASLT_MATMUL_DESC_TRANSB, CUBLAS_OP_N);
+    operation.set(CUBLASLT_MATMUL_DESC_POINTER_MODE, CUBLASLT_POINTER_MODE_DEVICE);
+    operation.set(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
+    operation.set(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
+    operation.set(CUBLASLT_MATMUL_DESC_FAST_ACCUM, std::int8_t{0});
+    if (with_bias) {
+        operation.set(CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, CUDA_R_16BF);
+        operation.set(CUBLASLT_MATMUL_DESC_EPILOGUE, CUBLASLT_EPILOGUE_BIAS);
+    }
+}
+
 // Hardware block scales are arranged in 128-row by 4-column tiles.
 at::Tensor to_blocked(const at::Tensor& scale) {
     const int64_t rows = scale.size(0), cols = scale.size(1);
@@ -53,6 +70,51 @@ at::Tensor to_blocked(const at::Tensor& scale) {
     return padded.view({row_blocks, 128, col_blocks, 4}).permute({0, 2, 1, 3})
         .reshape({-1, 4, 32, 4}).transpose(1, 2).reshape({padded_rows, padded_cols}).contiguous();
 }
+}
+
+std::shared_ptr<const LinearPlan> prepare_linear(int device, std::int64_t m,
+    std::int64_t n, std::int64_t k, bool with_bias, std::size_t limit) {
+    TORCH_CHECK(m > 0 && n > 0 && k > 0 && k % 16 == 0, "nvfp4: invalid planned GEMM geometry");
+    using Key = std::tuple<int, std::int64_t, std::int64_t, std::int64_t, bool, std::size_t>;
+    static std::mutex mutex;
+    static std::map<Key, std::weak_ptr<const LinearPlan>> cache;
+    const Key key{device, m, n, k, with_bias, limit};
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = cache.find(key); found != cache.end())
+            if (auto ready = found->second.lock()) return ready;
+    }
+    auto* arena = fb::FbCudaAllocator::instance().arena(device);
+    TORCH_CHECK(arena, "nvfp4: planning requires a managed physical arena");
+    auto claim = arena->driver_claim();
+    TORCH_CHECK(claim, "nvfp4: algorithm planning device is unavailable or capturing");
+    c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+    Matmul operation;
+    configure_operation(operation, with_bias);
+    Layout a(CUDA_R_4F_E2M1, k, n, k), b(CUDA_R_4F_E2M1, k, m, k);
+    Layout c(CUDA_R_16BF, n, m, n), d(CUDA_R_16BF, n, m, n);
+    Preference preference;
+    checked(cublasLtMatmulPreferenceSetAttribute(preference.value,
+        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit)), "workspace limit");
+    cublasLtMatmulHeuristicResult_t selected{};
+    int count = 0;
+    checked(cublasLtMatmulAlgoGetHeuristic(at::cuda::getCurrentCUDABlasLtHandle(), operation.value,
+        a.value, b.value, c.value, d.value, preference.value, 1, &selected, &count), "algorithm selection");
+    TORCH_CHECK(count > 0 && selected.state == CUBLAS_STATUS_SUCCESS && selected.workspaceSize <= limit,
+        "nvfp4: no supported planned GEMM algorithm for ", m, "x", n, "x", k);
+    auto plan = std::make_shared<LinearPlan>();
+    plan->cuda_index = device; plan->m = m; plan->n = n; plan->k = k;
+    plan->with_bias = with_bias; plan->workspace_bytes = selected.workspaceSize;
+    plan->algorithm = std::make_shared<cublasLtMatmulAlgo_t>(selected.algo);
+    {
+        std::lock_guard lock(mutex);
+        auto& slot = cache[key];
+        if (auto peer = slot.lock()) return peer;
+        slot = plan;
+        for (auto it = cache.begin(); it != cache.end();)
+            if (it->second.expired()) it = cache.erase(it); else ++it;
+    }
+    return plan;
 }
 
 bool has_nvfp4_tensorcores(torch::Device device) {
@@ -87,6 +149,29 @@ at::Tensor nvfp4_linear(const at::Tensor& input, const at::Tensor& weight,
     TORCH_CHECK(n > 0 && m > 0, "nvfp4: empty matrix");
     TORCH_CHECK(weight_blocks.numel() >= ((n + 127) / 128 * 128) * ((k / 16 + 3) / 4 * 4),
                 "nvfp4: weight scale storage is smaller than the padded block layout");
+    const bool with_bias = bias.defined() && bias.numel();
+    const auto resources = StageResourcePlanScope::current();
+    std::shared_ptr<const LinearPlan> plan;
+    if (resources) {
+        for (const auto& candidate : resources->nvfp4_plans) {
+            if (candidate->cuda_index == device.index() && candidate->m == m &&
+                candidate->n == n && candidate->k == k && candidate->with_bias == with_bias) {
+                plan = candidate;
+                break;
+            }
+        }
+        TORCH_CHECK(plan,
+            "nvfp4: GEMM geometry was omitted from the committed stage plan");
+    }
+    TORCH_CHECK(resources || !fb::ExecutionScope::current(),
+        "nvfp4: GPU stage has no committed resource plan");
+    if (!plan) plan = prepare_linear(device.index(), m, n, k, with_bias,
+        resources ? resources->library_workspace_bytes : at::cuda::getCUDABlasLtWorkspaceSize());
+    auto* arena = fb::FbCudaAllocator::instance().arena(device.index());
+    TORCH_CHECK(arena, "nvfp4: execution requires a managed physical arena");
+    auto device_claim = arena->device_claim();
+    TORCH_CHECK(device_claim, "nvfp4: execution device is unavailable");
+    fb::LifetimeScope transient(fb::Lifetime::Transient);
     auto [packed, block_scale, global_scale] = quant_activation_cuda(input);
     auto activation_blocks = to_blocked(block_scale);
     // Every invocation owns its alpha and beta on this device and stream. The
@@ -104,37 +189,22 @@ at::Tensor nvfp4_linear(const at::Tensor& input, const at::Tensor& weight,
     // Row-major output [m,n] is column-major [n,m]. Transpose the packed
     // weight operand [k,n], then multiply by packed activations [k,m].
     Matmul operation;
-    operation.set(CUBLASLT_MATMUL_DESC_TRANSA, CUBLAS_OP_T);
-    operation.set(CUBLASLT_MATMUL_DESC_TRANSB, CUBLAS_OP_N);
-    operation.set(CUBLASLT_MATMUL_DESC_POINTER_MODE, CUBLASLT_POINTER_MODE_DEVICE);
-    operation.set(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
-    operation.set(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
+    configure_operation(operation, with_bias);
     operation.set(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, weight_blocks.const_data_ptr());
     operation.set(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, activation_blocks.const_data_ptr());
-    operation.set(CUBLASLT_MATMUL_DESC_FAST_ACCUM, std::int8_t{0});
     if (bias_value.defined() && bias_value.numel()) {
         operation.set(CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias_value.const_data_ptr());
-        operation.set(CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, CUDA_R_16BF);
-        operation.set(CUBLASLT_MATMUL_DESC_EPILOGUE, CUBLASLT_EPILOGUE_BIAS);
     }
     Layout a(CUDA_R_4F_E2M1, k, n, k), b(CUDA_R_4F_E2M1, k, m, k);
     Layout c(CUDA_R_16BF, n, m, n), d(CUDA_R_16BF, n, m, n);
-    Preference preference;
-    const auto workspace_bytes = at::cuda::getCUDABlasLtWorkspaceSize();
-    void* workspace = at::cuda::getCUDABlasLtWorkspace();
-    checked(cublasLtMatmulPreferenceSetAttribute(preference.value, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                &workspace_bytes, sizeof(workspace_bytes)), "workspace limit");
+    auto workspace = fb::FbCudaAllocator::instance().allocate(plan->workspace_bytes);
     auto handle = at::cuda::getCurrentCUDABlasLtHandle();
-    cublasLtMatmulHeuristicResult_t algorithm{};
-    int available = 0;
-    checked(cublasLtMatmulAlgoGetHeuristic(handle, operation.value, a.value, b.value, c.value, d.value,
-                                         preference.value, 1, &algorithm, &available), "algorithm selection");
-    TORCH_CHECK(available > 0, "nvfp4: no supported GEMM algorithm for ", m, "x", n, "x", k);
+    const auto* algorithm = static_cast<const cublasLtMatmulAlgo_t*>(plan->algorithm.get());
     // beta is zero. cuBLAS requires a distinct non-null C address but does not
     // read C; the weight buffer remains owned through completion as well.
     checked(cublasLtMatmul(handle, operation.value, alpha.const_data_ptr(), weight.const_data_ptr(), a.value,
                           packed.const_data_ptr(), b.value, beta.const_data_ptr(), weight.const_data_ptr(), c.value,
-                          output.mutable_data_ptr(), d.value, &algorithm.algo, workspace, workspace_bytes,
+                          output.mutable_data_ptr(), d.value, algorithm, workspace.get(), plan->workspace_bytes,
                           c10::cuda::getCurrentCUDAStream(device.index()).stream()), "matrix multiply");
     auto sizes = input.sizes().vec();
     sizes.back() = n;

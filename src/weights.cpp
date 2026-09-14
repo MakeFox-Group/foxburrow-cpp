@@ -74,24 +74,11 @@ void copy_one(torch::Tensor& dst,
     // The dtype the GPU param wants. If target_dtype is supplied it MUST
     // agree with the module's tensor dtype (caller's responsibility); the
     // effective destination dtype is the module tensor's.
-    const c10::ScalarType want = dst.scalar_type();
-
-    const torch::Tensor* upload_src = &src_cpu;
-    torch::Tensor convert_buf;
-    if (src_cpu.scalar_type() != want) {
-        // Slow path: this hits only when the Weights bag was built at a
-        // dtype that differs from the module's. The steady state is
-        // matched dtype (Weights built at config.inference_dtype, module
-        // also built at config.inference_dtype) and this branch is never
-        // taken. When it IS taken, the per-tensor clone+cast is correct
-        // but pays the convert cost on every load_into call rather than
-        // once at cache-fill time.
-        convert_buf = src_cpu.to(want).contiguous();
-        upload_src = &convert_buf;
-        ++stats.converted;
-        stats.converted_bytes += static_cast<std::size_t>(convert_buf.nbytes());
-    }
-    (void)target_dtype;   // contract signal only; effective dtype = dst.scalar_type()
+    if (src_cpu.scalar_type() != dst.scalar_type() ||
+        !shapes_equal(src_cpu.strides(), dst.strides()) ||
+        !src_cpu.is_non_overlapping_and_dense() || !dst.is_non_overlapping_and_dense())
+        throw std::logic_error("Weights::load_into requires prepared source layout for '" + key + "'");
+    (void)target_dtype;
 
     // ONE cudaMemcpyAsync PER TENSOR, and cudaMemcpyBatchAsync does NOT beat it
     // here. Tried, measured, reverted -- recorded so it is not tried again.
@@ -119,188 +106,12 @@ void copy_one(torch::Tensor& dst,
     // the contiguous-slice benchmark predicted for the same chunk counts.
     PinnedStagingRing::instance().copy_h2d(
         dst.data_ptr(),
-        upload_src->data_ptr(),
-        upload_src->nbytes(),
+        src_cpu.data_ptr(),
+        src_cpu.nbytes(),
         stream.stream(),
         dst.device().index());
-    stats.bytes_copied += static_cast<std::size_t>(upload_src->nbytes());
+    stats.bytes_copied += static_cast<std::size_t>(src_cpu.nbytes());
 }
-
-// §5.4 D25 — coalesced super-block uploads. A checkpoint's load is
-// thousands of small tensors; one DMA each pays per-transfer setup that
-// dwarfs the bytes. Small same-device tensors pack into a 32 MiB host
-// slab, ride ONE copy_h2d into a device scratch, then scatter with
-// device-side async copies (cheap launches, no PCIe setup). Large
-// tensors keep the direct pipelined path. Scratches stay alive in the
-// caller until the copy stream syncs — the D2Ds are ordered on it.
-struct SlabPacker {
-    static constexpr std::size_t kSmall = std::size_t(4) << 20;
-    static constexpr std::size_t kSlab  = std::size_t(32) << 20;
-    struct Ent { void* dst; std::size_t off, n; };
-
-    // PINNED SLAB, not a std::vector.
-    //
-    // This was `std::vector<std::uint8_t> host` -- pageable. Every small tensor
-    // was memcpy'd into it and the slab was then handed to copy_h2d, which had
-    // to stage it AGAIN through the pinned ring. So the fast path for the
-    // commonest case in a checkpoint went: pinned master -> pageable vector ->
-    // pinned ring -> GPU. Two host copies before a byte moved.
-    //
-    // And it IS the commonest case: an fp8 SDXL UNet is 3204 MiB across 2310
-    // tensors, ~1.4 MiB average, so nearly everything is under the 4 MiB
-    // kSmall threshold and took this path. Measured single-lane at 4.5-5.0
-    // GB/s while H3 -- which bypasses the slab entirely, one big tensor per
-    // copy -- reached 13.4 GB/s on the same link.
-    //
-    // A page-locked slab lets copy_h2d's direct-DMA path fire, so the sequence
-    // becomes: pinned master -> pinned slab -> GPU. One host copy, which is
-    // what the coalescing is FOR (2310 small DMAs would cost far more in
-    // per-transfer setup than one memcpy does in bandwidth).
-    struct PinnedSlab {
-        std::uint8_t* p   = nullptr;
-        std::size_t   cap = 0;
-        std::size_t   len = 0;
-        bool          pinned = false;
-        void ensure(std::size_t want) {
-            if (cap >= want) return;
-            release();
-            if (cudaHostAlloc(reinterpret_cast<void**>(&p), want,
-                              cudaHostAllocDefault) == cudaSuccess) {
-                cap = want; pinned = true; return;
-            }
-            cudaGetLastError();
-            // Pinned memory is finite. Fall back to ordinary memory rather than
-            // failing the load; copy_h2d still stages it through the ring.
-            p = static_cast<std::uint8_t*>(std::malloc(want));
-            cap = p ? want : 0; pinned = false;
-        }
-        void release() {
-            if (!p) return;
-            if (pinned) cudaFreeHost(p); else std::free(p);
-            p = nullptr; cap = 0; len = 0; pinned = false;
-        }
-        ~PinnedSlab() { release(); }
-        std::uint8_t* data() { return p; }
-        std::size_t   size() const { return len; }
-        // PRE-SIZED TO THE FULL SLAB, always. Growing in place would have to
-        // preserve what is already packed, and ensure() frees the old buffer --
-        // so a grow mid-slab would silently drop every tensor packed so far.
-        // flush() runs before kSlab is exceeded, so one allocation covers the
-        // life of the packer and no grow ever happens.
-        void resize(std::size_t n) { ensure(n > kSlab ? n : kSlab); len = n; }
-        void clear() { len = 0; }
-    };
-    PinnedSlab                host;
-    std::vector<Ent>          ents;
-    int                       device = -1;
-    cudaStream_t              stream{};
-    std::vector<torch::Tensor>& keep_alive;
-    std::uint64_t             slabs = 0, packed = 0;
-    // THE SLAB IS READ ASYNCHRONOUSLY. Since f686c09 pinned it, copy_h2d's
-    // pinned fast path enqueues ONE async DMA that reads host.p directly and
-    // returns — and the next add()'s memcpy overwrote the slab while that DMA
-    // was still in flight: torn fp16 weights, NaN forwards. The blast radius
-    // was exactly the models with PAGEABLE masters (pinned sources bypass the
-    // slab) — the bgremover and upscaler — whose corrupt resident copies then
-    // served 100%-blank alpha for every job (prod 2026-08-25/26). One event
-    // per slab, awaited before any reuse of the buffer AND before the
-    // destructor frees pinned memory the DMA may still be reading.
-    cudaEvent_t               slab_done{};
-    bool                      slab_pending = false;
-
-    void await_slab_() {
-        if (!slab_pending) return;
-        (void)cudaEventSynchronize(slab_done);
-        slab_pending = false;
-    }
-
-    explicit SlabPacker(std::vector<torch::Tensor>& keep) : keep_alive(keep) {}
-    ~SlabPacker() {
-        await_slab_();
-        if (slab_done) (void)cudaEventDestroy(slab_done);
-    }
-
-    bool add(torch::Tensor& dst, const torch::Tensor& src, LoadStats& stats) {
-        const std::size_t n = static_cast<std::size_t>(src.nbytes());
-        if (n > kSmall || !dst.is_contiguous() || !src.is_contiguous())
-            return false;
-        // AN ALREADY-PINNED SOURCE IS NOT PACKED, and this was MEASURED both
-        // ways rather than reasoned about -- an earlier version of this comment
-        // justified the bypass with a "~5 us per launch" estimate and a
-        // CLIP-G-vs-H3 comparison that confounded packing with tensor size.
-        //
-        // Controlled A/B on the same three LTX components, same build, same
-        // link, warm restores only:
-        //
-        //                       pinned+direct (this)   pinned+packed
-        //   LTX-Connector        13.83 GB/s  (88%)     12.86 GB/s  (82%)
-        //   LTX-AudioConnector   13.64 GB/s  (87%)     10.63 GB/s  (67%)
-        //   LTX-VAE               6.43 GB/s  (41%)      5.89 GB/s  (37%)
-        //
-        // Packing lost on EVERY component, so the memcpy into the slab costs
-        // more than the launches it saves once the source is already page-locked
-        // -- which is exactly what the slab's second purpose (getting bytes into
-        // pinned memory) existed to buy, and that purpose is gone.
-        //
-        // A pageable source still packs, which is the case the slab was built
-        // for and the one where its memcpy earns its keep.
-        if (src.is_pinned()) return false;
-        const int dev = dst.device().index();
-        if (device >= 0 && dev != device) flush();
-        device = dev;
-        stream = at::cuda::getCurrentCUDAStream(dev).stream();
-        if (host.size() + n > kSlab) flush();
-        // The previous slab's DMA must land before this write reuses the
-        // buffer (see slab_done above).
-        await_slab_();
-        const std::size_t off = host.size();
-        host.resize(off + n);
-        if (host.data() == nullptr) {   // ensure() failed (pinned AND malloc): take the direct path, don't memcpy into null
-            host.clear();
-            ents.clear();   // nothing packed can be in a slab that has no buffer
-            return false;
-        }
-        std::memcpy(host.data() + off, src.data_ptr(), n);
-        ents.push_back({dst.data_ptr(), off, n});
-        stats.bytes_copied += n;
-        ++packed;
-        return true;
-    }
-
-    void flush() {
-        if (ents.empty()) { host.clear(); return; }
-        auto scratch = torch::empty(
-            {static_cast<long>(host.size())},
-            torch::TensorOptions()
-                .dtype(torch::kUInt8)
-                .device(torch::Device(torch::kCUDA,
-                                      static_cast<c10::DeviceIndex>(device))));
-        PinnedStagingRing::instance().copy_h2d(
-            scratch.data_ptr(), host.data(), host.size(), stream, device);
-        // Hold the scratch NOW: the H2D above is in flight into it, and the
-        // scatter below can throw -- unwinding before the push freed the block
-        // under the DMA.
-        keep_alive.push_back(scratch);
-        auto* base = static_cast<std::uint8_t*>(scratch.data_ptr());
-        for (const auto& e : ents) {
-            const auto rc = cudaMemcpyAsync(e.dst, base + e.off, e.n,
-                                            cudaMemcpyDeviceToDevice, stream);
-            if (rc != cudaSuccess)   // a failed upload must fail the load, not report success
-                throw std::runtime_error(std::string("weights: slab scatter failed: ") + cudaGetErrorString(rc));
-        }
-        // Mark when this slab's reads are over so the next reuse can wait for
-        // exactly that, instead of racing the DMA (see slab_done above).
-        if (!slab_done)
-            (void)cudaEventCreateWithFlags(&slab_done, cudaEventDisableTiming);
-        if (slab_done) {
-            (void)cudaEventRecord(slab_done, stream);
-            slab_pending = true;
-        }
-        ++slabs;
-        host.clear();
-        ents.clear();
-    }
-};
 
 }  // namespace
 
@@ -606,6 +417,19 @@ void Weights::retain_storage(std::shared_ptr<HostWeightSlab> storage) {
         slabs_.push_back(std::move(storage));
 }
 
+void Weights::retain_shared_storage(const Weights& source) {
+    for (const auto& storage : source.slabs_) {
+        if (!storage) continue;
+        for (const auto& [key, value] : params_) {
+            (void)key;
+            if (value.defined() && storage->contains(value.const_data_ptr())) {
+                retain_storage(storage);
+                break;
+            }
+        }
+    }
+}
+
 bool Weights::reserve_storage(std::size_t bytes) {
     if (bytes == 0) return true;
     slabs_.reserve(slabs_.size() + 1);
@@ -865,31 +689,14 @@ LoadStats Weights::load_into(torch::nn::Module& module,
     LoadStats stats;
     std::unordered_set<std::string> consumed;
 
-    // §5.4 / D24: the copies run on a POOL COPY STREAM, not the lane's
-    // compute stream — a resident load now overlaps its own lane's compute
-    // (the block prefetcher proved this exact pattern). The host-side
-    // synchronize at the end preserves today's visibility contract: by the
-    // time load_into returns, every copy has retired, so any stream the
-    // caller uses next observes the weights.
-    std::optional<c10::cuda::CUDAStreamGuard> copy_guard;
+    // Keep uploads on the stage's tracked stream so partial-load unwinding
+    // cannot release a destination before its pending writes have completed.
     std::optional<at::cuda::CUDAStream> copy_stream;
-    if (device.is_cuda()) {
-        copy_stream = at::cuda::getStreamFromPool(/*isHighPriority=*/false,
-                                                  device.index());
-        copy_guard.emplace(*copy_stream);
-    }
-
-    std::vector<torch::Tensor> slab_scratches;
-    SlabPacker packer(slab_scratches);
-    const auto load_one = [&](torch::Tensor& t, const torch::Tensor& src,
+    if (device.is_cuda()) copy_stream = at::cuda::getCurrentCUDAStream(device.index());
+    const auto load_one = [&](torch::Tensor& target, const torch::Tensor& source,
                               const std::string& name) {
-        // Packable: CUDA target, matching shape+dtype, small, contiguous.
-        if (t.device().is_cuda() && shapes_equal(src.sizes(), t.sizes()) &&
-            src.scalar_type() == t.scalar_type() &&
-            packer.add(t, src, stats))
-            return;
         ++stats.direct_tensors;
-        copy_one(t, src, target_dtype, name, stats);
+        copy_one(target, source, target_dtype, name, stats);
     };
 
     for (const auto& kv : module.named_parameters(/*recurse=*/true)) {
@@ -926,17 +733,8 @@ LoadStats Weights::load_into(torch::nn::Module& module,
         consumed.insert(name);
         ++stats.buffers_loaded;
     }
-    packer.flush();
-    stats.packed_tensors = packer.packed;
-    stats.slabs_flushed  = packer.slabs;
 
     if (copy_stream.has_value()) {
-        // CHECKED (round-6 audit): this is the one point that declares the
-        // load good, and it used to discard the rc — a failed upload then
-        // reported full bytes_copied and the module forwarded on unwritten
-        // weights (the checksum stamps AFTER the load, so it would have
-        // blessed them). flush() already throws from here, so every caller
-        // handles a throw; the packer awaits its slab before scratch frees.
         if (const auto e = cudaStreamSynchronize(copy_stream->stream()); e != cudaSuccess)
             throw std::runtime_error(std::string("Weights::load_into: copy stream failed: ") +
                                      cudaGetErrorString(e));

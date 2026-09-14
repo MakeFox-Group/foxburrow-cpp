@@ -13,6 +13,8 @@ Completed source milestones (build and workload validation remain below):
 [x] Re-select bounded execution alternatives when a physical claim fails; remove scalar scheduler admission gates.
 [x] Add per-stage host preparation and stage-held source storage for the five generic generation families.
 [x] Wire GPU stage/engine/model preferences alongside placement prohibitions through INI policy.
+[x] Add explicit convolution, attention and NVFP4 operator plans and enforce declared geometry at execution.
+[x] Move caption source reads, image preprocessing and prompt tokenization into CPU preparation.
 
 These milestones describe implemented mechanisms, not completed release gates.
 

@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/siglip2.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
@@ -21,7 +22,7 @@ torch::Tensor load_one(const std::vector<std::shared_ptr<SafetensorsFile>>& shar
 {
     for (auto& s : shards) {
         if (s->get(key)) {
-            return s->materialize(key).to(device).contiguous();
+            return s->materialize_ready(key, at::kBFloat16).to(device);
         }
     }
     throw std::runtime_error("SigLIP2 load: missing key " + key);
@@ -29,8 +30,7 @@ torch::Tensor load_one(const std::vector<std::shared_ptr<SafetensorsFile>>& shar
 
 // Assign a tensor to a model parameter, casting dtype if needed.
 void assign(torch::Tensor& dst, const torch::Tensor& src) {
-    auto t = (src.scalar_type() == dst.scalar_type()) ? src : src.to(dst.scalar_type());
-    dst.set_data(t);
+    dst.set_data(src);
 }
 
 }  // namespace
@@ -75,7 +75,7 @@ torch::Tensor SigLIPAttentionImpl::forward(const torch::Tensor& x) {
     auto k = k_proj->forward(x).view({B, T, cfg_.num_heads, cfg_.head_dim}).transpose(1, 2);
     auto v = v_proj->forward(x).view({B, T, cfg_.num_heads, cfg_.head_dim}).transpose(1, 2);
     // Bidirectional attention — no mask, not causal.
-    auto out = at::scaled_dot_product_attention(
+    auto out = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
     out = out.transpose(1, 2).contiguous().view({B, T, cfg_.num_heads * cfg_.head_dim});
     return out_proj->forward(out);

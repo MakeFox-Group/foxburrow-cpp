@@ -147,7 +147,11 @@ public:
 
     // Current footprint declaration. Resource-plan migration replaces family estimates.
     virtual std::size_t expected_vram_cost(const Gpu& g) const = 0;
-    virtual std::vector<StageResourcePlan> resource_plans(const Gpu& g) const;
+    virtual std::vector<StageResourcePlan> resource_plans(
+        const Gpu& g, const std::vector<torch::Tensor>& inputs) const;
+    virtual torch::Device input_device(const Gpu& card, std::size_t) const {
+        return card.device();
+    }
     std::vector<StageResourcePlan> resource_plans_for_inputs(
         const Gpu& g, const std::vector<torch::Tensor>& inputs) const;
     void commit_resource_plan(int cuda_index, StageResourcePlan plan) const {

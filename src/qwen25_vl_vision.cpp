@@ -1,3 +1,4 @@
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/qwen25_vl_vision.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
@@ -47,8 +48,13 @@ void Qwen25VLVisionImpl::load_from(const std::vector<std::shared_ptr<Safetensors
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     device_ = device;
     dt_ = dt;
-    auto L = [&](const std::string& k, bool req = true) {
-        return find_and_load(shards, k, device, dt, req);
+    if (!named_buffers(false).is_empty())
+        throw std::logic_error("qwen25-vit: construct a new module for a new device copy");
+    std::size_t source_index = 0;
+    auto L = [&](const std::string& key, bool required = true) {
+        auto value = find_and_load(shards, key, device, dt, required);
+        if (value.defined()) value = register_buffer("source_" + std::to_string(source_index++), value);
+        return value;
     };
 
     // patch_embed: Conv3d [1280,3,2,14,14] → flatten to [1280, 1176] matmul weight.
@@ -190,9 +196,9 @@ torch::Tensor Qwen25VLVisionImpl::forward(const torch::Tensor& pixel_values,
         for (int fb : cfg_.fullatt_blocks) if (fb == i) full = true;
         torch::Tensor att;
         if (full)
-            att = at::scaled_dot_product_attention(qh, kh, vh, {}, 0.0, false);
+            att = foxburrow::managed_attention(qh, kh, vh, {}, 0.0, false);
         else
-            att = at::scaled_dot_product_attention(qh, kh, vh, wmask, 0.0, false);
+            att = foxburrow::managed_attention(qh, kh, vh, wmask, 0.0, false);
         att = att.squeeze(0).permute({1, 0, 2}).contiguous().view({N, H * D});
         auto attn_out = torch::matmul(att, b.proj_w.t()) + b.proj_b;
         x = x + attn_out;

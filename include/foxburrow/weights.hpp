@@ -166,6 +166,7 @@ public:
     void retain_preparation(std::shared_ptr<HostStorageClaim> lifetime);
     // Retain a shared physical source allocation without making another copy.
     void retain_storage(std::shared_ptr<HostWeightSlab> storage);
+    void retain_shared_storage(const Weights& source);
     void insert_host(std::string stripped_key, const torch::Tensor& cpu_tensor);
 
     // Thread-safe placement into declared storage, followed by direct conversion.

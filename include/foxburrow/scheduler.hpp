@@ -70,6 +70,7 @@ struct Schedulable {
     struct Input {
         int         source_gpu = -1;   // -1 = host pinned
         std::size_t bytes_pcie = 0;
+        std::function<int(const Gpu&)> destination_for;
     };
     std::vector<Input> inputs;
 };

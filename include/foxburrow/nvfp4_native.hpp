@@ -9,6 +9,20 @@
 
 namespace foxburrow::nvfp4 {
 
+struct LinearPlan {
+    int cuda_index = -1;
+    std::int64_t m = 0, n = 0, k = 0;
+    bool with_bias = false;
+    std::size_t workspace_bytes = 0;
+    std::shared_ptr<const void> algorithm;
+};
+
+// Select an algorithm from tensor metadata before quantizing activations or
+// allocating its output. The algorithm owns no GPU pointers or mutable scalars.
+std::shared_ptr<const LinearPlan> prepare_linear(int cuda_index,
+    std::int64_t m, std::int64_t n, std::int64_t k, bool with_bias,
+    std::size_t workspace_limit);
+
 // True iff the device has NVFP4 tensor cores
 // (compute capability >= 10.0: sm_100 datacentre, sm_120 consumer Blackwell).
 bool has_nvfp4_tensorcores(torch::Device device);

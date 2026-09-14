@@ -22,23 +22,11 @@ namespace foxburrow {
 class ModelBase;
 enum class ModelFamily;
 
-// A weight file's IDENTITY plus its HEADER -- never its bytes.
-//
-// This is what a Pipeline::Bundle carries and what a loader closure captures.
-// It replaces shared_ptr<SafetensorsFile> at both places, and the difference
-// is the whole point of the change: a SafetensorsFile now holds its entire
-// data section in RAM (no mmap, no fd -- see safetensors.hpp), so keeping one
-// around "for the header" or "in case the loader re-runs" was keeping tens of
-// GiB of duplicate host memory around and pinning it for the life of every
-// master. Measured on the way in: prepare_pipeline opened all four H3 files
-// per job -- ~34 GiB read per submission -- to answer questions the header
-// answers by itself.
-//
-// So: identity + header here, always cheap (open_header reads no tensor data
-// and closes the file before it returns). Bytes only through read(), which
-// hands back a TRANSIENT SafetensorsFile the caller must let die when its
-// loader returns. Nothing about a ModelSource keeps a file open, and nothing
-// about it keeps a data section resident.
+// A weight file's immutable identity and header, with a weak reference to its
+// prepared storage. CPU preparation reads selected ranges under pool admission;
+// execution read() only returns resident storage and never accesses disk.
+// The stage owns prepared sources through asynchronous GPU completion. Cached
+// loader closures retain identity without retaining entire source files forever.
 //
 // Construction captures a file version with stat; headers and content hashes
 // are lazy. This is an immutable execution snapshot: metadata, identity and

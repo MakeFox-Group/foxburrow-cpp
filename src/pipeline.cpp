@@ -592,7 +592,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                   const SdxlPreEncodedIn* pre,
                                   const SdxlHiresLatentResume* hires_resume) {
     auto aux_finder_ = aux_finder;
-    auto vae_aux_finder_ = vae_aux_finder;
+    (void)vae_aux_finder;
     auto upscaler_aux_finder_ = upscaler_aux_finder;
     // Handles released on EVERY exit, throws included (D2). The staged
     // mid-function releases stay — they free bytes earlier on success; this
@@ -1342,15 +1342,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             img01 = masking_fill(img01, mask_proc.to(device, img01.dtype()), /*clamp01=*/true);
 
         // 5. VAE encode (VRAM-aware tiled; tile_size=0 → selector auto-tiles).
-        const int enc_tile_batch = (req.vae_enc_tile_batch > 0)
-                                 ? req.vae_enc_tile_batch
-                                 : std::max(1, req.vae_tile_batch);
         auto t_enc0 = std::chrono::steady_clock::now();
         init_latent = sdxl_vae_encode_to_latent(
-            mgr, img01, device, dtype,
-            /*tile_size=*/req.vae_tile_size,
-            req.vae_tile_overlap, enc_tile_batch,
-            {ComponentKind::VAE});
+            mgr, img01, dtype, req.vae_tile_overlap, {ComponentKind::VAE});
         auto t_enc1 = std::chrono::steady_clock::now();
         spdlog::info("img2img VAE.encode: {} ms (latent [{},{},{},{}])",
                      std::chrono::duration_cast<std::chrono::milliseconds>(t_enc1 - t_enc0).count(),
@@ -3341,8 +3335,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                          encode_dev.str(), esrgan_was_remote);
 
             auto z_scaled = sdxl_vae_encode_to_latent(
-                mgr, up, encode_dev, dtype,
-                enc_tile, enc_overlap, enc_tile_batch, keep_decode);
+                mgr, up.to(device), dtype, enc_overlap, keep_decode);
             up = torch::Tensor();   // free pre-encode image
 
             // Transfer latent back to local device for hires denoise (UNet
@@ -3681,11 +3674,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     }
 
     auto img = sdxl_vae_decode_to_image(
-        mgr, x_final,
-        req.vae_tile_size,
-        req.vae_tile_overlap,
-        req.vae_tile_batch,
-        vae_aux_finder_);
+        mgr, x_final, req.vae_tile_overlap);
 
     // [-1, 1] → [0, 1]
     auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);                 // [1, 3, H, W]
@@ -4705,11 +4694,7 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
     // accumulated → aux picks the OTHER card thinking it's roomier,
     // even though that card's true free is lower than reported).
     auto img = sdxl_vae_decode_to_image(
-        (*this), x_final,
-        req.vae_tile_size,
-        req.vae_tile_overlap,
-        req.vae_tile_batch,
-        /*vae_aux_finder=*/nullptr);
+        (*this), x_final, req.vae_tile_overlap);
     // Identical post-VAE conversion to sdxl_generate_impl: [-1,1] → uint8 HWC.
     auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
 
@@ -4845,44 +4830,27 @@ GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
 // SdxlDenoiseStage can resume on a possibly-different GPU.
 SDXLPipeline::HiresEncodeResult
 SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
-                                    const GenerateParams& req,
-                                    const EncodedPrompts* pre)
+                                   const GenerateParams& req)
 {
+    SDXLPipeline::HandleScope handles{this};
     apply_vae_dtype(req);
-    if (req.hires_upscale <= 1.001f) {
-        throw std::invalid_argument(
-            "hires_vae_encode_only called with hires_upscale <= 1");
-    }
-    SdxlSplitDecodeOut split;
-    split.skip_after_hires_encode = true;
-    // Same hydration as hires_denoise_only. This phase returns at the
-    // phase-split exit before the conditioning is ever read, so a local
-    // encode here is pure waste — but sdxl_generate_impl's Stage 1 runs
-    // unconditionally, and without `pre` it re-loaded both CLIPs, re-applied
-    // the at-output LoRA stack and re-encoded every chunk (32 s on a
-    // 123-chunk prompt, billed as VAE_ENCODE compute). The fast path's own
-    // guards (regional / advanced-cond) still force the local encode where
-    // the precomputed tensors would be wrong.
-    SdxlPreEncodedIn pin{};
-    if (pre && pre->pos_sequence.defined() && pre->neg_sequence.defined()) {
-        pin.pos_sequence = pre->pos_sequence;
-        pin.pos_pooled   = pre->pos_pooled;
-        pin.pos_chunks   = pre->pos_chunks;
-        pin.neg_sequence = pre->neg_sequence;
-        pin.neg_pooled   = pre->neg_pooled;
-        pin.neg_chunks   = pre->neg_chunks;
-    }
-    (void)sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
-                             upscaler_aux_finder_, req,
-                             /*resume_base_image=*/&upscaled,
-                             /*resume_image_pre_upscaled=*/true,
-                             &split,
-                             pin.valid() ? &pin : nullptr);
-    HiresEncodeResult out;
-    out.x_hr_pre_noise = split.x_hr_pre_noise;
-    out.hr_width       = split.width;
-    out.hr_height      = split.height;
-    return out;
+    const int width = static_cast<int>(std::round(req.width * req.hires_upscale / 64.0)) * 64;
+    const int height = static_cast<int>(std::round(req.height * req.hires_upscale / 64.0)) * 64;
+    if (req.hires_upscale <= 1.001f || width != upscaled.width || height != upscaled.height)
+        throw std::invalid_argument("hires VAE encode image does not match requested geometry");
+    if (upscaled.rgb.size() != static_cast<std::size_t>(width) * height * 3)
+        throw std::invalid_argument("hires VAE encode image byte count does not match geometry");
+    const auto host = torch::from_blob(const_cast<std::uint8_t*>(upscaled.rgb.data()),
+        {height, width, 3}, torch::TensorOptions().dtype(torch::kUInt8));
+    const auto image = host.to(device(), inference_dtype()).permute({2, 0, 1})
+        .unsqueeze(0).div(255.0f).clamp(0.0f, 1.0f);
+    const auto latent = sdxl_vae_encode_to_latent(*this, image, inference_dtype(),
+        req.vae_tile_overlap, {ComponentKind::VAE});
+    HiresEncodeResult result;
+    result.x_hr_pre_noise = latent.detach().cpu();
+    result.hr_width = width;
+    result.hr_height = height;
+    return result;
 }
 
 // Phase-split hires step 2: take the x_hr latent from upstream,

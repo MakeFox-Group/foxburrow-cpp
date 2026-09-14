@@ -37,3 +37,21 @@ Required continuation:
   dispatch, and integrate exact retained allocation generations in the allocator.
 - Build and drive the real production-shaped daemon workload only after the
   coordinated implementation batch is substantially complete.
+
+
+Current source tranche (not built or workload-validated):
+
+- Resource-plan leaves receive the immutable input snapshot. Input destination
+  is explicit per stage; CPU consumers do not acquire fictional GPU copies.
+- Eleven data/preparation leaves now declare their storage from tensor shape,
+  element type and simultaneous pointwise buffers. Variation noise queries and
+  executes the same installed native fp32 reduction configuration.
+- Removed the independent VAE heuristic selector. VAE execution consumes the
+  committed tile geometry and batch. SDXL VAE helpers no longer choose a second
+  GPU, retry after OOM by silently shrinking tiles, or add another workspace
+  ceiling to the committed declaration.
+- Hires SDXL VAE encoding now directly encodes its supplied image. It no longer
+  enters the generation body and conditionally reloads text encoders.
+- Metadata interfaces carry selected convolution, attention and NVFP4 library
+  algorithms. Full neural-family liveness and transformed-device-layout
+  enumeration remain incomplete and therefore cannot yet admit production work.

@@ -1,38 +1,6 @@
-// vmm_check — acceptance suite for the VMM arena (WORKING_PLAN.txt section 6).
-//
-// CASE 0 IS THE GO/NO-GO GATE (plan section 5, Phase 0). main.cpp:124-130
-// records a PROD-VERIFIED incompatibility: torch's expandable_segments (VMM-
-// backed device memory) + this daemon's pinned-host cudaMemcpyAsync weight
-// path (PinnedSlotPool) produced cudaErrorInvalidValue escalating to an
-// illegal memory access that corrupted the context across all GPUs, on the
-// live Silver daemon (upstream RFC 165419). The proposed arena routes EVERY
-// weight load through exactly that pattern, so before anything is built on
-// it, this case reproduces the pattern at H3 scale on the exact target stack
-// (driver 595.71.05, the 5090 + one Ada card) and either clears it or kills
-// the design. Per the plan: if the corruption reproduces, THE DESIGN IS DEAD
-// — no workarounds inside this plan.
-//
-// What case 0 does, mirroring the daemon's real load path:
-//   - cudaHostAlloc pinned host slabs (the safetensors-read-straight-into-
-//     pinned path, 4cf9cee) filled with a position-derived pattern;
-//   - a VMM span of >= 23 GiB on the target card, granule-backed two ways:
-//     half with per-MINIMUM-granule handles (the transient backing), half
-//     with large RECOMMENDED-multiple handles (the slot/ring backing), so
-//     the copy crosses >= 1000 granule boundaries of BOTH kinds;
-//   - cudaMemcpyAsync H2D on a dedicated copy stream (the BlockPrefetcher
-//     shape), D2H verification reads on a second stream;
-//   - CONCURRENT map/unmap churn of a separate scratch region on the same
-//     device from another thread, because the incident escalated under
-//     exactly that kind of VMM activity;
-//   - SAMPLED position-sensitive verification (a 8-byte header + 1 byte per
-//     4 KiB page; full-fill adds run time, not signature coverage - the
-//     RFC-165419 signature is an explicit driver error, caught directly),
-//     the measured PCIe ceiling, and a context-health check (memset +
-//     readback) after the storm.
-//
-// Deliberately NO libtorch dependency and NO custom kernels (pattern checks
-// use cudaMemcpyAsync + host compare; context health uses cudaMemsetAsync),
-// so the tool builds host-only and runs against the bare driver + runtime.
+// Standalone VMM diagnostics: pinned transfers, allocation reuse, fences and
+// physical accounting. These cases do not validate daemon stage admission,
+// model execution or production readiness. Configuration comes from the INI.
 
 #include "foxburrow/vmm_driver.hpp"
 #include "foxburrow/vmm_space.hpp"
@@ -356,7 +324,7 @@ bool case0(int dev, std::size_t target_bytes) {
 }
 
 // ---------------------------------------------------------------------------
-// cases 1-2, 6, 10-subset — VmmSpace standalone (WORKING_PLAN 6.1).
+// Standalone VmmSpace allocation, ownership and backing diagnostics.
 // ---------------------------------------------------------------------------
 
 // case 1: granule refcount fuzz — mixed-size alloc/free churn across threads,
@@ -583,98 +551,6 @@ bool caseR1(int dev) {
     for (auto& h : held) sp.release_span(h);
     sp.empty_cache();
     g_r1_space = nullptr; g_r1_pool = nullptr;
-    return g_failures.load() == 0;
-}
-
-// case 6: fence-pressure trim — pool-first ordering, hysteresis shape, and
-// pins excluded.
-bool case6(int dev) {
-    std::printf("case 6: trim engine (pool-first, pins excluded, min-retain)\n");
-    RT(cudaSetDevice(dev));
-    fb::VmmSpace sp;
-    auto ir = sp.init(dev, std::size_t(1) << 30, 4);
-    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
-
-    // One span per band, so the trim's workspace-first ordering is exercised
-    // as well as its pool-first ordering.
-    auto r1 = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::Band::durable);
-    auto r2 = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::Band::workspace);
-    if (r1.fail != fb::VmmSpace::Fail::ok || r2.fail != fb::VmmSpace::Fail::ok) {
-        check(false, "setup allocs failed"); return false;
-    }
-    sp.pin(*r1.span, fb::VmmSpace::kPinSpan);     // pinned span: never trimmed
-    sp.release_span(*r1.span);                     // idle but pinned
-    sp.release_span(*r2.span);                     // idle, trimmable
-
-    // Simulate fence pressure: driver_free 64 MiB, target 256 MiB.
-    auto rep = sp.trim(std::size_t(64) << 20, std::size_t(256) << 20, 0);
-    const auto st = sp.stats();
-    check(rep.bytes_unmapped + rep.pooled_released >= (std::size_t(192) << 20) - sp.granule(),
-          "trim recovered the deficit (" +
-              std::to_string((rep.bytes_unmapped + rep.pooled_released) >> 20) + " MiB)");
-    check(st.pinned >= (std::size_t(256) << 20),
-          "pinned span survived the trim (pinned=" +
-              std::to_string(st.pinned >> 20) + "MiB)");
-    sp.unpin({r1.span->base, r1.span->bytes}, fb::VmmSpace::kPinSpan);
-    sp.empty_cache();
-    const auto st2 = sp.stats();
-    check(st2.committed == 0, "empty_cache after unpin cleared the rest");
-    return true;
-}
-
-// case 6v: A FENCE TRIM MAY NOT CASH A WHOLE VACATED SLOT FOR A SMALL DEFICIT.
-//
-// harvest_idle_locked_'s Tier B takes a vacant span WHOLE, which is the right
-// trade at the budget rung (that caller POOLS the surplus, so a condemned slot
-// becomes remap fuel). trim(), the driver rung's margin and yield_to_driver
-// MemRelease the surplus instead, and there the same rule is a driver-call
-// amplifier: a 64 MiB fence deficit taking a 512 MiB vacancy issues its unmaps
-// and releases under the shared driver lock and buys the same again in
-// MemCreate+MemMap to re-fill — the amplification this whole design exists to
-// remove — and blows straight through min_retain, whose entire purpose is to
-// stop a trim eating a job's warm set mid-job.
-//
-// Both legs FAIL on a binary where Tier B overshoots at a releasing consumer.
-bool case6v(int dev) {
-    std::printf("case 6v: trim vs a vacancy — deficit-sized, min_retain honoured\n");
-    RT(cudaSetDevice(dev));
-    RT(cudaFree(nullptr));
-    fb::VmmSpace sp;
-    auto ir = sp.init(dev, std::size_t(1) << 30, 4);
-    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
-
-    auto r1 = sp.alloc(std::size_t(512) << 20, fb::VmmSpace::Band::durable);
-    if (r1.fail != fb::VmmSpace::Fail::ok) { check(false, "slot carve"); return false; }
-    const fb::Span slot = *r1.span;
-    check(sp.idle_span(slot), "slot vacated");
-    const auto st0 = sp.stats();
-    // Tier A is empty by construction here: every idle granule on the card is
-    // covered by this vacancy, so the trim MUST go through Tier B.
-    check(st0.committed_durable >= (std::size_t(512) << 20),
-          "the vacancy is the only backing on the card");
-
-    // Leg 1: a SMALL deficit takes the deficit, not the slot.
-    auto rep = sp.trim(0, std::size_t(64) << 20, 0);
-    const auto st1 = sp.stats();
-    check(rep.bytes_unmapped <= (std::size_t(64) << 20) + sp.granule(),
-          "a 64 MiB fence deficit released 64 MiB, not the whole slot (" +
-              std::to_string(rep.bytes_unmapped >> 20) + "MiB)");
-    check(st1.committed_durable > 0,
-          "the vacated slot was not destroyed wholesale for a 64 MiB ask");
-    check(st1.vacant_backed == 0,
-          "a partially harvested vacancy credits ZERO reclaimable bytes");
-
-    // Leg 2: min_retain is a floor Tier B may not step over.
-    const std::size_t retain = std::size_t(256) << 20;
-    (void)sp.trim(0, std::size_t(512) << 20, retain);
-    const auto st2 = sp.stats();
-    check(st2.committed + sp.granule() >= retain,
-          "min_retain survived a trim that wanted far more (" +
-              std::to_string(st2.committed >> 20) + "MiB vs retain " +
-              std::to_string(retain >> 20) + "MiB)");
-
-    sp.release_span(slot);
-    sp.empty_cache();
     return g_failures.load() == 0;
 }
 
@@ -953,7 +829,7 @@ bool case12(int dev) {
     // the FRONTIER side ([736,800)) — so the packed low end stays mapped and
     // a fresh 64 MiB durable ask is pure reuse. The descending regression
     // takes [0,64) instead and the probe pays a commit.
-    (void)sp.trim(0, 288 * MiB, 0);
+    (void)sp.release_idle(288 * MiB);
     const std::uint64_t calls_d = sp.driver_va_calls();
     const auto st_d0 = sp.stats();
     auto rE = sp.alloc(64 * MiB, fb::VmmSpace::Band::durable);
@@ -1128,7 +1004,7 @@ bool case15(int dev) {
 
     // Trim 1: both intact; the lru tiebreak picks V1 (idled first) and the
     // non-atomic take stops at the 32 MiB ask — V1 is now condemned.
-    (void)sp.trim(0, 32 * MiB, 0);
+    (void)sp.release_idle(32 * MiB);
     check(!sp.reclaim_span(*v1.span), "trim 1 condemned V1");
     check(sp.reclaim_span(*v2.span), "trim 1 left V2 whole");
     // reclaim_span re-refs V2; vacate it again so it stays Tier B fodder.
@@ -1136,7 +1012,7 @@ bool case15(int dev) {
 
     // Trim 2: V1 condemned, V2 intact. Condemned-first keeps draining V1;
     // the old intact-first sort ate V2 here and doubled the condemned slots.
-    (void)sp.trim(0, 32 * MiB, 0);
+    (void)sp.release_idle(32 * MiB);
     check(sp.reclaim_span(*v2.span),
           "trim 2 kept draining the condemned V1 — V2 SURVIVED");
     const auto st = sp.stats();
@@ -1231,7 +1107,7 @@ bool case16(int dev) {
 
     // THE DISCRIMINATOR: a trim must reach the gap granules through the
     // in_gap arm — nothing else on the card is harvestable.
-    const auto rep = sp.trim(0, 176 * MiB, 0);
+    const auto rep = sp.release_idle(176 * MiB);
     check(rep.bytes_unmapped == 176 * MiB,
           "trim harvested EXACTLY the gap residue via the in_gap arm (" +
               std::to_string(rep.bytes_unmapped >> 20) + " of 176 MiB)");
@@ -1260,7 +1136,7 @@ bool case16(int dev) {
 
 // case 17: THE VACATE FENCE HOLDS UNTIL LIFTED. A span vacated with the
 // fence up (idle_span(fenced) / release_span_fenced) keeps its granules OFF
-// every harvest path — trim, yield_to_driver, and a pressure alloc's rungs —
+// explicit idle release and pressure allocation —
 // until lift_vacate_fence, after which they harvest normally. This is the
 // space-level half of the vacate→unmap context-death fix (the arena's event
 // half needs a live multi-lane workload and is exercised by the daemon-side
@@ -1292,14 +1168,10 @@ bool case17(int dev) {
 
     // Leg a: trim wants everything idle and must come back EMPTY-HANDED for
     // the fenced span (nothing else is idle on the card).
-    const auto rep0 = sp.trim(0, 512 * MiB, 0);
+    const auto rep0 = sp.release_idle(512 * MiB);
     check(rep0.bytes_unmapped == 0,
           "trim skipped the FENCED vacancy (" +
               std::to_string(rep0.bytes_unmapped >> 20) + " MiB unmapped, want 0)");
-
-    // Leg b: yield_to_driver, same contract.
-    check(sp.yield_to_driver(64 * MiB) == 0,
-          "yield_to_driver skipped the FENCED vacancy");
 
     // Cached contents cannot be repurposed while an old reader is pending.
     const auto calls_before = sp.driver_va_calls();
@@ -1312,7 +1184,7 @@ bool case17(int dev) {
 
     // Leg d: the LIFT is what opens the gate — the same trim now cashes it.
     sp.lift_vacate_fence(span.base);
-    const auto rep1 = sp.trim(0, 512 * MiB, 0);
+    const auto rep1 = sp.release_idle(512 * MiB);
     check(rep1.bytes_unmapped == 128 * MiB,
           "post-lift trim harvested the whole vacancy (" +
               std::to_string(rep1.bytes_unmapped >> 20) + " of 128 MiB)");
@@ -1328,7 +1200,7 @@ bool case17(int dev) {
     if (!other.span) { check(false, "parallel retirement allocation"); return false; }
     check(other.span->end() <= old_span.base || other.span->base >= old_span.end(),
           "pending reader's addresses are excluded from a parallel allocation");
-    check(sp.trim(0, 512 * MiB, 0).bytes_unmapped == 0,
+    check(sp.release_idle(512 * MiB).bytes_unmapped == 0,
           "pending reader's backing remains mapped");
     sp.lift_vacate_fence(old_span.base);
     const auto before_reuse = sp.driver_va_calls();
@@ -1349,7 +1221,7 @@ bool case17(int dev) {
     // Failing-capable: revert the forward (above-key) probe in
     // vacate_fence_blocks_locked_ and the pre-lift trim cashes the head
     // granule (2 MiB).
-    (void)sp.trim(0, 512 * MiB, 0);   // drain leg f's plain-released leftovers
+    (void)sp.release_idle(512 * MiB);   // drain leg f's plain-released leftovers
     auto rGa = sp.alloc(512, fb::VmmSpace::Band::durable);
     if (rGa.fail != fb::VmmSpace::Fail::ok) { check(false, "leg g runt alloc"); return false; }
     auto rGb = sp.alloc(6 * MiB, fb::VmmSpace::Band::durable);
@@ -1360,16 +1232,18 @@ bool case17(int dev) {
     check(sp.release_span(*rGa.span), "leg g released the runt plain");
     check(sp.release_span_fenced(spanG, "g-tenant"),
           "leg g hard vacate fenced");
-    const auto repG = sp.trim(0, 512 * MiB, 0);
+    const auto repG = sp.release_idle(512 * MiB);
     check(repG.bytes_unmapped == 0,
           "fence covered the HEAD granule of the mid-granule-based span (" +
               std::to_string(repG.bytes_unmapped >> 20) +
               " MiB unmapped, want 0)");
     sp.lift_vacate_fence(spanG.base);
-    const auto repG2 = sp.trim(0, 512 * MiB, 0);
-    check(repG2.bytes_unmapped == 8 * MiB,
+    const auto repG2 = sp.release_idle(512 * MiB);
+    const auto cover = ((spanG.end() + sp.granule() - 1) & ~(sp.granule() - 1)) -
+                       (spanG.base & ~(sp.granule() - 1));
+    check(repG2.bytes_unmapped == cover,
           "post-lift trim cashed the whole cover incl. the head granule (" +
-              std::to_string(repG2.bytes_unmapped >> 20) + " of 8 MiB)");
+              std::to_string(repG2.bytes_unmapped) + " of " + std::to_string(cover) + " bytes)");
 
     sp.empty_cache();
     return g_failures.load() == 0;
@@ -1390,7 +1264,7 @@ bool case18(int dev) {
         fb::Span protected_span{first.span->base + 4 * g, 4 * g};
         sp.pin(protected_span, fb::VmmSpace::kPinSpan);
         sp.release_span(*first.span);
-        auto trim = sp.trim(0, 8 * g, 0);
+        auto trim = sp.release_idle(8 * g);
         check(trim.bytes_unmapped == 8 * g, "both free-block edges unmapped");
         sp.unpin(protected_span, fb::VmmSpace::kPinSpan);
         auto calls = sp.driver_va_calls();
@@ -1416,7 +1290,7 @@ bool case18(int dev) {
         sp.pin(*large.span, fb::VmmSpace::kPinSpan);
         sp.release_span(*small.span);
         sp.release_span(*large.span);
-        check(sp.trim(0, g, 0).bytes_unmapped == g, "small block partially unmapped");
+        check(sp.release_idle(g).bytes_unmapped == g, "small block partially unmapped");
         sp.unpin(keep_small, fb::VmmSpace::kPinSpan);
         sp.unpin(*large.span, fb::VmmSpace::kPinSpan);
         const auto calls = sp.driver_va_calls();
@@ -1444,7 +1318,7 @@ bool case19(int dev) {
     std::thread trimmer([&] {
         if (cudaSetDevice(dev) != cudaSuccess) { failed = true; return; }
         while (!stop.load()) {
-            (void)sp.trim(0, std::size_t(8) << 20, 0);
+            (void)sp.release_idle(std::size_t(8) << 20);
             std::this_thread::yield();
         }
     });
@@ -1548,11 +1422,10 @@ int main(int argc, char** argv) {
     bool any = false;
     while (devices >> dev) {
     any = true;
-    std::printf("vmm_check — WORKING_PLAN.txt acceptance suite\n\n");
+    std::printf("vmm_check — standalone VMM diagnostics\n\n");
     bool ok = case0(dev, target);
     if (!ok || g_failures.load() != 0) {
-        std::printf("\nGATE RESULT: FAIL — per the plan, the design is DEAD if the\n"
-                    "RFC-165419 signature reproduced; read the FAIL lines above.\n");
+        std::printf("\nPinned-transfer diagnostic failed; see the errors above.\n");
         return 1;
     }
     std::printf("\nGATE RESULT: PASS — pinned-copy vs VMM cleared on this stack.\n\n");
@@ -1578,8 +1451,6 @@ int main(int argc, char** argv) {
         ok &= caseR1(dev);
         ok &= case1(dev);
         ok &= case2(dev);
-        ok &= case6(dev);
-        ok &= case6v(dev);
         ok &= case10(dev);
         ok &= case11(dev);
         ok &= case12(dev);

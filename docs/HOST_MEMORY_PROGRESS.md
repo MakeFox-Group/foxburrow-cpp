@@ -271,3 +271,18 @@ Build12 real workload evidence, 2026-09-14:
   device copies remain available for reuse.
 - These corrections await the next accumulated build. H3 output and the other
   failing generation/auxiliary paths have not yet passed the real workload.
+
+Build14 real workload evidence, 2026-09-14:
+
+- JTP-3 passed all 12 concurrent jobs again, with a valid captured daemon
+  window and no tripwires: logs/testset/fa31ff1762204796aba6dd8e107188c7/.
+- H3 passed the corrected ring allocation, then failed its first streamed
+  Qwen layer. The host tensor adapter omitted the Int8 dtype spelling, so
+  packed ConvRot weights were reported as OTHER and incorrectly fell through
+  to the ordinary BF16 loader. The adapter now preserves the I8 spelling;
+  source tensors and the declared packed layout are unchanged. This narrow
+  correction still requires the next accumulated build and real workload.
+- LTX's first-Gemma-MLP workspace deficit remains unresolved. Build12 already
+  contained the Efficient attention output-layout correction; that correction
+  is not an explanation for the later failure. The bounded ordinary-operation
+  source audit found no additional proven Meta/CUDA allocation divergence.

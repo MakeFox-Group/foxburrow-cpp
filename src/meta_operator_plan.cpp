@@ -3,14 +3,30 @@
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/size_class.hpp"
 #include <ATen/ATen.h>
+#include <ATen/ScalarOps.h>
+#include <ATen/AccumulateType.h>
 #include <ATen/Context.h>
+#include <ATen/WrapDimUtilsMulti.h>
 #include <ATen/native/ConvUtils.h>
+#include <ATen/native/layer_norm.h>
 #include <torch/library.h>
 #include <algorithm>
 #include <mutex>
 
 namespace foxburrow {
 namespace {
+at::Tensor pow_scalar_meta(const at::Scalar& base, const at::Tensor& exponent) {
+    auto output = at::empty(exponent.sizes(),
+        exponent.options().dtype(at::result_type(base, exponent)));
+    if (!base.equal(1.0)) {
+        // Native pow.Scalar allocates its output, then a device scalar and
+        // redispatches to Tensor_Tensor. The stock Meta kernel stops after
+        // the output; even that missing scalar changes later best-fit reuse.
+        const auto scalar = at::native::wrapped_scalar_tensor(base, exponent.device());
+        at::pow_out(output, scalar, exponent);
+    }
+    return output;
+}
 thread_local MetaOperatorPlanningScope* active = nullptr;
 }
 MetaOperatorPlanningScope::MetaOperatorPlanningScope(int device, StageResourcePlan& plan,
@@ -40,6 +56,41 @@ std::vector<at::Tensor> MetaOperatorPlanningScope::workspaces(const std::vector<
 }
 
 namespace {
+std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_meta(
+    const at::Tensor& input, c10::SymIntArrayRef normalized_shape,
+    const std::optional<at::Tensor>& weight, const std::optional<at::Tensor>& bias,
+    double eps) {
+    std::vector<std::int64_t> shape;
+    shape.reserve(normalized_shape.size());
+    for (const auto& value : normalized_shape) shape.push_back(value.expect_int());
+    const auto affine_weight = weight.value_or(at::Tensor());
+    const auto affine_bias = bias.value_or(at::Tensor());
+    const auto [rows, columns] = at::native::_check_layer_norm_inputs(input, shape,
+        affine_weight, affine_bias);
+    (void)columns; (void)eps;
+    // Match native CUDA's allocation order and aliasing. The generic composite
+    // implementation uses batch norm and has different temporary storage.
+    const auto contiguous = input.contiguous();
+    const auto gamma = affine_weight.defined() ? affine_weight.contiguous() : at::Tensor();
+    const auto beta = affine_bias.defined() ? affine_bias.contiguous() : at::Tensor();
+    auto output = at::empty_like(contiguous, {}, at::MemoryFormat::Contiguous);
+    const auto options = input.options().dtype(at::toAccumulateType(input.scalar_type(), true));
+    auto mean = at::empty({rows}, options);
+    auto rstd = at::empty({rows}, options);
+    auto statistics_shape = input.sizes().vec();
+    for (std::size_t axis = statistics_shape.size() - shape.size(); axis < statistics_shape.size(); ++axis)
+        statistics_shape[axis] = 1;
+    if (auto* scope = MetaOperatorPlanningScope::current()) ++scope->plan().operator_invocations;
+    return {std::move(output), mean.view(statistics_shape), rstd.view(statistics_shape)};
+}
+at::Tensor flip_meta(const at::Tensor& input, at::IntArrayRef dimensions) {
+    TORCH_CHECK(input.scalar_type() != at::kQUInt4x2 && input.scalar_type() != at::kQUInt2x4,
+                "flip does not support packed quantized input");
+    (void)at::dim_list_to_bitset(dimensions, input.dim());
+    // Installed TensorTransformations.cpp allocates one preserve-format output.
+    // Its TensorIterator reverses strides without allocating input scratch.
+    return at::empty_like(input, at::MemoryFormat::Preserve);
+}
 at::Tensor reflection_pad2d_meta(const at::Tensor& input, c10::SymIntArrayRef padding) {
     TORCH_CHECK((input.dim() == 3 || input.dim() == 4) && padding.size() == 4,
                 "reflection_pad2d requires rank three or four and four padding values");
@@ -150,6 +201,9 @@ void install_meta_operator_planning() {
         implementation->impl("convolution", TORCH_FN(convolution_meta));
         implementation->impl("index_select", TORCH_FN(index_select_meta));
         implementation->impl("reflection_pad2d", TORCH_FN(reflection_pad2d_meta));
+        implementation->impl("flip", TORCH_FN(flip_meta));
+        implementation->impl("native_layer_norm", TORCH_FN(native_layer_norm_meta));
+        implementation->impl("pow.Scalar", TORCH_FN(pow_scalar_meta));
     });
 }
 }  // namespace foxburrow

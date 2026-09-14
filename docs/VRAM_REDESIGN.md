@@ -1176,3 +1176,28 @@ The next restoration run uses two video clients so both H3 and LTX receive
 an early request while image clients exercise the other families. The daemon
 still decides placement and concurrent stage capacity; this changes client
 queue depth, not GPU admission.
+
+## Build 14 outputs and scalar-allocation diagnosis
+
+Build14 ran PID431740 from03:56:28. Canonical run
+242538243fa8417cad121b8924d12c26 passed RRDB index9 with a validated PNG,
+then stopped at its six-error limit: one pass, six errors, four interrupted,
+267 not run. Tagger run fa31ff1762204796aba6dd8e107188c7 passed all12 jobs.
+The background-removal request was interrupted before GPU placement.
+Healthy shutdown completed with exit0 again.
+
+SDXL VAE replay reached the tiled feather-mask path, exposing missing Meta
+flip support. Anima's native_layer_norm fell into an unsupported composite
+batch-normalization path; its explicit Meta hook now matches native CUDA
+output, affine normalization and statistic storage. H3 passed ring allocation
+but its streaming source dtype mapping omitted INT8, incorrectly treating
+ConvRot weights as ordinary BF16; the existing INT8 branch is now selected.
+
+LTX growth diagnostics narrowed the discrepancy to the pre-layer rotary
+construction. Native pow.Scalar allocates output, then a wrapped device scalar
+and redispatches pow.Tensor_Tensor; stock Meta allocated only output. The
+installed cf30153c4c131c8164ee7798e5022d810682e2cb source and binary confirm
+this. A shared Meta override now reproduces that sequence and dtype promotion,
+preserving native arithmetic and exact cached-slot reuse. This covers Gemma,
+H3 rotary construction and LTX DiT. The fixes still require combined workload
+validation; no arbitrary workspace margin was added.

@@ -2,7 +2,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 
 [ ] means unfinished or not yet proven. Mark [x] only when the stated work is complete, with supporting evidence recorded in docs/VRAM_REDESIGN.md.
 
-Current status: build 12 passed SDXL denoising and all 12 JTP-3 jobs again. Broader family coverage found VAE geometry, RRDB metadata padding, H3 ring alignment, BiRefNet workspace, Anima host declaration and LTX text workspace failures. The run recorded 15 errors, four interrupted and 259 not run. The next batch replaces both manual VAE/BiRefNet traces with actual forward replay and corrects the other confirmed declarations; LTX needs exact growth diagnostics. SIGTERM again exited successfully. Service is stopped with Restart=no. Full generation acceptance has not passed.
+Current status: build 14 passed RRDB image output and all 12 JTP-3 jobs. Canonical run stopped automatically with one pass, six errors, four interrupted and 267 not run. New failures identify missing flip/native-layernorm metadata, H3 INT8 streaming dtype mapping, and an omitted scalar-base pow temporary that changes Gemma workspace reuse. Those source fixes are ready for the next build. Background removal was interrupted before GPU execution. SIGTERM again exited successfully. Service is stopped with Restart=no. Full generation acceptance has not passed.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
 

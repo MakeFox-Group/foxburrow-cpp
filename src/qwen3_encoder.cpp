@@ -90,6 +90,7 @@ struct SrcTensor {
 static std::string st_dtype_of(c10::ScalarType t) {
     switch (t) {
         case torch::kUInt8:         return "U8";
+        case torch::kInt8:          return "I8";
         case torch::kFloat8_e4m3fn: return "F8_E4M3";
         case torch::kBFloat16:      return "BF16";
         case torch::kFloat16:       return "F16";

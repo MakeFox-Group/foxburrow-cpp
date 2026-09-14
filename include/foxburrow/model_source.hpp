@@ -45,6 +45,10 @@ public:
     bool empty() const noexcept { return path_.empty(); }
 
     const std::filesystem::path& path() const noexcept { return path_; }
+    bool includes_tensor(std::string_view key) const noexcept {
+        return std::any_of(prefixes_.begin(), prefixes_.end(),
+            [&](const auto& prefix) { return key.starts_with(prefix); });
+    }
     ModelSource selected(std::vector<std::string> prefixes) const {
         std::sort(prefixes.begin(), prefixes.end());
         prefixes.erase(std::unique(prefixes.begin(), prefixes.end()), prefixes.end());
@@ -65,7 +69,8 @@ public:
     // Identity: two sources captured the same file version. Pipeline::
     // set_bundle compares to decide "same bundle as last job".
     friend bool operator==(const ModelSource& a, const ModelSource& b) noexcept {
-        return a.path_ == b.path_ && a.captured_version_ == b.captured_version_;
+        return a.path_ == b.path_ && a.captured_version_ == b.captured_version_ &&
+               a.selection_tag_ == b.selection_tag_;
     }
     friend bool operator!=(const ModelSource& a, const ModelSource& b) noexcept {
         return !(a == b);
@@ -118,20 +123,14 @@ public:
     // secretly reads bytes fails loudly here rather than reading a null base.
     const SafetensorsFile& header() const { return *hdr(); }
 
-    // ---- BYTES: transient, caller-scoped ------------------------------------
-    // Reads the WHOLE data section into RAM and returns it. The caller owns
-    // the result for exactly as long as it needs the bytes -- typically the
-    // body of one loader call -- and lets it go. Do not store this on a
-    // module, a closure, or a Bundle: that is the retention this class exists
-    // to end. If the read cannot fit in RAM the daemon evicts host masters to
-    // make room (safetensors.cpp), because a model that cannot be loaded is a
-    // burrow that cannot work. This always opens the captured path and
-    // propagates read errors, even if metadata survives a move or deletion.
+    // Execution only: obtain the already-prepared selected storage. This
+    // cannot reopen, hash or stat a source. The active stage owns its lifetime.
     std::shared_ptr<SafetensorsFile> read() const;
 
     // CPU preparation resolves and single-flights physical storage before a
     // GPU stage can run. The returned pool owner belongs to the job attempt.
-    std::shared_ptr<ModelBase> prepare(ModelFamily family) const;
+    std::shared_ptr<ModelBase> prepare(ModelFamily family,
+        const SafetensorsFile::TensorPreparations& tensors = {}) const;
 
 private:
     // The process cache owns current headers; this source retains exactly its
@@ -145,15 +144,15 @@ private:
     };
     std::shared_ptr<const SafetensorsFile> hdr() const {
         std::lock_guard<std::mutex> lk(cell_->mu);
+        // The captured immutable header remains valid independently of its
+        // former pathname. Hot geometry/configuration queries never stat disk.
+        if (cell_->header) return cell_->header;
         std::error_code error;
         const auto current = FileVersion::read(path_, error);
         if (!current) {
-            if (error == std::errc::no_such_file_or_directory && cell_->header)
-                return cell_->header;
             throw std::runtime_error("cannot read model header: " +
                                      path_.string() + ": " + error.message());
         }
-        if (cell_->header) return cell_->header;
         if (!captured_version_ || current != captured_version_)
             throw std::runtime_error("model source changed before header capture: " + path_.string());
         auto header = cached_header(path_);

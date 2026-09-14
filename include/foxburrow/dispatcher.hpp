@@ -41,6 +41,15 @@ class Job;
 class GenerateJob;
 struct PreparedSdxlWeights;
 
+struct VlmWeightLayout {
+    std::size_t resident_bytes = 0;
+    std::size_t largest_upload_conversion_bytes = 0;
+    // Qwen's per-row FP8 conversion shapes, in actual loader order. The
+    // quantizer operator planner supplies their temporary-workspace peak.
+    std::vector<std::pair<std::int64_t, std::int64_t>> quantized_linears;
+    std::vector<std::pair<std::int64_t, std::int64_t>> nf4_linears;
+};
+
 // One-job-per-GPU dispatcher.
 //
 // Architecture:
@@ -374,6 +383,7 @@ public:
 
     // Resolve and prepare one shared immutable host master on a CPU stage.
     std::shared_ptr<ModelBase> prepare_vlm_host(const std::string& model_name);
+    VlmWeightLayout vlm_weight_layout(const std::shared_ptr<ModelBase>& prepared) const;
     CaptionSequencePlan vlm_sequence_plan(const std::shared_ptr<ModelBase>& prepared,
         std::int64_t image_height, std::int64_t image_width, const std::string& system_prompt,
         const std::string& user_prompt, int max_new_tokens) const;

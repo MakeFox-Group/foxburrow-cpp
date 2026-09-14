@@ -41,6 +41,7 @@ struct JoyCaptionOptions {
 
 struct CaptionSequencePlan {
     std::vector<std::int64_t> prompt_ids;
+    std::vector<std::int64_t> position_ids;
     std::int64_t image_position = 0;
     std::int64_t image_tokens = 0;
     std::int64_t prefill_tokens = 0;

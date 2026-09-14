@@ -550,9 +550,7 @@ protected:
             re.family         = family_;
             re.subkind        = subkind_;
             re.label          = label_;
-            re.payload        = payload_;   // §7.6.2 CRITICAL — scheduler credit key.
-                                            // Deliberately the RAW payload, not the
-                                            // dtype-qualified ContentKey hash.
+            re.payload        = this->key().hash;
             re.bytes          = measured;
             re.evict_priority = evict_priority_;
             // DECLINE on the INNER module's refcount, exactly as
@@ -860,6 +858,7 @@ private:
     [[nodiscard]] std::shared_ptr<ComponentModel<HolderT>> find_master(
         const ComponentPayloadHash& payload, c10::ScalarType dtype) const
     {
+        if (!payload.valid()) return nullptr;
         std::string slot;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -867,25 +866,11 @@ private:
         }
         if (slot.empty()) return nullptr;
         ContentKey probe;
-        probe.hash = key_hash(payload, dtype, slot);
+        probe.hash = component_representation_hash(payload, dtype, slot);
         // Payload-only equality (content_key.hpp:65) means a hash-only probe
         // matches the stored key regardless of its ref.
         return std::dynamic_pointer_cast<ComponentModel<HolderT>>(
             ModelCache::system().find(probe));
-    }
-
-    static ComponentPayloadHash key_hash(const ComponentPayloadHash& payload,
-                                         c10::ScalarType dtype,
-                                         std::string_view slot)
-    {
-        // dtype AND slot. dtype because one card holds one materialisation;
-        // slot because the pool namespace is now shared across every store, and
-        // two slots that happen to load the same file at the same dtype must
-        // still be two masters -- which is exactly what the private per-store
-        // maps used to guarantee for free.
-        return payload_hash_of(payload.digest.hex() + ":" +
-                               std::to_string(static_cast<int>(dtype)) + ":" +
-                               std::string(slot));
     }
 
     static ContentKey key_for(const ComponentPayloadHash& payload, c10::ScalarType dtype,
@@ -902,7 +887,7 @@ private:
         // The ref carries the FAMILY, which is what ModelType::of() reads to
         // resolve the pool -- so `types = ltx` really does claim these masters.
         k.ref  = ModelRef{family_from_string(family), ModelSubkind::Unknown, label};
-        k.hash = key_hash(base, dtype, subkind);
+        k.hash = component_representation_hash(base, dtype, subkind);
         return k;
     }
 

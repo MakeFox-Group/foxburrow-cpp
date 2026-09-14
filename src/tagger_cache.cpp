@@ -5,13 +5,23 @@
 #include "foxburrow/jtp3.hpp"
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/model_cache.hpp"
+#include "foxburrow/model_loader_gate.hpp"
+#include "foxburrow/content_digest.hpp"
+#include "foxburrow/header_cache.hpp"
+#include "foxburrow/attention_plan.hpp"
+#include "foxburrow/convolution_plan.hpp"
+#include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/size_class.hpp"
+#include "foxburrow/resource_liveness.hpp"
+#include "foxburrow/reduction_plan.hpp"
+#include <climits>
+#include <ATen/Context.h>
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
-#include <ATen/cuda/MemPool.h>
 #include <spdlog/spdlog.h>
 
-#include <cassert>
 #include <set>
 #include <map>
 #include <mutex>
@@ -37,92 +47,42 @@ std::size_t loaded_module_bytes(const Module& m) {
 
 }  // namespace
 
-// ---------- Tagger workspace: physically-pinned private VRAM pool ----------
-// The tagger forward's transient activations (silu/swiglu/attention) were
-// allocated fresh from the GLOBAL caching pool every call, so under concurrent
-// generation the pool fragmented and the forward OOM'd even though the ledger
-// "reserved" bytes for it — a reservation is just a number; fragmentation is
-// physical. Fix: give each tagger-capable device a RETAINED private MemPool.
-// The first forward grows it to the (fixed input ⇒ constant) peak; the pool is
-// held for process lifetime so its segments persist, and every later forward
-// reuses those exact physical segments — immune to global fragmentation and to
-// anything generation does to the global pool. The pool's reserved size is
-// reported to the ledger via reserve_pinned_workspace so generation admission
-// excludes it (the ledger treats cached-free segments as reusable, which they
-// are NOT across the private-pool boundary — that would over-admit and OOM the
-// generate). Default allocator ⇒ the caching allocator manages reuse WITHIN the
-// pool (handles arbitrary-order intra-forward frees correctly — no bump/freelist).
-namespace {
-
-// INVARIANT (defrag-design §2): the tagger is the ONLY op in foxburrow that gets
-// a retained private MemPool. The fragmentation detector (vram_registry.cpp
-// sample_fragmentation) scopes its ratio + largest-free-run to the DEFAULT pool
-// ({0,0}) PRECISELY so this one private pool cannot trip a phantom teardown, and
-// the proactive/teardown emptyCache({0,0}) deliberately cannot reach it. Adding a
-// second private pool for another op would (a) blind the default-pool detector to
-// that op's fragmentation and (b) wall off VRAM that emptyCache can't reclaim —
-// both break the never-OOM guarantees. If you think another op needs a private
-// pool, it doesn't: share the global pool and free promptly (see image_ops.cpp's
-// per-call emptyCache for the variable-input aux ops).
-std::mutex g_tagger_pool_mu;
-std::map<int, std::shared_ptr<at::cuda::MemPool>> g_tagger_pools;
-
-at::cuda::MemPool* tagger_pool_for(torch::Device device) {
-    if (!device.is_cuda()) return nullptr;
-    std::lock_guard<std::mutex> lk(g_tagger_pool_mu);
-    auto& p = g_tagger_pools[device.index()];
-    if (!p) {
-        c10::cuda::CUDAGuard g(device);
-        p = std::make_shared<at::cuda::MemPool>(nullptr, /*is_user_created=*/true);
-        // The detector filters private pools by owner_private_pool_id != {0,0};
-        // a private pool that aliased the default id would silently defeat that
-        // (and the emptyCache scoping). Assert the allocator never hands one back.
-        const auto pid = p->id();
-        assert((pid.first != 0 || pid.second != 0) &&
-               "tagger private MemPool must NOT alias the default pool {0,0}");
-        (void)pid;
-    }
-    return p.get();
+torch::Tensor Tagger::forward_image(const torch::Tensor& image, torch::Device device, c10::ScalarType) {
+    auto input = prepare_image(image);
+    input.image = input.image.to(device);
+    if (input.coordinates.defined()) input.coordinates = input.coordinates.to(device);
+    if (input.valid.defined()) input.valid = input.valid.to(device);
+    return forward_prepared(input, device);
+}
+PreparedTaggerInput PILOT2Tagger::prepare_image(const torch::Tensor& image) const {
+    return {jtp_preprocess(image, torch::kCPU, c10::kHalf), {}, {}, 0, 0};
+}
+PreparedTaggerInput JTP3Tagger::prepare_image(const torch::Tensor& image) const {
+    auto input = jtp3_preprocess(image, torch::kCPU, c10::kBFloat16);
+    return {std::move(input.patches), std::move(input.patch_coord), std::move(input.patch_valid), input.Hp, input.Wp};
+}
+PreparedTaggerInput Hydra35Tagger::prepare_image(const torch::Tensor& image) const {
+    auto input = hydra35_preprocess(image, torch::kCPU, c10::kBFloat16);
+    return {std::move(input.patches), std::move(input.patch_coord), std::move(input.patch_valid), input.Hp, input.Wp};
 }
 
-// RAII: route THIS thread's CUDA allocations into `pool` for the scope. Keyed on
-// the calling thread id (NOT the stream): the tagger forward shares the device
-// default stream with any concurrent generation on the runner thread, so a
-// stream filter would wrongly capture generation's allocations too. The forward
-// is fully synchronous on this one thread (ends in cuda::synchronize), so a
-// thread filter captures exactly its allocations and nothing else.
-struct ScopedTaggerPool {
-    c10::DeviceIndex dev{};
-    c10::cuda::MempoolId_t id{};
-    bool active = false;
-    ScopedTaggerPool(torch::Device device, at::cuda::MemPool* pool) {
-        if (!pool || !device.is_cuda()) return;
-        dev = static_cast<c10::DeviceIndex>(device.index());
-        id  = pool->id();
-        const auto tid = std::this_thread::get_id();
-        c10::cuda::CUDACachingAllocator::beginAllocateToPool(
-            dev, id, [tid](cudaStream_t) { return std::this_thread::get_id() == tid; });
-        active = true;
-    }
-    ~ScopedTaggerPool() {
-        // beginAllocateToPool takes a temporary pool reference; closing routing
-        // does not release it. The retained MemPool keeps its own base reference.
-        try {
-            if (active) {
-                c10::cuda::CUDACachingAllocator::endAllocateToPool(dev, id);
-                c10::cuda::CUDACachingAllocator::releasePool(dev, id);
-            }
-        } catch (const std::exception& error) {
-            spdlog::error("tagger pool scope cleanup failed: {}", error.what());
-        } catch (...) {
-            spdlog::error("tagger pool scope cleanup failed");
-        }
-    }
-    ScopedTaggerPool(const ScopedTaggerPool&) = delete;
-    ScopedTaggerPool& operator=(const ScopedTaggerPool&) = delete;
-};
+void Tagger::restore(const Weights& source, torch::Device device) {
+    const auto loaded = restore_module_from_host(module(), source, device, source.dtype());
+    if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
+        throw std::runtime_error("tagger source differs from its device architecture");
+    module().eval();
+    bytes_ = resident_module_bytes(module(), device);
+}
 
-}  // namespace
+std::shared_ptr<Tagger> PILOT2Tagger::make_structure() const {
+    return std::make_shared<PILOT2Tagger>(LoadedTagger{SigLIPViTTagger(static_cast<int>(tags_.size())), tags_});
+}
+std::shared_ptr<Tagger> JTP3Tagger::make_structure() const {
+    return std::make_shared<JTP3Tagger>(LoadedJTP3{NaFlexViTHydra(model_->attn_pool->cfg_), tags_});
+}
+std::shared_ptr<Tagger> Hydra35Tagger::make_structure() const {
+    return std::make_shared<Hydra35Tagger>(LoadedHydra35{Hydra35(model_->attn_pool->cfg_), tags_});
+}
 
 // ---------- PILOT2 wrapper ----------
 
@@ -131,26 +91,13 @@ PILOT2Tagger::PILOT2Tagger(LoadedTagger&& inner)
     bytes_ = loaded_module_bytes(model_);
 }
 
-torch::Tensor PILOT2Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
-                                          torch::Device device,
-                                          c10::ScalarType dtype)
+torch::Tensor PILOT2Tagger::forward_prepared(const PreparedTaggerInput& input, torch::Device device)
 {
-    // This forward may run on a boost.asio pool thread (WS tag path) whose
-    // CURRENT CUDA device is undefined. Pin the thread's current device to the
-    // tagger's device for the WHOLE forward (preprocess + model + sync), so every
-    // kernel launch — including any raw/no-stream-arg launch inside the model —
-    // targets the correct device. A wrong current device is a cross-device launch
-    // → illegal memory access that bricks the daemon (the NF4/raw-launch class).
     c10::cuda::OptionalCUDAGuard dev_guard;
     if (device.is_cuda())
         dev_guard.set_index(static_cast<c10::DeviceIndex>(device.index()));
 
-    // See JTP3Tagger::forward_image — route this forward's device allocations
-    // into the device's retained private pool (fixed-size input ⇒ constant peak,
-    // reused every call, immune to global fragmentation). Result is on the CPU.
-    ScopedTaggerPool pool_scope(device, tagger_pool_for(device));
-
-    auto x = jtp_preprocess(rgba_u8_hwc, device, dtype);
+    const auto& x = input.image;
     torch::Tensor probs;
     {
         torch::NoGradGuard ng;
@@ -170,35 +117,17 @@ JTP3Tagger::JTP3Tagger(LoadedJTP3&& inner)
     bytes_ = loaded_module_bytes(model_);
 }
 
-torch::Tensor JTP3Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
-                                        torch::Device device,
-                                        c10::ScalarType /*requested_dtype*/)
+torch::Tensor JTP3Tagger::forward_prepared(const PreparedTaggerInput& input, torch::Device device)
 {
-    // This forward may run on a boost.asio pool thread (WS tag path) whose
-    // CURRENT CUDA device is undefined. Pin the thread's current device to the
-    // tagger's device for the WHOLE forward (preprocess + model + sync), so every
-    // kernel launch — including any raw/no-stream-arg launch inside the model —
-    // targets the correct device. A wrong current device is a cross-device launch
-    // → illegal memory access that bricks the daemon (the NF4/raw-launch class).
     c10::cuda::OptionalCUDAGuard dev_guard;
     if (device.is_cuda())
         dev_guard.set_index(static_cast<c10::DeviceIndex>(device.index()));
 
-    // Route every device allocation of this forward (input transfer +
-    // activations) into the device's RETAINED private pool, so they reuse the
-    // same physical segments every call and cannot OOM from global pool
-    // fragmentation. The returned tensor is on the CPU, so nothing pool-allocated
-    // escapes the scope — the pool is fully reusable on the next forward.
-    ScopedTaggerPool pool_scope(device, tagger_pool_for(device));
-
-    // JTP-3 weights live in bf16. Force the input to match — ignore the
-    // caller's requested dtype (which may have been chosen for PILOT2).
-    auto p = jtp3_preprocess(rgba_u8_hwc, device, c10::kBFloat16);
     torch::Tensor logits;
     {
         torch::NoGradGuard ng;
-        logits = model_->forward(p.patches, p.patch_coord, p.patch_valid,
-                                 /*grid_h=*/p.Hp, /*grid_w=*/p.Wp)[0];
+        logits = model_->forward(input.image, input.coordinates, input.valid,
+                                 input.grid_height, input.grid_width)[0];
         // Fence the TAGGER's device explicitly (see PILOT2 path): a bare
         // synchronize() syncs the current device, which off the runner thread
         // may not be the tagger's device → the forward's stream isn't fenced.
@@ -226,24 +155,17 @@ Hydra35Tagger::Hydra35Tagger(LoadedHydra35&& inner)
     bytes_ = loaded_module_bytes(model_);
 }
 
-torch::Tensor Hydra35Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
-                                           torch::Device device,
-                                           c10::ScalarType /*requested_dtype*/)
+torch::Tensor Hydra35Tagger::forward_prepared(const PreparedTaggerInput& input, torch::Device device)
 {
-    // Same thread-safety shape as JTP3Tagger: pin the current device for the
-    // whole forward (asio-pool threads have an undefined current device) and
-    // route allocations into the retained tagger pool.
     c10::cuda::OptionalCUDAGuard dev_guard;
     if (device.is_cuda())
         dev_guard.set_index(static_cast<c10::DeviceIndex>(device.index()));
-    ScopedTaggerPool pool_scope(device, tagger_pool_for(device));
 
-    auto p = hydra35_preprocess(rgba_u8_hwc, device, c10::kBFloat16);
     torch::Tensor logits;
     {
         torch::NoGradGuard ng;
-        logits = model_->forward(p.patches, p.patch_coord, p.patch_valid,
-                                 /*grid_h=*/p.Hp, /*grid_w=*/p.Wp)[0];
+        logits = model_->forward(input.image, input.coordinates, input.valid,
+                                 input.grid_height, input.grid_width)[0];
         if (device.is_cuda())
             at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
@@ -351,112 +273,133 @@ std::vector<std::string> TaggerCache::available_names() const {
     return {uniq.begin(), uniq.end()};
 }
 
-std::shared_ptr<Tagger> TaggerCache::get(const std::string& name,
-                                          torch::Device device,
-                                          c10::ScalarType /*dtype*/)
-{
-    const std::string k = make_key(name, device);
-
-    // Snapshot the discovery dirs + pin state for this load (the template runs
-    // the loader out of its own lock; dirs_/pinned_ are our state under meta_mu_).
-    std::vector<std::filesystem::path> dirs_snapshot;
-    bool is_pinned = false;
-    {
-        std::shared_lock lk(meta_mu_);
-        dirs_snapshot = dirs_;
-        is_pinned     = pinned_.count(k) > 0;
+class TaggerModel final : public Model<Tagger> {
+public:
+    using PinPredicate = std::function<bool(int)>;
+    TaggerModel(ContentKey key, std::shared_ptr<Tagger> blueprint, PinPredicate pinned)
+        : Model<Tagger>(std::move(key)), blueprint_(std::move(blueprint)), pinned_(std::move(pinned)) {
+        auto source = std::make_shared<Weights>(this->key().ref.label, "",
+            blueprint_->module().parameters().front().scalar_type(), -1);
+        for (const auto& parameter : blueprint_->module().named_parameters())
+            source->insert(parameter.key(), parameter.value().detach().contiguous());
+        for (const auto& buffer : blueprint_->module().named_buffers())
+            source->insert(buffer.key(), buffer.value().detach().contiguous());
+        source->finalize();
+        set_master(std::move(source));
     }
-
-    // Resolve the on-disk files up front. The kind ("pilot2"/"jtp3") is the
-    // registry Entry's subkind (meta() runs before the loader), and resolving
-    // here also lets a missing tagger throw before we touch the load lock.
-    auto resolved = resolve_tagger(dirs_snapshot, name);
-    if (resolved.kind.empty()) {
-        throw std::runtime_error("tagger not found: '" + name +
-            "' (checked " + std::to_string(dirs_snapshot.size()) + " dir(s))");
+    const std::shared_ptr<Tagger>& blueprint() const { return blueprint_; }
+protected:
+    DeviceCopy materialise(Gpu& card) override {
+        fb::AllocOwnerScope owner(alloc_owner_ref());
+        fb::LifetimeScope lifetime(fb::Lifetime::Weights);
+        const auto label = key().ref.label;
+        const std::string kind = blueprint_->architecture() == "jtp_pilot2" ? "pilot2" : "jtp3";
+        fb::WeightTenantScope tenant(component_tenant(label, kind));
+        auto tagger = blueprint_->make_structure();
+        tagger->restore(*master(), card.device());
+        DeviceCopy copy(tagger, tagger->parameter_bytes());
+        ComponentTenancy entry;
+        entry.family = "tagger";
+        entry.subkind = kind;
+        entry.label = label;
+        entry.payload = key().hash;
+        entry.bytes = tagger->parameter_bytes();
+        entry.pinned_by_policy = pinned_ && pinned_(card.cuda_index());
+        std::weak_ptr<ModelBase> self = weak_from_this();
+        entry.unload = [self, device = card.cuda_index()] {
+            const auto owner = self.lock();
+            return !owner || owner->drop_copy_idx(device);
+        };
+        copy.set_token(card.register_model(std::move(entry)));
+        return copy;
     }
+private:
+    std::shared_ptr<Tagger> blueprint_;
+    PinPredicate pinned_;
+};
 
-    auto meta = [&]() -> ComponentTenancy {
-        ComponentTenancy re;
-        re.family  = "tagger";
-        re.subkind = resolved.kind;   // "pilot2" or "jtp3"
-        re.label   = name;
-        // Config-driven "keep this tagger resident", not a stage guard — it has
-        // no scope to be released at, so it belongs on the tenancy rather than
-        // in a TenancyPins.
-        re.pinned_by_policy = is_pinned;
-        return re;
-    };
+PreparedTaggerInput prepare_tagger_image(const std::shared_ptr<ModelBase>& prepared,
+    const torch::Tensor& image) {
+    const auto model = std::dynamic_pointer_cast<TaggerModel>(prepared);
+    if (!model) throw std::logic_error("tagger image preparation requires its source master");
+    return model->blueprint()->prepare_image(image);
+}
 
-    auto load = [&](torch::Device dev, std::size_t& footprint)
-        -> std::shared_ptr<Tagger>
-    {
-        spdlog::info("TaggerCache: loading '{}' ({}) on {}", name, resolved.kind,
-                     dev.str());
-        std::shared_ptr<Tagger> tagger;
+std::shared_ptr<ModelBase> TaggerCache::prepare(const std::string& requested) {
+    if (fb::ExecutionScope::current())
+        throw std::logic_error("tagger disk preparation cannot occupy a GPU execution");
+    std::string name = requested;
+    if (name.empty()) {
+        const auto names = available_names();
+        if (names.empty()) throw std::runtime_error("no tagger models installed");
+        const auto preferred = std::find(names.begin(), names.end(), "JTP-3");
+        name = preferred == names.end() ? names.front() : *preferred;
+    }
+    const auto resolved = resolve_tagger(dirs(), name);
+    if (resolved.kind.empty()) throw std::runtime_error("tagger not found: " + name);
+    const auto source = file_content_identity(resolved.weights);
+    const auto labels = resolved.tags_json.empty() ? std::optional<FileContentIdentity>{}
+        : std::optional<FileContentIdentity>{file_content_identity(resolved.tags_json)};
+    ContentKey key;
+    key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Tagger, name};
+    key.hash = payload_hash_of(source.sha256 + ":tagger:" + (labels ? labels->sha256 : "embedded-labels"));
+    return ModelCache::system().pool_for(key.type()).get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
+        auto gate = model_loader_gate().acquire();
+        std::shared_ptr<Tagger> blueprint;
         if (resolved.kind == "pilot2") {
-            auto loaded = build_jtp_tagger(resolved.weights, resolved.tags_json, dev, c10::kHalf);
-            tagger = std::make_shared<PILOT2Tagger>(std::move(loaded));
-        } else if (resolved.kind == "jtp3") {
-            // Same single-file layout serves both JTP generations; the
-            // architecture metadata says which head the file carries.
-            //   +rr_hydra  → JTP-3 Hydra
-            //   +rr_hydra2 → Hydra 3.5
-            std::string arch;
-            {
-                auto probe = SafetensorsFile::open(resolved.weights);
-                auto it = probe->metadata().find("modelspec.architecture");
-                if (it != probe->metadata().end()) arch = it->second;
-            }
-            if (arch == "naflexvit_so400m_patch16_siglip+rr_hydra2") {
-                auto loaded = build_hydra35_tagger(resolved.weights, dev, c10::kBFloat16);
-                tagger = std::make_shared<Hydra35Tagger>(std::move(loaded));
-            } else {
-                auto loaded = build_jtp3_tagger(resolved.weights, dev, c10::kBFloat16);
-                tagger = std::make_shared<JTP3Tagger>(std::move(loaded));
-            }
+            blueprint = std::make_shared<PILOT2Tagger>(build_jtp_tagger(
+                resolved.weights, resolved.tags_json, torch::kCPU, c10::kHalf));
         } else {
-            throw std::runtime_error("internal: unknown tagger kind '" + resolved.kind + "'");
+            const auto header = cached_header(resolved.weights);
+            const auto found = header->metadata().find("modelspec.architecture");
+            if (found != header->metadata().end() && found->second == "naflexvit_so400m_patch16_siglip+rr_hydra2")
+                blueprint = std::make_shared<Hydra35Tagger>(build_hydra35_tagger(resolved.weights, torch::kCPU, c10::kBFloat16));
+            else
+                blueprint = std::make_shared<JTP3Tagger>(build_jtp3_tagger(resolved.weights, torch::kCPU, c10::kBFloat16));
         }
-        footprint = tagger->parameter_bytes();
-        return tagger;
-    };
+        if (FileVersion::read(resolved.weights) != source.version ||
+            (labels && FileVersion::read(resolved.tags_json) != labels->version))
+            throw std::runtime_error("tagger source changed during CPU preparation");
+        return std::make_shared<TaggerModel>(key, std::move(blueprint),
+            [this, name](int device) { return is_pinned(name, torch::Device(torch::kCUDA, device)); });
+    });
+}
 
-    return cache_.get(k, device, meta, load);
+std::shared_ptr<Tagger> TaggerCache::get(const std::string& name, torch::Device device,
+                                       c10::ScalarType) {
+    std::shared_ptr<ModelBase> owner;
+    if (const auto plan = StageResourcePlanScope::current()) {
+        for (const auto& candidate : plan->prepared_models)
+            if (candidate && candidate->key().ref.subkind == ModelSubkind::Tagger &&
+                (name.empty() || candidate->key().ref.label == name)) {
+                owner = candidate;
+                break;
+            }
+        if (!owner) throw std::logic_error("tagger GPU stage has no prepared source owner");
+    } else {
+        owner = prepare(name);
+    }
+    return owner->copy_on(Gpus::instance().card(device.index())).ptr_as<Tagger>();
 }
 
 // ---------- Residency + pinning ----------
 
-namespace {
-// Extract the device half of a "name|device" cache key.
-std::string device_of_key(const std::string& key) {
-    auto bar = key.find('|');
-    return bar == std::string::npos ? "" : key.substr(bar + 1);
-}
-}  // namespace
-
 std::size_t TaggerCache::bytes_on_device(torch::Device device) const {
-    const std::string dev_str = device.str();
-    auto on_dev   = [&](const std::string& key, torch::Device) {
-        return device_of_key(key) == dev_str;
-    };
-    auto bytes_of = [](const Tagger& t, torch::Device) { return t.parameter_bytes(); };
-    return cache_.bytes_on_device(device, bytes_of, on_dev);
+    std::size_t bytes = 0;
+    for (const auto& entry : Gpus::instance().card(device.index()).residency_snapshot())
+        if (entry.family == "tagger") bytes += entry.bytes;
+    return bytes;
 }
 
 void TaggerCache::pin_model(const std::string& name, torch::Device device) {
-    const std::string k = make_key(name, device);
     {
-        std::unique_lock wl(meta_mu_);
-        pinned_.insert(k);
+        std::unique_lock lock(meta_mu_);
+        pinned_.insert(make_key(name, device));
     }
-    TenantId token = cache_.token_of(k);
-    if (token != kNoTenant) {
-        if (device.is_cuda()) {
-            Gpu& g = Gpus::instance().card(device.index());
-            if (g.has_residency()) g.pin_model(token, true, /*policy=*/true);
-        }
-    }
+    auto& card = Gpus::instance().card(device.index());
+    for (const auto& entry : card.residency_snapshot())
+        if (entry.family == "tagger" && entry.label == name)
+            card.pin_model(entry.token, true, true);
 }
 
 bool TaggerCache::is_pinned(const std::string& name, torch::Device device) const {
@@ -467,6 +410,283 @@ bool TaggerCache::is_pinned(const std::string& name, torch::Device device) const
 TaggerCache& global_tagger_cache() {
     static TaggerCache inst;
     return inst;
+}
+
+namespace {
+class TaggerTrace {
+public:
+    using Value = ResourceLiveness::Value;
+    TaggerTrace(const Gpu& card, StageResourcePlan& plan, c10::ScalarType dtype)
+        : card_(card), plan_(plan), dtype_(dtype) {}
+    ResourceLiveness live;
+    Value tensor(std::vector<std::int64_t> shape) { return live.tensor(std::move(shape), dtype_); }
+    Value linear(const Value& input, const nn::Linear& module) {
+        auto shape = input.shape;
+        if (shape.empty() || shape.back() != module->weight.size(1))
+            throw std::logic_error("tagger linear declaration disagrees with source shape");
+        const auto rows = ResourceLiveness::bytes(shape, c10::kByte) / shape.back();
+        plan_.compute_operations += 2.0 * rows * module->weight.size(0) * module->weight.size(1);
+        ++plan_.operator_invocations;
+        shape.back() = module->weight.size(0);
+        return live.tensor(std::move(shape), input.dtype);
+    }
+    Value norm(const Value& input) {
+        auto result = live.like(input);
+        auto stats = input.shape;
+        stats.back() = 2;
+        const auto temporary = live.tensor(std::move(stats), c10::kFloat);
+        ++plan_.operator_invocations;
+        return result;
+    }
+    Value rms(const Value& input) {
+        auto source = live.cast(input, c10::kFloat);
+        Value inverse;
+        {
+            auto square = live.like(source);
+            auto reduced = input.shape;
+            reduced.back() = 1;
+            auto mean = live.tensor(reduced, c10::kFloat);
+            plan_.library_workspace_bytes = std::max(plan_.library_workspace_bytes,
+                fp32_reduction_workspace(card_.cuda_index(), input.shape, static_cast<int>(input.shape.size() - 1)));
+            auto epsilon = live.like(mean);
+            inverse = live.like(mean);
+        }
+        const auto product = live.like(source);
+        plan_.operator_invocations += 6;
+        return live.cast(product, input.dtype);
+    }
+    Value attention(const Value& q, const Value& k, const Value& v, bool masked) {
+        AttentionGeometry geometry;
+        geometry.batch = q.shape[0]; geometry.heads = q.shape[1];
+        geometry.kv_heads = k.shape[1]; geometry.query_tokens = q.shape[2];
+        geometry.key_tokens = k.shape[2]; geometry.query_width = q.shape[3];
+        geometry.value_width = v.shape[3]; geometry.dtype = q.dtype;
+        geometry.has_mask = masked; geometry.boolean_mask = masked;
+        if (masked) geometry.mask_shape = {1, 1, 1, k.shape[2]};
+        const auto selected = prepare_attention(card_.cuda_index(), geometry);
+        if (std::find(plan_.attention_plans.begin(), plan_.attention_plans.end(), selected) == plan_.attention_plans.end())
+            plan_.attention_plans.push_back(selected);
+        plan_.library_workspace_bytes = std::max(plan_.library_workspace_bytes, selected->workspace_bytes());
+        plan_.compute_operations += 2.0 * geometry.batch * geometry.heads * geometry.query_tokens *
+            geometry.key_tokens * (geometry.query_width + geometry.value_width);
+        ++plan_.operator_invocations;
+        return tensor({geometry.batch, geometry.heads, geometry.query_tokens, geometry.value_width});
+    }
+    Value block(const Value& input, SigLIPBlockImpl& module) {
+        auto normalized = norm(input);
+        auto packed = linear(normalized, module.qkv);
+        const auto b = input.shape[0], n = input.shape[1], d = input.shape[2];
+        const auto q = live.reshape(packed, {b, module.num_heads_, n, module.head_dim_});
+        auto attended = attention(q, q, q, false);
+        attended = tensor({b, n, d});
+        auto projected = linear(attended, module.proj);
+        auto residual = live.like(input);
+        auto normalized2 = norm(residual);
+        auto hidden_projection = linear(normalized2, module.mlp_fc1);
+        auto hidden = live.like(hidden_projection);
+        hidden_projection = {};
+        auto output_projection = linear(hidden, module.mlp_fc2);
+        plan_.operator_invocations += 3;
+        return live.like(residual);
+    }
+    Value block(const Value& input, NaFlexBlockImpl& module) {
+        Value residual;
+        {
+            auto normalized = norm(input);
+            auto packed = linear(normalized, module.attn->qkv);
+            const auto b = input.shape[0], n = input.shape[1], d = input.shape[2];
+            const auto q = live.reshape(packed, {b, kJTP3NumHeads, n, d / kJTP3NumHeads});
+            auto attended = attention(q, q, q, true);
+            attended = tensor({b, n, d});
+            auto projection = linear(attended, module.attn->proj);
+            residual = live.like(input);
+        }
+        auto normalized = norm(residual);
+        auto hidden = linear(normalized, module.mlp->fc1);
+        hidden = live.like(hidden);
+        auto output = linear(hidden, module.mlp->fc2);
+        plan_.operator_invocations += 3;
+        return live.like(residual);
+    }
+    Value feed_forward(const Value& input, const nn::Linear& in, const nn::Linear& out) {
+        auto value = norm(input);
+        value = linear(value, in);
+        {
+            auto half_shape = value.shape;
+            half_shape.back() /= 2;
+            auto gate = tensor(half_shape);
+            auto gated = tensor(half_shape);
+            value = std::move(gated);
+        }
+        plan_.operator_invocations += 2;
+        return linear(value, out);
+    }
+private:
+    const Gpu& card_;
+    StageResourcePlan& plan_;
+    c10::ScalarType dtype_;
+};
+}
+
+StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepared,
+    const Gpu& card, std::int64_t image_height, std::int64_t image_width) {
+    const auto model = std::dynamic_pointer_cast<TaggerModel>(prepared);
+    if (!model || image_height <= 0 || image_width <= 0 || image_height > INT_MAX || image_width > INT_MAX)
+        throw std::logic_error("tagger planning requires its prepared source and valid image geometry");
+    const auto source = model->master();
+    auto& module = model->blueprint()->module();
+    const auto grid = jtp3_grid_for_image(static_cast<int>(image_height), static_cast<int>(image_width),
+        kJTP3PatchSize, kJTP3MaxSeqLen);
+    const auto workspace_limit = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
+    const auto cache_key = prepared->key().hash.digest.hex() + ":" + std::to_string(grid.first) +
+        ":" + std::to_string(grid.second) + ":" + std::to_string(workspace_limit) + ":" +
+        std::to_string(at::globalContext().deterministicCuDNN()) + ":" +
+        std::to_string(at::globalContext().allowTF32CuDNN());
+    struct Cached { std::string key; StageResourcePlan plan; };
+    static std::mutex cache_mutex;
+    static std::map<int, Cached> device_cache;
+    {
+        std::lock_guard lock(cache_mutex);
+        const auto found = device_cache.find(card.cuda_index());
+        if (found != device_cache.end() && found->second.key == cache_key) {
+            auto result = found->second.plan;
+            result.retained_components = {prepared->key()};
+            result.prepared_models = {prepared};
+            return result;
+        }
+    }
+    StageResourcePlan plan;
+    plan.representation = model->blueprint()->architecture();
+    plan.retained_components = {prepared->key()};
+    plan.prepared_models = {prepared};
+    for (const auto& name : source->keys())
+        plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
+            aligned_device_tensor_bytes(source->get(name)->nbytes()));
+    plan.initial_h2d_bytes = source->bytes();
+    TaggerTrace trace(card, plan, source->dtype());
+    std::size_t input_bytes = 0;
+    if (auto* pilot = dynamic_cast<SigLIPViTTaggerImpl*>(&module)) {
+        const auto input = trace.tensor({1, 3, kJTPImageSize, kJTPImageSize});
+        input_bytes = input.bytes();
+        const auto& conv = pilot->patch_embed_proj;
+        ConvolutionGeometry geometry;
+        geometry.input_shape = input.shape; geometry.weight_shape = conv->weight.sizes().vec();
+        geometry.weight_strides = conv->weight.strides().vec(); geometry.dtype = source->dtype();
+        geometry.stride = {conv->stride_, conv->stride_}; geometry.padding = {conv->padding_, conv->padding_};
+        geometry.dilation = {conv->dilation_, conv->dilation_}; geometry.groups = conv->groups_;
+        geometry.deterministic = at::globalContext().deterministicCuDNN();
+        geometry.allow_tf32 = at::globalContext().allowTF32CuDNN();
+        const auto selected = prepare_convolution(card.cuda_index(), geometry,
+            fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
+        plan.convolution_plans.push_back(selected);
+        plan.library_workspace_bytes = selected->workspace_bytes();
+        auto value = trace.tensor(selected->output_shape());
+        value = trace.live.reshape(value, {1, kJTPNumPatches, kJTPEmbedDim});
+        value = trace.live.like(value);
+        for (const auto& block : *pilot->blocks)
+            value = trace.block(value, *block->as<SigLIPBlockImpl>());
+        value = trace.norm(value);
+        const auto& pool = pilot->attn_pool;
+        auto latent = trace.tensor({1, 1, kJTPEmbedDim});
+        auto query = trace.linear(latent, pool->q);
+        query = trace.live.reshape(query, {1, pool->num_heads_, 1, pool->head_dim_});
+        auto kv = trace.linear(value, pool->kv);
+        const auto key = trace.live.reshape(kv, {1, pool->num_heads_, kJTPNumPatches, pool->head_dim_});
+        auto attended = trace.attention(query, key, key, false);
+        attended = trace.tensor({1, 1, kJTPEmbedDim});
+        auto projected = trace.linear(attended, pool->proj);
+        auto pooled = trace.live.like(latent);
+        auto hidden = trace.norm(pooled);
+        auto hidden1 = trace.linear(hidden, pool->mlp_fc1);
+        auto gelu = trace.live.like(hidden1);
+        hidden = trace.linear(gelu, pool->mlp_fc2);
+        pooled = trace.live.like(pooled);
+        auto head = trace.linear(pooled, pilot->head->linear);
+        auto scores = trace.tensor({1, pilot->num_classes_});
+        auto gates = trace.live.like(scores);
+        auto result = trace.live.like(scores);
+        auto fp32 = trace.live.cast(result, c10::kFloat);
+        (void)head; (void)gates; (void)fp32;
+    } else {
+        const auto pixels = trace.tensor({1, kJTP3MaxSeqLen, kJTP3PatchInDim});
+        const auto coordinates = trace.live.tensor({1, kJTP3MaxSeqLen, 2}, c10::kLong);
+        const auto valid = trace.live.tensor({1, kJTP3MaxSeqLen}, c10::kBool);
+        input_bytes = checked_resource_add(pixels.bytes(), checked_resource_add(coordinates.bytes(), valid.bytes()));
+        auto* hydra = dynamic_cast<NaFlexViTHydraImpl*>(&module);
+        auto* hydra35 = dynamic_cast<Hydra35Impl*>(&module);
+        if (!hydra && !hydra35) throw std::logic_error("unsupported tagger architecture declaration");
+        const auto& embeds = hydra ? hydra->embeds : hydra35->embeds;
+        const auto& blocks = hydra ? hydra->blocks : hydra35->blocks;
+        auto value = trace.linear(pixels, embeds->proj);
+        {
+            auto position = trace.live.tensor({1, kJTP3EmbedDim, kJTP3PosEmbedH, kJTP3PosEmbedW}, c10::kFloat);
+            auto horizontal = trace.live.tensor({1, kJTP3EmbedDim, kJTP3PosEmbedH, grid.second}, c10::kFloat);
+            auto resized = trace.live.tensor({1, kJTP3EmbedDim, grid.first, grid.second}, c10::kFloat);
+            auto converted = trace.live.cast(resized, source->dtype());
+            (void)position; (void)horizontal; (void)converted;
+        }
+        for (const auto& block : *blocks)
+            value = trace.block(value, *block->as<NaFlexBlockImpl>());
+        value = trace.norm(value);
+        const auto& kv_module = hydra ? hydra->attn_pool->kv : hydra35->attn_pool->kv;
+        const auto& query_weight = hydra ? hydra->attn_pool->q : hydra35->attn_pool->q;
+        const auto heads = query_weight.size(0), classes = query_weight.size(1), width = query_weight.size(2);
+        auto kv = trace.linear(value, kv_module);
+        auto key = trace.live.reshape(kv, {1, heads, kJTP3MaxSeqLen, width});
+        key = trace.rms(key);
+        const auto values = trace.live.reshape(kv, {1, heads, kJTP3MaxSeqLen, width});
+        // The learned query is retained weight storage; this value intentionally
+        // overbounds the contiguous query normalization accepted by attention.
+        auto query = trace.tensor({1, heads, classes, width});
+        auto attended = trace.attention(query, key, values, true);
+        auto pooled = trace.tensor({1, classes, heads * width});
+        if (hydra) {
+            if (hydra->attn_pool->has_ff) {
+                auto ff = trace.feed_forward(pooled, hydra->attn_pool->ff_in, hydra->attn_pool->ff_out);
+                pooled = trace.live.like(pooled);
+            }
+            const auto output_width = hydra->attn_pool->out_proj_weight.size(2);
+            auto projected = trace.tensor({1, classes, output_width});
+            auto gate = trace.tensor({1, classes, output_width / 2});
+            auto result = trace.live.like(gate);
+            auto fp32 = trace.live.cast(result, c10::kFloat);
+            (void)projected; (void)fp32;
+        } else {
+            {
+                auto ff = trace.feed_forward(pooled, hydra35->attn_pool->ff->proj_in, hydra35->attn_pool->ff->proj_out);
+                pooled = trace.live.like(pooled);
+            }
+            for (const auto& item : *hydra35->attn_pool->mid_blocks) {
+                auto* block = item->as<Hydra35MidBlockImpl>();
+                auto projected_query = trace.linear(pooled, block->q_proj);
+                projected_query = trace.live.reshape(projected_query, {1, heads, classes, width});
+                projected_query = trace.rms(projected_query);
+                auto result = trace.attention(projected_query, key, values, true);
+                result = trace.tensor({1, classes, heads * width});
+                auto output = trace.linear(result, block->o_proj);
+                auto residual = trace.live.like(pooled);
+                auto ff = trace.feed_forward(residual, block->ff->proj_in, block->ff->proj_out);
+                pooled = trace.live.like(residual);
+            }
+            auto product = trace.live.like(pooled);
+            auto result = trace.tensor({1, classes});
+            auto fp32 = trace.live.cast(result, c10::kFloat);
+            (void)product; (void)fp32;
+        }
+    }
+    if (trace.live.peak_bytes() < input_bytes) throw std::logic_error("tagger input ownership declaration underflow");
+    plan.activation_bytes = trace.live.peak_bytes() - input_bytes;
+    plan.complete = true;
+    Cached cached{cache_key, plan};
+    cached.plan.prepared_models.clear();
+    Cached retired;
+    {
+        std::lock_guard lock(cache_mutex);
+        auto& entry = device_cache[card.cuda_index()];
+        retired = std::move(entry);
+        entry = std::move(cached);
+    }
+    return plan;
 }
 
 }  // namespace foxburrow

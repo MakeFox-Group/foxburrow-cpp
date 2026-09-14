@@ -97,17 +97,20 @@ LaneGemmState g_lane_gemm_state[kMaxDevs][fb::kMaxLanes];
 // (vae_decode_x_final) so both agree on the crop box deterministically. Decodes
 // the init image + mask at processing res, applies invert + Gaussian feather,
 // and (for inpaint_full_res) computes the padded/aspect-expanded crop box.
-struct InpaintPrep {
-    bool active = false;       // image + mask both present
-    bool full_res = false;     // "Only masked" crop active
-    int  x1 = 0, y1 = 0, x2 = 0, y2 = 0;   // crop box (processing res)
-    torch::Tensor orig_img;     // [1,3,Hp,Wp] f32 [0,1] — clean original (paste-back base)
-    torch::Tensor overlay_mask; // [1,1,Hp,Wp] f32, 1=repaint (feathered, mask_for_overlay)
-    torch::Tensor img_proc_hwc; // [Hp,Wp,3] u8 — cropped+resized (or whole) → VAE encode
-    torch::Tensor mask_proc;    // [1,1,Hp,Wp] f32, 1=repaint — cropped (or whole) → fill+latmask
-};
+using InpaintPrep = PreparedInpaint;
 
 InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
+    if (device.is_cuda()) {
+        if (!req.prepared_inpaint)
+            throw std::logic_error("inpaint GPU operation preceded CPU image preparation");
+        auto result = *req.prepared_inpaint;
+        if (result.active) {
+            result.orig_img = result.orig_img.to(device);
+            result.overlay_mask = result.overlay_mask.to(device);
+            result.mask_proc = result.mask_proc.to(device);
+        }
+        return result;
+    }
     InpaintPrep p;
     if (req.init_image.empty() || req.init_mask.empty()) return p;
     const int W = req.width, H = req.height;
@@ -153,6 +156,10 @@ InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
     return p;
 }
 }  // namespace
+
+std::shared_ptr<const PreparedInpaint> prepare_sdxl_inpaint_host(const GenerateParams& req) {
+    return std::make_shared<PreparedInpaint>(prepare_inpaint(req, torch::kCPU));
+}
 
 // Advisory wire/display value only; exact ownership uses resolved_stack_sig.
 std::string canonical_stack_sig(const std::vector<LoraRequest>& loras) {

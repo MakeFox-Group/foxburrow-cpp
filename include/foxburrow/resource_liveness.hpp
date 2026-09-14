@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/size_class.hpp"
 #include <c10/core/ScalarType.h>
 
 #include <algorithm>
@@ -18,7 +19,7 @@ class ResourceLiveness {
     struct State { std::size_t live = 0, peak = 0; };
     struct Allocation {
         std::shared_ptr<State> state;
-        std::size_t bytes;
+        std::size_t bytes = 0;
         ~Allocation() { assert(state->live >= bytes); state->live -= bytes; }
     };
 public:
@@ -37,12 +38,12 @@ public:
         return checked_resource_mul(elements, c10::elementSize(dtype));
     }
     Value tensor(std::vector<std::int64_t> shape, c10::ScalarType dtype) {
-        const auto count = bytes(shape, dtype);
-        state_->live = checked_resource_add(state_->live, count);
-        state_->peak = std::max(state_->peak, state_->live);
+        const auto count = aligned_device_tensor_bytes(bytes(shape, dtype));
         auto storage = std::make_shared<Allocation>();
         storage->state = state_;
+        state_->live = checked_resource_add(state_->live, count);
         storage->bytes = count;
+        state_->peak = std::max(state_->peak, state_->live);
         return {std::move(shape), dtype, std::move(storage)};
     }
     Value like(const Value& source) { return tensor(source.shape, source.dtype); }
@@ -55,7 +56,7 @@ public:
         return {std::move(shape), source.dtype, source.storage};
     }
     void scratch(std::size_t count) {
-        state_->peak = std::max(state_->peak, checked_resource_add(state_->live, count));
+        state_->peak = std::max(state_->peak, checked_resource_add(state_->live, aligned_device_tensor_bytes(count)));
     }
     std::size_t peak_bytes() const noexcept { return state_->peak; }
 private:

@@ -85,3 +85,42 @@ full-size per-stream Lt workspace and launch-time heuristic selection are
 removed from this path. Complete stage declarations require the exact native
 M/N/K and bias variant. Family enumeration and numerical/workload validation
 remain required; no changed library call has been executed yet.
+
+## Auxiliary execution and cost observations
+
+Standalone upscaling now has a CPU image/model preparation stage and an
+independently placed GPU stage. Its host master is converted once to final
+FP16/NHWC storage; device materialization allocates those exact strides and
+uploads directly. An explicitly requested missing upscaler fails without
+substituting another model. GPU cache access requires the source owner retained
+in the committed stage plan.
+
+RRDB alternatives enumerate full-image and tiled/batched execution from actual
+weight shapes and request geometry. Native convolution choices and workspace
+sizes are queried before execution; weight declarations include tensor-layout
+alignment. Scoped, in-place residual and activation updates remove overlapping
+intermediates whose values are no longer needed. The common execution helper
+uses the committed tile choice; its separate byte polling, make-room call,
+constant-factor sizing and internal tile reselection are removed from this path.
+The planner retains only the latest immutable geometry per device, while active
+stages retain their selected plans. Cached metadata does not retain host source
+owners. Device context generation/invalidation still needs integration if a
+context may be recreated inside the process.
+
+The flat-output heuristic and whole-image standard-deviation reductions are
+removed: a flat image does not establish corruption. Non-finite validation uses
+one int32 device flag with the existing scan kernel, extended to float32,
+without a full-image mask or variable reduction workspace.
+
+Successful runner completion feeds the selected plan's cost learner only after
+its CUDA stream completes. The observed duration excludes measured component
+loads and StageBus transfer time, includes the final completion wait, and
+retains CPU submission and real concurrent execution overhead. This is wall
+service time under observed load, not isolated device-kernel time. Transfers
+inside arbitrary helper code and load context not propagated into a helper are
+not separately measured by this hook. Failed attempts, retries and already
+cancelled stages do not publish observations.
+
+All changes remain unbuilt and untested. Tagging and background-removal source
+preparation/operator declarations remain under implementation; this checkpoint
+does not establish auxiliary production readiness.

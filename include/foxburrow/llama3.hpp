@@ -23,10 +23,10 @@
 #include "foxburrow/nf4.hpp"
 #include "foxburrow/safetensors.hpp"
 
-#include <mutex>
 #include <torch/torch.h>
 
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace foxburrow {
@@ -84,22 +84,6 @@ public:
                           LlamaKVCacheLayer* cache,
                           const torch::Tensor& attn_mask);
 
-    // Graph-capturable single-token decode. Replaces host-side scalar
-    // (pos_offset) with a device-side index tensor so the same kernel
-    // arguments stay valid across CUDAGraph replays.
-    //
-    // x:           [1, 1, hidden]
-    // cos/sin:     [max_pos, head_dim] precomputed full tables (no slicing)
-    // pos_tensor:  [1] int64 device tensor — write/read offset
-    // cache:       K/V are [1, num_kv_heads, max_seq, head_dim] (pre-alloc)
-    // attn_mask:   [1, 1, 1, max_seq] bool, true at valid positions
-    torch::Tensor forward_decode(const torch::Tensor& x,
-                                 const torch::Tensor& cos,
-                                 const torch::Tensor& sin,
-                                 const torch::Tensor& pos_tensor,
-                                 LlamaKVCacheLayer* cache,
-                                 const torch::Tensor& attn_mask);
-
     void load_from(SafetensorsFile& f, const std::string& prefix,
                    torch::Device device);
 
@@ -133,12 +117,6 @@ public:
                           int64_t pos_offset,
                           LlamaKVCacheLayer* cache,
                           const torch::Tensor& attn_mask);
-    torch::Tensor forward_decode(const torch::Tensor& x,
-                                 const torch::Tensor& cos,
-                                 const torch::Tensor& sin,
-                                 const torch::Tensor& pos_tensor,
-                                 LlamaKVCacheLayer* cache,
-                                 const torch::Tensor& attn_mask);
     void load_from(SafetensorsFile& f, const std::string& prefix,
                    torch::Device device);
 
@@ -179,35 +157,10 @@ public:
     //   attn_mask:  optional 4D bool/float mask; undefined → SDPA-causal
     // Returns logits [B, T, vocab].
     torch::Tensor forward(const torch::Tensor& embeddings,
+                          const torch::Tensor& cos, const torch::Tensor& sin,
                           int64_t pos_offset,
                           std::vector<LlamaKVCacheLayer>& caches,
                           const torch::Tensor& attn_mask = {});
-
-    // Graph-capturable single-token decode forward. Identical math to
-    // forward(T=1) but every position-dependent op uses pos_tensor
-    // (device-side index) instead of host scalars, so the captured
-    // CUDAGraph stays valid across replays at different positions.
-    //
-    // embeddings: [1, 1, hidden]
-    // pos_tensor: [1] int64 device tensor — current write/read offset
-    // caches:     pre-allocated K/V cache (caller must reuse the same
-    //             slab across the captured iteration and all replays)
-    // attn_mask:  [1, 1, 1, max_seq] bool — true at valid positions; the
-    //             caller updates this via a device-side compare against
-    //             pos_tensor before each replay.
-    torch::Tensor forward_decode(const torch::Tensor& embeddings,
-                                 const torch::Tensor& pos_tensor,
-                                 std::vector<LlamaKVCacheLayer>& caches,
-                                 const torch::Tensor& attn_mask);
-
-    // Full precomputed RoPE tables, exposed for the graph-capturable
-    // decode path. cos/sin are [rope_built_for_, head_dim] bf16.
-    const torch::Tensor& cos_table() const { return cos_cache_; }
-    const torch::Tensor& sin_table() const { return sin_cache_; }
-
-    // Ensure RoPE is built for at least `max_seq_len`. Call before capturing
-    // a decode graph so the table never has to rebuild mid-replay.
-    void ensure_rope(int64_t max_seq_len);
 
     // Allocate a fresh KV cache pre-sized to `max_seq_len`. Each layer's
     // K/V buffers are zero-initialized bf16, shape
@@ -218,7 +171,9 @@ public:
 
     const Llama3Config& config() const { return cfg_; }
 
-    void precompute_rope_(int64_t max_seq_len, torch::Device device);
+    // Immutable per-caption storage; shared model execution never grows a cache.
+    std::pair<torch::Tensor, torch::Tensor> build_rope(
+        int64_t max_seq_len, torch::Device device) const;
 
 private:
 
@@ -227,21 +182,7 @@ private:
     std::vector<Llama3DecoderLayer>       layers_;
     LlamaRMSNorm                          norm_{nullptr};
     torch::Tensor                         lm_head_;        // [vocab, hidden] bf16 (not NF4)
-    torch::Tensor                         cos_cache_;      // [seq, head_dim] bf16
-    torch::Tensor                         sin_cache_;
-    int64_t                               rope_built_for_ = 0;
-    // Stage epoch the RoPE cache was built in. Device tensors on a long-lived
-    // module need this for the same reason quantize_dynamic's scratch does:
-    // built inside a stage, reset with the band at the boundary, handle still
-    // defined over reissued bytes. rope_built_for_ alone only ever grows, so
-    // without this the cache is never rebuilt for an equal-or-shorter sequence
-    // and one stale build persists for the module's life.
-    std::uint64_t                         rope_epoch_ = 0;
-    torch::Device                         device_{torch::kCPU};
-    // Serializes forward()/forward_decode(): the shared RoPE cache is grown in-place
-    // when a sequence exceeds rope_built_for_, which would otherwise race a concurrent
-    // caption reading cos_cache_/sin_cache_. Uncontended when the instance is per-GPU.
-    mutable std::mutex                    fwd_mu_;
+
 };
 TORCH_MODULE(Llama3Model);
 

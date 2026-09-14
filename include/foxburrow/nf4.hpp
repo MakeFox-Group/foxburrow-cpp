@@ -65,6 +65,12 @@ torch::Tensor dequant_nf4(
     const torch::Tensor& nested_quant_map,   // fp32 [256] — absmax codebook
     const NF4QuantState& state);
 
+// One output allocation, no intermediate device storage.
+torch::Tensor dequant_nf4_cuda(
+    const torch::Tensor& packed, const torch::Tensor& absmax_u8,
+    const torch::Tensor& nested_absmax, const torch::Tensor& quant_map,
+    const torch::Tensor& nested_quant_map, const NF4QuantState& state);
+
 // Fused NF4 dequant + GEMV (CUDA-only). Computes y = x @ dequant(W).T + bias
 // without materializing the bf16 weight. Hot path for autoregressive decode
 // (M=1). Caller must check `nf4_gemv_eligible(x, K)` first.

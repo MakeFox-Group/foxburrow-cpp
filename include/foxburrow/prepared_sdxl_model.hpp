@@ -48,6 +48,8 @@ public:
         Job& owner, bool cached_only, bool require_bake, const Builder& build);
     std::shared_ptr<const PreparedSdxlWeights> snapshot() const;
     std::string commitment() const;
+    void prepare_image_inputs(Job& owner, const GenerateParams& req);
+    std::shared_ptr<const PreparedInpaint> image_inputs() const;
     std::size_t component_bytes(ModelSubkind component, const torch::Device& device) const;
     ModelRef model_ref(const ModelRef& declared) const override;
     std::vector<ContentKey> component_keys(
@@ -58,6 +60,7 @@ private:
     std::mutex prepare_mu_;
     mutable std::mutex mu_;
     std::weak_ptr<PreparedSdxlWeights> weights_;
+    std::weak_ptr<const PreparedInpaint> image_inputs_;
     std::string label_;
     std::string commitment_;
     std::string stack_sig_;

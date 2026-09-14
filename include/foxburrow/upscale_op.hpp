@@ -36,12 +36,8 @@ struct UpscaleResult {
     std::string resolved_upscaler;  // empty input → resolved to actual name
 };
 
-// Run a complete upscale on `device`. `gpu` and `defaults` provide the per-card
-// tile_batch + capability gates. Throws std::runtime_error on bad input
-// (empty body, no RGB channels) or model-not-found.
-UpscaleResult run_upscale(const UpscaleParams& params,
-                          torch::Device device,
-                          const GpuConfig& gpu,
-                          const DefaultsConfig& defaults);
+// Execute the committed GPU alternative on a prepared [1,3,H,W] float image.
+UpscaleResult run_upscale(const UpscaleParams& params, torch::Device device,
+                          const torch::Tensor& image01);
 
 }  // namespace foxburrow

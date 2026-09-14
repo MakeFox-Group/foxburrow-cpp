@@ -1,3 +1,4 @@
+#include "foxburrow/ltx_host_weights.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
@@ -793,8 +794,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
                 Weights weights("ltx:gemma", "", dt, f->home_node());
                 weights.set_storage_allocator(f->storage_allocator());
                 for (const auto& key : f->keys()) {
-                    auto tensor = key == "model.embed_tokens.weight"
-                        ? f->materialize_ready(key, torch::kBFloat16) : f->materialize(key);
+                    auto tensor = f->materialize_ready(key, ltx_host_tensor_dtype(*f, key, dt));
                     weights.retain_storage(f->storage_for(tensor.const_data_ptr()));
                     weights.insert(key, std::move(tensor));
                 }
@@ -1306,7 +1306,15 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             // the file read here dies when this returns.
             /*host_fn=*/[ds](torch::Device, c10::ScalarType dt) {
                 auto f = ds.read();
-                return capture_file_to_host(*f, "", "ltx:dit", dt);
+                Weights weights("ltx:dit", "", dt, f->home_node());
+                weights.set_storage_allocator(f->storage_allocator());
+                for (const auto& key : f->keys()) {
+                    auto tensor = f->materialize_ready(key, ltx_host_tensor_dtype(*f, key, dt));
+                    weights.retain_storage(f->storage_for(tensor.const_data_ptr()));
+                    weights.insert(key, std::move(tensor));
+                }
+                weights.finalize();
+                return weights;
             },
             // Lane identity for the device-copy slot. Streamed components get
             // one copy PER LANE; resident ones collapse to slot 0 (slot_of).

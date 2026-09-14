@@ -6,6 +6,7 @@
 #include "foxburrow/sdxl_helpers.hpp"
 
 #include "foxburrow/esrgan_common.hpp"
+#include "foxburrow/fp8_quant.hpp"
 
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/progress.hpp"
@@ -86,19 +87,13 @@ torch::Tensor sdxl_vae_decode_to_image(
     report_active_stage(mgr.device(), PipelineStage::Decoding);
     const auto begin = std::chrono::steady_clock::now();
     auto image = tiled_vae_decode(vae, z, choice.tile_size, tile_overlap, choice.tile_batch);
-    // One blocking host observation validates the result without allocating
-    // additional device reductions or masking a failed CUDA completion.
-    const auto host = image.detach().to(torch::kCPU, torch::kFloat32);
-    if (!torch::isfinite(host).all().item<bool>())
+    auto nonfinite = torch::full({1}, std::numeric_limits<int>::max(), image.options().dtype(torch::kInt32));
+    fp8::nan_flag_first(image, nonfinite, 0);
+    if (nonfinite.item<int>() != std::numeric_limits<int>::max())
         throw std::runtime_error("VAE decode produced nonfinite image values");
-    const auto stats = at::std_mean(host);
-    const float deviation = std::get<0>(stats).item<float>();
-    const float mean = std::get<1>(stats).item<float>();
-    spdlog::info("VAE decode: {:.1f} ms tile={} batch={} mean={:.4f} std={:.4f}",
+    spdlog::info("VAE decode: {:.1f} ms tile={} batch={}",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(),
-        choice.tile_size, choice.tile_batch, mean, deviation);
-    if (deviation < 0.005f)
-        spdlog::warn("VAE decoded a nearly uniform image: mean={} std={}", mean, deviation);
+        choice.tile_size, choice.tile_batch);
     const bool tiled = choice.tile_size > 0 &&
         (choice.tile_size < x_latent.size(2) || choice.tile_size < x_latent.size(3));
     set_stage_kind(tiled ? StageKind::VAE_DECODE_TILED : StageKind::VAE_DECODE);

@@ -212,10 +212,11 @@ std::string JoyCaption::caption_prepared(
     TORCH_CHECK(T_prefill == sequence.prefill_tokens, "JoyCaption: prepared prompt geometry changed");
     const int64_t max_new = sequence.max_new_tokens;
     auto caches = llm_->alloc_kv_cache(/*batch=*/1, sequence.kv_tokens, device_);
+    const auto [cos, sin] = llm_->build_rope(sequence.kv_tokens, device_);
 
     // ---- Prefill ----
     auto t_p0 = std::chrono::steady_clock::now();
-    auto logits = llm_->forward(prefill_embeds, /*pos_offset=*/0, caches);
+    auto logits = llm_->forward(prefill_embeds, cos, sin, /*pos_offset=*/0, caches);
     // logits: [1, T_prefill, vocab] — we want the last position.
     auto last_logits = logits.index({0, T_prefill - 1});  // [vocab]
 
@@ -275,7 +276,7 @@ std::string JoyCaption::caption_prepared(
     while (generated < max_new) {
         tok_buf.view({1}).copy_(next_id_dev.view({1}));
         auto emb = llm_->embed(tok_buf);
-        auto step_logits = llm_->forward(emb,
+        auto step_logits = llm_->forward(emb, cos, sin,
             /*pos_offset=*/T_prefill + generated - 1, caches);
         auto step_last = step_logits.select(0, 0).select(0, 0);
         next_id_dev = sample_top_p_dev(step_last, opts.temperature, opts.top_p, gen);

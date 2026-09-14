@@ -1,7 +1,7 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/block_prefetcher.hpp"
 
-#include "foxburrow/runtime_tuning.hpp"   // INI prefetch_depth_override (was FOXBURROW_PREFETCH_DEPTH)
+#include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // the arena that owns the ring
 #include "foxburrow/module_load.hpp"   // THE shared allocate_storage_on
 #include "foxburrow/size_class.hpp"       // module_layout — the ring's key
@@ -47,72 +47,6 @@ void BlockPrefetcher::configure_host(const Weights* host, KeyMapper mapper) {
     host_ = host;
     mapper_ = std::move(mapper);
 }
-
-// ---------------------------------------------------------------------------
-// Headroom-capped depth selection.
-//
-// We pick the depth D in [1..6] with the best bench-derived pipeline gain
-// AMONG THE DEPTHS THAT FIT IN MEASURED FREE BYTES. Depth never buys the
-// right to displace residents — that was the old eviction-cost formula
-// (net(D) = gain − would_need()-as-ms), and it was wrong in the dangerous
-// direction: would_need() counts everything reclaimable-without-eviction as
-// already 'have', so it answered 0 at job start, every over-headroom depth
-// priced as free, and lookahead=6 burst-allocated GiBs in ~100-400 ms. The
-// bursts were the trigger amplifier for the backstop's hot-tenant evictions
-// (the vacate→unmap context-death class). Genuine shortage is the per-block
-// reserve path's job, one block at a time.
-//
-// pipeline_gain(D) — bench-derived, this fleet (z_image_turbo_bf16 / 1024²
-//   / 10-step / PCIe Gen3):
-//     • D=1: 0 (no overlap — sequential load + forward)
-//     • D=2: ~6 s (full 2-way PCIe/compute overlap, saturates the bus)
-//     • D=3+: 0 incremental at bench-sized blocks; scales up for larger
-//       blocks (see estimated_pipeline_gain_ms).
-// ---------------------------------------------------------------------------
-
-namespace {
-
-// Bench-derived pipeline gain estimate. Keyed to D=2 being the steady-
-// state win; D=3+ saturated (CUDA allocator overhead dominates any
-// variance-smoothing benefit). Numbers are in ms saved over the
-// no-prefetch (D=1) baseline.
-double estimated_pipeline_gain_ms(int D, std::size_t block_bytes) {
-    // From bench: 5080 went 10.32s with D=2, vs 16.74s baseline (D=1) —
-    // 6.4 s saved. 4070S went 17.11s with D=2 vs 28.5s baseline —
-    // 11.4 s saved. Take the SMALLER of the two as conservative.
-    constexpr double kFullPipelineGainMs = 6000.0;
-    if (D <= 1) return 0.0;
-    double gain = kFullPipelineGainMs;
-
-    // THE SATURATION POINT IS NOT A CONSTANT -- IT SCALES WITH BLOCK SIZE.
-    //
-    // This function returned kFullPipelineGainMs flat for every D >= 2, and the
-    // scan below keeps a deeper D only when its net is STRICTLY greater. A flat
-    // gain therefore made D=2 unbeatable: depth could never exceed 2 no matter
-    // how much headroom the card had. The log said so plainly and nobody read
-    // it that way -- "lookahead=2 ... headroom=18.3 GiB; INI cap=16".
-    //
-    // The bench behind the constant was z_image_turbo_bf16 at 1024^2, where a
-    // block is small enough that two in flight already cover the gap between
-    // one block's transfer and the next block's launch. That premise does not
-    // survive a bigger block: H3's bf16 DiT is ~737 MiB per block, 3x the
-    // NVFP4 build the streaming path was tuned on, and at that size the copy
-    // engine drains its queue before the next request is posted.
-    //
-    // So scale the extra depth's worth by how much larger this block is than
-    // the bench's, and let it asymptote: D=2 keeps the measured win outright,
-    // and deeper earns a fraction of it that goes to zero for bench-sized
-    // blocks. Headroom and eviction cost still decide in the scan -- this only
-    // stops a constant from vetoing the question.
-    constexpr double kBenchBlockBytes = 256.0 * 1024 * 1024;   // z-image class
-    const double ratio = static_cast<double>(block_bytes) / kBenchBlockBytes;
-    if (D > 2 && ratio > 1.0)
-        gain += kFullPipelineGainMs * std::min(ratio - 1.0, 3.0)
-                                    * (1.0 - 2.0 / static_cast<double>(D));
-    return gain;
-}
-
-}  // namespace
 
 void BlockPrefetcher::configure_lookahead(torch::nn::Module& loaded_block, int requested)
 {
@@ -194,95 +128,20 @@ void BlockPrefetcher::configure_lookahead(torch::nn::Module& loaded_block, int r
 
 void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested)
 {
+    (void)requested;
     largest_block_bytes_ = std::max(largest_block_bytes_, block_bytes);
+    const auto* plan = current_stage_resource_plan();
+    if (!plan || !plan->complete || !plan->streamed || plan->prefetch_depth < 1)
+        throw std::logic_error("block streaming requires a committed prefetch depth");
+    lookahead_ = plan->prefetch_depth;
 
-    // Resolution order: INI override ([defaults] prefetch_depth_override) > net-benefit formula.
-    if (const int n = runtime_tuning().prefetch_depth_override; n >= 1 && n <= 32) {
-        lookahead_ = n;
-        spdlog::info("BlockPrefetcher[{}]: lookahead={} (INI override)",
-                     device_.str(), lookahead_);
-        return;
-    }
-
-    if (!device_.is_cuda() || largest_block_bytes_ == 0) {
-        lookahead_ = std::max(1, requested);
-        return;
-    }
-
-    // Headroom the prefetch must NOT consume, so a block landing early cannot
-    // take room the in-flight forward is about to need. The tunable that used
-    // to size this (vram_prefetch_reserve_mib) is gone with the ledger: it
-    // existed because prefetched blocks and stage activations came from one
-    // undifferentiated pool, so the only way to keep them apart was to hold
-    // bytes back by hand. They are separate bands now -- a ring entry lives
-    // inside its model's slot and a transient lives in the lane band -- so the
-    // reserve is a locality margin rather than a correctness fence, and a small
-    // fixed one is honest where a config knob would imply it still gates.
-    constexpr std::size_t kReserveBytes = 512ULL << 20;
-    Gpu& card = Gpus::instance().card(device_.index());
-    if (!card.has_residency())
-        throw std::logic_error("block prefetch requires a managed GPU memory ledger");
-    const std::size_t free_b = card.available_bytes();
-    const std::size_t headroom = (free_b > kReserveBytes) ? (free_b - kReserveBytes) : 0;
-
-    // Operator's requested upper bound. 0 = no ceiling (let formula pick freely).
-    const int max_d = (requested > 0) ? std::min(requested, 6) : 6;
-
-    // Net-benefit scan over the depths that FIT IN REAL FREE BYTES. Walk in
-    // increasing order; the first D that exceeds the running max is kept.
-    //
-    // A depth that does not fit the measured headroom is INFEASIBLE, not
-    // merely priced. The old eviction-cost pricing (would_need()-as-ms)
-    // answered 0 at job start — would_need counts reclaimable-without-
-    // eviction bytes as 'have' — so an over-headroom depth read as free, and
-    // lookahead=6 burst-allocated GiBs in ~100-400 ms into a card with no
-    // room. Those bursts are what drove the backstop's hot-tenant evictions
-    // (the vacate->unmap context-death amplifier). A prefetch depth is a
-    // locality optimisation; it never gets to displace residents — the
-    // per-block reserve path handles genuine shortage one block at a time.
-    // (D=1 is exempt: streaming needs one block in flight to run at all.)
-    int best_d = 1;
-    double best_net = 0.0;
-    std::string best_reason = "D=1 baseline";
-
-    for (int D = 1; D <= max_d; ++D) {
-        // Price the CLAIM, not the depth (audit r5 F1): an admitted D
-        // carves a ring of (D+1) slot-aligned entries — depth is
-        // lookahead+1 (block k+D in flight while block k is read) and
-        // ensure_ring aligns each entry up to kSlotAlign — so pricing
-        // D*raw under-asked by one block plus alignment. On a packed card
-        // the shortfall walked ensure_ring's alloc into the immediate-
-        // reclaim hook and market-evicted warm residents for a locality
-        // optimisation, the displacement this scan exists to rule out.
-        // D=1 stays exempt below: streaming needs one block in flight to
-        // run at all, so its 2-entry claim is the one unpriced ask.
-        const std::size_t needed = static_cast<std::size_t>(D + 1)
-            * fb::align_up(largest_block_bytes_, fb::kSlotAlign);
-        if (D > 1 && needed > headroom) break;   // deeper only costs more
-
-        const double gain = estimated_pipeline_gain_ms(D, largest_block_bytes_);
-        if (gain > best_net + 1e-3) {   // small epsilon so we DON'T flip on ties
-            best_net = gain;
-            best_d   = D;
-            best_reason = "fits in headroom";
-        }
-    }
-
-    lookahead_ = best_d;
-    spdlog::info("BlockPrefetcher[{}]: lookahead={} (block≈{:.1f} MiB, "
-                 "free={:.1f} GiB, reserve={:.1f} GiB, headroom={:.1f} GiB; "
-                 "INI cap={}; reason: {})",
-                 device_.str(), lookahead_,
-                 largest_block_bytes_ / (1024.0 * 1024.0),
-                 free_b   / (1024.0 * 1024.0 * 1024.0),
-                 kReserveBytes / (1024.0 * 1024.0 * 1024.0),
-                 headroom / (1024.0 * 1024.0 * 1024.0),
-                 requested > 0 ? std::to_string(requested) : std::string("auto"),
-                 best_reason);
 }
 
 void BlockPrefetcher::set_lookahead(int n) {
-    lookahead_ = std::max(1, n);
+    const auto* plan = current_stage_resource_plan();
+    if (!plan || !plan->complete || !plan->streamed || n != plan->prefetch_depth)
+        throw std::logic_error("block lookahead differs from committed resource plan");
+    lookahead_ = n;
 }
 
 void BlockPrefetcher::reset() {

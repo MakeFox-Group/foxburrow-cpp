@@ -570,16 +570,16 @@ std::size_t h3_vdn_resident_bytes(const ModelSource& branch, const ModelSource& 
             throw std::overflow_error("h3-vdn: tensor storage overflow");
         bytes += elements * element_bytes;
     };
-    const auto b = branch.header();
-    for (const auto& key : b->keys()) {
-        const auto entry = b->get(key).value();
+    const auto& b = branch.header();
+    for (const auto& key : b.keys()) {
+        const auto entry = b.get(key).value();
         const bool fp32 = key.ends_with("alpha.A_log") || key.ends_with("alpha.dt_bias");
         const bool fp8 = quantize && key.ends_with("to_out_linear.weight");
         add(entry, fp32 ? 4 : fp8 ? 1 : c10::elementSize(dtype));
         if (fp8) bytes += 4; // one retained FP32 scale for each quantized projection
     }
-    const auto a = adapter.header();
-    for (const auto& key : a->keys()) add(a->get(key).value(), c10::elementSize(dtype));
+    const auto& a = adapter.header();
+    for (const auto& key : a.keys()) add(a.get(key).value(), c10::elementSize(dtype));
     return bytes;
 }
 

@@ -211,30 +211,14 @@ std::string Qwen25VLCaptioner::caption_prepared(const torch::Tensor& pixel_value
     const auto Tfull = sequence.kv_tokens;
     const auto max_new = sequence.max_new_tokens;
 
-    // 3. get_rope_index → [3, Tfull] positions (text=sequential; image=t/h/w grid).
-    auto pos = torch::zeros({3, Tfull}, torch::TensorOptions().dtype(at::kLong));
-    auto pa = pos.accessor<int64_t, 2>();
-    // text before image: 0..img_start-1
-    for (int64_t i = 0; i < img_start; ++i) pa[0][i] = pa[1][i] = pa[2][i] = i;
-    // image tokens: t = img_start; h,w = img_start + merged-grid index
-    const int64_t base = img_start;
-    for (int64_t r = 0; r < llm_h; ++r)
-        for (int64_t c = 0; c < llm_w; ++c) {
-            int64_t i = img_start + r * llm_w + c;
-            pa[0][i] = base;             // t (single frame)
-            pa[1][i] = base + r;         // h
-            pa[2][i] = base + c;         // w
-        }
-    // text after image + the decode slots: sequential from max(image pos)+1
-    int64_t next = base + std::max(llm_h, llm_w);   // = base + (max-1) + 1
-    for (int64_t i = img_start + num_img; i < Tfull; ++i) {
-        pa[0][i] = pa[1][i] = pa[2][i] = next++;
-    }
-    pos = pos.to(device_);
+    TORCH_CHECK(sequence.position_ids.size() == static_cast<std::size_t>(Tfull) * 3,
+                "Qwen25VL: rotary positions were not prepared");
+    auto pos = torch::from_blob(const_cast<std::int64_t*>(sequence.position_ids.data()),
+        {3, Tfull}, torch::TensorOptions().dtype(at::kLong)).to(device_);
     auto [cos, sin] = llm_->build_mrope_tables(pos, device_, dt_);
 
     // 4. Embed + splice vision features at the image_pad positions.
-    auto id_tensor = torch::from_blob(const_cast<std::int64_t*>(ids.data()), {1, T}, at::kLong).clone().to(device_);
+    auto id_tensor = torch::from_blob(const_cast<std::int64_t*>(ids.data()), {1, T}, at::kLong).to(device_);
     auto emb = llm_->embed(id_tensor);                    // [1,T,hidden]
     emb.slice(1, img_start, img_start + num_img)
         .copy_(image_embeds.unsqueeze(0).to(emb.dtype()));

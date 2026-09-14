@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/content_digest.hpp"
+#include <c10/core/ScalarType.h>
 
 // component_id.hpp — the THREE distinct identities the scheduler keys on
 // (spec §7.6.2, code-design "two content hashes are distinct and must not be
@@ -23,6 +24,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <stdexcept>
 #include <system_error>
 
 namespace foxburrow {
@@ -117,6 +119,19 @@ inline ComponentPayloadHash payload_hash_of(std::string_view component_bytes_or_
     digest.field("foxburrow-payload-v1");
     digest.field(component_bytes_or_digest);
     return payload_from_hex(digest.finish().substr(32));
+}
+
+// Component masters and their device residency use this same identity. The
+// source digest alone cannot identify an FP16/BF16 conversion or distinguish
+// two modules consuming different parts of one checkpoint.
+inline ComponentPayloadHash component_representation_hash(
+    const ComponentPayloadHash& payload, c10::ScalarType dtype,
+    std::string_view slot) {
+    if (!payload.valid() || slot.empty())
+        throw std::invalid_argument("component representation requires content and slot");
+    return payload_hash_of(payload.digest.hex() + ":" +
+                           std::to_string(static_cast<int>(dtype)) + ":" +
+                           std::string(slot));
 }
 
 inline ResultContentKey result_key_of(std::string_view latent_bytes, std::string_view stage_group) noexcept {

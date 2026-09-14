@@ -921,26 +921,14 @@ torch::Tensor ZImagePipeline::stage_text_encode(const GenerateParams& req) {
 
     const auto device = impl_->device;
 
-    // ---- 1) Tokenize + encode text ----
-    spdlog::info("[{}] Z-Image: tokenizing prompt ({} chars)",
-                 device.str(), req.positive_prompt.size());
-    // Z-Image's diffusers pipeline applies Qwen3's chat template (no system
-    // message, with `enable_thinking=True`). The model was trained on the
-    // hidden state immediately after the post-`<think>\n` token — feeding raw
-    // text instead just gives garbage embeddings.
-    auto wrapped = impl_->tokenizer.apply_chat_template(req.positive_prompt, /*enable_thinking=*/true);
-    auto ids = impl_->tokenizer.encode(wrapped);
-    if (ids.empty()) ids.push_back(impl_->tokenizer.bos_id);
-    spdlog::info("[{}] Z-Image: chat-templated to {} tokens", device.str(), ids.size());
-    auto input_ids = torch::from_blob(
-        ids.data(),
-        {1, static_cast<int64_t>(ids.size())},
-        torch::TensorOptions().dtype(torch::kLong))
-        .clone()
-        .to(device);
+    TORCH_CHECK(req.prepared_host && !req.prepared_host->text_tokens.empty(),
+                "Z-Image text execution requires prepared tokens");
+    const auto& ids = req.prepared_host->text_tokens;
+    auto input_ids = torch::from_blob(const_cast<std::int64_t*>(ids.data()),
+        {1, static_cast<std::int64_t>(ids.size())},
+        torch::TensorOptions().dtype(torch::kLong)).to(device);
 
     auto& qwen = impl_->load_qwen();
-    auto t_enc0 = std::chrono::steady_clock::now();
     // EXCLUSIVE across the whole encode — never shared. The streamed forward
     // writes the module (block re-seating, RoPE cos/sin cache), so unlike the
     // LoRA case there is no read-only path to share. Taken AFTER load_qwen() so
@@ -951,19 +939,6 @@ torch::Tensor ZImagePipeline::stage_text_encode(const GenerateParams& req) {
     SharedModuleGuard qwen_lk(impl_->qwen_mu, device,
                               SharedModuleGuard::Mode::Exclusive);
     auto text_hidden = qwen->encode_penultimate(input_ids);  // [1, T, 2560]
-    if (device.is_cuda()) {
-        c10::cuda::CUDAGuard g(device);
-        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
-    }
-    auto t_enc1 = std::chrono::steady_clock::now();
-    {
-        auto h32 = text_hidden.to(torch::kFloat32);
-        spdlog::info("[{}] Qwen3 encode: T={} hidden=[1,{},{}] in {}ms  mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
-                     device.str(), ids.size(), text_hidden.size(1), text_hidden.size(2),
-                     std::chrono::duration_cast<std::chrono::milliseconds>(t_enc1 - t_enc0).count(),
-                     h32.mean().item<float>(), h32.std().item<float>(),
-                     h32.min().item<float>(), h32.max().item<float>());
-    }
     // Release the shared Qwen3 handle. The hidden states are already computed,
     // so nothing needs the encoder again this job.
     //

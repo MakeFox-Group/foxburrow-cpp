@@ -70,6 +70,9 @@ struct ClassKeyHash {
     [[nodiscard]] std::size_t operator()(const ClassKey& k) const noexcept;
 };
 
+// Shared padding rule for module layout and pre-execution representation plans.
+[[nodiscard]] std::size_t aligned_device_tensor_bytes(std::size_t bytes);
+
 // What a module walk yields. `bytes` is the sum of aligned per-tensor sizes at
 // the device dtype -- i.e. exactly what bump-allocating the module will consume,
 // not a file prefix sum. A file prefix sum over-counts: novaFurryXL_V120 carries

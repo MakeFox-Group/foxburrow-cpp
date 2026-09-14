@@ -53,7 +53,9 @@ public:
     std::shared_ptr<HostWeightSlab> storage_for(const void* pointer) const;
     // One exact converted layout for the selected tensor/dtype pairs. This
     // runs on CPU preparation; later materialize_ready calls return views.
-    void prepare_tensors(const std::vector<std::pair<std::string, c10::ScalarType>>& tensors);
+    using TensorPreparations = std::vector<std::pair<std::string, c10::ScalarType>>;
+    [[nodiscard]] std::size_t planned_conversion_bytes(const TensorPreparations& tensors) const;
+    void prepare_tensors(const TensorPreparations& tensors, StorageAllocator allocator = {});
     // Parse the complete header, but read only tensors with these prefixes.
     // Unselected entries retain metadata and reject materialization. An empty
     // selection reads no tensor data; an empty prefix selects every tensor.
@@ -166,6 +168,13 @@ public:
     const FileVersion& source_version() const { return source_version_; }
 
 private:
+    struct PendingConversion {
+        std::string source, key;
+        c10::ScalarType dtype;
+        std::size_t bytes;
+    };
+    std::vector<PendingConversion> conversion_plan_locked_(
+        const TensorPreparations& tensors, std::size_t& bytes) const;
     SafetensorsFile() = default;
     static std::shared_ptr<SafetensorsFile> open_impl(const std::filesystem::path& path,
                                                       bool read_data,

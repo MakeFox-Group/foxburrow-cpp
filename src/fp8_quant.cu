@@ -486,7 +486,7 @@ void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad) {
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
     }
-    if (dt != at::kBFloat16 && dt != at::kHalf) return;
+    if (dt != at::kBFloat16 && dt != at::kHalf && dt != at::kFloat) return;
     auto x = t.contiguous();
     const int64_t n = x.numel();
     const c10::cuda::CUDAGuard g(x.device());
@@ -496,10 +496,13 @@ void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad) {
         nan_first_kernel<__nv_bfloat16><<<blocks < 1 ? 1 : blocks, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()), n, idx,
             first_bad.data_ptr<int>());
-    } else {
+    } else if (dt == at::kHalf) {
         nan_first_kernel<__half><<<blocks < 1 ? 1 : blocks, 256, 0, stream>>>(
             reinterpret_cast<const __half*>(x.const_data_ptr()), n, idx,
             first_bad.data_ptr<int>());
+    } else {
+        nan_first_kernel<float><<<blocks < 1 ? 1 : blocks, 256, 0, stream>>>(
+            x.const_data_ptr<float>(), n, idx, first_bad.data_ptr<int>());
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

@@ -430,6 +430,7 @@ add_library(foxburrow_core STATIC
     src/png_writer.cpp
     src/pth_loader.cpp
     src/qwen3_encoder.cpp
+    src/qwen3_resource_plan.cpp
     src/realesrgan.cpp
     src/regional.cpp
     src/qwen3_tokenizer.cpp

@@ -5,6 +5,7 @@
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/size_class.hpp"
 #include <ATen/Context.h>
 #include <climits>
 #include "foxburrow/gpus.hpp"
@@ -398,6 +399,27 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
     const auto element = c10::elementSize(weights->dtype());
     const auto caller_element = c10::elementSize(caller_dtype);
     const auto limit = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
+    struct CachedPlans { std::string key; std::vector<StageResourcePlan> plans; };
+    static std::mutex cache_mutex;
+    static std::map<int, CachedPlans> device_cache;
+    std::string cache_key = prepared->key().hash.digest.hex();
+    for (const auto value : {b, h, w, std::int64_t(caller_dtype), std::int64_t(tile_pad),
+            std::int64_t(max_tile_batch), std::int64_t(tile_override), std::int64_t(channels_last),
+            std::int64_t(at::globalContext().deterministicCuDNN()),
+            std::int64_t(at::globalContext().allowTF32CuDNN()), std::int64_t(limit)})
+        cache_key += ":" + std::to_string(value);
+    {
+        std::lock_guard lock(cache_mutex);
+        const auto found = device_cache.find(card.cuda_index());
+        if (found != device_cache.end() && found->second.key == cache_key) {
+            auto result = found->second.plans;
+            for (auto& plan : result) {
+                plan.retained_components = {prepared->key()};
+                plan.prepared_models = {prepared};
+            }
+            return result;
+        }
+    }
     std::vector<int> tiles;
     if (tile_override <= 0) {
         tiles.push_back(0);
@@ -419,10 +441,13 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
         for (int tile_batch = static_cast<int>(std::min<std::size_t>(max_tile_batch, tile_count));;
              tile_batch = std::max(1, tile_batch / 2)) {
             StageResourcePlan plan;
-            plan.representation = tiled ? "rrdb-fp16-tiled" : "rrdb-fp16-resident";
+            plan.representation = "rrdb-fp16";
             plan.retained_components = {prepared->key()};
             plan.prepared_models = {prepared};
-            plan.resident_weights_bytes = weights->bytes();
+            plan.resident_weights_bytes = 0;
+            for (const auto& name : weights->keys())
+                plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
+                    aligned_device_tensor_bytes(weights->get(name)->nbytes()));
             plan.initial_h2d_bytes = weights->bytes();
             plan.tile_width = tiled ? tile : 0;
             plan.tile_height = tiled ? tile : 0;
@@ -464,11 +489,11 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
             plan.activation_bytes = checked_resource_add(outside,
                 checked_resource_add(std::max(dense_peak, up_peak),
                     checked_resource_add(network_output, crop_output)));
-            // The canvas crop, clamp, finite mask and standard-deviation
-            // reductions overlap the final caller-dtype output. A reduction's
-            // partial storage is bounded by one value per input element.
-            const auto postprocess = checked_resource_add(checked_resource_mul(output, 3),
-                rrdb_bytes({b, 3, h * scale, w * scale}, 3));
+            // Canvas crop and clamp overlap two full caller-dtype outputs.
+            // Non-finite validation uses one device int32 flag, without a
+            // full-image mask or variable reduction workspace.
+            const auto postprocess = checked_resource_add(checked_resource_mul(output, 2),
+                aligned_device_tensor_bytes(sizeof(std::int32_t)));
             plan.activation_bytes = std::max(plan.activation_bytes,
                 checked_resource_add(checked_resource_add(padded_input, padded_output), postprocess));
             std::vector<std::int64_t> batches{nb};
@@ -494,6 +519,10 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
                     geometry.padding = {weight->size(2) / 2, weight->size(3) / 2};
                     geometry.deterministic = at::globalContext().deterministicCuDNN();
                     geometry.allow_tf32 = at::globalContext().allowTF32CuDNN();
+                    const auto repeat = batch == nb ? tile_count / tile_batch : std::size_t{1};
+                    plan.compute_operations += 2.0 * static_cast<double>(repeat) *
+                        static_cast<double>(batch) * ch * cw * weight->numel();
+                    plan.operator_invocations += repeat;
                     const auto selected = prepare_convolution(card.cuda_index(), geometry, limit);
                     if (std::find(plan.convolution_plans.begin(), plan.convolution_plans.end(), selected) ==
                         plan.convolution_plans.end())
@@ -508,6 +537,17 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
             alternatives.push_back(std::move(plan));
             if (!tiled || tile_batch == 1) break;
         }
+    }
+    // Keep the latest exact geometry per physical card. Replacing it drops
+    // metadata outside the mutex; active stages retain their own selected plans.
+    CachedPlans retired;
+    CachedPlans cached{std::move(cache_key), alternatives};
+    for (auto& plan : cached.plans) plan.prepared_models.clear();
+    {
+        std::lock_guard lock(cache_mutex);
+        auto& slot = device_cache[card.cuda_index()];
+        retired = std::move(slot);
+        slot = std::move(cached);
     }
     return alternatives;
 }

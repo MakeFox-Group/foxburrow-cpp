@@ -46,6 +46,7 @@
 #include "foxburrow/flux2_pipeline.hpp"
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
+#include "foxburrow/ltx_host_weights.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/t5_tokenizer.hpp"
 
@@ -1372,6 +1373,17 @@ SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
 
 namespace {
 
+std::optional<c10::ScalarType> caption_host_dtype(const SafetensorsFile& file, const std::string& key) {
+    if (key.ends_with(".nested_absmax") || key.ends_with(".quant_map") || key.ends_with(".nested_quant_map"))
+        return at::kFloat;
+    const bool vision_plain = key.starts_with("vision_tower.vision_model.") &&
+        (key.find("embeddings.") != std::string::npos || key.find("layer_norm1.") != std::string::npos || key.find("layer_norm2.") != std::string::npos);
+    if (vision_plain) return at::kBFloat16;
+    if (key.ends_with(".bias") && file.get(key.substr(0, key.size() - 5) + ".weight.quant_state.bitsandbytes__nf4"))
+        return at::kBFloat16;
+    return {};
+}
+
 // One VLM master per verified directory contents and caption backend. Source
 // locations/versions can change without discarding its reusable device copies.
 // The master lives in the same [cache-3] forever pool as the other auxiliaries.
@@ -1384,6 +1396,7 @@ public:
           joy_(std::move(joy)), qwen_(std::move(qwen)) {
         if (static_cast<bool>(joy_) == static_cast<bool>(qwen_))
             throw std::logic_error("vlm: exactly one prepared backend is required");
+        weight_layout_ = build_weight_layout();
     }
 
     [[nodiscard]] std::size_t host_bytes() const noexcept override {
@@ -1397,6 +1410,111 @@ public:
         for (const auto& shard : shards) shard->for_each_host_alloc(visit);
     }
 
+    VlmWeightLayout weight_layout() const { return weight_layout_; }
+
+    VlmWeightLayout build_weight_layout() const {
+        VlmWeightLayout layout;
+        const auto& shards = qwen_ ? qwen_->shards : joy_->shards;
+        const auto entry = [&](const std::string& key) -> std::optional<TensorEntry> {
+            std::optional<TensorEntry> found;
+            for (const auto& file : shards) if (auto value = file->get(key)) {
+                if (found) throw std::runtime_error("vlm: duplicate tensor across shards: " + key);
+                found = std::move(value);
+            }
+            return found;
+        };
+        const auto add_bytes = [&](std::size_t bytes) {
+            if (bytes > SIZE_MAX - layout.resident_bytes) throw std::overflow_error("vlm: resident size overflow");
+            layout.resident_bytes += bytes;
+        };
+        const auto tensor = [&](const std::string& key, std::optional<c10::ScalarType> dtype = {}, bool required = true) {
+            const auto value = entry(key);
+            if (!value) {
+                if (required) throw std::runtime_error("vlm: missing planned tensor: " + key);
+                return;
+            }
+            const auto original_dtype = safetensors_dtype_to_torch(value->dtype);
+            const auto target_dtype = dtype.value_or(original_dtype);
+            const auto elements = value->bytes / c10::elementSize(original_dtype);
+            if (elements > SIZE_MAX / c10::elementSize(target_dtype)) throw std::overflow_error("vlm: tensor size overflow");
+            add_bytes(elements * c10::elementSize(target_dtype));
+            if (target_dtype != original_dtype)
+                layout.largest_upload_conversion_bytes = std::max(layout.largest_upload_conversion_bytes, value->bytes);
+        };
+        const auto nf4 = [&](const std::string& base) {
+            const auto state_key = base + ".weight.quant_state.bitsandbytes__nf4";
+            bool state_found = false;
+            for (const auto& file : shards) if (file->get(state_key)) {
+                const auto state = parse_nf4_quant_state(file->materialize(state_key));
+                if (state.shape.size() != 2 || state.shape[0] <= 0 || state.shape[1] <= 0)
+                    throw std::runtime_error("vlm: invalid NF4 matrix metadata: " + base);
+                layout.nf4_linears.emplace_back(state.shape[0], state.shape[1]);
+                state_found = true;
+                break;
+            }
+            if (!state_found) throw std::runtime_error("vlm: missing NF4 state: " + base);
+            for (const auto* suffix : {"", ".absmax", ".nested_absmax", ".quant_map", ".nested_quant_map"})
+                tensor(base + ".weight" + suffix, std::string_view(suffix) == "" || std::string_view(suffix) == ".absmax"
+                    ? std::optional<c10::ScalarType>{} : std::optional<c10::ScalarType>{at::kFloat});
+            tensor(base + ".bias", at::kBFloat16, false);
+        };
+        if (joy_) {
+            const SigLIP2Config vision;
+            const Llama3Config llm;
+            const std::string vp = "vision_tower.vision_model.";
+            for (const auto* suffix : {"embeddings.patch_embedding.weight", "embeddings.patch_embedding.bias", "embeddings.position_embedding.weight"})
+                tensor(vp + suffix, at::kBFloat16);
+            for (int layer = 0; layer < vision.num_layers; ++layer) {
+                const auto prefix = vp + "encoder.layers." + std::to_string(layer) + ".";
+                for (const auto* suffix : {"layer_norm1.weight", "layer_norm1.bias", "layer_norm2.weight", "layer_norm2.bias"})
+                    tensor(prefix + suffix, at::kBFloat16);
+                for (const auto* suffix : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.out_proj", "mlp.fc1", "mlp.fc2"})
+                    nf4(prefix + suffix);
+            }
+            nf4("multi_modal_projector.linear_1"); nf4("multi_modal_projector.linear_2");
+            tensor("language_model.model.embed_tokens.weight");
+            for (int layer = 0; layer < llm.num_layers; ++layer) {
+                const auto prefix = "language_model.model.layers." + std::to_string(layer) + ".";
+                for (const auto* suffix : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"})
+                    nf4(prefix + suffix);
+                tensor(prefix + "input_layernorm.weight"); tensor(prefix + "post_attention_layernorm.weight");
+            }
+            tensor("language_model.model.norm.weight"); tensor("language_model.lm_head.weight");
+        } else {
+            const Qwen25Config llm;
+            const Qwen25VLVisionConfig vision;
+            const auto linear = [&](const std::string& base, bool bias) {
+                const auto weight = entry(base + ".weight");
+                if (!weight || weight->shape.size() != 2) throw std::runtime_error("vlm: invalid Qwen linear: " + base);
+                const auto rows = weight->shape[0], columns = weight->shape[1];
+                const auto elements = weight->bytes / safetensors_dtype_size(weight->dtype);
+                add_bytes(elements); // FP8 matrix
+                add_bytes(4); // common FP32 scale
+                if (rows > 1) add_bytes(static_cast<std::size_t>(rows) * 2); // BF16 per-row residual
+                layout.quantized_linears.emplace_back(rows, columns);
+                if (bias) tensor(base + ".bias", at::kBFloat16);
+            };
+            tensor("model.embed_tokens.weight", at::kBFloat16);
+            for (int layer = 0; layer < llm.num_layers; ++layer) {
+                const auto prefix = "model.layers." + std::to_string(layer) + ".";
+                for (const auto* suffix : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"}) linear(prefix + suffix, true);
+                for (const auto* suffix : {"self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"}) linear(prefix + suffix, false);
+                tensor(prefix + "input_layernorm.weight", at::kBFloat16);
+                tensor(prefix + "post_attention_layernorm.weight", at::kBFloat16);
+            }
+            tensor("model.norm.weight", at::kBFloat16);
+            tensor("lm_head.weight", at::kBFloat16, false); // absent means tied embedding, no new storage
+            tensor("visual.patch_embed.proj.weight", at::kBFloat16);
+            for (int layer = 0; layer < vision.depth; ++layer) {
+                const auto prefix = "visual.blocks." + std::to_string(layer) + ".";
+                for (const auto* suffix : {"norm1.weight", "norm2.weight", "attn.qkv.weight", "attn.qkv.bias", "attn.proj.weight", "attn.proj.bias", "mlp.gate_proj.weight", "mlp.gate_proj.bias", "mlp.up_proj.weight", "mlp.up_proj.bias", "mlp.down_proj.weight", "mlp.down_proj.bias"})
+                    tensor(prefix + suffix, at::kBFloat16);
+            }
+            for (const auto* suffix : {"ln_q.weight", "mlp.0.weight", "mlp.0.bias", "mlp.2.weight", "mlp.2.bias"}) tensor("visual.merger." + std::string(suffix), at::kBFloat16);
+        }
+        return layout;
+    }
+
     CaptionSequencePlan sequence_plan(std::int64_t image_height, std::int64_t image_width,
         const std::string& system_prompt, const std::string& user_prompt, int max_new_tokens) const {
         if (!qwen_) return JoyCaption::sequence_plan(joy_->tok, system_prompt, user_prompt, max_new_tokens);
@@ -1404,6 +1522,23 @@ public:
         auto plan = Qwen25VLCaptioner::sequence_plan(qwen_->tok, (grid[0] / 2) * (grid[1] / 2),
             system_prompt, user_prompt, max_new_tokens);
         plan.vision_grid_h = grid[0]; plan.vision_grid_w = grid[1];
+        const auto height = grid[0] / 2, width = grid[1] / 2;
+        const auto tokens = static_cast<std::size_t>(plan.kv_tokens);
+        if (tokens > SIZE_MAX / 3) throw std::overflow_error("vlm: rotary position size overflow");
+        plan.position_ids.resize(tokens * 3);
+        const auto put = [&](std::int64_t token, std::int64_t t, std::int64_t h, std::int64_t w) {
+            plan.position_ids[static_cast<std::size_t>(token)] = t;
+            plan.position_ids[tokens + static_cast<std::size_t>(token)] = h;
+            plan.position_ids[tokens * 2 + static_cast<std::size_t>(token)] = w;
+        };
+        for (std::int64_t i = 0; i < plan.image_position; ++i) put(i, i, i, i);
+        for (std::int64_t row = 0; row < height; ++row)
+            for (std::int64_t column = 0; column < width; ++column)
+                put(plan.image_position + row * width + column, plan.image_position,
+                    plan.image_position + row, plan.image_position + column);
+        auto next = plan.image_position + std::max(height, width);
+        for (auto i = plan.image_position + plan.image_tokens; i < plan.kv_tokens; ++i, ++next)
+            put(i, next, next, next);
         return plan;
     }
 
@@ -1471,6 +1606,7 @@ private:
     std::string name_;
     std::shared_ptr<const JoyCaption::ShardSet> joy_;
     std::shared_ptr<const Qwen25VLCaptioner::ShardSet> qwen_;
+    VlmWeightLayout weight_layout_;
 };
 
 }  // namespace
@@ -1512,15 +1648,12 @@ std::shared_ptr<ModelBase> Dispatcher::prepare_vlm_host(const std::string& model
             bytes += header->planned_storage_bytes();
             if (!is_qwen) {
                 for (const auto& tensor_key : header->keys()) {
-                    const bool vision_plain = tensor_key.starts_with("vision_tower.vision_model.") &&
-                        (tensor_key.find("embeddings.") != std::string::npos ||
-                         tensor_key.find("layer_norm1.") != std::string::npos ||
-                         tensor_key.find("layer_norm2.") != std::string::npos);
+                    const auto target = caption_host_dtype(*header, tensor_key);
                     const auto entry = header->get(tensor_key);
-                    if (!vision_plain || !entry || entry->dtype == "BF16") continue;
+                    if (!target || !entry || safetensors_dtype_to_torch(entry->dtype) == *target) continue;
                     const auto elements = entry->bytes / safetensors_dtype_size(entry->dtype);
-                    if (elements > SIZE_MAX / 2) throw std::overflow_error("vlm: conversion size overflow");
-                    const auto converted = HostWeightSlab::aligned_bytes(elements * 2);
+                    if (elements > SIZE_MAX / c10::elementSize(*target)) throw std::overflow_error("vlm: conversion size overflow");
+                    const auto converted = HostWeightSlab::aligned_bytes(elements * c10::elementSize(*target));
                     if (converted > SIZE_MAX - bytes) throw std::overflow_error("vlm: preparation size overflow");
                     bytes += converted;
                 }
@@ -1560,11 +1693,8 @@ std::shared_ptr<ModelBase> Dispatcher::prepare_vlm_host(const std::string& model
             for (const auto& file : joy->shards) {
                 std::vector<std::pair<std::string, c10::ScalarType>> conversions;
                 for (const auto& tensor_key : file->keys()) {
-                    const bool vision_plain = tensor_key.starts_with("vision_tower.vision_model.") &&
-                        (tensor_key.find("embeddings.") != std::string::npos ||
-                         tensor_key.find("layer_norm1.") != std::string::npos ||
-                         tensor_key.find("layer_norm2.") != std::string::npos);
-                    if (vision_plain) conversions.emplace_back(tensor_key, at::kBFloat16);
+                    if (const auto target = caption_host_dtype(*file, tensor_key))
+                        conversions.emplace_back(tensor_key, *target);
                 }
                 file->prepare_tensors(conversions);
             }
@@ -1574,6 +1704,12 @@ std::shared_ptr<ModelBase> Dispatcher::prepare_vlm_host(const std::string& model
         source.require_current();
         return std::make_shared<VlmModel>(key, name, std::move(joy), std::move(qwen));
     });
+}
+
+VlmWeightLayout Dispatcher::vlm_weight_layout(const std::shared_ptr<ModelBase>& prepared) const {
+    const auto master = std::dynamic_pointer_cast<VlmModel>(prepared);
+    if (!master) throw std::logic_error("vlm: weight planning requires its prepared host master");
+    return master->weight_layout();
 }
 
 CaptionSequencePlan Dispatcher::vlm_sequence_plan(const std::shared_ptr<ModelBase>& prepared,
@@ -1780,8 +1916,15 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
     });
     if (!cached_only && !result)
         throw std::runtime_error("SDXL model could not be prepared: " + req.model);
-    if (!cached_only && result && !result->embedded_vae)
-        owner.add_hold(result->verified_vae_source.prepare(ModelFamily::SDXL));
+    if (!cached_only && result && !result->embedded_vae) {
+        SafetensorsFile::TensorPreparations conversions;
+        for (const auto& key : result->verified_vae_source.keys()) {
+            const auto entry = result->verified_vae_source.get(key);
+            if (entry && c10::isFloatingType(safetensors_dtype_to_torch(entry->dtype)))
+                conversions.emplace_back(key, result->vae_dtype);
+        }
+        owner.add_hold(result->verified_vae_source.prepare(ModelFamily::SDXL, conversions));
+    }
     if (!cached_only && result) {
         const auto base = unet_content_key(result->checkpoint->unet_payload,
             result->gpu_bake ? result->stack_sig : std::string{}, result->inference_dtype, result->label);
@@ -2149,6 +2292,15 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     result.request_signature = lora_request_identity(req.loras);
     result.bundle = std::move(bundle);
     result.loras = req.resolved_loras;
+    if (family == ModelFamily::ZImage || family == ModelFamily::Flux2) {
+        if (!qwen_tok_) throw std::runtime_error("diffusion text preparation has no Qwen3 tokenizer");
+        result.text_tokens = qwen_tok_->encode(qwen_tok_->apply_chat_template(
+            req.positive_prompt, family == ModelFamily::ZImage));
+        if (family == ModelFamily::Flux2)
+            result.text_tokens.resize(512, 151643);
+        else if (result.text_tokens.empty())
+            result.text_tokens.push_back(qwen_tok_->bos_id);
+    }
     return result;
 }
 
@@ -2201,42 +2353,30 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                                        std::string(to_string(component)));
         }
     }
-    for (const auto* source : sources) storage->owners.push_back(source->prepare(prepared.family));
-    if (std::find(sources.begin(), sources.end(), &prepared.bundle.primary) != sources.end()) {
-        auto file = prepared.bundle.primary.read();
-        std::vector<std::pair<std::string, c10::ScalarType>> conversions;
-        for (const auto& key : file->keys()) {
-            const auto entry = file->get(key);
-            if (!entry) continue;
-            if (prepared.family == ModelFamily::ZImage || prepared.family == ModelFamily::Flux2)
-                conversions.emplace_back(key, torch::kBFloat16);
-            else if (prepared.family == ModelFamily::MinimaxH3 &&
-                     h3_host_fp32_weight(key, safetensors_dtype_to_torch(entry->dtype)))
+    for (const auto* source : sources) {
+        SafetensorsFile::TensorPreparations conversions;
+        for (const auto& key : source->keys()) {
+            if (!source->includes_tensor(key)) continue;
+            const auto entry = source->get(key);
+            if (!entry) throw std::logic_error("prepared source lost a header entry");
+            const auto dtype = safetensors_dtype_to_torch(entry->dtype);
+            if (source == &prepared.bundle.primary) {
+                if (prepared.family == ModelFamily::ZImage || prepared.family == ModelFamily::Flux2)
+                    conversions.emplace_back(key, torch::kBFloat16);
+                else if (prepared.family == ModelFamily::MinimaxH3 && h3_host_fp32_weight(key, dtype))
+                    conversions.emplace_back(key, torch::kFloat32);
+            }
+            if (prepared.family == ModelFamily::LTX &&
+                (source == &prepared.bundle.primary || source == &prepared.bundle.text_encoder ||
+                 source == &prepared.bundle.text_projection || source == &prepared.bundle.text_connectors))
+                conversions.emplace_back(key,
+                    ltx_host_tensor_dtype(source->header(), key, config_.inference_dtype));
+            if (source == &prepared.bundle.vae &&
+                (prepared.family == ModelFamily::ZImage || prepared.family == ModelFamily::Flux2 ||
+                 prepared.family == ModelFamily::Anima) && c10::isFloatingType(dtype))
                 conversions.emplace_back(key, torch::kFloat32);
         }
-        file->prepare_tensors(conversions);
-    }
-    for (const auto* source : sources) {
-        if (prepared.family != ModelFamily::LTX ||
-            (source != &prepared.bundle.text_projection && source != &prepared.bundle.text_connectors)) continue;
-        auto file = source->read();
-        std::vector<std::pair<std::string, c10::ScalarType>> conversions;
-        for (const auto& key : file->keys()) {
-            const auto entry = file->get(key);
-            if (!entry || (entry->bytes && !entry->data)) continue;
-            const auto dtype = safetensors_dtype_to_torch(entry->dtype);
-            if (dtype == torch::kFloat16 || dtype == torch::kBFloat16 || dtype == torch::kFloat32)
-                conversions.emplace_back(key, torch::kBFloat16);
-        }
-        file->prepare_tensors(conversions);
-    }
-    if (prepared.family == ModelFamily::LTX &&
-        std::find(sources.begin(), sources.end(), &prepared.bundle.text_encoder) != sources.end()) {
-        auto file = prepared.bundle.text_encoder.read();
-        std::vector<std::pair<std::string, c10::ScalarType>> conversions;
-        if (file->get("model.embed_tokens.weight"))
-            conversions.emplace_back("model.embed_tokens.weight", torch::kBFloat16);
-        file->prepare_tensors(conversions);
+        storage->owners.push_back(source->prepare(prepared.family, conversions));
     }
     return storage;
 }

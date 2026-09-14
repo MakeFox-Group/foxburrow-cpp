@@ -924,7 +924,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         // clean payload -- the eviction planner groups by payload and would
         // believe dropping one frees both. Clean keeps the raw checkpoint
         // payload so existing §7.6.2 content matching is unchanged.
-        re.payload        = sdxl_unet_residency_payload(unet_payload_, bake_sig_);
+        re.payload        = this->key().hash;
         re.evict_priority = evict_priority_;
         // weak_from_this(), not `this` — the pool can now reap a master, so a raw
         // capture would leave this hook calling into freed memory.

@@ -167,9 +167,9 @@ struct NanTrace {
 };
 NanTrace& nan_trace();
 
-// Device-side NaN flagging: no host sync, one kernel. See nan_first_kernel.
+// Device-side non-finite flagging: no host sync, one kernel. See nan_first_kernel.
 // `first_bad` is an int32 CUDA scalar the caller seeds high; this atomicMin's
-// `idx` into it when `t` contains a NaN.
+// `idx` into it when `t` contains NaN or infinity (fp16, bf16, fp32 or e4m3).
 void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad);
 
 // Count INF elements in `t` (not NaN -- clamp bounds inf only) into a 2-int

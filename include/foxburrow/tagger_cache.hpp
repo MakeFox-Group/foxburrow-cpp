@@ -1,7 +1,7 @@
 #pragma once
 
 #include "foxburrow/residency.hpp"
-#include "foxburrow/device_module_cache.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/hydra35.hpp"
 #include "foxburrow/jtp3.hpp"
 #include "foxburrow/tagger.hpp"
@@ -18,6 +18,17 @@
 
 namespace foxburrow {
 
+class ModelBase;
+class Weights;
+class Gpu;
+
+struct PreparedTaggerInput {
+    torch::Tensor image;
+    torch::Tensor coordinates;
+    torch::Tensor valid;
+    int grid_height = 0, grid_width = 0;
+};
+
 // Polymorphic tagger handle — wraps either a JTP_PILOT2 (SigLIP1 + GatedHead)
 // or a JTP-3 Hydra (SigLIP2 NaFleX + HydraPool). The HTTP layer holds one of
 // these without caring which architecture is inside.
@@ -29,13 +40,18 @@ public:
 
     // Run inference on a [H, W, C] uint8 image (RGBA or RGB). Returns a 1-D
     // [num_classes] CPU float32 tensor of probabilities (sigmoid applied).
-    virtual torch::Tensor forward_image(const torch::Tensor& rgba_u8_hwc,
-                                        torch::Device device,
-                                        c10::ScalarType dtype) = 0;
+    torch::Tensor forward_image(const torch::Tensor& image, torch::Device device, c10::ScalarType);
+    virtual PreparedTaggerInput prepare_image(const torch::Tensor& image) const = 0;
+    virtual torch::Tensor forward_prepared(const PreparedTaggerInput& input, torch::Device device) = 0;
 
     // Total parameter bytes resident on the GPU. Used to size the load
     // footprint and to report per-device tagger residency.
-    virtual std::size_t parameter_bytes() const = 0;
+    virtual std::size_t parameter_bytes() const { return bytes_; }
+    virtual torch::nn::Module& module() = 0;
+    virtual std::shared_ptr<Tagger> make_structure() const = 0;
+    void restore(const Weights& source, torch::Device device);
+protected:
+    std::size_t bytes_ = 0;
 };
 
 // PILOT2 wrapper (CLI-tested via test_tagger).
@@ -44,14 +60,14 @@ public:
     PILOT2Tagger(LoadedTagger&& inner);
     const std::vector<std::string>& tags() const override { return tags_; }
     const std::string& architecture() const override { return arch_; }
-    torch::Tensor forward_image(const torch::Tensor& rgba, torch::Device d,
-                                c10::ScalarType dt) override;
-    std::size_t parameter_bytes() const override { return bytes_; }
+    PreparedTaggerInput prepare_image(const torch::Tensor& image) const override;
+    torch::Tensor forward_prepared(const PreparedTaggerInput&, torch::Device) override;
+    torch::nn::Module& module() override { return *model_; }
+    std::shared_ptr<Tagger> make_structure() const override;
 private:
     SigLIPViTTagger model_;
     std::vector<std::string> tags_;
     std::string arch_ = "jtp_pilot2";
-    std::size_t bytes_ = 0;
 };
 
 // JTP-3 Hydra wrapper (CLI-tested via test_jtp3).
@@ -60,14 +76,14 @@ public:
     JTP3Tagger(LoadedJTP3&& inner);
     const std::vector<std::string>& tags() const override { return tags_; }
     const std::string& architecture() const override { return arch_; }
-    torch::Tensor forward_image(const torch::Tensor& rgba, torch::Device d,
-                                c10::ScalarType dt) override;
-    std::size_t parameter_bytes() const override { return bytes_; }
+    PreparedTaggerInput prepare_image(const torch::Tensor& image) const override;
+    torch::Tensor forward_prepared(const PreparedTaggerInput&, torch::Device) override;
+    torch::nn::Module& module() override { return *model_; }
+    std::shared_ptr<Tagger> make_structure() const override;
 private:
     NaFlexViTHydra model_;
     std::vector<std::string> tags_;
     std::string arch_ = "jtp3_hydra";
-    std::size_t bytes_ = 0;
 };
 
 // Hydra 3.5 wrapper (+rr_hydra2 head). Scores are plain sigmoid(logit) —
@@ -78,14 +94,14 @@ public:
     Hydra35Tagger(LoadedHydra35&& inner);
     const std::vector<std::string>& tags() const override { return tags_; }
     const std::string& architecture() const override { return arch_; }
-    torch::Tensor forward_image(const torch::Tensor& rgba, torch::Device d,
-                                c10::ScalarType dt) override;
-    std::size_t parameter_bytes() const override { return bytes_; }
+    PreparedTaggerInput prepare_image(const torch::Tensor& image) const override;
+    torch::Tensor forward_prepared(const PreparedTaggerInput&, torch::Device) override;
+    torch::nn::Module& module() override { return *model_; }
+    std::shared_ptr<Tagger> make_structure() const override;
 private:
     Hydra35 model_;
     std::vector<std::string> tags_;
     std::string arch_ = "hydra35";
-    std::size_t bytes_ = 0;
 };
 
 // Process-wide cache of loaded tagger models, one per (model_name, device).
@@ -105,7 +121,9 @@ public:
 
     std::vector<std::string> available_names() const;
 
-    // Get (loading on first use) the tagger for `name` on `device`.
+    std::shared_ptr<ModelBase> prepare(const std::string& name);
+
+    // Acquire the prepared source's independently placed device copy.
     // Throws if not found.
     std::shared_ptr<Tagger> get(const std::string& name, torch::Device device,
                                 c10::ScalarType dtype = c10::kHalf);
@@ -117,18 +135,15 @@ public:
     bool is_pinned(const std::string& name, torch::Device device) const;
 
 private:
-    // GPU-resident load/register/evict bookkeeping (single-flight + register-
-    // before-publish DECLINE). Value = Tagger ⇒ cache holds shared_ptr<Tagger>,
-    // which is exactly the public get() return type.
-    DeviceModuleCache<std::string, Tagger> cache_;
-
-    // dirs_ + pinned_ are this cache's own state, guarded by meta_mu_. The
-    // retained per-device tagger MemPool lives in the .cpp (orthogonal to caching).
     mutable std::shared_mutex meta_mu_;
     std::vector<std::filesystem::path> dirs_;
     std::unordered_set<std::string> pinned_;   // "name|device" keys
 };
 
 TaggerCache& global_tagger_cache();
+PreparedTaggerInput prepare_tagger_image(const std::shared_ptr<ModelBase>& prepared,
+    const torch::Tensor& image);
+StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepared,
+    const Gpu& card, std::int64_t image_height, std::int64_t image_width);
 
 }  // namespace foxburrow

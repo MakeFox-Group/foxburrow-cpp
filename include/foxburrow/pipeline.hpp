@@ -50,6 +50,13 @@ std::string resolved_stack_sig(
 //   else      → stem#bake=<8 hex of hash(sig)>
 std::string baked_label(const std::string& stem, const std::string& sig);
 
+// CPU-prepared inpaint pixels and immutable crop geometry for this request.
+struct PreparedInpaint {
+    bool active = false, full_res = false;
+    int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    torch::Tensor orig_img, overlay_mask, img_proc_hwc, mask_proc;
+};
+
 // The single canonical request struct for a Generate job. Owned by
 // GenerateJob (see job.hpp). Populated by the HTTP/WS layer
 // (parse_generate_query) from the wire request, then enriched in-place
@@ -97,6 +104,7 @@ struct GenerateParams {
     std::vector<std::pair<std::shared_ptr<const Weights>, float>> resolved_loras;
     // Internal per-attempt identity/ownership handoff; never serialized.
     std::shared_ptr<PreparedSdxlModel> prepared_sdxl;
+    std::shared_ptr<const PreparedInpaint> prepared_inpaint;
     std::shared_ptr<const PreparedGenerateHost> prepared_host;
 
     int width  = 1024;          // Z-Image defaults to 1024; SDXL caller still passes 768
@@ -288,6 +296,8 @@ struct GenerateParams {
     std::string sampler   = "euler_a";   // historical default
     std::string scheduler = "karras";    // historical default
 };
+std::shared_ptr<const PreparedInpaint> prepare_sdxl_inpaint_host(const GenerateParams& req);
+
 
 struct GeneratedImage {
     int width;
@@ -469,6 +479,9 @@ struct PreparedGenerateHost {
     std::uint64_t attempt_id = 0;
     Pipeline::Bundle bundle;
     std::vector<std::pair<std::shared_ptr<const Weights>, float>> loras;
+    // Diffusion text tokens are immutable CPU preparation, shared by planning
+    // and execution. GPU placement never repeats BPE or prompt formatting.
+    std::vector<std::int64_t> text_tokens;
 };
 
 // Forge-style auto-detection on a SDXL checkpoint state_dict.

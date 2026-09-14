@@ -65,6 +65,8 @@ struct StageResourcePlan {
     std::size_t initial_h2d_bytes = 0;
     std::size_t h2d_bytes_per_forward = 0;
     double compute_ms = 0.0;
+    double compute_operations = 0.0;
+    std::uint64_t operator_invocations = 0;
 
     // False until every allocation family has an explicit source/layout or a
     // measured library-workspace bound. An incomplete declaration cannot be
@@ -115,6 +117,9 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     std::size_t exact_resident_weight_bytes = 0,
     const std::unordered_set<std::uint64_t>& protected_tokens = {});
 
+void observe_stage_resource_cost(int cuda_index, const StageResourcePlan& plan,
+                                 double elapsed_compute_ms);
+double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan);
 double stage_transfer_cost_ms(const Gpu& card, std::size_t bytes);
 double stage_eviction_cost_ms(const Gpu& card, std::size_t bytes,
     const std::unordered_set<std::uint64_t>& protected_tokens = {});

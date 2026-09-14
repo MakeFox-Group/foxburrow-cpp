@@ -54,6 +54,7 @@ std::int64_t now_utc_ms();
 // Total component-load time (ms) charged to the active stage so far — the gpu_runner subtracts this
 // from the stage's wall time to get pure compute. Reset by set_stage_load_context.
 std::int64_t stage_load_total_ms();
+double stage_transfer_total_ms();
 
 // Milliseconds the active stage spent BLOCKED waiting for VRAM rather than
 // working. Billed out of pure compute alongside component loads: a stage placed

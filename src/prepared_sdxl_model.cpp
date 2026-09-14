@@ -32,6 +32,19 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::snapshot() const {
     return weights_.lock();
 }
 
+void PreparedSdxlModel::prepare_image_inputs(Job& owner, const GenerateParams& req) {
+    if (owner.attempt_id() != attempt_) throw std::logic_error("image preparation attempt changed");
+    const auto prepared = prepare_sdxl_inpaint_host(req);
+    owner.add_hold(std::const_pointer_cast<PreparedInpaint>(prepared));
+    std::lock_guard lock(mu_);
+    image_inputs_ = prepared;
+}
+
+std::shared_ptr<const PreparedInpaint> PreparedSdxlModel::image_inputs() const {
+    std::lock_guard lock(mu_);
+    return image_inputs_.lock();
+}
+
 std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     Job& owner, bool cached_only, bool require_bake, const Builder& build) {
     if (owner.attempt_id() != attempt_)
@@ -72,8 +85,8 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     std::string vae_label = next->vae_label;
     SDXLCheckpointPayloads payloads;
     if (next->gpu_bake || next->baked || next->stack.empty()) {
-        payloads.unet = sdxl_unet_residency_payload(next->checkpoint->unet_payload,
-            next->gpu_bake ? next->stack_sig : std::string{});
+        payloads.unet = unet_content_key(next->checkpoint->unet_payload,
+            next->gpu_bake ? next->stack_sig : std::string{}, next->inference_dtype, next->label).hash;
         payloads.clip_l = next->checkpoint->clip_l_payload;
         payloads.clip_g = next->checkpoint->clip_g_payload;
         if (next->embedded_vae)

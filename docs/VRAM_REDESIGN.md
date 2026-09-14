@@ -14,6 +14,19 @@ release gates are in [CHECKLIST.txt](../CHECKLIST.txt). The fourth complete mixe
 Keep Restart=no and loopback isolation. Remote hosts remain read-only.
 Current owner instructions in REQUIREMENTS.md supersede older plans below.
 
+Production scope correction: the owner uses the tagger and does not use
+captioning/VLM inference. Further captioning/VLM redesign and validation are
+out of scope. Completed source edits remain an unvalidated checkpoint; effort
+is redirected to tagging, generation and shared memory/execution infrastructure.
+
+The current source tranche moves tagger model/image preparation to a CPU stage,
+removes its private GPU pool and whole-card forward serialization, and declares
+native operator storage through normal stage admission. It remains unbuilt.
+Z-Image and Flux2 now share prepared prompt token IDs between planning and GPU
+execution; Qwen3 diffusion text encoding owns its rotary tables per invocation
+and no longer probes driver memory after groups of layers. The new text tensor
+liveness replay is not yet a complete image-family stage declaration.
+
 ## Current coordinated implementation batch
 
 The latest owner directive authorizes parallel implementation and continued work
@@ -54,7 +67,7 @@ Stage/engine/model preference policy is installed at startup alongside bans.
 Generic generation host preparation is now attached to individual stage
 dependencies rather than pinning every family source for the entire job. The
 obsolete per-block raw-file fallback is removed. Convolution and attention
-backend/workspace preparation, VLM source preparation, LoRA temporary peaks and
+backend/workspace preparation, tagger preparation, LoRA temporary peaks and
 complete leaf resource declarations remain active implementation work. The
 checklist now separates completed source milestones from the still-open build,
 workload and release gates. Local execution remains stopped and unvalidated.

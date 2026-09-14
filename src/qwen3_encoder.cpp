@@ -676,22 +676,8 @@ Qwen3ModelImpl::Qwen3ModelImpl(int vocab_size, int hidden_size, int num_layers,
     norm = register_module("norm", RMSNorm(hidden_size, /*eps=*/1e-6));
 }
 
-void Qwen3ModelImpl::build_freqs_(int seq_len, torch::Device device, c10::ScalarType dtype) {
-    // STAGE EPOCH — see the member declaration. Without it this cache is the
-    // same defect quantize_dynamic's scratch had: every condition below stays
-    // true across a stage boundary while the bytes are handed to another
-    // tenant, and the reuse test is LOOSER than that one was -- `size(0) >=
-    // seq_len` means that once built for a long prompt it is reused for every
-    // shorter prompt forever, so a single stale build poisons RoPE for every
-    // later text-encode on this module. Reached by Anima, Z-Image and Flux2.
-    const std::uint64_t epoch_now = fb::stage_epoch();
-    if (cached_cos_.defined() && cached_cos_.size(0) >= seq_len &&
-        cached_cos_.device() == device && cached_cos_.scalar_type() == dtype &&
-        rope_epoch_ == epoch_now)
-    {
-        return;
-    }
-    rope_epoch_ = epoch_now;
+std::pair<torch::Tensor, torch::Tensor> Qwen3ModelImpl::build_freqs_(
+    int seq_len, torch::Device device, c10::ScalarType dtype) const {
     // Standard RoPE: theta^-(2i/D) for i in [0, D/2).
     const int D = head_dim_;
     auto inv_freq = torch::arange(0, D, 2, torch::TensorOptions().dtype(torch::kFloat32).device(device))
@@ -702,8 +688,7 @@ void Qwen3ModelImpl::build_freqs_(int seq_len, torch::Device device, c10::Scalar
     auto freqs = pos.unsqueeze(1) * inv_freq.unsqueeze(0);   // [T, D/2]
     // HF Qwen does cat([freqs, freqs], dim=-1) to match the rotate_half layout.
     auto emb = torch::cat({freqs, freqs}, /*dim=*/-1);       // [T, D]
-    cached_cos_ = emb.cos().to(dtype);
-    cached_sin_ = emb.sin().to(dtype);
+    return {emb.cos().to(dtype), emb.sin().to(dtype)};
 }
 
 torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids) {
@@ -718,9 +703,7 @@ torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids)
     auto h = embed_tokens->forward(input_ids);  // [B, T, hidden]
 
     // RoPE freqs (in the embedding's dtype, on the embedding's device).
-    build_freqs_(static_cast<int>(T), device, h.scalar_type());
-    auto cos = cached_cos_.slice(0, 0, T);
-    auto sin = cached_sin_.slice(0, 0, T);
+    const auto [cos, sin] = build_freqs_(static_cast<int>(T), device, h.scalar_type());
 
     // Modern HF transformers' output_hidden_states is
     //   (embed, layer0_out, ..., layerN-1_out, final_norm_out)
@@ -817,9 +800,7 @@ torch::Tensor Qwen3ModelImpl::encode_concat_layers(
     auto device = input_ids.device();
     auto h = embed_tokens->forward(input_ids);
 
-    build_freqs_(static_cast<int>(T), device, h.scalar_type());
-    auto cos = cached_cos_.slice(0, 0, T);
-    auto sin = cached_sin_.slice(0, 0, T);
+    const auto [cos, sin] = build_freqs_(static_cast<int>(T), device, h.scalar_type());
 
     const auto N = layers->size();
 
@@ -848,17 +829,6 @@ torch::Tensor Qwen3ModelImpl::encode_concat_layers(
         prefetcher_->configure_host(streamer_.host.get(), /*mapper=*/{});
         prefetcher_->configure_lookahead(*layers[0], streamer_.prefetch_depth);
     }
-
-    auto trace_mem = [&](const char* tag) {
-        if (!streamer_.device.is_cuda()) return;
-        c10::cuda::CUDAGuard g(streamer_.device);
-        std::size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
-        spdlog::info("[qwen3] {}: free={:.2f}GB used={:.2f}GB",
-            tag, free_b / 1024.0 / 1024.0 / 1024.0,
-            (total_b - free_b) / 1024.0 / 1024.0 / 1024.0);
-    };
-    trace_mem("encode_concat_layers start");
 
     if (!streamer_.enabled() || !prefetcher_) {
         for (std::size_t i = 0; i < N; ++i) {
@@ -890,9 +860,6 @@ torch::Tensor Qwen3ModelImpl::encode_concat_layers(
                 });
             }
             stream_unload_qwen_layer(*layers[i]);
-            if (i % 8 == 0 || i + 1 == N) {
-                trace_mem(("after layer " + std::to_string(i)).c_str());
-            }
         }
         prefetcher_->synchronize();
     }

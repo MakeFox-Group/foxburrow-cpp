@@ -143,48 +143,6 @@ torch::Tensor Llama3AttentionImpl::forward(const torch::Tensor& x,
     return o_proj->forward(out);
 }
 
-// Graph-capturable T=1 decode. Every position-dependent op uses pos_tensor
-// (a 0-D/1-D int64 device tensor) instead of a host-side scalar, so kernel
-// argument pointers stay valid across CUDAGraph replays.
-torch::Tensor Llama3AttentionImpl::forward_decode(
-    const torch::Tensor& x,
-    const torch::Tensor& cos_full,        // [max_pos, head_dim]
-    const torch::Tensor& sin_full,
-    const torch::Tensor& pos_tensor,      // [1] int64
-    LlamaKVCacheLayer* cache,
-    const torch::Tensor& attn_mask)
-{
-    // x: [1, 1, hidden]
-    auto q = q_proj->forward(x).view({1, 1, cfg_.num_heads,    cfg_.head_dim});
-    auto k = k_proj->forward(x).view({1, 1, cfg_.num_kv_heads, cfg_.head_dim});
-    auto v = v_proj->forward(x).view({1, 1, cfg_.num_kv_heads, cfg_.head_dim});
-
-    // [B, T, H, D] → [B, H, T, D]
-    q = q.transpose(1, 2);
-    k = k.transpose(1, 2);
-    v = v.transpose(1, 2);
-
-    // RoPE: index_select cos/sin at pos_tensor → [1, head_dim].
-    auto cos_seg = cos_full.index_select(0, pos_tensor);
-    auto sin_seg = sin_full.index_select(0, pos_tensor);
-    q = apply_rope(q, cos_seg, sin_seg);
-    k = apply_rope(k, cos_seg, sin_seg);
-
-    // Scatter k, v into the pre-allocated cache slab at pos_tensor along
-    // the time dim. Pointers are stable across replays; values change.
-    cache->k.index_copy_(2, pos_tensor, k);
-    cache->v.index_copy_(2, pos_tensor, v);
-
-    // Attention over the full cache slab; attn_mask gates valid positions.
-    const bool gqa = (cfg_.num_heads != cfg_.num_kv_heads);
-    auto out = foxburrow::managed_attention(
-        q, cache->k, cache->v, attn_mask, /*dropout_p=*/0.0,
-        /*is_causal=*/false, /*scale=*/c10::nullopt, /*enable_gqa=*/gqa);
-
-    out = out.transpose(1, 2).contiguous().view({1, 1, cfg_.num_heads * cfg_.head_dim});
-    return o_proj->forward(out);
-}
-
 // ---------------------------------------------------------------------------
 // Llama3MLP
 // ---------------------------------------------------------------------------
@@ -258,21 +216,6 @@ torch::Tensor Llama3DecoderLayerImpl::forward(const torch::Tensor& x,
     return h;
 }
 
-torch::Tensor Llama3DecoderLayerImpl::forward_decode(
-    const torch::Tensor& x,
-    const torch::Tensor& cos,
-    const torch::Tensor& sin,
-    const torch::Tensor& pos_tensor,
-    LlamaKVCacheLayer* cache,
-    const torch::Tensor& attn_mask)
-{
-    auto h = x + self_attn->forward_decode(input_layernorm->forward(x),
-                                           cos, sin, pos_tensor,
-                                           cache, attn_mask);
-    h = h + mlp->forward(post_attention_layernorm->forward(h));
-    return h;
-}
-
 // ---------------------------------------------------------------------------
 // Llama3Model
 // ---------------------------------------------------------------------------
@@ -329,7 +272,8 @@ SafetensorsFile* find_shard_for(
 
 }  // namespace
 
-void Llama3ModelImpl::precompute_rope_(int64_t max_seq_len, torch::Device device) {
+std::pair<torch::Tensor, torch::Tensor> Llama3ModelImpl::build_rope(
+    int64_t max_seq_len, torch::Device device) const {
     torch::NoGradGuard ng;
     const int D = cfg_.head_dim;
 
@@ -364,12 +308,7 @@ void Llama3ModelImpl::precompute_rope_(int64_t max_seq_len, torch::Device device
     auto freqs = pos.unsqueeze(1) * scaled.unsqueeze(0);   // [T, D/2]
     auto emb = torch::cat({freqs, freqs}, /*dim=*/-1);     // [T, D]
 
-    cos_cache_ = emb.cos().to(at::kBFloat16);
-    sin_cache_ = emb.sin().to(at::kBFloat16);
-    rope_built_for_ = max_seq_len;
-    // Stamped in the ONE place the cache is actually built, so the two callers
-    // (forward and ensure_rope) cannot drift on it.
-    rope_epoch_     = fb::stage_epoch();
+    return {emb.cos().to(at::kBFloat16), emb.sin().to(at::kBFloat16)};
 }
 
 void Llama3ModelImpl::load_from(
@@ -382,7 +321,6 @@ void Llama3ModelImpl::load_from(
     // saves and restores the previous value, so one scope here is enough and
     // the attention/MLP/decoder-layer loaders need none of their own.
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
-    device_ = device;
 
     // HuggingFace LLaVA layout: keys prefixed with "language_model."
     // (model.embed_tokens, model.layers.*, model.norm, lm_head).
@@ -433,11 +371,11 @@ torch::Tensor Llama3ModelImpl::embed(const torch::Tensor& ids) {
 }
 
 torch::Tensor Llama3ModelImpl::forward(const torch::Tensor& embeddings,
+                                       const torch::Tensor& cos, const torch::Tensor& sin,
                                        int64_t pos_offset,
                                        std::vector<LlamaKVCacheLayer>& caches,
                                        const torch::Tensor& attn_mask)
 {
-    std::lock_guard<std::mutex> lk(fwd_mu_);   // serialize RoPE-cache grow vs concurrent reads
     TORCH_CHECK(embeddings.dim() == 3,
                 "Llama3::forward: embeddings must be [B, T, hidden]");
     TORCH_CHECK(static_cast<int>(caches.size()) == cfg_.num_layers,
@@ -446,74 +384,18 @@ torch::Tensor Llama3ModelImpl::forward(const torch::Tensor& embeddings,
     const auto T = embeddings.size(1);
     const int64_t end = pos_offset + T;
 
-    // STAGE EPOCH as well as length — see rope_epoch_. A cache built in an
-    // earlier stage is stale regardless of how long it is.
-    if (end > rope_built_for_ || rope_epoch_ != fb::stage_epoch()) {
-        // Extend RoPE cache. Grow geometrically.
-        int64_t new_len = rope_built_for_ > 0 ? rope_built_for_ : 4096;
-        while (new_len < end) new_len *= 2;
-        precompute_rope_(new_len, device_);
-    }
+    TORCH_CHECK(pos_offset >= 0 && end <= cos.size(0) && end <= sin.size(0),
+                "Llama3::forward: position exceeds prepared RoPE storage");
+    TORCH_CHECK(cos.device() == embeddings.device() && sin.device() == embeddings.device(),
+                "Llama3::forward: RoPE device mismatch");
 
     auto h = embeddings;
     for (int i = 0; i < cfg_.num_layers; ++i) {
-        h = layers_[i]->forward(h, cos_cache_, sin_cache_,
+        h = layers_[i]->forward(h, cos, sin,
                                 pos_offset, &caches[i], attn_mask);
     }
     h = norm_->forward(h);
     return at::linear(h, lm_head_);
-}
-
-torch::Tensor Llama3ModelImpl::forward_decode(
-    const torch::Tensor& embeddings,
-    const torch::Tensor& pos_tensor,
-    std::vector<LlamaKVCacheLayer>& caches,
-    const torch::Tensor& attn_mask)
-{
-    TORCH_CHECK(embeddings.dim() == 3 && embeddings.size(1) == 1,
-                "Llama3::forward_decode requires [1, 1, hidden]");
-    TORCH_CHECK(static_cast<int>(caches.size()) == cfg_.num_layers,
-                "Llama3::forward_decode: caches size mismatch");
-    // TAKE THE LOCK THAT EXISTS FOR EXACTLY THIS.
-    //
-    // fwd_mu_'s own declaration says it "Serializes forward()/forward_decode():
-    // the shared RoPE cache is grown in-place when a sequence exceeds
-    // rope_built_for_, which would otherwise race a concurrent caption reading
-    // cos_cache_/sin_cache_" -- and forward_decode did not take it. JoyCaption
-    // documents this model as "const + thread-safe... a single cached instance
-    // serves concurrent captions on different threads without locking", so two
-    // captions sharing the instance is the INTENDED usage: one mid-decode-loop
-    // here while the other's prefill regrows the cache is an unsynchronised
-    // read of a torch::Tensor being reassigned. UB, not just a stale value.
-    //
-    // Snapshot the two handles under the lock rather than holding it across the
-    // layer loop: the refcount bump keeps the storage alive even if forward()
-    // reassigns the members immediately after, so decode stays concurrent and
-    // the read is still atomic with respect to the reassignment.
-    torch::Tensor cos_now, sin_now;
-    {
-        std::lock_guard<std::mutex> lk(fwd_mu_);
-        cos_now = cos_cache_;
-        sin_now = sin_cache_;
-    }
-    auto h = embeddings;
-    for (int i = 0; i < cfg_.num_layers; ++i) {
-        h = layers_[i]->forward_decode(h, cos_now, sin_now,
-                                       pos_tensor, &caches[i], attn_mask);
-    }
-    h = norm_->forward(h);
-    return at::linear(h, lm_head_);
-}
-
-void Llama3ModelImpl::ensure_rope(int64_t max_seq_len) {
-    // Same epoch test as forward(), and under the same lock: this is a writer
-    // of cos_cache_/sin_cache_ and forward_decode() reads them concurrently.
-    std::lock_guard<std::mutex> lk(fwd_mu_);
-    if (max_seq_len > rope_built_for_ || rope_epoch_ != fb::stage_epoch()) {
-        int64_t n = rope_built_for_ > 0 ? rope_built_for_ : 4096;
-        while (n < max_seq_len) n *= 2;
-        precompute_rope_(n, device_);
-    }
 }
 
 std::vector<LlamaKVCacheLayer> Llama3ModelImpl::alloc_kv_cache(

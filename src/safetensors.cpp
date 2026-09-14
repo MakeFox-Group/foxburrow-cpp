@@ -133,9 +133,11 @@ std::shared_ptr<SafetensorsFile> ModelSource::read() const {
     throw std::logic_error("model source reached execution before host preparation: " + path_.string());
 }
 
-std::shared_ptr<ModelBase> ModelSource::prepare(ModelFamily family) const {
+std::shared_ptr<ModelBase> ModelSource::prepare(ModelFamily family,
+    const SafetensorsFile::TensorPreparations& tensors) const {
     if (!captured_version_)
         throw std::runtime_error("model source unavailable at preparation: " + path_.string());
+    (void)header(); // freeze retained metadata on the CPU preparation stage
     const std::string content = content_tag();
     const std::string storage_key = content + ":" + selection_tag_;
     ContentKey key;
@@ -161,14 +163,20 @@ std::shared_ptr<ModelBase> ModelSource::prepare(ModelFamily family) const {
             produced = true;
             std::optional<ModelLoaderGate::Token> disk;
             auto source = SafetensorsFile::open_selected(path_, prefixes_, captured_version_,
-                [&](const SafetensorsFile&, std::size_t bytes) {
-                    preparation.reserve(bytes);
+                [&](const SafetensorsFile& header, std::size_t bytes) {
+                    const auto converted = header.planned_conversion_bytes(tensors);
+                    if (bytes > SIZE_MAX - converted)
+                        throw std::overflow_error("prepared source layout overflow");
+                    preparation.reserve(bytes + converted);
                     auto storage = preparation.storage(bytes);
                     disk.emplace(model_loader_gate().acquire());
                     return storage;
                 });
             disk.reset();
             source->set_storage_allocator(pool.storage_allocator(key));
+            source->prepare_tensors(tensors, [&](std::size_t bytes) {
+                return preparation.storage(bytes);
+            });
             return source;
         });
         // Cross-pool consumers share the same physical source and its original
@@ -178,6 +186,10 @@ std::shared_ptr<ModelBase> ModelSource::prepare(ModelFamily family) const {
     });
     auto typed = std::dynamic_pointer_cast<PreparedFileModel>(owner);
     if (!typed) throw std::logic_error("prepared source content belongs to another model type");
+    // A warm raw source may have been prepared for another component or dtype.
+    // Its conversion latch coalesces just the missing transforms; cold producers
+    // already performed these under their complete pre-read reservation.
+    typed->file()->prepare_tensors(tensors);
     {
         std::lock_guard lock(cell_->mu);
         cell_->resident = typed->file();
@@ -210,36 +222,48 @@ SafetensorsFile::StorageAllocator SafetensorsFile::storage_allocator() const {
     return storage_allocator_;
 }
 
-void SafetensorsFile::prepare_tensors(
-    const std::vector<std::pair<std::string, c10::ScalarType>>& tensors) {
+std::vector<SafetensorsFile::PendingConversion> SafetensorsFile::conversion_plan_locked_(
+    const TensorPreparations& tensors, std::size_t& total) const {
+    std::vector<PendingConversion> pending;
+    std::unordered_set<std::string> selected;
+    total = 0;
+    for (const auto& [source, dtype] : tensors) {
+        const auto key = source + "@" + std::to_string(static_cast<int>(dtype));
+        if (ready_.contains(key) || !selected.insert(key).second) continue;
+        const auto entry = index_.find(source);
+        if (entry == index_.end()) throw std::out_of_range("prepared tensor is missing: " + source);
+        if (safetensors_dtype_to_torch(entry->second.dtype) == dtype) continue;
+        std::size_t elements = 1;
+        for (const auto dimension : entry->second.shape) {
+            if (dimension < 0 || (dimension != 0 && elements > SIZE_MAX / static_cast<std::size_t>(dimension)))
+                throw std::overflow_error("prepared host tensor dimensions overflow");
+            elements *= static_cast<std::size_t>(dimension);
+        }
+        const auto element_bytes = static_cast<std::size_t>(c10::elementSize(dtype));
+        if (elements > SIZE_MAX / element_bytes) throw std::overflow_error("prepared host tensor size overflow");
+        const auto bytes = HostWeightSlab::aligned_bytes(elements * element_bytes);
+        if (total > SIZE_MAX - bytes) throw std::overflow_error("prepared host layout overflow");
+        total += bytes;
+        pending.push_back({source, key, dtype, bytes});
+    }
+    return pending;
+}
+
+std::size_t SafetensorsFile::planned_conversion_bytes(const TensorPreparations& tensors) const {
+    std::lock_guard lock(ready_mu_);
+    std::size_t bytes = 0;
+    (void)conversion_plan_locked_(tensors, bytes);
+    return bytes;
+}
+
+void SafetensorsFile::prepare_tensors(const TensorPreparations& tensors, StorageAllocator allocator) {
     std::lock_guard conversion_lock(conversion_mu_);
-    struct Pending { std::string source, key; c10::ScalarType dtype; std::size_t bytes; };
-    std::vector<Pending> pending;
-    StorageAllocator allocator;
+    std::vector<PendingConversion> pending;
     std::size_t total = 0;
     {
         std::lock_guard lock(ready_mu_);
-        allocator = storage_allocator_;
-        std::unordered_set<std::string> selected;
-        for (const auto& [source, dtype] : tensors) {
-            const auto key = source + "@" + std::to_string(static_cast<int>(dtype));
-            if (ready_.contains(key) || !selected.insert(key).second) continue;
-            const auto entry = index_.find(source);
-            if (entry == index_.end()) throw std::out_of_range("prepared tensor is missing: " + source);
-            if (safetensors_dtype_to_torch(entry->second.dtype) == dtype) continue;
-            std::size_t elements = 1;
-            for (const auto dimension : entry->second.shape) {
-                if (dimension < 0 || (dimension != 0 && elements > SIZE_MAX / static_cast<std::size_t>(dimension)))
-                    throw std::overflow_error("prepared host tensor dimensions overflow");
-                elements *= static_cast<std::size_t>(dimension);
-            }
-            const auto element_bytes = static_cast<std::size_t>(c10::elementSize(dtype));
-            if (elements > SIZE_MAX / element_bytes) throw std::overflow_error("prepared host tensor size overflow");
-            const auto bytes = HostWeightSlab::aligned_bytes(elements * element_bytes);
-            if (total > SIZE_MAX - bytes) throw std::overflow_error("prepared host layout overflow");
-            total += bytes;
-            pending.push_back({source, key, dtype, bytes});
-        }
+        if (!allocator) allocator = storage_allocator_;
+        pending = conversion_plan_locked_(tensors, total);
     }
     if (pending.empty()) return;
     std::shared_ptr<HostWeightSlab> storage;

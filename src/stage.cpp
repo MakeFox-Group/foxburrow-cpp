@@ -49,6 +49,7 @@ thread_local std::string  t_load_stage_id;
 thread_local int          t_load_gpu_index = -1;
 thread_local bool         t_load_active    = false;
 thread_local std::int64_t t_load_total_ms  = 0;   // load ms charged to the active stage (pure-compute)
+thread_local double t_transfer_total_ms = 0.0;
 // Time the stage spent BLOCKED waiting for VRAM rather than doing work.
 //
 // A stage can be placed on a card that looks idle and then find itself behind
@@ -100,6 +101,7 @@ void set_stage_load_context(const std::string& job_id, const std::string& stage_
     t_load_gpu_index = gpu_index;
     t_load_active    = true;
     t_load_total_ms  = 0;
+    t_transfer_total_ms = 0.0;
     t_vram_wait_ms   = 0;
     t_alloc_ms       = 0;
     t_lora_apply_us  = 0;
@@ -125,6 +127,7 @@ void clear_stage_load_context() {
     t_load_stage_id.clear();
     t_load_gpu_index = -1;
     t_load_total_ms  = 0;
+    t_transfer_total_ms = 0.0;
     t_vram_wait_ms   = 0;
     t_alloc_ms       = 0;
     t_lora_apply_us  = 0;
@@ -168,6 +171,7 @@ std::int64_t now_utc_ms() {
 }
 
 std::int64_t stage_load_total_ms() { return t_load_total_ms; }
+double stage_transfer_total_ms() { return t_transfer_total_ms; }
 std::int64_t stage_vram_wait_ms()   { return t_vram_wait_ms; }
 void add_stage_vram_wait_ms(std::int64_t ms) { if (t_load_active && ms > 0) t_vram_wait_ms += ms; }
 std::int64_t stage_alloc_ms() { return t_alloc_ms; }
@@ -681,6 +685,7 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         const auto bytes = static_cast<std::size_t>(source.nbytes());
         const auto elapsed = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - transfer_start).count();
+        t_transfer_total_ms += elapsed;
         // Observation cannot turn a successfully consumed input into a failed
         // take: the retry cache is installed by the caller after this returns.
         try {

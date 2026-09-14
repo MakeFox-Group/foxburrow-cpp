@@ -712,14 +712,11 @@ torch::Tensor Flux2Pipeline::stage_text_encode(const GenerateParams& req)
     c10::cuda::CUDAGuard g(impl_->device);
     torch::NoGradGuard ng;
     const auto device = impl_->device;
-    auto chat = impl_->tokenizer.apply_chat_template(req.positive_prompt,
-                                                     /*enable_thinking=*/false);
-    auto ids = impl_->tokenizer.encode(chat);
-    if (static_cast<int>(ids.size()) > kMaxLength) ids.resize(kMaxLength);
-    while (static_cast<int>(ids.size()) < kMaxLength) ids.push_back(kPadId);
-    auto input_ids = torch::tensor(ids,
-        torch::TensorOptions().dtype(torch::kInt64))
-        .reshape({1, kMaxLength}).to(device);
+    TORCH_CHECK(req.prepared_host && req.prepared_host->text_tokens.size() == kMaxLength,
+                "Flux2 text execution requires prepared tokens");
+    const auto& ids = req.prepared_host->text_tokens;
+    auto input_ids = torch::from_blob(const_cast<std::int64_t*>(ids.data()),
+        {1, kMaxLength}, torch::TensorOptions().dtype(torch::kInt64)).to(device);
     impl_->load_qwen();
     SharedModuleGuard qwen_lk(impl_->qwen_mu, device,
                               SharedModuleGuard::Mode::Exclusive);

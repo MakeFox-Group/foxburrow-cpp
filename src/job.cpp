@@ -13,7 +13,9 @@
 #include "foxburrow/job.hpp"         // legacy TagParams etc.
 #include "foxburrow/stage_decomposer.hpp"    // legacy GenerateParams + GeneratedImage
 #include "foxburrow/png_writer.hpp"
-#include "foxburrow/upscale_op.hpp"  // legacy UpscaleParams + run_upscale
+#include "foxburrow/upscale_op.hpp"
+#include "foxburrow/upscaler_cache.hpp"
+#include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/work_queue.hpp"
@@ -275,38 +277,95 @@ TagJob::TagJob(JobId id, ModelRef tagger,
       image_(std::move(image_bytes)),
       threshold_(threshold), top_k_(top_k) {}
 
-std::size_t TagJob::expected_vram_cost(const Gpu& /*g*/) const {
-    // Activation cost of the tagger forward (small — JTP-3 is ~1 GiB
-    // weights + ~200 MiB activations). Use the file-size proxy via
-    // the registered Model when available; for now a rough constant.
-    return 256ull * 1024 * 1024;
+std::size_t TagJob::expected_vram_cost(const Gpu&) const {
+    return 0; // Admission uses its prepared operator/storage declaration.
 }
 
 namespace {
 class TagStage final : public Stage {
 public:
-    TagStage(JobId job, ModelRef model, std::vector<std::uint8_t> image,
-             double threshold, int top_k)
+    TagStage(JobId job, ModelRef model, double threshold, int top_k)
         : Stage(std::move(job), "tag", SchedulingClass::Tag, std::move(model)),
-          image_(std::move(image)), threshold_(threshold), top_k_(top_k) {}
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {ContentKey{model_ref(), {}}}; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 256ull << 20; }
-    void run(Lane& lane, StageBus&) override {
+          threshold_(threshold), top_k_(top_k) {
+        declare_input(OutputRef{0, 0});
+        declare_input(OutputRef{0, 1});
+        declare_input(OutputRef{0, 2});
+    }
+    std::shared_ptr<ModelBase> prepared_model() const {
+        const auto storage = retain_host_preparation();
+        if (!storage || storage->owners.size() != 1)
+            throw std::logic_error("tagger stage has no prepared host source");
+        return storage->owners.front();
+    }
+    void set_image_geometry(int height, int width, int grid_height, int grid_width) {
+        image_height_ = height; image_width_ = width;
+        grid_height_ = grid_height; grid_width_ = grid_width;
+    }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        const auto storage = retain_host_preparation();
+        return storage && !storage->owners.empty()
+            ? std::vector<ContentKey>{storage->owners.front()->key()} : std::vector<ContentKey>{};
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& input) const override {
+        if (input.size() != 3 || !input.front().defined())
+            throw std::logic_error("tagger planning has no prepared image tensors");
+        return {tagger_resource_plan(prepared_model(), card, image_height_, image_width_)};
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        PreparedTaggerInput input;
+        input.image = take_or_cached(bus, inputs()[0], lane.card().device());
+        input.coordinates = take_or_cached(bus, inputs()[1], lane.card().device());
+        input.valid = take_or_cached(bus, inputs()[2], lane.card().device());
+        input.grid_height = grid_height_; input.grid_width = grid_width_;
         TagParams params;
-        params.tagger_name = model_ref().label;
-        params.input = image_;
+        params.tagger_name = prepared_model()->key().ref.label;
         params.threshold = static_cast<float>(threshold_);
         params.top_k = top_k_;
-        const auto body = run_tag(params, lane.card().device()).dump();
+        const auto body = run_tag(params, lane.card().device(), input).dump();
         JobResult result;
         result.content_type = "application/json";
         result.bytes.assign(body.begin(), body.end());
         set_job_result(std::move(result));
     }
 private:
-    std::vector<std::uint8_t> image_;
     double threshold_;
     int top_k_;
+    int image_height_ = 0, image_width_ = 0;
+    int grid_height_ = 0, grid_width_ = 0;
+};
+
+class TagHostPrepStage final : public Stage {
+public:
+    TagHostPrepStage(const std::shared_ptr<TagStage>& target, std::vector<std::uint8_t> image)
+        : Stage(target->job_id(), "tag_load", SchedulingClass::Tag, target->model_ref()),
+          target_(target), image_(std::move(image)) {
+        declare_output({0, 1}); declare_output({1, 1}); declare_output({2, 1});
+    }
+    StageRole role() const override { return StageRole::Prep; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    void run(Lane&, StageBus& bus) override {
+        const auto target = target_.lock();
+        if (!target) throw std::logic_error("tagger preparation lost its target stage");
+        auto storage = std::make_shared<PreparedHostStorage>();
+        const auto owner = global_tagger_cache().prepare(model_ref().label);
+        storage->owners.push_back(owner);
+        auto image = decode_image_bytes(image_, true);
+        auto input = prepare_tagger_image(owner, image);
+        target->set_image_geometry(static_cast<int>(image.size(0)), static_cast<int>(image.size(1)),
+            input.grid_height, input.grid_width);
+        target->set_host_preparation(std::move(storage));
+        if (!input.coordinates.defined()) input.coordinates = torch::empty({0}, torch::kLong);
+        if (!input.valid.defined()) input.valid = torch::empty({0}, torch::kBool);
+        bus.publish(id(), 0, std::move(input.image), torch::Device(torch::kCPU));
+        bus.publish(id(), 1, std::move(input.coordinates), torch::Device(torch::kCPU));
+        bus.publish(id(), 2, std::move(input.valid), torch::Device(torch::kCPU));
+    }
+private:
+    std::weak_ptr<TagStage> target_;
+    std::vector<std::uint8_t> image_;
 };
 
 class VlmStage : public Stage {
@@ -436,33 +495,85 @@ private:
     std::string output_format_;
 };
 
-class UpscaleStage : public Stage {
+class UpscaleStage final : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    UpscaleStage(JobId jid, ModelRef model, std::vector<std::uint8_t> image,
-                 int tile_size_override, int tile_pad, int tile_batch_override)
-        : Stage(jid, "upscale", SchedulingClass::Upscale, std::move(model)),
-          image_(std::move(image)), tile_size_override_(tile_size_override),
-          tile_pad_(tile_pad), tile_batch_override_(tile_batch_override) {}
-    std::size_t expected_vram_cost(const Gpu&) const override { return 1500ull * 1024 * 1024; }
-    void run(Lane& lane, foxburrow::StageBus&) override { Gpu& g = lane.card();
-        foxburrow::UpscaleParams params;
-        params.upscaler_name       = model_ref().label;
-        params.input               = image_;
-        params.tile_size_override  = tile_size_override_;
-        params.tile_pad            = tile_pad_;
-        params.tile_batch_override = tile_batch_override_;
-        foxburrow::GpuConfig      gpu_cfg;
-        foxburrow::DefaultsConfig defaults;
-        auto result = foxburrow::run_upscale(params, g.device(), gpu_cfg, defaults);
-        JobResult r;
-        r.content_type = "image/png";
-        r.bytes        = std::move(result.png);
-        set_job_result(std::move(r));
+    UpscaleStage(JobId jid, ModelRef model, int tile_size, int tile_pad, int tile_batch)
+        : Stage(std::move(jid), "upscale", SchedulingClass::Upscale, std::move(model)),
+          tile_size_(tile_size), tile_pad_(tile_pad), tile_batch_(tile_batch) {
+        declare_input(OutputRef{0, 0});
+    }
+    std::shared_ptr<ModelBase> prepared_model() const {
+        const auto storage = retain_host_preparation();
+        if (!storage || storage->owners.size() != 1)
+            throw std::logic_error("upscale stage has no prepared model source");
+        return storage->owners.front();
+    }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        const auto storage = retain_host_preparation();
+        return storage && !storage->owners.empty()
+            ? std::vector<ContentKey>{storage->owners.front()->key()} : std::vector<ContentKey>{};
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        if (inputs.size() != 1 || !inputs.front().defined())
+            throw std::logic_error("upscale planning has no prepared image");
+        auto* dispatcher = dispatcher_for_generate();
+        if (!dispatcher || card.lane_indices().empty())
+            throw std::logic_error("upscale planning has no device configuration");
+        const int batch = tile_batch_ > 0 ? tile_batch_ : std::max(1,
+            eff_upscale_tile_batch(dispatcher->gpu_config(card.lane_indices().front()), dispatcher->defaults()));
+        auto plans = upscaler_resource_plans(prepared_model(), card, inputs.front().sizes().vec(),
+            inputs.front().scalar_type(), tile_pad_, batch, tile_size_, true);
+        for (auto& plan : plans) {
+            // Output encoding keeps the clamped float image, one float scaling
+            // result and a byte image through its blocking host transfer.
+            plan.activation_bytes = checked_resource_add(plan.activation_bytes,
+                checked_resource_add(plan.output_bytes, plan.output_bytes / sizeof(float)));
+        }
+        return plans;
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        UpscaleParams params;
+        params.upscaler_name = prepared_model()->key().ref.label;
+        params.tile_pad = tile_pad_;
+        const auto input = take_or_cached(bus, inputs().front(), lane.card().device());
+        auto result = run_upscale(params, lane.card().device(), input);
+        JobResult output;
+        output.content_type = "image/png";
+        output.bytes = std::move(result.png);
+        set_job_result(std::move(output));
     }
 private:
+    int tile_size_, tile_pad_, tile_batch_;
+};
+
+class UpscaleHostPrepStage final : public Stage {
+public:
+    UpscaleHostPrepStage(const std::shared_ptr<UpscaleStage>& target,
+                        std::vector<std::uint8_t> image)
+        : Stage(target->job_id(), "upscale_load", SchedulingClass::Upscale, target->model_ref()),
+          target_(target), image_(std::move(image)) { declare_output({0, 1}); }
+    StageRole role() const override { return StageRole::Prep; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    void run(Lane&, StageBus& bus) override {
+        const auto target = target_.lock();
+        if (!target) throw std::logic_error("upscale preparation lost its target stage");
+        auto storage = std::make_shared<PreparedHostStorage>();
+        storage->owners.push_back(global_upscaler_cache().prepare(model_ref().label));
+        auto image = decode_image_bytes(image_, false);
+        if (image.dim() != 3 || image.size(2) < 3)
+            throw std::invalid_argument("upscale needs an RGB image");
+        auto rgb = image.slice(2, 0, 3).to(torch::kFloat32).div_(255.0f)
+            .permute({2, 0, 1}).unsqueeze(0).contiguous();
+        target->set_host_preparation(std::move(storage));
+        bus.publish(id(), 0, std::move(rgb), torch::Device(torch::kCPU));
+        std::vector<std::uint8_t>{}.swap(image_);
+    }
+private:
+    std::weak_ptr<UpscaleStage> target_;
     std::vector<std::uint8_t> image_;
-    int tile_size_override_, tile_pad_, tile_batch_override_;
 };
 
 }  // namespace
@@ -485,7 +596,9 @@ std::size_t CaptionJob::expected_vram_cost(const Gpu& /*g*/) const {
 }
 
 std::vector<std::shared_ptr<Stage>> TagJob::decompose(const StageDecomposerCtx&) {
-    return {std::make_shared<TagStage>(id(), tagger_, image_, threshold_, top_k_)};
+    auto tag = std::make_shared<TagStage>(id(), tagger_, threshold_, top_k_);
+    auto prepare = std::make_shared<TagHostPrepStage>(tag, std::move(image_));
+    return {std::move(prepare), std::move(tag)};
 }
 
 std::vector<std::shared_ptr<Stage>> CaptionJob::decompose(const StageDecomposerCtx& /*ctx*/) {
@@ -526,14 +639,14 @@ UpscaleJob::UpscaleJob(JobId id, ModelRef upscaler,
       tile_batch_override_(tile_batch_override) {}
 
 std::size_t UpscaleJob::expected_vram_cost(const Gpu& /*g*/) const {
-    return 1500ull * 1024 * 1024;  // RealESRGAN + tiled forward activations
+    return 0; // Admission uses prepared RRDB geometry and native operator plans.
 }
 
-std::vector<std::shared_ptr<Stage>> UpscaleJob::decompose(const StageDecomposerCtx& /*ctx*/) {
-    std::vector<std::shared_ptr<Stage>> stages;
-    stages.push_back(std::make_shared<UpscaleStage>(
-        id(), upscaler_, std::move(image_), tile_size_override_, tile_pad_, tile_batch_override_));
-    return stages;
+std::vector<std::shared_ptr<Stage>> UpscaleJob::decompose(const StageDecomposerCtx&) {
+    auto upscale = std::make_shared<UpscaleStage>(id(), upscaler_, tile_size_override_,
+        tile_pad_, tile_batch_override_);
+    auto preparation = std::make_shared<UpscaleHostPrepStage>(upscale, std::move(image_));
+    return {std::move(preparation), std::move(upscale)};
 }
 
 // ============================================================================

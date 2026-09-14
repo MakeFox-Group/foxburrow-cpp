@@ -218,6 +218,11 @@ across hosts.
     for CPU work and synchronization when evaluating throughput and latency.
     Local CPU speed must not conceal production bottlenecks.
 
+31. **Production uses the tagger, not captioning or VLM inference.** Do not
+    spend redesign or validation effort on the unused captioning/VLM system.
+    Tagger correctness, preparation, placement and performance remain in scope.
+    Shared infrastructure work must serve the production workloads.
+
 
 ## Continuity
 

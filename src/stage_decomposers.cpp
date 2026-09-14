@@ -5,6 +5,8 @@
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/sdxl_resource_plan.hpp"
 #include "foxburrow/reduction_plan.hpp"
+#include "foxburrow/image_family_resource_plan.hpp"
+#include "foxburrow/upscaler_cache.hpp"
 #include "foxburrow/image_io.hpp"     // decode_image_bytes (Enhance source stage)
 #include "foxburrow/lora_bake.hpp"    // bake_on_gpu (gate the off-GPU CPU bake prep stage)
 #include "foxburrow/flux2_pipeline.hpp"
@@ -51,6 +53,7 @@ const GenerateJob& as_generate(const Job& job) {
 inline foxburrow::GenerateParams params_copy_for(const GenerateJob& g, const Stage* stage)
 {
     auto req = g.params();
+    if (req.prepared_sdxl) req.prepared_inpaint = req.prepared_sdxl->image_inputs();
     if (stage) {
         if (const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage->model_identity())) {
             req.prepared_host = identity->snapshot();
@@ -205,12 +208,57 @@ public:
         }
         auto* dispatcher = dispatcher_for_generate();
         if (!dispatcher) throw std::logic_error("stage host preparation has no dispatcher");
-        target->set_host_preparation(dispatcher->prepare_generate_stage_host(*prepared, components));
+        auto storage = dispatcher->prepare_generate_stage_host(*prepared, components);
+        if (target->op_tag().find("esrgan") != std::string::npos) {
+            const auto& requested = job->params().hires_upscaler;
+            const auto name = requested.empty() || requested == "latent"
+                ? std::string("RealESRGAN_x2plus") : requested;
+            storage->owners.push_back(global_upscaler_cache().prepare(name));
+        }
+        target->set_host_preparation(std::move(storage));
     }
 private:
     std::weak_ptr<Stage> target_;
     std::shared_ptr<PreparedGenerateModel> prepared_;
 };
+
+class UpscalerSourcePrep final : public Stage {
+public:
+    explicit UpscalerSourcePrep(const std::shared_ptr<Stage>& target)
+        : Stage(target->job_id(), target->op_tag() + "_load", target->sched_class(), target->model_ref()),
+          target_(target) {
+        declare_after(OutputRef{0, 0});
+        for (const auto& ref : target->inputs()) declare_after(ref);
+        for (const auto& ref : target->after()) declare_after(ref);
+    }
+    StageRole role() const override { return StageRole::Prep; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&,
+        const std::vector<torch::Tensor>&) const override {
+        StageResourcePlan plan;
+        plan.representation = "upscaler-source";
+        plan.complete = true;
+        return {std::move(plan)};
+    }
+    void run(Lane&, StageBus&) override {
+        const auto target = target_.lock();
+        if (!target) throw std::logic_error("upscaler preparation lost its stage");
+        auto storage = std::make_shared<PreparedHostStorage>();
+        storage->owners.push_back(global_upscaler_cache().prepare(target->model_ref().label));
+        target->set_host_preparation(std::move(storage));
+    }
+private:
+    std::weak_ptr<Stage> target_;
+};
+
+std::shared_ptr<ModelBase> prepared_upscaler_for(const Stage& stage) {
+    const auto storage = stage.retain_host_preparation();
+    if (storage)
+        for (const auto& owner : storage->owners)
+            if (owner && owner->key().ref.subkind == ModelSubkind::Upscaler) return owner;
+    throw std::logic_error("hires upscaler resource plan has no prepared source");
+}
 
 foxburrow::ZImagePipeline*
 ensure_zimage_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
@@ -633,6 +681,7 @@ public:
         auto req = params_copy_for(*gj, this);
         if (auto* disp = dispatcher_for_generate())
             disp->load_checkpoint_for(req, job_id());   // CPU resolve + disk read; the job HOLDS the clean bag
+        if (req.prepared_sdxl) req.prepared_sdxl->prepare_image_inputs(*gj, req);
     }
 };
 
@@ -1004,6 +1053,29 @@ public:
                    * kEsrganActivationBytesPerPixel
                    * static_cast<double>(px));
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        const auto job = generate_job_for(*this);
+        const auto& req = job->params();
+        const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
+        if (!prepared) return {};
+        auto alternatives = upscaler_resource_plans(prepared_upscaler_for(*this), card,
+            {1, 3, req.height, req.width}, prepared->inference_dtype,
+            10, std::max(1, req.upscale_tile_batch), 0, true);
+        const auto input = tensor_storage_bytes({1, 3, req.height, req.width}, prepared->inference_dtype);
+        const auto resized = tensor_storage_bytes({1, 3, height_, width_}, prepared->inference_dtype);
+        for (auto& plan : alternatives) {
+            // uint8 upload cast/divide/clamp; later bicubic, clamp, scale,
+            // round and byte conversion coexist with the RRDB result.
+            plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, input);
+            plan.activation_bytes = checked_resource_add(plan.activation_bytes,
+                checked_resource_add(checked_resource_mul(input, 2),
+                    checked_resource_add(checked_resource_mul(resized, 4),
+                        tensor_storage_bytes({1, 3, height_, width_}, c10::kByte))));
+        }
+        return alternatives;
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
@@ -1242,6 +1314,11 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     auto push = [&](std::shared_ptr<Stage> s) {
         if (s->model_ref().family == ModelFamily::SDXL)
             s->set_model_identity(g.params().prepared_sdxl);
+        if (s->model_ref().subkind == ModelSubkind::Upscaler) {
+            const int preparation = static_cast<int>(stages.size());
+            stages.push_back(std::make_shared<UpscalerSourcePrep>(s));
+            s->require_preparation(OutputRef{preparation, 0});
+        }
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };
@@ -1455,6 +1532,11 @@ public:
         // bounded, not image-area bounded).
         return kZImageQwen3WeightsBytes + 200ull * kMiB;
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, 0, 0);
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
@@ -1537,6 +1619,11 @@ public:
              + activation_bytes_for(width_, height_,
                                     kZImageActivationBytesPerPixel);
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, width_, height_);
+    }
+
 private:
     int width_, height_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
@@ -1573,6 +1660,11 @@ public:
              + activation_bytes_for(width_, height_,
                                     kEsrganActivationBytesPerPixel);
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, width_, height_);
+    }
+
 private:
     int width_, height_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
@@ -1708,6 +1800,11 @@ public:
         // in-flight layers), so gate by the streamed peak, not the ~27 GiB file.
         return kFlux2Qwen3StreamPeakBytes + 400ull * kMiB;
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, 0, 0);
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
@@ -1791,6 +1888,11 @@ public:
              + activation_bytes_for(width_, height_,
                                     kFlux2ActivationBytesPerPixel);
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, width_, height_);
+    }
+
 private:
     int width_, height_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
@@ -1827,6 +1929,11 @@ public:
              + activation_bytes_for(width_, height_,
                                     kEsrganActivationBytesPerPixel);
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, width_, height_);
+    }
+
 private:
     int width_, height_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
@@ -1967,6 +2074,11 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return kAnimaQwenBytes;   // sequence-bounded; no per-pixel scaling
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, 0, 0);
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
@@ -2005,7 +2117,7 @@ public:
         h += h & 1; w += w & 1;
         auto plan = noise_resource_plan(*this, card, {1, 16, h, w}, c10::kFloat);
         if (!generate_job_for(*this)->params().init_image.empty())
-            plan.complete = false; // Image conditioning also needs its prepared VAE operation.
+            return image_family_resource_plans(*this, card, {}, width_, height_);
         return {std::move(plan)};
     }
 
@@ -2062,6 +2174,11 @@ public:
         return kAnimaQwenBytes + kAnimaDitBytes + kAnimaVaeBytes
              + activation_bytes_for(width_, height_, vram_coeff::kAnimaDitGateBpp);
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, width_, height_);
+    }
+
 private:
     int width_, height_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
@@ -2106,6 +2223,11 @@ public:
         // + the never-OOM runner backstop catch any surprise, so this can't drive a hard OOM.
         return kAnimaVaeBytes + activation_bytes_for(width_, height_, 2048.0);
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, width_, height_);
+    }
+
 private:
     int width_, height_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
@@ -2163,7 +2285,12 @@ public:
         declare_output({kSlotAnimaBasePix, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
-    std::size_t expected_vram_cost(const Gpu&) const override { return 16ull * kMiB; }  // CPU decode
+    std::size_t expected_vram_cost(const Gpu&) const override { return 16ull * kMiB; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, 0, 0);
+    }
+  // CPU decode
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
@@ -2196,6 +2323,20 @@ public:
         return 512ull * kMiB   // RRDBNet weights + cuDNN scratch (kept resident by token)
              + static_cast<std::size_t>(64.0 * static_cast<double>(px));  // ~one-tile activation
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        if (inputs.size() != 1 || !inputs.front().defined()) return {};
+        auto alternatives = upscaler_resource_plans(prepared_upscaler_for(*this), card,
+            inputs.front().sizes().vec(), c10::kFloat, 10, 1, 0, false);
+        const auto input = tensor_storage_bytes(inputs.front().sizes().vec(), c10::kFloat);
+        const auto resized = tensor_storage_bytes({1, 3, hr_h_, hr_w_}, c10::kFloat);
+        for (auto& plan : alternatives) {
+            plan.activation_bytes = checked_resource_add(plan.activation_bytes,
+                checked_resource_add(checked_resource_mul(input, 3), checked_resource_mul(resized, 3)));
+        }
+        return alternatives;
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
@@ -2229,6 +2370,11 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return kAnimaVaeBytes + activation_bytes_for(hr_w_, hr_h_, 4500.0 / 4.0);
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, hr_w_, hr_h_);
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
@@ -2288,6 +2434,11 @@ public:
         return kAnimaDitBytes + kAnimaVaeBytes
              + activation_bytes_for(hr_w_, hr_h_, vram_coeff::kAnimaDitGateBpp);
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, hr_w_, hr_h_);
+    }
+
 private:
     int hr_w_, hr_h_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
@@ -2323,6 +2474,11 @@ public:
     }
     StageRole role() const override { return StageRole::Head; }
     std::size_t expected_vram_cost(const Gpu&) const override { return kAnimaVaeBytes; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, 0, 0);
+    }
+
     bool retriable() const override { return true; }   // VAE encode of the init image can OOM
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
@@ -2354,6 +2510,11 @@ public:
             static_cast<std::size_t>(std::max(1, hr_h_) / 8) * 4;
         return std::max<std::size_t>(latent_bytes * 4, 16ull * kMiB);
     }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, hr_w_, hr_h_);
+    }
+
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);

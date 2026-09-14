@@ -39,6 +39,7 @@
 // to the matching kernel. Ada and earlier stay on nf4_gemv_kernel; sm_120+
 // goes to nf4_gemv_kernel_sm120.
 
+#include "foxburrow/nf4.hpp"
 #include <torch/types.h>
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -49,6 +50,7 @@
 #include <cuda_runtime.h>
 #include <cub/block/block_reduce.cuh>
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <cstdint>
@@ -61,6 +63,21 @@ namespace foxburrow {
 using at::Tensor;
 
 namespace {
+
+__global__ void nf4_dequant_kernel(const std::uint8_t* packed, const std::uint8_t* absmax,
+    const float* nested, const float* codebook, const float* nested_codebook,
+    float offset, std::int64_t count, int outer_block, int nested_block,
+    std::int64_t super_count, __nv_bfloat16* output) {
+    for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+        const auto block = i / outer_block;
+        const auto candidate = block / nested_block;
+        const auto super = candidate < super_count ? candidate : super_count - 1;
+        const auto code = (i & 1) ? packed[i / 2] & 15 : packed[i / 2] >> 4;
+        const auto scale = __fadd_rn(__fmul_rn(nested_codebook[absmax[block]], nested[super]), offset);
+        output[i] = __float2bfloat16_rn(__fmul_rn(codebook[code], scale));
+    }
+}
 
 constexpr int kThreads  = 128;   // threads per block
 constexpr int kVecK     = 4;     // K elements processed per thread per iter
@@ -555,6 +572,24 @@ bool nf4_gemv_eligible(const Tensor& x, int64_t K) {
     const size_t smem = (size_t)(16 + M * K) * sizeof(float);
     if (smem > kMaxSmemBytes)                  return false;
     return true;
+}
+
+Tensor dequant_nf4_cuda(const Tensor& packed, const Tensor& absmax,
+    const Tensor& nested_absmax, const Tensor& quant_map, const Tensor& nested_quant_map,
+    const NF4QuantState& state) {
+    c10::cuda::CUDAGuard guard(packed.device());
+    const auto count = state.shape[0] * state.shape[1];
+    auto output = at::empty(state.shape, packed.options().dtype(at::kBFloat16));
+    if (count == 0) return output;
+    const auto stream = at::cuda::getCurrentCUDAStream(packed.get_device());
+    const auto blocks = static_cast<unsigned>(std::min<std::int64_t>((count + 255) / 256, 65535));
+    nf4_dequant_kernel<<<blocks, 256, 0, stream.stream()>>>(
+        reinterpret_cast<const std::uint8_t*>(packed.const_data_ptr()), absmax.data_ptr<std::uint8_t>(),
+        nested_absmax.data_ptr<float>(), quant_map.data_ptr<float>(), nested_quant_map.data_ptr<float>(),
+        static_cast<float>(state.offset), count, state.blocksize_outer, state.blocksize_nested,
+        nested_absmax.numel(), reinterpret_cast<__nv_bfloat16*>(output.data_ptr()));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return output;
 }
 
 }  // namespace foxburrow

@@ -17,10 +17,11 @@
 namespace foxburrow {
 
 struct CaptionSequencePlan;
+struct PreparedTaggerInput;
 
 // Run tagging. Returns the JSON shape served by /tag:
 //   {"model","architecture","device","count","tags":[{"tag","score"}...]}
-nlohmann::json run_tag(const TagParams& params, torch::Device device);
+nlohmann::json run_tag(const TagParams& params, torch::Device device, const PreparedTaggerInput& input);
 
 // Run background removal. `output_format` is "rgba" (default) or "alpha".
 // Returns the encoded PNG bytes.

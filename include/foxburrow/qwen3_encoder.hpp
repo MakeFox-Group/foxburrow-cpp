@@ -205,18 +205,10 @@ struct Qwen3ModelImpl : torch::nn::Module {
     int max_pos_;
     double rope_theta_;
 
-    // Cached cos/sin tensors for RoPE. Built lazily on first forward.
-    //
-    // These are DEVICE tensors on a long-lived module, so they need the
-    // stage-epoch guard for the same reason quantize_dynamic's scratch does:
-    // built inside a stage, they live in a band that is reset at the stage
-    // boundary, and the handle stays defined/right-device/right-dtype -- every
-    // condition build_freqs_ tested -- over bytes the arena has reissued.
-    // See rope_epoch_ and [[nan-fp8-multilane]]'s root cause.
-    torch::Tensor cached_cos_;
-    torch::Tensor cached_sin_;
-    std::uint64_t rope_epoch_ = 0;   // 0 is never live; fb::stage_epoch starts at 1
-    void build_freqs_(int seq_len, torch::Device device, c10::ScalarType dtype);
+    // Sequence-owned tables do not mutate a shared encoder and retain no
+    // stage workspace on a cached model between requests.
+    std::pair<torch::Tensor, torch::Tensor> build_freqs_(
+        int seq_len, torch::Device device, c10::ScalarType dtype) const;
 
     // If set, decoder layers stream their weights from pinned host RAM on
     // demand (one layer resident at a time, ~200 MiB instead of 7.3 GiB).

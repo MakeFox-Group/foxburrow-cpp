@@ -258,12 +258,23 @@ void GpuRunner::loop() {
             bool success = false;
             bool retry = false;
             std::string retry_error{};
+            double observed_compute_ms = 0.0;
             ~ClaimCompletion() noexcept {
                 try {
                     const auto* arena = lane.card().arena();
                     if (arena && arena->failed_completion())
                         throw std::runtime_error("stage completion already failed");
+                    const auto completion_start = std::chrono::steady_clock::now();
                     lane.stream().synchronize();
+                    observed_compute_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - completion_start).count();
+                    const auto owner = WorkQueue::instance().get_job_for_stage(stage->id());
+                    const auto plan = stage->committed_resource_plan(lane.card().cuda_index());
+                    if (success && !retry && owner && owner->state() == JobState::Running &&
+                        stage->state() == StageState::Running && plan) {
+                        try { observe_stage_resource_cost(lane.card().cuda_index(), *plan,
+                            observed_compute_ms); } catch (...) {}
+                    }
                     lane.card().release_stage_claim(stage->id());
                     stage->clear_resource_plan();
                 } catch (...) {
@@ -420,6 +431,7 @@ void GpuRunner::loop() {
                 // exceeded the attempt's own wall. The delta from here is
                 // this attempt's load and nothing else's.
                 const std::int64_t load_ms0 = foxburrow::stage_load_total_ms();
+                const double transfer_ms0 = foxburrow::stage_transfer_total_ms();
                 const std::int64_t vram_wait_ms0 = foxburrow::stage_vram_wait_ms();
                 const std::int64_t alloc_ms0 = foxburrow::stage_alloc_ms();
 
@@ -731,6 +743,8 @@ void GpuRunner::loop() {
                 // below, never subtracted.
                 const std::int64_t comp_ms =
                     std::max<std::int64_t>(0, wall_ms - load_ms);
+                claim_completion.observed_compute_ms = std::max(0.0, dur_ms - load_ms -
+                    std::max(0.0, foxburrow::stage_transfer_total_ms() - transfer_ms0));
                 // vram-wait is an OVERLAY like co-resident, never subtracted.
                 // Feeders (all via foxburrow::add_stage_vram_wait_ms): the
                 // ladder's immediate-reclaim wall (vmm_space.cpp reclaim_now —

@@ -21,10 +21,10 @@
 //
 // THE CONTRACT:
 //
-//   Quantization does NOT change the key. An fp8 and a bf16 materialisation of
-//   the same weights are the same model in two forms -- that is a property of
-//   the card (GpuClass), not of the identity. Forking the key per dtype would
-//   make one master per card and defeat the host pool entirely.
+//   Representation changes the residency key. Different scalar types, packed
+//   layouts, component slots, and baked stacks must not receive false sharing
+//   credit. Compatible representations may still share their underlying host
+//   source allocations; storage ownership accounts for that sharing directly.
 //
 //   A BAKE DOES change the key. Fusing LoRAs into a UNet produces different
 //   weights, so it is a different model with its own residency, its own

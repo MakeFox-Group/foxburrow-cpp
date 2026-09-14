@@ -181,13 +181,17 @@ RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path,
         int n = std::atoi(k.substr(5, dot - 5).c_str());
         if (n + 1 > num_block) num_block = n + 1;
     }
-    if (num_block == 0) num_block = 23;
+    if (num_block == 0) throw std::runtime_error("RRDB source has no residual blocks");
+    const auto growth = sd.find("body.0.rdb1.conv1.weight");
+    if (growth == sd.end() || growth->second.dim() != 4)
+        throw std::runtime_error("RRDB source has no growth-channel geometry");
+    const auto num_grow_ch = static_cast<int>(growth->second.size(0));
 
     spdlog::info("RRDBNet: loading {} (scale={}, num_feat={}, num_block={}, params={})",
                  path.filename().string(), scale, num_feat, num_block, sd.size());
 
     auto net = RRDBNet(scale, /*num_in_ch=*/3, /*num_out_ch=*/3,
-                       num_feat, num_block, /*num_grow_ch=*/32);
+                       num_feat, num_block, num_grow_ch);
 
     // Copy weights into the freshly-constructed module by name. We didn't go
     // through SdxlComponentOwner — this is a small standalone net.
@@ -203,7 +207,7 @@ RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path,
         ++loaded;
     }
     if (missing > 0) {
-        spdlog::warn("RRDBNet: {} param(s) missing in {}", missing, path.string());
+        throw std::runtime_error("RRDB source is missing " + std::to_string(missing) + " parameters: " + path.string());
     }
     spdlog::info("  RRDBNet weight-load: {} params loaded", loaded);
     return net;
@@ -293,10 +297,7 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
     const int64_t out_h_padded = int64_t(tiles_y) * th * scale;
     const int64_t out_w_padded = int64_t(tiles_x) * tw * scale;
     auto out_padded = at::empty({B, C, out_h_padded, out_w_padded},
-                                img.options().dtype(compute_dtype));
-    if (opts.channels_last) {
-        out_padded = out_padded.contiguous(at::MemoryFormat::ChannelsLast);
-    }
+        img.options().dtype(compute_dtype).memory_format(mem_format));
 
     const int64_t pad_out_y    = pmy * scale;
     const int64_t pad_out_x    = pmx * scale;

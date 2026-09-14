@@ -10,10 +10,21 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 
 namespace foxburrow {
 namespace {
 thread_local std::shared_ptr<const StageResourcePlan> current_plan;
+struct ComputeFit {
+    double work2 = 0.0, calls2 = 0.0, cross = 0.0, work_time = 0.0, calls_time = 0.0;
+};
+std::mutex compute_fit_mu;
+std::unordered_map<std::string, ComputeFit> compute_fits;
+std::unordered_map<int, double> arithmetic_priors;
+std::string compute_fit_key(int device, const StageResourcePlan& plan) {
+    return std::to_string(device) + ":" + plan.representation;
+}
 }
 
 std::vector<StageResourcePlan> Stage::resource_plans(
@@ -48,6 +59,60 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
         plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, copy_bytes);
     }
     return plans;
+}
+
+void observe_stage_resource_cost(int device, const StageResourcePlan& plan,
+                                 double elapsed_compute_ms) {
+    if (!(elapsed_compute_ms > 0.0) || !std::isfinite(elapsed_compute_ms) ||
+        !(plan.compute_operations > 0.0) || !std::isfinite(plan.compute_operations)) return;
+    const double work = plan.compute_operations / 1e9;
+    const double calls = static_cast<double>(plan.operator_invocations);
+    std::lock_guard lock(compute_fit_mu);
+    auto& fit = compute_fits[compute_fit_key(device, plan)];
+    fit.work2 += work * work;
+    fit.calls2 += calls * calls;
+    fit.cross += work * calls;
+    fit.work_time += work * elapsed_compute_ms;
+    fit.calls_time += calls * elapsed_compute_ms;
+}
+
+double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan) {
+    if (!(plan.compute_operations > 0.0)) return std::max(0.0, plan.compute_ms);
+    const double work = plan.compute_operations / 1e9;
+    const double calls = static_cast<double>(plan.operator_invocations);
+    {
+        std::lock_guard lock(compute_fit_mu);
+        const auto found = compute_fits.find(compute_fit_key(card.cuda_index(), plan));
+        if (found != compute_fits.end()) {
+            const auto& fit = found->second;
+            const double determinant = fit.work2 * fit.calls2 - fit.cross * fit.cross;
+            if (determinant > std::numeric_limits<double>::epsilon() * fit.work2 * fit.calls2) {
+                double arithmetic = (fit.work_time * fit.calls2 - fit.calls_time * fit.cross) / determinant;
+                double dispatch = (fit.calls_time * fit.work2 - fit.work_time * fit.cross) / determinant;
+                if (arithmetic < 0.0) { arithmetic = 0.0; dispatch = fit.calls_time / fit.calls2; }
+                if (dispatch < 0.0) { dispatch = 0.0; arithmetic = fit.work_time / fit.work2; }
+                return arithmetic * work + dispatch * calls;
+            }
+            if (fit.work2 > 0.0) return fit.work_time / fit.work2 * work;
+        }
+        const auto prior = arithmetic_priors.find(card.cuda_index());
+        if (prior != arithmetic_priors.end()) return work * prior->second;
+    }
+    // Cold arithmetic prior, superseded by successful stage observations. This
+    // is a cost estimate, never an allocation bound: tensor-core acceleration
+    // and host dispatch overhead are learned from execution on this device.
+    int clock_khz = 0;
+    const auto status = cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, card.cuda_index());
+    if (status != cudaSuccess || clock_khz <= 0)
+        return std::numeric_limits<double>::infinity();
+    const double operations_per_second = static_cast<double>(card.properties().multiProcessorCount)
+        * clock_khz * 1000.0 * 128.0 * 2.0;
+    const double milliseconds_per_gigaflop = 1e12 / operations_per_second;
+    {
+        std::lock_guard lock(compute_fit_mu);
+        arithmetic_priors[card.cuda_index()] = milliseconds_per_gigaflop;
+    }
+    return work * milliseconds_per_gigaflop;
 }
 
 double stage_transfer_cost_ms(const Gpu& card, std::size_t bytes) {
@@ -140,12 +205,14 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
         const auto transferred = plan.h2d_bytes();
         const auto warm_credit = std::min(shared, plan.initial_h2d_bytes);
         const double transfer = stage_transfer_cost_ms(card, transferred - warm_credit);
-        const double cost = plan.compute_ms + transfer + evict_cost;
+        const double compute_cost = stage_compute_cost_ms(card, plan);
+        const double cost = compute_cost + transfer + evict_cost;
         if (!std::isfinite(cost)) continue;
         const bool equal_simpler = cost == best.total_cost_ms &&
             std::pair{plan.streamed, plan.tiled()} < std::pair{best.plan.streamed, best.plan.tiled()};
         if (!found || cost < best.total_cost_ms || equal_simpler) {
             best = {plan, cost, deficit, index, shared, transfer, evict_cost};
+            best.plan.compute_ms = compute_cost;
             found = true;
         }
     }

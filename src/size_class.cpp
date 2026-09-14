@@ -132,6 +132,12 @@ std::size_t ClassKeyHash::operator()(const ClassKey& k) const noexcept {
 // The module walk
 // ---------------------------------------------------------------------------
 
+std::size_t aligned_device_tensor_bytes(std::size_t bytes) {
+    if (bytes > SIZE_MAX - (kAlign - 1))
+        throw std::overflow_error("device tensor storage padding overflow");
+    return align_up(bytes);
+}
+
 ModuleLayout module_layout(torch::nn::Module& m, c10::ScalarType float_dtype) {
     ModuleLayout out;
     std::uint64_t h = kFnvOffset;
@@ -143,7 +149,7 @@ ModuleLayout module_layout(torch::nn::Module& m, c10::ScalarType float_dtype) {
         // The bump cursor itself is part of the identity: two modules with the
         // same tensors in the same order but different padding would produce
         // different offsets, and offsets are the whole point.
-        out.bytes = align_up(out.bytes) + tensor_bytes(t, float_dtype);
+        out.bytes += aligned_device_tensor_bytes(tensor_bytes(t, float_dtype));
         ++out.tensor_count;
     });
     out.bytes = align_up(out.bytes);

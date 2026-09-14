@@ -104,3 +104,21 @@ Second protocol run (`02d379a0bae74a81aca557302593f68b`):
 - Shared convolution metadata now mirrors the installed backend's input memory
   format selection and normalization copy. These changes need the next combined
   build and real workload; the previous failed run remains the latest evidence.
+
+Third protocol run (`ae16eda32c64496ea7fc8c6a1edb8850`, build 11):
+
+- The execution workspace pool and the SDXL/RRDB pool declarations compiled and
+  ran through the real daemon. SDXL still failed deterministically on both cards:
+  a convolution requested 44,851,216 bytes while the 350,224,384-byte workspace
+  commitment had 313,595,392 bytes charged. The run stopped with 3 errors,
+  4 interrupted jobs and 271 unrun jobs; generation acceptance remains open.
+- The shared attention Meta path declares contiguous BHSD output and synthetic
+  normalization copies, while native Flash preserves compatible input views and
+  returns a BSHD-backed view. The post-attention transpose consequently has
+  different aliasing and allocation behavior. Exact workspace-pool replay needs
+  the native allocation sequence; an eager upper bound does not establish the
+  same best-fit pool capacity. The shared attention owner is correcting this.
+- Installed native GroupNorm, LayerNorm and contiguous SDXL nearest-upsample
+  paths were compared with their declarations. Convolution bias is an in-place
+  add through a reshaped view and introduces no additional allocation. No extra
+  SDXL reserve or arbitrary margin was added.

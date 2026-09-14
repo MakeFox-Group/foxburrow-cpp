@@ -7,6 +7,8 @@
 #include "foxburrow/pcie_topology.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/size_class.hpp"
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
 
 #include <algorithm>
 #include <cmath>
@@ -48,6 +50,15 @@ std::vector<StageResourcePlan> Stage::cached_resource_plans(const std::string& k
 
 std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     const Gpu& card, const std::vector<torch::Tensor>& inputs) const {
+    auto* arena = fb::FbCudaAllocator::instance().arena(card.cuda_index());
+    TORCH_CHECK(arena, "stage resource planning requires a managed physical device");
+    auto device_claim = arena->device_claim();
+    TORCH_CHECK(device_claim, "stage resource planning device is unavailable");
+    const c10::cuda::CUDAGuard device(card.device());
+    // The scheduler's planning thread has no runner bootstrap. A device guard
+    // can leave the default device's primary context unestablished; initialize
+    // it before any Meta replay or capability query enters a native library.
+    C10_CUDA_CHECK(cudaSetDevice(card.cuda_index()));
     auto plans = resource_plans(card, inputs);
     std::unordered_set<const void*> retained;
     std::size_t retained_bytes = 0, copy_bytes = 0;

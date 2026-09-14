@@ -22,6 +22,15 @@ using torch::indexing::Slice;
 
 torch::Tensor layer_norm_affine(const torch::Tensor& x, const torch::Tensor& w,
                                 const torch::Tensor& b, double eps) {
+    if (x.is_meta()) {
+        const auto input = x.contiguous();
+        const auto output = at::empty(input.sizes(), input.options());
+        const auto rows = input.numel() / input.size(-1);
+        const auto options = input.options().dtype(input.scalar_type() == at::kDouble ? at::kDouble : at::kFloat);
+        [[maybe_unused]] const auto mean = at::empty({rows}, options);
+        [[maybe_unused]] const auto rstd = at::empty({rows}, options);
+        return output;
+    }
     return at::layer_norm(x, {x.size(-1)}, w, b, eps, /*cudnn_enable=*/true);
 }
 

@@ -27,12 +27,21 @@ torch::Tensor rms_norm_affine(const torch::Tensor& x, const torch::Tensor& w, do
 
 torch::Tensor layer_norm_affine(const torch::Tensor& x, const torch::Tensor& w,
                                 const torch::Tensor& b, double eps) {
-    auto f = x.to(torch::kFloat32);
-    auto mu = reduce_fp32(f, static_cast<int>(f.dim()) - 1, Fp32Reduction::Mean, true);
-    auto var = f.var(-1, /*unbiased=*/false, /*keepdim=*/true);
-    auto n = (f - mu) * torch::rsqrt(var + eps);
-    n = n * w.to(torch::kFloat32) + b.to(torch::kFloat32);
-    return n.to(x.scalar_type());
+    const auto f = x.to(torch::kFloat32);
+    const auto weight = w.to(torch::kFloat32);
+    const auto bias = b.to(torch::kFloat32);
+    const auto normalized = [&] {
+        if (f.is_meta()) {
+            const auto input = f.contiguous();
+            const auto output = at::empty(input.sizes(), input.options());
+            const auto rows = input.numel() / input.size(-1);
+            [[maybe_unused]] const auto mean = at::empty({rows}, input.options());
+            [[maybe_unused]] const auto rstd = at::empty({rows}, input.options());
+            return output;
+        }
+        return at::layer_norm(f, {f.size(-1)}, weight, bias, eps, /*cudnn_enable=*/true);
+    }();
+    return normalized.to(x.scalar_type());
 }
 
 }  // namespace

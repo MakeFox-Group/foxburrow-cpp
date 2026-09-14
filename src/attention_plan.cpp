@@ -94,14 +94,45 @@ std::vector<std::size_t> flash_allocations(const AttentionGeometry& g, int devic
                 break;
             }
     }
-    std::vector<std::size_t> buffers{bytes({g.batch, heads, queries}, sizeof(float)),
-        2 * sizeof(std::uint64_t), sizeof(std::uint64_t)};
+    std::vector<std::size_t> buffers{bytes({g.batch, heads, queries}, sizeof(float))};
     if (splits > 1) {
         const auto width = rounded(g.query_width, g.query_width <= 128 ? 32 : 64);
         buffers.push_back(bytes({splits, g.batch, heads, queries}, sizeof(float)));
         buffers.push_back(bytes({splits, g.batch, heads, queries, width}, sizeof(float)));
     }
+    buffers.push_back(2 * sizeof(std::uint64_t));
+    buffers.push_back(sizeof(std::uint64_t));
     return buffers;
+}
+
+std::pair<at::Tensor, at::Tensor> flash_metadata(
+    const at::Tensor& query, const AttentionGeometry& geometry, int device) {
+    auto* scope = MetaOperatorPlanningScope::current();
+    if (!scope) throw std::logic_error("metadata Flash attention requires native planning");
+    auto native_query = query.transpose(1, 2);
+    auto heads = geometry.heads;
+    auto tokens = geometry.query_tokens;
+    const bool swapped = tokens == 1 && heads > geometry.kv_heads;
+    if (swapped) {
+        tokens = heads / geometry.kv_heads;
+        heads = geometry.kv_heads;
+        native_query = native_query.reshape(
+            {geometry.batch, heads, tokens, geometry.query_width}).transpose(1, 2);
+    }
+    // Native Flash uses empty_like on its B,T,H,D input, preserving dense
+    // strides. Returning a fabricated contiguous B,H,T,D tensor changes the
+    // caller's subsequent view/copy decisions and the pool reuse timeline.
+    auto output = at::empty_like(native_query);
+    auto lse = at::empty({geometry.batch, heads, tokens}, query.options().dtype(at::kFloat));
+    auto allocations = flash_allocations(geometry, device);
+    allocations.erase(allocations.begin()); // LSE is retained independently.
+    auto temporary = scope->workspaces(allocations);
+    if (swapped) {
+        output = output.transpose(1, 2).reshape(
+            {geometry.batch, 1, geometry.heads, geometry.query_width});
+        lse = lse.reshape({geometry.batch, geometry.heads, 1});
+    }
+    return {output.transpose(1, 2), std::move(lse)};
 }
 
 AttentionGeometry geometry_of(const at::Tensor& q, const at::Tensor& k,
@@ -227,7 +258,8 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
     const at::Tensor& value, const std::optional<at::Tensor>& mask,
     std::optional<double> scale) const {
     const auto& g = geometry_;
-    if (!matches(query.get_device(), geometry_of(query, key, value, mask, g.causal, g.gqa)))
+    const auto incoming = geometry_of(query, key, value, mask, g.causal, g.gqa);
+    if (!(query.is_meta() ? same_geometry(g, incoming) : matches(query.get_device(), incoming)))
         throw std::logic_error("attention execution differs from its committed geometry");
     if (backend_ == AttentionBackend::Empty)
         return at::zeros({g.batch, g.heads, g.query_tokens, g.value_width}, query.options());
@@ -247,6 +279,8 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
     auto q = normalize(query);
     auto k = normalize(key);
     auto v = normalize(value);
+    if (backend_ == AttentionBackend::Flash && query.is_meta())
+        return flash_metadata(q, g, device_).first;
     if (backend_ == AttentionBackend::Flash)
         return std::get<0>(at::_scaled_dot_product_flash_attention(q, k, v, 0.0, g.causal, false, scale));
     const auto accumulation_dtype = g.dtype == c10::ScalarType::Double ? g.dtype : c10::ScalarType::Float;
@@ -271,6 +305,16 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
             selected.copy_(original);
         }
         bias = selected.expand({g.batch, g.heads, g.query_tokens, g.key_tokens});
+    }
+    if (backend_ == AttentionBackend::Efficient && query.is_meta()) {
+        auto output = at::empty({g.batch, g.query_tokens, g.heads, g.value_width}, query.options());
+        auto* scope = MetaOperatorPlanningScope::current();
+        if (!scope) throw std::logic_error("metadata efficient attention requires native planning");
+        const auto storage = efficient_attention_storage(device_, g.dtype,
+            g.query_width, g.value_width, g.query_tokens, g.key_tokens, g.has_mask);
+        auto accumulator = scope->workspace(storage.accumulator
+            ? bytes({g.batch, g.query_tokens, g.heads, g.value_width}, sizeof(float)) : 0);
+        return output.transpose(1, 2);
     }
     if (backend_ == AttentionBackend::Efficient)
         return std::get<0>(at::_scaled_dot_product_efficient_attention(q, k, v, bias, false, 0.0, g.causal, scale));
@@ -313,8 +357,7 @@ at::Tensor managed_attention(const at::Tensor& q, const at::Tensor& k,
         auto& plan = scope->plan();
         if (std::find(plan.attention_plans.begin(), plan.attention_plans.end(), native) == plan.attention_plans.end())
             plan.attention_plans.push_back(native);
-        auto output = at::empty({geometry.batch, geometry.heads, geometry.query_tokens, geometry.value_width}, q.options());
-        auto workspace = scope->workspaces(native->storage_allocations());
+        auto output = native->execute(q, k, v, mask, scale);
         ++plan.operator_invocations;
         plan.compute_operations += 4.0 * geometry.batch * geometry.heads * geometry.query_tokens * geometry.key_tokens * geometry.query_width;
         return output;
@@ -345,18 +388,14 @@ std::pair<at::Tensor, at::Tensor> managed_flash_attention_lse(const at::Tensor& 
                 throw std::logic_error("partial attention requires a supported Flash kernel");
             scope->plan().attention_plans.push_back(native);
         }
-        auto output = at::empty({geometry.batch, geometry.heads, geometry.query_tokens, geometry.value_width}, q.options());
-        auto lse = at::empty({geometry.batch, geometry.heads, geometry.query_tokens}, q.options().dtype(at::kFloat));
-        auto allocations = native->storage_allocations();
-        const auto lse_index = geometry.normalize_inputs ? 3u : 0u;
-        if (allocations.size() <= lse_index || allocations[lse_index] != aligned_device_tensor_bytes(lse.nbytes()))
-            throw std::logic_error("Flash LSE storage differs from its native resource plan");
-        allocations.erase(allocations.begin() + lse_index);
-        auto temporary = scope->workspaces(allocations);
+        const auto normalized_q = q.stride(-1) == 1 ? q : q.contiguous();
+        const auto normalized_k = k.stride(-1) == 1 ? k : k.contiguous();
+        const auto normalized_v = v.stride(-1) == 1 ? v : v.contiguous();
+        auto result = flash_metadata(normalized_q, geometry, scope->cuda_index());
         scope->plan().library_workspace_bytes = std::max(scope->plan().library_workspace_bytes, native->workspace_bytes());
         ++scope->plan().operator_invocations;
         scope->plan().compute_operations += 4.0 * geometry.batch * geometry.heads * geometry.query_tokens * geometry.key_tokens * geometry.query_width;
-        return {std::move(output), std::move(lse)};
+        return result;
     }
     const auto stage = StageResourcePlanScope::current();
     if (!stage) throw std::logic_error("partial attention has no committed stage resource plan");

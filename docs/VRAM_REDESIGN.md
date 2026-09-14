@@ -1107,3 +1107,39 @@ The scheduler's committed stage plan alone chooses execution capacity. LTX
 Gemma now retains only the requested token suffix in its layer history while
 full-token attention remains unchanged, eliminating the large redundant history
 stack. The combined replacement is not yet workload validated.
+
+## Build 11 real workload and clean shutdown
+
+The complete replacement compiled and linked, including the stage-bus tripwire.
+Local PID411956 started four runners at03:27:38 on September14. Tagger run
+d34f7b76a6434de7a0313209621f143c passed all12 JTP-3 jobs through the real claim
+protocol, with concurrent lanes, warm reuse and validated finite label scores.
+Canonical run ae16eda32c64496ea7fc8c6a1edb8850 recorded three SDXL failures,
+four interrupted and271 not run; it was stopped after the shared failure
+repeated on both cards. The convolution requested44,851,216 bytes against a
+350,224,384-byte pooled workspace plan. This remains an execution-plan defect.
+
+LTX text passed on CUDA0 in2,343ms including1,690ms load, with no plan overrun.
+Its connectors passed after migration to CUDA1 in1,060ms including918ms load.
+Streamed denoising then unwound cancellation; no finished video is claimed.
+SIGTERM03:28:46 completed application shutdown03:28:47 and native retirement
+by03:28:50. The process exited with status0. Both GPUs released their memory;
+the kernel Xid/MMU snapshot was unchanged. Automatic restart remains disabled.
+
+Use the byte-bounded daemon.log inside each run directory when investigating
+failures: the append-only service log contains repeated time-of-day timestamps
+from older runs. A historical baked-slot rename warning was initially mistaken
+for this run; it is absent from the captured window and requires no new fix.
+The next canonical run preserves all278 fixtures and original indexes, with
+INI-selected early model representatives to reach each restored family before
+processing the remaining fixture order.
+
+The corrective batch replaces the attention replay's conservative buffer list
+with the actual input-normalization and math execution sequence on Meta tensors.
+Fused Flash replay preserves empty_like strides and native grouped-query views,
+LSE and split-buffer allocation order; efficient replay returns the native
+transposed output layout. Invented normalization buffers and a fabricated
+contiguous output had changed subsequent aliasing and best-fit pool reuse.
+H3 normalization now uses native layer normalization with explicit metadata
+storage, and stage planning establishes its target CUDA context before replay.
+These corrections await the next combined build and real workload.

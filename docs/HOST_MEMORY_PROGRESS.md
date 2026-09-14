@@ -235,3 +235,22 @@ Second accumulated workload correction, 2026-09-14:
   the requested model, image, threshold and result limit.
 - These are source corrections awaiting the next accumulated build and real
   protocol workload. Neither feature is recorded as production-validated yet.
+
+
+Build11 real workload evidence, 2026-09-14:
+
+- All 12 JTP-3 tagging jobs passed through WebSocket claims, CPU preparation,
+  ordinary admitted GPU stages and JSON result delivery. The workload exercised
+  three concurrent lanes on the 5090, then reused the resident 956 MiB model.
+  Result checks verified finite, ordered scores and requested thresholds/limits;
+  the captured daemon window contained no tripwires. Evidence:
+  logs/testset/d34f7b76a6434de7a0313209621f143c/.
+- The concurrent canonical workload still failed three SDXL stages before H3
+  ran. Tagger success does not establish generation readiness or universal
+  resource-plan completeness. An apparent slot-rename error was traced to an
+  older section of the cumulative daemon log, outside this workload window.
+- Installed dispatch headers exposed an unsupported Meta variance path in H3
+  VAE normalization. The helper now uses native FP32 layer normalization and
+  explicitly replays its output/mean/rstd allocations for metadata planning;
+  H3 text normalization has the same explicit metadata boundary. These H3
+  changes await accumulated compilation and an actual generation result.

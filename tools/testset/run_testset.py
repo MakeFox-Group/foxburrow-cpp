@@ -232,8 +232,21 @@ async def run_job(job, url, job_id, deadline_s):
 
 async def run(jobs, cfg, output, run_id):
     results = [None] * len(jobs)
-    still = [(i, j) for i, j in enumerate(jobs) if "frames" not in j]
-    video = [(i, j) for i, j in enumerate(jobs) if "frames" in j]
+    entries = list(enumerate(jobs))
+    # Exercise an early representative of each requested model without
+    # altering fixtures, their stable indexes, or the remaining workload.
+    first = []
+    for model in cfg.get("first_models", "").split(","):
+        model = model.strip()
+        if not model:
+            continue
+        for position, entry in enumerate(entries):
+            if entry[1].get("model") == model:
+                first.append(entries.pop(position))
+                break
+    entries = first + entries
+    still = [(i, j) for i, j in entries if "frames" not in j]
+    video = [(i, j) for i, j in entries if "frames" in j]
     queues = [asyncio.Queue(), asyncio.Queue()]
     for queue, entries in zip(queues, (still, video)):
         for entry in entries:

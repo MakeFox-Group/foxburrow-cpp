@@ -2,7 +2,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 
 [ ] means unfinished or not yet proven. Mark [x] only when the stated work is complete, with supporting evidence recorded in docs/VRAM_REDESIGN.md.
 
-Current status: build 8 ran real SDXL text and LTX text stages, but denoising exposed the common asynchronous workspace lifetime mismatch. Canonical run stopped with six errors, four interrupted, 268 not run. Tagger requests exposed missing WS claim wiring. Those fixes and explicit native encoder shutdown are in the next coordinated build. Service is stopped with Restart=no; no passing new workload yet.
+Current status: build 11 compiled and ran on both GPUs. All 12 JTP-3 jobs passed. LTX text and cross-card connectors passed; streamed denoising cancelled cleanly. Canonical run stopped on three identical SDXL convolution-workspace failures, with four interrupted and 271 not run. SIGTERM exited successfully and no new Xid/MMU fault was recorded. Service is stopped with Restart=no. The full generation workload has not passed.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
 
@@ -55,7 +55,7 @@ STAGE 2 — BUILD AND RESTORE LOCAL OPERATION
 
 [x] 13. Build the accumulated replacement and fix compile, link and integration errors. Use the current source and retain the project's build requirements.
 
-[ ] 14. Start the newly built local daemon with the reviewed local INI and test isolation. Establish usable startup and shutdown. Keep automatic restart disabled during diagnosis.
+[x] 14. Start the newly built local daemon with the reviewed local INI and test isolation. Establish usable startup and shutdown. Keep automatic restart disabled during diagnosis. Build 11: four runners, loopback API, successful SIGTERM exit after cancelled work.
 
 STAGE 3 — PROVE THE REAL DAEMON HERE
 

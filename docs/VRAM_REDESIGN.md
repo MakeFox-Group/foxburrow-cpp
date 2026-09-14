@@ -1172,3 +1172,7 @@ controls them through the INI. Debug runs establish correctness diagnostics,
 not production latency. The workload now has INI max_errors=6 to stop repeated
 failures automatically while preserving every failed/interrupted/unsubmitted
 result. Healthy shutdown again completed with exit0 and no automatic restart.
+The next restoration run uses two video clients so both H3 and LTX receive
+an early request while image clients exercise the other families. The daemon
+still decides placement and concurrent stage capacity; this changes client
+queue depth, not GPU admission.

@@ -3,16 +3,48 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/native_kernel_residency.hpp"
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/Exceptions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <array>
 #include <mutex>
 #include <map>
 #include <tuple>
 #include <unordered_map>
+
+namespace foxburrow {
+namespace {
+std::mutex planning_blaslt_mutex;
+std::array<cublasLtHandle_t, 64> planning_blaslt_handles{};
+
+cublasLtHandle_t planning_blaslt(int device) {
+    std::lock_guard lock(planning_blaslt_mutex);
+    TORCH_CHECK(device >= 0 && static_cast<std::size_t>(device) < planning_blaslt_handles.size(),
+                "invalid BLASLt planning device");
+    const auto handle = planning_blaslt_handles.at(static_cast<std::size_t>(device));
+    TORCH_CHECK(handle, "BLASLt planning handle was not initialized before boot budget seal");
+    return handle;
+}
+}
+
+void initialize_planning_blaslt(int device) {
+    std::lock_guard lock(planning_blaslt_mutex);
+    TORCH_CHECK(device >= 0 && static_cast<std::size_t>(device) < planning_blaslt_handles.size(),
+                "invalid BLASLt planning device");
+    auto& handle = planning_blaslt_handles.at(static_cast<std::size_t>(device));
+    if (handle) return;
+    C10_CUDA_CHECK(cudaSetDevice(device));
+    const auto status = cublasLtCreate(&handle);
+    TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS, "BLASLt planning handle initialization failed: ",
+                at::cuda::blas::_cublasGetErrorEnum(status));
+    // Device abandonment is final until process exit. Keeping this immutable
+    // query handle alive preserves the native storage measured at boot.
+}
+}
 
 namespace foxburrow::nvfp4 {
 namespace {
@@ -111,7 +143,7 @@ std::shared_ptr<const LinearPlan> prepare_linear(int device, std::int64_t m,
         CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit)), "workspace limit");
     cublasLtMatmulHeuristicResult_t selected{};
     int count = 0;
-    const auto selection = cublasLtMatmulAlgoGetHeuristic(at::cuda::getCurrentCUDABlasLtHandle(), operation.value,
+    const auto selection = cublasLtMatmulAlgoGetHeuristic(planning_blaslt(device), operation.value,
         a.value, b.value, c.value, d.value, preference.value, 1, &selected, &count);
     TORCH_CHECK(selection == CUBLAS_STATUS_SUCCESS, "nvfp4: algorithm selection failed for cuda:", device,
         " ", m, "x", n, "x", k, " bias=", with_bias, " workspace_limit=", limit, ": ",

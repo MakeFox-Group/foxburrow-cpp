@@ -11,9 +11,8 @@
 // "output" is a stack of every depth in the network, not its last word.
 //
 // The projection checkpoint carries BOTH a video (4096) and an audio (2048)
-// head. Only the video head is built here — the audio branch of this model is
-// not generated, so loading a 1.5 GB matrix to discard its result would just be
-// VRAM spent on nothing.
+// head. Both heads consume the same hidden states and can share the stage
+// projection ring when their weights are streamed.
 //
 // The scale factor is sqrt(out_features / source_dim) where source_dim is 3840
 // — the width of ONE hidden state, taken before the concatenation, not the
@@ -33,6 +32,7 @@
 #include <torch/torch.h>
 
 namespace foxburrow {
+class BlockPrefetcher;
 
 class ModelSource;
 
@@ -61,16 +61,13 @@ public:
     void load(const WeightSource& gemma, const WeightSource& projection,
               torch::Device device, c10::ScalarType dtype);
 
-    // Returns { [1, T, 4096] context tokens for the DiT, the [B,49,T,3840]
-    // hidden stack }. T is the padded length (>= 1024): LTX conditions on the
-    // full padded sequence, including the left-padding positions, so no
-    // trimming happens here.
-    //
-    // The hidden stack (~385 MiB) comes back so the audio branch can build its
-    // head from the SAME Gemma pass without a second 11 GiB run. Discard it if
-    // the job has no audio branch — it is the caller's to hold.
+    // Returns context tokens and the real-token suffix of the 49-state Gemma
+    // history. Both projection heads consume that same explicit history.
+    // One stage-owned prefetcher carries the declared projection ring across
+    // video/audio heads and positive/negative prompts. Meta callers pass null.
     std::pair<torch::Tensor, torch::Tensor>
-    encode(const PreparedLtxPrompt& prompt, torch::Device device, c10::ScalarType dtype);
+    encode(const PreparedLtxPrompt& prompt, torch::Device device, c10::ScalarType dtype,
+           BlockPrefetcher* projections);
 
     // Audio-side context (2048 wide) from the same 49 hidden states. Required
     // once the audio branch runs: AVEmbeddingsProcessor builds both heads from
@@ -82,7 +79,8 @@ public:
     // interleave and build one job's audio context from another's prompt,
     // silently. Passing it makes the handoff a data dependency instead of a
     // convention.
-    torch::Tensor encode_audio(const torch::Tensor& hidden, c10::ScalarType dtype);
+    torch::Tensor encode_audio(const torch::Tensor& hidden, c10::ScalarType dtype,
+                               BlockPrefetcher* projections);
 
     // The aggregation itself, exposed for testing: [B,49,T,3840] -> [B,T,4096].
     //
@@ -91,7 +89,7 @@ public:
     // Lightricks' text_embeddings_connectors.py does exactly that. Leaving them
     // populated hands the DiT ~1000 context tokens of real Gemma activations
     // that every video token cross-attends to, which drowns the actual prompt.
-    torch::Tensor project(const torch::Tensor& hidden,
+    torch::Tensor project(const torch::Tensor& hidden, BlockPrefetcher* projections,
                           const torch::Tensor& mask = {});
 
     static constexpr int64_t kContextDim = 4096;

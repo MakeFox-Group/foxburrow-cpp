@@ -337,3 +337,25 @@ Native library boot preparation, 2026-09-14:
   complete late-module accounting remain separate work.
 - This is a source change for the next accumulated build, not evidence that
   the observed physical-memory exhaustion has been resolved.
+
+Build17 real workload and H3 slot correction, 2026-09-14:
+
+- The concurrent tagger workload completed 12/12 jobs with a valid captured
+  daemon window and zero tripwires. Evidence:
+  logs/testset/a8a444129bec4550bb924d81b76460a5/.
+- H3 completed text encoding and DiT resource planning, then failed during
+  resident DiT loading. Its contiguous slot used raw source bytes while the
+  resource plan counted the final device tensors with individual 512-byte
+  padding. The last 688,128-byte output weight spilled out of that undersized
+  slot; its stranded tail made the exact claim short by 27,648 bytes. Evidence:
+  logs/testset/c2332700391445a89e0f7c0f0cce2eda/.
+- The resource plan now publishes the exact final base-model load layout from
+  its existing Meta model. The CUDA loader requires that layout for the
+  contiguous slot. VDN and LoRA additions remain outside the base slot and
+  retain their separately declared storage. No extra allowance was added.
+- Native module inventory installation now precedes the first CUDA
+  initialization in main. Its boot preload implementation is coordinated with
+  the shared native-residency work. Build17 still encountered late native
+  module memory exhaustion; the first preload tranche did not resolve it.
+- The slot correction has not yet been built or exercised. H3 denoising,
+  decoding and final encoded output still require complete workload proof.

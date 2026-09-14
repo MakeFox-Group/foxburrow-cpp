@@ -86,16 +86,16 @@ std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
         MetaAllocationTraceScope trace(512, true);
         torch::Tensor video, audio;
         {
-            auto encoded = model->encode(prompt->positive, meta_device, dtype);
+            auto encoded = model->encode(prompt->positive, meta_device, dtype, nullptr);
             video = std::move(encoded.first);
-            audio = model->encode_audio(encoded.second, dtype);
+            audio = model->encode_audio(encoded.second, dtype, nullptr);
         }
         if (prompt->negative) {
             torch::Tensor negative_video, negative_audio;
             {
-                auto encoded = model->encode(*prompt->negative, meta_device, dtype);
+                auto encoded = model->encode(*prompt->negative, meta_device, dtype, nullptr);
                 negative_video = std::move(encoded.first);
-                negative_audio = model->encode_audio(encoded.second, dtype);
+                negative_audio = model->encode_audio(encoded.second, dtype, nullptr);
             }
             const auto tokens = std::max(video.size(1), negative_video.size(1));
             const auto pad = [tokens](const torch::Tensor& tensor) {

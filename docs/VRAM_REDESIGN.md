@@ -1255,3 +1255,45 @@ first failed at04:23:35, then cuModuleGetFunction failed with physical OOM at
 This native-code residency/accounting issue remains a release blocker under
 investigation. The daemon subsequently shut down cleanly with exit0 and no
 automatic restarts.
+
+## Build 17 LTX video and residual native storage
+
+The daemon target atd871498 built and PID459316 booted04:42:15. Its registered
+CUDA inventory preloaded22,438 functions per card in3.362s/0.918s, revealing
+about710MiB of additional native storage before budget sealing. Budgets became
+28672MiB/13984MiB. The default build separately exposed obsolete trim-policy
+cases in tools/vmm_check.cpp;452ee46 removed those deleted-policy cases and
+updated remaining release checks to the current API, without compatibility.
+That default-build correction has not run its standalone diagnostics.
+
+Canonical run c2332700391445a89e0f7c0f0cce2eda returned8 validated outputs:
+five SDXL images, RRDB9, background removal17 and LTX29. The LTX MP4 is640x768,
+121 decoded frames at24fps,1,540,106 bytes, SHA256
+df7ba914082430d561692f03815397b55c3402701cee17c5e2dc7524aedca9b9.
+Its full protocol wall time was96.401s. Concurrent tagger run
+a8a444129bec4550bb924d81b76460a5 passed12/12 with no tripwires.
+
+The canonical run still failed at6 errors,263 not_run and1 interrupted, with
+one CUDA-unknown tripwire. Anima denoising completed (11.263s compute), but
+VAE execution failed after physical memory exhaustion. H3 DiT planning passed,
+then its raw-file-sized contiguous load slot stranded a padded tail and spilled
+a688,128-byte tensor. H3 now publishes its exact final base-weight layout from
+Meta before auxiliary branches/factors and uses that descriptor for the slot.
+
+LTX45 used streamed projections. Each projection created a fresh prefetcher:
+its previous ring remained charged through retirement while the next claimed
+another385,353,728 bytes against a one-ring plan. The text stage now explicitly
+owns one shared prefetcher across video/audio and positive/negative projections;
+ring sequence and copy/compute events continue across heads. Metadata replay
+uses the same projection calls and retains the single declared ring.
+
+Private native library growth remains beyond the registered runtime inventory:
+cuMemCreate failed at04:43:48.795, followed by module-function load OOM. CUDA0
+had28138MiB VMM physical plus288MiB external claims against28672MiB budget,
+yet only1MiB driver-free. The next batch records public driver module/library
+handles during boot and preloads their functions outside callbacks before the
+physical measurement. NVFP4 metadata queries also use a single boot-created
+BLASLt handle per device, avoiding late planner-thread native handles. Future
+runtime-compiled/private loading still requires proof; no reserve constant or
+runtime free-memory admission policy was added. Shutdown again completed with
+exit0 and Restart=no.

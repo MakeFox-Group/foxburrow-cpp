@@ -1,6 +1,10 @@
 #include "foxburrow/native_kernel_residency.hpp"
 
 #include <cuda_runtime_api.h>
+#include <cuda.h>
+#include <cupti.h>
+#include <cupti_driver_cbid.h>
+#include <generated_cuda_meta.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -10,6 +14,7 @@
 #include <cstdlib>
 #include <dlfcn.h>
 #include <mutex>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -24,8 +29,13 @@ struct RegisteredKernel {
 };
 
 struct Registry {
+    struct NativeModule { CUcontext context; CUlibrary library; std::uint64_t serial; };
     std::mutex mutex;
     std::vector<RegisteredKernel> kernels;
+    std::map<CUmodule, NativeModule> modules;
+    std::map<CUlibrary, std::uint64_t> libraries;
+    std::uint64_t next_serial = 1;
+    CUpti_SubscriberHandle subscriber = nullptr;
     std::atomic<bool> incomplete{false};
 };
 
@@ -55,6 +65,136 @@ void checked(cudaError_t result, const char* operation) {
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("native CUDA preload ") + operation + ": " +
                                  cudaGetErrorString(result));
+}
+
+void checked(CUresult result, const char* operation) {
+    if (result == CUDA_SUCCESS) return;
+    const char* message = nullptr;
+    (void)cuGetErrorString(result, &message);
+    throw std::runtime_error(std::string("native CUDA preload ") + operation + ": " +
+                             (message ? message : "unknown driver error"));
+}
+
+void checked(CUptiResult result, const char* operation) {
+    if (result == CUPTI_SUCCESS) return;
+    const char* message = nullptr;
+    (void)cuptiGetResultString(result, &message);
+    throw std::runtime_error(std::string("native CUDA inventory ") + operation + ": " +
+                             (message ? message : "unknown callback error"));
+}
+
+void CUPTIAPI module_event(void* userdata, CUpti_CallbackDomain domain,
+    CUpti_CallbackId id, const void* raw) noexcept {
+    if (domain != CUPTI_CB_DOMAIN_DRIVER_API) return;
+    const auto& call = *static_cast<const CUpti_CallbackData*>(raw);
+    if (call.callbackSite != CUPTI_API_EXIT || !call.functionReturnValue ||
+        *static_cast<const CUresult*>(call.functionReturnValue) != CUDA_SUCCESS) return;
+    auto& state = *static_cast<Registry*>(userdata);
+    try {
+        // Copy only handles and scalar metadata. Callback argument storage
+        // expires on return; CUDA APIs must never be called from this callback.
+        std::lock_guard lock(state.mutex);
+        CUmodule module = nullptr;
+        CUlibrary library = nullptr;
+        switch (id) {
+        case CUPTI_DRIVER_TRACE_CBID_cuModuleLoad:
+            module = *static_cast<const cuModuleLoad_params*>(call.functionParams)->module; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuModuleLoadData:
+            module = *static_cast<const cuModuleLoadData_params*>(call.functionParams)->module; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuModuleLoadDataEx:
+            module = *static_cast<const cuModuleLoadDataEx_params*>(call.functionParams)->module; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuModuleLoadFatBinary:
+            module = *static_cast<const cuModuleLoadFatBinary_params*>(call.functionParams)->module; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuLibraryGetModule: {
+            const auto& params = *static_cast<const cuLibraryGetModule_params*>(call.functionParams);
+            module = *params.pMod; library = params.library;
+            break;
+        }
+        case CUPTI_DRIVER_TRACE_CBID_cuModuleUnload:
+            state.modules.erase(static_cast<const cuModuleUnload_params*>(call.functionParams)->hmod);
+            return;
+        case CUPTI_DRIVER_TRACE_CBID_cuLibraryLoadData:
+            library = *static_cast<const cuLibraryLoadData_params*>(call.functionParams)->library; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuLibraryLoadFromFile:
+            library = *static_cast<const cuLibraryLoadFromFile_params*>(call.functionParams)->library; break;
+        case CUPTI_DRIVER_TRACE_CBID_cuLibraryUnload:
+            library = static_cast<const cuLibraryUnload_params*>(call.functionParams)->library;
+            state.libraries.erase(library);
+            std::erase_if(state.modules, [library](const auto& entry) {
+                return entry.second.library == library;
+            });
+            return;
+        default: return;
+        }
+        if (library && !state.libraries.contains(library))
+            state.libraries.emplace(library, state.next_serial++);
+        if (module) {
+            const auto found = state.modules.find(module);
+            if (found == state.modules.end())
+                state.modules.emplace(module, Registry::NativeModule{call.context, library, state.next_serial++});
+            else if (library) found->second.library = library;
+        }
+    } catch (...) {
+        state.incomplete.store(true, std::memory_order_relaxed);
+    }
+}
+
+void preload_driver_modules(int device) {
+    auto& state = registry();
+    CUcontext context = nullptr;
+    checked(cuCtxGetCurrent(&context), "current context query");
+    if (!context) throw std::runtime_error("native CUDA preload requires a current context");
+    std::unordered_set<std::uint64_t> libraries_seen, modules_seen;
+    std::unordered_set<CUfunction> functions_seen;
+    std::size_t unavailable = 0;
+    auto reported = std::chrono::steady_clock::now();
+    const auto load_module = [&](CUmodule module) {
+        unsigned count = 0;
+        checked(cuModuleGetFunctionCount(&count, module), "module function count");
+        std::vector<CUfunction> functions(count);
+        if (count) checked(cuModuleEnumerateFunctions(functions.data(), count, module), "module function enumeration");
+        for (const auto function : functions) {
+            if (!functions_seen.insert(function).second) continue;
+            const auto result = cuFuncLoad(function);
+            if (result == CUDA_ERROR_NO_BINARY_FOR_GPU) ++unavailable;
+            else checked(result, "driver function load");
+            const auto now = std::chrono::steady_clock::now();
+            if (now - reported >= std::chrono::seconds(5)) {
+                spdlog::info("[native-code] cuda:{} driver-functions={} libraries={} modules={} loading",
+                             device, functions_seen.size(), libraries_seen.size(), modules_seen.size());
+                reported = now;
+            }
+        }
+    };
+    for (;;) {
+        std::vector<CUlibrary> libraries;
+        std::vector<CUmodule> modules;
+        {
+            std::lock_guard lock(state.mutex);
+            if (!state.subscriber || state.incomplete.load(std::memory_order_relaxed))
+                throw std::runtime_error("native CUDA module inventory is unavailable or incomplete");
+            for (const auto& [library, serial] : state.libraries)
+                if (libraries_seen.insert(serial).second) libraries.push_back(library);
+            for (const auto& [module, info] : state.modules)
+                if (info.context == context && modules_seen.insert(info.serial).second) modules.push_back(module);
+        }
+        if (libraries.empty() && modules.empty()) break;
+        // Boot initialization is quiescent here and the native owning handles
+        // remain alive. The registry lock is never held across driver calls.
+        for (const auto library : libraries) {
+            CUmodule module = nullptr;
+            const auto result = cuLibraryGetModule(&module, library);
+            if (result == CUDA_ERROR_NO_BINARY_FOR_GPU) { ++unavailable; continue; }
+            checked(result, "library module loading");
+            load_module(module);
+        }
+        for (const auto module : modules) load_module(module);
+        // Resolving a library can reveal additional modules. Reach a fixed
+        // point before the caller measures and publishes physical capacity.
+    }
+    spdlog::info("[native-code] cuda:{} driver-functions={} libraries={} context-modules={} "
+                 "unavailable-on-card={} prepared before budget seal",
+                 device, functions_seen.size(), libraries_seen.size(), modules_seen.size(), unavailable);
 }
 
 } // namespace
@@ -94,8 +234,23 @@ void CUDARTAPI __cudaUnregisterFatBinary(void** module) {
 
 namespace foxburrow {
 
+void install_native_module_inventory() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        auto& state = registry();
+        checked(cuptiSubscribe(&state.subscriber, module_event, &state), "subscription");
+        for (const auto id : {CUPTI_DRIVER_TRACE_CBID_cuModuleLoad,
+             CUPTI_DRIVER_TRACE_CBID_cuModuleLoadData, CUPTI_DRIVER_TRACE_CBID_cuModuleLoadDataEx,
+             CUPTI_DRIVER_TRACE_CBID_cuModuleLoadFatBinary, CUPTI_DRIVER_TRACE_CBID_cuModuleUnload,
+             CUPTI_DRIVER_TRACE_CBID_cuLibraryLoadData, CUPTI_DRIVER_TRACE_CBID_cuLibraryLoadFromFile,
+             CUPTI_DRIVER_TRACE_CBID_cuLibraryUnload, CUPTI_DRIVER_TRACE_CBID_cuLibraryGetModule})
+            checked(cuptiEnableCallback(1, state.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, id), "callback enable");
+    });
+}
+
 void preload_registered_cuda_kernels(int device) {
     checked(cudaSetDevice(device), "device selection");
+    initialize_planning_blaslt(device);
     auto& state = registry();
     std::unordered_set<const void*> visited;
     std::size_t loaded = 0, unsupported = 0;
@@ -140,6 +295,7 @@ void preload_registered_cuda_kernels(int device) {
     }
     if (!loaded)
         throw std::runtime_error("native CUDA preload found no usable registered functions; registration interception failed");
+    preload_driver_modules(device);
     const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     spdlog::info("[native-code] cuda:{} resident-functions={} unavailable-on-card={} elapsed={:.3f}s; "
                  "physical code storage included in following boot measurement",

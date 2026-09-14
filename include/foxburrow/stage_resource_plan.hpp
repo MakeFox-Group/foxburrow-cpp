@@ -39,6 +39,12 @@ struct StreamingLayoutPlan {
     std::size_t entry_bytes = 0;
 };
 
+struct ResidentLoadLayoutPlan {
+    std::string name;
+    std::uint64_t layout_hash = 0;
+    std::size_t bytes = 0;
+};
+
 // One executable alternative. Fields describe simultaneous peak ownership;
 // neither a cache label nor a byte count grants a sharing credit. The allocator
 // resolves immutable allocation generations when it commits this declaration.
@@ -47,6 +53,9 @@ struct StageResourcePlan {
     // Exact components compatible with this representation. In particular a
     // streamed alternative cannot retain a full resident module by label.
     std::vector<ContentKey> retained_components;
+    // Final storage for one contiguous component load, excluding factors or
+    // auxiliary branches attached after that load has closed its slot.
+    std::vector<ResidentLoadLayoutPlan> resident_load_layouts;
     std::vector<StreamingLayoutPlan> streaming_layouts;
     std::vector<std::shared_ptr<const ConvolutionPlan>> convolution_plans;
     std::vector<std::shared_ptr<const nvfp4::LinearPlan>> nvfp4_plans;

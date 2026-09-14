@@ -779,15 +779,22 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
     dtype_  = dtype;
     if (cfg_.stream_blocks) stream_path_ = path;
 
-    // CONTIGUOUS SLOT for the whole resident DiT. Without it the 900+ per-tensor
-    // .to(device) loads below each take an independent Band::alloc that
-    // reuses+splits freed blocks, scattering ~12 GiB across the middle band as
-    // holes too small for the dit_sample activation -> OOM on the DiT's own card
-    // (fragmentation, run233). One slot makes every load bump within a single
-    // span, so the weights are contiguous and the free remainder is one run the
-    // activation fits in. Streamed blocks have no fixed home -> skipped.
-    const std::size_t _dit_slot_bytes =
-        cfg_.stream_blocks ? 0 : f.sum_bytes_with_prefix("");
+    // The metadata load has already resolved every packed representation and
+    // final dtype. Its exact padded layout keeps this load contiguous without
+    // stranding the tail of a raw-file-sized slot when the final tensor spills.
+    // Auxiliary branches and LoRA factors are installed after this slot closes.
+    std::size_t _dit_slot_bytes = 0;
+    if (device.is_cuda() && !cfg_.stream_blocks) {
+        const auto plan = StageResourcePlanScope::current();
+        if (!plan) throw std::logic_error("H3 resident load requires its resource plan");
+        const auto layout = std::find_if(plan->resident_load_layouts.begin(),
+            plan->resident_load_layouts.end(), [](const auto& item) {
+                return item.name == "h3-dit-base";
+            });
+        if (layout == plan->resident_load_layouts.end() || !layout->bytes)
+            throw std::logic_error("H3 resident load requires its final base layout");
+        _dit_slot_bytes = layout->bytes;
+    }
     WeightFillGuard _dit_fill = begin_weight_fill(
         device, weight_fill_key(fb::WeightTenantScope::current()),
         _dit_slot_bytes);

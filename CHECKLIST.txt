@@ -2,7 +2,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 
 [ ] means unfinished or not yet proven. Mark [x] only when the stated work is complete, with supporting evidence recorded in docs/VRAM_REDESIGN.md.
 
-Current status: build 16b returned validated outputs for six SDXL jobs, the upscaler and background removal. The diagnostic run recorded 8 successful outputs, 6 errors, 263 not run and 1 interrupted; two CUDA-unknown tripwires prevent acceptance. LTX has an identified untraced Meta storage-resize allocation; H3 and Anima have reduction/layout fixes ready. Sustained model switching exhausted physical memory through native CUDA module loading, followed by cuDNN failures; this accounting gap is being resolved. Service stopped cleanly with Restart=no. Full generation and production acceptance remain open.
+Current status: build 17 returned a validated LTX video, five SDXL images, an upscale and background removal; concurrent tagger acceptance passed all 12 jobs. The canonical diagnostic run still failed: 8 outputs, 6 errors, 263 not run, 1 interrupted and 1 CUDA-unknown tripwire. Native runtime preload accounts for about 710 MiB per card, but additional private native-library growth still exhausted physical memory. Expanded native preload, exact H3 resident-slot layout, and one stage-owned LTX projection ring are ready for the next combined build. Anima denoising passed; its VAE was stopped by physical exhaustion. Service stopped cleanly with Restart=no. Production acceptance remains open.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
 

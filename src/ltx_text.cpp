@@ -34,7 +34,8 @@ namespace {
 // Gemma's 10.9 GiB does not fit on 16 GiB, so they stay host-resident and are
 // streamed in for their single matmul. At ~5 GB/s that is ~0.3 s, against 2.2
 // GiB of VRAM that the DiT needs far more than we do.
-torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input) {
+torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input,
+                              BlockPrefetcher* projections) {
     const auto* metadata = MetaOperatorPlanningScope::current();
     const auto selected = StageResourcePlanScope::current();
     const StageResourcePlan* plan = metadata ? &metadata->plan() : selected.get();
@@ -64,7 +65,8 @@ torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input) {
     TORCH_CHECK(weight.device().is_cpu() && bias.device().is_cpu() && weight.is_contiguous() && bias.is_contiguous(),
                 "LTX projection streaming requires final contiguous CPU rows");
     struct Slice { torch::Tensor weight, bias; std::int64_t offset = 0, rows = 0; };
-    BlockPrefetcher prefetch(input.device(), input.scalar_type());
+    TORCH_CHECK(projections, "LTX streamed projections require their stage-owned ring");
+    auto& prefetch = *projections;
     prefetch.configure_lookahead(0, plan->prefetch_depth);
     std::deque<std::shared_ptr<Slice>> pending;
     const auto count = (weight.size(0) + rows - 1) / rows;
@@ -240,7 +242,7 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
                  in_f, out_f, cfg.layers + 1, cfg.hidden);
 }
 
-torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden,
+torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden, BlockPrefetcher* projections,
                                           const torch::Tensor& mask) {
     TORCH_CHECK(hidden.dim() == 4, "ltx-text: expected [B,states,T,H]");
     const int64_t source_dim = hidden.size(3);
@@ -266,7 +268,7 @@ torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden,
     // sqrt(out_features / source_dim) — source_dim is ONE state's width.
     const double scale = std::sqrt(static_cast<double>(kContextDim) /
                                    static_cast<double>(source_dim));
-    return linear_streamed(video_aggregate_embed, (x * scale).to(dt));
+    return linear_streamed(video_aggregate_embed, (x * scale).to(dt), projections);
 }
 
 // Takes the hidden stack EXPLICITLY rather than reading it back off the module.
@@ -284,7 +286,7 @@ torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden,
 // Passing it as an argument makes the handoff a data dependency the compiler
 // enforces, which no amount of commenting could.
 torch::Tensor LtxTextEncoderImpl::encode_audio(const torch::Tensor& hidden,
-                                               c10::ScalarType dtype) {
+                                               c10::ScalarType dtype, BlockPrefetcher* projections) {
     torch::NoGradGuard ng;
     TORCH_CHECK(audio_aggregate_embed, "ltx-text: no audio_aggregate_embed loaded");
     TORCH_CHECK(hidden.defined(), "ltx-text: encode_audio needs encode()'s hidden stack");
@@ -292,12 +294,12 @@ torch::Tensor LtxTextEncoderImpl::encode_audio(const torch::Tensor& hidden,
     auto r = torch::rsqrt(reduce_tensor(x.pow(2).contiguous(), 2, Fp32Reduction::Mean, true) + 1e-6);
     x = (x * r).flatten(2);
     const double sc = std::sqrt(2048.0 / static_cast<double>(hidden.size(3)));
-    return linear_streamed(audio_aggregate_embed, (x * sc).to(dtype));
+    return linear_streamed(audio_aggregate_embed, (x * sc).to(dtype), projections);
 }
 
 std::pair<torch::Tensor, torch::Tensor>
 LtxTextEncoderImpl::encode(const PreparedLtxPrompt& prompt, torch::Device device,
-                           c10::ScalarType dtype) {
+                           c10::ScalarType dtype, BlockPrefetcher* projections) {
     torch::NoGradGuard ng;
     if (!gemma) throw std::runtime_error("ltx-text: encode() before load()");
     const int64_t T = prompt.embedding.size(1);
@@ -312,7 +314,7 @@ LtxTextEncoderImpl::encode(const PreparedLtxPrompt& prompt, torch::Device device
     // stashed in a member for encode_audio() to pick up; see there for why that
     // was unsafe on a shared per-card module. `.second` is empty when the caller
     // does not need it — the audio branch is the only consumer.
-    return {project(hidden), hidden};
+    return {project(hidden, projections), hidden};
 }
 
 

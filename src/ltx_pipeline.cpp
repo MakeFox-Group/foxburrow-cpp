@@ -1,4 +1,5 @@
 #include "foxburrow/ltx_host_weights.hpp"
+#include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/fp8_quant.hpp"
 #include <climits>
 #include "foxburrow/residency.hpp"
@@ -713,18 +714,19 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req,
     const auto pin = Gpus::instance().card(device_.index()).pin(ltx_active({text_token_}));
     const SharedModuleGuard guard(text_mu_, device_, SharedModuleGuard::Mode::Shared);
     record_module_stream(*encoder, device_);
+    BlockPrefetcher projections(device_, dtype_);
     torch::Tensor video, audio;
     {
-        auto [context, hidden] = encoder->encode(prepared.positive, device_, dtype_);
+        auto [context, hidden] = encoder->encode(prepared.positive, device_, dtype_, &projections);
         video = std::move(context);
-        audio = encoder->encode_audio(hidden, dtype_);
+        audio = encoder->encode_audio(hidden, dtype_, &projections);
     }
     if (prepared.negative) {
         torch::Tensor negative_video, negative_audio;
         {
-            auto [context, hidden] = encoder->encode(*prepared.negative, device_, dtype_);
+            auto [context, hidden] = encoder->encode(*prepared.negative, device_, dtype_, &projections);
             negative_video = std::move(context);
-            negative_audio = encoder->encode_audio(hidden, dtype_);
+            negative_audio = encoder->encode_audio(hidden, dtype_, &projections);
         }
         const auto tokens = std::max(video.size(1), negative_video.size(1));
         const auto pad = [tokens](const torch::Tensor& tensor) {

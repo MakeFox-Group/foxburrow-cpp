@@ -226,6 +226,7 @@ int main(int argc, char** argv) {
             }
         }
     }
+    foxburrow::install_native_module_inventory();
     c10::cuda::CUDACachingAllocator::setAllocatorSettings(
         "max_split_size_mb:512,expandable_segments:False");
 

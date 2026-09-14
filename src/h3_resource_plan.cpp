@@ -114,6 +114,7 @@ std::vector<StageResourcePlan> modes(StageResourcePlan resident, const Stage& st
         streamed.streamed = true; streamed.prefetch_depth = depth;
         streamed.representation += ":stream:" + std::to_string(depth);
         streamed.resident_weights_bytes -= streamed_bytes;
+        streamed.resident_load_layouts.clear();
         streamed.streaming_layouts = {{component == ModelSubkind::H3Text ? "qwen3-layer" : "h3-block",
                                         maximum.hash, maximum.bytes}};
         streamed.streaming_ring_bytes = checked_resource_mul(maximum.bytes, static_cast<std::size_t>(depth + 1));
@@ -226,6 +227,11 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             MinimaxH3DiT model{nullptr};
             { ShapeModuleConstructionScope shape; model = MinimaxH3DiT(config); }
             model->load(weights, source.path(), meta, dtype);
+            Storage base_storage;
+            base_storage.module(*model);
+            const auto base_layout = tensor_layout(base_storage.tensors);
+            plan.resident_load_layouts.push_back({"h3-dit-base", base_layout.hash,
+                                                   base_layout.bytes});
             if (runtime_tuning().h3_vdn)
                 load_h3_vdn(*model, prepared->bundle.h3_vdn_branch, prepared->bundle.h3_vdn_adapter, meta, dtype);
             torch::Tensor grid;

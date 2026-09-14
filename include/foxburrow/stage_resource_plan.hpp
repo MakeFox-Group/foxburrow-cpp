@@ -1,0 +1,124 @@
+#pragma once
+
+#include "foxburrow/content_key.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace foxburrow {
+
+class Gpu;
+class ConvolutionPlan;
+
+inline std::size_t checked_resource_add(std::size_t a, std::size_t b) {
+    if (b > std::numeric_limits<std::size_t>::max() - a)
+        throw std::overflow_error("stage resource byte addition overflow");
+    return a + b;
+}
+
+inline std::size_t checked_resource_mul(std::size_t a, std::size_t b) {
+    if (a && b > std::numeric_limits<std::size_t>::max() / a)
+        throw std::overflow_error("stage resource byte multiplication overflow");
+    return a * b;
+}
+
+// One executable alternative. Fields describe simultaneous peak ownership;
+// neither a cache label nor a byte count grants a sharing credit. The allocator
+// resolves immutable allocation generations when it commits this declaration.
+struct StageResourcePlan {
+    std::string representation;
+    // Exact components compatible with this representation. In particular a
+    // streamed alternative cannot retain a full resident module by label.
+    std::vector<ContentKey> retained_components;
+    std::vector<std::shared_ptr<const ConvolutionPlan>> convolution_plans;
+    std::size_t resident_weights_bytes = 0;
+    std::size_t streaming_ring_bytes = 0;
+    std::size_t graph_storage_bytes = 0;
+    std::size_t retained_input_bytes = 0;
+    std::size_t input_copy_bytes = 0;
+    std::size_t output_bytes = 0;
+    std::size_t activation_bytes = 0;
+    std::size_t library_workspace_bytes = 0;
+    std::size_t transient_load_bytes = 0;
+    std::size_t external_bytes = 0;
+
+    bool streamed = false;
+    int tile_width = 0;
+    int tile_height = 0;
+    int tile_frames = 0;
+    int tile_batch = 1;
+    int prefetch_depth = 0;
+    std::uint64_t forward_count = 1;
+    std::size_t initial_h2d_bytes = 0;
+    std::size_t h2d_bytes_per_forward = 0;
+    double compute_ms = 0.0;
+
+    // False until every allocation family has an explicit source/layout or a
+    // measured library-workspace bound. An incomplete declaration cannot be
+    // represented as production evidence by a successful small workload.
+    bool complete = false;
+
+    [[nodiscard]] bool tiled() const noexcept {
+        return tile_width > 0 || tile_height > 0 || tile_frames > 0;
+    }
+    [[nodiscard]] std::size_t durable_bytes() const {
+        return checked_resource_add(checked_resource_add(resident_weights_bytes,
+            streaming_ring_bytes), graph_storage_bytes);
+    }
+    [[nodiscard]] std::size_t workspace_bytes() const {
+        std::size_t n = input_copy_bytes;
+        for (const auto value : {output_bytes, activation_bytes,
+                                 library_workspace_bytes, transient_load_bytes})
+            n = checked_resource_add(n, value);
+        return n;
+    }
+    [[nodiscard]] std::size_t total_bytes() const {
+        return checked_resource_add(checked_resource_add(durable_bytes(), workspace_bytes()),
+            checked_resource_add(retained_input_bytes, external_bytes));
+    }
+    [[nodiscard]] std::size_t h2d_bytes() const {
+        if (forward_count > std::numeric_limits<std::size_t>::max())
+            throw std::overflow_error("stage resource forward count overflow");
+        return checked_resource_add(initial_h2d_bytes,
+            checked_resource_mul(h2d_bytes_per_forward,
+                                 static_cast<std::size_t>(forward_count)));
+    }
+};
+
+struct StagePlanSelection {
+    StageResourcePlan plan;
+    double total_cost_ms = 0.0;
+    std::size_t eviction_bytes = 0;
+};
+
+// The score is advisory. A successful allocator commitment is the sole
+// authority to execute; a changed physical state requires a new selection.
+StagePlanSelection select_stage_resource_plan(const Gpu& card,
+    const std::vector<StageResourcePlan>& alternatives,
+    std::size_t exact_resident_weight_bytes = 0,
+    const std::unordered_set<std::uint64_t>& protected_tokens = {});
+
+double stage_transfer_cost_ms(const Gpu& card, std::size_t bytes);
+double stage_eviction_cost_ms(const Gpu& card, std::size_t bytes,
+    const std::unordered_set<std::uint64_t>& protected_tokens = {});
+
+// The executor installs the already committed plan on its own thread. Loaders
+// and tilers consume it instead of choosing a second mode during allocation.
+class StageResourcePlanScope {
+public:
+    explicit StageResourcePlanScope(std::shared_ptr<const StageResourcePlan> plan);
+    ~StageResourcePlanScope();
+    StageResourcePlanScope(const StageResourcePlanScope&) = delete;
+    StageResourcePlanScope& operator=(const StageResourcePlanScope&) = delete;
+    static std::shared_ptr<const StageResourcePlan> current();
+private:
+    std::shared_ptr<const StageResourcePlan> previous_;
+};
+
+}  // namespace foxburrow

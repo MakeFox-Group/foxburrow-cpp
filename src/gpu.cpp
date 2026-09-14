@@ -834,7 +834,7 @@ void require_stage_capacity(Gpu& card, std::size_t bytes) {
     const auto* context = current_stage_ctx();
     if (!context || context->stage.empty())
         throw std::logic_error("GPU execution has no stage claim");
-    if (!card.resize_stage_claim(context->stage, bytes))
+    if (!card.validate_stage_capacity(context->stage, bytes))
         throw std::runtime_error("stage resource plan exceeded its committed capacity: " + context->stage);
 }
 
@@ -1029,14 +1029,20 @@ bool Gpu::model_pinned(TenantId t) const {
 bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::string& reason) {
     if (power_status() != Power::Online) { reason = "card offline"; return false; }
     if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
+    auto alternatives = stage.resource_plans(*this);
+    alternatives.erase(std::remove_if(alternatives.begin(), alternatives.end(),
+        [](const auto& plan) { return !plan.complete; }), alternatives.end());
+    if (alternatives.empty()) { reason = "stage resource preparation is incomplete"; return false; }
+    const auto selection = select_stage_resource_plan(*this, alternatives);
     StageClaim claim;
     claim.stage = stage.id();
     claim.execution = std::make_shared<const std::string>(claim.stage);
     claim.job = stage.job_id();
     claim.family = family;
     claim.model = stage.model_ref().label;
-    claim.bytes = stage.expected_vram_cost(*this);
-    const auto keys = stage.keep_set(*this);
+    claim.budget = {{selection.plan.durable_bytes(), selection.plan.workspace_bytes(),
+                     selection.plan.external_bytes}};
+    const auto& keys = selection.plan.retained_components;
     // Sharing credit owns the resident copy from dispatch until CUDA
     // completion. An eviction between a snapshot and execution cannot turn
     // shared bytes into an unbudgeted reload on several lanes.
@@ -1082,14 +1088,17 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::st
         return false;
     }
     const auto execution = claim.execution;
-    const auto bytes = claim.bytes;
+    const auto budget = claim.budget;
     const auto shared = claim.shared;
     stage_claims_.emplace(stage.id(), std::move(claim));
     // Provisional metadata closes duplicate dispatch and parallelism races.
     // Physical admission may evict idle residents and must not hold this lock.
     lk.unlock();
     try {
-        if (arena()->claim_execution(execution, bytes, shared)) return true;
+        if (arena()->claim_execution(execution, budget, shared)) {
+            stage.commit_resource_plan(cuda_index(), selection.plan);
+            return true;
+        }
     } catch (...) {
         release_stage_claim(stage.id());
         throw;
@@ -1099,14 +1108,10 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::st
     return false;
 }
 
-bool Gpu::resize_stage_claim(const std::string& stage, std::size_t bytes) {
-    std::lock_guard lk(stage_claim_mu_);
-    auto it = stage_claims_.find(stage);
-    if (it == stage_claims_.end()) return false;
-    if (bytes <= it->second.bytes) return true;
-    if (!arena() || !arena()->resize_execution(stage, bytes)) return false;
-    it->second.bytes = bytes;
-    return true;
+bool Gpu::validate_stage_capacity(const std::string& stage, std::size_t bytes) const {
+    std::lock_guard lock(stage_claim_mu_);
+    const auto found = stage_claims_.find(stage);
+    return found != stage_claims_.end() && bytes <= found->second.budget.total();
 }
 
 std::shared_ptr<const std::string> Gpu::stage_execution_owner(const std::string& stage) const {

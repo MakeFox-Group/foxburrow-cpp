@@ -255,6 +255,8 @@ void GpuRunner::loop() {
             Lane& lane;
             const Work& stage;
             bool success = false;
+            bool retry = false;
+            std::string retry_error{};
             ~ClaimCompletion() noexcept {
                 try {
                     const auto* arena = lane.card().arena();
@@ -262,15 +264,26 @@ void GpuRunner::loop() {
                         throw std::runtime_error("stage completion already failed");
                     lane.stream().synchronize();
                     lane.card().release_stage_claim(stage->id());
+                    stage->clear_resource_plan();
                 } catch (...) {
                     if (auto* arena = lane.card().arena()) arena->mark_completion_failed();
                     foxburrow::poison_device(lane.card().cuda_index());
                     try { lane.card().go_offline("stage claim completion failed", false); } catch (...) {}
                     success = false;
+                    retry = false;
                     try { WorkQueue::instance().on_stage_failed(stage->id(),
                         "GPU completion failed; resource ownership retained"); } catch (...) {}
                 }
                 lane.set_ready();
+                if (retry) {
+                    try {
+                        if (!WorkQueue::instance().requeue_stage(stage->id()))
+                            WorkQueue::instance().on_stage_failed(stage->id(), retry_error);
+                    } catch (...) {
+                        try { WorkQueue::instance().on_stage_failed(stage->id(),
+                            "stage requeue publication failed after completion"); } catch (...) {}
+                    }
+                }
                 if (success) {
                     try {
                         const auto owner = WorkQueue::instance().get_job_for_stage(stage->id());
@@ -278,13 +291,16 @@ void GpuRunner::loop() {
                         if (owner && owner->state() == JobState::Done)
                             lane.note_job_completed();
                     } catch (const std::exception& error) {
-                        spdlog::error("[gpu-{}] stage completion publication failed: {}",
-                                      lane.index(), error.what());
+                        try { spdlog::error("[gpu-{}] stage completion publication failed: {}",
+                                           lane.index(), error.what()); } catch (...) {}
+                    } catch (...) {
                     }
                 }
             }
         } claim_completion{lane_, w};
         fb::ExecutionScope execution_scope(lane_.card().stage_execution_owner(w->id()));
+        StageResourcePlanScope resource_plan_scope(
+            w->committed_resource_plan(lane_.card().cuda_index()));
         lane_.set_busy();
         foxburrow::StageCtx stage_ctx_storage;   // R2: outlives the block below
         // Record the checkpoint this unit of work is on so the status frame can
@@ -1422,16 +1438,15 @@ void GpuRunner::loop() {
                     // bot re-routes the whole job with fresh inputs.
                     if (auto* sp = &w;
                         sp && !cls_dead && !cls_fault) {
-                        // Every stage caches its consumed inputs (take_or_cached), so a
-                        // re-queue to ANOTHER card is always safe — the cache migrates
-                        // via a host round-trip (pageable; no P2P on the fleet, and
-                        // take_or_cached's migration path is not the pinned ring). Remember the
-                        // card that starved us so the retry does not come straight back
-                        // here: this card is the warmest one for the stage (it just
-                        // loaded the model), so the placer would re-pick it, OOM again,
-                        // and burn the whole budget on one card in seconds.
+                        // Publish Ready only after the old executor's resource
+                        // guards and stream have retired. Otherwise another lane
+                        // can enter this same Stage while its old attempt unwinds.
                         (*sp)->note_oom_device(lane_.card().cuda_index());
-                        requeued = WorkQueue::instance().requeue_stage((*sp)->id());
+                        requeued = (*sp)->requeue_count() < Stage::kMaxRequeues;
+                        if (requeued) {
+                            claim_completion.retry_error = fail_msg;
+                            claim_completion.retry = true;
+                        }
                         if (!requeued)
                             spdlog::error("[gpu-{}] OOM: stage {} exhausted its re-queue budget "
                                           "({} attempts) — reassigning the job (capacity)",

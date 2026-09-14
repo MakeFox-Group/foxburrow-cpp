@@ -520,14 +520,13 @@ ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes,
                                                    const ContentKey* incoming) {
     if (bytes == 0) return {};
     std::unique_lock lk(mu_);
-    // Make room for the promise the same way an insert would. A forever pool
-    // never evicts, so there is nothing to make room WITH — the reservation
-    // is still recorded so a future host-pool admission term can see the
-    // in-flight bytes (would_overflow exists for that but has NO callers
-    // today — deep-audit HP-2). THIS is where a warm read's victims fall,
-    // not the insert below (by then the room is made), so the incoming key
-    // travels with it or the evict callback never learns the displacer.
+    // Eviction makes one bounded pass over eligible owners. Checking and
+    // publishing the promise share this lock; another producer cannot spend
+    // capacity between the decision and the physical allocation it funds.
     if (!forever_) evict_to_fit_(bytes, lk, incoming);
+    if (!fits_locked_(bytes))
+        throw HostCapacityUnavailable(*this, id_, bytes,
+            checked_host_sum(resident_bytes_locked_(), pending_), max_bytes_);
     pending_ = checked_host_sum(pending_, bytes);
     return HostReservation{ledger_, bytes};
 }
@@ -668,6 +667,10 @@ std::shared_ptr<ModelBase> ModelPool::get_or_produce_owned_(
         if (forever_ && !fits_locked_(bytes, credit))
             throw std::runtime_error("model pool '" + id_ + "' is forever=true and full: " + key.describe());
         evict_to_fit_(bytes, lk, &key, credit, made.get());
+        const auto remaining = additional_bytes_locked_(*made);
+        if (!fits_locked_(remaining, credit))
+            throw HostCapacityUnavailable(*this, id_, remaining,
+                checked_host_sum(resident_bytes_locked_(), pending_), max_bytes_);
         lru_.push_front(key);
         try {
             const auto [entry, inserted] = map_.emplace(key, Entry{made, lru_.begin()});

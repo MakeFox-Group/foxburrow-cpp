@@ -26,7 +26,7 @@ std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path&
     key.hash = payload_hash_of(identity.sha256 + ":lora");
 
     auto& pool = ModelCache::system().pool_for(key.type());
-    auto produce = [&]() -> std::shared_ptr<ModelBase> {
+    auto produce = [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
         // THE ONLY READ. Gated like every other cold file read; the file is a
         // local here and dies before this lambda returns -- the master owns
         // its bytes (capture_file_to_host clones every tensor).
@@ -35,9 +35,16 @@ std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path&
         // with its measured duration — the info line below was the only trace of this work, and
         // during a bake it billed into whatever stage resolved the stack. No-op off-stage.
         ComponentLoadScope load_scope(StageKind::LOAD_LORA, name);
-        auto gate = model_loader_gate().acquire();
         identity.require_current();
-        auto f = SafetensorsFile::open(path, identity.version);
+        std::optional<ModelLoaderGate::Token> gate;
+        auto f = SafetensorsFile::open_selected(path, {""}, identity.version,
+            [&](const SafetensorsFile&, std::size_t bytes) {
+                preparation.reserve(bytes);
+                auto storage = preparation.storage(bytes);
+                gate.emplace(model_loader_gate().acquire());
+                return storage;
+            });
+        gate.reset();
         Weights bag = capture_file_to_host(*f, "", "lora:" + name, torch::kBFloat16);
         // A later cached-only scheduler lookup must never start this RAM walk.
         (void)bag.content_payload();
@@ -47,7 +54,7 @@ std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path&
                      name, bag.bytes() / (1024.0 * 1024.0), ms, key.type().name());
         return std::make_shared<LoraMasterModel>(key, name, std::move(bag));
     };
-    auto base = cached_only ? pool.get(key) : pool.get_or_produce(key, produce);
+    auto base = cached_only ? pool.get(key) : pool.get_or_prepare(key, produce);
     if (!base) return nullptr;
     auto m = std::dynamic_pointer_cast<LoraMasterModel>(base);
     if (!m) throw std::runtime_error("lora_master: key collision on " + key.describe());

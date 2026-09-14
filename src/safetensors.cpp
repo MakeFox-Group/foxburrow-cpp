@@ -6,6 +6,9 @@
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/weights.hpp"   // checked host storage ownership
 #include "foxburrow/numa.hpp"
+#include "foxburrow/model_source.hpp"
+#include "foxburrow/model_cache.hpp"
+#include "foxburrow/model_loader_gate.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -19,7 +22,9 @@
 #include <atomic>
 #include <algorithm>
 #include <exception>
+#include <future>
 #include <vector>
+#include <unordered_set>
 #include <thread>
 #include <mutex>
 #include <cerrno>
@@ -41,11 +46,198 @@ namespace foxburrow {
 
 namespace {
 
+class PreparedFileModel final : public Model<SafetensorsFile> {
+public:
+    PreparedFileModel(ContentKey key, std::shared_ptr<SafetensorsFile> file)
+        : Model<SafetensorsFile>(std::move(key)), file_(std::move(file)) {}
+    std::size_t host_bytes() const noexcept override { return file_->host_bytes(); }
+    void for_each_host_alloc(const HostAllocationVisitor& visit) const override {
+        file_->for_each_host_alloc(visit);
+    }
+    const std::shared_ptr<SafetensorsFile>& file() const noexcept { return file_; }
+private:
+    DeviceCopy materialise(Gpu&) override {
+        throw std::logic_error("prepared file storage is not a device component");
+    }
+    std::shared_ptr<SafetensorsFile> file_;
+};
+
+std::mutex prepared_sources_mu;
+std::unordered_map<std::string, std::weak_ptr<SafetensorsFile>> prepared_sources;
+std::unordered_map<std::string, std::shared_future<std::shared_ptr<SafetensorsFile>>> preparing_sources;
+
+std::shared_ptr<SafetensorsFile> shared_source_file(const std::string& content,
+    const std::function<std::shared_ptr<SafetensorsFile>()>& produce) {
+    std::shared_ptr<std::promise<std::shared_ptr<SafetensorsFile>>> producer;
+    std::shared_future<std::shared_ptr<SafetensorsFile>> future;
+    {
+        std::lock_guard lock(prepared_sources_mu);
+        if (const auto known = prepared_sources.find(content); known != prepared_sources.end())
+            if (auto file = known->second.lock()) return file;
+        if (const auto pending = preparing_sources.find(content); pending != preparing_sources.end()) {
+            future = pending->second;
+        } else {
+            producer = std::make_shared<std::promise<std::shared_ptr<SafetensorsFile>>>();
+            future = producer->get_future().share();
+            prepared_sources.try_emplace(content);
+            preparing_sources.emplace(content, future);
+        }
+    }
+    if (!producer) return future.get();
+    try {
+        auto file = produce();
+        {
+            std::lock_guard lock(prepared_sources_mu);
+            prepared_sources.at(content) = file;
+        }
+        producer->set_value(file);
+        {
+            std::lock_guard lock(prepared_sources_mu);
+            preparing_sources.erase(content);
+            std::erase_if(prepared_sources, [](const auto& item) {
+                return item.second.expired() && !preparing_sources.contains(item.first);
+            });
+        }
+        return file;
+    } catch (...) {
+        producer->set_exception(std::current_exception());
+        std::lock_guard lock(prepared_sources_mu);
+        preparing_sources.erase(content);
+        throw;
+    }
+}
+
+
 [[noreturn]] void throw_errno(const std::string& msg) {
     throw std::system_error(errno, std::generic_category(), msg);
 }
 
 }  // namespace
+
+std::shared_ptr<ModelBase> ModelSource::prepare(ModelFamily family) const {
+    if (!captured_version_)
+        throw std::runtime_error("model source unavailable at preparation: " + path_.string());
+    const std::string content = content_tag();
+    ContentKey key;
+    key.ref = ModelRef{family, ModelSubkind::Unknown, path_.filename().string()};
+    key.hash = payload_hash_of(content + ":host-source-v1");
+    auto& pool = ModelCache::system().pool_for(key.type());
+    auto owner = pool.get_or_prepare(key, [&](ModelPool::Preparation& preparation) {
+        bool produced = false;
+        auto file = shared_source_file(content, [&] {
+            produced = true;
+            std::optional<ModelLoaderGate::Token> disk;
+            auto source = SafetensorsFile::open_selected(path_, {""}, captured_version_,
+                [&](const SafetensorsFile&, std::size_t bytes) {
+                    preparation.reserve(bytes);
+                    auto storage = preparation.storage(bytes);
+                    disk.emplace(model_loader_gate().acquire());
+                    return storage;
+                });
+            disk.reset();
+            source->set_storage_allocator(pool.storage_allocator(key));
+            return source;
+        });
+        // Cross-pool consumers share the same physical source and its original
+        // funding ledger; their cache row neither duplicates nor refunds it.
+        if (!produced) preparation.reserve(0);
+        return std::make_shared<PreparedFileModel>(key, std::move(file));
+    });
+    auto typed = std::dynamic_pointer_cast<PreparedFileModel>(owner);
+    if (!typed) throw std::logic_error("prepared source content belongs to another model type");
+    {
+        std::lock_guard lock(cell_->mu);
+        cell_->resident = typed->file();
+    }
+    return owner;
+}
+
+std::size_t SafetensorsFile::host_bytes() const noexcept {
+    std::lock_guard lock(ready_mu_);
+    std::size_t bytes = resident_owner_ ? resident_owner_->capacity() : 0;
+    for (const auto& storage : ready_storage_) bytes += storage->capacity();
+    return bytes;
+}
+
+void SafetensorsFile::for_each_host_alloc(const HostAllocationVisitor& visit) const {
+    std::lock_guard lock(ready_mu_);
+    if (resident_owner_)
+        visit(resident_owner_.get(), resident_owner_->capacity(), resident_owner_->accounting_owner());
+    for (const auto& storage : ready_storage_)
+        visit(storage.get(), storage->capacity(), storage->accounting_owner());
+}
+
+void SafetensorsFile::set_storage_allocator(StorageAllocator allocator) {
+    std::lock_guard lock(ready_mu_);
+    storage_allocator_ = std::move(allocator);
+}
+
+SafetensorsFile::StorageAllocator SafetensorsFile::storage_allocator() const {
+    std::lock_guard lock(ready_mu_);
+    return storage_allocator_;
+}
+
+void SafetensorsFile::prepare_tensors(
+    const std::vector<std::pair<std::string, c10::ScalarType>>& tensors) {
+    std::lock_guard conversion_lock(conversion_mu_);
+    struct Pending { std::string source, key; c10::ScalarType dtype; std::size_t bytes; };
+    std::vector<Pending> pending;
+    StorageAllocator allocator;
+    std::size_t total = 0;
+    {
+        std::lock_guard lock(ready_mu_);
+        allocator = storage_allocator_;
+        std::unordered_set<std::string> selected;
+        for (const auto& [source, dtype] : tensors) {
+            const auto key = source + "@" + std::to_string(static_cast<int>(dtype));
+            if (ready_.contains(key) || !selected.insert(key).second) continue;
+            const auto entry = index_.find(source);
+            if (entry == index_.end()) throw std::out_of_range("prepared tensor is missing: " + source);
+            if (safetensors_dtype_to_torch(entry->second.dtype) == dtype) continue;
+            std::size_t elements = 1;
+            for (const auto dimension : entry->second.shape) {
+                if (dimension < 0 || (dimension != 0 && elements > SIZE_MAX / static_cast<std::size_t>(dimension)))
+                    throw std::overflow_error("prepared host tensor dimensions overflow");
+                elements *= static_cast<std::size_t>(dimension);
+            }
+            const auto element_bytes = static_cast<std::size_t>(c10::elementSize(dtype));
+            if (elements > SIZE_MAX / element_bytes) throw std::overflow_error("prepared host tensor size overflow");
+            const auto bytes = HostWeightSlab::aligned_bytes(elements * element_bytes);
+            if (total > SIZE_MAX - bytes) throw std::overflow_error("prepared host layout overflow");
+            total += bytes;
+            pending.push_back({source, key, dtype, bytes});
+        }
+    }
+    if (pending.empty()) return;
+    std::shared_ptr<HostWeightSlab> storage;
+    if (total) {
+        if (!allocator) throw std::logic_error("host preparation has no conversion funding: " + source_path_.string());
+        storage = HostWeightSlab::make(total, allocator(total));
+        if (!storage) throw std::runtime_error("prepared host layout allocation failed: " + source_path_.string());
+    }
+    std::vector<std::pair<std::string, torch::Tensor>> converted;
+    converted.reserve(pending.size());
+    for (const auto& entry : pending) {
+        const auto source = materialize(entry.source);
+        auto destination = entry.bytes
+            ? torch::from_blob(storage->take(entry.bytes), source.sizes(), [storage](void*) {},
+                               source.options().dtype(entry.dtype))
+            : torch::empty(source.sizes(), source.options().dtype(entry.dtype));
+        destination.copy_(source);
+        converted.emplace_back(entry.key, std::move(destination));
+    }
+    std::lock_guard lock(ready_mu_);
+    if (storage) ready_storage_.push_back(std::move(storage));
+    for (auto& [key, tensor] : converted) ready_.emplace(std::move(key), std::move(tensor));
+}
+
+std::shared_ptr<HostWeightSlab> SafetensorsFile::storage_for(const void* pointer) const {
+    std::lock_guard lock(ready_mu_);
+    if (resident_owner_ && resident_owner_->contains(pointer)) return resident_owner_;
+    for (const auto& storage : ready_storage_)
+        if (storage->contains(pointer)) return storage;
+    return {};
+}
 
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path,
                                                     std::optional<FileVersion> expected_version) {
@@ -566,41 +758,45 @@ const torch::Tensor& SafetensorsFile::materialize_ready(std::string_view key,
         if (cit != ready_.end()) return cit->second;
     }
 
-    // Build the ready (post-math) tensor WITHOUT retaining `self`: the result
-    // lives inside `ready_` (a member of this file), so it must not hold a
-    // shared_ptr back to the file or the file could never be destroyed. The
-    // backing bytes (resident/pinned buffer) outlive every ready_ entry, so a
-    // no-op-deleter view is safe as the conversion source; .to()/.clone() then
-    // produce a self-owned tensor that no longer references those bytes.
-    auto src_opts = torch::TensorOptions()
-        .dtype(safetensors_dtype_to_torch(e.dtype))
-        .device(torch::kCPU);
-    torch::Tensor raw = torch::from_blob(
-        const_cast<std::byte*>(e.data), c10::IntArrayRef(e.shape),
-        /*deleter=*/[](void*) {}, src_opts);
-    torch::Tensor ready = (raw.scalar_type() == dtype)
-        ? raw.clone()
-        : raw.to(dtype).contiguous();
-
-    // Let the kernel keep the raw file bytes in the page cache. We used to
-    // POSIX_FADV_DONTNEED them here to avoid double-caching (the parsed
-    // tensors live in `ready_`, so the raw bytes "shouldn't" be needed
-    // again). In practice the double-cache assumption broke whenever the
-    // FileCache LRU evicted this SafetensorsFile — `ready_` died with it,
-    // the next request rebuilt a fresh SafetensorsFile, and every one of
-    // the model's ~1680 tensors faulted into an UNCACHED page from disk.
-    // Concurrent loads on multiple GPUs then serialised on that disk IO and
-    // a 2-second H2D blew up into 70-90 seconds (observed in the prod
-    // /tmp/slow.log: `loaded UNet (...) in 83203 ms` with 4 other GPUs
-    // contending for the same disk). Host RAM (300+ GB on the prod box)
-    // dwarfs the ~5 GB-per-model double-cache; the kernel's page-cache LRU
-    // already handles ageing under real memory pressure. Leaving the
-    // FADV_DONTNEED out is unambiguously the right call.
-
-    std::lock_guard<std::mutex> lk(ready_mu_);
-    // emplace is a no-op if another thread populated it first; references into
-    // an unordered_map stay valid across rehash, so returning one is safe.
-    auto [iter, _] = ready_.emplace(cache_key, std::move(ready));
+    // One conversion of this file runs at a time. Capacity admission never
+    // holds ready_mu_: the pool visits physical storage while holding its own
+    // ledger lock, so taking those locks in reverse would deadlock eviction.
+    std::lock_guard conversion_lock(conversion_mu_);
+    StorageAllocator allocator;
+    {
+        std::lock_guard lock(ready_mu_);
+        if (const auto found = ready_.find(cache_key); found != ready_.end())
+            return found->second;
+        allocator = storage_allocator_;
+    }
+    auto raw = materialize(key);
+    torch::Tensor ready;
+    std::shared_ptr<HostWeightSlab> storage;
+    if (raw.scalar_type() == dtype) {
+        ready = std::move(raw);
+    } else {
+        const auto elements = static_cast<std::size_t>(raw.numel());
+        const auto element_bytes = static_cast<std::size_t>(c10::elementSize(dtype));
+        if (elements > SIZE_MAX / element_bytes)
+            throw std::overflow_error("converted host tensor size overflow");
+        const auto bytes = HostWeightSlab::aligned_bytes(elements * element_bytes);
+        if (bytes == 0) {
+            ready = torch::empty(raw.sizes(), raw.options().dtype(dtype));
+        } else {
+            if (!allocator)
+                throw std::logic_error("host conversion has no storage funding: " + source_path_.string());
+            auto lifetime = allocator(bytes);
+            storage = HostWeightSlab::make(bytes, std::move(lifetime));
+            if (!storage) throw std::runtime_error("host conversion allocation failed: " + source_path_.string());
+            ready = torch::from_blob(storage->take(bytes), raw.sizes(),
+                [storage](void*) {}, raw.options().dtype(dtype));
+            ready.copy_(raw);
+        }
+    }
+    std::lock_guard lock(ready_mu_);
+    if (storage) ready_storage_.push_back(std::move(storage));
+    auto [iter, inserted] = ready_.emplace(cache_key, std::move(ready));
+    (void)inserted;
     return iter->second;
 }
 

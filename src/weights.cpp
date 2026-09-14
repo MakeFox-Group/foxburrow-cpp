@@ -600,15 +600,24 @@ void Weights::retain_preparation(std::shared_ptr<HostStorageClaim> lifetime) {
     preparation_lifetime_ = std::move(lifetime);
 }
 
-bool Weights::reserve_storage(std::size_t bytes) noexcept try {
+void Weights::retain_storage(std::shared_ptr<HostWeightSlab> storage) {
+    if (!storage) return;
+    if (std::find(slabs_.begin(), slabs_.end(), storage) == slabs_.end())
+        slabs_.push_back(std::move(storage));
+}
+
+bool Weights::reserve_storage(std::size_t bytes) {
     if (bytes == 0) return true;
     slabs_.reserve(slabs_.size() + 1);
-    auto slab = HostWeightSlab::make(bytes, slabs_.empty() ? preparation_lifetime_ : nullptr);
+    const auto aligned = HostWeightSlab::aligned_bytes(bytes);
+    auto lifetime = slabs_.empty() ? preparation_lifetime_ : nullptr;
+    if (!lifetime && storage_allocator_) lifetime = storage_allocator_(aligned);
+    if (!lifetime)
+        throw std::logic_error("host component allocation has no funding: " + label_);
+    auto slab = HostWeightSlab::make(aligned, std::move(lifetime));
     if (!slab) return false;
     slabs_.push_back(std::move(slab));
     return true;
-} catch (...) {
-    return false;
 }
 
 void Weights::for_each_host_alloc(
@@ -642,8 +651,8 @@ std::size_t Weights::pinned_bytes() const noexcept {
 
 torch::Tensor Weights::stage_host(const torch::Tensor& cpu_tensor,
                                    std::optional<c10::ScalarType> requested_dtype) {
-    if (!cpu_tensor.defined() || !cpu_tensor.device().is_cpu())
-        throw std::invalid_argument("Weights::stage_host requires a defined CPU tensor");
+    if (!cpu_tensor.defined())
+        throw std::invalid_argument("Weights::stage_host requires a defined tensor");
     const auto dtype = requested_dtype && at::isFloatingType(cpu_tensor.scalar_type())
         ? *requested_dtype : cpu_tensor.scalar_type();
     const auto element_size = static_cast<std::size_t>(c10::elementSize(dtype));
@@ -697,7 +706,7 @@ void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
     // Same predicate and same refusal rule as the loop below, or the sizing
     // would not match what is actually staged.
     {
-        std::size_t want = 0, keys = 0;
+        std::size_t want = 0;
         for (const auto& [k, t] : params_) {
             if (!t.defined() || t.scalar_type() == to || !pred(k)) continue;
             if (!at::isFloatingType(t.scalar_type())
@@ -705,11 +714,16 @@ void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
                 || t.scalar_type() == at::kFloat8_e5m2
                 || t.scalar_type() == at::kFloat8_e4m3fnuz
                 || t.scalar_type() == at::kFloat8_e5m2fnuz) continue;
-            want += static_cast<std::size_t>(t.numel())
-                  * static_cast<std::size_t>(c10::elementSize(to));
-            ++keys;
+            const auto elements = static_cast<std::size_t>(t.numel());
+            const auto element_bytes = static_cast<std::size_t>(c10::elementSize(to));
+            if (elements > SIZE_MAX / element_bytes)
+                throw std::overflow_error("retyped host tensor size overflow");
+            const auto bytes = HostWeightSlab::aligned_bytes(elements * element_bytes);
+            if (want > SIZE_MAX - bytes) throw std::overflow_error("retyped host storage size overflow");
+            want += bytes;
         }
-        if (want > 0) reserve_storage(want + keys * 256);
+        if (want > 0 && !reserve_storage(want))
+            throw std::runtime_error("retyped host storage allocation failed: " + label_);
     }
     for (auto& [k, t] : params_) {
         if (!t.defined() || t.scalar_type() == to || !pred(k)) continue;
@@ -748,7 +762,7 @@ void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
             continue;
         }
         before += static_cast<std::size_t>(t.nbytes());
-        auto conv = t.to(to).contiguous();
+        auto conv = stage_host(t, to);
         // PAGE-LOCK THE RESULT — through the MASTER'S SLAB, never a per-tensor
         // pin_memory(). This used to call pin_memory() on every converted
         // entry (~102 per H3 DiT master), i.e. one driver mapping each through
@@ -758,7 +772,6 @@ void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
         // A converted entry that stayed pageable would trade a per-load
         // conversion for a per-load ring staging, so stage_host's pageable
         // fallback is still strictly better than converting on every load.
-        conv = stage_host(conv);
         after += static_cast<std::size_t>(conv.nbytes());
         t = std::move(conv);
         ++n;

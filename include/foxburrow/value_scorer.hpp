@@ -16,6 +16,7 @@ namespace foxburrow {
 
 // One feasible (GPU) placement candidate for value().
 struct ValueCandidate {
+    int policy_preference = 0;
     int gpu_id = -1;
     double switch_cost_ms = 0.0;   // component-delta switch cost; 0 when M is resident
     double heat_bias_ms = 0.0;     // retention-heat bias (already 0 if forced)
@@ -47,13 +48,17 @@ struct ValuePick {
 inline ValuePick argmax_value(const std::vector<ValueCandidate>& cands, bool forced) {
     ValuePick best;
     double best_load = std::numeric_limits<double>::infinity();
+    int best_preference = -1;
     for (const auto& c : cands) {
         const double v = candidate_value_ms(c, forced);
         const bool strictly_better = !best.found || v > best.value_ms + 1e-6;
         const bool tie_better = best.found && std::abs(v - best.value_ms) <= 1e-6
-                                && c.switch_load < best_load;
+                                && (c.policy_preference > best_preference
+                                    || (c.policy_preference == best_preference
+                                        && c.switch_load < best_load));
         if (strictly_better || tie_better) {
             best.found = true; best.gpu_id = c.gpu_id; best.value_ms = v; best_load = c.switch_load;
+            best_preference = c.policy_preference;
         }
     }
     return best;

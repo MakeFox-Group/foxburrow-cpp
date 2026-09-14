@@ -54,6 +54,7 @@
 #include "foxburrow/vmm_driver.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -274,6 +275,24 @@ public:
     // future sharing eligibility; physical funding survives stream retirement.
     [[nodiscard]] std::vector<SharedAllocation> resource_allocations(const std::string& resource) const;
     void end_resource_lifetime(std::uintptr_t base) noexcept;
+    enum class ExecutionKind : std::uint8_t { durable, workspace, external };
+    struct ExecutionBudget {
+        std::array<std::size_t, 3> bytes{};
+        [[nodiscard]] std::size_t total() const noexcept {
+            std::size_t sum = 0;
+            for (const auto n : bytes) {
+                if (n > SIZE_MAX - sum) return SIZE_MAX;
+                sum += n;
+            }
+            return sum;
+        }
+    };
+    struct ExecutionProjection {
+        bool valid = false;
+        std::size_t held_bytes = 0;
+        std::size_t deficit_bytes = 0;
+        std::size_t shared_bytes = 0;
+    };
     struct ExecutionReservation {
         std::shared_ptr<const std::string> owner;
         std::size_t bytes = 0, shared_bytes = 0, remaining_bytes = 0;
@@ -289,9 +308,10 @@ public:
     [[nodiscard]] ExecutionCapacity execution_capacity() const;
     // Admission and span publication share mu_. Every shared allocation comes
     // from a pinned resident publication and is revalidated by immutable ID.
-    bool claim_execution(std::shared_ptr<const std::string> owner, std::size_t bytes,
+    bool claim_execution(std::shared_ptr<const std::string> owner, ExecutionBudget budget,
                          const std::vector<SharedAllocation>& resources);
-    bool resize_execution(const std::string& owner, std::size_t bytes);
+    [[nodiscard]] ExecutionProjection project_execution(ExecutionBudget budget,
+        const std::vector<SharedAllocation>& resources) const;
     void release_execution(const std::string& owner) noexcept;
     [[nodiscard]] std::size_t execution_headroom() const;
     bool adopt_span(Span span, const std::string& resource) noexcept;
@@ -455,16 +475,37 @@ public:
         return deferred_releases_.load(std::memory_order_acquire) != nullptr;
     }
 
+    class DriverClaim;
+
+    // Protect device lifetime without joining capture-sensitive admission.
+    // Nested callers on the same thread share one driver-gate hold. The
+    // intrusive thread-local chain needs no allocation and supports explicit
+    // release in either order; no shared_mutex is recursively locked.
+    class DeviceClaim {
+    public:
+        explicit DeviceClaim(VmmSpace& space) noexcept : DeviceClaim(&space) {}
+        ~DeviceClaim() noexcept { release(); }
+        DeviceClaim(const DeviceClaim&) = delete;
+        DeviceClaim& operator=(const DeviceClaim&) = delete;
+        explicit operator bool() const noexcept { return space_ != nullptr; }
+        void release() noexcept;
+    private:
+        friend class DriverClaim;
+        explicit DeviceClaim(VmmSpace* space) noexcept;
+        static thread_local DeviceClaim* active_;
+        VmmSpace* space_ = nullptr;
+        DeviceClaim* next_ = nullptr;
+        bool owns_gate_ = false;
+    };
+
     // Lock order: capture admission -> device driver gate -> space mutex.
-    // Capture waits before entering CUDA or acquiring arena ownership locks;
-    // abandonment drains the device gate without admitting new driver work.
+    // Both admissions are nonblocking. Abandonment closes new driver work
+    // before draining the already admitted per-device users.
     class DriverClaim {
     public:
-        explicit DriverClaim(VmmSpace& sp) noexcept
-            : gate_(sp.drv_gate_, std::defer_lock) {
-            if (!capture_) return;
-            gate_.lock();
-            if (sp.abandoned()) { gate_.unlock(); capture_.release(); return; }
+        explicit DriverClaim(VmmSpace& space) noexcept
+            : device_(capture_ ? &space : nullptr) {
+            if (!device_) { capture_.release(); return; }
             g_cumem_active.fetch_add(1, std::memory_order_acq_rel);
             held_ = true;
         }
@@ -476,13 +517,13 @@ public:
             if (held_) {
                 held_ = false;
                 g_cumem_active.fetch_sub(1, std::memory_order_acq_rel);
-                gate_.unlock();
+                device_.release();
             }
             capture_.release();
         }
     private:
         CaptureSensitiveClaim capture_;
-        std::shared_lock<std::shared_mutex> gate_;
+        DeviceClaim device_;
         bool held_ = false;
     };
 
@@ -776,6 +817,7 @@ private:
     struct Granule {
         GState        state = GState::unmapped;
         std::uint32_t refs  = 0;
+        std::uint32_t funding_refs = 0; // whole live/fenced allocations covering this granule
         std::uint8_t  pins  = 0;
         bool          quarantined = false;
         // `large` and `large_id` lived here and were DEAD: large_id had exactly
@@ -890,26 +932,30 @@ private:
     std::map<std::uint64_t, ExternalAllocation> external_allocations_;
     struct ExecutionClaim {
         std::shared_ptr<const std::string> owner;
-        std::size_t bytes = 0, shared_bytes = 0, shared_owned = 0;
-        std::set<std::uint64_t> shared;
+        ExecutionBudget budget{}, shared{}, shared_owned{};
+        std::set<std::uint64_t> shared_ids;
     };
     struct FundedSpan {
         std::uint64_t id;
         std::size_t bytes;
         std::shared_ptr<const std::string> owner;
         std::string resource;
+        ExecutionKind kind = ExecutionKind::workspace;
     };
     // Includes in-flight mappings, ordinary allocations, complete slots/rings,
     // private graph pools and fenced retirement. Cached graph blocks stay here.
     std::map<std::uintptr_t, FundedSpan> funded_spans_;
-    std::map<std::string, std::size_t> execution_usage_;
+    std::map<std::string, ExecutionBudget> execution_usage_;
     std::map<std::string, ExecutionClaim> execution_claims_;
-    std::size_t funded_span_bytes_ = 0;
+    ExecutionBudget funded_span_bytes_{};
+    std::array<std::size_t, 2> funded_granule_bytes_{};
     std::uint64_t next_span_id_ = 0;
-    [[nodiscard]] std::size_t execution_remaining_locked_(const ExecutionClaim& claim) const noexcept;
-    [[nodiscard]] std::size_t execution_held_locked_() const noexcept;
+    [[nodiscard]] ExecutionBudget execution_remaining_locked_(const ExecutionClaim& claim) const noexcept;
+    [[nodiscard]] std::size_t execution_held_locked_(const ExecutionClaim* candidate = nullptr) const noexcept;
+    bool prepare_execution_claim_locked_(ExecutionClaim& claim,
+        const std::vector<SharedAllocation>& resources) const;
     [[nodiscard]] bool execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
-                                            std::size_t bytes) const noexcept;
+                                            ExecutionKind kind, std::size_t bytes) const noexcept;
     bool fund_span_locked_(Span span, const std::string& resource) noexcept;
     void refund_span_locked_(std::uintptr_t base) noexcept;
     void refund_settled_span_locked_(Span span) noexcept;

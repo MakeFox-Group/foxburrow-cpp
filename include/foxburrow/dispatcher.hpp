@@ -167,6 +167,7 @@ public:
     // `job_id` (when given) takes a job-lifetime HOLD on the clean bag — this is what makes the
     // "never evict a master a running job holds" rule true between the prep and the GPU stages.
     void load_checkpoint_for(GenerateParams& req, const std::string& job_id);
+    void prepare_generate_host(GenerateParams& req, Job& owner);
     // Scheduler-only warm lookup: no file-content reads, waits or materialisation.
     void try_prepare_sdxl_identity(GenerateJob& job);
 
@@ -390,6 +391,7 @@ public:
     // the card really is the only way to the ledger.
 
 private:
+    PreparedGenerateHost resolve_generate_host_(GenerateParams& req);
     std::shared_ptr<const PreparedSdxlWeights> prepare_sdxl_identity(
         const GenerateParams& req, Job& owner, bool cached_only, bool require_bake);
     // Clean loading is shared by preparation and direct execution. Baked pool

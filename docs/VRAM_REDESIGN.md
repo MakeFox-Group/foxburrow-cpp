@@ -14,6 +14,34 @@ release gates are in [CHECKLIST.txt](../CHECKLIST.txt). The fourth complete mixe
 Keep Restart=no and loopback isolation. Remote hosts remain read-only.
 Current owner instructions in REQUIREMENTS.md supersede older plans below.
 
+## Current coordinated implementation batch
+
+The latest owner directive authorizes parallel implementation and continued work
+through local production readiness. CHECKLIST.txt remains the release gate;
+checkpoint commits do not end implementation. Host, stage-plan and execution
+lifetime details are maintained in HOST_MEMORY_PROGRESS.md,
+STAGE_PLAN_PROGRESS.md and EXECUTION_LIFETIME_PROGRESS.md respectively.
+
+The allocator now accepts separate durable, workspace and external commitments.
+It charges actual covered VMM granules per lifetime population, counts shared
+edge granules once, and rechecks the selected allocation's fragmentation under
+the same lock before mapping. Remaining commitments share usable slack in their
+own population instead of charging that slack twice. Fenced and quarantined
+storage retain their coverage. Read-only execution projection uses the same
+claim preparation and physical ledger as admission. Scalar runtime budget growth
+is replaced by validation against the selected plan; incomplete declarations
+cannot enter GPU execution. The stage plan is committed before inbox publication.
+
+Device lifetime admission is now separately available from capture-sensitive
+admission. Reentrant device claims share one per-thread driver-gate hold without
+recursively locking shared_mutex. New holds are nonblocking; abandonment drains
+existing users after closing new admission. Graph and encoder operations can use
+this protection without preventing their own capture admission.
+
+These source changes remain UNBUILT and UNTESTED. Stage plan migration, library
+workspace planning, host oversize resolution and full engine mode consumption
+are still in progress. No checklist release gate is marked proven by this batch.
+
 ## Stage-dispatch replacement in progress
 
 The current source removes whole-DAG home-card acceptance, whole-job exclusive

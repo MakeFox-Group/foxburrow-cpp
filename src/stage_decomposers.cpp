@@ -11,6 +11,7 @@
 #include "foxburrow/stage.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
+#include "foxburrow/prepared_generate_model.hpp"
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
@@ -44,9 +45,18 @@ const GenerateJob& as_generate(const Job& job) {
 // cache defaults) without mutating the Job's authoritative copy. Each
 // stage independently copies + enriches; the enrichment is idempotent
 // given identical params.
-inline foxburrow::GenerateParams params_copy_for(const GenerateJob& g)
+inline foxburrow::GenerateParams params_copy_for(const GenerateJob& g, const Stage* stage)
 {
-    return g.params();
+    auto req = g.params();
+    if (stage) {
+        if (const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage->model_identity())) {
+            req.prepared_host = identity->snapshot();
+            if (!req.prepared_host && stage->role() != StageRole::Prep)
+                throw std::logic_error("GPU stage reached execution before host preparation publication");
+            if (req.prepared_host) req.resolved_loras = req.prepared_host->loras;
+        }
+    }
+    return req;
 }
 
 // Resolve the attempt bound at DAG admission. A stale stage must never read
@@ -67,6 +77,33 @@ std::shared_ptr<GenerateJob> generate_job_for(const Stage& s)
     }
     return gj;
 }
+
+class GenerateHostPrepStage final : public Stage {
+public:
+    GenerateHostPrepStage(JobId job, SchedulingClass sc, ModelRef model,
+                         std::shared_ptr<PreparedGenerateModel> prepared)
+        : Stage(std::move(job), std::string(family_to_string(model.family)) + "_load", sc, model),
+          prepared_(std::move(prepared)) { set_model_identity(prepared_); }
+    StageRole role() const override { return StageRole::Prep; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&) const override {
+        StageResourcePlan plan;
+        plan.representation = "host-preparation";
+        plan.complete = true;
+        return {std::move(plan)};
+    }
+    void run(Lane&, StageBus&) override {
+        auto job = generate_job_for(*this);
+        auto req = params_copy_for(*job, this);
+        auto* dispatcher = dispatcher_for_generate();
+        if (!dispatcher) throw std::logic_error("host preparation has no dispatcher");
+        dispatcher->prepare_generate_host(req, *job);
+        prepared_->publish(std::move(req.prepared_host));
+    }
+private:
+    std::shared_ptr<PreparedGenerateModel> prepared_;
+};
 
 foxburrow::ZImagePipeline*
 ensure_zimage_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
@@ -442,7 +479,7 @@ public:
     std::size_t footprint_pixels() const override { return 0; }
     void run(Lane&, foxburrow::StageBus&) override {
         auto gj  = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         if (auto* disp = dispatcher_for_generate())
             disp->bake_loras_for(req, job_id());   // CPU resolve + host-bake; the job HOLDS the baked bag
     }
@@ -470,7 +507,7 @@ public:
     std::size_t footprint_pixels() const override { return 0; }
     void run(Lane&, foxburrow::StageBus&) override {
         auto gj  = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         if (auto* disp = dispatcher_for_generate())
             disp->load_checkpoint_for(req, job_id());   // CPU resolve + disk read; the job HOLDS the clean bag
     }
@@ -518,7 +555,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus&) override {
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         // Run JUST CLIP encoding on THIS GPU. Result moves to CPU
@@ -617,7 +654,7 @@ public:
         if (!inputs().empty())   // consume the supplied-latent marker (vae_encode_hires), hires only
             (void)take_or_cached(bus, 0, torch::kCPU);
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         // Reuse the prompts SdxlTextEncodeStage produced (CPU tensors; .to(device) inside the pipeline).
@@ -715,7 +752,7 @@ public:
         // scheduler here precisely because either (a) free room is
         // ample, or (b) evictable headroom makes it the best option.
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto img = pipe->vae_decode_x_final(
@@ -752,7 +789,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj  = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         if (req.init_image.empty())
             throw std::runtime_error("sdxl_enhance_source: no init_image");
         auto hwc = foxburrow::decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
@@ -832,7 +869,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto base_t = take_or_cached(bus, 0, torch::kCPU);
@@ -892,7 +929,7 @@ public:
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         (void)take_or_cached(bus, 0, torch::kCPU);
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto ctx = SdxlBaseContextRegistry::instance()
@@ -1268,7 +1305,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_zimage_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto text_hidden = pipe->stage_text_encode(req);
@@ -1299,7 +1336,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_zimage_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto x = pipe->stage_init_latent(req);
@@ -1345,7 +1382,7 @@ private:
     int width_, height_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_zimage_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto text_hidden = take_or_cached(bus, 0, g.device());
@@ -1381,7 +1418,7 @@ private:
     int width_, height_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_zimage_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto x_final = take_or_cached(bus, 0, g.device());
@@ -1405,7 +1442,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         // The finalize stage doesn't touch the GPU but still uses the
         // pipeline to keep req in its "post-prepare" shape (per-card
         // defaults are folded in, matching what stage_pack_image expects).
@@ -1441,8 +1478,13 @@ ZImageStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) 
     const int h = g.params().height;
     // Honest real-IO DAG: text_encode and init_latent are independent roots (run ∥); dit_sample
     // data-depends on both. push() returns each stage's positional index; edges reference those.
+    const auto prepared = std::make_shared<PreparedGenerateModel>(mk(ModelSubkind::Unknown));
     std::vector<std::shared_ptr<Stage>> stages;
+    stages.push_back(std::make_shared<GenerateHostPrepStage>(
+        jid, g.sched_class(), mk(ModelSubkind::Unknown), prepared));
     auto push = [&](std::shared_ptr<Stage> s) {
+        s->set_model_identity(prepared);
+        s->require_preparation(OutputRef{0, 0});
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };
@@ -1502,7 +1544,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_flux2_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto ctx = pipe->stage_text_encode(req);
@@ -1532,7 +1574,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_flux2_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto noise = pipe->stage_init_latent(req);
@@ -1579,7 +1621,7 @@ private:
     int width_, height_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_flux2_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto text_ctx = take_or_cached(bus, 0, g.device());
@@ -1615,7 +1657,7 @@ private:
     int width_, height_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_flux2_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto img_lat = take_or_cached(bus, 0, g.device());
@@ -1640,7 +1682,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_flux2_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto img_t = take_or_cached(bus, 0, g.device());
@@ -1670,8 +1712,13 @@ Flux2StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const int h = g.params().height;
     // Honest real-IO DAG (mirrors Z-Image): text_encode and init_latent are independent parallel roots;
     // dit_sample data-depends on both. push() returns each stage's positional index.
+    const auto prepared = std::make_shared<PreparedGenerateModel>(mk(ModelSubkind::Unknown));
     std::vector<std::shared_ptr<Stage>> stages;
+    stages.push_back(std::make_shared<GenerateHostPrepStage>(
+        jid, g.sched_class(), mk(ModelSubkind::Unknown), prepared));
     auto push = [&](std::shared_ptr<Stage> s) {
+        s->set_model_identity(prepared);
+        s->require_preparation(OutputRef{0, 0});
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };
@@ -1741,7 +1788,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto cond = pipe->stage_text_encode(req);
@@ -1777,7 +1824,7 @@ public:
     bool retriable() const override { return true; }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         bus.publish(id(), kSlotAnimaInit, pipe->stage_init_latent(req), g.device());
@@ -1828,7 +1875,7 @@ private:
     int width_, height_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         foxburrow::AnimaPipeline::TextCond cond;
@@ -1872,7 +1919,7 @@ private:
     int width_, height_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto x_final = take_or_cached(bus, 0, g.device());
@@ -1892,7 +1939,7 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override { return 16ull * kMiB; }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto img_t = take_or_cached(bus, 0, g.device());
@@ -1923,7 +1970,7 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override { return 16ull * kMiB; }  // CPU decode
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         bus.publish(id(), kSlotAnimaBasePix, pipe->stage_decode_init_pixels(req), g.device());
@@ -1955,7 +2002,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto base = take_or_cached(bus, 0, g.device());
@@ -1988,7 +2035,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto up = take_or_cached(bus, 0, g.device());
@@ -2049,7 +2096,7 @@ private:
     int hr_w_, hr_h_;
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         foxburrow::AnimaPipeline::TextCond cond;
@@ -2083,7 +2130,7 @@ public:
     bool retriable() const override { return true; }   // VAE encode of the init image can OOM
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         bus.publish(id(), kSlotAnimaInit, pipe->stage_encode_init_only(req), g.device());
@@ -2113,7 +2160,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto x_base = take_or_cached(bus, 0, g.device());
@@ -2143,8 +2190,13 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     auto mk_dit = [&](ModelSubkind sk) { return ModelRef{ModelFamily::Anima, sk, dit_label}; };
     const int w = g.params().width;
     const int h = g.params().height;
+    const auto prepared = std::make_shared<PreparedGenerateModel>(mk(ModelSubkind::Unknown));
     std::vector<std::shared_ptr<Stage>> stages;
+    stages.push_back(std::make_shared<GenerateHostPrepStage>(
+        jid, g.sched_class(), mk(ModelSubkind::Unknown), prepared));
     auto push = [&](std::shared_ptr<Stage> s) {
+        s->set_model_identity(prepared);
+        s->require_preparation(OutputRef{0, 0});
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };
@@ -2394,7 +2446,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         // Pin the Gemma encoder for the duration — see LtxDitSampleStage::run
@@ -2440,7 +2492,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         // SACRIFICIAL: everything but the two connectors this stage forwards
@@ -2485,7 +2537,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         // SACRIFICIAL: everything but the tae. Gemma may be mid-text_encode
@@ -2559,7 +2611,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         // PIN THE DiT WE ARE ABOUT TO SAMPLE THROUGH.
@@ -2662,7 +2714,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         // The decode's own VAE/TAE, pinned. This stage asks for ~10 GiB of
@@ -2740,7 +2792,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         // ADMISSION, like every other stage. NVENC allocates outside the torch
@@ -2788,8 +2840,13 @@ LtxStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // geometry (dims /32, frames 8N-7).
     const auto geo = LtxPipeline::geometry_for(g.params());
 
+    const auto prepared = std::make_shared<PreparedGenerateModel>(mk(ModelSubkind::Unknown));
     std::vector<std::shared_ptr<Stage>> stages;
+    stages.push_back(std::make_shared<GenerateHostPrepStage>(
+        jid, g.sched_class(), mk(ModelSubkind::Unknown), prepared));
     auto push = [&](std::shared_ptr<Stage> s) {
+        s->set_model_identity(prepared);
+        s->require_preparation(OutputRef{0, 0});
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };
@@ -2886,11 +2943,11 @@ public:
         // left the queue, and a cost query must not throw into the scheduler.
         auto gj = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(id()));
         return foxburrow::h3_text_resident_bytes(
-            g.device(), gj ? params_copy_for(*gj).text_encoder_override : std::string());
+            g.device(), gj ? params_copy_for(*gj, this).text_encoder_override : std::string());
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         // The H3 text encoder is 14,956 MiB — the single largest resident the
@@ -2931,7 +2988,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         TenancyPins stage_hold = reserve_stage_run(
@@ -3059,7 +3116,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         // RELEASE BEFORE RESERVE. The pipeline sheds THE JOB'S text encoder
@@ -3128,7 +3185,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         TenancyPins stage_hold = reserve_stage_run(
@@ -3169,7 +3226,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         TenancyPins stage_hold = reserve_stage_run(
@@ -3221,7 +3278,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
+        auto req = params_copy_for(*gj, this);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         // ADMISSION, like every other stage: NVENC allocates outside the torch
@@ -3258,8 +3315,13 @@ MinimaxH3StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ct
     // geometry (canvas /32 under the area cap, frames on the 17k+5 grid).
     const auto geo = MinimaxH3Pipeline::geometry_for(g.params());
 
+    const auto prepared = std::make_shared<PreparedGenerateModel>(mk(ModelSubkind::Unknown));
     std::vector<std::shared_ptr<Stage>> stages;
+    stages.push_back(std::make_shared<GenerateHostPrepStage>(
+        jid, g.sched_class(), mk(ModelSubkind::Unknown), prepared));
     auto push = [&](std::shared_ptr<Stage> s) {
+        s->set_model_identity(prepared);
+        s->require_preparation(OutputRef{0, 0});
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };

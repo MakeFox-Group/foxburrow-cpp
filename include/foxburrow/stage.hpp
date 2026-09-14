@@ -9,6 +9,7 @@
 #include "foxburrow/model.hpp"
 #include "foxburrow/content_key.hpp"  // Stage::keep_set returns these
 #include "foxburrow/stage_model_identity.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/job.hpp"        // SchedulingClass + JobId
 #include "foxburrow/stage_role.hpp" // StageRole + the classify_stage default
 #include "foxburrow/alloc_owner.hpp"  // Stage IS an allocation owner
@@ -80,6 +81,9 @@ public:
     // then resolves every input/after OutputRef.producer_index → the producer's minted id (the bus key).
     void            set_id(StageId id) { id_ = std::move(id); }
     void            resolve_refs(const std::vector<StageId>& index_to_id);
+    // Decomposition may attach a common CPU preparation dependency after a
+    // concrete stage constructor has declared its operation-specific edges.
+    void require_preparation(OutputRef ref) { declare_after(std::move(ref)); }
     const JobId&    job_id()       const { return job_id_; }
     const OpTag&    op_tag()       const { return op_tag_; }
     SchedulingClass sched_class()  const { return sched_class_; }
@@ -142,6 +146,22 @@ public:
 
     // Current footprint declaration. Resource-plan migration replaces family estimates.
     virtual std::size_t expected_vram_cost(const Gpu& g) const = 0;
+    virtual std::vector<StageResourcePlan> resource_plans(const Gpu& g) const;
+    void commit_resource_plan(int cuda_index, StageResourcePlan plan) const {
+        auto owned = std::make_shared<const StageResourcePlan>(std::move(plan));
+        std::lock_guard lk(plan_mu_);
+        committed_plan_ = std::move(owned);
+        committed_plan_device_ = cuda_index;
+    }
+    std::shared_ptr<const StageResourcePlan> committed_resource_plan(int cuda_index) const {
+        std::lock_guard lk(plan_mu_);
+        return committed_plan_device_ == cuda_index ? committed_plan_ : nullptr;
+    }
+    void clear_resource_plan() const {
+        std::lock_guard lk(plan_mu_);
+        committed_plan_.reset();
+        committed_plan_device_ = -1;
+    }
     std::size_t         current_vram_cost() const { return current_bytes_.load(); }
 
     // Output pixels at this stage's working resolution (width*height). Used by
@@ -252,6 +272,9 @@ public:
         oom_devices_.insert(cuda_index);
     }
     void clear_input_cache();   // release cached inputs — runner calls this on success
+    // Snapshot actual bus/cache storage without consuming it. Retains storage
+    // across the admission transaction; retry cache entries override bus inputs.
+    std::vector<torch::Tensor> retained_inputs(const StageBus& bus) const;
 
 protected:
     void declare_input(OutputRef ref);
@@ -284,6 +307,9 @@ private:
     std::atomic<StageState> state_{StageState::Pending};
     std::atomic<double>     progress_{0.0};
     std::atomic<std::size_t> current_bytes_{0};
+    mutable std::mutex plan_mu_;
+    mutable std::shared_ptr<const StageResourcePlan> committed_plan_;
+    mutable int committed_plan_device_ = -1;
 
     // Per-stage OOM retry state (see retriable() / take_or_cached). input_cache_ holds
     // inputs so an in-place re-run reuses them; oom_attempts_ bounds the retries.

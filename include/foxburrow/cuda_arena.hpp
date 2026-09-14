@@ -1215,12 +1215,13 @@ public:
                                    : space_.resource_allocations(resource);
     }
 
-    bool claim_execution(std::shared_ptr<const std::string> owner, std::size_t bytes,
+    bool claim_execution(std::shared_ptr<const std::string> owner, VmmSpace::ExecutionBudget budget,
                          const std::vector<VmmSpace::SharedAllocation>& resources) {
-        return !failed_completion() && space_.claim_execution(std::move(owner), bytes, resources);
+        return !failed_completion() && space_.claim_execution(std::move(owner), budget, resources);
     }
-    bool resize_execution(const std::string& owner, std::size_t bytes) {
-        return !failed_completion() && space_.resize_execution(owner, bytes);
+    [[nodiscard]] VmmSpace::ExecutionProjection project_execution(VmmSpace::ExecutionBudget budget,
+        const std::vector<VmmSpace::SharedAllocation>& resources) const {
+        return failed_completion() ? VmmSpace::ExecutionProjection{} : space_.project_execution(budget, resources);
     }
     void release_execution(const std::string& owner) noexcept { space_.release_execution(owner); }
     [[nodiscard]] std::size_t execution_headroom() const {
@@ -1233,6 +1234,8 @@ public:
         sweep_slot_fences();
         return space_.claim_external(bytes, std::move(owner), std::move(execution));
     }
+    [[nodiscard]] VmmSpace::DeviceClaim device_claim() noexcept { return VmmSpace::DeviceClaim(space_); }
+    [[nodiscard]] VmmSpace::DriverClaim driver_claim() noexcept { return VmmSpace::DriverClaim(space_); }
     void defer_release(VmmSpace::DeferredRelease* owned) noexcept { space_.defer_release(owned); }
     void settle_deferred_releases() noexcept { space_.settle_deferred_releases(); }
     [[nodiscard]] bool has_deferred_releases() const noexcept { return space_.has_deferred_releases(); }

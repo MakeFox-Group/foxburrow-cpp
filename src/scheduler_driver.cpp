@@ -15,6 +15,7 @@
 #include "foxburrow/dispatcher.hpp"      // per-GPU batch_max (INI fuse-width cap)
 #include "foxburrow/host_warmer.hpp"     // pump() once per tick: map/hint reads on freed permits
 #include "foxburrow/model_loader_gate.hpp"   // try_begin_warm: a forecast never takes the gate's last permit
+#include "foxburrow/model_cache.hpp"
 #include "foxburrow/cost_model.hpp"      // §7.8.6 kSdxlUnetSeedBpp (per-sample activation)
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/lora_bake.hpp"       // set_bake_thread_budget (bounded CPU bake lane)
@@ -291,6 +292,14 @@ std::string stage_policy_family(const Job& job, const Stage& stage) {
 }
 
 void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
+    {
+        std::lock_guard lock(mu_);
+        std::erase_if(host_deferred_, [](const auto& entry) {
+            const auto stage = entry.second.stage.lock();
+            return !stage || stage->state() == StageState::Done ||
+                stage->state() == StageState::Failed || stage->state() == StageState::Cancelled;
+        });
+    }
     for (const auto& jid : ready_pool_.pooled_jobs())
         if (terminal_job(wq.get_job(jid))) ready_pool_.withdraw_job(jid);
 
@@ -300,6 +309,20 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         if (stage->role() != StageRole::Prep) {
             ready_pool_.admit(stage, stage->job_id(), component_group(stage->model_ref().label));
             continue;
+        }
+        std::optional<HostDeferred> deferred;
+        {
+            std::lock_guard lock(mu_);
+            if (const auto blocked = host_deferred_.find(stage->id()); blocked != host_deferred_.end())
+                deferred = blocked->second;
+        }
+        // Only re-enter a refused preparation after its actual owner set can
+        // make room. A five-second heartbeat is an observation, not another
+        // destructive eviction attempt or another disk read of the same data.
+        if (deferred && !deferred->pool->can_admit(deferred->bytes)) continue;
+        if (deferred) {
+            std::lock_guard lock(mu_);
+            host_deferred_.erase(stage->id());
         }
         const bool load = stage->op_tag().find("_load") != std::string::npos;
         auto& count = load ? load_in_flight_ : bake_in_flight_;
@@ -442,6 +465,14 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s) {
         // queue_stages ENUM migration). The bake fully surfaces via those child rows.
         clear_stage_load_context();
         wq.on_stage_complete(s->id());
+    } catch (const HostCapacityUnavailable& e) {
+        clear_stage_load_context();
+        {
+            std::lock_guard lock(mu_);
+            host_deferred_[s->id()] = HostDeferred{e.pool, e.requested_bytes, s};
+        }
+        if (s->set_state(StageState::Ready))
+            spdlog::info("[prep] {} deferred for physical host capacity: {}", s->id(), e.what());
     } catch (const std::exception& e) {
         clear_stage_load_context();
         spdlog::error("bake-prep stage {} failed: {}", s->op_tag(), e.what());

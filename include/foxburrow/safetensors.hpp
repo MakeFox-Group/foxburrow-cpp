@@ -42,6 +42,18 @@ public:
     static std::shared_ptr<SafetensorsFile> open(
         const std::filesystem::path& path,
         std::optional<FileVersion> expected_version = std::nullopt);
+    [[nodiscard]] const std::shared_ptr<HostWeightSlab>& storage() const noexcept {
+        return resident_owner_;
+    }
+    void for_each_host_alloc(const HostAllocationVisitor& visit) const;
+    [[nodiscard]] std::size_t host_bytes() const noexcept;
+    using StorageAllocator = std::function<std::shared_ptr<HostStorageClaim>(std::size_t)>;
+    void set_storage_allocator(StorageAllocator allocator);
+    [[nodiscard]] StorageAllocator storage_allocator() const;
+    std::shared_ptr<HostWeightSlab> storage_for(const void* pointer) const;
+    // One exact converted layout for the selected tensor/dtype pairs. This
+    // runs on CPU preparation; later materialize_ready calls return views.
+    void prepare_tensors(const std::vector<std::pair<std::string, c10::ScalarType>>& tensors);
     // Parse the complete header, but read only tensors with these prefixes.
     // Unselected entries retain metadata and reject materialization. An empty
     // selection reads no tensor data; an empty prefix selects every tensor.
@@ -175,8 +187,11 @@ private:
     // "<safetensors-key>@<scalar-type-int>". Populated lazily by
     // materialize_ready(); each entry is the ready-to-upload form so repeat
     // loads skip the conversion. Guarded by ready_mu_.
-    std::mutex ready_mu_;
+    mutable std::mutex ready_mu_;
+    std::mutex conversion_mu_;
     std::unordered_map<std::string, torch::Tensor> ready_;
+    std::vector<std::shared_ptr<HostWeightSlab>> ready_storage_;
+    StorageAllocator storage_allocator_;
 
     const std::byte* data_section_ = nullptr;
     std::unordered_map<std::string, TensorEntry> index_;

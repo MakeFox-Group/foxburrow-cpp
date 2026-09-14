@@ -119,6 +119,8 @@ bool gpu_op_allowed(int gpu_index, const std::string& op_tag);
 void install_gpu_model_allowed(std::function<bool(int, const std::string&)> fn);
 bool gpu_model_allowed(int lane, const std::string& model);
 bool gpu_stage_allowed(int lane, const Stage& stage);
+void install_gpu_placement_preference(
+    std::function<int(int, const std::string&, const ModelRef&)> fn);
 
 class Scheduler {
 public:

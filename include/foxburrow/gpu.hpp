@@ -207,7 +207,7 @@ public:
     // runner has established CUDA completion. All sibling lanes share this map.
     bool try_claim_stage(const Stage& stage, const std::string& family, std::string& reason);
     void release_stage_claim(const std::string& stage);
-    bool resize_stage_claim(const std::string& stage, std::size_t bytes);
+    bool validate_stage_capacity(const std::string& stage, std::size_t bytes) const;
     [[nodiscard]] std::shared_ptr<const std::string> stage_execution_owner(const std::string& stage) const;
     [[nodiscard]] bool stage_claimed(const std::string& stage) const;
     [[nodiscard]] std::size_t stage_claim_headroom() const;
@@ -630,7 +630,7 @@ private:
     mutable std::mutex stage_claim_mu_;
     struct StageClaim {
         std::string stage, job, family, model;
-        std::size_t bytes = 0;
+        fb::VmmSpace::ExecutionBudget budget{};
         // Only exact resident payloads earn sharing credit. Unresolved and
         // differently represented copies remain charged independently.
         std::vector<fb::VmmSpace::SharedAllocation> shared;

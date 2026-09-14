@@ -1,0 +1,57 @@
+#pragma once
+
+#include <ATen/core/Tensor.h>
+#include <c10/core/ScalarType.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace foxburrow {
+
+// Metadata only: preparation never needs a tensor payload or uploaded weights.
+// Empty stride arrays mean contiguous NCHW/NCDHW storage. Convolution vectors
+// have one entry per spatial dimension; a scalar vector broadcasts to all.
+struct ConvolutionGeometry {
+    std::vector<std::int64_t> input_shape;
+    std::vector<std::int64_t> weight_shape;
+    std::vector<std::int64_t> input_strides;
+    std::vector<std::int64_t> weight_strides;
+    std::vector<std::int64_t> stride{1};
+    std::vector<std::int64_t> padding{0};
+    std::vector<std::int64_t> dilation{1};
+    std::vector<std::int64_t> output_padding{0};
+    c10::ScalarType dtype = c10::ScalarType::Half;
+    std::int64_t groups = 1;
+    bool transposed = false;
+    bool deterministic = false;
+    bool allow_tf32 = false;
+};
+
+class ConvolutionPlan final {
+public:
+    std::size_t workspace_bytes() const noexcept;
+    const std::vector<std::int64_t>& output_shape() const noexcept;
+    at::Tensor execute(const at::Tensor& input, const at::Tensor& weight) const;
+    ~ConvolutionPlan();
+    ConvolutionPlan(const ConvolutionPlan&) = delete;
+    ConvolutionPlan& operator=(const ConvolutionPlan&) = delete;
+private:
+    struct Impl;
+    explicit ConvolutionPlan(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+    friend std::shared_ptr<const ConvolutionPlan> prepare_convolution(
+        int, const ConvolutionGeometry&, std::size_t);
+};
+
+// Selects and retains an executable cuDNN backend plan before allocating its
+// output or workspace. The returned workspace size is queried from that exact
+// plan. Identical geometry/device/limit shares metadata preparation.
+std::shared_ptr<const ConvolutionPlan> prepare_convolution(
+    int cuda_index, const ConvolutionGeometry& geometry, std::size_t workspace_limit);
+
+// Called during boot to install the sole CUDA convolution implementation.
+void install_managed_convolutions();
+
+}  // namespace foxburrow

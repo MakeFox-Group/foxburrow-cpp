@@ -138,6 +138,8 @@ public:
     // Announce a tenancy. Returns kInvalidTenantId when the arena has no slot for
     // it, which the caller must treat as "not resident" -- never as an error.
     TenantId adopt(ComponentTenancy e);
+    // Read-only projection may inspect these without pinning. Execution
+    // admission must retain the matching tenancy pin and revalidate the IDs.
     [[nodiscard]] std::vector<fb::VmmSpace::SharedAllocation> allocation_refs(TenantId token, const ComponentPayloadHash& payload) const;
 
 

@@ -563,356 +563,180 @@ void drop_event(std::shared_ptr<void>& ev) noexcept {
 }  // namespace
 
 void StageBus::declare(const std::string& stage_id, int slot,
-                       int consumer_count)
-{
-    std::unique_lock lk(mu_);
-    auto& s = slots_[{stage_id, slot}];
-    s.refcount = consumer_count;
-    s.published = false;
+                       int consumer_count) {
+    if (consumer_count < 0) throw std::invalid_argument("negative stage output consumer count");
+    std::unique_lock lock(mu_);
+    auto [it, inserted] = slots_.try_emplace({stage_id, slot});
+    if (!inserted) throw std::logic_error("stage output declared more than once: " + stage_id);
+    it->second.refcount = consumer_count;
 }
 
 void StageBus::publish(const std::string& stage_id, int slot,
-                       torch::Tensor tensor, torch::Device device)
-{
-    {
-        std::unique_lock lk(mu_);
-        auto it = slots_.find({stage_id, slot});
-        if (it == slots_.end()) {
-            // Slot was reaped (the job went terminal >= ttl ago and a
-            // cascade-failed sibling stage is only now finishing) or was
-            // never declared. Do NOT operator[]-resurrect an orphan Slot the
-            // reaper can never revisit — admit_stage_dag always declare()s
-            // every output before a stage can run, so a missing slot means
-            // the whole job is gone and there is no consumer to satisfy.
-            return;   // tensor frees on scope exit
-        }
-        auto& s = it->second;
-        s.tensor = std::move(tensor);
-        s.device = device;
-        s.published = true;
-        // A re-publish overwrites the previous fence: park it first (a
-        // poisoned device's event must be quarantined, never destroyed —
-        // see drop_event).
-        drop_event(s.ready_event);
-        // Fence the producing stream. Recorded HERE, on the publishing thread,
-        // which is inside GpuRunner's CUDAStreamGuard — so this captures exactly
-        // the stream the producer's kernels were enqueued on. A consumer running
-        // on a different lane's stream (or on the default stream, which is what
-        // ATen's cross-device copy uses for the source) blocks on this in take()
-        // rather than racing kernels that are still in flight.
-        //
-        // Recording an event is an async enqueue, so holding the slot lock
-        // across it costs nothing. Skipped for CPU slots (host-parked latents
-        // from the limbo path) — there is no stream to fence.
-        if (s.tensor.defined() && s.tensor.device().is_cuda()) {
-            auto ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
-            ev->record(c10::cuda::getCurrentCUDAStream(s.tensor.device().index()));
-            s.ready_event = std::move(ev);
-        } else if (s.tensor.defined() && at::cuda::is_available()) {
-            // HOST-RESIDENT PUBLISH. "There is no stream to fence" was wrong:
-            // the bytes may still be in flight from an async D2H the producer
-            // enqueued on ITS lane stream (the hires x_hr park). The producing
-            // stream is exactly this thread's current stream -- record there so
-            // take() can host-wait before touching the bytes. Observed in prod
-            // 2026-08-15: same-card NaN denoise (x_final all-NaN on cuda:2)
-            // fed by an x_hr parked to CPU while its writes were unfenced.
-            auto ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
-            ev->record(at::cuda::getCurrentCUDAStream());
-            s.ready_event = std::move(ev);
-        } else {
-            s.ready_event.reset();
-        }
-        if (s.refcount == 0) s.tensor.reset();
+                       torch::Tensor tensor, torch::Device device) {
+    if (tensor.defined() && tensor.device() != device)
+        throw std::invalid_argument("stage output device does not match its tensor");
+    std::shared_ptr<void> ready;
+    struct ReadyDrop {
+        std::shared_ptr<void>& event;
+        ~ReadyDrop() { drop_event(event); }
+    } ready_drop{ready};
+    // Build the dependency before making publication observable. No CUDA call
+    // or resource destructor runs while the bus mutex is held.
+    if (tensor.defined() && (tensor.is_cuda() || t_load_gpu_index >= 0)) {
+        auto event = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
+        ready = event;
+        const auto stream = tensor.is_cuda()
+            ? c10::cuda::getCurrentCUDAStream(tensor.device().index())
+            : c10::cuda::getCurrentCUDAStream();
+        event->record(stream);
     }
-    cv_.notify_all();
+    torch::Tensor retired;
+    {
+        std::unique_lock lock(mu_);
+        const auto it = slots_.find({stage_id, slot});
+        if (it == slots_.end()) return; // terminal attempt cannot resurrect its outputs
+        auto& output = it->second;
+        retired = std::move(output.tensor);
+        if (output.refcount > 0) output.tensor = std::move(tensor);
+        output.device = device;
+        output.ready_event.swap(ready);
+        ++output.generation;
+        output.published = true;
+    }
 }
 
 torch::Tensor StageBus::take(const std::string& stage_id, int slot,
-                             torch::Device want_device)
-{
-    std::unique_lock lk(mu_);
-    // Wake on EITHER the producer publishing OR the slot being removed
-    // (clear()/clear_stages() now notify_all). A removed slot means the owning
-    // job was reaped/force-failed by the stall watchdog while this consumer
-    // waited — abort instead of blocking forever. The wait_for deadline is a
-    // final backstop for the pathological "never published, never cleared"
-    // case so one wedged cross-GPU handoff can't park a GPU runner thread for
-    // the life of the process.
-    constexpr auto kTakeBackstop = std::chrono::minutes(10);
-    cv_.wait_for(lk, kTakeBackstop, [&]{
-        auto it = slots_.find({stage_id, slot});
-        return it == slots_.end() || it->second.published;
-    });
-    auto it = slots_.find({stage_id, slot});
-    if (it == slots_.end()) {
-        // Reaped out from under us — the owning job went terminal. Throwing
-        // routes through the GpuRunner catch → on_stage_failed (idempotent if
-        // the watchdog already failed the job) and frees this runner thread.
-        throw std::runtime_error(
-            "StageBus::take: slot " + stage_id + " reaped (job aborted)");
-    }
-    if (!it->second.published) {
-        throw std::runtime_error(
-            "StageBus::take: slot " + stage_id +
-            " timed out waiting for producer");
-    }
-    Slot& s = it->second;
-    torch::Tensor t;
-    const bool last = (s.refcount <= 1);
-    if (last) {
-        t = std::move(s.tensor);
-    } else {
-        t = s.tensor;
-    }
-    if (s.refcount > 0) --s.refcount;
-    // Snapshot the producer fence BEFORE the slot is dropped: on the last take
-    // the tensor moved out above, and clearing the slot would take the event
-    // with it. The event outlives the slot through this shared_ptr.
-    auto ready = s.ready_event;
-    // `ready` can be the LAST owner of the event (last take: the slot's copy
-    // is dropped just below), and it is destroyed on EVERY exit of this
-    // function — including an unwind through one of the fences/copies
-    // below on a sticky context. Route that destruction through drop_event
-    // so a poisoned device's event is parked, not destroyed (round-6).
+                             torch::Device want_device) {
+    torch::Tensor source;
+    std::shared_ptr<void> ready;
     struct ReadyDrop {
-        std::shared_ptr<void>& ev;
-        ~ReadyDrop() { drop_event(ev); }
+        std::shared_ptr<void>& event;
+        ~ReadyDrop() { drop_event(event); }
     } ready_drop{ready};
-    // Plain reset: `ready` above owns a reference and is routed through
-    // drop_event by ReadyDrop, so parking here too would quarantine the
-    // same poisoned event twice.
-    if (s.refcount == 0) { s.tensor.reset(); s.ready_event.reset(); }
-
-    // HOST-RESIDENT TENSOR: the consumer reads these bytes with host code (or
-    // H2Ds them immediately), so a stream-level block() cannot order the read.
-    // Wait on the producer's event on the HOST. Nearly always already
-    // complete; the wait is the correctness, not the cost.
-    // RESTORE-ON-THROW, like the cross-device branch: the slot is already
-    // consumed above and take_or_cached caches only what this returns, so a
-    // C10_CUDA_CHECK throw here (sticky context) lost the only copy.
-    auto restore_slot = [&]() {   // lk is HELD at both sites that call this (only the cross-device branch drops it)
-        auto it_r = slots_.find({stage_id, slot});
-        if (it_r != slots_.end()) {
-            if (!it_r->second.tensor.defined()) it_r->second.tensor = t;
-            if (!it_r->second.ready_event) it_r->second.ready_event = ready;
-            ++it_r->second.refcount;
-        }
-    };
-    if (ready && t.defined() && !t.device().is_cuda()) {
-        try {
-            static_cast<c10::cuda::CUDAEvent*>(ready.get())->synchronize();
-        } catch (...) { restore_slot(); throw; }
+    std::uint64_t generation = 0;
+    {
+        std::unique_lock lock(mu_);
+        const auto it = slots_.find({stage_id, slot});
+        if (it == slots_.end())
+            throw std::runtime_error("stage input was removed with its attempt: " + stage_id);
+        auto& input = it->second;
+        if (!input.published)
+            throw std::logic_error("stage dispatched before its input was published: " + stage_id);
+        if (input.refcount <= 0)
+            throw std::logic_error("stage input consumed beyond its declared count: " + stage_id);
+        source = input.tensor;
+        ready = input.ready_event;
+        generation = input.generation;
+        --input.refcount;
     }
 
-    // SAME-DEVICE, CROSS-LANE FENCE.
-    //
-    // publish() records ready_event precisely so "a consumer running on a
-    // different lane's stream blocks on this in take()". It never did: the only
-    // block() lived inside the `t.device() != want_device` branch below, so it
-    // fired for card-to-card handoffs and was skipped entirely for the far more
-    // common case — two lanes of ONE card, where producer and consumer devices
-    // are equal and the branch is not taken.
-    //
-    // With parallel_stages=1 that was harmless: one lane means producer and
-    // consumer share a stream and FIFO ordering fences them implicitly. GPU-split
-    // broke it. Lanes draw distinct NON-BLOCKING pool streams (lane.cpp) and
-    // every stage runs under CUDAStreamGuard on its lane's stream
-    // (gpu_runner.cpp), so a consumer enqueued against a tensor whose producing
-    // kernels were still in flight — reading it half-written.
-    //
-    // Observed on job 30925710: lane 0 produced image_encode/guide
-    // (ptr=0x7f35a41b0000) and lane 1's dit_sample consumed that exact buffer,
-    // with both denoises degraded (std 0.74 and 0.66 against a ~1.05 median).
-    // The fingerprints looked clean because reading them calls .item(), which
-    // synchronises — the probe hid the very race it was measuring.
-    //
-    // This is a STREAM wait, not a host sync: it orders the consumer's kernels
-    // behind the producer's for this one tensor and blocks no thread, so lanes
-    // keep running concurrently.
-    if (ready && t.defined() && t.device().is_cuda() && t.device() == want_device) {
-        // RESTORE-ON-THROW here too (round-6): the slot is already consumed
-        // and a sticky context throws from the guard or the block().
-        try {
-            c10::cuda::CUDAGuard g(t.device());
-            static_cast<c10::cuda::CUDAEvent*>(ready.get())
-                ->block(c10::cuda::getCurrentCUDAStream(t.device().index()));
-        } catch (...) { restore_slot(); throw; }
-    }
-
-    if (t.defined() && t.device() != want_device) {
-        const torch::Device source_device = t.device();
-        const std::size_t bytes = static_cast<std::size_t>(t.nbytes());
-        lk.unlock();
-        // Order both current streams after the recorded producer. The explicit
-        // peer-copy path may use either stream, depending on transport support.
-        const auto xfer_t0 = std::chrono::steady_clock::now();
-        // Keep t as the original source until copying and both stream waits
-        // succeed. A failed copy can then restore the exact tensor and fence.
-        try {
-            // Source-stream fence (see the comment above the try).
-            if (ready && source_device.is_cuda()) {
-                c10::cuda::CUDAGuard sg(source_device);
-                static_cast<c10::cuda::CUDAEvent*>(ready.get())
-                    ->block(c10::cuda::getCurrentCUDAStream(source_device.index()));
+    // These strong owners survive cancellation, slot removal and all copy/error
+    // paths. Restoration is restricted to the exact publication consumed above.
+    torch::Tensor result;
+    const auto transfer_start = std::chrono::steady_clock::now();
+    try {
+        if (ready && source.defined()) {
+            auto& event = *static_cast<c10::cuda::CUDAEvent*>(ready.get());
+            if (!source.is_cuda()) {
+                event.synchronize();
+            } else {
+                c10::cuda::CUDAGuard guard(source.device());
+                event.block(c10::cuda::getCurrentCUDAStream(source.device().index()));
             }
-            // Destination-stream fence (ditto).
-            if (ready && want_device.is_cuda()) {
-                c10::cuda::CUDAGuard dg(want_device);
-                static_cast<c10::cuda::CUDAEvent*>(ready.get())
-                    ->block(c10::cuda::getCurrentCUDAStream(want_device.index()));
+            if (want_device.is_cuda() && source.device() != want_device) {
+                c10::cuda::CUDAGuard guard(want_device);
+                event.block(c10::cuda::getCurrentCUDAStream(want_device.index()));
             }
-            t = copy_stage_tensor(t, want_device);
-        } catch (...) {
-            lk.lock();
-            auto it_r = slots_.find({stage_id, slot});
-            if (it_r != slots_.end()) {
-                if (!it_r->second.tensor.defined()) it_r->second.tensor = t;
-                // Restore the producer fence with the tensor: the last take
-                // cleared it from the slot above, and a retried take() with a
-                // null ready_event skips every stream/device fence -- the
-                // unfenced cross-device read this file's history documents.
-                if (!it_r->second.ready_event) it_r->second.ready_event = ready;
-                ++it_r->second.refcount;
-            }
-            throw;
         }
-        const double xfer_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - xfer_t0).count();
+        result = copy_stage_tensor(source, want_device);
+        if (result.defined() && result.is_cuda()) {
+            c10::cuda::CUDAGuard guard(result.device());
+            result.record_stream(c10::cuda::getCurrentCUDAStream(result.device().index()));
+        }
+    } catch (...) {
+        std::unique_lock lock(mu_);
+        const auto it = slots_.find({stage_id, slot});
+        if (it != slots_.end() && it->second.generation == generation) {
+            auto& input = it->second;
+            ++input.refcount;
+            if (!input.tensor.defined()) input.tensor = source;
+            if (!input.ready_event) input.ready_event = ready;
+        }
+        throw;
+    }
 
-        const int src_idx = source_device.is_cuda() ? source_device.index() : -1;
-        const int dst_idx = want_device.is_cuda() ? want_device.index() : -1;
-        // This duration includes the dependency and completion waits for this hop.
-        spdlog::debug("[stage-xfer] {} slot={} cuda:{} -> cuda:{} {:.2f} MiB in {:.1f} ms ({:.2f} GB/s)",
-                      stage_id, slot, src_idx, dst_idx,
-                      bytes / (1024.0 * 1024.0), xfer_ms,
-                      xfer_ms > 0.0 ? (bytes / 1e9) / (xfer_ms / 1e3) : 0.0);
-        // Publish TransferDone (events.hpp). Subscribers (http_server WS
-        // forwarder + future scheduler observers) see cross-GPU handoff
-        // costs. The condvar above already woke this consumer; the event
-        // is for observers, not synchronisation.
-        EventBus* bus = nullptr;
-        {
-            std::lock_guard ebmu(g_stage_bus_event_bus_mu);
-            bus = g_stage_bus_event_bus;
+    torch::Tensor retired;
+    std::shared_ptr<void> retired_event;
+    ReadyDrop retired_drop{retired_event};
+    {
+        std::unique_lock lock(mu_);
+        const auto it = slots_.find({stage_id, slot});
+        if (it != slots_.end() && it->second.generation == generation &&
+            it->second.refcount == 0) {
+            retired = std::move(it->second.tensor);
+            retired_event = std::move(it->second.ready_event);
         }
-        if (bus) {
-            bus->publish(TransferDone{
-                /*stage_id=*/std::string{},     // consumer's id not tracked by StageBus
-                /*source_stage_id=*/stage_id,
-                /*source_gpu=*/source_device.is_cuda() ? source_device.index() : -1,
-                /*dest_gpu=*/  want_device.is_cuda()   ? want_device.index()   : -1,
-                /*bytes=*/     bytes});
-        }
-        return t;
     }
-    // SAME-DEVICE path. Also needs the fence, and this is the common case: with
-    // parallel_stages > 1 the producer and consumer are different lanes of ONE
-    // card with different streams, and the placer PREFERS the idle sibling lane
-    // (busy_status()/pending_work() are per-lane, and the producing lane stays
-    // Busy to the end of its runner iteration). Nothing here moved data, so
-    // there was no ATen copy to piggyback ordering on at all.
-    //
-    // record_stream is the other half: the storage was allocated on the
-    // producer's stream, so without telling the caching allocator the consumer
-    // stream is also using it, the block can be handed to a new allocation while
-    // the consumer's kernels are still reading it.
-    if (t.defined() && t.device().is_cuda() && want_device.is_cuda()) {
+    if (source.defined() && source.device() != want_device) {
+        const auto bytes = static_cast<std::size_t>(source.nbytes());
+        const auto elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - transfer_start).count();
+        // Observation cannot turn a successfully consumed input into a failed
+        // take: the retry cache is installed by the caller after this returns.
         try {
-            c10::cuda::CUDAGuard g(want_device);
-            const auto cur = c10::cuda::getCurrentCUDAStream(want_device.index());
-            if (ready) static_cast<c10::cuda::CUDAEvent*>(ready.get())->block(cur);
-            t.record_stream(cur);
-        } catch (...) { restore_slot(); throw; }
+            const auto src = source.is_cuda() ? source.device().index() : -1;
+            const auto dst = want_device.is_cuda() ? want_device.index() : -1;
+            spdlog::debug("[stage-xfer] {} slot={} cuda:{} -> cuda:{} {:.2f} MiB in {:.1f} ms",
+                          stage_id, slot, src, dst, bytes / (1024.0 * 1024.0), elapsed);
+            if (auto* bus = current_event_bus())
+                bus->publish(TransferDone{t_load_stage_id, stage_id, src, dst, bytes});
+        } catch (...) {}
     }
-    return t;
+    return result;
 }
 
-bool StageBus::published(const std::string& stage_id, int slot) const
-{
-    std::shared_lock lk(mu_);
-    auto it = slots_.find({stage_id, slot});
+bool StageBus::published(const std::string& stage_id, int slot) const {
+    std::shared_lock lock(mu_);
+    const auto it = slots_.find({stage_id, slot});
     return it != slots_.end() && it->second.published;
 }
 
-void StageBus::clear()
-{
-    {
-        std::unique_lock lk(mu_);
-        // Park every fence BEFORE the container drops it (round-6).
-        for (auto& [key, slot] : slots_) drop_event(slot.ready_event);
-        slots_.clear();
+std::vector<torch::Tensor> StageBus::retained_inputs(const std::vector<OutputRef>& refs) const {
+    std::vector<torch::Tensor> result(refs.size());
+    std::shared_lock lock(mu_);
+    for (std::size_t index = 0; index < refs.size(); ++index) {
+        const auto& ref = refs[index];
+        const auto it = slots_.find({ref.producer_stage_id, ref.slot});
+        if (it != slots_.end() && it->second.published && it->second.refcount > 0)
+            result[index] = it->second.tensor;
     }
-    // Wake any consumer parked in take(): its slot is gone now, so it will
-    // re-check the predicate, find the slot absent, and throw (abort) rather
-    // than sleep forever.
-    cv_.notify_all();
+    return result;
 }
 
-void StageBus::clear_stages(const std::vector<std::string>& stage_ids)
-{
+void StageBus::clear() {
+    decltype(slots_) retired;
+    {
+        std::unique_lock lock(mu_);
+        slots_.swap(retired);
+    }
+    for (auto& [key, slot] : retired) drop_event(slot.ready_event);
+}
+
+void StageBus::clear_stages(const std::vector<std::string>& stage_ids) {
     if (stage_ids.empty()) return;
-    std::unordered_set<std::string> ids(stage_ids.begin(), stage_ids.end());
+    const std::unordered_set<std::string> ids(stage_ids.begin(), stage_ids.end());
+    // Extract preallocated map nodes. CUDA tensor/event destruction is outside
+    // the bus lock even when terminal cancellation arrives during another copy.
+    std::vector<decltype(slots_)::node_type> retired;
     {
-        std::unique_lock lk(mu_);
-        for (auto it = slots_.begin(); it != slots_.end(); ) {
-            // Erasing the Slot drops its held tensor (host + any CUDA storage).
-            // Its fence is parked first: this is the ordinary failure path
-            // of a job that died on a sticky card (round-6, see drop_event).
-            if (ids.count(it->first.first)) {
-                drop_event(it->second.ready_event);
-                it = slots_.erase(it);
-            } else {
-                ++it;
-            }
+        std::unique_lock lock(mu_);
+        retired.reserve(slots_.size());
+        for (auto it = slots_.begin(); it != slots_.end();) {
+            if (ids.contains(it->first.first)) retired.push_back(slots_.extract(it++));
+            else ++it;
         }
     }
-    // Wake any consumer parked in take() on one of the erased slots so it
-    // throws (abort) instead of blocking forever — the path that frees a GPU
-    // runner thread wedged behind a force-failed job.
-    cv_.notify_all();
-}
-
-std::size_t StageBus::evacuate_to_host(const std::vector<std::string>& stage_ids)
-{
-    if (stage_ids.empty()) return 0;
-    std::unordered_set<std::string> ids(stage_ids.begin(), stage_ids.end());
-    std::size_t moved = 0;
-    std::unique_lock lk(mu_);
-    for (auto& [key, slot] : slots_) {
-        if (!ids.count(key.first)) continue;
-        if (!slot.published || !slot.tensor.defined()) continue;
-        if (!slot.device.is_cuda()) continue;   // already parked, or never was on a card
-        // Blocking D2H under the lock: a consumer that wakes mid-move would
-        // otherwise observe a half-swapped slot. The tensors here are latents,
-        // not weights, so the copy is milliseconds — and the alternative is a
-        // job that never runs at all.
-        const double mib = static_cast<double>(slot.tensor.numel()
-                                               * slot.tensor.element_size()) / (1024.0 * 1024.0);
-        const int src = slot.device.index();
-        // PRODUCER FENCE, the same one take() blocks on. This copy runs on the
-        // CALLING thread's current stream for the source device — the
-        // SchedulerDriver loop thread, which holds no CUDAStreamGuard, so it is
-        // the default stream. Under parallel_stages > 1 the producer ran on a
-        // non-blocking pool stream with no implicit ordering against it, so
-        // without this the D2H can read a latent whose producing kernels are
-        // still in flight. take() was given this fence explicitly; this path
-        // was simply missed.
-        if (slot.ready_event) {
-            c10::cuda::CUDAGuard g(slot.device);
-            static_cast<c10::cuda::CUDAEvent*>(slot.ready_event.get())
-                ->block(c10::cuda::getCurrentCUDAStream(src));
-        }
-        slot.tensor = slot.tensor.to(torch::kCPU, /*non_blocking=*/false);
-        slot.device = torch::Device(torch::kCPU);
-        // The tensor now lives on the host; the device event describes a stream
-        // this slot no longer has anything on, so a later take() must not block
-        // on it.
-        drop_event(slot.ready_event);
-        ++moved;
-        spdlog::info("[stage-limbo] parked {} slot={} ({:.2f} MiB) cuda:{} -> host; card released while the job waits",
-                     key.first, key.second, mib, src);
-    }
-    return moved;
+    for (auto& node : retired) drop_event(node.mapped().ready_event);
 }
 
 }  // namespace foxburrow

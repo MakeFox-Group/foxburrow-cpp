@@ -458,6 +458,9 @@ void WorkQueue::on_stage_complete(const StageId& id) {
         if (!owner || current == jobs_.end() || current->second != owner) return;
         // Only the executor calls this after its completion barrier. A late
         // or repeated completion cannot reopen a terminal stage or job.
+        const auto job_state = owner->state();
+        if (job_state == JobState::Done || job_state == JobState::Failed ||
+            job_state == JobState::Cancelled) return;
         const StageState cur = it->second.stage->state();
         if (cur == StageState::Done || cur == StageState::Cancelled || cur == StageState::Failed) {
             return;
@@ -482,9 +485,10 @@ void WorkQueue::on_stage_complete(const StageId& id) {
         // StageDone for the just-finished stage (PLAN.md §1.9 — event
         // catalog completion; consumed by the scheduler for
         // wake-on-finish and by per-op observability).
-        bus_->publish(StageDone{id, done_job_id, /*duration_ms=*/0.0});
+        try { bus_->publish(StageDone{id, done_job_id, /*duration_ms=*/0.0}); }
+        catch (...) {}
         for (const auto& [sid, jid] : newly_ready) {
-            bus_->publish(StageReady{sid, jid});
+            try { bus_->publish(StageReady{sid, jid}); } catch (...) {}
         }
     }
     if (result) on_job_complete(*completed_owner, std::move(*result));

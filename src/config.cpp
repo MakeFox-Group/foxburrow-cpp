@@ -185,6 +185,21 @@ bool gpu_allows_model(const GpuConfig& g, const std::string& model_id) {
     return check(g.allow_models);
 }
 
+int gpu_placement_preference(const GpuConfig& g, const std::string& op_tag,
+                            const std::string& engine, const std::string& model_id) {
+    int preference = static_cast<int>(g.prefer_stages.count(op_tag))
+                   + static_cast<int>(g.prefer_engines.count(engine));
+    for (const auto& preferred : g.prefer_models) {
+        if (model_id == preferred ||
+            (model_id.size() > preferred.size() && model_id.starts_with(preferred)
+             && (model_id[preferred.size()] == '.' || model_id[preferred.size()] == '#'))) {
+            ++preference;
+            break;
+        }
+    }
+    return preference;
+}
+
 void expand_op_gates(GpuConfig& g) {
     const auto& groups = op_groups();
     const auto& known  = known_op_tags();
@@ -1175,6 +1190,12 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         for (const auto& t : split_csv(get_or<std::string>(s, "deny_stages", ""))) {
             g.deny_stages.insert(t);
         }
+        for (const auto& t : split_csv(get_or<std::string>(s, "prefer_stages", "")))
+            g.prefer_stages.insert(t);
+        for (const auto& t : split_csv(get_or<std::string>(s, "prefer_engines", "")))
+            g.prefer_engines.insert(t);
+        for (const auto& t : split_csv(get_or<std::string>(s, "prefer_models", "")))
+            g.prefer_models.insert(t);
         // deny_capabilities — hard subtraction applied after compute_derived_caps
         // builds the cap set. Validated against the canonical capability list so
         // typos hard-error instead of silently allowing the cap through.

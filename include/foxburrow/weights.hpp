@@ -21,6 +21,15 @@
 
 namespace foxburrow {
 
+// H3 keeps multiplicative conditioning and rotary metadata in fp32. Packed
+// payloads never enter a numeric cast even when a newer export reuses a name.
+inline bool h3_host_fp32_weight(std::string_view key, c10::ScalarType dtype) {
+    return at::isFloatingType(dtype) && dtype != at::kFloat8_e4m3fn &&
+        dtype != at::kFloat8_e5m2 && dtype != at::kFloat8_e4m3fnuz && dtype != at::kFloat8_e5m2fnuz &&
+        (key.find("adaln_proj.linear.") != std::string_view::npos ||
+         key == "adaln_t_table" || key == "rope.inv_freq");
+}
+
 // One declared allocation per component storage layout. Page locking is a
 // transport property: a refused pin uses one pageable allocation of the same
 // capacity, never partial slabs plus unplanned per-tensor allocations.
@@ -150,9 +159,13 @@ public:
     // Reserve one complete storage layout before worker fan-out. Pinned and
     // pageable storage use the same capacity and offsets. False means no
     // allocation was obtained; staging never grows an underestimated layout.
-    bool reserve_storage(std::size_t bytes) noexcept;
+    bool reserve_storage(std::size_t bytes);
+    using StorageAllocator = std::function<std::shared_ptr<HostStorageClaim>(std::size_t)>;
+    void set_storage_allocator(StorageAllocator allocator) { storage_allocator_ = std::move(allocator); }
     // Install before allocating this component's storage.
     void retain_preparation(std::shared_ptr<HostStorageClaim> lifetime);
+    // Retain a shared physical source allocation without making another copy.
+    void retain_storage(std::shared_ptr<HostWeightSlab> storage);
     void insert_host(std::string stripped_key, const torch::Tensor& cpu_tensor);
 
     // Thread-safe placement into declared storage, followed by direct conversion.
@@ -236,6 +249,7 @@ public:
 private:
     // Declared first so storage is destroyed before its preparation claim.
     std::shared_ptr<HostStorageClaim> preparation_lifetime_;
+    StorageAllocator storage_allocator_;
     struct DigestCache;
     void invalidate_digest();
     std::shared_ptr<DigestCache> digest_cache_;
@@ -286,10 +300,12 @@ private:
 
 inline Weights capture_module_to_host(torch::nn::Module& m,
                                       std::string label,
-                                      c10::ScalarType dt) {
+                                      c10::ScalarType dt,
+                                      Weights::StorageAllocator allocator) {
     torch::NoGradGuard ng;
     const std::string label_copy = label;
     Weights w(std::move(label), /*prefix=*/"", dt, /*home_node=*/-1);
+    w.set_storage_allocator(std::move(allocator));
     // A DEFINED parameter with zero elements is the signature of a module whose
     // weights have been moved somewhere this function cannot see. The concrete
     // case is in-place fp8 quantisation: LinearImpl::quantize_to_fp8 stores
@@ -328,35 +344,38 @@ inline Weights capture_module_to_host(torch::nn::Module& m,
         return static_cast<std::size_t>(t.numel())
              * static_cast<std::size_t>(c10::elementSize(t.scalar_type()));
     };
-    std::size_t want = 0, n_pinned = 0;
+    std::size_t want = 0;
+    const auto add_storage = [&](const torch::Tensor& tensor) {
+        const auto bytes = HostWeightSlab::aligned_bytes(host_bytes_of(tensor));
+        if (want > SIZE_MAX - bytes) throw std::overflow_error("captured host storage size overflow");
+        want += bytes;
+    };
     for (const auto& kv : m.named_parameters(/*recurse=*/true)) {
         const auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;
-        want += host_bytes_of(t); ++n_pinned;
+        add_storage(t);
     }
     for (const auto& kv : m.named_buffers(/*recurse=*/true)) {
         const auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;
-        want += host_bytes_of(t); ++n_pinned;
+        add_storage(t);
     }
     // Per-tensor 256-byte alignment slack, so the sizing pass cannot come up
     // short and spill tensors onto the pageable fallback.
-    w.reserve_storage(want + n_pinned * 256);
-    // D2H into a temporary, then straight into the slab: peak host cost is the
-    // slab plus ONE tensor, never a second full copy of the model.
-    const auto to_host = [&host_bytes_of](const torch::Tensor& t) {
+    if (!w.reserve_storage(want)) throw std::runtime_error("captured host storage allocation failed");
+    const auto to_host = [&host_bytes_of, &w](const torch::Tensor& t) {
         // D2H phase (io_meter): capturing a live module back to host is the
         // only device->host bulk move on the load paths, and it is what a
         // module-captured master (the encoders, the VAEs) pays at capture.
         IoScope _io(IoPhase::D2H, host_bytes_of(t));
-        return t.detach().to(torch::kCPU).contiguous();
+        return w.stage_host(t.detach());
     };
     std::size_t stripped = 0;
     for (const auto& kv : m.named_parameters(/*recurse=*/true)) {
         const auto& t = kv.value();
         if (!t.defined()) continue;
         if (t.numel() == 0) { ++stripped; continue; }
-        w.insert_host(kv.key(), to_host(t));
+        w.insert(kv.key(), to_host(t));
     }
     if (stripped) {
         spdlog::warn("[weights] capture '{}': {} defined parameter(s) had zero "
@@ -368,7 +387,7 @@ inline Weights capture_module_to_host(torch::nn::Module& m,
     for (const auto& kv : m.named_buffers(/*recurse=*/true)) {
         const auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;
-        w.insert_host(kv.key(), to_host(t));
+        w.insert(kv.key(), to_host(t));
     }
     w.finalize();
     return w;

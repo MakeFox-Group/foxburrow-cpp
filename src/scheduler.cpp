@@ -4,7 +4,6 @@
 #include "foxburrow/scheduler.hpp"
 
 #include "foxburrow/sdxl_component_owner.hpp"   // ComponentSizes::unet_bytes
-#include "foxburrow/cost_model.hpp"          // vram_coeff::kSdxlUnetGateBpp
 #include "foxburrow/eviction_tier.hpp"   // §S.1.13 tiered eviction ladder
 #include "foxburrow/forced_ladder.hpp"   // § forcing: argmin-externality forced target
 #include "foxburrow/broker.hpp"   // spec §7.9 keeper-lease protection
@@ -38,6 +37,11 @@ bool gpu_op_allowed(int gpu_index, const std::string& op_tag) {
 }
 
 namespace { std::function<bool(int, const std::string&)> g_gpu_model_allowed; }
+namespace { std::function<int(int, const std::string&, const ModelRef&)> g_gpu_preference; }
+void install_gpu_placement_preference(
+    std::function<int(int, const std::string&, const ModelRef&)> fn) {
+    g_gpu_preference = std::move(fn);
+}
 void install_gpu_model_allowed(std::function<bool(int, const std::string&)> fn) {
     g_gpu_model_allowed = std::move(fn);
 }
@@ -50,9 +54,8 @@ bool gpu_stage_allowed(int lane, const Stage& stage) {
     const auto keys = stage.keep_set(card);
     for (const auto& key : keys)
         if (!key.ref.label.empty() && !gpu_model_allowed(lane, key.ref.label)) return false;
-    if (keys.empty() && stage.role() == StageRole::Atomic)
-        return gpu_model_allowed(lane, stage.model_ref().label);
-    return true;
+    const auto model = stage.model_ref();
+    return model.label.empty() || gpu_model_allowed(lane, model.label);
 }
 
 namespace {
@@ -92,9 +95,9 @@ double transfer_ms(int source_gpu, int target_gpu,
                    const std::string& /*source_label*/ = {})
 {
     if (bytes == 0) return 0.0;
-    const double gb = bytes / (1024.0 * 1024.0 * 1024.0);
+    const double gb = static_cast<double>(bytes) / 1e9;
     // Source on the same GPU → near-free.
-    if (source_gpu == target_gpu) return 0.5;
+    if (source_gpu == target_gpu) return 0.0;
     // Source on a peer GPU → device-to-device transfer. It crosses BOTH cards' uplinks
     // (through the shared switch, or up to the CPU and back down), so the bottleneck is
     // the slower of the two topology paths.
@@ -553,9 +556,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         const auto keys = sch.keep_keys_for ? sch.keep_keys_for(card) : std::vector<ContentKey>{};
         for (const auto& key : keys)
             if (!key.ref.label.empty() && !gpu_model_allowed(lane, key.ref.label)) return false;
-        if (keys.empty() && classify_stage(sch.op_tag) == StageRole::Atomic)
-            return gpu_model_allowed(lane, sch.model_ref.label);
-        return true;
+        return sch.model_ref.label.empty() || gpu_model_allowed(lane, sch.model_ref.label);
     };
 
     // Validate the pin's explicit configuration errors up front. A valid pin
@@ -600,130 +601,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // victim is the occupant of the slot being claimed, so it is decided at the
     // moment of the load rather than pre-planned at placement.
 
-    // Per-card pixel ceiling — SAME basis as the submit-time wont_fit gate
-    // (Dispatcher::pixel_limits): output pixels a GPU can host after full
-    // eviction (minus pinned), keeping ONE resident model component. PER-FAMILY:
-    // a Z-Image / Flux2 job must be sized with the DiT Bpp + the DiT resident
-    // reserve, NOT SDXL's UNet Bpp + 5 GiB UNet reserve — applying SDXL's
-    // ~5 GiB carve-out and 1280 Bpp to a streamed-DiT job under-counted the
-    // pixels a card could host and falsely hard-skipped cards that fit (an
-    // own-family deadlock on small cards). The family is read once from the
-    // stage op_tag prefix; the resident-component match + the keep-reserve +
-    // the Bpp all switch together. Mirrors stage_decomposers.cpp's per-family
-    // streamed-DiT feasibility sizing so the gate and stage math agree.
-    //
-    //   family       keep-reserve component            Bpp
-    //   sdxl         resident UNet (or 5 GiB fallback)  kSdxlUnetGateBpp
-    //   zimage       resident s3_dit (or fallback)      kZImageDitGateBpp
-    //   flux2        streamed DiT peak (flux2_dit)      kFlux2DitGateBpp
-    // Anima (Cosmos-Predict2-2B) is a RESIDENT-load family (no block-streaming): the
-    // whole DiT+Qwen+VAE stack stays co-resident, so it gets its OWN keep-reserve
-    // (the full stack) + Bpp. Without this branch anima_* op_tags fell through to
-    // GateFam::Sdxl — a 5 GiB phantom-UNet reserve + SDXL Bpp — which mis-sized the
-    // per-card pixel ceiling and could hard-skip cards that actually fit (the wedge).
-    // Wan (video) is a resident-load family too, but its footprint is sized by
-    // EFFECTIVE pixels (width × height × latent frames), not image area — see
-    // vram_coeff::kWanDitGateBpp. WanDitSampleStage::footprint_pixels() reports
-    // in the same unit, so this gate and the stage agree by construction.
-    // ONE TABLE, one row per family. This was an enum plus FIVE parallel
-    // conditional chains keyed by it -- keep_family, keep_subkind,
-    // keep_fallback, gate_bpp, and the streamed test inside the capacity lambda
-    // -- so adding a family meant five edits in five places and forgetting one
-    // was silent. That is not hypothetical: anima_* had no branch and fell
-    // through to the SDXL row, taking a 5 GiB phantom-UNet reserve and SDXL's
-    // coefficient, which mis-sized the pixel ceiling and hard-skipped cards that
-    // actually fit. A missing row now costs the SDXL default too -- but there is
-    // one row to add rather than five, and the columns cannot disagree.
-    struct GateProfile {
-        ModelFamily fam;        // matched against the stage's OWN ModelRef
-        const char* family;     // residency family
-        const char* subkind;    // residency subkind holding the keep-reserve
-        std::size_t fallback;   // keep-reserve when nothing is resident yet
-        double      bpp;        // bytes per output pixel
-        // Use the CONSTANT keep-reserve rather than ratcheting it up from what
-        // is resident. Only Flux2, and that is the pre-existing behaviour
-        // preserved exactly -- this table is a refactor and must not change what
-        // the gate decides.
-        //
-        // The distinction is genuinely per-family and not simply "does it
-        // stream": Z-Image, LTX and H3 stream too, but their resident window is
-        // a fair basis for the reserve, whereas Flux2's is so much smaller than
-        // its file that ratcheting from it under-reserves. Widening this flag is
-        // a real behaviour change and wants its own measurement, not a tidy-up.
-        bool        constant_reserve;
-    };
-    static constexpr GateProfile kGateProfiles[] = {
-        {ModelFamily::ZImage,    "zimage", "s3_dit",    vram_coeff::kZImageDitReserveBytes, vram_coeff::kZImageDitGateBpp, false},
-        {ModelFamily::Flux2,     "flux2",  "flux2_dit", vram_coeff::kFlux2DitReserveBytes,  vram_coeff::kFlux2DitGateBpp,  true },
-        {ModelFamily::Anima,     "anima",  "anima_dit", vram_coeff::kAnimaStackReserveBytes,vram_coeff::kAnimaDitGateBpp,  false},
-        {ModelFamily::LTX,       "ltx",    "ltx_dit",   vram_coeff::kLtxDitReserveBytes,    vram_coeff::kLtxDitGateBpp,    false},
-        {ModelFamily::MinimaxH3, "h3",     "h3_dit",    vram_coeff::kH3DitBytesNvfp4,       vram_coeff::kH3DitGateBpp,     false},
-        {ModelFamily::Unknown,   "sdxl",   "unet",      vram_coeff::kSdxlUnetReserveBytes,  vram_coeff::kSdxlUnetGateBpp,  false},
-    };
-    // MATCH ON THE STAGE'S OWN ModelRef, not on an op_tag prefix.
-    //
-    // The family is already decided -- the decomposer stamped it when it built
-    // the stage -- so re-deriving it from a string here is a second, weaker
-    // answer to a question already answered. The plan calls this out because the
-    // failure mode is silent and severe: a mis-typed or renamed prefix does not
-    // fail to compile, it picks the WRONG ROW, and the wrong row is a different
-    // keep-reserve and a different coefficient. That is exactly how anima_* came
-    // to take SDXL's 5 GiB phantom-UNet reserve.
-    //
-    // The last row is the default and matches nothing by family (Unknown), which
-    // keeps SDXL's behaviour for anything unclassified.
-    const GateProfile* prof = &kGateProfiles[std::size(kGateProfiles) - 1];
-    for (const auto& p : kGateProfiles) {
-        if (p.fam != ModelFamily::Unknown && p.fam == sch.model_ref.family) { prof = &p; break; }
-    }
-    const std::size_t keep_fallback = prof->fallback;   // (family/subkind no longer read: host_pixels takes no keep-reserve)
-    const double      gate_bpp      = prof->bpp;
-    // `assume_idle` = ignore OTHER jobs' transient stage pins, answering "could this
-    // card ever host this stage" rather than "is it free this instant".
-    //
-    // SdxlComponentOwner pins a stage's components only for the DURATION of that
-    // stage (component_manager.cpp: release -> pin(false) on finish), so a pinned
-    // entry means "busy right now", NOT "permanently reserved". Charging those
-    // bytes against capacity made a BUSY card look like a card that is too SMALL —
-    // a 640x640 video was refused "resolution too large" on a 15.8 GiB card because
-    // an SDXL UNet happened to be mid-forward on it. The genuinely permanent terms
-    // (the card's reserved_vram, our own family's keep-reserve, and the pinned
-    // WORKSPACE) are counted in both modes.
-    auto gpu_pixel_capacity = [&](int idx, bool assume_idle = false) -> std::size_t {
-        auto& gg = gpus.lane(idx).card();
-        // One way this gate cannot be evaluated now: the card has no carved
-        // arena, reported as 0 and meaning "unknown → do not gate". The second
-        // case this used to guard against -- cudaMemGetInfo returning nothing,
-        // observed on WSL2 -- cannot arise: we no longer ask the driver, we
-        // report our own carve.
-        // ONE implementation, on the card. This lambda used to carry its own
-        // copy of the arithmetic that Dispatcher::worker_generate_pixels also
-        // carries -- same inputs, same formula, free to drift, and they did:
-        // the dispatcher counted stage pins in a ceiling it calls STATIC, so
-        // the advertised maximum resolution fell while a card was busy while
-        // placement used a different number. Both now call Gpu::host_pixels.
-        //
-        // The only per-family input left here is the keep-reserve, which is a
-        // question about the MODEL rather than about the card: for Flux2 the
-        // DiT is block-streamed (resident bytes << file), so the streamed-peak
-        // constant is right and must not be ratcheted up from the small
-        // resident window; for SDXL and Z-Image the UNet/DiT is fully resident,
-        // so the measured resident bytes are the truth when present.
-        // host_pixels deliberately does NOT subtract a keep-reserve (gpu.cpp: a
-        // reservation for work that has not arrived is evictable); the snapshot
-        // scan that used to compute one here was dead work.
-        return gg.host_pixels(gate_bpp, /*keep_reserve=*/0, keep_fallback, assume_idle);
-    };
-    // A pixel-bounded job is placed ONLY on a GPU big enough to host it; a
-    // too-small GPU is hard-skipped (never OOM'd). output_pixels==0 (text
-    // encode, tag, finalize) fits everywhere.
-    // The OPERATOR's per-card ceiling, independent of the VRAM-derived capacity
-    // above: `max_output_edge` is documented and parsed per [GPU-<uuid>] and in
-    // [defaults], and until now NOTHING read the per-card value — three comments
-    // claimed it "gates placement" while only the fleet-wide MAXIMUM was applied,
-    // at submit. So the shipped example's asymmetric fleet (one card 4096, one
-    // 2048) would happily place a 4096 stage on the 2048 card whenever that card
-    // won on load and residency. Unset (0) means no INI, which keeps the gate off.
+    // Geometry policy is independent of memory. Physical fit is answered only
+    // by the stage resource plan and the allocator commitment transaction.
     auto card_allows_edge = [&](int idx) -> bool {
         if (sch.output_edge == 0) return true;
         const int cap = gpus.lane(idx).card().max_output_edge();
@@ -755,24 +634,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     };
 
     auto card_fits = [&](int idx) -> bool {
-        return card_allows_edge(idx)
-            && card_vram_feasible(idx)
-            && (sch.output_pixels == 0
-                || sch.output_pixels <= gpu_pixel_capacity(idx));
-    };
-    // Would it fit once the card is idle? Distinguishes "wait your turn" from
-    // "this card can never do this", which are opposite outcomes: the first must
-    // queue, the second must fail.
-    auto card_fits_when_idle = [&](int idx) -> bool {
-        // The edge ceiling is policy, not pressure — an idle card does not gain
-        // permission, so "can never do this" is the correct verdict for it and
-        // the caller must fail rather than queue. The VRAM ceiling behaves the
-        // same way: it already assumes everything evictable is gone, so going
-        // idle cannot improve it.
-        return card_allows_edge(idx)
-            && card_vram_feasible(idx)
-            && (sch.output_pixels == 0
-                || sch.output_pixels <= gpu_pixel_capacity(idx, /*assume_idle=*/true));
+        return card_allows_edge(idx) && card_vram_feasible(idx);
     };
 
     // IDLE-FIRST HARD FILTER. Per direction "Weighting alone should never
@@ -900,36 +762,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             continue;
         }
 
-        // Per-card fit gate: never place a pixel-bounded job on a GPU too
-        // small to hold it (it would OOM). When no idle GPU fits, the job
-        // falls through to a busy FITTING GPU below and queues behind it.
         if (!card_fits(static_cast<int>(i))) {
-            // BUSY vs TOO SMALL. If it would fit on this card once idle, the card is
-            // merely occupied — defer so the stage QUEUES behind the running work and
-            // evicts it when its turn comes, exactly like any other family switching
-            // onto a card. Reporting that as a permanent "resolution too large"
-            // terminalized jobs that would have run fine moments later.
-            const bool idle_fits = card_fits_when_idle(static_cast<int>(i));
-            // Throttled per (gpu, op), like the two sibling diagnostics below.
-            // A stage that does not fit stays Pooled and re-enters place() every
-            // tick, so this warned on every too-small card on every tick — tens
-            // of lines per second for as long as the fitting card stayed busy.
-            if (placement_warn_due(static_cast<int>(i), sch.op_tag)) {
-                spdlog::warn("[{}] fit gate {} {}: needs {} px, capacity {} px "
-                             "(idle capacity {} px, gate_bpp={:.0f})",
-                             lane_tag(gpus, static_cast<int>(i)),
-                             idle_fits ? "DEFERRED (busy)" : "REFUSED (too large)",
-                             sch.op_tag, sch.output_pixels,
-                             gpu_pixel_capacity(static_cast<int>(i)),
-                             gpu_pixel_capacity(static_cast<int>(i), true), gate_bpp);
-            }
-            if (idle_fits) {
-                deferred_busy = true;
-                last_reason = lane_tag(gpus, static_cast<int>(i)) + " busy (transient)";
-            } else {
-                last_reason = "won't fit on " + lane_tag(gpus, static_cast<int>(i))
-                            + " (resolution too large for this GPU)";
-            }
+            last_reason = lane_tag(gpus, static_cast<int>(i))
+                        + (card_allows_edge(static_cast<int>(i))
+                            ? " cannot fit a declared execution plan"
+                            : " exceeds configured output edge");
             continue;
         }
 
@@ -1246,6 +1083,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // and so reported fits_free on cards that were about to displace
         // several GiB, defeating the argmax's whole purpose.
         vc.fits_free      = (deficit == 0);
+        vc.policy_preference = g_gpu_preference
+            ? g_gpu_preference(static_cast<int>(i), sch.op_tag, sch.model_ref) : 0;
         vcands.push_back(vc);
 
         spdlog::debug("[sched] {} cand {} value={:.0f}ms (switch_cost={:.0f} "

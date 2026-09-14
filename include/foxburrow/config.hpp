@@ -1043,6 +1043,10 @@ struct GpuConfig {
     // the VAE stages and the NVENC stage. Unknown tags are NOT an error here (a
     // stage tag is not a fixed vocabulary the way leaf ops are).
     std::set<std::string> deny_stages;
+    // Advisory tie preferences; these never grant or revoke eligibility.
+    std::set<std::string> prefer_stages;
+    std::set<std::string> prefer_engines;
+    std::set<std::string> prefer_models;
     // Model-level allow/deny gates (foxburrow.ini: allow_models, deny_models).
     // Same logic as ops. Listing a checkpoint label matches the label AND
     // all of its <label>.<subkind> sub-components (clip_l, clip_g, unet,
@@ -1187,6 +1191,8 @@ bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag);
 // allow_models / deny_models sets stored on g are already
 // group-expanded at config-finalize time.
 bool gpu_allows_model(const GpuConfig& g, const std::string& model_id);
+int gpu_placement_preference(const GpuConfig& g, const std::string& op_tag,
+                            const std::string& engine, const std::string& model_id);
 
 // Convert raw allow_ops/deny_ops/allow_models/deny_models strings (as
 // parsed from the INI, with group names un-expanded) into their flat

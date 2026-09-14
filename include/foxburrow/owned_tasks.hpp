@@ -5,6 +5,8 @@
 #include <memory>
 #include <thread>
 #include <utility>
+#include "foxburrow/vmm_space.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 
 namespace foxburrow {
 
@@ -37,7 +39,11 @@ public:
             auto& worker = workers_.back();
             worker.finished = finished;
             worker.thread = std::thread(
-                [finished, task = std::forward<Task>(task)]() mutable {
+                [finished, execution = fb::ExecutionScope::current(),
+                 plan = StageResourcePlanScope::current(),
+                 task = std::forward<Task>(task)]() mutable {
+                    fb::ExecutionScope scope(execution);
+                    StageResourcePlanScope plan_scope(plan);
                     // Task entry points own exception reporting and recovery.
                     task();
                     finished->store(true, std::memory_order_release);

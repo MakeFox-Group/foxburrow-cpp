@@ -148,7 +148,7 @@ std::vector<fb::VmmSpace::SharedAllocation> CardResidency::allocation_refs(Tenan
     std::lock_guard lock(s.mu);
     const auto found = s.rows.find(token);
     if (found == s.rows.end() || !found->second.live || found->second.retiring ||
-        found->second.pins == 0 || found->second.e.payload != payload) return {};
+        found->second.e.payload != payload) return {};
     return found->second.allocations;
 }
 

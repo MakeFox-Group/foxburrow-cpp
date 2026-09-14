@@ -4,6 +4,8 @@
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/safetensors_writer.hpp"
 #include "foxburrow/weights.hpp"
+#include "foxburrow/model_cache.hpp"
+#include "foxburrow/model_loader_gate.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -153,7 +155,8 @@ std::filesystem::path weight_path(const WeightId& id) {
 }
 
 std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label,
-                                    const std::string& prefix, c10::ScalarType dtype) {
+                                    const std::string& prefix, c10::ScalarType dtype,
+    const std::function<std::shared_ptr<HostStorageClaim>(std::size_t)>& allocate) {
     if (!enabled()) return nullptr;
     const auto p = weight_path(id);
     if (p.empty()) return nullptr;
@@ -162,7 +165,23 @@ std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label
 
     const auto t0 = std::chrono::steady_clock::now();
     try {
-        auto f = SafetensorsFile::open(p);
+        std::optional<ModelLoaderGate::Token> gate;
+        auto f = SafetensorsFile::open_selected(p, {""}, std::nullopt,
+            [&](const SafetensorsFile& header, std::size_t bytes) {
+                const auto& metadata = header.metadata();
+                const auto matches = [&](const char* name, const std::string& value) {
+                    const auto item = metadata.find(name);
+                    return item != metadata.end() && item->second == value;
+                };
+                if (!matches("fb_magic", kMagic) || !matches("fb_version", kVersion) ||
+                    !matches("fb_content", id.content) || !matches("fb_variant", id.variant) ||
+                    !matches("fb_policy", id.policy))
+                    throw std::runtime_error("fp8 cache identity mismatch");
+                auto storage = allocate(bytes);
+                gate.emplace(model_loader_gate().acquire());
+                return storage;
+            });
+        gate.reset();
         const auto md = f->metadata();
 
         // IDENTITY IS CHECKED FROM THE FILE, NOT THE NAME. Every field of the
@@ -183,58 +202,9 @@ std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label
         if (keys.empty()) return nullptr;
 
         auto w = std::make_shared<Weights>(label, prefix, dtype, /*home_node=*/-1);
-        // PINNED, AND OWNING. This was a bare materialize(), which hands back a
-        // from_blob VIEW into the file's malloc'd data section whose deleter
-        // holds the SafetensorsFile alive. Two faults in one line:
-        //
-        //  1. PAGEABLE. Every restore of this master then H2D'd out of ordinary
-        //     memory. Measured: a warm fp8 UNet restore moved 3204.9 MiB in
-        //     1107 ms = 3.0 GB/s, on a link whose measured ceiling is 15.76 and
-        //     which reaches ~12 with page-locked pages.
-        //  2. THE MASTER WAS A HAT ON THE FILE -- ~2,300 tensor deleters keeping
-        //     a 3.2 GiB file resident for as long as the master lived. That is
-        //     precisely what capture_file_to_host's own comment calls "the
-        //     retained-file design the master exists to replace", and the fp8
-        //     cache had quietly reintroduced it.
-        //
-        // pin_memory() fixes both: it copies each view into page-locked memory
-        // the master owns, so the file drops at the end of this scope.
-        std::size_t pinned = 0;
-        bool pin_warned = false;
-        // STEER THE SURVIVOR. Every tensor below is pin_memory()'d into
-        // page-locked memory the MASTER owns, and the file is dropped at the end
-        // of this scope — so this loop, not the AllocSteer around the file read,
-        // is what decides which node carries the master's fresh allocations.
-        // Steering only the file buffer places the transient and leaves the
-        // survivor wherever the thread happened to be. (Blocks served from
-        // PyTorch's CachingHostAllocator free list keep the node of their first
-        // allocation; a steer governs misses.)
-        //
-        // materialize() does no dtype conversion here, so the file's own parsed
-        // header sum is the EXACT byte count — no guessed size. ONE ctor for the
-        // whole restore, never one per key: the ctor is ~100-220 us of sysfs.
-        const std::size_t master_bytes = f->sum_bytes_with_prefix("");
-        const numa::AllocSteer steer(master_bytes);
-        // ONE PAGE-LOCK FOR THE MASTER, not one per key (2026-09-05). This
-        // loop used to pin_memory() every tensor: an fp8 SDXL UNet is 2,310
-        // tensors, so each cached master cost 2,310 driver mappings and, via
-        // PyTorch's power-of-two rounding, appreciably more RAM than its own
-        // bytes — none of it returnable when the master was dropped. Exact
-        // size from the parsed header (materialize does no dtype conversion
-        // here), plus per-tensor alignment slack.
-        w->reserve_storage(master_bytes + keys.size() * 256);
-        for (const auto& k : keys) {
-            // stage_host degrades to an owning pageable clone by itself when
-            // the slab could not be had, so the file is released either way.
-            auto host_t = w->stage_host(f->materialize(k));
-            w->insert(k, std::move(host_t));
-        }
-        pinned = w->pinned_bytes();
-        if (pinned == 0 && !pin_warned) {
-            pin_warned = true;
-            spdlog::warn("[fp8w] page-lock refused — this master stays PAGEABLE "
-                         "(H2D at roughly a third of link rate)");
-        }
+        w->retain_storage(f->storage());
+        for (const auto& key : keys) w->insert(key, f->materialize(key));
+        const auto pinned = w->pinned_bytes();
         w->finalize();
 
         // TOUCH IT. mtime is what the reaper sorts on, so without this the cache
@@ -250,6 +220,8 @@ std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label
                      "(no bf16 read, no quantise)", p.filename().string(), keys.size(),
                      w->bytes() >> 20, pinned >> 20, ms);
         return w;
+    } catch (const HostCapacityUnavailable&) {
+        throw;
     } catch (const std::exception& e) {
         // A CORRUPT ENTRY COSTS A SLOW LOAD, NEVER A FAILED ONE. Anything at all
         // wrong with the file -- truncated, wrong dtype, unreadable -- falls

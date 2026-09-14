@@ -18,6 +18,9 @@
 
 namespace foxburrow {
 
+class ModelBase;
+enum class ModelFamily;
+
 // A weight file's IDENTITY plus its HEADER -- never its bytes.
 //
 // This is what a Pipeline::Bundle carries and what a loader closure captures.
@@ -120,10 +123,14 @@ public:
     // burrow that cannot work. This always opens the captured path and
     // propagates read errors, even if metadata survives a move or deletion.
     std::shared_ptr<SafetensorsFile> read() const {
-        if (!captured_version_)
-            throw std::runtime_error("model source was unavailable at capture: " + path_.string());
-        return SafetensorsFile::open(path_, captured_version_);
+        std::lock_guard lock(cell_->mu);
+        if (auto resident = cell_->resident.lock()) return resident;
+        throw std::logic_error("model source reached execution before host preparation: " + path_.string());
     }
+
+    // CPU preparation resolves and single-flights physical storage before a
+    // GPU stage can run. The returned pool owner belongs to the job attempt.
+    std::shared_ptr<ModelBase> prepare(ModelFamily family) const;
 
 private:
     // The process cache owns current headers; this source retains exactly its
@@ -133,6 +140,7 @@ private:
         std::mutex mu;
         std::optional<std::string> content_sha256;
         std::shared_ptr<const SafetensorsFile> header;
+        std::weak_ptr<SafetensorsFile> resident;
     };
     std::shared_ptr<const SafetensorsFile> hdr() const {
         std::lock_guard<std::mutex> lk(cell_->mu);

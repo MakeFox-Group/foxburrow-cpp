@@ -28,12 +28,31 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
 namespace foxburrow {
 
 using PoolId = std::string;
+class ModelPool;
+
+// A preparation may become runnable when physical owners retire. This is a
+// scheduler result, not permission to allocate beyond the declared RAM budget.
+class HostCapacityUnavailable : public std::runtime_error {
+public:
+    HostCapacityUnavailable(ModelPool& owner, const std::string& pool, std::size_t requested,
+                            std::size_t retained, std::size_t limit)
+        : std::runtime_error("host capacity unresolved in pool '" + pool +
+              "': requested=" + std::to_string(requested) +
+              " retained=" + std::to_string(retained) +
+              " limit=" + std::to_string(limit)),
+          pool(&owner), requested_bytes(requested), retained_bytes(retained), limit_bytes(limit) {}
+    ModelPool* const pool;
+    const std::size_t requested_bytes;
+    const std::size_t retained_bytes;
+    const std::size_t limit_bytes;
+};
 
 class ModelPool {
     struct HostLedger;
@@ -163,6 +182,11 @@ public:
     // the evict callback so a victim can be attributed to its displacer.
     [[nodiscard]] HostReservation reserve_host(std::size_t bytes,
                                                const ContentKey* incoming = nullptr);
+    [[nodiscard]] Weights::StorageAllocator storage_allocator(ContentKey incoming) {
+        return [this, incoming = std::move(incoming)](std::size_t bytes) {
+            return std::make_shared<HostReservation>(reserve_host(bytes, &incoming));
+        };
+    }
 
     class Preparation {
     public:

@@ -19,6 +19,7 @@ namespace foxburrow {
 
 class Weights;
 class PreparedSdxlModel;
+struct PreparedGenerateHost;
 
 // ---------- Common request/response types (family-agnostic) ----------
 
@@ -95,6 +96,7 @@ struct GenerateParams {
     std::vector<std::pair<std::shared_ptr<const Weights>, float>> resolved_loras;
     // Internal per-attempt identity/ownership handoff; never serialized.
     std::shared_ptr<PreparedSdxlModel> prepared_sdxl;
+    std::shared_ptr<const PreparedGenerateHost> prepared_host;
 
     int width  = 1024;          // Z-Image defaults to 1024; SDXL caller still passes 768
     int height = 1024;
@@ -436,6 +438,16 @@ private:
     // 0 until a Lane claims this pipeline (ensure_*_pipeline_for). 0 is also the
     // correct value for an unsplit card, so the default is never wrong.
     int lane_slot_ = 0;
+};
+
+// Immutable CPU preparation handed to every independently placed GPU stage.
+struct PreparedGenerateHost {
+    ModelFamily family = ModelFamily::Unknown;
+    std::string label;
+    std::string request_signature;
+    std::uint64_t attempt_id = 0;
+    Pipeline::Bundle bundle;
+    std::vector<std::pair<std::shared_ptr<const Weights>, float>> loras;
 };
 
 // Forge-style auto-detection on a SDXL checkpoint state_dict.

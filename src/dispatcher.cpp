@@ -1750,6 +1750,13 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
     });
     if (!cached_only && !result)
         throw std::runtime_error("SDXL model could not be prepared: " + req.model);
+    if (!cached_only && result && !result->embedded_vae)
+        owner.add_hold(result->verified_vae_source.prepare(ModelFamily::SDXL));
+    if (!cached_only && result) {
+        const auto base = unet_content_key(result->checkpoint->unet_payload,
+            result->gpu_bake ? result->stack_sig : std::string{}, result->inference_dtype, result->label);
+        if (auto fp8 = prepare_sdxl_fp8_host(base, result->label, result->inference_dtype)) owner.add_hold(fp8);
+    }
     return result;
 }
 
@@ -1837,15 +1844,7 @@ void Dispatcher::wire_pool_eviction() {
         pool->set_wanted_lookup([this](const ContentKey& k) { return warmer_->wanted_rank(k); });
 }
 
-Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
-                                                    GenerateParams& req)
-{
-    const auto holder = hold_owner_for(stage_load_job_id());
-    if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
-        throw std::out_of_range("prepare_pipeline_for_generate: worker_index out of range");
-    }
-    auto* w = workers_[worker_index].get();
-
+PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
     if (req.prepared_sdxl && (!prepared || !prepared->metadata_ready ||
         (!prepared->gpu_bake && !prepared->baked && !prepared->stack.empty())))
@@ -1939,20 +1938,6 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         }
     }
     const ModelFamily family = family_of(entry->kind);
-
-    // Pipeline + bundle.
-    const std::size_t cudnn_ws_bytes = static_cast<std::size_t>(
-        w->gpu.cudnn_workspace_mib.value_or(config_.defaults.cudnn_workspace_mib))
-        * 1024ULL * 1024ULL;
-    AuxDeviceFinder aux = [this](const std::string& m) {
-        return this->find_aux_for_model(m);
-    };
-    Pipeline* pipe = ensure_pipeline(w, family, entry->name,
-                                     config_.inference_dtype,
-                                     bpe_.get(), qwen_tok_.get(), t5_tok_.get(),
-                                     cudnn_ws_bytes,
-                                     config_.sdxl_baked_evict_priority,
-                                     std::move(aux));
 
     // LoRA resolve — done BEFORE building the bundle so the SDXL baked-variant
     // cache key + bake loader can use the resolved files. Sets req.resolved_loras
@@ -2112,7 +2097,84 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
             req.resolved_loras.clear();
         }
     }
-    pipe->set_bundle(std::move(bundle));
+    PreparedGenerateHost result;
+    result.family = family;
+    result.label = entry->name;
+    result.request_signature = lora_request_identity(req.loras);
+    result.bundle = std::move(bundle);
+    result.loras = req.resolved_loras;
+    return result;
+}
+
+void Dispatcher::prepare_generate_host(GenerateParams& req, Job& owner) {
+    if (req.prepared_host) {
+        if (req.prepared_host->attempt_id != owner.attempt_id() ||
+            req.prepared_host->request_signature != lora_request_identity(req.loras))
+            throw std::logic_error("host preparation belongs to a different request attempt");
+        return;
+    }
+    auto prepared = std::make_shared<PreparedGenerateHost>(resolve_generate_host_(req));
+    prepared->attempt_id = owner.attempt_id();
+    for (const auto* source : {&prepared->bundle.primary, &prepared->bundle.vae,
+                              &prepared->bundle.text_encoder, &prepared->bundle.text_projection,
+                              &prepared->bundle.audio_vae}) {
+        if (*source) owner.add_hold(source->prepare(prepared->family));
+    }
+    if (prepared->bundle.primary) {
+        auto file = prepared->bundle.primary.read();
+        std::vector<std::pair<std::string, c10::ScalarType>> conversions;
+        for (const auto& key : file->keys()) {
+            const auto entry = file->get(key);
+            if (!entry) continue;
+            if (prepared->family == ModelFamily::ZImage || prepared->family == ModelFamily::Flux2)
+                conversions.emplace_back(key, torch::kBFloat16);
+            else if (prepared->family == ModelFamily::MinimaxH3 &&
+                     h3_host_fp32_weight(key, safetensors_dtype_to_torch(entry->dtype)))
+                conversions.emplace_back(key, torch::kFloat32);
+        }
+        file->prepare_tensors(conversions);
+    }
+    owner.add_hold(prepared);
+    req.prepared_host = std::move(prepared);
+}
+
+Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
+                                                    GenerateParams& req) {
+    if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size()))
+        throw std::out_of_range("prepare_pipeline_for_generate: worker_index out of range");
+    auto* w = workers_[worker_index].get();
+    PreparedGenerateHost prepared;
+    if (req.prepared_sdxl) {
+        const auto sdxl = req.prepared_sdxl->snapshot();
+        if (!sdxl || !sdxl->metadata_ready ||
+            (!sdxl->gpu_bake && !sdxl->baked && !sdxl->stack.empty()))
+            throw std::logic_error("SDXL GPU execution preceded CPU preparation");
+        if (sdxl->request_sig != lora_request_identity(req.loras))
+            throw std::logic_error("SDXL request changed after host preparation");
+        prepared.family = ModelFamily::SDXL;
+        prepared.label = sdxl->label;
+        prepared.bundle.vae = sdxl->verified_vae_source;
+        prepared.bundle.sdxl_ckpt = sdxl->checkpoint;
+        if (sdxl->gpu_bake) {
+            prepared.bundle.pending_bake_stack = sdxl->stack;
+            prepared.bundle.pending_bake_sig = sdxl->stack_sig;
+        }
+        req.resolved_loras = sdxl->baked ? decltype(req.resolved_loras){} : sdxl->stack;
+    } else {
+        if (!req.prepared_host || req.prepared_host->attempt_id != stage_load_attempt_id())
+            throw std::logic_error("GPU execution preceded its attempt's host preparation");
+        if (req.prepared_host->request_signature != lora_request_identity(req.loras))
+            throw std::logic_error("request changed after host preparation");
+        prepared = *req.prepared_host;
+        req.resolved_loras = prepared.loras;
+    }
+    const auto cudnn_ws_bytes = static_cast<std::size_t>(
+        w->gpu.cudnn_workspace_mib.value_or(config_.defaults.cudnn_workspace_mib)) * 1024ULL * 1024ULL;
+    AuxDeviceFinder aux = [this](const std::string& model) { return find_aux_for_model(model); };
+    Pipeline* pipe = ensure_pipeline(w, prepared.family, prepared.label,
+        config_.inference_dtype, bpe_.get(), qwen_tok_.get(), t5_tok_.get(),
+        cudnn_ws_bytes, config_.sdxl_baked_evict_priority, std::move(aux));
+    pipe->set_bundle(std::move(prepared.bundle));
 
     // Per-card defaults.
     const int eff_tile_batch = w->gpu.vae_tile_batch.value_or(

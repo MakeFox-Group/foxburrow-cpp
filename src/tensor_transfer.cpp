@@ -22,15 +22,32 @@ void complete_transfer_stream(torch::Device device) {
 }
 }
 torch::Tensor copy_stage_tensor(const torch::Tensor& input, torch::Device destination) {
-    if (!input.defined() || input.device() == destination) return input;
+    if (!input.defined()) return input;
+    if (input.device() == destination) {
+        if (input.is_cuda()) {
+            c10::cuda::CUDAGuard guard(destination);
+            input.record_stream(c10::cuda::getCurrentCUDAStream(destination.index()));
+        }
+        return input;
+    }
     // A contiguous same-dtype transfer uses the allocator's explicit peer-copy
     // primitive. It cannot select a strided peer-reading kernel against VMM
     // mappings that only grant kernel access to their owning card.
     const auto source_device = input.device();
-    auto source = input.contiguous();
-    auto result = source.to(destination, /*non_blocking=*/source.is_cuda() && destination.is_cuda());
-    complete_transfer_stream(destination);
-    complete_transfer_stream(source_device);
-    return result;
+    torch::Tensor source, result;
+    try {
+        source = input.contiguous();
+        result = source.to(destination, /*non_blocking=*/source.is_cuda() && destination.is_cuda());
+        complete_transfer_stream(destination);
+        complete_transfer_stream(source_device);
+        return result;
+    } catch (...) {
+        // A failed enqueue may still have submitted part of a copy. Retain the
+        // original, contiguous scratch and destination until both streams have
+        // either completed or been marked unsafe for any storage reuse.
+        try { complete_transfer_stream(destination); } catch (...) {}
+        try { complete_transfer_stream(source_device); } catch (...) {}
+        throw;
+    }
 }
 }

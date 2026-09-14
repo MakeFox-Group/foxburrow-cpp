@@ -1611,8 +1611,10 @@ VideoEncoderSession::VideoEncoderSession(const VideoEncodeParams& p, int device_
         throw std::runtime_error("video_encoder: cq must be in [0,51], got " + std::to_string(p.cq));
     }
 
-    fb::VmmSpace::CaptureSensitiveClaim driver_claim;
-    if (!driver_claim) throw std::runtime_error("NVENC initialization overlaps graph capture");
+    auto* arena = fb::FbCudaAllocator::instance().arena(device_index);
+    if (!arena) throw std::logic_error("NVENC initialization requires a managed physical arena");
+    auto driver_claim = arena->driver_claim();
+    if (!driver_claim) throw std::runtime_error("NVENC initialization device is unavailable or capture is active");
     impl_.reset(new Impl(p, device_index));
 }
 
@@ -1627,11 +1629,15 @@ VideoEncoderSession& VideoEncoderSession::operator=(VideoEncoderSession&&) noexc
 
 void VideoEncoderSession::submit(const torch::Tensor& frames) {
     if (!impl_) throw std::runtime_error("video_encoder: submit() on a moved-from session");
+    auto claim = impl_->retirement_arena->device_claim();
+    if (!claim) throw std::runtime_error("NVENC submission device is unavailable");
     impl_->submit(frames);
 }
 
 std::vector<std::uint8_t> VideoEncoderSession::finish() {
     if (!impl_) throw std::runtime_error("video_encoder: finish() on a moved-from session");
+    auto claim = impl_->retirement_arena->device_claim();
+    if (!claim) throw std::runtime_error("NVENC completion device is unavailable");
     return impl_->finish();
 }
 

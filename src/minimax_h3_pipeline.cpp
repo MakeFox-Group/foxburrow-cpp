@@ -1366,28 +1366,17 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
             // and the store had to pin the file for the entry's whole life.
             /*host_fn=*/[ds](torch::Device, c10::ScalarType dt) {
                 auto f = ds.read();
-                auto w = capture_file_to_host(*f, "", "h3:dit", dt);
-                // PRE-CONVERT WHAT THE LOADER WOULD UPCAST ON EVERY LOAD.
-                //
-                // MinimaxH3DiTImpl::load asks for the adaLN projections, the
-                // adaLN time table and the RoPE frequencies at fp32 -- they are
-                // stored f16, and their error is multiplicative across every
-                // block of every step, so the upcast itself is correct and stays.
-                // What was wrong is WHERE it happened: 102 host-side `.to()`
-                // calls per materialise, measured at 638-771 ms against 159 ms
-                // of transfer on the same walk. Doing it once, here, makes the
-                // loader's request a no-op and keeps those tensors on the
-                // direct-DMA path.
-                //
-                // These keys are small relative to the checkpoint -- the bulk is
-                // the 200 NVFP4 layers, which are untouched -- so the doubled
-                // storage is a fraction of the master.
-                w.retype_if([](const std::string& k) {
-                    return k.find("adaln_proj.linear.") != std::string::npos
-                        || k == "adaln_t_table"
-                        || k == "rope.inv_freq";
-                }, torch::kFloat32);
-                return w;
+                Weights weights("h3:dit", "", dt, f->home_node());
+                weights.set_storage_allocator(f->storage_allocator());
+                for (const auto& key : f->keys()) {
+                    auto tensor = f->materialize(key);
+                    if (h3_host_fp32_weight(key, tensor.scalar_type()))
+                        tensor = f->materialize_ready(key, torch::kFloat32);
+                    weights.retain_storage(f->storage_for(tensor.const_data_ptr()));
+                    weights.insert(key, std::move(tensor));
+                }
+                weights.finalize();
+                return weights;
             });
         dit_ = loaded.model;
         dit_payload_ = payload;

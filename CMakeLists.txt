@@ -313,6 +313,8 @@ add_library(foxburrow_core STATIC
     src/clip_l.cpp
     src/sdxl_component_owner.cpp
     src/cost_model.cpp
+    src/stage_resource_plan.cpp
+    src/sdxl_resource_plan.cpp
     src/demand_tracker.cpp
     src/dit_common.cpp
     src/dispatcher.cpp

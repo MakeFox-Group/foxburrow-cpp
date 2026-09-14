@@ -188,7 +188,8 @@ protected:
             // cannot disagree with what a cold load would have built. One D2H of
             // ~160 MiB buys every later load on this card and every other card.
             this->set_master(std::make_shared<const Weights>(
-                capture_module_to_host(**model, std::string(subkind_) + ":" + label_, dtype_)));
+                capture_module_to_host(**model, std::string(subkind_) + ":" + label_, dtype_,
+                    ModelCache::system().pool_for(this->key().type()).storage_allocator(this->key()))));
         }
         const auto after = allocated_bytes_on(dev);
 

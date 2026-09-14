@@ -60,146 +60,18 @@ namespace foxburrow {
 inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
                                     std::string label, c10::ScalarType dt,
                                     bool ready = false) {
-    const std::string label_for_log = label;
-    Weights w(std::move(label), std::string(prefix), dt, f.home_node());
-    std::size_t n = 0;
-    std::size_t pinned = 0;   // zero-copy branch only; the slab reports itself
-    const auto file_keys = f.keys();   // keys() returns BY VALUE; one copy, reused
-                                       // by the sizing pass and the main loop
-
-    // STEER THE SURVIVOR, NOT ONLY THE TRANSIENT — BUT ONLY WHEN THERE IS ONE.
-    //
-    // On the zero-copy branch below (f.host_pinned() && !ready) the master IS the
-    // file's data section, which the AllocSteer in SafetensorsFile::open already
-    // steered; there is nothing here to place, and AllocSteer(0) returns before
-    // it opens a single sysfs file. Only the COPYING branch allocates, and what
-    // it allocates OUTLIVES the file — so on ready=true masters and on the
-    // pin-failed-at-read-time fallback, this is what decides the node.
-    //
-    // Both conditions are LOOP-INVARIANT, so it is decided once. Never inside
-    // the loop: an AllocSteer ctor is ~100-220 us of sysfs and this loop runs
-    // 1,600-8,635 times.
-    const bool zero_copy = f.host_pinned() && !ready;
-    std::size_t copy_bytes = 0;
-    if (!zero_copy) {
-        // From the parsed header — no guessed size. materialize_ready converts to
-        // `dt`, so the master's bytes are numel * elementSize(dt), NOT the file's
-        // byte count when the stored dtype differs (the packed fp8/NVFP4 case).
-        const std::size_t esz = static_cast<std::size_t>(c10::elementSize(dt));
-        for (const auto& k : file_keys) {
-            if (k.size() < prefix.size() ||
-                k.compare(0, prefix.size(), prefix) != 0) continue;
-            const auto e = f.get(k);
-            if (!e) continue;
-            if (!ready) { copy_bytes += e->bytes; continue; }
-            std::size_t numel = 1;
-            for (const auto d : e->shape) numel *= static_cast<std::size_t>(d);
-            copy_bytes += numel * esz;
-        }
+    Weights weights(std::move(label), std::string(prefix), dt, f.home_node());
+    weights.set_storage_allocator(f.storage_allocator());
+    for (const auto& key : f.keys()) {
+        if (!key.starts_with(prefix)) continue;
+        auto tensor = ready ? f.materialize_ready(key, dt) : f.materialize(key);
+        // Pinned and pageable sources both already own physical storage. A
+        // pin refusal changes transport, never the number of host masters.
+        weights.retain_storage(f.storage_for(tensor.const_data_ptr()));
+        weights.insert(key, std::move(tensor));
     }
-    const numa::AllocSteer steer(copy_bytes);   // no-op at 0 bytes
-
-    // ONE PAGE-LOCK FOR THE WHOLE MASTER, taken here from the sizing pass
-    // above (2026-09-05). The copying branch below used to `pin_memory()`
-    // EVERY TENSOR, i.e. one driver mapping and one power-of-two-rounded block
-    // each: 54,488 mappings holding 549 GiB on maltose, none of it returnable
-    // to the machine when the pool evicted the master. The zero-copy branch
-    // never had this disease — the file's data section is already one
-    // page-locked buffer — and this gives the copying branch the same shape.
-    // Slack for the per-tensor 256-byte alignment inside the slab.
-    if (!zero_copy && copy_bytes > 0) {
-        std::size_t n_keys = 0;
-        for (const auto& k : file_keys)
-            if (k.size() >= prefix.size() && k.compare(0, prefix.size(), prefix) == 0)
-                ++n_keys;
-        w.reserve_storage(copy_bytes + n_keys * 256);
-    }
-
-    for (const auto& k : file_keys) {
-        if (k.size() < prefix.size() || k.compare(0, prefix.size(), prefix) != 0) continue;
-        // materialize(), NOT materialize_ready(): the latter converts to an
-        // inference dtype, which would unpack NVFP4/fp8 and defeat the point.
-        //
-        // .clone() ON BOTH BRANCHES, and it is the whole point. materialize()
-        // returns a from_blob VIEW into the file's buffer whose deleter holds
-        // the SafetensorsFile alive; inserting that view made the "master" a
-        // hat on the file -- ~1,600 tensor deleters keeping a multi-GiB
-        // SafetensorsFile resident for as long as the master lived, which is
-        // exactly the retained-file design the master exists to replace. The
-        // master OWNS its bytes. The file is transient input to this call and
-        // dies when the caller drops it.
-        // PINNED, not merely owned. This was .clone(), which allocates through
-        // the default CPU allocator -- i.e. PAGEABLE memory -- and every H2D
-        // out of this master then runs at pageable speed. Measured on the H3
-        // bf16 DiT: 737 MiB blocks moving at 3.73 GB/s on a Gen3 x16 link whose
-        // practical ceiling is ~12 GB/s, which put 207 ms of transfer against
-        // 20 ms of compute and made a 20-step HQ clip ~215 s of almost pure
-        // PCIe wait. Pageable H2D at ~1/3 of link rate is the textbook
-        // signature and it is exactly what we had.
-        //
-        // pin_memory() ALSO replaces the clone rather than following it:
-        // materialize() hands back a from_blob view into the file's buffer, and
-        // pin_memory() copies that view into fresh page-locked memory. One copy
-        // instead of two, and the result owns its bytes just as the clone did,
-        // so "the master owns its bytes, the file dies" still holds.
-        //
-        // Falls back to clone() if pinned memory cannot be had. Page-locking is
-        // a finite system resource and a burrow holding many masters can exhaust
-        // it; a pageable master is slow, while a throw here would fail the load
-        // outright.
-        auto src_t = ready ? f.materialize_ready(k, dt) : f.materialize(k);
-        at::Tensor host_t;
-        if (f.host_pinned() && !ready) {
-            // NO COPY. THE FILE'S DATA SECTION IS ALREADY THE PINNED CACHE.
-            //
-            // This used to pin_memory() every tensor, which allocated a second
-            // full-size page-locked buffer and copied the whole model into it
-            // while the first was still live -- peak host cost TWICE the file,
-            // 96 GiB for the 48 GiB bf16 text encoder, which does not fit the
-            // 64 GB video host at all.
-            //
-            // open() now reads straight into page-locked memory, so the bytes
-            // materialize() hands back are already exactly what the DMA engine
-            // wants. Taking the view is the whole capture: one allocation for
-            // the model, no copy, and the H2D is still a direct DMA.
-            //
-            // The view keeps the file alive (materialize's deleter holds it),
-            // and that is now CORRECT rather than the leak the old comment
-            // warned about: the buffer IS the master's storage. What the file
-            // carries besides it -- the index, the header map -- is kilobytes
-            // against gigabytes.
-            host_t = src_t;
-            pinned += static_cast<std::size_t>(src_t.numel()) * src_t.element_size();
-        } else {
-            // Fallback: page-locking was refused at read time, or `ready` asked
-            // for a dtype conversion whose result is a fresh pageable tensor.
-            // Copy into the master's ONE page-locked slab (never a per-tensor
-            // pin — see the reserve above) so the upload still DMAs directly.
-            // insert_host degrades to a pageable clone by itself when no slab
-            // was obtained, so there is nothing to catch here.
-            const std::size_t nb =
-                static_cast<std::size_t>(src_t.numel()) * src_t.element_size();
-            w.insert_host(k, src_t);
-            pinned += nb;
-            ++n;
-            continue;
-        }
-        w.insert(k, std::move(host_t));
-        ++n;
-    }
-    w.finalize();
-    // Page-locked bytes reported from what the SLAB actually holds, not from
-    // what the loop hoped to pin: insert_host degrades to pageable on its
-    // own, and a master that silently went pageable must say so. The
-    // zero-copy branch pins nothing of its own (it views the file's buffer),
-    // so `pinned` still carries that case.
-    spdlog::info("weights: captured {} tensor(s) under '{}' -> {:.0f} MiB host master "
-                 "({:.0f} MiB page-locked in {} slab; the source file is released)",
-                 n, prefix, w.bytes() / (1024.0 * 1024.0),
-                 (zero_copy ? pinned : w.pinned_bytes()) / (1024.0 * 1024.0),
-                 zero_copy ? std::string("the file's")
-                           : std::to_string(w.pinned_slabs()));
-    return w;
+    weights.finalize();
+    return weights;
 }
 
 template <typename HolderT>
@@ -564,7 +436,8 @@ protected:
         // pool budget would nonetheless charge for.
         if (builder_ && !restored && !host_fn_) {
             this->set_master(std::make_shared<const Weights>(
-                capture_module_to_host(**model, subkind_ + ":" + label_, dtype_)));
+                capture_module_to_host(**model, subkind_ + ":" + label_, dtype_,
+                    ModelCache::system().pool_for(this->key().type()).storage_allocator(this->key()))));
         }
         // AFTER the capture, on BOTH paths: arch-dependent work that must never
         // enter the shared master. See FinishFn.

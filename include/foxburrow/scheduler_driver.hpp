@@ -29,6 +29,7 @@
 #include <vector>
 
 namespace foxburrow {
+class ModelPool;
 
 class WorkQueue;
 
@@ -136,6 +137,12 @@ private:
     std::atomic<bool>        healthy_{false};
     std::thread              thread_;
     OwnedTasks               prep_tasks_;   // joined before runners and dependencies are destroyed
+    struct HostDeferred {
+        ModelPool* pool = nullptr;
+        std::size_t bytes = 0;
+        std::weak_ptr<Stage> stage;
+    };
+    std::unordered_map<StageId, HostDeferred> host_deferred_;
 
     // Event subscriptions held so we can unsubscribe at shutdown.
     SubscriberId sub_job_submitted_ = 0;

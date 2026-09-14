@@ -22,6 +22,8 @@
 // Two helpers, for the two shapes of thread in this codebase.
 
 #include <spdlog/spdlog.h>
+#include "foxburrow/vmm_space.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 
 #include <exception>
 #include <functional>
@@ -46,11 +48,13 @@ namespace foxburrow {
 template <typename F>
 void run_pool(unsigned n, F&& fn, const char* what = "pool") {
     if (n <= 1) { fn(); return; }        // no thread, no terminate hazard
-    std::vector<std::thread> pool;
-    pool.reserve(n);
     std::mutex mu;
     std::exception_ptr first;
+    const auto execution = fb::ExecutionScope::current();
+    const auto resource_plan = StageResourcePlanScope::current();
     auto guarded = [&] {
+        fb::ExecutionScope scope(execution);
+        StageResourcePlanScope plan_scope(resource_plan);
         try {
             fn();
         } catch (...) {
@@ -60,11 +64,16 @@ void run_pool(unsigned n, F&& fn, const char* what = "pool") {
             } else {
                 try { std::rethrow_exception(std::current_exception()); }
                 catch (const std::exception& e) {
-                    spdlog::warn("[{}] additional worker error (suppressed): {}", what, e.what());
+                    try { spdlog::warn("[{}] additional worker error: {}", what, e.what()); }
+                    catch (...) {}
                 } catch (...) {}
             }
         }
     };
+    // Joinable owners are declared last so partial thread creation joins every
+    // worker before destroying the closure and state those workers reference.
+    std::vector<std::jthread> pool;
+    pool.reserve(n);
     for (unsigned t = 0; t < n; ++t) pool.emplace_back(guarded);
     for (auto& th : pool) th.join();
     if (first) std::rethrow_exception(first);

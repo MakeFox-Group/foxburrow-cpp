@@ -82,7 +82,8 @@ torch::Tensor Stage::take_or_cached(foxburrow::StageBus& bus, int input_idx,
     {
         std::lock_guard lock(cache_mu_);
         generation = input_cache_generation_;
-        if (auto it = input_cache_.find(input_idx); it != input_cache_.end()) {
+        auto [it, inserted] = input_cache_.try_emplace(input_idx);
+        if (!inserted) {
             cached = it->second;
             found = true;
         }
@@ -90,11 +91,19 @@ torch::Tensor Stage::take_or_cached(foxburrow::StageBus& bus, int input_idx,
     // Neither producer waits nor CUDA copies hold the cancellation mutex.
     // The prior attempt's executor completes its stream before requeue.
     torch::Tensor result;
-    if (found) {
-        result = copy_stage_tensor(cached, dev);
-    } else {
-        const auto& ref = inputs_.at(static_cast<std::size_t>(input_idx));
-        result = bus.take(ref.producer_stage_id, ref.slot, dev);
+    try {
+        if (found) {
+            result = copy_stage_tensor(cached, dev);
+        } else {
+            const auto& ref = inputs_.at(static_cast<std::size_t>(input_idx));
+            result = bus.take(ref.producer_stage_id, ref.slot, dev);
+        }
+    } catch (...) {
+        if (!found) {
+            std::lock_guard lock(cache_mu_);
+            if (generation == input_cache_generation_) input_cache_.erase(input_idx);
+        }
+        throw;
     }
     torch::Tensor retired;
     {
@@ -102,9 +111,9 @@ torch::Tensor Stage::take_or_cached(foxburrow::StageBus& bus, int input_idx,
         // A cancel/clear during the transfer invalidates this cache write. The
         // running consumer still owns its result; it cannot resurrect the cache.
         if (generation == input_cache_generation_) {
-            auto [it, inserted] = input_cache_.try_emplace(input_idx, result);
-            if (!inserted && found &&
-                it->second.unsafeGetTensorImpl() == cached.unsafeGetTensorImpl()) {
+            const auto it = input_cache_.find(input_idx);
+            if (it != input_cache_.end() && (!found ||
+                it->second.unsafeGetTensorImpl() == cached.unsafeGetTensorImpl())) {
                 retired = std::move(it->second);
                 it->second = result;
             }
@@ -122,6 +131,15 @@ void Stage::clear_input_cache() {
         ++input_cache_generation_;
         dead.swap(input_cache_);
     }
+}
+
+std::vector<torch::Tensor> Stage::retained_inputs(const StageBus& bus) const {
+    auto result = bus.retained_inputs(inputs_);
+    std::lock_guard lock(cache_mu_);
+    for (const auto& [index, tensor] : input_cache_)
+        if (index >= 0 && static_cast<std::size_t>(index) < result.size())
+            result[static_cast<std::size_t>(index)] = tensor;
+    return result;
 }
 
 }  // namespace foxburrow

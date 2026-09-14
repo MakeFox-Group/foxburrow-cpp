@@ -6,7 +6,8 @@
 namespace foxburrow {
 
 // Owns stream capture, allocator routing and the resulting graph as one
-// lifecycle. All capture operations run on the creating thread and stream.
+// lifecycle. An active capture stays on one thread and stream; a retained
+// warmed or completed session may be reused by a later execution lane.
 class CudaGraphSession final {
 public:
     static std::unique_ptr<CudaGraphSession> try_create();
@@ -27,7 +28,7 @@ public:
     static void settle_retirement() noexcept;
 
 private:
-    CudaGraphSession();
+    explicit CudaGraphSession(int device);
     struct Impl;
     struct RetireImpl { void operator()(Impl*) const noexcept; };
     std::unique_ptr<Impl, RetireImpl> impl_;

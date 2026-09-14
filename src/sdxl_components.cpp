@@ -417,6 +417,26 @@ std::size_t unet_fp8_master_bytes(const ContentKey& clean_key,
     return 0;
 }
 
+std::shared_ptr<ModelBase> prepare_sdxl_fp8_host(
+    const ContentKey& base, const std::string& label, c10::ScalarType dtype) {
+    const auto& tuning = runtime_tuning().sdxl;
+    if (!tuning.fp8_enabled) return {};
+    const auto key = unet_fp8_key(base);
+    auto& pool = ModelCache::system().pool_for(key.type());
+    if (auto current = pool.get(key)) return current;
+    struct CacheMiss {};
+    try {
+        return pool.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
+            const fp8w::WeightId id{base.hash.digest.hex(), "unet", calib_policy_fingerprint(tuning)};
+            auto weights = fp8w::load(id, unet_fp8_tenant(label), "", dtype, pool.storage_allocator(key));
+            if (!weights) throw CacheMiss{};
+            return std::make_shared<LoraMasterModel>(key, unet_fp8_tenant(label), std::move(weights));
+        });
+    } catch (const CacheMiss&) {
+        return {};
+    }
+}
+
 DeviceCopy UnetModel::materialise(Gpu& g)
 {
     fb::AllocOwnerScope _own(this->alloc_owner_ref());
@@ -500,27 +520,9 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         // been evicted but this model still holds it.
         if (!fp8_master && master_is_fp8) fp8_master = this->master();
 
-        // L3: THE DISK CACHE. The RAM pool above dies with the process, so every
-        // restart re-read ~6.9 GB of bf16 and re-quantised it -- first-touch load
-        // p90 4956 ms against ~1600 warm. A hit here reads the 3.2 GB fp8 form and
-        // does no conversion at all.
-        //
-        // Populates the RAM pool on the way past, so this costs one disk read per
-        // process rather than one per card.
-        if (!fp8_master) {
-            const foxburrow::fp8w::WeightId wid{
-                this->key().hash.digest.hex(), "unet",
-                calib_policy_fingerprint(st_)};
-            if (auto disk = foxburrow::fp8w::load(
-                    wid, unet_fp8_tenant(label_), /*prefix=*/"", dtype_)) {
-                fp8_master = disk;
-                auto& fpool2 = ModelCache::system().pool_for(fp8_key.type());
-                fpool2.get_or_produce(fp8_key, [&]() -> std::shared_ptr<ModelBase> {
-                    return std::make_shared<LoraMasterModel>(
-                        fp8_key, unet_fp8_tenant(label_), disk);
-                });
-            }
-        }
+        // Disk artifacts are resolved by CPU preparation. Device loading only
+        // consumes the already published host representation.
+
     }
 
     if (fp8_master) {
@@ -745,13 +747,15 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         {
             auto& fpool = ModelCache::system().pool_for(fp8_key.type());
             if (!fpool.get(fp8_key)) {
-                auto cap = std::make_shared<const Weights>(
-                    capture_module_to_host(**model, unet_fp8_tenant(label_), dtype_));
-                const std::size_t cap_bytes = cap->bytes();
-                fpool.get_or_produce(fp8_key, [&]() -> std::shared_ptr<ModelBase> {
-                    return std::make_shared<LoraMasterModel>(
-                        fp8_key, unet_fp8_tenant(label_), cap);
+                auto captured = fpool.get_or_produce(fp8_key, [&]() -> std::shared_ptr<ModelBase> {
+                    auto cap = std::make_shared<const Weights>(capture_module_to_host(
+                        **model, unet_fp8_tenant(label_), dtype_, fpool.storage_allocator(fp8_key)));
+                    return std::make_shared<LoraMasterModel>(fp8_key, unet_fp8_tenant(label_), std::move(cap));
                 });
+                auto typed = std::dynamic_pointer_cast<LoraMasterModel>(captured);
+                if (!typed) throw std::logic_error("fp8 capture key belongs to another model type");
+                const auto cap = typed->bag();
+                const auto cap_bytes = cap->bytes();
 
                 // AND TO DISK, so the next daemon start does not quantise this
                 // checkpoint again. Same bytes that just went into the RAM pool,

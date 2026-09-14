@@ -178,6 +178,9 @@ ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,
 // reserved 1693 MiB it did not need and evicted the VAE and CLIPs to get it —
 // which is what then made them reload. Same class of error as the slot carve
 // that sized an fp8 module at the inference dtype.
+std::shared_ptr<ModelBase> prepare_sdxl_fp8_host(
+    const ContentKey& base, const std::string& label, c10::ScalarType dtype);
+
 std::size_t unet_fp8_master_bytes(const ContentKey& clean_key,
                                   const torch::Device& dev);
 

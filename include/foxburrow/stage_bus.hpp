@@ -11,7 +11,6 @@
 
 #include <torch/torch.h>
 
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -24,11 +23,10 @@
 #include "foxburrow/stage_kind.hpp"
 #include "foxburrow/h2d_transfer_scope.hpp"
 
-#include <cstdint>
-
 namespace foxburrow {
 
 class EventBus;
+struct OutputRef;
 
 // Wire StageBus to the global EventBus so cross-GPU handoffs publish
 // TransferDone (events.hpp). nullptr = events dropped silently
@@ -197,19 +195,23 @@ public:
     // read this slot. Once each consumer takes it, the bus drops it.
     void declare(const std::string& stage_id, int slot, int consumer_count);
 
-    // Producer side: publish the actual tensor for a previously-declared
-    // slot. Wakes any consumers waiting via take().
+    // Producer side: publish the actual tensor for a previously-declared slot.
     void publish(const std::string& stage_id, int slot,
                  torch::Tensor tensor, torch::Device device);
 
     // Consumer side: take (and decrement refcount) the tensor for a
     // slot. If the tensor isn't on `want_device`, it's transferred
-    // (cross-GPU copy). Blocks until the producer publishes.
+    // (cross-GPU copy). Scheduling must satisfy the dependency before dispatch;
+    // an unpublished or exhausted slot is an execution error, never a hidden wait.
     torch::Tensor take(const std::string& stage_id, int slot,
                        torch::Device want_device);
 
     // Producer-side observation: did we already publish this slot?
     bool published(const std::string& stage_id, int slot) const;
+
+    // Non-consuming strong owners for placement/resource planning. The returned
+    // vector has the same order as refs; absent/unpublished slots are undefined.
+    std::vector<torch::Tensor> retained_inputs(const std::vector<OutputRef>& refs) const;
 
     // Releases all storage. Called when a Job completes so partial
     // intermediates don't leak.
@@ -222,28 +224,13 @@ public:
     // failed/cancelled job — are freed rather than pinned for process life.
     void clear_stages(const std::vector<std::string>& stage_ids);
 
-    // HOST LIMBO. Move every published-but-untaken slot produced by `stage_ids`
-    // off its GPU and onto the host, returning the number of slots moved.
-    //
-    // This exists to break hold-and-wait. A job used to keep owning its card
-    // while its next stage waited for a DIFFERENT card, because the intermediate
-    // was sitting in VRAM there. Two split jobs then deadlocked outright: one
-    // held cuda:0 after ltx_image_encode and wanted cuda:1, the other held cuda:1
-    // after ltx_dit_sample and wanted cuda:0, and neither could ever move.
-    //
-    // Parking the tensor on the host lets the card be released while the job
-    // waits. take() already migrates from wherever the slot lives to the
-    // consumer's device, so a host-parked slot is picked up transparently when a
-    // card finally frees -- it costs one extra H2D on a path that was otherwise
-    // stalled indefinitely.
-    std::size_t evacuate_to_host(const std::vector<std::string>& stage_ids);
-
 private:
     struct Slot {
         torch::Tensor tensor;
         torch::Device device = torch::Device(torch::kCPU);
         int           refcount = 0;
         bool          published = false;
+        std::uint64_t generation = 0;
         // CROSS-STREAM FENCE. Recorded on the PRODUCER's stream at publish()
         // and waited on by the consumer in take().
         //
@@ -269,7 +256,6 @@ private:
     };
 
     mutable std::shared_mutex mu_;
-    std::condition_variable_any cv_;
     std::unordered_map<Key, Slot, KeyHash> slots_;
 };
 

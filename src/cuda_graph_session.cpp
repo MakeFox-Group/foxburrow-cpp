@@ -21,18 +21,28 @@
 namespace foxburrow {
 namespace {
 
-class CaptureStream;
-struct CaptureStreamRetirements {
-    std::mutex mu;
-    CaptureStream* head = nullptr;
-};
-auto* const capture_stream_retirements = new CaptureStreamRetirements();
-
-class CaptureStream final {
+class CaptureStream final : public fb::VmmSpace::DeferredRelease {
 public:
-    CaptureStream() : device(c10::cuda::current_device()) {
-        fb::VmmSpace::CaptureSensitiveClaim claim;
-        if (!claim) throw std::runtime_error("graph stream creation deferred by capture");
+    CaptureStream(fb::Arena& owner, c10::DeviceIndex index) : arena(owner), device(index) {
+        dispose = [](fb::VmmSpace::DeferredRelease* node) noexcept {
+            auto* stream = static_cast<CaptureStream*>(node);
+            // The physical ledger dispatches this callback under its driver
+            // claim, so context abandonment cannot overlap driver destruction.
+            try {
+                c10::cuda::CUDAGuard guard(stream->device);
+                if (cudaStreamDestroy(stream->raw) == cudaSuccess) {
+                    delete stream;
+                    return;
+                }
+            } catch (...) {}
+            poison_device(stream->device);
+            stream->arena.mark_completion_failed();
+            static std::atomic<CaptureStream*> retained{nullptr};
+            auto* head = retained.load(std::memory_order_relaxed);
+            do { stream->next_quarantined = head; }
+            while (!retained.compare_exchange_weak(head, stream,
+                std::memory_order_release, std::memory_order_relaxed));
+        };
         const auto error = cudaStreamCreateWithFlags(&raw, cudaStreamNonBlocking);
         if (error != cudaSuccess)
             throw std::runtime_error(std::string("cannot create graph capture stream: ") +
@@ -40,53 +50,13 @@ public:
     }
     CaptureStream(const CaptureStream&) = delete;
     CaptureStream& operator=(const CaptureStream&) = delete;
+    static void release(CaptureStream* stream) noexcept { stream->arena.defer_release(stream); }
+    fb::Arena& arena;
     const c10::DeviceIndex device;
     cudaStream_t raw = nullptr;
-
-    static void release(CaptureStream* stream) noexcept {
-        fb::VmmSpace::CaptureSensitiveClaim claim;
-        if (claim) { destroy(stream); return; }
-        auto& pending = retirements();
-        std::lock_guard lock(pending.mu);
-        stream->next_ = pending.head;
-        pending.head = stream;
-    }
-
-    static void settle() noexcept {
-        fb::VmmSpace::CaptureSensitiveClaim claim;
-        if (!claim) return;
-        auto& pending = retirements();
-        CaptureStream* head;
-        {
-            std::lock_guard lock(pending.mu);
-            head = std::exchange(pending.head, nullptr);
-        }
-        while (head != nullptr) {
-            auto* stream = head;
-            head = head->next_;
-            destroy(stream);
-        }
-    }
-
 private:
-    static CaptureStreamRetirements& retirements() noexcept {
-        return *capture_stream_retirements;
-    }
-    static void destroy(CaptureStream* stream) noexcept {
-        // An abandoned context retains its resource nodes until process exit.
-        // A failed driver call also leaves ownership quarantined, never retried
-        // against a handle whose destruction may already have taken effect.
-        if (auto* arena = fb::FbCudaAllocator::instance().arena(stream->device);
-            arena != nullptr && arena->abandoned()) return;
-        int previous = -1;
-        if (cudaGetDevice(&previous) != cudaSuccess) return;
-        if (previous != stream->device && cudaSetDevice(stream->device) != cudaSuccess) return;
-        const auto error = cudaStreamDestroy(stream->raw);
-        if (previous != stream->device) (void)cudaSetDevice(previous);
-        if (error == cudaSuccess) delete stream;
-    }
     ~CaptureStream() = default;
-    CaptureStream* next_ = nullptr;
+    CaptureStream* next_quarantined = nullptr;
 };
 
 // LibTorch 2.13 reset does not balance an incomplete capture and can leave a
@@ -122,18 +92,18 @@ public:
 
 } // namespace
 
-struct CudaGraphSession::Impl {
+struct CudaGraphSession::Impl : fb::VmmSpace::DeferredRelease {
+    fb::Arena& arena;
     // A graph keeps its own stream, so another graph cannot borrow a cuBLAS
     // workspace associated with it. The pool shares this owner until its
     // last tensor and final stream retirement records have been handed off.
-    const std::shared_ptr<CaptureStream> stream_owner{
-        new CaptureStream(), &CaptureStream::release};
+    const std::shared_ptr<CaptureStream> stream_owner;
     const c10::cuda::CUDAStream stream = c10::cuda::getStreamFromExternal(
         stream_owner->raw, stream_owner->device);
     OwnedGraph<at::cuda::CUDAGraph> graph;
     const c10::DeviceIndex device = stream.device_index();
     const c10::MempoolId_t pool = at::cuda::graph_pool_handle();
-    const std::thread::id owner = std::this_thread::get_id();
+    std::thread::id owner = std::this_thread::get_id();
     std::unique_ptr<fb::VmmSpace::CaptureBarrier> barrier;
     bool pool_prepared = false;
     bool warmed = false;
@@ -146,7 +116,17 @@ struct CudaGraphSession::Impl {
     bool cleanup_failed = false;
     cudaGraph_t discarded_graph = nullptr;
     Impl* next_retirement = nullptr;
-    static std::atomic<Impl*> retirements;
+    explicit Impl(fb::Arena& physical, c10::DeviceIndex index)
+        : arena(physical), stream_owner(new CaptureStream(physical, index), &CaptureStream::release) {
+        dispose = [](fb::VmmSpace::DeferredRelease* node) noexcept {
+            auto* state = static_cast<Impl*>(node);
+            try {
+                c10::cuda::CUDAStreamGuard guard(state->stream);
+                if (state->close()) { delete state; return; }
+            } catch (...) { state->fail_cleanup(false); }
+            quarantine(state);
+        };
+    }
 
     static void quarantine(Impl* state) noexcept {
         static std::atomic<Impl*> retained{nullptr};
@@ -159,37 +139,9 @@ struct CudaGraphSession::Impl {
     static void retire(Impl* state) noexcept {
         if (!state) return;
         if (state->cleanup_failed) { quarantine(state); return; }
-        try {
-            // An incomplete capture must end on its creating thread. Completed
-            // and warmed sessions may retire from a different thread/device.
-            if (state->barrier && static_cast<bool>(*state->barrier)) {
-                if (state->owner != std::this_thread::get_id()) std::terminate();
-                c10::cuda::CUDAStreamGuard guard(state->stream);
-                (void)state->close();
-            }
-            fb::VmmSpace::CaptureSensitiveClaim claim;
-            if (claim) {
-                c10::cuda::CUDAStreamGuard guard(state->stream);
-                if (state->close()) { delete state; return; }
-            }
-        } catch (...) { state->fail_cleanup(false); }
-        if (state->cleanup_failed) { quarantine(state); return; }
-        auto* head = retirements.load(std::memory_order_relaxed);
-        do { state->next_retirement = head; }
-        while (!retirements.compare_exchange_weak(head, state,
-            std::memory_order_release, std::memory_order_relaxed));
-    }
-
-    static void settle() noexcept {
-        fb::VmmSpace::CaptureSensitiveClaim claim;
-        if (!claim) return;
-        auto* state = retirements.exchange(nullptr, std::memory_order_acquire);
-        while (state) {
-            auto* next = state->next_retirement;
-            state->next_retirement = nullptr;
-            retire(state);
-            state = next;
-        }
+        // on_capture_stream closes every active capture before returning or
+        // unwinding; retirement may therefore arrive on any runner/reaper.
+        state->arena.defer_release(state);
     }
 
     void check_stream() const {
@@ -286,35 +238,55 @@ struct CudaGraphSession::Impl {
 
 };
 
-std::atomic<CudaGraphSession::Impl*> CudaGraphSession::Impl::retirements{nullptr};
-
 void CudaGraphSession::RetireImpl::operator()(Impl* state) const noexcept { Impl::retire(state); }
 
-CudaGraphSession::CudaGraphSession() : impl_(new Impl()) {}
+CudaGraphSession::CudaGraphSession(int device)
+    : impl_(new Impl(*fb::FbCudaAllocator::instance().arena(device),
+                     static_cast<c10::DeviceIndex>(device))) {}
 CudaGraphSession::~CudaGraphSession() = default;
 
 std::unique_ptr<CudaGraphSession> CudaGraphSession::try_create() {
-    fb::VmmSpace::CaptureSensitiveClaim claim;
+    const auto device = c10::cuda::current_device();
+    auto* arena = fb::FbCudaAllocator::instance().arena(device);
+    if (!arena) throw std::logic_error("graph session requires a managed physical arena");
+    auto claim = arena->driver_claim();
     if (!claim) return {};
-    return std::unique_ptr<CudaGraphSession>(new CudaGraphSession());
+    return std::unique_ptr<CudaGraphSession>(new CudaGraphSession(device));
 }
 
 void CudaGraphSession::settle_retirement() noexcept {
-    Impl::settle();
     fb::FbCudaAllocator::instance().settle_after_capture();
-    CaptureStream::settle();
 }
 
 void CudaGraphSession::on_capture_stream(const std::function<void()>& work) {
     auto& state = *impl_;
-    if (state.owner != std::this_thread::get_id() || state.closed)
+    if (state.closed || state.cleanup_failed || state.barrier)
         throw std::logic_error("capture stream is unavailable to this caller");
+    auto device_claim = state.arena.device_claim();
+    if (!device_claim) throw std::runtime_error("graph capture device is unavailable");
+    // A deferred warmed session can be adopted by a later stage on a different
+    // lane. Only an active capture is thread-affine, not the retained session.
+    state.owner = std::this_thread::get_id();
     c10::cuda::CUDAStreamGuard guard(state.stream);
-    try { work(); }
-    catch (...) { state.close(); throw; }
+    try {
+        work();
+        if (state.barrier) {
+            state.close();
+            throw std::logic_error("graph capture must end inside its capture-stream operation");
+        }
+    } catch (...) { state.close(); throw; }
 }
 
-void CudaGraphSession::synchronize() { impl_->stream.synchronize(); }
+void CudaGraphSession::synchronize() {
+    auto claim = impl_->arena.device_claim();
+    if (!claim) throw std::runtime_error("graph synchronization device is unavailable");
+    try { impl_->stream.synchronize(); }
+    catch (...) {
+        poison_device(impl_->device);
+        impl_->arena.mark_completion_failed();
+        throw;
+    }
+}
 std::shared_ptr<void> CudaGraphSession::stream_lifetime() const { return impl_->stream_owner; }
 
 void CudaGraphSession::with_pool_warmup(const std::function<void()>& forward) {
@@ -395,6 +367,8 @@ void CudaGraphSession::replay() {
     auto& state = *impl_;
     if (!state.ended || state.closed)
         throw std::logic_error("capture session has no completed graph");
+    auto device_claim = state.arena.device_claim();
+    if (!device_claim) throw std::runtime_error("graph replay device is unavailable");
     // Register before launch so even a partially failed launch keeps the
     // pool fenced against every stream that could have submitted work.
     fb::FbCudaAllocator::instance().record_pool_use(

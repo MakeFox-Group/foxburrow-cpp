@@ -44,6 +44,8 @@
 // every promoted GEMM loses its per-row correction. In RAM that lasts until
 // eviction; on disk it would outlive restarts.
 
+#include "foxburrow/host_storage_claim.hpp"
+
 #include <c10/core/ScalarType.h>
 
 #include <cstddef>
@@ -100,7 +102,8 @@ struct WeightId {
 // the key; they describe the component the caller is about to fill.
 [[nodiscard]] std::shared_ptr<const Weights>
 load(const WeightId& id, const std::string& label, const std::string& prefix,
-     c10::ScalarType dtype);
+     c10::ScalarType dtype,
+     const std::function<std::shared_ptr<HostStorageClaim>(std::size_t)>& allocate);
 
 // Persist a captured fp8 bag. Best-effort: returns false and logs on any
 // failure, and never throws. Writing is atomic (see safetensors_write), so a

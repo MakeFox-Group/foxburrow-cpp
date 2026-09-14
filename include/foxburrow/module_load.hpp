@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/stage_resource_plan.hpp"
+
 // Shared module materialisation helpers.
 //
 // These were duplicated verbatim in component_manager.cpp and vae_cache.cpp;
@@ -471,98 +473,36 @@ void load_module_from_weights(Module& m,
 [[nodiscard]] inline bool stream_component(torch::Device dev,
                                            std::size_t weight_bytes,
                                            std::size_t activation_bytes,
-                                           const char* tune_label)
+                                           const char* component)
 {
     if (!dev.is_cuda()) return false;
-    if (tune_label != nullptr && runtime_tuning().stream_always(tune_label)) {
-        spdlog::info("[stream] {} forced to STREAM by always_stream", tune_label);
-        // The card must still learn the decision: this early return skipped
-        // note_video_streamed, so a forced-stream DiT left the dwell believing
-        // the previous (possibly resident) verdict.
-        if (Gpus::initialised())
-            Gpus::instance().card(dev.index()).note_video_streamed(true);
-        return true;
-    }
-    auto* a = fb::FbCudaAllocator::instance().arena(dev.index());
-    if (a == nullptr) return false;
-
-    const std::size_t need = weight_bytes + activation_bytes;
-    const auto fit = a->can_fit(need);
-    // TWO tests, both required for RESIDENT. The ceiling test above was the
-    // whole story under the stock caching allocator (one pool, any free byte
-    // usable for anything). Under the arena it is not: the weights sit in the
-    // weights band, and the activation must be PLACED in the middle band, so
-    // "weights + activation fit the card" can be true while the activation
-    // does not fit the band that has to hold it. That is exactly how a 10 s
-    // 768x768 H3 clip -- 12 GiB DiT + ~10 GiB activation, 21.6 of a 30 GiB
-    // card -- went RESIDENT and then OOM-looped for four days: its activation
-    // needed ~11-12 GiB of a 12.2 GiB middle (~90% occupancy), where no
-    // placement policy can guarantee the 2.4 GiB contiguous intermediate.
-    //
-    // So the activation must also fit the middle WITH HEADROOM. Live
-    // intermediates cannot move, so the free space fragments as the forward
-    // runs; kResidentActivationShare is how much of the middle the ESTIMATED
-    // activation may claim and still leave room for that. 70%: measured on the
-    // 5090, the same clip failed every attempt at 79% (12.2 GiB middle) and at
-    // 69% (14.0 GiB middle) completed 5 of 6 first tries, the sixth fragmenting
-    // once and completing on the bounded retry -- the estimate itself runs low
-    // (fp32 q/k/v + rope copies are not in it). The owner's call: resident is
-    // the fast path and a rare retry is acceptable, so the line sits just above
-    // the largest clip that runs resident today. Above the line the DiT streams
-    // instead: its blocks come through a small ring, the weights band empties,
-    // and the activation has the middle plus that band to spread over. Slower
-    // per block, but it FINISHES -- "allow streaming for the larger gens".
-    constexpr std::size_t kResidentActivationShareNum = 7, kResidentActivationShareDen = 10;
-    // Re-based (WORKING_PLAN section 4): scratch_capacity() is the whole
-    // budget B under the unified space — there is no separate middle — so
-    // the resident test charges the component's OWN weights against it
-    // first. The 70% share is kept until the soak re-measures it; the
-    // note_video_streamed side effect is deterministic again (B is a boot
-    // constant, not a re-carve-dependent split).
-    const std::size_t budget  = a->scratch_capacity();
-    const std::size_t scratch = budget > weight_bytes ? budget - weight_bytes : 0;
-    const bool act_fits_scratch =
-        budget == 0 || activation_bytes <= scratch * kResidentActivationShareNum / kResidentActivationShareDen;
-    const bool resident = fit.fits_ever && act_fits_scratch;
-    // Print the THRESHOLD the activation is compared against, not the scratch
-    // it is a share of: "activation 15151 vs 70% of scratch 19354" read as a
-    // pass when the test (15151 <= 13548) had failed.
-    spdlog::info("[stream] {} fit: weights {} MiB + activation {} MiB = {} MiB "
-                 "vs ceiling {} MiB; activation {} MiB vs resident limit {} MiB "
-                 "({}% of {} MiB scratch) -> {}{}",
-                 tune_label != nullptr ? tune_label : "component",
-                 weight_bytes >> 20, activation_bytes >> 20, need >> 20,
-                 fit.ceiling >> 20, activation_bytes >> 20,
-                 (scratch * kResidentActivationShareNum / kResidentActivationShareDen) >> 20,
-                 kResidentActivationShareNum * 100 / kResidentActivationShareDen, scratch >> 20,
-                 resident ? "RESIDENT" : "STREAM",
-                 (!resident && fit.fits_ever) ? " (activation would crowd the scratch band)" : "");
-    // TELL THE CARD, so the video-mode dwell knows whether it is protecting
-    // anything. This is the one place the answer is known, and every video
-    // family routes its DiT through here.
-    if (dev.is_cuda() && Gpus::initialised())
-        Gpus::instance().card(dev.index()).note_video_streamed(!resident);
-    return !resident;
+    const auto plan = StageResourcePlanScope::current();
+    if (!plan) throw std::logic_error("streaming model load has no committed stage resource plan");
+    const auto planned_compute = plan->workspace_bytes();
+    if (activation_bytes > planned_compute)
+        throw std::logic_error("streaming model activation declaration exceeds the committed plan");
+    if (!plan->streamed && weight_bytes > plan->resident_weights_bytes)
+        throw std::logic_error("resident model storage exceeds the committed plan");
+    if (plan->streamed && plan->streaming_ring_bytes == 0)
+        throw std::logic_error("streamed model has no funded transfer ring");
+    spdlog::info("[stream] {} uses committed {} plan: weights {} MiB, rings {} MiB, workspace {} MiB",
+                 component ? component : "component", plan->streamed ? "streamed" : "resident",
+                 plan->resident_weights_bytes >> 20, plan->streaming_ring_bytes >> 20,
+                 plan->workspace_bytes() >> 20);
+    Gpus::instance().card(dev.index()).note_video_streamed(plan->streamed);
+    return plan->streamed;
 }
 
-// The SAME verdict as stream_component, with no logging and no side effect on
-// the card: for admission gates that must charge the streamed footprint when
-// the component is going to stream. Kept next to it so the two tests cannot
-// drift apart. (always_stream is not consulted: the gate wants the structural
-// answer, and a forced stream only ever makes the footprint smaller.)
 [[nodiscard]] inline bool would_stream_component(torch::Device dev,
                                                  std::size_t weight_bytes,
                                                  std::size_t activation_bytes)
 {
     if (!dev.is_cuda()) return false;
-    auto* a = fb::FbCudaAllocator::instance().arena(dev.index());
-    if (a == nullptr) return false;
-    const auto fit = a->can_fit(weight_bytes + activation_bytes);
-    constexpr std::size_t kNum = 7, kDen = 10;   // == kResidentActivationShare above
-    const std::size_t budget  = a->scratch_capacity();
-    const std::size_t scratch = budget > weight_bytes ? budget - weight_bytes : 0;
-    const bool act_fits_scratch = budget == 0 || activation_bytes <= scratch * kNum / kDen;
-    return !(fit.fits_ever && act_fits_scratch);
+    const auto plan = StageResourcePlanScope::current();
+    if (!plan) throw std::logic_error("streaming lookup has no committed stage resource plan");
+    (void)weight_bytes;
+    (void)activation_bytes;
+    return plan->streamed;
 }
 
 }  // namespace foxburrow

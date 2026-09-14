@@ -81,11 +81,13 @@ int main(int argc, char** argv) {
         }
         stream.synchronize();
         (void)arena.settle_pending();
+        arena.prepare_address_space();
         // The same one-time boot measurement as the daemon. Runtime occupancy
         // below uses the internal ledger; driver-free snapshots are telemetry.
         std::size_t free = 0, total = 0;
         require(cudaMemGetInfo(&free, &total) == cudaSuccess, "cannot measure boot capacity");
-        arena.seal_boot_budget(std::min(total, free + arena.space_stats().physical));
+        const auto owned = arena.space_stats();
+        arena.seal_boot_budget(std::min(total, free + owned.physical + owned.external));
         snapshot(prime ? "primed boot" : "cold boot", arena);
         const auto output_bytes = static_cast<std::size_t>(std::max(m * n, heads * tokens * head_dim)) * 2;
         const auto available = arena.space_stats().available_bytes();

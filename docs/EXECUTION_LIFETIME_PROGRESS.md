@@ -291,3 +291,35 @@ changed from `4527 - 194 - 288 = 4045 MiB` to
 The remaining driver/native ownership gap still exhausts physical capacity and
 must be resolved. Ring migration alone has not established safe pressure
 handling or successful Anima/VAE completion.
+
+
+## Persistent address-space backing implementation
+
+`VmmSpace::prepare_address_space()` now runs at the explicit boot boundary. It
+claims one queried allocation granule as a permanent named external allocation,
+creates one driver handle with the same allocation properties as data handles,
+and maps read-only aliases across every currently data-unmapped granule of the
+existing reserved VA. Existing real mappings remain intact. The handle and
+external claim survive partial boot failure and device abandonment until process
+exit; aliases never count as independent physical data storage. Timed progress
+reports expose preparation cost. The budget seal rejects missing preparation.
+
+Data commitment removes each placeholder, maps its real handle and grants
+read/write access before advancing to the next granule. Cached backed
+allocations still require no driver calls. All central real-unmap paths restore
+the read-only placeholder before publishing a reusable address. Failure to
+remove an alias quarantines that VA. If real unmap succeeds but placeholder
+restoration fails, the now-unmapped real handle is safely released (or retained
+in the existing failed-release ledger), its in-flight harvest charge is settled,
+and the VA remains quarantined. Rollback skips quarantined ownership rather than
+pooling or releasing the handle a second time. Harvest finalization explicitly
+skips quarantined rows and asserts retained alias coverage.
+
+Boot requires stable mapping states; unfinished or quarantined mapping work
+causes a clear startup failure instead of publishing partial coverage. The two
+existing standalone callers of the budget-seal API were updated to prepare
+backing and include the external anchor in owned-byte accounting. No standalone
+checks, builds, or workloads were run during this implementation. The combined
+real-daemon run must verify the actual driver page-table footprint and the extra
+per-granule remapping cost; matching API allocation properties is not a direct
+measurement of the driver's private page-size selection.

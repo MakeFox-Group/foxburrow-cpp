@@ -156,6 +156,162 @@ VmmSpace::InitReport VmmSpace::init(int device, std::size_t physical_budget,
     return rep;
 }
 
+void VmmSpace::prepare_address_space() {
+    {
+        std::lock_guard lock(mu_);
+        if (address_space_prepared_) return;
+        if (!initialised() || abandoned() || boot_budget_sealed_ ||
+            address_space_preparation_started_)
+            throw std::logic_error("VMM address-space preparation requires an unused boot boundary");
+        address_space_preparation_started_ = true;
+    }
+    const auto owner = std::make_shared<const std::string>(
+        "boot:native-va-backing:" + std::to_string(device_));
+    ExecutionBudget requirement{};
+    requirement.bytes[static_cast<std::size_t>(ExecutionKind::external)] = gran_;
+    if (!claim_execution(owner, requirement, {}))
+        throw std::runtime_error("cannot fund VMM address-space backing");
+    struct FinishClaim {
+        VmmSpace& space;
+        const std::string& owner;
+        ~FinishClaim() { space.release_execution(owner); }
+    } finish{*this, *owner};
+    const auto charge = claim_external(gran_, "native VA backing", *owner);
+    if (!charge) throw std::runtime_error("cannot claim VMM address-space anchor");
+    DriverClaim claim(*this);
+    if (!claim) {
+        release_external(charge);
+        throw std::runtime_error("VMM address-space device is unavailable");
+    }
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = device_;
+    CUmemGenericAllocationHandle handle{};
+    va_calls_.fetch_add(1, std::memory_order_relaxed);
+    const auto result = vmm::api().MemCreate(&handle, gran_, &prop, 0);
+    if (result != CUDA_SUCCESS) {
+        release_external(charge);
+        throw std::runtime_error("VMM address-space anchor: " + vmm::error_string(result));
+    }
+    // Exactly one externally charged allocation backs every alias. Retain its
+    // handle and charge even after a partial boot failure or device abandonment;
+    // no cleanup may free it while any alias could remain installed.
+    placeholder_external_id_ = charge;
+    placeholder_handle_.store(handle, std::memory_order_release);
+    const auto started = std::chrono::steady_clock::now();
+    auto next_report = started + std::chrono::seconds(2);
+    spdlog::info("[vmm] dev={} preparing retained backing for {} MiB reserved VA",
+                 device_, va_reserved_ >> 20);
+    std::size_t aliases = 0;
+    for (std::size_t ci = 0; ci < chunks_.size(); ++ci) {
+        const auto& chunk = chunks_[ci];
+        for (std::size_t offset = 0; offset < chunk.bytes; offset += gran_) {
+            if (abandoned()) throw std::runtime_error("VMM address-space device was abandoned");
+            const auto gi = granule_base_[ci] + offset / gran_;
+            {
+                std::lock_guard lock(mu_);
+                auto& gr = granules_[gi];
+                if (gr.quarantined || (gr.state != GState::unmapped && gr.state != GState::mapped))
+                    throw std::runtime_error("VMM address-space preparation found unfinished mappings");
+                if (gr.state == GState::mapped || gr.placeholder) continue;
+                set_gstate_(gr, GState::committing, "boot-placeholder-claim");
+            }
+            if (!map_placeholder_(chunk.base + offset, gi)) {
+                quarantine_unbacked_(gi);
+                throw std::runtime_error("VMM address-space placeholder preparation failed");
+            }
+            {
+                std::lock_guard lock(mu_);
+                set_gstate_(granules_[gi], GState::unmapped, "boot-placeholder-publish");
+            }
+            ++aliases;
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_report) {
+                spdlog::info("[vmm] dev={} address-space backing {}/{} granules ({:.1f}s)",
+                    device_, gi + 1, granules_.size(),
+                    std::chrono::duration<double>(now - started).count());
+                next_report = now + std::chrono::seconds(2);
+            }
+        }
+    }
+    {
+        std::lock_guard lock(mu_);
+        for (const auto& gr : granules_)
+            if (gr.quarantined || (gr.state == GState::unmapped && !gr.placeholder) ||
+                (gr.state != GState::unmapped && gr.state != GState::mapped))
+                throw std::runtime_error("VMM address-space backing is incomplete");
+        address_space_prepared_ = true;
+    }
+    spdlog::info("[vmm] dev={} retained address-space backing: {} aliases across {} MiB VA, one {} KiB anchor ({:.1f}s)",
+                 device_, aliases, va_reserved_ >> 20, gran_ >> 10,
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+}
+
+bool VmmSpace::map_placeholder_(std::uintptr_t va, std::size_t gi) noexcept {
+    const auto handle = placeholder_handle_.load(std::memory_order_acquire);
+    if (!handle) return true; // boot allocations preceding address-space preparation
+    {
+        std::lock_guard lock(mu_);
+        assert(!granules_[gi].placeholder);
+    }
+    const auto& api = vmm::api();
+    va_calls_.fetch_add(1, std::memory_order_relaxed);
+    auto result = api.MemMap(va, gran_, 0, handle, 0);
+    if (result != CUDA_SUCCESS) {
+        note_drv_fail_(DrvCall::map, result, va, gi, "placeholder-restore");
+        return false;
+    }
+    {
+        std::lock_guard lock(mu_);
+        granules_[gi].placeholder = true;
+    }
+    CUmemAccessDesc access{};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id = device_;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READ;
+    va_calls_.fetch_add(1, std::memory_order_relaxed);
+    result = api.MemSetAccess(va, gran_, &access, 1);
+    if (result != CUDA_SUCCESS) {
+        note_drv_fail_(DrvCall::set_access, result, va, gi, "placeholder-access");
+        return false;
+    }
+    return true;
+}
+
+bool VmmSpace::remove_placeholder_(std::uintptr_t va, std::size_t gi) noexcept {
+    {
+        std::lock_guard lock(mu_);
+        if (!granules_[gi].placeholder) return true;
+    }
+    va_calls_.fetch_add(1, std::memory_order_relaxed);
+    const auto result = vmm::api().MemUnmap(va, gran_);
+    if (result != CUDA_SUCCESS) {
+        note_drv_fail_(DrvCall::unmap, result, va, gi, "placeholder-unmap");
+        quarantine_unbacked_(gi);
+        return false;
+    }
+    std::lock_guard lock(mu_);
+    granules_[gi].placeholder = false;
+    return true;
+}
+
+void VmmSpace::quarantine_unbacked_(std::size_t gi) noexcept {
+    std::lock_guard lock(mu_);
+    auto& gr = granules_[gi];
+    if (gr.state == GState::draining)
+        harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
+    assert(gr.state == GState::draining || gr.state == GState::committing ||
+           gr.state == GState::unmapped);
+    if (gr.state != GState::unmapped)
+        set_gstate_(gr, GState::unmapped, "placeholder-quarantine");
+    gr.handle = {};
+    if (!gr.quarantined) {
+        gr.quarantined = true;
+        quarantined_bytes_ += gran_;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // VA free list (mu_ held)
 // ---------------------------------------------------------------------------
@@ -930,34 +1086,33 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band, const std::s
     for (auto& p : pages) {
         if (abandoned()) return rollback(Fail::poisoned);
         assert(p.reserved && p.handle != 0);
+        if (!remove_placeholder_(p.va, p.gi)) {
+            (void)release_physical_handle_(p.handle);
+            p.handle = {};
+            failed = true;
+            break;
+        }
         va_calls_.fetch_add(1, std::memory_order_relaxed);
         const auto rc = a.MemMap(p.va, gran_, 0, p.handle, 0);
         if (rc != CUDA_SUCCESS) {
             note_drv_fail_(DrvCall::map, rc, p.va, p.gi, "reserved");
-            // A suspect unmapped handle must never circulate through the pool.
+            // Restore VA backing before rollback can publish this address as
+            // free. An incomplete restoration quarantines the range.
+            if (!map_placeholder_(p.va, p.gi)) quarantine_unbacked_(p.gi);
             (void)release_physical_handle_(p.handle);
             p.handle = {};
             failed = true;
             break;
         }
         p.mapped = true;
-    }
-    if (!failed) {
-        for (std::size_t begin = 0; begin < pages.size();) {
-            if (abandoned()) return rollback(Fail::poisoned);
-            std::size_t end = begin + 1;
-            while (end < pages.size() && pages[end].va == pages[end - 1].va + gran_)
-                ++end;
-            va_calls_.fetch_add(1, std::memory_order_relaxed);
-            const auto rc = a.MemSetAccess(pages[begin].va,
-                                          (end - begin) * gran_, &access, 1);
-            if (rc != CUDA_SUCCESS) {
-                note_drv_fail_(DrvCall::set_access, rc, pages[begin].va,
-                               pages[begin].gi, "run");
-                failed = true;
-                break;
-            }
-            begin = end;
+        // Complete each replacement before removing its neighbor's alias.
+        // This preserves page-table coverage across a large transaction.
+        va_calls_.fetch_add(1, std::memory_order_relaxed);
+        const auto access_result = a.MemSetAccess(p.va, gran_, &access, 1);
+        if (access_result != CUDA_SUCCESS) {
+            note_drv_fail_(DrvCall::set_access, access_result, p.va, p.gi, "data-access");
+            failed = true;
+            break;
         }
     }
     if (failed) {
@@ -1273,8 +1428,11 @@ void VmmSpace::finalize_drained_(
         // Only our own claim: a granule some later actor already recycled
         // (impossible today — draining blocks classify — but cheap to guard)
         // is left alone rather than yanked out of its new life.
-        if (gr.state == GState::draining)
+        if (gr.quarantined) continue;
+        if (gr.state == GState::draining) {
+            assert(!placeholder_handle_.load(std::memory_order_acquire) || gr.placeholder);
             set_gstate_(gr, GState::unmapped, "drain-final");
+        }
     }
 }
 
@@ -1284,6 +1442,7 @@ const char* VmmSpace::drv_call_name_(DrvCall c) noexcept {
         case DrvCall::map:        return "cuMemMap";
         case DrvCall::set_access: return "cuMemSetAccess";
         case DrvCall::release:    return "cuMemRelease";
+        case DrvCall::unmap:      return "cuMemUnmap";
         case DrvCall::none:       break;
     }
     return "none";
@@ -1464,6 +1623,17 @@ bool VmmSpace::unmap_or_restore_(std::uintptr_t va,
     const auto& a = vmm::api();
     const CUresult rc = a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
     if (rc == CUDA_SUCCESS) {
+        const auto index = gindex_(va);
+        assert(index >= 0);
+        if (index < 0) return false;
+        if (!map_placeholder_(va, static_cast<std::size_t>(index))) {
+            // The real mapping is proven gone, so its data handle is safe to
+            // release. A failed release retains its exact physical charge in
+            // the existing failure ledger. No caller may publish this VA.
+            (void)release_physical_handle_(h);
+            quarantine_unbacked_(static_cast<std::size_t>(index));
+            return false;
+        }
         // [unmap-audit] tripwire: an unmap inside a span vacated <30 s ago is
         // exactly the geometry of the vacate→unmap context-death class — with
         // the fence in place it can only mean the fence LIFTED first (events
@@ -2703,6 +2873,8 @@ void VmmSpace::seal_boot_budget(std::size_t measured_capacity) {
     std::lock_guard<std::mutex> lock(mu_);
     if (boot_budget_sealed_) throw std::logic_error("VMM boot budget already sealed");
     if (!initialised()) throw std::logic_error("VMM boot budget before initialization");
+    if (!address_space_prepared_)
+        throw std::logic_error("VMM boot budget before address-space backing preparation");
     const auto ceiling = std::min(budget(), measured_capacity & ~(gran_ - 1));
     const auto held = committed_bytes_ + pool_.size() * gran_ + in_flight_bytes_
                     + harvest_inflight_.load(std::memory_order_relaxed)

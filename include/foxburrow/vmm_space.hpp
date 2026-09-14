@@ -252,6 +252,10 @@ public:
     // One final boot measurement after every runner initializes its libraries.
     // May only reduce the physical ceiling, before scheduler admission starts.
     void seal_boot_budget(std::size_t measured_capacity);
+    // Retain driver page-table backing for the entire reserved VA before the
+    // final boot measurement. Idle addresses map one shared read-only anchor;
+    // real data mappings replace those aliases and restore them on retirement.
+    void prepare_address_space();
     [[nodiscard]] std::size_t granule() const noexcept { return gran_; }
 
     // Driver allocations share this physical budget even when their API
@@ -644,7 +648,7 @@ public:
         // early is a leak no census could see. Printed on [fb-oom].
         std::size_t draining          = 0;
         // Last Phase-B driver failure on this device: which call (see
-        // DrvCall: 0 none, 1 cuMemCreate, 2 cuMemMap, 3 cuMemSetAccess) and
+        // DrvCall: 0 none, 1 create, 2 map, 3 set-access, 4 release, 5 unmap) and
         // its CUresult. A map failure with the bytes in hand and a genuine
         // create shortfall are opposite faults; before these two ints the
         // log could not tell them apart.
@@ -820,6 +824,9 @@ private:
         std::uint32_t funding_refs = 0; // whole live/fenced allocations covering this granule
         std::uint8_t  pins  = 0;
         bool          quarantined = false;
+        // A real data-unmapped granule may still retain this read-only alias.
+        // It never receives data refs, a data handle, or another physical charge.
+        bool          placeholder = false;
         // `large` and `large_id` lived here and were DEAD: large_id had exactly
         // one occurrence in the tree (its own declaration) and `large` was only
         // ever assigned false, which made the `|| gr.large` guards in
@@ -929,6 +936,10 @@ private:
     std::size_t  gran_   = 0;
     std::atomic<std::size_t> budget_{0};
     bool boot_budget_sealed_ = false;
+    std::atomic<CUmemGenericAllocationHandle> placeholder_handle_{0};
+    std::uint64_t placeholder_external_id_ = 0;
+    bool address_space_preparation_started_ = false;
+    bool address_space_prepared_ = false;
     std::map<std::uint64_t, ExternalAllocation> external_allocations_;
     struct ExecutionClaim {
         std::shared_ptr<const std::string> owner;
@@ -993,6 +1004,11 @@ private:
     std::vector<CUmemGenericAllocationHandle> failed_release_handles_;
     std::atomic<std::size_t> failed_release_bytes_{0};
     bool release_physical_handle_(CUmemGenericAllocationHandle handle) noexcept;
+    // Driver claim held, mu_ released. Caller exclusively owns this granule's
+    // committing/draining state until the mapping result is published.
+    bool map_placeholder_(std::uintptr_t va, std::size_t gi) noexcept;
+    bool remove_placeholder_(std::uintptr_t va, std::size_t gi) noexcept;
+    void quarantine_unbacked_(std::size_t gi) noexcept;
     // High water of physical_bytes_ across cuMemCreate GRANTS. Monotone; see
     // note_mem_create_grant(). TELEMETRY ONLY — never a policy input.
     // One word per device; nothing accumulates and nothing is timed.
@@ -1026,15 +1042,18 @@ private:
     // to miss, not to add a new failure mode. Called only under mu_.
     void set_gstate_(Granule& gr, GState to, const char* site) noexcept;
 
-    // The ONE way a harvested/rolled-back granule's cuMemUnmap is issued. On
-    // success returns true and the caller disposes of the handle as before.
+    // The ONE way a harvested/rolled-back data granule is unmapped. Success
+    // includes restoring its read-only placeholder before the caller disposes
+    // of the data handle or publishes reusable VA.
     // On FAILURE the mapping is still live: the handle goes back on the
     // granule, the ledger re-commits it, and the granule is quarantined so
     // nothing (classify, harvest, trim, reclaim_span) ever reuses the VA or
     // the physical page — the torn-resident-bytes primitive (job 31823940)
     // was every caller discarding this rc and stashing/releasing a handle
     // whose page was still mapped under a warm tenant's VA. Takes mu_ itself;
-    // call UNLOCKED.
+    // call UNLOCKED. If real unmap succeeds but placeholder restoration fails,
+    // release the now-unmapped data handle and quarantine the VA; callers must
+    // not dispose of that handle again or publish the quarantined range.
     bool unmap_or_restore_(std::uintptr_t va, CUmemGenericAllocationHandle h,
                            const char* site) noexcept;
     std::uint32_t gstate_violations_seen_ = 0;   // bitmask of (from*3+to)
@@ -1146,7 +1165,7 @@ private:
     // rate-limited with va/granule/provenance, and surfaced on the [fb-oom]
     // line via Stats::last_drv_fail_*, so a map failure is separable from a
     // real shortfall in one grep. 0 = none since boot.
-    enum class DrvCall : int { none = 0, create = 1, map = 2, set_access = 3, release = 4 };
+    enum class DrvCall : int { none = 0, create = 1, map = 2, set_access = 3, release = 4, unmap = 5 };
     // ONE packed word (call << 32 | rc as u32) so the [fb-oom] line cannot
     // print a call from one failure beside the rc of another, plus the
     // steady-clock ms of that failure so its age is printed with it.

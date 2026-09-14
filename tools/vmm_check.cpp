@@ -1391,12 +1391,14 @@ bool case20(int dev) {
     RT(cudaSetDevice(dev));
     fb::VmmSpace sp;
     if (!sp.init(dev, 128 * MiB, 4).ok) return false;
+    sp.prepare_address_space();
     sp.seal_boot_budget(64 * MiB);
     auto live = sp.alloc(48 * MiB, fb::VmmSpace::Band::workspace);
     check(live.span.has_value(), "allocation fits final boot ceiling");
     auto over = sp.alloc(32 * MiB, fb::VmmSpace::Band::workspace);
     check(!over.span, "final boot ceiling governs physical allocation");
-    check(sp.stats().budget == 64 * MiB && sp.stats().physical <= 64 * MiB,
+    check(sp.stats().budget == 64 * MiB &&
+          sp.stats().physical + sp.stats().external <= 64 * MiB,
           "admission and ownership expose the same sealed capacity");
     bool rejected = false;
     try { sp.seal_boot_budget(128 * MiB); } catch (const std::logic_error&) { rejected = true; }

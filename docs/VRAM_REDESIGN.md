@@ -1219,3 +1219,39 @@ through the same ordered arithmetic, with an explicit wrapped scalar and
 in-place elementwise operations. This removes the temporary expression chain
 and makes native and metadata storage lifetimes identical at that boundary.
 The change needs workload proof; it is not a claimed fix for the full path.
+
+## Build 16 actual image outputs and shared resize defect
+
+Commit2bbd99f built successfully. PID445178 booted04:18:59 with four runners.
+Canonical run adbc9b6a292244db8287a81a0bfd3585 stopped at one pass and six
+errors, mostly repeated LTX failures, before image-stage validation completed.
+The driver now exposes INI max_errors_per_model=1 during diagnosis: subsequent
+unsubmitted fixtures for a failed model remain explicitly not_run, tied to the
+failed job IDs. Already accepted work keeps its real outcome. This does not
+turn skipped or retried work into acceptance.
+
+Unchanged build16 continued with run a116aa112c7346d0a2c9e0747be32b12. RRDB9,
+background removal17 and SDXL0–5 returned validated image outputs. Final
+counts were8 successful outputs,6 errors,263 not_run and1 interrupted. Two
+CUDA-unknown tripwires prevent acceptance. LTX and H3 still failed; Anima
+reached a BF16 input to a typed FP32 reduction. The latter is corrected with
+an explicit conversion in the actual shared FBCache expression.
+
+The LTX trace now has a concrete root cause beyond scalar-power temporaries:
+installed native resize_bytes_meta changes storage nbytes without calling its
+allocator. Native arange creates an empty tensor and grows it through resize,
+so its CUDA allocation was absent from metadata pool replay. A shared resize_
+Meta boundary now allocates replacement storage on growth while retaining the
+old allocation until replacement, matching native CUDA lifetime. This also
+covers growing out tensors. No workspace margin was added. H3 corrections
+normalize noncontiguous Sage3 keys and replace a TLS row map with explicit
+per-forward ownership; shared GroupNorm and nan_to_num native storage plans
+are included in the pending batch.
+
+Sustained model changes also exposed unaccounted native device growth: CUDA0
+reached1MiB driver-free memory with28860MiB VMM physical storage. cuMemCreate
+first failed at04:23:35, then cuModuleGetFunction failed with physical OOM at
+04:23:47 and later cuDNN executions failed. No new kernel Xid was reported.
+This native-code residency/accounting issue remains a release blocker under
+investigation. The daemon subsequently shut down cleanly with exit0 and no
+automatic restarts.

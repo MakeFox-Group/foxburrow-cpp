@@ -233,6 +233,8 @@ async def run_job(job, url, job_id, deadline_s):
 async def run(jobs, cfg, output, run_id):
     results = [None] * len(jobs)
     error_limit = cfg.getint("max_errors", fallback=0)
+    model_error_limit = cfg.getint("max_errors_per_model", fallback=0)
+    model_failures = {}
     error_count = 0
     entries = list(enumerate(jobs))
     # Exercise an early representative of each requested model without
@@ -259,15 +261,22 @@ async def run(jobs, cfg, output, run_id):
         while not queue.empty() and not stopped.is_set():
             i, job = queue.get_nowait()
             job_id = f"testset-{run_id}-{i}"
+            model = job.get("model")
             cancelled = False
-            try:
-                result = await run_job(job, cfg["url"], job_id,
-                                       cfg.getfloat("job_deadline_s"))
-            except asyncio.CancelledError:
-                result = {"status": "interrupted", "error": "whole-run deadline or stop request"}
-                cancelled = True
-            except Exception as exc:
-                result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+            failed = model_failures.get(model, []) if model else []
+            if model_error_limit and len(failed) >= model_error_limit:
+                result = {"status": "not_run", "accepted": False,
+                          "error": "diagnostic accepted-failure limit reached for this model before submission",
+                          "blocked_by_jobs": list(failed)}
+            else:
+                try:
+                    result = await run_job(job, cfg["url"], job_id,
+                                           cfg.getfloat("job_deadline_s"))
+                except asyncio.CancelledError:
+                    result = {"status": "interrupted", "error": "whole-run deadline or stop request"}
+                    cancelled = True
+                except Exception as exc:
+                    result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
             result.update(index=i, job_id=job_id, kind=job["kind"], model=job.get("model"))
             results[i] = result
             with output.open("a") as stream:
@@ -276,6 +285,8 @@ async def run(jobs, cfg, output, run_id):
             print(f"[testset] {done}/{len(jobs)} {job_id} {result['status']}", flush=True)
             if result["status"] == "error":
                 error_count += 1
+                if model and result.get("accepted") is True:
+                    model_failures.setdefault(model, []).append(job_id)
                 if error_limit and error_count >= error_limit:
                     print(f"[testset] stopping after {error_count} errors", flush=True)
                     stopped.set()
@@ -337,8 +348,9 @@ def main():
            cfg.getint("repeat"), cfg.getfloat("job_deadline_s"),
            cfg.getfloat("run_deadline_s")) <= 0:
         parser.error("workers, repeat and deadline must be positive")
-    if cfg.getint("max_errors", fallback=0) < 0:
-        parser.error("max_errors must be nonnegative")
+    if min(cfg.getint("max_errors", fallback=0),
+           cfg.getint("max_errors_per_model", fallback=0)) < 0:
+        parser.error("error limits must be nonnegative")
     root = args.config.resolve().parent
     jobs = [json.loads(line) for line in (root / cfg["set"]).read_text().splitlines()
             if line.strip()]

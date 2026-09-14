@@ -94,7 +94,10 @@ torch::Tensor attention(const torch::Tensor& q_in, const torch::Tensor& k_in,
     const bool is_bf16 = q_in.scalar_type() == torch::kBFloat16;
 
     // preprocess_qkv: centre K along tokens, pad everything to 128.
-    auto k = k_in - foxburrow::reduce_tensor(k_in, 2, foxburrow::Fp32Reduction::Mean, true);
+    auto k = [&] {
+        const auto keys = k_in.contiguous();
+        return keys - foxburrow::reduce_tensor(keys, 2, foxburrow::Fp32Reduction::Mean, true);
+    }();
     auto q = pad128(q_in);
     k = pad128(k);
     auto v = pad128(v_in);

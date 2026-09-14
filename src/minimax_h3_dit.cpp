@@ -451,51 +451,25 @@ std::size_t H3DiTBlockImpl::vram_bytes() const {
 }
 
 namespace {
-// Per-token adaLN row index for the fused norm+modulate kernel. Segments and
-// token count are constant for a whole job, so the map is built once per lane
-// thread and reused across all 50 blocks x 20 steps (the cache key is the
-// exact seg list). Tokens outside every segment (there are none in practice)
-// read row 0.
+// One invocation owns the per-token adaLN row indices used by every block.
+// Timesteps that coincide can share a modulation row, so the mapping is built
+// from this forward's resolved segments. Tokens outside all segments read row 0.
 torch::Tensor seg_row_map(const std::vector<std::array<int64_t, 3>>& segs,
                           int64_t tokens, torch::Device dev) {
     if (dev.is_meta()) return torch::empty({tokens}, torch::TensorOptions().dtype(torch::kInt).device(dev));
-    // STAGE EPOCH, same guard as quantize_dynamic's scratch and
-    // x_scale_epoch_/act_scale_epoch_.
-    //
-    // `cached` is a DEVICE tensor in a thread_local, so it outlives the job the
-    // comment above scopes it to. The key is (segs, tokens, device) and all
-    // three repeat constantly -- two jobs at the same resolution and duration
-    // have an identical segment list -- so the key MATCHES across jobs and the
-    // stale handle is returned. It is defined and on the right device, which is
-    // all the old condition checked, while the bytes underneath were handed
-    // back at the stage boundary and reissued to whoever allocated next.
-    //
-    // What comes back is then read as per-token adaLN ROW INDICES by the fused
-    // norm+modulate kernel, for all 50 blocks x 20 steps: another tenant's bytes
-    // interpreted as row numbers, indexing into the modulation table.
-    thread_local std::vector<std::array<int64_t, 3>> k_segs;
-    thread_local int64_t k_tokens = -1;
-    thread_local torch::Tensor cached;
-    thread_local std::uint64_t k_epoch = 0;   // 0 is never live; epochs start at 1
-    const std::uint64_t epoch_now = fb::stage_epoch();
-    if (k_tokens == tokens && k_segs == segs && cached.defined()
-        && cached.device() == dev && k_epoch == epoch_now)
-        return cached;
-    k_epoch = epoch_now;
     auto cpu = torch::zeros({tokens}, torch::kInt);
     auto* p = cpu.data_ptr<int>();
     for (const auto& sg : segs)
         for (int64_t i = sg[0]; i < sg[1] && i < tokens; ++i)
             p[i] = static_cast<int>(sg[2]);
-    cached = cpu.to(dev);
-    k_segs = segs; k_tokens = tokens;
-    return cached;
+    return cpu.to(dev);
 }
 }  // namespace
 
 torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Tensor& t_emb,
                                       const std::vector<std::array<int64_t, 3>>& segs,
                                       const std::vector<torch::Tensor>& rope,
+                                      const torch::Tensor& row_map,
                                       const torch::Tensor& silu_temb) {
     auto m = adaln_proj->forward(t_emb, silu_temb);   // 6 x [M*3, hidden], fp32
     const auto dt = x_in.scalar_type();
@@ -521,10 +495,9 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
     // adaLN matrices m[i] are indexed per token through seg_row_map, so the
     // modulate rides the norm's single write. Gates below stay as addcmul_
     // (already one kernel per segment).
-    const auto rm = seg_row_map(segs, x_in.size(0), x_in.device());
     auto h = (x_in.is_cuda() || x_in.is_meta())
         ? foxburrow::fused::rms_norm_mod_fused(x_in, norm1_w, cfg_.norm_eps,
-                                               m[1], m[0], rm)
+                                               m[1], m[0], row_map)
         : [&]{ auto t = rms_norm_w(x_in, norm1_w, cfg_.norm_eps);
                for (const auto& s : segs) {
                    const auto& R = rows_for(s[2]);
@@ -540,7 +513,7 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
 
     h = (x.is_cuda() || x.is_meta())
         ? foxburrow::fused::rms_norm_mod_fused(x, norm2_w, cfg_.norm_eps,
-                                               m[4], m[3], rm)
+                                               m[4], m[3], row_map)
         : [&]{ auto t = rms_norm_w(x, norm2_w, cfg_.norm_eps);
                for (const auto& s : segs) {
                    const auto& R = rows_for(s[2]);
@@ -1329,6 +1302,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                  video_embed.narrow(0, pack.cond_rows, pack.video_rows));
 
     // ---- blocks ----------------------------------------------------------
+    const auto row_map = seg_row_map(segs, pack.total, device);
     if (!streaming()) {
         // First-Block-Cache: run block 0, then use its residual to decide whether
         // the other 49 will change enough to be worth computing. H3's shift-12
@@ -1345,7 +1319,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             auto in0 = h;
             foxburrow::throw_if_cancelled();
             if (pf0) pf0->block = 0;
-            h = blocks_[0]->forward(h, t_emb, segs, rope, silu_temb);
+            h = blocks_[0]->forward(h, t_emb, segs, rope, row_map, silu_temb);
             auto first_residual = h - in0;
             auto after0 = h;
             if (fb->decide_skip(first_residual)) {
@@ -1355,7 +1329,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                     foxburrow::throw_if_cancelled();
                     if (pf0) pf0->block = static_cast<int>(i);
                     h = blocks_[static_cast<std::size_t>(i)]
-                            ->forward(h, t_emb, segs, rope, silu_temb);
+                            ->forward(h, t_emb, segs, rope, row_map, silu_temb);
                 }
                 fb->cur().push_computed(h - after0, fb->step);
             }
@@ -1365,7 +1339,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             for (auto& b : blocks_) {
                 foxburrow::throw_if_cancelled();   // ~95 ms granularity — see below
                 if (pf) pf->block = bi;
-                h = b->forward(h, t_emb, segs, rope, silu_temb);
+                h = b->forward(h, t_emb, segs, rope, row_map, silu_temb);
                 ++bi;
             }
         }
@@ -1409,7 +1383,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             prefetch_->wait_for_next();
             if (fb_on && i == 0) {
                 auto in0 = h;
-                h = blocks_[0]->forward(h, t_emb, segs, rope, silu_temb);
+                h = blocks_[0]->forward(h, t_emb, segs, rope, row_map, silu_temb);
                 after0 = h;
                 fb_skipped = fbs->decide_skip(h - in0);
                 free_block(0);
@@ -1418,7 +1392,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                     prefetch_->prefetch_via_loader("h3-block", [this, j] { load_block(j); });
                 continue;
             }
-            h = blocks_[static_cast<std::size_t>(i)]->forward(h, t_emb, segs, rope, silu_temb);
+            h = blocks_[static_cast<std::size_t>(i)]->forward(h, t_emb, segs, rope, row_map, silu_temb);
             if (i + D < N) {
                 const int nx = i + D;
                 prefetch_->prefetch_via_loader("h3-block", [this, nx] { load_block(nx); });

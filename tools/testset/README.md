@@ -37,6 +37,13 @@ saves partial evidence, and distinguishes interrupted jobs from unsubmitted
 fixtures; either status prevents a passing result.
 The INI's `max_errors` also stops the run after that many errors, retaining
 all failures and marking unsubmitted work explicitly. Zero disables this bound.
+`max_errors_per_model` is a diagnostic bound on accepted failures for an exact
+model name. The current value of one leaves queued fixtures for a failed model
+as `not_run`, recording the failed job IDs, while other models continue. Jobs
+already submitted remain active and retain their actual results. Readiness
+refusals and failures before acceptance do not consume this bound. Every
+canonical fixture still has a result record, and errors or `not_run` records
+still fail the run. Set this bound to zero for complete confirmation workloads.
 
 Each run writes a manifest, per-job records, summary, daemon log window and
 tripwire matches under logs/testset. The log begins at the byte offset captured

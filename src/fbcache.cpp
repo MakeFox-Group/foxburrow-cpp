@@ -22,8 +22,10 @@ bool FBCache::decide_skip(const torch::Tensor& first_now) {
     bool skip = false;
     if (!rail_block) {
         // Relative L1: mean|Δ(block0 residual)| / mean|prev block0 residual|, accumulated in fp32.
-        auto diff = reduce_fp32((first_now - b.prev_first_residual).abs(), -1, Fp32Reduction::Mean);
-        auto mag  = reduce_fp32(b.prev_first_residual.abs(), -1, Fp32Reduction::Mean).clamp_min(1e-8);
+        auto diff = reduce_fp32((first_now - b.prev_first_residual).abs().to(at::kFloat).contiguous(),
+                                -1, Fp32Reduction::Mean);
+        auto mag  = reduce_fp32(b.prev_first_residual.abs().to(at::kFloat).contiguous(),
+                                -1, Fp32Reduction::Mean).clamp_min(1e-8);
         auto relative = diff / mag;
         if (first_now.is_meta()) {
             // Both paths are represented: a computed step is executed after

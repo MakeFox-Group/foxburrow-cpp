@@ -266,6 +266,7 @@ struct H3DiTBlockImpl : torch::nn::Cloneable<H3DiTBlockImpl> {
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& t_emb,
                           const std::vector<std::array<int64_t, 3>>& segs,
                           const std::vector<torch::Tensor>& rope,
+                          const torch::Tensor& row_map,
                           const torch::Tensor& silu_temb = {});
 
     // EXACT bytes this block occupies right now, measured from its own tensors.

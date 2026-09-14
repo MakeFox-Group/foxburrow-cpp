@@ -300,3 +300,24 @@ Build15 real workload evidence, 2026-09-14:
   output allocation, wrapped scalar creation and tensor-power redispatch in
   native order. LTX still hit the same first-MLP deficit in build15, so this
   source correction has not resolved that workload failure.
+
+Build16 H3 corrective batch, 2026-09-14:
+
+- H3 again completed text encoding, then DiT planning failed in Sage3 with
+  "Meta reduction lacks physical-device planning context". The physical-device
+  scope was present; the same error also covered a noncontiguous input. Sage3
+  received transposed keys and sent them directly to a contiguous-only
+  reduction. Keys now normalize once before the unchanged mean/subtract
+  expression, identically during planning and CUDA execution. Captured evidence:
+  logs/testset/adbc9b6a292244db8287a81a0bfd3585/.
+- DiT modulation row maps now belong to one forward and are shared across its
+  blocks. The former thread-local GPU cache retained execution storage across
+  stages while Meta allocated and freed a different map for every block.
+  Both paths now use the same explicit lifetime; timestep-dependent row
+  coalescing is preserved.
+- Source review found that video VAE attention needs the shared native
+  nan_to_num Meta boundary and keyframe encoding needs native group-norm
+  metadata. Those shared corrections are coordinated with the native-operator
+  batch. BF16 FBCache reductions are also being corrected in that shared batch.
+- No independent build or workload was run for these changes. Full H3 DiT,
+  VAE and final encoded output remain unproven until the accumulated daemon run.

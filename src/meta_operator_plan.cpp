@@ -5,6 +5,7 @@
 #include "foxburrow/size_class.hpp"
 #include <ATen/ATen.h>
 #include <ATen/ScalarOps.h>
+#include <ATen/ops/resize_native.h>
 #include <ATen/AccumulateType.h>
 #include <ATen/Context.h>
 #include <ATen/TensorIterator.h>
@@ -18,6 +19,24 @@
 
 namespace foxburrow {
 namespace {
+const at::Tensor& resize_meta(const at::Tensor& input, c10::SymIntArrayRef shape,
+                             std::optional<at::MemoryFormat> memory_format) {
+    auto storage = input.storage();
+    const auto previous_bytes = storage.nbytes();
+    at::native::resize__symint(input, shape, memory_format);
+    const auto required_bytes = storage.nbytes();
+    if (required_bytes > previous_bytes) {
+        // Native Meta resize changes only nbytes. CUDA resize obtains a new
+        // allocation while the old storage remains alive, then replaces it.
+        // Preserve that sequence so arange and growing out tensors contribute
+        // their real allocations and cached-slot lifetimes to the stage plan.
+        auto* allocator = storage.allocator();
+        TORCH_CHECK(allocator, "metadata storage growth has no allocator");
+        auto replacement = allocator->allocate(required_bytes);
+        storage.set_data_ptr(std::move(replacement));
+    }
+    return input;
+}
 at::Tensor pow_scalar_meta(const at::Scalar& base, const at::Tensor& exponent) {
     auto output = at::empty(exponent.sizes(),
         exponent.options().dtype(at::result_type(base, exponent)));
@@ -59,6 +78,20 @@ std::vector<at::Tensor> MetaOperatorPlanningScope::workspaces(const std::vector<
 }
 
 namespace {
+at::Tensor& nan_to_num_out_meta(const at::Tensor& input,
+    std::optional<double> nan, std::optional<double> positive_infinity,
+    std::optional<double> negative_infinity, at::Tensor& output) {
+    TORCH_CHECK(input.scalar_type() == output.scalar_type(),
+                "nan_to_num requires matching input and output dtypes");
+    (void)nan; (void)positive_infinity; (void)negative_infinity;
+    if (c10::isIntegralType(input.scalar_type(), true)) {
+        at::native::resize_output(output, input.sizes());
+        output.copy_(input);
+    } else {
+        auto iterator = at::TensorIterator::unary_op(output, input);
+    }
+    return output;
+}
 at::Tensor& abs_out_meta(const at::Tensor& input, at::Tensor& output) {
     // The installed unary implementation uses TensorIterator to resize the
     // caller's output and preserve its layout. Complex-to-real abs first
@@ -83,6 +116,45 @@ at::Tensor relu_meta(const at::Tensor& input) {
 at::Tensor& relu_inplace_meta(at::Tensor& input) {
     TORCH_CHECK(input.scalar_type() != at::kBool, "Boolean inputs not supported for relu");
     return at::clamp_min_(input, 0);
+}
+std::tuple<at::Tensor, at::Tensor, at::Tensor> native_group_norm_meta(
+    const at::Tensor& input, const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias, c10::SymInt batch,
+    c10::SymInt channels, c10::SymInt spatial_size, std::int64_t groups, double eps) {
+    const auto n = batch.expect_int(), c = channels.expect_int(), spatial = spatial_size.expect_int();
+    const auto gamma = weight.value_or(at::Tensor()), beta = bias.value_or(at::Tensor());
+    TORCH_CHECK(groups > 0 && c % groups == 0, "group norm channels must be divisible by groups");
+    TORCH_CHECK(!gamma.defined() || (gamma.dim() == 1 && gamma.numel() == c),
+                "group norm weight must have one value per channel");
+    TORCH_CHECK(!beta.defined() || (beta.dim() == 1 && beta.numel() == c),
+                "group norm bias must have one value per channel");
+    TORCH_CHECK(input.is_contiguous(), "native CUDA group norm requires contiguous input");
+    TORCH_CHECK(input.numel() == n * c * spatial, "group norm input geometry is inconsistent");
+    TORCH_CHECK(input.scalar_type() == at::kFloat || input.scalar_type() == at::kDouble ||
+                input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16,
+                "native CUDA group norm requires floating-point input");
+    TORCH_CHECK((!gamma.defined() || gamma.scalar_type() == input.scalar_type()) &&
+                (!beta.defined() || beta.scalar_type() == input.scalar_type()),
+                "native CUDA group norm requires affine tensors matching its input dtype");
+    (void)eps;
+    // The native CUDA boundary receives already contiguous input, creates the
+    // three returned tensors, then holds accumulation and affine scratch through
+    // its kernels. Trace those exact independent allocations and aliases.
+    auto output = at::empty_like(input, {}, at::MemoryFormat::Contiguous);
+    auto mean = at::empty({n, groups}, input.options());
+    auto rstd = at::empty({n, groups}, input.options());
+    if (n != 0) {
+        const bool low_precision = input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16;
+        const auto accumulation = input.options().dtype(low_precision ? at::kFloat : input.scalar_type());
+        auto mean_acc = low_precision ? at::empty(mean.sizes(), accumulation) : mean;
+        auto rstd_acc = low_precision ? at::empty(rstd.sizes(), accumulation) : rstd;
+        if (spatial != 1 && (gamma.defined() || beta.defined())) {
+            auto a = at::empty({n, c}, accumulation);
+            auto b = at::empty({n, c}, accumulation);
+        }
+    }
+    if (auto* scope = MetaOperatorPlanningScope::current()) ++scope->plan().operator_invocations;
+    return {std::move(output), std::move(mean), std::move(rstd)};
 }
 std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_meta(
     const at::Tensor& input, c10::SymIntArrayRef normalized_shape,
@@ -227,15 +299,18 @@ void install_meta_operator_planning() {
         "aten", c10::DispatchKey::Meta, __FILE__, __LINE__);
     static std::once_flag installed;
     std::call_once(installed, [] {
+        implementation->impl("resize_", TORCH_FN(resize_meta));
         implementation->impl("convolution", TORCH_FN(convolution_meta));
         implementation->impl("index_select", TORCH_FN(index_select_meta));
         implementation->impl("reflection_pad2d", TORCH_FN(reflection_pad2d_meta));
         implementation->impl("flip", TORCH_FN(flip_meta));
         implementation->impl("native_layer_norm", TORCH_FN(native_layer_norm_meta));
+        implementation->impl("native_group_norm", TORCH_FN(native_group_norm_meta));
         implementation->impl("relu", TORCH_FN(relu_meta));
         implementation->impl("relu_", TORCH_FN(relu_inplace_meta));
         implementation->impl("abs.out", TORCH_FN(abs_out_meta));
         implementation->impl("pow.Scalar", TORCH_FN(pow_scalar_meta));
+        implementation->impl("nan_to_num.out", TORCH_FN(nan_to_num_out_meta));
     });
 }
 }  // namespace foxburrow

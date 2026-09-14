@@ -1,3 +1,4 @@
+#include <ATen/ops/native_batch_norm.h>
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/birefnet.hpp"
 
@@ -20,6 +21,18 @@ namespace {
 torch::nn::BatchNorm2d make_bn(int channels) {
     return torch::nn::BatchNorm2d(
         torch::nn::BatchNorm2dOptions(channels).eps(1e-5).momentum(0.1).affine(true).track_running_stats(true));
+}
+
+torch::Tensor eval_bn(const torch::Tensor& input, const torch::nn::BatchNorm2d& module) {
+    if (module->is_training()) throw std::logic_error("BiRefNet requires inference normalization");
+    return std::get<0>(at::native_batch_norm(input, module->weight, module->bias,
+        module->running_mean, module->running_var, false, 0.1, module->options.eps()));
+}
+
+torch::Tensor eval_bn(const torch::Tensor& input, torch::nn::BatchNorm2dImpl& module) {
+    if (module.is_training()) throw std::logic_error("BiRefNet requires inference normalization");
+    return std::get<0>(at::native_batch_norm(input, module.weight, module.bias,
+        module.running_mean, module.running_var, false, 0.1, module.options.eps()));
 }
 
 // 3×3 Conv2d with padding=1.
@@ -48,7 +61,7 @@ ASPPModuleDeformableImpl::ASPPModuleDeformableImpl(int in_channels, int planes,
 
 torch::Tensor ASPPModuleDeformableImpl::forward(const torch::Tensor& x) {
     auto y = atrous_conv->forward(x);
-    y = bn->forward(y);
+    y = eval_bn(y, bn);
     return torch::relu(y);
 }
 
@@ -93,7 +106,10 @@ torch::Tensor ASPPDeformableImpl::forward(const torch::Tensor& x) {
     for (std::size_t i = 0; i < aspp_deforms->size(); ++i) {
         parts.push_back(aspp_deforms[i]->as<ASPPModuleDeformableImpl>()->forward(x));
     }
-    auto x5 = global_avg_pool->forward(x);   // [B, 256, 1, 1]
+    auto x5 = global_avg_pool[0]->as<torch::nn::AdaptiveAvgPool2dImpl>()->forward(x);
+    x5 = global_avg_pool[1]->as<foxburrow::nn::Conv2dImpl>()->forward(x5);
+    x5 = eval_bn(x5, *global_avg_pool[2]->as<torch::nn::BatchNorm2dImpl>());
+    x5.relu_();
     namespace F = torch::nn::functional;
     x5 = F::interpolate(x5,
         F::InterpolateFuncOptions()
@@ -104,7 +120,7 @@ torch::Tensor ASPPDeformableImpl::forward(const torch::Tensor& x) {
 
     auto y = torch::cat(parts, /*dim=*/1);   // [B, 256*5, H, W]
     y = conv1->forward(y);
-    y = bn1->forward(y);
+    y = eval_bn(y, bn1);
     y = torch::relu(y);
     // Dropout(0.5) is a no-op in eval mode; omit.
     return y;
@@ -123,11 +139,11 @@ BasicDecBlkImpl::BasicDecBlkImpl(int in_channels, int out_channels, int inter_ch
 torch::Tensor BasicDecBlkImpl::forward(const torch::Tensor& x_in) {
     // Python order:  conv_in → bn_in → relu → dec_att → conv_out → bn_out
     auto x = conv_in->forward(x_in);
-    x = bn_in->forward(x);
+    x = eval_bn(x, bn_in);
     x = torch::relu(x);
     x = dec_att->forward(x);
     x = conv_out->forward(x);
-    x = bn_out->forward(x);
+    x = eval_bn(x, bn_out);
     return x;
 }
 
@@ -278,7 +294,9 @@ std::vector<torch::Tensor> BiRefNetDecoderImpl::forward(
     auto p4 = decoder_block4->forward(x4);
     auto m4 = conv_ms_spvn_4->forward(p4);
     {
-        auto p4_gdt = gdt_convs_4->forward(p4);
+        auto p4_gdt = gdt_convs_4[0]->as<foxburrow::nn::Conv2dImpl>()->forward(p4);
+        p4_gdt = eval_bn(p4_gdt, *gdt_convs_4[1]->as<torch::nn::BatchNorm2dImpl>());
+        p4_gdt.relu_();
         auto attn = gdt_convs_attn_4_0->forward(p4_gdt).sigmoid();
         p4 = p4 * attn;
     }
@@ -294,7 +312,9 @@ std::vector<torch::Tensor> BiRefNetDecoderImpl::forward(
     auto p3 = decoder_block3->forward(_p3);
     auto m3 = conv_ms_spvn_3->forward(p3);
     {
-        auto p3_gdt = gdt_convs_3->forward(p3);
+        auto p3_gdt = gdt_convs_3[0]->as<foxburrow::nn::Conv2dImpl>()->forward(p3);
+        p3_gdt = eval_bn(p3_gdt, *gdt_convs_3[1]->as<torch::nn::BatchNorm2dImpl>());
+        p3_gdt.relu_();
         auto attn = gdt_convs_attn_3_0->forward(p3_gdt).sigmoid();
         p3 = p3 * attn;
     }
@@ -310,7 +330,9 @@ std::vector<torch::Tensor> BiRefNetDecoderImpl::forward(
     auto p2 = decoder_block2->forward(_p2);
     auto m2 = conv_ms_spvn_2->forward(p2);
     {
-        auto p2_gdt = gdt_convs_2->forward(p2);
+        auto p2_gdt = gdt_convs_2[0]->as<foxburrow::nn::Conv2dImpl>()->forward(p2);
+        p2_gdt = eval_bn(p2_gdt, *gdt_convs_2[1]->as<torch::nn::BatchNorm2dImpl>());
+        p2_gdt.relu_();
         auto attn = gdt_convs_attn_2_0->forward(p2_gdt).sigmoid();
         p2 = p2 * attn;
     }
@@ -412,82 +434,6 @@ std::vector<torch::Tensor> BiRefNetImpl::forward(const torch::Tensor& x) {
     auto x4_sq = squeeze_module->forward(x4_cat);
 
     return decoder->forward({x, x1, x2, x3, x4_sq});
-}
-
-// ---------- Loader ----------
-
-BiRefNet build_birefnet_structure(torch::Device device, c10::ScalarType dtype)
-{
-    auto model = BiRefNet();
-    model->to(device, dtype);
-    // libtorch's Module::to(device, dtype) converts EVERY buffer to the new
-    // dtype, including integer index buffers. PyTorch's Python equivalent
-    // skips integer tensors. We restore the Swin attention's relative-position
-    // index buffers back to int64 before loading weights, otherwise the
-    // index_select inside WindowAttention raises "gather: expected int32/int64".
-    // Descend through every submodule and restore each WindowAttention's
-    // relative_position_index back to int64 (Module::to converts it to half,
-    // which then explodes inside index_select).
-    for (const auto& mod : model->modules(/*include_self=*/true)) {
-        if (auto* wa = mod->as<WindowAttentionImpl>()) {
-            // set_data() mutates the underlying TensorImpl referenced by both
-            // the member and the buffer dict, so both stay in sync.
-            wa->relative_position_index.set_data(
-                wa->relative_position_index.to(torch::kInt64));
-        }
-    }
-    return model;
-}
-
-LoadedBiRefNet build_birefnet(const std::filesystem::path& weights_path,
-                              torch::Device device, c10::ScalarType dtype,
-                              std::optional<FileVersion> expected_version)
-{
-    auto wf = SafetensorsFile::open(weights_path, expected_version);
-
-    // Bracket the on-device materialisation with the caching allocator's
-    // per-process allocated_bytes; floor with the exact storage footprint.
-    const std::size_t alloc_before = allocated_bytes_on(device);
-    // SHARED with the host-master path (BgremoverModel phase B), deliberately.
-    // This function does more than "construct": the int64 index-buffer restore
-    // above is load-bearing, and a second caller that re-implemented
-    // construction WITHOUT it produced exactly the documented explosion --
-    // "gather(): Expected dtype int32/int64 for index" inside WindowAttention.
-    // One definition of a correctly-shaped BiRefNet, used by both paths.
-    auto model = build_birefnet_structure(device, dtype);
-    auto stats = load_state_dict_with_prefix(*model, *wf, /*prefix=*/"", device, dtype);
-
-    if (!stats.missing.empty() || !stats.shape_mismatches.empty()) {
-        spdlog::warn("BiRefNet load: missing={} mismatched={} unused={}",
-                     stats.missing.size(), stats.shape_mismatches.size(),
-                     stats.unused.size());
-        for (std::size_t i = 0; i < std::min<std::size_t>(stats.missing.size(), 16); ++i) {
-            spdlog::warn("  MISSING: {}", stats.missing[i]);
-        }
-        for (std::size_t i = 0; i < std::min<std::size_t>(stats.shape_mismatches.size(), 16); ++i) {
-            spdlog::warn("  MISMATCH: {}", stats.shape_mismatches[i]);
-        }
-        for (std::size_t i = 0; i < std::min<std::size_t>(stats.unused.size(), 16); ++i) {
-            spdlog::warn("  UNUSED: {}", stats.unused[i]);
-        }
-    }
-    model->eval();
-    if (device.is_cuda()) {
-        c10::cuda::CUDAGuard g(device);
-        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
-    }
-    const std::size_t alloc_after = allocated_bytes_on(device);
-    const std::size_t measured = std::max(
-        (alloc_after > alloc_before) ? (alloc_after - alloc_before) : std::size_t{0},
-        resident_module_bytes(*model, device));
-    spdlog::info("BiRefNet: loaded {} params + {} buffers ({:.1f} MiB resident) on {} @ {}, unused={}",
-                 stats.params_loaded, stats.buffers_loaded,
-                 measured / (1024.0 * 1024.0),
-                 device.str(), c10::toString(dtype), stats.unused.size());
-    LoadedBiRefNet out;
-    out.model = model;
-    out.bytes = measured;
-    return out;
 }
 
 // ---------- Preprocessing / postprocessing ----------

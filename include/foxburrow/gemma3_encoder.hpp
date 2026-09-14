@@ -111,10 +111,11 @@ class Gemma3EncoderImpl : public torch::nn::Module {
 public:
     explicit Gemma3EncoderImpl(const Gemma3Config& cfg = {});
 
-    // ids/mask: [B, T] int64. Returns [B, layers+1, T, hidden] — the input to
+    // CPU embedding [B,T,H] BF16 and mask [B,T] int64 are prepared before
+    // dispatch. Returns [B, layers+1, T, hidden] — the input to
     // each layer followed by the final normed output. That is what LTX's
     // projection expects; returning only the last state is a different model.
-    torch::Tensor encode_all_hidden(const torch::Tensor& ids, const torch::Tensor& mask,
+    torch::Tensor encode_all_hidden(const torch::Tensor& embedding, const torch::Tensor& mask,
                                     torch::Device device, c10::ScalarType dtype);
 
     // Reads through a WeightSource: the file on the cold load, the host
@@ -125,11 +126,6 @@ public:
 
 private:
     Gemma3Config cfg_;
-    // Held on the HOST, deliberately. It is 2.0 GiB in bf16 and every forward
-    // touches at most 1024 of its 262208 rows, so residency would cost an
-    // eighth of a 16 GiB card to accelerate a gather. The gathered rows move
-    // to the device instead.
-    torch::Tensor embed_tokens_cpu;
     Gemma3Norm norm{nullptr};
     std::vector<Gemma3Layer> layers_;
 

@@ -1382,29 +1382,13 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             prefetch_ = std::make_shared<BlockPrefetcher>(device_, dtype_);
             TORCH_CHECK(stream_host_, "h3-dit: missing prepared streaming source");
             prefetch_->configure_host(stream_host_.get(), /*mapper=*/{});
-            // SIZE THE LOOKAHEAD FROM A REAL BLOCK, once per pipeline. Load
-            // block 0 synchronously and ask it how big it is: vram_bytes()
-            // measures the DEVICE tensors actually loaded, so a packed
-            // NVFP4/W4A8 block reports its packed streamed bytes. Sizing from
-            // an UNLOADED block measured full-shape dense weights that the
-            // loader replaces -- 734 MiB against a real ~205 MiB -- and even a
-            // LOADED block used to over-report ~7x (the dense host-side
-            // `weight` placeholders the quantised paths never empty; see
-            // vram_bytes), which fed the depth scan a footprint that made
-            // lookahead=6 read as GiBs it never was.
-            //
-            // The schedule below still prefetches from j=0, so block 0 is loaded
-            // once more and the one-event-per-block invariant that
-            // wait_for_next() relies on is untouched. That costs a single extra
-            // ~205 MiB transfer for the LIFE of the pipeline, not per step.
-            load_block(0);
-            prefetch_->configure_lookahead(blocks_[0]->vram_bytes(), cfg_.prefetch_depth);
+            prefetch_->configure_lookahead(0, cfg_.prefetch_depth);
         }
         prefetch_->reset();
         const int D = std::min(prefetch_->lookahead(), N);
 
         // STREAMED First-Block-Cache. The resident path's skip could not be
-        // copied blind: every prefetch_via_loader() is paired with exactly one
+        // copied blind: every prefetch_via_loader("h3-block", ) is paired with exactly one
         // wait_for_next(), and jumping over blocks 1..N-1 strands those
         // events. With the cache active, only block 0 is scheduled up front;
         // the decision after its forward either schedules the remaining walk
@@ -1417,7 +1401,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
         bool fb_skipped = false;
         const int up_front = fb_on ? 1 : D;
         for (int j = 0; j < up_front; ++j)
-            prefetch_->prefetch_via_loader([this, j] { load_block(j); });
+            prefetch_->prefetch_via_loader("h3-block", [this, j] { load_block(j); });
 
         for (int i = 0; i < N; ++i) {
             // PER-BLOCK cancel poll, not per-step. A step at 1024x1024 is ~14.6 s
@@ -1435,13 +1419,13 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                 free_block(0);
                 if (fb_skipped) break;   // nothing else scheduled; queue is even
                 for (int j = 1; j <= std::min(D, N - 1); ++j)
-                    prefetch_->prefetch_via_loader([this, j] { load_block(j); });
+                    prefetch_->prefetch_via_loader("h3-block", [this, j] { load_block(j); });
                 continue;
             }
             h = blocks_[static_cast<std::size_t>(i)]->forward(h, t_emb, segs, rope, silu_temb);
             if (i + D < N) {
                 const int nx = i + D;
-                prefetch_->prefetch_via_loader([this, nx] { load_block(nx); });
+                prefetch_->prefetch_via_loader("h3-block", [this, nx] { load_block(nx); });
             }
             // Safe despite the forward still running asynchronously: free_block
             // records the compute stream on each storage first, so the allocator

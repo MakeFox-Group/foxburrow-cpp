@@ -5,6 +5,8 @@
 
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/birefnet.hpp"
+#include "foxburrow/fp8_quant.hpp"
+#include <climits>
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/tagger.hpp"
@@ -25,20 +27,6 @@
 #include <atomic>
 
 namespace foxburrow {
-
-namespace {
-
-std::string resolve_bgremover(const std::string& requested) {
-    if (!requested.empty()) return requested;
-    auto names = global_bgremover_cache().available_names();
-    if (names.empty()) {
-        throw std::runtime_error("no bgremover models found in --bgremovers-dir");
-    }
-    auto it = std::find(names.begin(), names.end(), std::string("RMBG-2.0"));
-    return (it != names.end()) ? *it : names.front();
-}
-
-}  // namespace
 
 nlohmann::json run_tag(const TagParams& params, torch::Device device, const PreparedTaggerInput& input) {
     if (!StageResourcePlanScope::current())
@@ -66,97 +54,35 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device, const Prep
     return out;
 }
 
-std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
-                                       torch::Device device) {
-    if (params.input.empty()) {
-        throw std::runtime_error("empty body (expected image bytes)");
-    }
-    const std::string mname = resolve_bgremover(params.bgremover_name);
+torch::Tensor run_bgremove(const std::string& name, torch::Device device,
+                           const torch::Tensor& normalized) {
+    if (!device.is_cuda() || !StageResourcePlanScope::current())
+        throw std::logic_error("background removal requires a committed GPU stage plan");
+    if (normalized.sizes() != torch::IntArrayRef({1, 3, 1024, 1024}) ||
+        normalized.scalar_type() != c10::kHalf || normalized.device() != device)
+        throw std::logic_error("background removal input does not match its prepared geometry");
+    const auto loaded = global_bgremover_cache().get(name, device, normalized.scalar_type());
+    auto outputs = loaded->model->forward(normalized);
+    auto result = outputs.back().squeeze(0).squeeze(0);
+    auto nonfinite = torch::full({1}, INT_MAX, result.options().dtype(torch::kInt32));
+    fp8::nan_flag_first(result, 0, nonfinite);
+    if (nonfinite.item<int>() != INT_MAX)
+        throw std::runtime_error("background removal returned non-finite logits");
+    return result;
+}
 
-    auto img_hwc = decode_image_bytes(params.input, /*prefer_rgba=*/false);
+std::vector<std::uint8_t> finalize_bgremove(const torch::Tensor& img_hwc,
+    const torch::Tensor& logit, const std::string& output_format) {
+    if (!img_hwc.device().is_cpu() || !logit.device().is_cpu())
+        throw std::logic_error("background removal finalization requires host tensors");
     const int H = static_cast<int>(img_hwc.size(0));
     const int W = static_cast<int>(img_hwc.size(1));
     const int C = static_cast<int>(img_hwc.size(2));
-
-    auto loaded = global_bgremover_cache().get(mname, device);
-    auto inp    = birefnet_preprocess(img_hwc, device, c10::kHalf);
-    torch::Tensor logit;
-    {
-        torch::NoGradGuard ng;
-        // BiRefNet runs full-resolution (no tiling); on a full GPU it OOMs.
-        // No in-op OOM recovery here (an earlier comment described drain +
-        // evict + retry machinery that never existed): an OOM propagates to the
-        // runner's ladder like every other stage.
-        auto run = [&]() -> torch::Tensor {
-            auto outs = loaded->model->forward(inp);
-            if (device.is_cuda()) {
-                c10::cuda::CUDAGuard g(device);
-                at::cuda::getCurrentCUDAStream(device.index()).synchronize();
-            }
-            return outs.back().squeeze(0).squeeze(0);
-        };
-        logit = run();
-    }
-    auto alpha = birefnet_postprocess_alpha(logit, H, W);
-    // An all-zero mask is overwhelmingly the corrupt-weights signature, not a
-    // legitimate answer: NaN logits saturate to alpha=0 through the uint8
-    // conversion, and shipping that as HTTP 200 is how every bgremove ran
-    // blank for a day (2026-08-26) with nothing noticing. Evict the suspect
-    // resident copy so the RETRY reloads fresh weights, then fail the stage
-    // retriably.
-    if (alpha.max().item<std::uint8_t>() == 0) {
-        // DROP OUR OWN HOLDER FIRST (round-6 audit). `loaded` shares the
-        // DeviceCopy's module control block, so with it alive the tenancy
-        // hook saw holders_on > 0 and DECLINED — the retire was a no-op, the
-        // throw below claimed "copy evicted", and every retry reused the
-        // same corrupt copy (the 2026-08-26 all-blank shape this tripwire
-        // exists to end). The forward is stream-synchronised above and the
-        // alpha is a CPU tensor, so nothing in flight references the weights.
-        logit.reset();
-        inp.reset();
-        loaded.reset();
-        bool evicted = false;
-        if (device.is_cuda() && Gpus::initialised()) {
-            Gpu& card = Gpus::instance().card(device.index());
-            if (card.has_residency()) {
-                const std::string tenant = component_tenant(mname, "birefnet");
-                evicted = card.retire_tenant(tenant) > 0;
-                if (!evicted)
-                    spdlog::warn("bgremove: retire_tenant('{}') evicted nothing "
-                                 "(another bgremove holding the copy, policy-pinned, "
-                                 "or already gone) — corrupt copy may survive the retry",
-                                 tenant);
-            }
-        }
-        throw std::runtime_error(
-            std::string("bgremove: all-zero alpha mask — corrupt resident weights "
-                        "suspected; ") +
-            (evicted ? "copy evicted, retry will reload"
-                     : "copy NOT evicted, retry may repeat"));
-    }
-    // Drop intermediates and drain the caching allocator. Same rationale
-    // as run_upscale: BiRefNet produces a logit tensor at the input
-    // resolution which can be tens of MiB at high-res; without an
-    // explicit drain the caching pool grows monotonically across
-    // back-to-back /bgremove calls. See [foxburrow upscale leak] for
-    // the symptom this prevents.
-    inp.reset();
-    logit.reset();
-    if (device.is_cuda()) {
-        c10::cuda::CUDAGuard g(device);
-        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
-        // STOCK cache only. The full emptyCache also decommitted every
-        // carved arena's idle granules on EVERY device — 15-17 GiB of
-        // lazy-decommit pool nuked per /bgremove, forcing peers to
-        // re-commit and starving concurrent big transients (the arenas
-        // reclaim their own idle under pressure; only the stock pool has
-        // the monotonic growth this drain exists for).
-        fb::FbCudaAllocator::instance().emptyStockCache();
-    }
+    const auto alpha = birefnet_postprocess_alpha(logit, H, W);
     const std::uint8_t* a   = alpha.data_ptr<std::uint8_t>();
     const std::uint8_t* src = img_hwc.data_ptr<std::uint8_t>();
 
-    if (params.output_format == "alpha") {
+    if (output_format == "alpha") {
         std::vector<std::uint8_t> rgb(static_cast<std::size_t>(H) * W * 3);
         for (std::size_t i = 0; i < static_cast<std::size_t>(H) * W; ++i) {
             rgb[3 * i + 0] = a[i];

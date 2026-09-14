@@ -3,6 +3,7 @@
 #include "foxburrow/cost_model.hpp"   // vram_coeff coefficient home
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/sdxl_resource_plan.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/image_family_resource_plan.hpp"
@@ -53,7 +54,10 @@ const GenerateJob& as_generate(const Job& job) {
 inline foxburrow::GenerateParams params_copy_for(const GenerateJob& g, const Stage* stage)
 {
     auto req = g.params();
-    if (req.prepared_sdxl) req.prepared_inpaint = req.prepared_sdxl->image_inputs();
+    if (req.prepared_sdxl) {
+        req.prepared_inpaint = req.prepared_sdxl->image_inputs();
+        req.prepared_prompts = req.prepared_sdxl->prompt_inputs();
+    }
     if (stage) {
         if (const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage->model_identity())) {
             req.prepared_host = identity->snapshot();
@@ -681,7 +685,7 @@ public:
         auto req = params_copy_for(*gj, this);
         if (auto* disp = dispatcher_for_generate())
             disp->load_checkpoint_for(req, job_id());   // CPU resolve + disk read; the job HOLDS the clean bag
-        if (req.prepared_sdxl) req.prepared_sdxl->prepare_image_inputs(*gj, req);
+        if (req.prepared_sdxl) req.prepared_sdxl->prepare_image_inputs(*gj, req, dispatcher_for_generate()->clip_tokenizer());
     }
 };
 
@@ -724,6 +728,16 @@ public:
     bool retriable() const override { return true; }
     std::size_t expected_vram_cost(const Gpu& gpu) const override {
         return sdxl_component_storage(*this, gpu, {ModelSubkind::SdxlClipL, ModelSubkind::SdxlClipG});
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        const auto req = params_copy_for(*generate_job_for(*this), this);
+        const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
+        if (!prepared || !req.prepared_prompts)
+            throw std::logic_error("CLIP resource plan preceded CPU preparation");
+        return cached_resource_plans(card.uuid() + ":" + req.prepared_sdxl->commitment(), [&] {
+            return sdxl_text_resource_plans(*prepared, *req.prepared_prompts, card, keep_set(card));
+        });
     }
     void run(Lane& lane, foxburrow::StageBus&) override {
         auto gj = generate_job_for(*this);
@@ -836,7 +850,7 @@ public:
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(generate_job_for(*this));
         const SDXLPipeline::EncodedPrompts* pre =
-            ctx->encoded.pos_sequence.defined() ? &ctx->encoded : nullptr;
+            ctx->encoded.valid() ? &ctx->encoded : nullptr;
         try {
         if (hires_) {
             // Hires refine: noise-add + UNet denoise on the SUPPLIED upscaled+encoded latent (x_hr). The
@@ -887,6 +901,37 @@ private:
 // the output dims (which drive the VRAM activation estimate) differ — out_slot/hires default to the base
 // decode so its call sites are unchanged. The decode reports VAE_DECODE_TILED at runtime (set_stage_kind)
 // when it actually tiled.
+std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu& card,
+    int width, int height, bool encode) {
+    const auto job = generate_job_for(stage);
+    const auto req = params_copy_for(*job, &stage);
+    const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
+    if (!prepared || !prepared->metadata_ready)
+        throw std::logic_error("VAE resource planning preceded prepared component metadata");
+    auto* dispatcher = dispatcher_for_generate();
+    if (!dispatcher) throw std::logic_error("VAE planner has no dispatcher configuration");
+    int max_batch = req.vae_tile_batch;
+    if (max_batch <= 0) {
+        max_batch = dispatcher->defaults().vae_tile_batch;
+        for (const auto* lane : Gpus::instance().all_lanes()) {
+            if (lane->card().cuda_index() != card.cuda_index()) continue;
+            max_batch = eff_vae_tile_batch(dispatcher->gpu_config(lane->index()), dispatcher->defaults());
+            break;
+        }
+    }
+    if (encode && req.vae_enc_tile_batch > 0) max_batch = req.vae_enc_tile_batch;
+    const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
+    const auto key = card.uuid() + ":" + req.prepared_sdxl->commitment() + ":" +
+        std::to_string(width) + ":" + std::to_string(height) + ":" + std::to_string(max_batch) + ":" +
+        std::to_string(req.vae_tile_size) + ":" + std::to_string(req.vae_tile_overlap) + ":" +
+        std::to_string(workspace) + ":" + std::to_string(at::globalContext().deterministicCuDNN()) + ":" +
+        std::to_string(at::globalContext().allowTF32CuDNN());
+    return stage.cached_resource_plans(key, [&] {
+        return sdxl_vae_resource_plans(*prepared, card, stage.keep_set(card), width, height,
+            encode, req.vae_tile_overlap, max_batch, req.vae_tile_size, req);
+    });
+}
+
 class SdxlVaeDecodeFinalStage : public Stage {
 public:
     torch::Device input_device(const Gpu&, std::size_t) const override { return torch::kCPU; }
@@ -913,6 +958,10 @@ public:
         return sdxl_component_storage(*this, gpu, {ModelSubkind::SdxlVae})
              + activation_bytes_for(width_, height_,
                                     kSdxlActivationBytesPerPixel / 4.0);
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        return sdxl_vae_plans_for(*this, card, width_, height_, false);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         (void)take_or_cached(bus, 0, torch::kCPU);
@@ -1136,6 +1185,10 @@ public:
         return sdxl_component_storage(*this, gpu, {ModelSubkind::SdxlVae})
              + activation_bytes_for(width_, height_,
                                     kSdxlActivationBytesPerPixel / 4.0);
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        return sdxl_vae_plans_for(*this, card, width_, height_, true);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         (void)take_or_cached(bus, 0, torch::kCPU);
@@ -2030,19 +2083,16 @@ Flux2StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
 // ============================================================================
 // Anima (Cosmos-Predict2-2B) — real Stage subclasses. Mirrors Z-Image
 // (text_encode → init_latent → dit_sample → vae_decode → finalize) but the
-// text-encode stage publishes FOUR tensors (pos+neg Qwen3 hidden + pos+neg T5
-// ids) across four bus slots because Anima uses classifier-free guidance.
+// text stage publishes packed Qwen3 hidden states, T5 ids and token weights
+// for every unique scheduled, regional and composable prompt.
 // The AnimaPipeline is resident-load (no streaming); costs reflect the resident
 // footprint (~5.5 GB) so the VRAM gate reserves enough on the sampling stage.
 // ============================================================================
 namespace {
 
-constexpr int kSlotAnimaQhPos   = 0;   // text_encode outputs
-constexpr int kSlotAnimaQhNeg   = 1;
-constexpr int kSlotAnimaT5Pos   = 2;
-constexpr int kSlotAnimaT5Neg   = 3;
-constexpr int kSlotAnimaT5wPos  = 4;   // A1111 per-T5-token emphasis weights (pos)
-constexpr int kSlotAnimaT5wNeg  = 5;   // A1111 per-T5-token emphasis weights (neg)
+constexpr int kSlotAnimaQh = 0;
+constexpr int kSlotAnimaT5 = 1;
+constexpr int kSlotAnimaT5w = 2;
 constexpr int kSlotAnimaInit    = 0;   // init_latent output
 constexpr int kSlotAnimaXFinal  = 0;   // dit_sample output
 constexpr int kSlotAnimaImage   = 0;   // vae_decode output
@@ -2063,12 +2113,9 @@ public:
     AnimaTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
         : Stage(jid, std::move(op), sc, std::move(m))
     {
-        declare_output({kSlotAnimaQhPos, consumers});
-        declare_output({kSlotAnimaQhNeg, consumers});
-        declare_output({kSlotAnimaT5Pos, consumers});
-        declare_output({kSlotAnimaT5Neg, consumers});
-        declare_output({kSlotAnimaT5wPos, consumers});
-        declare_output({kSlotAnimaT5wNeg, consumers});
+        declare_output({kSlotAnimaQh, consumers});
+        declare_output({kSlotAnimaT5, consumers});
+        declare_output({kSlotAnimaT5w, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
     std::size_t expected_vram_cost(const Gpu&) const override {
@@ -2085,12 +2132,9 @@ public:
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto cond = pipe->stage_text_encode(req);
-        bus.publish(id(), kSlotAnimaQhPos, std::move(cond.qh_pos), g.device());
-        bus.publish(id(), kSlotAnimaQhNeg, std::move(cond.qh_neg), g.device());
-        bus.publish(id(), kSlotAnimaT5Pos, std::move(cond.t5_pos), g.device());
-        bus.publish(id(), kSlotAnimaT5Neg, std::move(cond.t5_neg), g.device());
-        bus.publish(id(), kSlotAnimaT5wPos, std::move(cond.t5w_pos), g.device());
-        bus.publish(id(), kSlotAnimaT5wNeg, std::move(cond.t5w_neg), g.device());
+        bus.publish(id(), kSlotAnimaQh, std::move(cond.qh), g.device());
+        bus.publish(id(), kSlotAnimaT5, std::move(cond.t5), g.device());
+        bus.publish(id(), kSlotAnimaT5w, std::move(cond.t5w), g.device());
     }
 };
 
@@ -2142,18 +2186,18 @@ public:
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaDit});
     }
     AnimaDitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
-                        OutputRef qh_pos, OutputRef qh_neg,
-                        OutputRef t5_pos, OutputRef t5_neg,
-                        OutputRef t5w_pos, OutputRef t5w_neg,
+                        OutputRef qh,
+                        OutputRef t5,
+                        OutputRef t5w,
                         OutputRef init_latent, int consumers, int width, int height)
         : Stage(jid, std::move(op), sc, std::move(m)), width_(width), height_(height)
     {
-        declare_input(qh_pos);
-        declare_input(qh_neg);
-        declare_input(t5_pos);
-        declare_input(t5_neg);
-        declare_input(t5w_pos);
-        declare_input(t5w_neg);
+        declare_input(qh);
+
+        declare_input(t5);
+
+        declare_input(t5w);
+
         declare_input(init_latent);
         declare_output({kSlotAnimaXFinal, consumers});
     }
@@ -2187,13 +2231,13 @@ private:
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         foxburrow::AnimaPipeline::TextCond cond;
-        cond.qh_pos  = take_or_cached(bus, 0, g.device());
-        cond.qh_neg  = take_or_cached(bus, 1, g.device());
-        cond.t5_pos  = take_or_cached(bus, 2, g.device());
-        cond.t5_neg  = take_or_cached(bus, 3, g.device());
-        cond.t5w_pos = take_or_cached(bus, 4, g.device());
-        cond.t5w_neg = take_or_cached(bus, 5, g.device());
-        auto x_init  = take_or_cached(bus, 6, g.device());
+        cond.qh  = take_or_cached(bus, 0, g.device());
+
+        cond.t5  = take_or_cached(bus, 1, g.device());
+
+        cond.t5w = take_or_cached(bus, 2, g.device());
+
+        auto x_init  = take_or_cached(bus, 3, g.device());
         auto x_final = pipe->stage_dit_sample(req, cond, x_init);
         bus.publish(id(), kSlotAnimaXFinal, std::move(x_final), g.device());
     }
@@ -2396,18 +2440,18 @@ public:
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaDit});
     }
     AnimaDitSampleHiresStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
-                             OutputRef qh_pos, OutputRef qh_neg,
-                             OutputRef t5_pos, OutputRef t5_neg,
-                             OutputRef t5w_pos, OutputRef t5w_neg,
+                             OutputRef qh,
+                             OutputRef t5,
+                             OutputRef t5w,
                              OutputRef x_hr_init, int consumers, int hr_width, int hr_height)
         : Stage(jid, std::move(op), sc, std::move(m)), hr_w_(hr_width), hr_h_(hr_height)
     {
-        declare_input(qh_pos);
-        declare_input(qh_neg);
-        declare_input(t5_pos);
-        declare_input(t5_neg);
-        declare_input(t5w_pos);
-        declare_input(t5w_neg);
+        declare_input(qh);
+
+        declare_input(t5);
+
+        declare_input(t5w);
+
         declare_input(x_hr_init);
         declare_output({kSlotAnimaXFinalHr, consumers});
     }
@@ -2447,13 +2491,13 @@ private:
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         foxburrow::AnimaPipeline::TextCond cond;
-        cond.qh_pos  = take_or_cached(bus, 0, g.device());
-        cond.qh_neg  = take_or_cached(bus, 1, g.device());
-        cond.t5_pos  = take_or_cached(bus, 2, g.device());
-        cond.t5_neg  = take_or_cached(bus, 3, g.device());
-        cond.t5w_pos = take_or_cached(bus, 4, g.device());
-        cond.t5w_neg = take_or_cached(bus, 5, g.device());
-        auto x_hr_init = take_or_cached(bus, 6, g.device());
+        cond.qh  = take_or_cached(bus, 0, g.device());
+
+        cond.t5  = take_or_cached(bus, 1, g.device());
+
+        cond.t5w = take_or_cached(bus, 2, g.device());
+
+        auto x_hr_init = take_or_cached(bus, 3, g.device());
         auto x_final = pipe->stage_dit_sample_hires(req, cond, x_hr_init);
         bus.publish(id(), kSlotAnimaXFinalHr, std::move(x_final), g.device());
     }
@@ -2581,9 +2625,9 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h));
         const int dit = push(std::make_shared<AnimaDitSampleStage>(
             jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
-            OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
-            OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
-            OutputRef{te, kSlotAnimaT5wPos}, OutputRef{te, kSlotAnimaT5wNeg},
+            OutputRef{te, kSlotAnimaQh},
+            OutputRef{te, kSlotAnimaT5},
+            OutputRef{te, kSlotAnimaT5w},
             OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
         const int vae = push(std::make_shared<AnimaVaeDecodeStage>(
             jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
@@ -2615,9 +2659,9 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
                 jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h));
             const int dit = push(std::make_shared<AnimaDitSampleStage>(
                 jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
-                OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
-                OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
-                OutputRef{te, kSlotAnimaT5wPos}, OutputRef{te, kSlotAnimaT5wNeg},
+                OutputRef{te, kSlotAnimaQh},
+                OutputRef{te, kSlotAnimaT5},
+                OutputRef{te, kSlotAnimaT5w},
                 OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
             base_pix = push(std::make_shared<AnimaVaeDecodeStage>(
                 jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
@@ -2643,9 +2687,9 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
                 jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h));
             base_lat = push(std::make_shared<AnimaDitSampleStage>(
                 jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
-                OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
-                OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
-                OutputRef{te, kSlotAnimaT5wPos}, OutputRef{te, kSlotAnimaT5wNeg},
+                OutputRef{te, kSlotAnimaQh},
+                OutputRef{te, kSlotAnimaT5},
+                OutputRef{te, kSlotAnimaT5w},
                 OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
             base_lat_slot = kSlotAnimaXFinal;
         }
@@ -2657,9 +2701,9 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // Shared hires tail: hires denoise (reads text cond + x_hr_init) → decode → finalize.
     const int dh = push(std::make_shared<AnimaDitSampleHiresStage>(
         jid, "anima_dit_sample_hires", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
-        OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
-        OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
-        OutputRef{te, kSlotAnimaT5wPos}, OutputRef{te, kSlotAnimaT5wNeg},
+        OutputRef{te, kSlotAnimaQh},
+        OutputRef{te, kSlotAnimaT5},
+        OutputRef{te, kSlotAnimaT5w},
         OutputRef{hr_init, kSlotAnimaXHrInit}, /*consumers=*/1, hr_w, hr_h));
     const int fvae = push(std::make_shared<AnimaVaeDecodeStage>(
         jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),

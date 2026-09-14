@@ -27,6 +27,19 @@ execution; Qwen3 diffusion text encoding owns its rotary tables per invocation
 and no longer probes driver memory after groups of layers. The new text tensor
 liveness replay is not yet a complete image-family stage declaration.
 
+Private/streamed copies now register exact representation and lane-specific
+tenants; previous copies could replace another lane's residency row. Physical
+admission and cost selection use the chosen lane's compatible copies, and a
+failed lane claim still allows a sibling with different resident storage.
+Native attention records individually padded helper allocations and supports
+empty conditioning without inserting a synthetic token. Callback block loads
+now require declared ring layouts; conversion scratch uses workspace ownership.
+Direct generation/batching APIs are being removed as obsolete alongside the
+stage implementations. SDXL and Anima now prepare advanced prompt schedules
+before denoising instead of reloading/re-encoding inside the denoise stage.
+These are source milestones only. Full family declarations, resident/streamed
+mode integration, host oversize progress and release validation remain open.
+
 ## Current coordinated implementation batch
 
 The latest owner directive authorizes parallel implementation and continued work

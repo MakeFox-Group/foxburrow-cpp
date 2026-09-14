@@ -153,23 +153,23 @@ SwinBlockImpl::SwinBlockImpl(int dim, int num_heads, int window_size,
 }
 
 torch::Tensor SwinBlockImpl::forward(const torch::Tensor& x_in,
-                                     const torch::Tensor& attn_mask)
+                                     const torch::Tensor& attn_mask, int H, int W)
 {
-    if (H_ == 0 || W_ == 0)
-        throw std::runtime_error("SwinBlock: H/W not set before forward");
+    if (H <= 0 || W <= 0)
+        throw std::runtime_error("SwinBlock: invalid invocation geometry");
 
     const auto B = x_in.size(0);
     const auto L = x_in.size(1);
     const auto C = x_in.size(2);
-    if (L != H_ * W_)
+    if (L != H * W)
         throw std::runtime_error("SwinBlock: L != H*W");
 
     auto shortcut = x_in;
-    auto x = norm1->forward(x_in).view({B, H_, W_, C});
+    auto x = norm1->forward(x_in).view({B, H, W, C});
 
     // Pad to multiples of window size.
-    const int pad_r = (window_size_ - W_ % window_size_) % window_size_;
-    const int pad_b = (window_size_ - H_ % window_size_) % window_size_;
+    const int pad_r = (window_size_ - W % window_size_) % window_size_;
+    const int pad_b = (window_size_ - H % window_size_) % window_size_;
     if (pad_r > 0 || pad_b > 0) {
         namespace F = torch::nn::functional;
         x = F::pad(x, F::PadFuncOptions({0, 0, 0, pad_r, 0, pad_b}));
@@ -199,8 +199,8 @@ torch::Tensor SwinBlockImpl::forward(const torch::Tensor& x_in,
                                  /*dims=*/{1, 2})
         : shifted;
 
-    if (pad_r > 0 || pad_b > 0) y = y.slice(1, 0, H_).slice(2, 0, W_).contiguous();
-    y = y.view({B, H_ * W_, C});
+    if (pad_r > 0 || pad_b > 0) y = y.slice(1, 0, H).slice(2, 0, W).contiguous();
+    y = y.view({B, H * W, C});
 
     auto z = shortcut + y;
     z = z + mlp->forward(norm2->forward(z));
@@ -260,8 +260,7 @@ BasicLayerImpl::Out BasicLayerImpl::forward(const torch::Tensor& x_in, int H, in
     auto x = x_in;
     for (std::size_t i = 0; i < blocks->size(); ++i) {
         auto* blk = blocks[i]->as<SwinBlockImpl>();
-        blk->H_ = H; blk->W_ = W;
-        x = blk->forward(x, mask);
+        x = blk->forward(x, mask, H, W);
     }
     Out o;
     o.x_out = x; o.H = H; o.W = W;

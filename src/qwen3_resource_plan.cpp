@@ -18,11 +18,13 @@ public:
         : memory(memory), plan(plan), device(device), model(model), batch(batch), tokens(tokens), dtype(dtype) {
         AttentionGeometry geometry;
         geometry.batch = batch;
-        geometry.heads = geometry.kv_heads = model.heads;
+        geometry.heads = model.heads;
+        geometry.kv_heads = model.kv_heads;
         geometry.query_tokens = geometry.key_tokens = tokens;
         geometry.query_width = geometry.value_width = model.head_width;
         geometry.dtype = dtype;
         geometry.causal = true;
+        geometry.gqa = model.heads != model.kv_heads;
         attention = prepare_attention(device, geometry, query_tile);
         plan.attention_plans.push_back(attention);
         plan.library_workspace_bytes = std::max(plan.library_workspace_bytes, attention->workspace_bytes());
@@ -108,10 +110,6 @@ public:
         k = rms(k);
         q = rotate(q);
         k = rotate(k);
-        if (model.heads != model.kv_heads) {
-            k = memory.tensor({batch, model.heads, tokens, model.head_width}, dtype);
-            v = memory.tensor({batch, model.heads, tokens, model.head_width}, dtype);
-        }
         auto attended = memory.tensor({batch, model.heads, tokens, model.head_width}, dtype);
         plan.compute_operations += 4.0 * batch * model.heads * tokens * tokens * model.head_width;
         ++plan.operator_invocations;

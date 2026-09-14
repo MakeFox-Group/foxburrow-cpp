@@ -206,7 +206,7 @@ public:
     // Claims belong to stage attempts and survive job cancellation until the
     // runner has established CUDA completion. All sibling lanes share this map.
     bool try_claim_stage(const Stage& stage, const std::string& family,
-                         const std::vector<torch::Tensor>& inputs, std::string& reason);
+                         const std::vector<torch::Tensor>& inputs, int copy_lane, std::string& reason);
     void release_stage_claim(const std::string& stage);
     bool validate_stage_capacity(const std::string& stage, std::size_t bytes) const;
     [[nodiscard]] std::shared_ptr<const std::string> stage_execution_owner(const std::string& stage) const;

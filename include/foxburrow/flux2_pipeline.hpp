@@ -47,7 +47,6 @@ public:
     ModelFamily family() const override { return ModelFamily::Flux2; }
     void set_bundle(Bundle bundle) override;
     void invalidate_loaded() override;
-    GeneratedImage generate(const GenerateParams& req) override;
 
     // Per-card BlockPrefetcher depth for DiT block streaming.
     // 0 = auto-tune from VRAM headroom. Set by the dispatcher at

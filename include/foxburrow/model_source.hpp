@@ -20,7 +20,7 @@
 namespace foxburrow {
 
 class ModelBase;
-enum class ModelFamily;
+struct ModelRef;
 
 // A weight file's immutable identity and header, with a weak reference to its
 // prepared storage. CPU preparation reads selected ranges under pool admission;
@@ -129,7 +129,7 @@ public:
 
     // CPU preparation resolves and single-flights physical storage before a
     // GPU stage can run. The returned pool owner belongs to the job attempt.
-    std::shared_ptr<ModelBase> prepare(ModelFamily family,
+    std::shared_ptr<ModelBase> prepare(const ModelRef& role,
         const SafetensorsFile::TensorPreparations& tensors = {}) const;
 
 private:

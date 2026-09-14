@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <set>
@@ -154,6 +155,11 @@ public:
     }
     std::vector<StageResourcePlan> resource_plans_for_inputs(
         const Gpu& g, const std::vector<torch::Tensor>& inputs) const;
+    // Cache only immutable operator/representation metadata. Attach prepared
+    // host owners to the returned copy; device residency is always priced live.
+    std::vector<StageResourcePlan> cached_resource_plans(
+        const std::string& key,
+        const std::function<std::vector<StageResourcePlan>()>& builder) const;
     void commit_resource_plan(int cuda_index, StageResourcePlan plan) const {
         auto owned = std::make_shared<const StageResourcePlan>(std::move(plan));
         std::lock_guard lk(plan_mu_);
@@ -317,6 +323,8 @@ private:
     std::atomic<StageState> state_{StageState::Pending};
     std::atomic<double>     progress_{0.0};
     std::atomic<std::size_t> current_bytes_{0};
+    mutable std::mutex resource_cache_mu_;
+    mutable std::unordered_map<std::string, std::vector<StageResourcePlan>> resource_cache_;
     mutable std::mutex plan_mu_;
     mutable std::shared_ptr<const StageResourcePlan> committed_plan_;
     mutable int committed_plan_device_ = -1;

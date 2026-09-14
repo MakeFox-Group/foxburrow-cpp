@@ -209,9 +209,8 @@ struct LoadedJTP3 {
     std::vector<std::string> tags;
 };
 
-LoadedJTP3 build_jtp3_tagger(
-    const std::filesystem::path& weights_path,
-    torch::Device device,
+LoadedJTP3 prepare_jtp3_tagger(
+    SafetensorsFile& weights,
     c10::ScalarType dtype = c10::kBFloat16);
 
 // ---------- Preprocessing ----------

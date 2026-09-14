@@ -276,7 +276,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         // FP8 weights take a separate path below — for the Parameter
         // slot we still allocate bf16 storage so set_data doesn't
         // reject a fp8 transition.
-        const auto dst_sizes = dst.sizes();
+        const auto dst_sizes = dst.sizes().vec();
         auto tdt = at::isFloatingType(dst.scalar_type()) ? src.dtype : dst.scalar_type();
         dst.set_data(at::empty(dst_sizes,
                                at::TensorOptions().device(src.device).dtype(tdt)));
@@ -296,6 +296,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         // loader callback is just memcpy + a few cheap kernels and returns
         // immediately so the next layer's compute can fire.
         if (entry.dtype == "U8" && scale_entry && scale2_entry) {
+            fb::LifetimeScope conversion_storage(fb::Lifetime::Workspace);
             if (dst_sizes.size() != 2) {
                 throw std::runtime_error("nvfp4: expected 2D weight at " + file_key);
             }
@@ -377,6 +378,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         //       for completeness even though every card in the foxburrow
         //       fleet currently supports fp8 tensor cores.
         if (entry.dtype == "F8_E4M3" && scale_entry && src.is_fp8_mixed) {
+            fb::LifetimeScope conversion_storage(fb::Lifetime::Workspace);
             auto fp8_cpu = src_cpu(src, file_key);
             if (fp8_cpu.sizes() != dst_sizes) {
                 std::string ds, fs;
@@ -602,19 +604,13 @@ torch::Tensor Qwen3AttentionImpl::forward(const torch::Tensor& x,
     q = apply_rope(q, cos, sin);
     k = apply_rope(k, cos, sin);
 
-    // GQA: repeat KV heads to match Q heads.
-    if (num_heads_ != num_kv_heads_) {
-        const int repeat = num_heads_ / num_kv_heads_;
-        k = k.repeat_interleave(repeat, /*dim=*/1);
-        v = v.repeat_interleave(repeat, /*dim=*/1);
-    }
-
     // SDPA (no causal mask — encoding doesn't need causality for our use).
     // Actually: Qwen3 was trained as a causal LM. For text encoding for
     // diffusion, both diffusers' usage and Z-Image expect the standard
     // causal mask. We pass is_causal=true.
     auto attn = foxburrow::managed_attention(
-        q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/true);
+        q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/true,
+        /*scale=*/{}, /*enable_gqa=*/num_heads_ != num_kv_heads_);
 
     attn = attn.transpose(1, 2).contiguous().view({B, T, num_heads_ * head_dim_});
     return o_proj->forward(attn);
@@ -742,7 +738,7 @@ torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids)
     for (int j = 0; j < D; ++j) {
         auto& block = *layers[j];
         const int layer_idx = j;
-        prefetcher_->prefetch_via_loader([&block, layer_idx, this]() {
+        prefetcher_->prefetch_via_loader("qwen3-layer", [&block, layer_idx, this]() {
             stream_load_qwen_layer(block, layer_idx, streamer_,
                                    /*sync_at_end=*/false);
         });
@@ -760,7 +756,7 @@ torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids)
         if (next < static_cast<int>(N)) {
             auto& nblock = *layers[next];
             const int nidx = next;
-            prefetcher_->prefetch_via_loader([&nblock, nidx, this]() {
+            prefetcher_->prefetch_via_loader("qwen3-layer", [&nblock, nidx, this]() {
                 stream_load_qwen_layer(nblock, nidx, streamer_,
                                        /*sync_at_end=*/false);
             });
@@ -841,7 +837,7 @@ torch::Tensor Qwen3ModelImpl::encode_concat_layers(
         for (int j = 0; j < D; ++j) {
             auto& block = *layers[j];
             const int layer_idx = j;
-            prefetcher_->prefetch_via_loader([&block, layer_idx, this]() {
+            prefetcher_->prefetch_via_loader("qwen3-layer", [&block, layer_idx, this]() {
                 stream_load_qwen_layer(block, layer_idx, streamer_,
                                        /*sync_at_end=*/false);
             });
@@ -854,7 +850,7 @@ torch::Tensor Qwen3ModelImpl::encode_concat_layers(
             if (next < static_cast<int>(N)) {
                 auto& nblock = *layers[next];
                 const int nidx = next;
-                prefetcher_->prefetch_via_loader([&nblock, nidx, this]() {
+                prefetcher_->prefetch_via_loader("qwen3-layer", [&nblock, nidx, this]() {
                     stream_load_qwen_layer(nblock, nidx, streamer_,
                                            /*sync_at_end=*/false);
                 });
@@ -918,7 +914,7 @@ torch::Tensor Qwen3ModelImpl::encode_embeds_mrope(
     for (int j = 0; j < D; ++j) {
         auto& block = *layers[j];
         const int layer_idx = j;
-        prefetcher_->prefetch_via_loader([&block, layer_idx, this]() {
+        prefetcher_->prefetch_via_loader("qwen3-layer", [&block, layer_idx, this]() {
             stream_load_qwen_layer(block, layer_idx, streamer_, /*sync_at_end=*/false);
         });
     }
@@ -930,7 +926,7 @@ torch::Tensor Qwen3ModelImpl::encode_embeds_mrope(
         if (next < static_cast<int>(N)) {
             auto& nblock = *layers[next];
             const int nidx = next;
-            prefetcher_->prefetch_via_loader([&nblock, nidx, this]() {
+            prefetcher_->prefetch_via_loader("qwen3-layer", [&nblock, nidx, this]() {
                 stream_load_qwen_layer(nblock, nidx, streamer_, /*sync_at_end=*/false);
             });
         }

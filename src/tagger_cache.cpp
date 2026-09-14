@@ -1,3 +1,5 @@
+#include "foxburrow/model_source.hpp"
+#include "foxburrow/dtype.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/tagger_cache.hpp"
 
@@ -9,6 +11,7 @@
 #include "foxburrow/model_loader_gate.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/header_cache.hpp"
+#include "foxburrow/stage_bus.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -276,14 +279,19 @@ std::vector<std::string> TaggerCache::available_names() const {
 class TaggerModel final : public Model<Tagger> {
 public:
     using PinPredicate = std::function<bool(int)>;
-    TaggerModel(ContentKey key, std::shared_ptr<Tagger> blueprint, PinPredicate pinned)
+    TaggerModel(ContentKey key, std::shared_ptr<Tagger> blueprint,
+                SafetensorsFile& file, PinPredicate pinned)
         : Model<Tagger>(std::move(key)), blueprint_(std::move(blueprint)), pinned_(std::move(pinned)) {
         auto source = std::make_shared<Weights>(this->key().ref.label, "",
             blueprint_->module().parameters().front().scalar_type(), -1);
-        for (const auto& parameter : blueprint_->module().named_parameters())
-            source->insert(parameter.key(), parameter.value().detach().contiguous());
-        for (const auto& buffer : blueprint_->module().named_buffers())
-            source->insert(buffer.key(), buffer.value().detach().contiguous());
+        const auto retain = [&](const auto& named) {
+            for (const auto& parameter : named) {
+                source->retain_storage(file.storage_for(parameter.value().const_data_ptr()));
+                source->insert(parameter.key(), parameter.value().detach());
+            }
+        };
+        retain(blueprint_->module().named_parameters());
+        retain(blueprint_->module().named_buffers());
         source->finalize();
         set_master(std::move(source));
     }
@@ -295,6 +303,7 @@ protected:
         const auto label = key().ref.label;
         const std::string kind = blueprint_->architecture() == "jtp_pilot2" ? "pilot2" : "jtp3";
         fb::WeightTenantScope tenant(component_tenant(label, kind));
+        ComponentLoadScope load(StageKind::LOAD_CHECKPOINT, stage_model_or(label));
         auto tagger = blueprint_->make_structure();
         tagger->restore(*master(), card.device());
         DeviceCopy copy(tagger, tagger->parameter_bytes());
@@ -337,38 +346,48 @@ std::shared_ptr<ModelBase> TaggerCache::prepare(const std::string& requested) {
     }
     const auto resolved = resolve_tagger(dirs(), name);
     if (resolved.kind.empty()) throw std::runtime_error("tagger not found: " + name);
-    const auto source = file_content_identity(resolved.weights);
+    const ModelSource source(resolved.weights);
+    const auto source_digest = source.content_tag();
     const auto labels = resolved.tags_json.empty() ? std::optional<FileContentIdentity>{}
         : std::optional<FileContentIdentity>{file_content_identity(resolved.tags_json)};
     ContentKey key;
     key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Tagger, name};
-    key.hash = payload_hash_of(source.sha256 + ":tagger:" + (labels ? labels->sha256 : "embedded-labels"));
+    const auto dtype = resolved.kind == "pilot2" ? c10::kHalf : c10::kBFloat16;
+    key.hash = component_representation_hash(payload_hash_of(source_digest + ":" +
+        (labels ? labels->sha256 : "embedded-labels")), dtype, "tagger");
     return ModelCache::system().pool_for(key.type()).get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
-        auto gate = model_loader_gate().acquire();
+        SafetensorsFile::TensorPreparations transforms;
+        for (const auto& name : source.keys()) {
+            const auto entry = source.get(name);
+            if (entry && c10::isFloatingType(safetensors_dtype_to_torch(entry->dtype)))
+                transforms.emplace_back(name, dtype);
+        }
+        auto source_owner = source.prepare(key.ref, transforms);
+        auto file = source.read();
         std::shared_ptr<Tagger> blueprint;
         if (resolved.kind == "pilot2") {
-            blueprint = std::make_shared<PILOT2Tagger>(build_jtp_tagger(
-                resolved.weights, resolved.tags_json, torch::kCPU, c10::kHalf));
+            blueprint = std::make_shared<PILOT2Tagger>(prepare_jtp_tagger(*file, resolved.tags_json, c10::kHalf));
         } else {
-            const auto header = cached_header(resolved.weights);
-            const auto found = header->metadata().find("modelspec.architecture");
-            if (found != header->metadata().end() && found->second == "naflexvit_so400m_patch16_siglip+rr_hydra2")
-                blueprint = std::make_shared<Hydra35Tagger>(build_hydra35_tagger(resolved.weights, torch::kCPU, c10::kBFloat16));
+            const auto found = file->metadata().find("modelspec.architecture");
+            if (found != file->metadata().end() && found->second == "naflexvit_so400m_patch16_siglip+rr_hydra2")
+                blueprint = std::make_shared<Hydra35Tagger>(prepare_hydra35_tagger(*file, c10::kBFloat16));
             else
-                blueprint = std::make_shared<JTP3Tagger>(build_jtp3_tagger(resolved.weights, torch::kCPU, c10::kBFloat16));
+                blueprint = std::make_shared<JTP3Tagger>(prepare_jtp3_tagger(*file, c10::kBFloat16));
         }
-        if (FileVersion::read(resolved.weights) != source.version ||
-            (labels && FileVersion::read(resolved.tags_json) != labels->version))
+        if (labels && FileVersion::read(resolved.tags_json) != labels->version)
             throw std::runtime_error("tagger source changed during CPU preparation");
-        return std::make_shared<TaggerModel>(key, std::move(blueprint),
+        return std::make_shared<TaggerModel>(key, std::move(blueprint), *file,
             [this, name](int device) { return is_pinned(name, torch::Device(torch::kCUDA, device)); });
     });
 }
 
 std::shared_ptr<Tagger> TaggerCache::get(const std::string& name, torch::Device device,
                                        c10::ScalarType) {
+    if (!device.is_cuda()) throw std::invalid_argument("tagger execution needs a CUDA device");
+    const auto plan = StageResourcePlanScope::current();
+    if (!plan) throw std::logic_error("tagger GPU execution needs a committed resource plan");
     std::shared_ptr<ModelBase> owner;
-    if (const auto plan = StageResourcePlanScope::current()) {
+    {
         for (const auto& candidate : plan->prepared_models)
             if (candidate && candidate->key().ref.subkind == ModelSubkind::Tagger &&
                 (name.empty() || candidate->key().ref.label == name)) {
@@ -376,8 +395,6 @@ std::shared_ptr<Tagger> TaggerCache::get(const std::string& name, torch::Device 
                 break;
             }
         if (!owner) throw std::logic_error("tagger GPU stage has no prepared source owner");
-    } else {
-        owner = prepare(name);
     }
     return owner->copy_on(Gpus::instance().card(device.index())).ptr_as<Tagger>();
 }

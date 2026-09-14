@@ -138,6 +138,31 @@ std::size_t aligned_device_tensor_bytes(std::size_t bytes) {
     return align_up(bytes);
 }
 
+ModuleLayout tensor_layout(const std::vector<SlotTensor>& tensors) {
+    ModuleLayout out;
+    std::uint64_t h = kFnvOffset;
+    for (const auto& tensor : tensors) {
+        std::size_t count = 1;
+        for (const auto extent : tensor.sizes) {
+            if (extent < 0 || (extent && count > SIZE_MAX / static_cast<std::size_t>(extent)))
+                throw std::overflow_error("invalid planned device tensor shape");
+            count *= static_cast<std::size_t>(extent);
+        }
+        if (!count) continue;
+        const auto element = c10::elementSize(tensor.dtype);
+        if (count > SIZE_MAX / element) throw std::overflow_error("device tensor size overflow");
+        const auto storage = aligned_device_tensor_bytes(count * element);
+        if (storage > SIZE_MAX - out.bytes) throw std::overflow_error("device tensor layout overflow");
+        hash_str(h, tensor.name);
+        hash_u64(h, static_cast<std::uint64_t>(tensor.dtype));
+        for (const auto extent : tensor.sizes) hash_u64(h, static_cast<std::uint64_t>(extent));
+        out.bytes += storage;
+        ++out.tensor_count;
+    }
+    out.hash = h;
+    return out;
+}
+
 ModuleLayout module_layout(torch::nn::Module& m, c10::ScalarType float_dtype) {
     ModuleLayout out;
     std::uint64_t h = kFnvOffset;
@@ -149,7 +174,9 @@ ModuleLayout module_layout(torch::nn::Module& m, c10::ScalarType float_dtype) {
         // The bump cursor itself is part of the identity: two modules with the
         // same tensors in the same order but different padding would produce
         // different offsets, and offsets are the whole point.
-        out.bytes += aligned_device_tensor_bytes(tensor_bytes(t, float_dtype));
+        const auto storage = aligned_device_tensor_bytes(tensor_bytes(t, float_dtype));
+        if (storage > SIZE_MAX - out.bytes) throw std::overflow_error("module layout overflow");
+        out.bytes += storage;
         ++out.tensor_count;
     });
     out.bytes = align_up(out.bytes);

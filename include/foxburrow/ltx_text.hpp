@@ -27,17 +27,37 @@
 #include "foxburrow/safetensors.hpp"
 
 #include <string>
+#include <memory>
+#include <optional>
 #include <utility>
 #include <torch/torch.h>
 
 namespace foxburrow {
 
+class ModelSource;
+
+struct PreparedLtxPrompt {
+    torch::Tensor embedding;  // CPU BF16 [1,T,H], gathered before GPU dispatch
+    torch::Tensor mask;       // CPU I64 [1,T], one for real tokens
+    int64_t real_tokens = 0;
+};
+
+struct PreparedLtxText {
+    std::string source_content;
+    PreparedLtxPrompt positive;
+    std::optional<PreparedLtxPrompt> negative;
+};
+
+std::shared_ptr<const PreparedLtxText> prepare_ltx_text(
+    const ModelSource& source, const std::string& positive,
+    const std::optional<std::string>& negative);
+
 class LtxTextEncoderImpl : public torch::nn::Module {
 public:
     LtxTextEncoderImpl();
 
-    // Gemma weights and tokenizer come from the text-encoder file; the
-    // projection is a separate checkpoint.
+    // Both sources have completed CPU preparation. The projection is a
+    // separate checkpoint; tokenization never runs inside model loading.
     void load(const WeightSource& gemma, const WeightSource& projection,
               torch::Device device, c10::ScalarType dtype);
 
@@ -50,7 +70,7 @@ public:
     // head from the SAME Gemma pass without a second 11 GiB run. Discard it if
     // the job has no audio branch — it is the caller's to hold.
     std::pair<torch::Tensor, torch::Tensor>
-    encode(const std::string& prompt, torch::Device device, c10::ScalarType dtype);
+    encode(const PreparedLtxPrompt& prompt, torch::Device device, c10::ScalarType dtype);
 
     // Audio-side context (2048 wide) from the same 49 hidden states. Required
     // once the audio branch runs: AVEmbeddingsProcessor builds both heads from
@@ -85,7 +105,6 @@ private:
     //  argument now; see encode_audio. A member handoff on a per-CARD shared copy
     //  let two lanes interleave and cross their prompts silently.)
     Gemma3Encoder gemma{nullptr};
-    std::optional<Gemma3Tokenizer> tok_;
 };
 TORCH_MODULE(LtxTextEncoder);
 

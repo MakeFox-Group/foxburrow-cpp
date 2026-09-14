@@ -163,24 +163,6 @@ struct LoadedBiRefNet {
     std::size_t bytes = 0;
 };
 
-// Construct a correctly-shaped BiRefNet on `device` at `dtype`, with NO weights
-// loaded and NO file access.
-//
-// Split out because construction is not just `BiRefNet(); to(device, dtype)` --
-// libtorch's Module::to casts integer buffers too, so the Swin attention's
-// relative_position_index must be restored to int64 or index_select raises
-// "gather(): Expected dtype int32/int64 for index". Any second path that builds
-// the module (the host-master phase B in bgremover_cache) MUST come through
-// here rather than re-implementing it; doing otherwise reproduced that exact
-// crash.
-BiRefNet build_birefnet_structure(torch::Device device,
-                                  c10::ScalarType dtype = c10::kHalf);
-
-LoadedBiRefNet build_birefnet(const std::filesystem::path& weights_path,
-                              torch::Device device,
-                              c10::ScalarType dtype = c10::kHalf,
-                              std::optional<FileVersion> expected_version = std::nullopt);
-
 // ---------- Preprocessing / postprocessing ----------
 
 // Preprocess a CPU RGBA/RGB uint8 [H, W, C] tensor for the model:

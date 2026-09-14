@@ -101,19 +101,17 @@ struct SigLIPViTTaggerImpl : torch::nn::Module {
 };
 TORCH_MODULE(SigLIPViTTagger);
 
-// Load a JTP PILOT2 model from a .safetensors file. The companion tags.json
-// (mapping {tag_name: index}) lives alongside the weights; pass either the
-// dir or the .safetensors path. The returned tagger sits on `device` with
-// param dtype `dtype` (default fp16 to match Python reference).
+// Bind a CPU JTP PILOT2 module to already-prepared source storage. The
+// companion tags.json maps display names to class indices. The source must
+// provide final dtype views before this function is called.
 struct LoadedTagger {
     SigLIPViTTagger model{nullptr};
     std::vector<std::string> tags;   // indexed by class id
 };
 
-LoadedTagger build_jtp_tagger(
-    const std::filesystem::path& weights_path,
+LoadedTagger prepare_jtp_tagger(
+    SafetensorsFile& weights,
     const std::filesystem::path& tags_json_path,
-    torch::Device device,
     c10::ScalarType dtype = c10::kHalf);
 
 // Preprocess a CPU RGBA tensor (uint8, shape [H, W, 4]) into the model's

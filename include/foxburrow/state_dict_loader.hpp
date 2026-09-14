@@ -38,6 +38,12 @@ struct LoadStats {
     std::vector<std::string> shape_mismatches;
 };
 
+// CPU module preparation binds immutable, funded source views directly. The
+// complete required manifest is validated before any parameter is replaced.
+LoadStats bind_prepared_state_dict(torch::nn::Module& module, SafetensorsFile& weights,
+    const std::function<std::optional<std::string>(const std::string&)>& mapper,
+    c10::ScalarType float_dtype);
+
 // Copy weights from a safetensors file into a torch::nn::Module's parameters
 // and buffers. The mapping function transforms a module-relative name (e.g.
 // "encoder.layers.0.self_attn.q_proj.weight") into the safetensors key (e.g.

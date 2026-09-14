@@ -1,3 +1,4 @@
+#include "foxburrow/size_class.hpp"
 #include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
@@ -308,7 +309,7 @@ struct ConvolutionPlan::Impl : fb::VmmSpace::DeferredRelease {
 
 ConvolutionPlan::ConvolutionPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 ConvolutionPlan::~ConvolutionPlan() { if (auto* state = impl_.release()) state->arena.defer_release(state); }
-std::size_t ConvolutionPlan::workspace_bytes() const noexcept { return impl_->workspace; }
+std::size_t ConvolutionPlan::workspace_bytes() const noexcept { return aligned_device_tensor_bytes(impl_->workspace); }
 const std::vector<std::int64_t>& ConvolutionPlan::output_shape() const noexcept { return impl_->output; }
 bool ConvolutionPlan::matches(int device, const ConvolutionGeometry& geometry) const {
     return impl_->key == geometry_key(device, canonical(geometry));

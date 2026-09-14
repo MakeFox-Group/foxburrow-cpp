@@ -1,4 +1,5 @@
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/size_class.hpp"
 
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
@@ -59,7 +60,7 @@ at::Tensor metadata(int device, const std::vector<std::int64_t>& shape, c10::Sca
     return at::Tensor(std::move(impl));
 }
 
-std::size_t flash_workspace(const AttentionGeometry& g, int device) {
+std::vector<std::size_t> flash_allocations(const AttentionGeometry& g, int device) {
     std::int64_t heads = g.heads, queries = g.query_tokens;
     if (queries == 1 && heads > g.kv_heads) {
         queries = heads / g.kv_heads;
@@ -91,15 +92,14 @@ std::size_t flash_workspace(const AttentionGeometry& g, int device) {
                 break;
             }
     }
-    auto total = bytes({g.batch, heads, queries}, sizeof(float));
-    // Native flash returns a two-word RNG state and a separate unused word.
-    total = checked_resource_add(total, 3 * sizeof(std::uint64_t));
+    std::vector<std::size_t> buffers{bytes({g.batch, heads, queries}, sizeof(float)),
+        2 * sizeof(std::uint64_t), sizeof(std::uint64_t)};
     if (splits > 1) {
         const auto width = rounded(g.query_width, g.query_width <= 128 ? 32 : 64);
-        total = checked_resource_add(total, bytes({splits, g.batch, heads, queries}, sizeof(float)));
-        total = checked_resource_add(total, bytes({splits, g.batch, heads, queries, width}, sizeof(float)));
+        buffers.push_back(bytes({splits, g.batch, heads, queries}, sizeof(float)));
+        buffers.push_back(bytes({splits, g.batch, heads, queries, width}, sizeof(float)));
     }
-    return total;
+    return buffers;
 }
 
 AttentionGeometry geometry_of(const at::Tensor& q, const at::Tensor& k,
@@ -131,8 +131,8 @@ bool AttentionPlan::matches(int device, const AttentionGeometry& geometry) const
 
 std::shared_ptr<const AttentionPlan> prepare_attention(int device,
     const AttentionGeometry& g, std::int64_t query_tile) {
-    if (g.batch <= 0 || g.heads <= 0 || g.kv_heads <= 0 || g.query_tokens <= 0 ||
-        g.key_tokens <= 0 || g.query_width <= 0 || g.value_width <= 0 ||
+    if (g.batch <= 0 || g.heads <= 0 || g.kv_heads <= 0 || g.query_tokens < 0 ||
+        g.key_tokens < 0 || g.query_width <= 0 || g.value_width <= 0 ||
         g.heads % g.kv_heads || (g.heads != g.kv_heads && !g.gqa) || query_tile < 0)
         throw std::invalid_argument("unsupported attention geometry");
     if (g.dtype != c10::ScalarType::Half && g.dtype != c10::ScalarType::BFloat16 &&
@@ -148,13 +148,23 @@ std::shared_ptr<const AttentionPlan> prepare_attention(int device,
     plan->device_ = device; plan->geometry_ = g;
     plan->query_tile_ = query_tile ? std::min(query_tile, g.query_tokens) : g.query_tokens;
     const auto item = c10::elementSize(g.dtype);
-    plan->output_ = bytes({g.batch, g.heads, g.query_tokens, g.value_width}, item);
+    plan->output_ = aligned_device_tensor_bytes(bytes({g.batch, g.heads, g.query_tokens, g.value_width}, item));
+    if (g.query_tokens == 0 || g.key_tokens == 0) {
+        plan->backend_ = AttentionBackend::Empty;
+        return plan;
+    }
+    const auto reserve_buffer = [&](std::size_t count) {
+        count = aligned_device_tensor_bytes(count);
+        if (!count) return;
+        plan->allocations_.push_back(count);
+        plan->workspace_ = checked_resource_add(plan->workspace_, count);
+    };
     const auto q_bytes = bytes({g.batch, g.heads, g.query_tokens, g.query_width}, item);
     const auto k_bytes = bytes({g.batch, g.kv_heads, g.key_tokens, g.query_width}, item);
     const auto v_bytes = bytes({g.batch, g.kv_heads, g.key_tokens, g.value_width}, item);
     if (g.normalize_inputs)
         for (const auto count : {q_bytes, k_bytes, v_bytes})
-            plan->workspace_ = checked_resource_add(plan->workspace_, count);
+            reserve_buffer(count);
     const auto q = metadata(device, {g.batch, g.heads, g.query_tokens, g.query_width}, g.dtype);
     const auto k = metadata(device, {g.batch, g.kv_heads, g.key_tokens, g.query_width}, g.dtype);
     const auto v = metadata(device, {g.batch, g.kv_heads, g.key_tokens, g.value_width}, g.dtype);
@@ -162,7 +172,7 @@ std::shared_ptr<const AttentionPlan> prepare_attention(int device,
     if (!g.has_mask && !query_tile && g.query_width == g.value_width &&
         g.query_width % 8 == 0 && sdp::can_use_flash_attention(parameters, false)) {
         plan->backend_ = AttentionBackend::Flash;
-        plan->workspace_ = checked_resource_add(plan->workspace_, flash_workspace(g, device));
+        for (const auto count : flash_allocations(g, device)) reserve_buffer(count);
         return plan;
     }
     // The installed efficient kernel requires equal Q/K/V head counts.
@@ -175,48 +185,37 @@ std::shared_ptr<const AttentionPlan> prepare_attention(int device,
     if (!query_tile && native.supported && sdp::can_use_mem_efficient_attention(parameters, false)) {
         plan->backend_ = AttentionBackend::Efficient;
         if (native.accumulator)
-            plan->workspace_ = checked_resource_add(plan->workspace_,
-                bytes({g.batch, g.heads, g.query_tokens, g.value_width}, sizeof(float)));
-        // Captured execution places both seed/offset scalars on the device.
-        plan->workspace_ = checked_resource_add(plan->workspace_, 2 * sizeof(std::int64_t));
+            reserve_buffer(bytes({g.batch, g.heads, g.query_tokens, g.value_width}, sizeof(float)));
+        reserve_buffer(sizeof(std::int64_t));
+        reserve_buffer(sizeof(std::int64_t));
     } else {
         plan->backend_ = AttentionBackend::Math;
         const auto acc = g.dtype == c10::ScalarType::Double ? sizeof(double) : sizeof(float);
-        if (item != acc) {
+        if (item != acc)
             for (const auto count : {q_bytes, k_bytes, v_bytes})
-                plan->workspace_ = checked_resource_add(plan->workspace_, checked_resource_mul(count / item, acc));
-        }
-        // Scores and softmax coexist; the output matmul has its own tile.
-        plan->workspace_ = checked_resource_add(plan->workspace_,
-            bytes({g.batch, g.heads, plan->query_tile_, g.key_tokens}, 2 * acc));
-        plan->workspace_ = checked_resource_add(plan->workspace_,
-            bytes({g.batch, g.heads, plan->query_tile_, g.value_width}, acc));
+                reserve_buffer(checked_resource_mul(count / item, acc));
+        reserve_buffer(bytes({g.batch, g.heads, plan->query_tile_, g.key_tokens}, acc));
+        reserve_buffer(bytes({g.batch, g.heads, plan->query_tile_, g.key_tokens}, acc));
+        reserve_buffer(bytes({g.batch, g.heads, plan->query_tile_, g.value_width}, acc));
         if (g.causal) {
-            plan->workspace_ = checked_resource_add(plan->workspace_,
-                bytes({plan->query_tile_, g.key_tokens}, sizeof(bool)));
-            plan->workspace_ = checked_resource_add(plan->workspace_,
-                bytes({g.key_tokens}, sizeof(std::int64_t)));
-            plan->workspace_ = checked_resource_add(plan->workspace_,
-                bytes({plan->query_tile_}, sizeof(std::int64_t)));
+            reserve_buffer(bytes({plan->query_tile_, g.key_tokens}, sizeof(bool)));
+            reserve_buffer(bytes({g.key_tokens}, sizeof(std::int64_t)));
+            reserve_buffer(bytes({plan->query_tile_}, sizeof(std::int64_t)));
         }
     }
     if (g.heads != g.kv_heads) {
         const auto width = plan->backend_ == AttentionBackend::Math
             ? (g.dtype == c10::ScalarType::Double ? sizeof(double) : sizeof(float)) : item;
-        plan->workspace_ = checked_resource_add(plan->workspace_,
-            bytes({g.batch, g.heads, g.key_tokens, g.query_width}, width));
-        plan->workspace_ = checked_resource_add(plan->workspace_,
-            bytes({g.batch, g.heads, g.key_tokens, g.value_width}, width));
+        reserve_buffer(bytes({g.batch, g.heads, g.key_tokens, g.query_width}, width));
+        reserve_buffer(bytes({g.batch, g.heads, g.key_tokens, g.value_width}, width));
     }
     if (g.has_mask) {
         const auto shape = mask_shape(g);
         const auto width = plan->backend_ == AttentionBackend::Math
             ? (g.dtype == c10::ScalarType::Double ? sizeof(double) : sizeof(float)) : item;
-        plan->workspace_ = checked_resource_add(plan->workspace_,
-            bytes({shape[0], shape[1], shape[2], rounded(g.key_tokens, 8)}, width));
+        reserve_buffer(bytes({shape[0], shape[1], shape[2], rounded(g.key_tokens, 8)}, width));
         if (g.boolean_mask)
-            plan->workspace_ = checked_resource_add(plan->workspace_,
-                bytes({shape[0], shape[1], shape[2], shape[3]}, sizeof(bool)));
+            reserve_buffer(bytes({shape[0], shape[1], shape[2], shape[3]}, sizeof(bool)));
     }
     return plan;
 }
@@ -227,6 +226,8 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
     const auto& g = geometry_;
     if (!matches(query.get_device(), geometry_of(query, key, value, mask, g.causal, g.gqa)))
         throw std::logic_error("attention execution differs from its committed geometry");
+    if (backend_ == AttentionBackend::Empty)
+        return at::zeros({g.batch, g.heads, g.query_tokens, g.value_width}, query.options());
     const auto normalize = [&](const at::Tensor& input) {
         const bool math_copy = backend_ == AttentionBackend::Math && !input.is_contiguous();
         // Flash accepts strided heads and sequence slices. Preserve KV-cache

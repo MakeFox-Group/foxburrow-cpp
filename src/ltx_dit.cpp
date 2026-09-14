@@ -1,3 +1,4 @@
+#include "foxburrow/dtype.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/ltx_dit.hpp"
 
@@ -575,8 +576,7 @@ void LtxConnectorImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
             // rows here would silently keep the wrong 32 of 128.
             auto sc = f.materialize(P + base + ".weight_scale")
                           .to(device, /*non_blocking=*/true);
-            const float g = f.materialize(P + base + ".weight_scale_2")
-                                .to(torch::kFloat32).item<float>();
+            const float g = f.materialize_ready(P + base + ".weight_scale_2", torch::kFloat32).item<float>();
             auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
             l->weight.set_data(bf.to(dtype));
             l->weight_fp8   = torch::Tensor();
@@ -1030,8 +1030,7 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
             // rows here would silently keep the wrong 32 of 128.
             auto sc = S.raw(P + base + ".weight_scale")
                           .to(device, /*non_blocking=*/true);
-            const float g = S.raw(P + base + ".weight_scale_2")
-                                .to(torch::kFloat32).item<float>();
+            const float g = S.ready(P + base + ".weight_scale_2", torch::kFloat32).item<float>();
             auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
             l->weight.set_data(bf.to(dtype));
             l->weight_fp8   = torch::Tensor();
@@ -1118,7 +1117,7 @@ LtxDiTImpl::~LtxDiTImpl() = default;
 
 void LtxDiTImpl::issue_prefetch_(int idx) {
     if (idx < 0 || idx >= cfg_.num_layers) return;
-    prefetcher_->prefetch_via_loader(
+    prefetcher_->prefetch_via_loader("ltx-block", 
         [this, idx] { load_block_streamed_(idx); });
 }
 
@@ -1131,7 +1130,7 @@ void LtxDiTImpl::issue_prefetch_(int idx) {
 int LtxDiTImpl::prime_prefetch_() {
     if (!prefetcher_) {
         prefetcher_ = std::make_unique<BlockPrefetcher>(stream_device_, stream_dtype_);
-        prefetcher_->configure_lookahead(*blocks_[0], ltx_prefetch_depth(cfg_.prefetch_depth));
+        prefetcher_->configure_lookahead(0, cfg_.prefetch_depth);
         spdlog::info("[ltx-dit] block prefetch depth {}", prefetcher_->lookahead());
     }
     prefetcher_->reset();
@@ -1271,11 +1270,13 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
     auto put = [&](torch::Tensor dst, const std::string& key) {
         auto e = f.get(key);
         if (!e) { spdlog::warn("[ltx-dit] missing {}", key); ++missing; return; }
-        auto cpu = f.materialize(key);
-        const auto tdt = at::isFloatingType(cpu.scalar_type()) ? dtype : cpu.scalar_type();
+        const auto stored = safetensors_dtype_to_torch(e->dtype);
+        const auto tdt = at::isFloatingType(stored) ? dtype : stored;
+        const auto cpu = f.materialize_ready(key, tdt);
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(tdt)));
-        dst.data().copy_(cpu.to(tdt).pin_memory(), /*non_blocking=*/true);   // pinned H2D
+        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), cpu.data_ptr(), cpu.nbytes(),
+            at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
         ++loaded;
     };
 
@@ -1289,11 +1290,12 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
         auto se = f.get(P + base + ".weight_scale");
         if (e && se && e->dtype == "F8_E4M3") {
             std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
-            const float sc = f.materialize(P + base + ".weight_scale")
-                                 .to(torch::kFloat32).item<float>();
+            const float sc = f.materialize_ready(P + base + ".weight_scale", torch::kFloat32).item<float>();
             auto g8 = at::empty(sizes, at::TensorOptions().device(device)
                                            .dtype(c10::kFloat8_e4m3fn));
-            g8.copy_(f.materialize(wk).pin_memory(), /*non_blocking=*/true);
+            const auto source = f.materialize(wk);
+            PinnedStagingRing::instance().copy_h2d(g8.data_ptr(), source.data_ptr(), source.nbytes(),
+                at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
             l->weight_fp8        = std::move(g8);
             l->weight_scale      = torch::full({1}, sc, at::TensorOptions()
                                        .device(device).dtype(torch::kFloat32));

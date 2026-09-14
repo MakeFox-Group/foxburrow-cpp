@@ -20,6 +20,7 @@
 
 #include "foxburrow/residency.hpp"
 #include "foxburrow/anima_pipeline.hpp"
+#include "foxburrow/dtype.hpp"
 
 #include "foxburrow/inpaint_common.hpp"
 #include "foxburrow/esrgan_common.hpp"
@@ -319,8 +320,9 @@ int load_resident(torch::nn::Module& m, SafetensorsFile& file,
     int n = 0;
     for (auto& kv : parameters) {
         const std::string fkey = prefix + kv.key();
-        auto cpu = file.materialize(fkey);
-        const auto tdt = at::isFloatingType(cpu.scalar_type()) ? dtype : cpu.scalar_type();
+        const auto stored = safetensors_dtype_to_torch(file.get(fkey)->dtype);
+        const auto tdt = at::isFloatingType(stored) ? dtype : stored;
+        const auto cpu = file.materialize_ready(fkey, tdt);
         kv.value().set_data(at::empty(cpu.sizes(), at::TensorOptions().device(device).dtype(tdt)));
         copy_weight_tensor(kv.value().data(), cpu, /*non_blocking=*/true);
         ++n;
@@ -394,8 +396,6 @@ constexpr std::size_t kStageChurnFloorBytes = 1024ull * 1024 * 1024;   // 1 GiB
 struct AnimaPipeline::Impl {
     torch::Device        device;
     c10::ScalarType      dtype;
-    const Qwen3Tokenizer* qtok;
-    const T5Tokenizer*    ttok;
     Bundle               bundle;
 
     Qwen3Model    qwen{nullptr};  bool qwen_loaded = false;
@@ -430,12 +430,7 @@ struct AnimaPipeline::Impl {
     // (bake every time, legacy behaviour). Set by the dispatcher right after construction.
 
     Impl(torch::Device d, c10::ScalarType dt, const Qwen3Tokenizer& q, const T5Tokenizer& t)
-        : device(d), dtype(dt), qtok(&q), ttok(&t) {}
-
-    torch::Tensor ids_to_tensor(const std::vector<int64_t>& v) const {
-        return torch::tensor(v, torch::TensorOptions().dtype(torch::kInt64))
-                   .reshape({1, static_cast<long>(v.size())}).to(device);
-    }
+        : device(d), dtype(dt) { (void)q; (void)t; }
 };
 
 AnimaPipeline::AnimaPipeline(torch::Device device, c10::ScalarType inference_dtype,
@@ -761,35 +756,91 @@ bool AnimaPipeline::vae_loaded() const { return impl_->vae_loaded; }
 
 // ───────────────────────────── stage methods ────────────────────────────────
 
-// Encode ONE already-resolved prompt (a single schedule segment / region — NO scheduling
-// or alternation left in it) → Qwen3 hidden context + T5 ids + per-T5-token A1111 weights.
-// Assumes the caller has loaded + (if needed) LoRA-patched Qwen. Reused by stage_text_encode
-// and run_dit_sampler's advanced-conditioning path.
-AnimaPipeline::SingleCond AnimaPipeline::encode_one(const std::string& prompt) {
+std::shared_ptr<const PreparedAnimaText> prepare_anima_text(
+    const GenerateParams& req, const Qwen3Tokenizer& qwen, const T5Tokenizer& t5) {
+    auto result = std::make_shared<PreparedAnimaText>();
+    std::unordered_map<std::string, std::size_t> indices;
+    const auto add = [&](const std::string& prompt) {
+        if (const auto found = indices.find(prompt); found != indices.end()) return found->second;
+        PreparedAnimaPrompt tokens;
+        tokens.text = prompt;
+        std::string clean;
+        for (const auto& fragment : parse_attention(prompt)) {
+            if (fragment.text == "BREAK") { clean += ' '; continue; }
+            clean += fragment.text;
+            auto ids = t5.encode(fragment.text);
+            if (!ids.empty() && ids.back() == t5.eos_id()) ids.pop_back();
+            for (const auto id : ids) {
+                tokens.t5_ids.push_back(id);
+                tokens.t5_weights.push_back(fragment.weight);
+            }
+        }
+        tokens.t5_ids.push_back(t5.eos_id());
+        tokens.t5_weights.push_back(1.0f);
+        tokens.qwen_ids = qwen.encode(clean);
+        tokens.qwen_offset = result->qwen_tokens;
+        tokens.t5_offset = result->t5_tokens;
+        if (tokens.qwen_ids.size() > static_cast<std::size_t>(INT64_MAX - result->qwen_tokens) ||
+            tokens.t5_ids.size() > static_cast<std::size_t>(INT64_MAX - result->t5_tokens))
+            throw std::overflow_error("Anima prepared token layout overflow");
+        result->qwen_tokens += static_cast<std::int64_t>(tokens.qwen_ids.size());
+        result->t5_tokens += static_cast<std::int64_t>(tokens.t5_ids.size());
+        const auto index = result->prompts.size();
+        result->prompts.push_back(std::move(tokens));
+        indices.emplace(prompt, index);
+        return index;
+    };
+    result->positive = add(req.positive_prompt);
+    result->negative = add(req.negative_prompt);
+    const auto schedule = [&](int steps, PreparedAnimaSchedule& target) {
+        target.steps = steps;
+        const auto positive = parse_prompt_schedule(req.positive_prompt, steps);
+        const auto negative = parse_prompt_schedule(req.negative_prompt, steps);
+        if (positive.size() > 1 || negative.size() > 1) {
+            for (const auto& entry : positive) target.positive.emplace_back(entry.end_at_step, add(entry.text));
+            for (const auto& entry : negative) target.negative.emplace_back(entry.end_at_step, add(entry.text));
+        }
+    };
+    const auto base = build_anima_schedule(req, req.steps > 0 ? req.steps : 30);
+    schedule(std::max(1, static_cast<int>(base.size()) - 1), result->base);
+    if (req.hires_upscale > 1.001f) {
+        const auto hires = build_anima_hires_schedule(req);
+        schedule(std::max(1, static_cast<int>(hires.size()) - 1), result->hires);
+    }
+    result->regional = detect_regional_keywords(req.positive_prompt);
+    if (result->regional) {
+        result->regions = parse_regional_prompt(req.positive_prompt, req.negative_prompt);
+        for (const auto& region : result->regions.regions)
+            result->region_prompts.push_back(add(region.prompt));
+        if (!result->regions.base_prompt.empty())
+            result->base_prompt = add(result->regions.base_prompt);
+    } else {
+        const auto subprompts = parse_composable(req.positive_prompt);
+        result->composable = subprompts.size() > 1;
+        if (result->composable) {
+            float sum = 0;
+            for (const auto& prompt : subprompts) sum += prompt.weight;
+            if (sum <= 0) sum = 1;
+            for (const auto& prompt : subprompts)
+                result->composable_prompts.emplace_back(prompt.weight / sum, add(prompt.text));
+        }
+    }
+    return result;
+}
+
+AnimaPipeline::SingleCond AnimaPipeline::encode_one(const PreparedAnimaPrompt& prompt) {
     torch::NoGradGuard ng;
     auto& q = load_qwen();
-    // A1111 attention parse: strip the markup from BOTH encoder inputs + turn the parsed
-    // per-fragment weights into a per-T5-token weight vector (see stage_text_encode notes).
-    std::string clean;
-    std::vector<int64_t> t5ids;
-    std::vector<float>   t5wv;
-    for (const auto& frag : foxburrow::parse_attention(prompt)) {
-        if (frag.text == "BREAK") { clean += ' '; continue; }   // no 77-tok chunking here
-        clean += frag.text;
-        auto fids = impl_->ttok->encode(frag.text);             // unigram + trailing </s>
-        if (!fids.empty() && fids.back() == impl_->ttok->eos_id())
-            fids.pop_back();                                    // strip per-fragment EOS
-        for (auto id : fids) { t5ids.push_back(id); t5wv.push_back(frag.weight); }
-    }
-    t5ids.push_back(impl_->ttok->eos_id());                     // single trailing </s>, weight 1.0
-    t5wv.push_back(1.0f);
-    SingleCond c;
-    // Qwen: RAW encode of the CLEANED text (no chat template, no BOS) + final RMSNorm.
-    c.qh  = q->norm->forward(q->encode_penultimate(impl_->ids_to_tensor(impl_->qtok->encode(clean))));
-    c.t5  = impl_->ids_to_tensor(t5ids);
-    c.t5w = torch::tensor(t5wv, torch::TensorOptions().dtype(torch::kFloat32))
-                .reshape({1, static_cast<long>(t5wv.size())}).to(impl_->device);
-    return c;
+    const auto qids = torch::from_blob(const_cast<std::int64_t*>(prompt.qwen_ids.data()),
+        {1, static_cast<std::int64_t>(prompt.qwen_ids.size())}, torch::TensorOptions().dtype(torch::kInt64));
+    const auto tids = torch::from_blob(const_cast<std::int64_t*>(prompt.t5_ids.data()),
+        {1, static_cast<std::int64_t>(prompt.t5_ids.size())}, torch::TensorOptions().dtype(torch::kInt64));
+    const auto weights = torch::from_blob(const_cast<float*>(prompt.t5_weights.data()),
+        {1, static_cast<std::int64_t>(prompt.t5_weights.size())}, torch::TensorOptions().dtype(torch::kFloat32));
+    auto hidden = prompt.qwen_ids.empty()
+        ? torch::empty({1, 0, 1024}, torch::TensorOptions().device(impl_->device).dtype(impl_->dtype))
+        : q->norm->forward(q->encode_penultimate(qids.to(impl_->device)));
+    return {std::move(hidden), tids.to(impl_->device), weights.to(impl_->device)};
 }
 
 AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& req) {
@@ -879,18 +930,22 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
         stage_hold = reserve_stage_run(impl_->device, "anima", "text_encode", 512ull * 1024 * 1024, active, kStageChurnFloorBytes);
     }
 
-    // Primary (fast-path) conditioning: encode the pos/neg prompts as given. encode_one
-    // resolves A1111 attention weighting ((x:2)/[x]/((x))). Prompt EDITING (scheduling
-    // [a:b:N] / alternation [a|b] / composable AND) and regional prompting are resolved
-    // LATER, in run_dit_sampler, which re-encodes per schedule-segment / per region with
-    // Qwen kept resident — the rare path. The common case rides this single pre-encoded
-    // cond (Qwen then evicts), so the fast path is unchanged.
-    (void)q;   // load_qwen() already warmed + LoRA-patched above; encode_one reuses it.
+    if (!req.prepared_host || !req.prepared_host->anima_text)
+        throw std::logic_error("Anima text execution requires prepared prompt tokens");
+    const auto& prepared = *req.prepared_host->anima_text;
     TextCond c;
-    auto p = encode_one(req.positive_prompt);
-    auto n = encode_one(req.negative_prompt);
-    c.qh_pos = p.qh;  c.t5_pos = p.t5;  c.t5w_pos = p.t5w;
-    c.qh_neg = n.qh;  c.t5_neg = n.t5;  c.t5w_neg = n.t5w;
+    c.qh = torch::empty({1, prepared.qwen_tokens, 1024},
+        torch::TensorOptions().device(impl_->device).dtype(impl_->dtype));
+    c.t5 = torch::empty({1, prepared.t5_tokens},
+        torch::TensorOptions().device(impl_->device).dtype(torch::kInt64));
+    c.t5w = torch::empty({1, prepared.t5_tokens},
+        torch::TensorOptions().device(impl_->device).dtype(torch::kFloat32));
+    for (const auto& prompt : prepared.prompts) {
+        const auto encoded = encode_one(prompt);
+        c.qh.narrow(1, prompt.qwen_offset, prompt.qwen_ids.size()).copy_(encoded.qh);
+        c.t5.narrow(1, prompt.t5_offset, prompt.t5_ids.size()).copy_(encoded.t5);
+        c.t5w.narrow(1, prompt.t5_offset, prompt.t5_ids.size()).copy_(encoded.t5w);
+    }
     // Encoding is done; the hidden states are in `c`, so nothing needs the text
     // encoder any more. Release the handle for the same reason as the DiT and
     // VAE: while this pipeline holds a strong member, the cache's unload hook
@@ -1065,99 +1120,33 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
                              SharedModuleGuard::Mode::Shared);
     record_module_stream(*dit, impl_->device);
 
-    // ── A1111 prompt EDITING: scheduling [a:b:N] and alternation [a|b] ───────────────
-    // Resolve per-step conditioning NOW, before the VRAM reserve below evicts Qwen: parse
-    // the pos/neg schedules and encode each UNIQUE segment (Qwen is warm from text_encode;
-    // encode_one reloads it if a sibling stage evicted it — the once-per-gen advanced path).
-    // The common case (no editing markup) leaves pos_conds/neg_conds EMPTY and rides the
-    // single pre-encoded `cond`, so Qwen still evicts and nothing on the hot path changes.
-    // TE-LoRA parity for the RE-ENCODES below. stage_text_encode attaches the
-    // `lora_te_` factors to the SHARED Qwen3 encoder under an RAII guard that clears
-    // them when that stage returns — but prompt-editing segments and regional prompts
-    // are re-encoded HERE, in a later stage, so they were encoded with a CLEAN encoder
-    // while the primary conditioning had the LoRA. That silently mixed two different
-    // text embeddings in one gen. Re-attach for the duration of these encodes and clear
-    // on every exit, exactly as stage_text_encode does.
-    // The guard holds the PIPELINE (not the module) and re-checks liveness at exit:
-    // this scope spans the whole sampler, during which Qwen is deliberately evicted to
-    // make room for the DiT. A raw module pointer captured now would dangle by then —
-    // clearing through it would be a use-after-free. qwen_loaded==false simply means
-    // the module is gone (and a fresh load carries no factors), so there is nothing to
-    // clear. Holding a strong module ref instead would pin ~4-8 GiB resident through
-    // sampling, so that is deliberately avoided.
-    // Same ordering requirement as stage_text_encode: the LoraScope is declared
-    // BEFORE the clear-guard so reverse-order destruction runs clear_loras()
-    // while the exclusive lock is still held, then unlocks. The other way round
-    // strips factors off a shared copy a peer lane may already be forwarding.
-    LoraScope qwen_reencode_access;
-    struct TeLoraClearGuard {
-        AnimaPipeline::Impl* impl;
-        ~TeLoraClearGuard() {
-            if (impl && impl->qwen_loaded && impl->qwen)
-                foxburrow::clear_loras(*impl->qwen);
-        }
-    } te_reencode_guard{ nullptr };
-    // WHICH re-encode paths this job actually needs, decided BEFORE loading
-    // anything. All three predicates are pure prompt parsing — no GPU, no I/O —
-    // so hoisting them is free.
-    //
-    // The Qwen load + TE-LoRA attach below used to run for EVERY LoRA'd job,
-    // ahead of the three blocks that are its only consumers. load_dit() has
-    // already run by this point and can have evicted Qwen, and Anima stages are
-    // mobile, so on the common path (no editing, no regional, no composable)
-    // this was a genuine cold load of Qwen3 onto a card that never held it,
-    // followed by a full key scan of every LoRA file — which then no-ops
-    // entirely on a `lora_unet_`-only stack — and the encoder was dropped
-    // unused a few hundred lines later.
+    if (!req.prepared_host || !req.prepared_host->anima_text)
+        throw std::logic_error("Anima denoise requires prepared text conditioning");
+    const auto& prepared = *req.prepared_host->anima_text;
+    const auto& schedule = deterministic_refine ? prepared.hires : prepared.base;
     const int nsteps = std::max(1, static_cast<int>(sig.size()) - 1);
-    auto pos_sched = parse_prompt_schedule(req.positive_prompt, nsteps);
-    auto neg_sched = parse_prompt_schedule(req.negative_prompt, nsteps);
-    const bool regional = foxburrow::detect_regional_keywords(req.positive_prompt);
-    auto pos_subs = foxburrow::parse_composable(req.positive_prompt);
-    const bool composable = pos_subs.size() > 1 && !regional;
-    const bool needs_reencode =
-        pos_sched.size() > 1 || neg_sched.size() > 1 || regional || composable;
-
-    // (qwen_reencode_access is declared above the clear-guard — see the note
-    //  there. It is only ASSIGNED when a re-encode is actually needed, because
-    //  unlike text_encode this path does not run for every job; when it is
-    //  skipped no mutation happens, so no guard is owed.)
-    if (needs_reencode) {
-        auto& q = load_qwen();
-        qwen_reencode_access = LoraScope(
-            impl_->qwen_mu, impl_->qwen_sig,
-            req.resolved_loras.empty() ? std::string{}
-                                       : resolved_stack_sig(req.resolved_loras));
-        if (qwen_reencode_access.needs_apply()) {
-            foxburrow::clear_loras(*q);    // drop anything an aborted prior job left
-            te_reencode_guard.impl = impl_.get();   // arm BEFORE attaching (throw-safe revert)
-            int te_patched = 0;
-            for (const auto& [lfile, lscale] : req.resolved_loras)
-                if (lfile) te_patched += foxburrow::apply_lora(*q, WeightSource(*lfile), "lora_te_", lscale);
-            if (te_patched > 0)
-                spdlog::info("[anima] re-encode: re-applied text-encoder LoRA to {} Qwen3 "
-                             "module(s) so edited/regional segments match the primary cond",
-                             te_patched);
-            qwen_reencode_access.mark_applied();
-            // Disarm: the factors match the recorded sig now, so the revert
-            // guard must not strip them (see stage_text_encode).
-            te_reencode_guard.impl = nullptr;
+    if (schedule.steps != nsteps || cond.qh.dim() != 3 ||
+        cond.qh.size(1) != prepared.qwen_tokens || cond.t5.dim() != 2 ||
+        cond.t5.size(1) != prepared.t5_tokens || cond.t5w.sizes() != cond.t5.sizes())
+        throw std::logic_error("Anima prepared text layout or schedule disagrees with execution");
+    const auto select = [&](std::size_t index) -> SingleCond {
+        const auto& prompt = prepared.prompts.at(index);
+        return {cond.qh.narrow(1, prompt.qwen_offset, prompt.qwen_ids.size()),
+                cond.t5.narrow(1, prompt.t5_offset, prompt.t5_ids.size()),
+                cond.t5w.narrow(1, prompt.t5_offset, prompt.t5_ids.size())};
+    };
+    std::vector<torch::Tensor> contexts(prepared.prompts.size());
+    const auto context = [&](std::size_t index) -> const torch::Tensor& {
+        auto& output = contexts.at(index);
+        if (!output.defined()) {
+            const auto prompt = select(index);
+            output = dit->compute_context(prompt.qh, prompt.t5, prompt.t5w);
         }
-    }
-
-    std::vector<std::pair<int, SingleCond>> pos_conds, neg_conds;
-    if (pos_sched.size() > 1 || neg_sched.size() > 1) {
-        std::unordered_map<std::string, SingleCond> enc_cache;   // one encode per UNIQUE segment
-        auto enc = [&](const std::string& text) -> const SingleCond& {
-            auto it = enc_cache.find(text);
-            if (it == enc_cache.end()) it = enc_cache.emplace(text, encode_one(text)).first;
-            return it->second;
-        };
-        for (auto& e : pos_sched) pos_conds.push_back({e.end_at_step, enc(e.text)});
-        for (auto& e : neg_sched) neg_conds.push_back({e.end_at_step, enc(e.text)});
-        spdlog::info("[anima] prompt editing: {} pos + {} neg segment(s) ({} unique) over {} steps",
-                     pos_conds.size(), neg_conds.size(), enc_cache.size(), nsteps);
-    }
+        return output;
+    };
+    const bool regional = prepared.regional, composable = prepared.composable;
+    const auto& pos_conds = schedule.positive;
+    const auto& neg_conds = schedule.negative;
 
     // ── Regional prompting (ATTENTION mode): ADDCOL/ADDROW/ADDBASE/ADDCOMM ────────────
     // Encode each region's prompt and pre-run ONLY the in-DiT adapter (compute_context) →
@@ -1168,21 +1157,15 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     foxburrow::RegionalAttnState rstate;
     // `regional` is computed above, with the other re-encode predicates.
     if (regional) {
-        auto rp = foxburrow::parse_regional_prompt(req.positive_prompt, req.negative_prompt);
+        const auto& rp = prepared.regions;
         std::vector<torch::Tensor> ctxs;
-        ctxs.reserve(rp.regions.size());
-        for (const auto& rg : rp.regions) {
-            // Each region's OWN prompt (ADDCOMM common text is already folded into every
-            // region by parse_regional_prompt — that one IS per-region).
-            auto sc = encode_one(rg.prompt);
-            ctxs.push_back(dit->compute_context(sc.qh, sc.t5, sc.t5w));   // [1, pad_to_, cross_dim]
-        }
+        ctxs.reserve(prepared.region_prompts.size());
+        for (const auto index : prepared.region_prompts) ctxs.push_back(context(index));
         rstate.region_embeds = torch::cat(ctxs, 0);                       // [N, pad_to_, cross_dim]
         // ADDBASE: a FULL-IMAGE (unmasked) base layer, blended into the mask-composited
         // regional output at base_ratio in the cross-attn — NOT prepended per-region.
         if (!rp.base_prompt.empty()) {
-            auto bc = encode_one(rp.base_prompt);
-            rstate.base_embeds = dit->compute_context(bc.qh, bc.t5, bc.t5w);  // [1, pad_to_, cross_dim]
+            rstate.base_embeds = context(*prepared.base_prompt);
             rstate.base_ratio  = rp.base_ratio > 0.0f ? rp.base_ratio : 0.2f;
         }
         // Masks at the DiT query grid (patch_spatial=2 → latent/2); mask_for_seq_len resizes
@@ -1196,22 +1179,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
                      rp.base_prompt.empty() ? "" : " + base");
     }
 
-    // ── Composable diffusion (AND): "cat AND dog:1.5" ────────────────────────────────
-    // Split the positive prompt on AND; each subprompt gets its OWN DiT forward and the
-    // velocities are blended by their normalized weights. N× the cond forward per step —
-    // the inherent opt-in cost of composable diffusion (A1111 does the same). Mutually
-    // exclusive with regional (which composites spatially in the cross-attn instead).
-    // Encoded up-front while Qwen is resident, like the scheduling/regional paths.
-    // `pos_subs` / `composable` are computed above, with the other re-encode predicates.
-    std::vector<std::pair<float, SingleCond>> composable_pos;   // {normalized weight, cond}
-    if (composable) {
-        float wsum = 0.0f;
-        for (auto& sub : pos_subs) wsum += sub.weight;
-        if (wsum <= 0.0f) wsum = 1.0f;
-        for (auto& sub : pos_subs)
-            composable_pos.emplace_back(sub.weight / wsum, encode_one(sub.text));
-        spdlog::info("[anima] composable AND: {} subprompt(s)", composable_pos.size());
-    }
+    const auto& composable_pos = prepared.composable_prompts;
 
     // ── Pre-compute the cross-attn context per DISTINCT conditioning ─────────────────
     // AnimaDiTImpl::forward re-runs the entire 6-layer llm_adapter on every call, and the
@@ -1228,15 +1196,15 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     //
     // Placed here: the DiT is resident (load_dit above) and the composable/prompt-edit
     // schedules are fully parsed, so every conditioning that will be used is known.
-    auto ctx_pos = dit->compute_context(cond.qh_pos, cond.t5_pos, cond.t5w_pos);
-    auto ctx_neg = dit->compute_context(cond.qh_neg, cond.t5_neg, cond.t5w_neg);
+    auto ctx_pos = context(prepared.positive);
+    auto ctx_neg = context(prepared.negative);
     std::vector<torch::Tensor> pos_ctx, neg_ctx, comp_ctx;
     pos_ctx.reserve(pos_conds.size());
     neg_ctx.reserve(neg_conds.size());
     comp_ctx.reserve(composable_pos.size());
-    for (auto& e : pos_conds)      pos_ctx.push_back(dit->compute_context(e.second.qh, e.second.t5, e.second.t5w));
-    for (auto& e : neg_conds)      neg_ctx.push_back(dit->compute_context(e.second.qh, e.second.t5, e.second.t5w));
-    for (auto& c : composable_pos) comp_ctx.push_back(dit->compute_context(c.second.qh, c.second.t5, c.second.t5w));
+    for (const auto& entry : pos_conds) pos_ctx.push_back(context(entry.second));
+    for (const auto& entry : neg_conds) neg_ctx.push_back(context(entry.second));
+    for (const auto& entry : composable_pos) comp_ctx.push_back(context(entry.second));
     spdlog::info("[anima] pre-computed {} cross-attn context(s) — previously rebuilt once "
                  "per DiT forward (~2 per step)",
                  2 + pos_ctx.size() + neg_ctx.size() + comp_ctx.size());
@@ -1324,23 +1292,8 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         // job. It only makes the entry genuinely reclaimable IF this stage needs the
         // room — which is precisely the behaviour the comment above describes.
         //
-        // Safe here by construction: every Qwen-dependent encode (prompt scheduling,
-        // alternation, composable AND, regional contexts) has already run above,
-        // deliberately ordered "before the VRAM reserve below evicts Qwen", and the
-        // VAE belongs to the NEXT stage.
-        // Revert the TE-LoRA BEFORE dropping our handle. unload_qwen() only releases
-        // THIS pipeline's reference — the module stays alive and resident in the
-        // content-addressed cache — but it clears qwen_loaded, which made the RAII
-        // guard below a no-op on every normal exit. The factors then leaked onto the
-        // SHARED encoder and the next job without LoRAs silently encoded through them
-        // (wrong conditioning, no error, until the cache entry was evicted).
-        //
-        // NO explicit clear now: the copy's applied-sig records what is attached,
-        // and every requester takes a LoraScope and acts on needs_apply() —
-        // including a no-LoRA one, whose empty want-sig mismatches a dirty copy.
-        // Clearing while leaving the sig naming the stack is the desync that made
-        // a later matching request take the SHARED path against clean weights.
-        te_reencode_guard.impl = nullptr;   // disarm — the sig now governs
+        // All text encoding belongs to the earlier text stage. Only the DiT
+        // adapter reads its packed conditioning in this stage.
         unload_qwen();
         unload_vae();
 
@@ -1834,15 +1787,6 @@ GeneratedImage AnimaPipeline::stage_pack_image(const GenerateParams& /*req*/,
     return out;
 }
 
-// ────────────────────────────── generate() ──────────────────────────────────
 
-GeneratedImage AnimaPipeline::generate(const GenerateParams& req) {
-    torch::NoGradGuard ng;
-    auto cond    = stage_text_encode(req);
-    auto x_init  = stage_init_latent(req);
-    auto x_final = stage_dit_sample(req, cond, x_init);
-    auto img     = stage_vae_decode(req, x_final);
-    return stage_pack_image(req, img);
-}
 
 }  // namespace foxburrow

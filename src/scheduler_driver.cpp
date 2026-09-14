@@ -392,10 +392,11 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             std::string reason;
             // Revalidate and commit on the physical card before the runner can
             // observe this item. Every sibling lane sees this same claim.
-            if (!card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs, reason)) {
-                for (std::size_t i = 0; i < runners_.size(); ++i)
-                    if (&Gpus::instance().lane(static_cast<int>(i)).card() == &card)
-                        excluded.insert(static_cast<int>(i));
+            if (!card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs,
+                                      Gpus::instance().lane(lane).split_slot(), reason)) {
+                // A sibling can reuse its own private streamed copy and have
+                // a different additional footprint on this same card.
+                excluded.insert(lane);
                 continue;
             }
             struct ClaimRollback {

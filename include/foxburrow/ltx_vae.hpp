@@ -40,6 +40,7 @@
 
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 
 #include <torch/torch.h>
 
@@ -47,6 +48,17 @@
 #include <vector>
 
 namespace foxburrow {
+
+class ModelSource;
+class Gpu;
+struct LtxVaeBlockSpec { int res; int64_t ch; int64_t up_in, up_out, st, sh, sw; };
+const std::vector<LtxVaeBlockSpec>& ltx_vae_decoder_spec();
+const std::vector<LtxVaeBlockSpec>& ltx_vae_encoder_spec();
+std::int64_t ltx_vae_spatial_halo();
+std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
+    const Gpu& card, const std::vector<ContentKey>& components,
+    const std::vector<std::int64_t>& input_shape, c10::ScalarType dtype, bool encode);
+
 
 // act-free residual pair: PixelNorm -> SiLU -> conv -> PixelNorm -> SiLU -> conv,
 // added to the input. in == out for every block in this checkpoint.
@@ -103,7 +115,7 @@ public:
     // Peak scales with tile area, so a 1024x1024-pixel tile (32 latent) holds
     // decode within a couple of GiB regardless of output size.
     torch::Tensor decode_tiled(const torch::Tensor& z,
-                               int64_t tile_lat = 32, int64_t overlap_lat = 8);
+                               int64_t tile_lat);
 
     // pixels [B,T,3,H,W] in [0,1] -> latent [B,ceil(T/8),128,H/32,W/32],
     // NORMALISED (per_channel_statistics applied), i.e. the DiT's space.

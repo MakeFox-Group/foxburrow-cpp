@@ -1027,7 +1027,9 @@ bool Gpu::model_pinned(TenantId t) const {
 }
 
 bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
-                          const std::vector<torch::Tensor>& inputs, std::string& reason) {
+                          const std::vector<torch::Tensor>& inputs, int copy_lane, std::string& reason) {
+    if (copy_lane < 0 || copy_lane >= static_cast<int>(lane_indices_.size()))
+        throw std::logic_error("stage admission has an invalid physical-card lane");
     if (power_status() != Power::Online) { reason = "card offline"; return false; }
     if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
     auto alternatives = stage.resource_plans_for_inputs(*this, inputs);
@@ -1073,7 +1075,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         // Every alternative is attempted at most once; a stale resident plan
         // cannot indefinitely conceal a fitting streamed or tiled alternative.
         while (!alternatives.empty()) {
-            const auto selection = select_stage_resource_plan(*this, alternatives);
+            const auto selection = select_stage_resource_plan(*this, alternatives, copy_lane);
             if (!selection) break;
             auto plan = selection->plan;
             alternatives.erase(alternatives.begin() + selection->alternative_index);
@@ -1084,6 +1086,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             std::unordered_set<TenantId> selected;
             for (const auto& row : residency_snapshot()) {
                 if (!row.payload.valid()) continue;
+                if (row.copy_lane >= 0 && row.copy_lane != copy_lane) continue;
                 for (const auto& key : keys) {
                     if (!key.valid() || key.hash != row.payload) continue;
                     if (selected.insert(row.token).second) tokens.push_back(row.token);

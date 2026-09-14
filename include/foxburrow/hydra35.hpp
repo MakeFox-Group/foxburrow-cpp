@@ -112,9 +112,8 @@ struct LoadedHydra35 {
     std::vector<std::string> tags;
 };
 
-LoadedHydra35 build_hydra35_tagger(
-    const std::filesystem::path& weights_path,
-    torch::Device device,
+LoadedHydra35 prepare_hydra35_tagger(
+    SafetensorsFile& weights,
     c10::ScalarType dtype = c10::kBFloat16);
 
 // MKS2013 linear-light preprocessing (grid/patchify shared with JTP-3).

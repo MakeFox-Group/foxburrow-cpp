@@ -1,5 +1,8 @@
 #include "foxburrow/ltx_vae.hpp"
 
+#include "foxburrow/pinned_staging.hpp"
+#include "foxburrow/reduction_plan.hpp"
+#include <ATen/cuda/CUDAContext.h>
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/png_writer.hpp"
@@ -65,7 +68,7 @@ torch::Tensor causal_conv(torch::nn::Conv3d& c, const torch::Tensor& x, bool cau
 // x / sqrt(mean(x^2, dim=1) + 1e-8) — parameter-free, over the CHANNEL axis.
 torch::Tensor pixel_norm(const torch::Tensor& x) {
     auto x32 = x.to(torch::kFloat32);
-    auto d = torch::sqrt(x32.pow(2).mean(1, /*keepdim=*/true) + 1e-8);
+    auto d = torch::sqrt(reduce_fp32(x32.pow(2), 1, Fp32Reduction::Mean, true) + 1e-8);
     return (x32 / d).to(x.scalar_type());
 }
 
@@ -108,13 +111,11 @@ torch::Tensor LtxVaeUpsampleImpl::forward(const torch::Tensor& x) {
 }
 
 // ---------------------------------------------------------------------------
-namespace {
 // (res_count, up: in, out, st, sh, sw) in checkpoint order. Derived from the
 // config's decoder_blocks read in reverse, and cross-checked against every
 // tensor shape in the file.
-struct BlockSpec { int res; int64_t ch; int64_t up_in, up_out, st, sh, sw; };
-const std::vector<BlockSpec>& decoder_spec() {
-    static const std::vector<BlockSpec> spec = {
+const std::vector<LtxVaeBlockSpec>& ltx_vae_decoder_spec() {
+    static const std::vector<LtxVaeBlockSpec> spec = {
         {2, 1024, 0, 0, 0, 0, 0},              // 0: res x2 @1024
         {0, 0, 1024, 4096, 2, 2, 2},           // 1: up  -> 512
         {2,  512, 0, 0, 0, 0, 0},              // 2
@@ -127,8 +128,6 @@ const std::vector<BlockSpec>& decoder_spec() {
     };
     return spec;
 }
-}  // namespace
-
 
 // ---------------------------------------------------------------------------
 LtxVaeDownsampleImpl::LtxVaeDownsampleImpl(int64_t in_ch, int64_t out_ch,
@@ -171,10 +170,9 @@ torch::Tensor LtxVaeDownsampleImpl::forward(const torch::Tensor& x_in_raw) {
     return y;
 }
 
-namespace {
-// Encoder blocks, checkpoint order; mirrors decoder_spec().
-const std::vector<BlockSpec>& encoder_spec() {
-    static const std::vector<BlockSpec> spec = {
+// Encoder blocks, checkpoint order; mirrors ltx_vae_decoder_spec().
+const std::vector<LtxVaeBlockSpec>& ltx_vae_encoder_spec() {
+    static const std::vector<LtxVaeBlockSpec> spec = {
         {4,  128, 0, 0, 0, 0, 0},              // 0: res x4 @128
         {0, 0,  128,  256, 1, 2, 2},           // 1: compress_space -> 256
         {6,  256, 0, 0, 0, 0, 0},              // 2
@@ -187,7 +185,6 @@ const std::vector<BlockSpec>& encoder_spec() {
     };
     return spec;
 }
-}  // namespace
 
 torch::Tensor LtxVideoVAEImpl::encode(const torch::Tensor& px) {
     torch::NoGradGuard ng;
@@ -224,7 +221,7 @@ torch::Tensor LtxVideoVAEImpl::encode(const torch::Tensor& px) {
 LtxVideoVAEImpl::LtxVideoVAEImpl() {
     conv_in  = register_module("conv_in",  conv3d_k3(kLatentChannels, 1024));
     int i = 0;
-    for (const auto& b : decoder_spec()) {
+    for (const auto& b : ltx_vae_decoder_spec()) {
         if (b.res > 0) {
             for (int r = 0; r < b.res; ++r) {
                 auto m = LtxVaeResBlock(b.ch);
@@ -243,7 +240,7 @@ LtxVideoVAEImpl::LtxVideoVAEImpl() {
 
     enc_conv_in = register_module("enc_conv_in", conv3d_k3(3 * kPatch * kPatch, 128));
     int j = 0;
-    for (const auto& b : encoder_spec()) {
+    for (const auto& b : ltx_vae_encoder_spec()) {
         if (b.res > 0) {
             for (int r = 0; r < b.res; ++r) {
                 auto m = LtxVaeResBlock(b.ch, /*causal=*/true);
@@ -291,60 +288,45 @@ LtxVideoVAEImpl::LtxVideoVAEImpl() {
         torch::ones({kLatentChannels}, torch::kFloat32));
 }
 
-// Linear 0..1 ramp of `n` values, used to feather a tile edge.
-static torch::Tensor ramp_(int64_t n, const torch::TensorOptions& o) {
-    if (n <= 1) return torch::ones({1}, o);
-    return torch::arange(1, n + 1, o).div_(static_cast<double>(n + 1));
+std::int64_t ltx_vae_spatial_halo() {
+    // Each 3x3 convolution expands its input neighborhood by one pixel.
+    // Pixel shuffle reduces that radius in latent units. One extra latent
+    // pixel covers the asymmetric shuffle phase at either crop boundary.
+    double radius = 1.0, scale = 1.0;
+    for (const auto& spec : ltx_vae_decoder_spec()) {
+        radius += (spec.res > 0 ? 2.0 * spec.res : 1.0) / scale;
+        if (spec.res == 0) scale *= spec.sh;
+    }
+    radius += 1.0 / scale;
+    return static_cast<std::int64_t>(std::ceil(radius)) + 1;
 }
 
-torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z,
-                                            int64_t tile_lat, int64_t overlap_lat) {
+torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z, int64_t tile_lat) {
     torch::NoGradGuard ng;
-    TORCH_CHECK(z.dim() == 5, "ltx-vae: expected [B,T,C,h,w]");
-    const int64_t lh = z.size(3), lw = z.size(4);
-    if (tile_lat <= 0 || (lh <= tile_lat && lw <= tile_lat)) return decode(z);
-    TORCH_CHECK(overlap_lat >= 0 && overlap_lat < tile_lat,
-                "ltx-vae: overlap must be smaller than the tile");
-
-    const int64_t S    = kSpatialScale;              // 32: latent -> pixel
-    const int64_t step = tile_lat - overlap_lat;
-
-    torch::Tensor out, wsum;
-    for (int64_t y = 0; y < lh; y += step) {
-        const int64_t th = std::min(tile_lat, lh - y);
-        for (int64_t x = 0; x < lw; x += step) {
-            const int64_t tw = std::min(tile_lat, lw - x);
-            auto sub = z.narrow(3, y, th).narrow(4, x, tw).contiguous();
-            auto dec = decode(sub);                  // [B,3,T,th*S,tw*S]
-
-            // Feather only the edges that actually abut another tile, so the
-            // outer border of the frame keeps full weight and cannot darken.
-            const int64_t ph = dec.size(3), pw = dec.size(4);
-            auto o1 = dec.options();
-            auto wy = torch::ones({ph}, o1), wx = torch::ones({pw}, o1);
-            const int64_t fo = overlap_lat * S;
-            if (fo > 0) {
-                if (y > 0)          wy.narrow(0, 0, std::min(fo, ph)).copy_(ramp_(std::min(fo, ph), o1));
-                if (y + th < lh)    wy.narrow(0, ph - std::min(fo, ph), std::min(fo, ph))
-                                      .copy_(ramp_(std::min(fo, ph), o1).flip(0));
-                if (x > 0)          wx.narrow(0, 0, std::min(fo, pw)).copy_(ramp_(std::min(fo, pw), o1));
-                if (x + tw < lw)    wx.narrow(0, pw - std::min(fo, pw), std::min(fo, pw))
-                                      .copy_(ramp_(std::min(fo, pw), o1).flip(0));
-            }
-            auto w = wy.view({1, 1, 1, ph, 1}) * wx.view({1, 1, 1, 1, pw});
-
-            if (!out.defined()) {
-                out  = torch::zeros({dec.size(0), dec.size(1), dec.size(2), lh * S, lw * S},
-                                    dec.options());
-                wsum = torch::zeros({1, 1, 1, lh * S, lw * S}, dec.options());
-            }
-            out .narrow(3, y * S, ph).narrow(4, x * S, pw).add_(dec * w);
-            wsum.narrow(3, y * S, ph).narrow(4, x * S, pw).add_(w);
-            if (x + tw >= lw) break;
+    TORCH_CHECK(z.dim() == 5 && tile_lat > 0, "ltx-vae: invalid tiled decode geometry");
+    const auto height = z.size(3), width = z.size(4);
+    if (height <= tile_lat && width <= tile_lat) return decode(z);
+    const auto halo = ltx_vae_spatial_halo();
+    torch::Tensor result;
+    for (int64_t y = 0; y < height; y += tile_lat) {
+        const auto y0 = std::max<int64_t>(0, y - halo);
+        const auto y1 = std::min(height, y + tile_lat + halo);
+        const auto core_h = std::min(tile_lat, height - y);
+        for (int64_t x = 0; x < width; x += tile_lat) {
+            const auto x0 = std::max<int64_t>(0, x - halo);
+            const auto x1 = std::min(width, x + tile_lat + halo);
+            const auto core_w = std::min(tile_lat, width - x);
+            const auto tile = z.narrow(3, y0, y1 - y0).narrow(4, x0, x1 - x0).contiguous();
+            const auto decoded = decode(tile);
+            if (!result.defined()) result = torch::empty(
+                {decoded.size(0), decoded.size(1), decoded.size(2), height * kSpatialScale, width * kSpatialScale}, decoded.options());
+            result.narrow(3, y * kSpatialScale, core_h * kSpatialScale)
+                  .narrow(4, x * kSpatialScale, core_w * kSpatialScale)
+                  .copy_(decoded.narrow(3, (y - y0) * kSpatialScale, core_h * kSpatialScale)
+                                 .narrow(4, (x - x0) * kSpatialScale, core_w * kSpatialScale));
         }
-        if (y + std::min(tile_lat, lh - y) >= lh) break;
     }
-    return out / wsum.clamp_min(1e-6);
+    return result;
 }
 
 // NOTE on cuDNN autotune: MEASURED TWICE HERE (2026-08-16) and reverted both
@@ -419,7 +401,9 @@ void LtxVideoVAEImpl::load(SafetensorsFile& f, torch::Device device, c10::Scalar
         // Page-locked source so the H2D is a real pinned DMA, not a pageable
         // copy the driver silently double-buffers (measured ~0.25 GB/s pageable
         // vs ~0.85 GB/s pinned across the WSL bus). The VAE reloads every decode.
-        dst.data().copy_(f.materialize(key).to(dtype).pin_memory(), /*non_blocking=*/true);
+        const auto source = f.materialize_ready(key, dtype);
+        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), source.data_ptr(), source.nbytes(),
+            at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
         ++loaded;
     };
     auto put_conv = [&](torch::nn::Conv3d& c, const std::string& base) {
@@ -432,7 +416,7 @@ void LtxVideoVAEImpl::load(SafetensorsFile& f, torch::Device device, c10::Scalar
 
     // blocks_ is in checkpoint order and carries its up_block index, so the
     // per-block key prefix reconstructs directly.
-    std::vector<int> res_seen(decoder_spec().size(), 0);
+    std::vector<int> res_seen(ltx_vae_decoder_spec().size(), 0);
     for (auto& [idx, m] : blocks_) {
         const std::string p = "decoder.up_blocks." + std::to_string(idx);
         if (auto* rb = m.ptr()->as<LtxVaeResBlockImpl>()) {
@@ -446,7 +430,7 @@ void LtxVideoVAEImpl::load(SafetensorsFile& f, torch::Device device, c10::Scalar
 
     put_conv(enc_conv_in,  "encoder.conv_in.conv");
     put_conv(enc_conv_out, "encoder.conv_out.conv");
-    std::vector<int> eres_seen(encoder_spec().size(), 0);
+    std::vector<int> eres_seen(ltx_vae_encoder_spec().size(), 0);
     for (auto& [idx, m] : enc_blocks_) {
         const std::string p = "encoder.down_blocks." + std::to_string(idx);
         if (auto* rb = m.ptr()->as<LtxVaeResBlockImpl>()) {
@@ -463,10 +447,8 @@ void LtxVideoVAEImpl::load(SafetensorsFile& f, torch::Device device, c10::Scalar
     if (f.get("per_channel_statistics.mean-of-means")) {
         // set_data, NOT assignment — these are REGISTERED BUFFERS and the module
         // must keep owning them (see the constructor for why).
-        mean_of_means_.set_data(f.materialize("per_channel_statistics.mean-of-means")
-                                    .to(torch::kFloat32).to(device));
-        std_of_means_.set_data(f.materialize("per_channel_statistics.std-of-means")
-                                   .to(torch::kFloat32).to(device));
+        mean_of_means_.set_data(f.materialize_ready("per_channel_statistics.mean-of-means", torch::kFloat32).to(device));
+        std_of_means_.set_data(f.materialize_ready("per_channel_statistics.std-of-means", torch::kFloat32).to(device));
         loaded += 2;
     } else {
         spdlog::warn("[ltx-vae] no per_channel_statistics — latents will NOT be "

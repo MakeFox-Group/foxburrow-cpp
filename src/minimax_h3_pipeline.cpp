@@ -715,13 +715,6 @@ void MinimaxH3Pipeline::release_free_vram() {
     fb::FbCudaAllocator::instance().emptyStockCache();
 }
 
-GeneratedImage MinimaxH3Pipeline::generate(const GenerateParams&) {
-    // Every H3 path decomposes; Job::decomposes() returns true for this family,
-    // so nothing should ever reach the atomic entry point.
-    throw std::runtime_error(
-        "MiniMax-H3 has no atomic path — jobs run as the h3 stage DAG");
-}
-
 // ---- geometry -------------------------------------------------------------
 void MinimaxH3Pipeline::snap_canvas(int& width, int& height) {
     constexpr int    kMul       = 32;

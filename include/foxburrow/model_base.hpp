@@ -364,6 +364,9 @@ public:
     // PREFER THIS at any call site that dereferences the module or reads the
     // token after on() has returned -- which is all of them that do real work.
     virtual DeviceCopy  copy_on(Gpu&, int lane_slot = 0)  = 0;
+    virtual bool drop_copy_slot_idx(int cuda_index, int copy_lane) {
+        return copy_lane < 0 && drop_copy_idx(cuda_index);
+    }
     virtual void        drop_from(Gpu&)        = 0;   // free THIS card's copy only
     [[nodiscard]] virtual bool resident_on(const Gpu&) const noexcept = 0;
     [[nodiscard]] virtual std::size_t device_bytes_on(const Gpu&) const noexcept = 0;
@@ -666,6 +669,23 @@ public:
 
     bool drop_copy_idx(int cuda_index) override { return drop_copy(cuda_index); }
 
+    bool drop_copy_slot_idx(int cuda_index, int copy_lane) override {
+        if (copy_lane < 0) return drop_copy(cuda_index);
+        const ResidencySlot slot{cuda_index, copy_lane};
+        typename decltype(copies_)::node_type retired;
+        {
+            std::lock_guard lock(copies_mu_);
+            if (loading_.contains(slot) || handoffs_locked_(cuda_index) != 0) return false;
+            const auto found = copies_.find(slot);
+            if (found == copies_.end() || !found->second.valid() || adopted_holders_(found->second) != 0)
+                return false;
+            retired = copies_.extract(found);
+        }
+        on_copy_dropped(cuda_index);
+        return !retired.empty();
+    }
+
+
     // Slot granularity for THIS model. streamed() is the whole decision.
     [[nodiscard]] ResidencySlot slot_of(const Gpu& g, int lane_slot) const noexcept {
         return ResidencySlot{model_card_index(g),
@@ -823,6 +843,11 @@ protected:
     // Model::copy_on() holds the per-card latch across it, so N runner threads
     // racing for the same model on the same card produce one copy, not N.
     virtual DeviceCopy materialise(Gpu&) = 0;
+    // Materialization may run concurrently for different slots; invocation
+    // identity is thread-local and never mutable state on the shared master.
+    static int materialising_copy_lane() noexcept { return materialising_copy_lane_; }
+    inline static thread_local int materialising_copy_lane_ = -1;
+
 
 public:
     DeviceCopy copy_on(Gpu& g, int lane_slot = 0) override {
@@ -972,6 +997,11 @@ private:
         lk.unlock();
         try {
             if (dropped_stale) on_copy_dropped(g.cuda_index());
+            struct CopySlotScope {
+                int previous;
+                explicit CopySlotScope(int lane) : previous(materialising_copy_lane_) { materialising_copy_lane_ = lane; }
+                ~CopySlotScope() { materialising_copy_lane_ = previous; }
+            } copy_slot(this->needs_private_copy() ? idx.lane : -1);
             made.emplace(materialise(g));
         } catch (...) {
             // A throwing load must not strand every waiter on this card.

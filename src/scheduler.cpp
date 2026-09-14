@@ -183,22 +183,7 @@ double weight_load_ms(const Gpu& g, const ModelRef&,
 // Reload-saved ms for the components a stage DECLARED it needs, answered by
 // CONTENT against this card's residency.
 //
-// This replaces residency_bonus(), which summed every entry whose LABEL matched
-// the stage's ModelRef and then filtered by subkind string. Two problems the
-// string comparison could not solve: two checkpoints whose CLIP-L is
-// byte-identical are the same resident bytes but different labels, and the
-// registry's identity strings disagree across families ("sdxl"+"unet" vs
-// "anima"+"anima_dit") so matching needed both spellings. A payload comparison
-// answers the question directly.
-//
-// The formula is unchanged -- the reload we would otherwise pay over PCIe --
-// so only the INPUT to it changes, not the scale of the term.
-double warm_bonus(const Gpu& g, const std::vector<ContentKey>& keys) {
-    const std::size_t resident_bytes = g.warm_bytes(keys);
-    if (resident_bytes == 0) return 0.0;
-    const double gb = resident_bytes / (1024.0 * 1024.0 * 1024.0);
-    return 25.0 + gb * 1000.0 / kPcieGbps;
-}
+
 
 // ---- layout affinity (plan step 8 / section 1.11) --------------------------
 //
@@ -454,6 +439,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     auto gpu_snapshot = [&](std::size_t idx) -> const VramSnapVec& {
         static const VramSnapVec kEmpty;
         if (idx >= gpus.lane_count()) return kEmpty;
+        idx = static_cast<std::size_t>(gpus.lane(static_cast<int>(idx)).card().lane_indices().front());
         if (!snap_taken[idx]) {
             snap_taken[idx] = 1;
             snap_cache[idx] = gpus.lane(static_cast<int>(idx)).card().residency_snapshot();
@@ -537,9 +523,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     std::unordered_map<int, std::optional<StagePlanSelection>> selected_plans;
     auto selection_for = [&](int lane) -> const std::optional<StagePlanSelection>& {
         const auto& card = gpus.lane(lane).card();
-        auto [entry, inserted] = selected_plans.try_emplace(card.cuda_index());
+        auto [entry, inserted] = selected_plans.try_emplace(lane);
         if (inserted && sch.plans_for)
-            entry->second = select_stage_resource_plan(card, sch.plans_for(card));
+            entry->second = select_stage_resource_plan(card, sch.plans_for(card),
+                                                       gpus.lane(lane).split_slot());
         return entry->second;
     };
     auto card_vram_feasible = [&](int lane) { return selection_for(lane).has_value(); };
@@ -665,24 +652,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             continue;
         }
 
-        // ONE TASK PER GPU = broker occupancy (concurrency_slots=1, §F.2.6): a non-tagger
-        // stage is INFEASIBLE on a busy/queued card. code_design deletes the separate
-        // idle-first HARD FILTER — idle-PREFERENCE is now emergent from the value()
-        // spill_self term, and the hard one-task-per-GPU survives as THIS occupancy
-        // conjunct. The tagger ("tag") is the sole overlap exception (dedicated MemPool).
-        // When ALL capable cards are busy, no candidate is found and the job DEFERS
-        // (transient) to wait for a free card.
-        if (sch.op_tag != "tag") {
-            if (ln.busy_status() == Gpu::Busy::Busy) {
-                last_reason = "all capable GPUs busy (one-task-per-GPU; deferring for a free card)";
-                deferred_busy = true;
-                continue;
-            }
-            if (ln.pending_work() > 0) {
-                last_reason = "all capable GPUs have queued work (one-task-per-GPU; deferring)";
-                deferred_busy = true;
-                continue;
-            }
+        // One stage executes per lane; sibling lanes on the same card run
+        // concurrently under their combined physical memory commitments.
+        if (ln.busy_status() == Gpu::Busy::Busy || ln.pending_work() > 0) {
+            last_reason = "eligible execution lanes are occupied";
+            deferred_busy = true;
+            continue;
         }
 
         const auto& selected_plan = *selection_for(static_cast<int>(i));
@@ -703,9 +678,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // penalties are gone — feasibility (the gates above) is the hard fit filter,
         // and idle-first handles load spread, per the new value()-argmax design.
         const double evict  = evict_ms;
-        const std::vector<ContentKey> keep_keys =
-            sch.keep_keys_for ? sch.keep_keys_for(g) : std::vector<ContentKey>{};
-        const double resid  = -warm_bonus(g, keep_keys);
+        const double resid = -stage_transfer_cost_ms(g, selected_plan.shared_weight_bytes);
         const double lp     = load_penalty(ln);
 
         // §7.10.3 value() warmth bias: amplify the residency preference by the
@@ -963,12 +936,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // here is gone with residency_bonus(); it could not see that two
         // checkpoints share a byte-identical CLIP-L, and it needed two
         // spellings because the registry's family/subkind strings disagree.
-        auto warm_bytes_on = [&](int gi) -> std::size_t {
-            auto& card = gpus.lane(gi).card();
-            const auto keys = sch.keep_keys_for ? sch.keep_keys_for(card)
-                                                : std::vector<ContentKey>{};
-            if (!keys.empty()) return card.warm_bytes(keys);
-            return 0;
+        auto warm_bytes_on = [&](int lane) -> std::size_t {
+            const auto& selected = selection_for(lane);
+            return selected ? selected->shared_weight_bytes : 0;
         };
         // Whether the numbers above came from the stage's own declared keep-set
         // (component-exact) or from the label fallback (coarser). Printed so a

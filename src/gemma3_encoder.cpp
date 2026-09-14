@@ -4,6 +4,8 @@
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/nvfp4_native.hpp"
+#include "foxburrow/pinned_staging.hpp"
+#include <ATen/cuda/CUDAContext.h>
 
 #include "foxburrow/gemma3_tokenizer.hpp"
 
@@ -233,10 +235,11 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
     auto put = [&](torch::Tensor dst, const std::string& key) {
         auto e = f.get(key);
         if (!e) { spdlog::warn("[gemma3] missing {}", key); ++missing; return; }
-        auto cpu = f.materialize(key);
+        const auto cpu = f.materialize_ready(key, dtype);
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
-        dst.data().copy_(cpu.to(dtype).pin_memory(), /*non_blocking=*/true);   // pinned H2D
+        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), cpu.data_ptr(), cpu.nbytes(),
+            at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
         ++loaded;
     };
 
@@ -262,10 +265,12 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
             std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
             auto packed = at::empty(sizes, at::TensorOptions().device(device)
                                                .dtype(torch::kUInt8));
-            packed.copy_(f.materialize(wk).pin_memory(), /*non_blocking=*/true);
+            const auto source = f.materialize(wk);
+            PinnedStagingRing::instance().copy_h2d(packed.data_ptr(), source.data_ptr(), source.nbytes(),
+                at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
             l->use_nvfp4(std::move(packed),
                          f.materialize(base + ".weight_scale").to(device),
-                         f.materialize(base + ".weight_scale_2").to(torch::kFloat32).to(device));
+                         f.materialize_ready(base + ".weight_scale_2", torch::kFloat32).to(device));
             l->weight.set_data(at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++loaded; ++nvfp4n;
@@ -278,19 +283,19 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
             const int64_t in_dim  = static_cast<int64_t>(e->shape[1]) * 2;
             auto u8 = f.materialize(wk).to(device, /*non_blocking=*/true);
             auto sc = f.materialize(base + ".weight_scale").to(device, /*non_blocking=*/true);
-            const float g = f.materialize(base + ".weight_scale_2")
-                                .to(torch::kFloat32).item<float>();
+            const float g = f.materialize_ready(base + ".weight_scale_2", torch::kFloat32).item<float>();
             l->weight.set_data(
                 dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true).to(dtype));
             (void)out_dim;
             ++loaded;
         } else if (se && e->dtype == "F8_E4M3") {
             std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
-            const float sc = f.materialize(base + ".weight_scale")
-                                 .to(torch::kFloat32).item<float>();
+            const float sc = f.materialize_ready(base + ".weight_scale", torch::kFloat32).item<float>();
             auto g8 = at::empty(sizes, at::TensorOptions().device(device)
                                            .dtype(c10::kFloat8_e4m3fn));
-            g8.copy_(f.materialize(wk).pin_memory(), /*non_blocking=*/true);
+            const auto source = f.materialize(wk);
+            PinnedStagingRing::instance().copy_h2d(g8.data_ptr(), source.data_ptr(), source.nbytes(),
+                at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
             l->weight_fp8        = std::move(g8);
             l->weight_scale      = torch::full({1}, sc, at::TensorOptions()
                                        .device(device).dtype(torch::kFloat32));
@@ -309,7 +314,7 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
     {
         auto e = f.get("model.embed_tokens.weight");
         if (!e) throw std::runtime_error("gemma3: no model.embed_tokens.weight");
-        embed_tokens_cpu = f.materialize("model.embed_tokens.weight").to(torch::kBFloat16);
+        embed_tokens_cpu = f.materialize_ready("model.embed_tokens.weight", torch::kBFloat16);
         ++loaded;
     }
 

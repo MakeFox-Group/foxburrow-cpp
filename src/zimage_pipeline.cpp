@@ -122,13 +122,7 @@ void load_with_mapper(ModuleT& m, SafetensorsFile& w,
         }
     };
     auto t0 = std::chrono::steady_clock::now();
-    // NAME the occupant, exactly as load_module_from_weights does: the tenant is
-    // the identity a slot's occupancy is about, and an unnamed fill is refused a
-    // slot outright. `who` is the component label ("S3-DiT", "Qwen3", "VAE"),
-    // and the file's stem is the model, so this composes the same
-    // "<model>.<component>" the residency row carries.
-    fb::WeightTenantScope _fb_tenant(
-        component_tenant(w.path().stem().string(), who != nullptr ? who : ""));
+    // The ComponentStore supplies the exact contents and copy-slot tenant.
     allocate_storage_on(*m, device, dtype);
     sync_device();
     auto t1 = std::chrono::steady_clock::now();
@@ -889,26 +883,6 @@ TenancyPins ZImagePipeline::ensure_vram_for_stage(std::size_t activation_bytes,
     }();
 
     return reserve_for_stage(card, "zimage", keep_summary, activation_bytes, comps);
-}
-
-GeneratedImage ZImagePipeline::generate(const GenerateParams& req) {
-    // The monolithic path: run every stage on this pipeline's GPU,
-    // in sequence. The Stage scheduler can call the per-phase
-    // slices below to spread the same work across multiple GPUs.
-    auto text_hidden = stage_text_encode(req);
-    // Where does the NaN enter? Probing between the stages rather than only at
-    // the decode: an all-NaN latent says the sampler is bad, it does not say
-    // whether the conditioning that fed it already was.
-    {
-        auto t = text_hidden.flatten().to(torch::kFloat32);
-        spdlog::info("zimage text_hidden: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
-                     t.mean().item<double>(), t.std().item<double>(),
-                     t.min().item<double>(), t.max().item<double>());
-    }
-    auto x_init      = stage_init_latent(req);
-    auto x_final     = stage_dit_sample(req, text_hidden, x_init);
-    auto img         = stage_vae_decode(req, x_final);
-    return stage_pack_image(req, img);
 }
 
 torch::Tensor ZImagePipeline::stage_text_encode(const GenerateParams& req) {

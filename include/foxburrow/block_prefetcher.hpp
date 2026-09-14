@@ -37,6 +37,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace foxburrow {
@@ -145,7 +146,7 @@ public:
     // prefetcher's event records when its host-submitted work
     // completes; if the loader blocks the host, the whole point of
     // prefetching is gone.
-    void prefetch_via_loader(std::function<void()> loader);
+    void prefetch_via_loader(std::string_view layout_name, std::function<void()> loader);
 
     // Make the current compute stream wait until the OLDEST queued
     // prefetch completes. Pops it from the queue. Call this once per

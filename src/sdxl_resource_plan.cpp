@@ -3,6 +3,7 @@
 #include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/resource_liveness.hpp"
+#include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/gpu.hpp"
@@ -169,12 +170,17 @@ public:
         const auto element = c10::elementSize(dtype_);
         const auto groups = std::int64_t{32};
         if (x.shape[1] % groups) throw std::logic_error("VAE channels not divisible by norm groups");
-        std::size_t scratch = ResourceLiveness::bytes({x.shape[0], groups, 2}, dtype_);
-        if (element < sizeof(float)) scratch = checked_resource_add(scratch,
-            ResourceLiveness::bytes({x.shape[0], groups, 2}, c10::kFloat));
-        if (x.shape[2] * x.shape[3] > 1) scratch = checked_resource_add(scratch,
-            ResourceLiveness::bytes({x.shape[0], x.shape[1], 2}, c10::kFloat));
-        memory.scratch(scratch);
+        std::vector<PlannedValue> scratch;
+        scratch.push_back(memory.tensor({x.shape[0], groups}, dtype_));
+        scratch.push_back(memory.tensor({x.shape[0], groups}, dtype_));
+        if (element < sizeof(float)) {
+            scratch.push_back(memory.tensor({x.shape[0], groups}, c10::kFloat));
+            scratch.push_back(memory.tensor({x.shape[0], groups}, c10::kFloat));
+        }
+        if (x.shape[2] * x.shape[3] > 1) {
+            scratch.push_back(memory.tensor({x.shape[0], x.shape[1]}, c10::kFloat));
+            scratch.push_back(memory.tensor({x.shape[0], x.shape[1]}, c10::kFloat));
+        }
         ++plan_.operator_invocations;
         plan_.compute_operations += static_cast<double>(ResourceLiveness::bytes(x.shape, c10::kByte)) * 8.0;
         return result;
@@ -332,6 +338,41 @@ public:
         if (tiles % batch) trace_group(tiles % batch);
         return accumulator;
     }
+    PlannedValue overlay(const PlannedValue& image, const GenerateParams& request) {
+        if (request.hires_upscale > 1.001f || request.init_image.empty() || request.init_mask.empty())
+            return image;
+        if (!request.prepared_inpaint)
+            throw std::logic_error("VAE overlay plan preceded CPU pixel preparation");
+        const auto& prepared = *request.prepared_inpaint;
+        if (!prepared.active) return image;
+        auto original = memory.tensor(prepared.orig_img.sizes().vec(), c10::kFloat);
+        auto overlay = memory.tensor(prepared.overlay_mask.sizes().vec(), c10::kFloat);
+        auto mask_proc = memory.tensor(prepared.mask_proc.sizes().vec(), c10::kFloat);
+        const auto resize = [&](const PlannedValue& source) {
+            if (source.shape[2] == image.shape[2] && source.shape[3] == image.shape[3]) return source;
+            return memory.tensor({source.shape[0], source.shape[1], image.shape[2], image.shape[3]}, source.dtype);
+        };
+        auto orig_out = memory.cast(resize(original), image.dtype);
+        auto mask_out = memory.cast(pointwise(resize(overlay)), image.dtype);
+        PlannedValue decoded;
+        if (prepared.full_res) {
+            const auto sx = static_cast<double>(image.shape[3]) / request.width;
+            const auto sy = static_cast<double>(image.shape[2]) / request.height;
+            const auto x1 = std::clamp(static_cast<int>(prepared.x1 * sx), 0, static_cast<int>(image.shape[3]) - 1);
+            const auto y1 = std::clamp(static_cast<int>(prepared.y1 * sy), 0, static_cast<int>(image.shape[2]) - 1);
+            const auto x2 = std::clamp(static_cast<int>(prepared.x2 * sx), x1 + 1, static_cast<int>(image.shape[3]));
+            const auto y2 = std::clamp(static_cast<int>(prepared.y2 * sy), y1 + 1, static_cast<int>(image.shape[2]));
+            auto patch = pointwise(memory.tensor({1, 3, y2 - y1, x2 - x1}, image.dtype));
+            decoded = memory.like(orig_out);
+        } else decoded = resize(image);
+        // Broadcast mask arithmetic has one single-channel complement plus
+        // two RGB products, their sum, and the clamped result.
+        const auto blend = [&](const PlannedValue& a, const PlannedValue& b) {
+            (void)b;
+            return pointwise(a);
+        };
+        return pointwise(blend(blend(orig_out, pointwise(mask_out)), blend(decoded, mask_out)));
+    }
 private:
     const Shape& weight(const std::string& key) const {
         const auto found = shapes_.find(key);
@@ -349,7 +390,8 @@ private:
 std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     const PreparedSdxlWeights& prepared, const Gpu& card,
     const std::vector<ContentKey>& components, int width, int height,
-    bool encode, int overlap, int max_tile_batch, int requested_tile) {
+    bool encode, int overlap, int max_tile_batch, int requested_tile,
+    const GenerateParams& request) {
     if (width <= 0 || height <= 0 || width % 8 || height % 8)
         throw std::invalid_argument("VAE resource plan requires positive pixel dimensions divisible by eight");
     max_tile_batch = std::max(1, max_tile_batch);
@@ -373,7 +415,9 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             plan.tile_batch = batch;
             VaeStorageTrace trace(plan, prepared, card);
             if (encode) {
-                auto input = trace.memory.tensor({1, 3, height, width}, prepared.inference_dtype);
+                auto uploaded = trace.memory.tensor({1, 3, height, width}, prepared.inference_dtype);
+                auto input = trace.pointwise(trace.pointwise(trace.memory.like(uploaded)));
+                uploaded = {};
                 const auto image = trace.pointwise(trace.pointwise(input)); // [0,1] to [-1,1]
                 const auto latent = trace.tiled(image, true, tile, overlap, batch);
                 const auto scaled = trace.pointwise(latent);
@@ -384,22 +428,235 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 auto z = trace.pointwise(trace.memory.cast(input, c10::kFloat));
                 auto image = trace.tiled(z, false, tile, overlap, batch);
                 // Returned image validation may normalize a strided output.
-                trace.memory.scratch(checked_resource_add(image.bytes(), sizeof(std::int32_t)));
+                trace.memory.scratch(checked_resource_add(image.bytes(), aligned_device_tensor_bytes(sizeof(std::int32_t))));
                 z = {}; // helper owns the scaled latent until its return
                 auto image01 = trace.pointwise(trace.pointwise(trace.pointwise(image)));
+                image01 = trace.overlay(image01, request);
                 auto rounded = trace.pointwise(trace.pointwise(image01));
                 const auto packed = trace.memory.cast(rounded, c10::kByte);
                 (void)packed;
             }
             // Stage outputs are parked on CPU. The trace includes every GPU
             // output and temporary through its last use, excluding libraries.
-            plan.activation_bytes = trace.memory.peak_bytes();
+            plan.activation_bytes = checked_resource_add(trace.memory.peak_bytes(), aligned_device_tensor_bytes(sizeof(float)));
             plan.complete = true;
             alternatives.push_back(std::move(plan));
             if (batch == 1) break;
         }
     }
     return alternatives;
+}
+
+namespace {
+class ClipStorageTrace {
+public:
+    ClipStorageTrace(StageResourcePlan& plan, const PreparedSdxlWeights& prepared, const Gpu& card)
+        : plan(plan), dtype(prepared.inference_dtype), card(card),
+          left(*prepared.checkpoint->clip_l), right(*prepared.checkpoint->clip_g) {
+        register_clip(false);
+        register_clip(true);
+    }
+    ResourceLiveness memory;
+    PlannedValue pointwise(const PlannedValue& input) {
+        ++plan.operator_invocations;
+        plan.compute_operations += ResourceLiveness::bytes(input.shape, c10::kByte);
+        return memory.like(input);
+    }
+    PlannedValue norm(const PlannedValue& input) {
+        auto result = memory.like(input);
+        const auto rows = input.shape[0] * input.shape[1];
+        // Native CUDA layer_norm allocates mean/rstd in accumulation dtype.
+        const auto mean = memory.tensor({rows}, c10::kFloat);
+        const auto rstd = memory.tensor({rows}, c10::kFloat);
+        ++plan.operator_invocations;
+        plan.compute_operations += ResourceLiveness::bytes(input.shape, c10::kByte) * 8.0;
+        return result;
+    }
+    PlannedValue linear(const PlannedValue& input, const Weights& weights, const std::string& name,
+                         bool fused = false) {
+        const auto& shape = weight(weights, name + (fused ? "_weight" : ".weight"));
+        if (shape.size() != 2 || shape[1] != input.shape.back())
+            throw std::logic_error("CLIP linear representation mismatch: " + name);
+        auto out_shape = input.shape;
+        out_shape.back() = shape[0];
+        ++plan.operator_invocations;
+        plan.compute_operations += ResourceLiveness::bytes(out_shape, c10::kByte) * shape[1] * 2.0;
+        return memory.tensor(std::move(out_shape), dtype);
+    }
+    PlannedValue attention(const PlannedValue& input, const Weights& weights,
+                           const std::string& name, bool g) {
+        const auto hidden = input.shape.back();
+        const auto heads = hidden / 64;
+        PlannedValue fused, q, k, v;
+        if (g) {
+            fused = linear(input, weights, name + ".in_proj", true);
+            q = memory.like(input); k = memory.like(input); v = memory.like(input);
+        } else {
+            q = linear(input, weights, name + ".q_proj");
+            k = linear(input, weights, name + ".k_proj");
+            v = linear(input, weights, name + ".v_proj");
+        }
+        AttentionGeometry geometry;
+        geometry.batch = 1; geometry.heads = geometry.kv_heads = heads;
+        geometry.query_tokens = geometry.key_tokens = input.shape[1];
+        geometry.query_width = geometry.value_width = 64;
+        geometry.dtype = dtype; geometry.causal = true;
+        geometry.normalize_inputs = false;
+        const auto selected = prepare_attention(card.cuda_index(), geometry);
+        plan.attention_plans.push_back(selected);
+        plan.library_workspace_bytes = std::max(plan.library_workspace_bytes, selected->workspace_bytes());
+        ++plan.operator_invocations;
+        plan.compute_operations += 4.0 * heads * input.shape[1] * input.shape[1] * 64;
+        auto output = memory.like(input);
+        output = memory.like(output); // transpose then contiguous
+        return linear(output, weights, name + ".out_proj");
+    }
+    PlannedValue mlp(const PlannedValue& input, const Weights& weights, const std::string& name, bool g) {
+        auto h = linear(input, weights, name + (g ? ".c_fc" : ".fc1"));
+        if (g) h = pointwise(h);
+        else h = pointwise(pointwise(pointwise(h))); // h * sigmoid(1.702*h)
+        return linear(h, weights, name + (g ? ".c_proj" : ".fc2"));
+    }
+    PlannedValue layer(const PlannedValue& input, const Weights& weights, const std::string& name, bool g) {
+        auto h = pointwise(attention(norm(input), weights, name + (g ? ".attn" : ".self_attn"), g));
+        h = pointwise(mlp(norm(h), weights, name + ".mlp", g));
+        return h;
+    }
+    std::pair<PlannedValue, PlannedValue> encode(bool g, std::int64_t tokens) {
+        const auto& weights = g ? right : left;
+        const auto& embedding = weight(weights, g ? "token_embedding.weight" : "embeddings.token_embedding.weight");
+        const auto hidden = embedding[1];
+        const auto ids = memory.tensor({1, tokens}, c10::kLong);
+        PlannedValue positions;
+        if (!g) positions = memory.tensor({tokens}, c10::kLong);
+        auto x = memory.tensor({1, tokens, hidden}, dtype);
+        if (g) x = pointwise(x);
+        else {
+            const auto pos_embed = memory.like(x);
+            x = pointwise(x);
+        }
+        auto h = x;
+        PlannedValue sequence;
+        const auto layers = g ? right_layers : left_layers - 1;
+        for (int layer_index = 0; layer_index < layers; ++layer_index) {
+            const auto name = (g ? "transformer.resblocks." : "encoder.layers.") + std::to_string(layer_index);
+            h = layer(h, weights, name, g);
+            if (g && layer_index + 1 == right_layers - 1) sequence = h;
+        }
+        if (!g) return {h, {}};
+        const auto last = norm(h);
+        // One 77-token argmax row uses a single native block, no global
+        // reduction staging; both index tensors and selected EOS row remain.
+        const auto eos = memory.tensor({1}, c10::kLong);
+        const auto batch = memory.tensor({1}, c10::kLong);
+        const auto selected = memory.tensor({1, hidden}, dtype);
+        const auto pooled = memory.like(selected);
+        ++plan.operator_invocations;
+        plan.compute_operations += hidden * hidden * 2.0;
+        return {sequence, pooled};
+    }
+    PlannedValue emphasis(const PlannedValue& input) {
+        const auto weights = memory.tensor({input.shape[1]}, c10::kFloat);
+        const auto fp32 = memory.cast(input, c10::kFloat);
+        const auto workspace = fp32_reduction_workspace(card.cuda_index(), input.shape, -1);
+        plan.library_workspace_bytes = std::max(plan.library_workspace_bytes, workspace);
+        memory.scratch(aligned_device_tensor_bytes(sizeof(float)));
+        auto weighted = pointwise(fp32);
+        memory.scratch(aligned_device_tensor_bytes(sizeof(float)));
+        weighted = pointwise(weighted);
+        if (dtype == c10::kHalf) {
+            const auto mask = memory.tensor(input.shape, c10::kBool);
+            weighted = pointwise(pointwise(weighted));
+        }
+        return memory.cast(weighted, input.dtype);
+    }
+    void prompt(const PreparedSdxlPrompt& prepared) {
+        std::vector<PlannedValue> left_pieces, right_pieces;
+        PlannedValue pooled;
+        std::int64_t tokens = 0;
+        for (std::size_t i = 0; i < prepared.clip_l.size(); ++i) {
+            const auto count = static_cast<std::int64_t>(prepared.clip_l[i].tokens.size());
+            if (count != 77 || prepared.clip_g[i].tokens.size() != static_cast<std::size_t>(count))
+                throw std::logic_error("CLIP prepared chunk differs from positional embedding geometry");
+            auto l = encode(false, count).first;
+            auto [g, p] = encode(true, count);
+            l = emphasis(l); g = emphasis(g);
+            left_pieces.push_back(l); right_pieces.push_back(g);
+            if (!i) pooled = p;
+            tokens += count;
+        }
+        const auto left_cat = memory.tensor({1, tokens, 768}, dtype);
+        const auto right_cat = memory.tensor({1, tokens, 1280}, dtype);
+        const auto sequence = memory.tensor({1, tokens, 2048}, dtype);
+        memory.scratch(aligned_device_tensor_bytes(sizeof(std::int32_t)));
+    }
+private:
+    Shape weight(const Weights& weights, const std::string& name) const {
+        const auto* tensor = weights.get(name);
+        if (!tensor || !tensor->defined()) throw std::logic_error("CLIP prepared tensor missing: " + name);
+        return tensor->sizes().vec();
+    }
+    void add(const Weights& weights, const std::string& name) {
+        const auto shape = weight(weights, name);
+        const auto bytes = ResourceLiveness::bytes(shape, dtype);
+        plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
+            aligned_device_tensor_bytes(bytes));
+        plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, bytes);
+    }
+    void affine(const Weights& weights, const std::string& name) {
+        add(weights, name + ".weight"); add(weights, name + ".bias");
+    }
+    void register_clip(bool g) {
+        const auto& weights = g ? right : left;
+        if (g) {
+            add(weights, "token_embedding.weight"); add(weights, "positional_embedding");
+            add(weights, "text_projection"); affine(weights, "ln_final");
+        } else {
+            add(weights, "embeddings.token_embedding.weight");
+            add(weights, "embeddings.position_embedding.weight");
+            affine(weights, "final_layer_norm");
+        }
+        int count = 0;
+        for (;; ++count) {
+            const auto name = (g ? "transformer.resblocks." : "encoder.layers.") + std::to_string(count);
+            const auto probe = name + (g ? ".attn.in_proj_weight" : ".self_attn.q_proj.weight");
+            if (!weights.get(probe)) break;
+            if (g) {
+                add(weights, probe); add(weights, name + ".attn.in_proj_bias");
+                affine(weights, name + ".attn.out_proj");
+                affine(weights, name + ".ln_1"); affine(weights, name + ".ln_2");
+                affine(weights, name + ".mlp.c_fc"); affine(weights, name + ".mlp.c_proj");
+            } else {
+                for (const auto* projection : {"q_proj", "k_proj", "v_proj", "out_proj"})
+                    affine(weights, name + ".self_attn." + projection);
+                affine(weights, name + ".layer_norm1"); affine(weights, name + ".layer_norm2");
+                affine(weights, name + ".mlp.fc1"); affine(weights, name + ".mlp.fc2");
+            }
+        }
+        if (count != (g ? 32 : 12)) throw std::logic_error("CLIP prepared layer count differs from executable architecture");
+        if (g) right_layers = count; else left_layers = count;
+    }
+    StageResourcePlan& plan;
+    c10::ScalarType dtype;
+    const Gpu& card;
+    const Weights& left;
+    const Weights& right;
+    int left_layers = 0, right_layers = 0;
+};
+}
+
+std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeights& prepared,
+    const PreparedSdxlPrompts& prompts, const Gpu& card, const std::vector<ContentKey>& components) {
+    if (!prepared.checkpoint || !prepared.checkpoint->clip_l || !prepared.checkpoint->clip_g)
+        throw std::logic_error("CLIP resource plan preceded host weights");
+    StageResourcePlan plan;
+    plan.representation = "sdxl-clip-" + std::to_string(static_cast<int>(prepared.inference_dtype));
+    plan.retained_components = components;
+    ClipStorageTrace trace(plan, prepared, card);
+    for (const auto& [text, prompt] : prompts.by_text) { (void)text; trace.prompt(prompt); }
+    plan.activation_bytes = trace.memory.peak_bytes();
+    plan.complete = prepared.baked || prepared.stack.empty();
+    return {std::move(plan)};
 }
 
 }  // namespace foxburrow

@@ -1,6 +1,7 @@
 #include "foxburrow/prepared_sdxl_model.hpp"
 
 #include "foxburrow/job.hpp"
+#include "foxburrow/component_id.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/sdxl_components.hpp"
 #include "foxburrow/vae_cache.hpp"
@@ -32,12 +33,20 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::snapshot() const {
     return weights_.lock();
 }
 
-void PreparedSdxlModel::prepare_image_inputs(Job& owner, const GenerateParams& req) {
+void PreparedSdxlModel::prepare_image_inputs(Job& owner, const GenerateParams& req, const ClipBPE& tokenizer) {
     if (owner.attempt_id() != attempt_) throw std::logic_error("image preparation attempt changed");
     const auto prepared = prepare_sdxl_inpaint_host(req);
+    const auto prompts = prepare_sdxl_prompts_host(req, tokenizer);
+    owner.add_hold(std::const_pointer_cast<PreparedSdxlPrompts>(prompts));
     owner.add_hold(std::const_pointer_cast<PreparedInpaint>(prepared));
     std::lock_guard lock(mu_);
     image_inputs_ = prepared;
+    prompt_inputs_ = prompts;
+}
+
+std::shared_ptr<const PreparedSdxlPrompts> PreparedSdxlModel::prompt_inputs() const {
+    std::lock_guard lock(mu_);
+    return prompt_inputs_.lock();
 }
 
 std::shared_ptr<const PreparedInpaint> PreparedSdxlModel::image_inputs() const {
@@ -87,8 +96,8 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     if (next->gpu_bake || next->baked || next->stack.empty()) {
         payloads.unet = unet_content_key(next->checkpoint->unet_payload,
             next->gpu_bake ? next->stack_sig : std::string{}, next->inference_dtype, next->label).hash;
-        payloads.clip_l = next->checkpoint->clip_l_payload;
-        payloads.clip_g = next->checkpoint->clip_g_payload;
+        payloads.clip_l = component_representation_hash(next->checkpoint->clip_l_payload, next->inference_dtype, "clip_l");
+        payloads.clip_g = component_representation_hash(next->checkpoint->clip_g_payload, next->inference_dtype, "clip_g");
         if (next->embedded_vae)
             payloads.vae = vae_residency_payload(next->checkpoint->vae_payload,
                                                "embedded", next->vae_dtype);

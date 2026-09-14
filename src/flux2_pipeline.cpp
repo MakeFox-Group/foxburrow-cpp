@@ -548,111 +548,7 @@ struct Flux2Pipeline::Impl {
     }
 
     // ---- End-to-end generate ----
-    GeneratedImage generate(const GenerateParams& req) {
-        c10::cuda::CUDAGuard g(device);
-        torch::NoGradGuard ng;
-        check_stride_aligned(req.width, req.height);   // FINDING D
-        // Resolve the seed once. -1 means "pick a random seed" (A1111
-        // convention). Any other value — including negative ints from the
-        // bot's signed-int32 GetRandomInt32 — is a valid seed and must
-        // pass through unchanged.
-        int64_t effective_seed = req.seed;
-        if (effective_seed == -1) {
-            std::random_device rd;
-            effective_seed = (static_cast<int64_t>(rd()) << 32) | rd();
-            if (effective_seed < 0) effective_seed = -effective_seed;
-        }
-        // audit: do NOT seed the process-global torch RNG — noise is drawn from the per-device
-        // make_job_generator(effective_seed) below; the global manual_seed/cuda::manual_seed was a
-        // cross-job data race (two concurrent generates clobbering shared state) and nothing reads it.
 
-        // ---- Tokenize + Qwen3-8B encode ----
-        auto chat = tokenizer.apply_chat_template(req.positive_prompt,
-                                                  /*enable_thinking=*/false);
-        auto ids = tokenizer.encode(chat);
-        if (static_cast<int>(ids.size()) > kMaxLength) ids.resize(kMaxLength);
-        while (static_cast<int>(ids.size()) < kMaxLength) ids.push_back(kPadId);
-        auto input_ids = torch::tensor(ids,
-            torch::TensorOptions().dtype(torch::kInt64))
-            .reshape({1, kMaxLength}).to(device);
-
-        load_qwen();
-        // Exclusive for the streamed encode — this is the MONOLITHIC generate()
-        // path, which is just as exposed as the stage path below it and is easy
-        // to miss because the two encode the same thing in different places.
-        // Guard, not bare mutex: the mutex orders the host enqueue only, and
-        // lanes run on distinct CUDA streams (see shared_module_guard.hpp).
-        SharedModuleGuard qwen_lk(qwen_mu, device,
-                                  SharedModuleGuard::Mode::Exclusive);
-        auto ctx = qwen->encode_concat_layers(input_ids,
-            {kQwenLayer1, kQwenLayer2, kQwenLayer3});
-
-        // Build sampling inputs. Variation-seed-aware noise — A1111
-        // subseed semantics carry over even though Flux2 is rectified-flow
-        // (not diffusion). The slerp interpolates between two random
-        // initial-noise tensors as for SDXL/Z-Image.
-        const int Hlat = req.height / kVaeStride;
-        const int Wlat = req.width  / kVaeStride;
-        const int L_img = Hlat * Wlat;
-        auto gen = foxburrow::make_job_generator(device, static_cast<uint64_t>(effective_seed));
-        auto noise = foxburrow::build_init_noise_for(gen,
-            req.subseed, req.subseed_strength,
-            {1, L_img, kInChannels}, device).to(inference_dtype);
-        auto img_ids = make_img_ids(/*B=*/1, Hlat, Wlat, device);
-        auto txt_ids = make_txt_ids(/*B=*/1, kMaxLength, device);
-
-        // Use req.steps if set, else 4 (klein is step-distilled).
-        const int steps = std::max(1, req.steps > 0 ? req.steps : 4);
-        auto schedule = get_schedule(steps, L_img);
-
-        // ---- DiT sample ----
-        load_dit();
-        // EXCLUSIVE for the whole sampling loop, as stage_dit_sample() takes it:
-        // the streamed forward mutates the shared per-card copy and drives the
-        // member BlockPrefetcher, so two lanes on a card must serialise here too.
-        SharedModuleGuard dit_stream_lk(dit_mu, device, SharedModuleGuard::Mode::Exclusive);
-        auto img_lat = noise;
-        auto guidance = torch::Tensor{};   // klein 9b: use_guidance_embed=false
-        // FINDING E: txt projection + RoPE embeds depend only on ctx/img_ids/
-        // txt_ids — constant across the loop. Hoist them out (byte-identical).
-        auto pre = dit_precompute_streamed(img_ids, ctx, txt_ids);
-        for (int step = 0; step < steps; ++step) {
-            const double t_curr = schedule[step];
-            const double t_prev = schedule[step + 1];
-            // Build the timestep in fp32: it feeds the sinusoidal timestep
-            // embedding (×1000 FLUX scale), which must run at full precision.
-            // Materializing it in bf16 here would pre-quantize the schedule
-            // value before the embedding ever sees it.
-            auto t_vec = torch::full({1}, t_curr,
-                torch::TensorOptions().dtype(torch::kFloat32).device(device));
-            auto pred = dit_forward_streamed_step(img_lat, t_vec, guidance, pre);
-            img_lat = img_lat + (t_prev - t_curr) * pred;
-        }
-
-        // ---- VAE decode ----
-        load_vae();
-        auto z = img_lat.transpose(1, 2).contiguous()
-                 .reshape({1, kInChannels, Hlat, Wlat})
-                 .to(torch::kFloat32);
-        SharedModuleGuard vae_lk(vae_mu, device, SharedModuleGuard::Mode::Shared);
-        record_module_stream(*vae, device);
-        auto img_out = vae->decode(z);
-
-        // ---- Convert to GeneratedImage ----
-        img_out = (img_out.clamp(-1.0, 1.0) + 1.0) * 127.5;
-        // .round() before the cast — to(kByte) truncates (~0.5/255 downward bias).
-    img_out = img_out.round().clamp(0.0, 255.0).to(torch::kByte).cpu();
-        img_out = img_out.squeeze(0).permute({1, 2, 0}).contiguous();
-        const int H = img_out.size(0);
-        const int W = img_out.size(1);
-        GeneratedImage out;
-        out.width  = W;
-        out.height = H;
-        const size_t nbytes = static_cast<size_t>(H) * W * 3;
-        out.rgb.resize(nbytes);
-        std::memcpy(out.rgb.data(), img_out.data_ptr<uint8_t>(), nbytes);
-        return out;
-    }
 };
 
 // ---------------------------------------------------------------------------
@@ -695,10 +591,6 @@ void Flux2Pipeline::invalidate_loaded() {
     impl_->unload_qwen_inner();
     impl_->unload_dit_inner();
     impl_->unload_vae_inner();
-}
-
-GeneratedImage Flux2Pipeline::generate(const GenerateParams& req) {
-    return impl_->generate(req);
 }
 
 // ---- Stage entry points (mirror Z-Image's stage_* layout) ----

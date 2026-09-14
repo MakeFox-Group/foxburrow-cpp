@@ -42,7 +42,6 @@ public:
     ModelFamily family() const override { return ModelFamily::ZImage; }
     void set_bundle(Bundle bundle) override;
     void invalidate_loaded() override;
-    GeneratedImage generate(const GenerateParams& req) override;
 
     // Per-card BlockPrefetcher depth, passed to S3DiT's streaming source
     // when load_dit() runs. 0 = auto-tune from VRAM headroom. Set by the

@@ -164,9 +164,11 @@ public:
     // only while the family's guard SERIALISES the forward, so a component whose
     // forward runs concurrently across lanes has to pay for a copy per lane.
     [[nodiscard]] bool needs_private_copy() const noexcept override {
-        return private_copy_;
+        return private_copy_.load(std::memory_order_acquire);
     }
-    void set_private_copy(bool v) noexcept { private_copy_ = v; }
+    void set_private_copy(bool v) noexcept {
+        if (v) private_copy_.store(true, std::memory_order_release);
+    }
 
     // host_bytes() DELIBERATELY NOT OVERRIDDEN — it falls through to
     // Model<HolderT>'s default, which reports master_->bytes().
@@ -275,7 +277,10 @@ protected:
         // and Transient when restored is worse than one that is consistently
         // wrong, because only one of the two reproduces.
         fb::LifetimeScope     _fb_weights(fb::Lifetime::Weights);
-        fb::WeightTenantScope _fb_tenant(component_tenant(label_, subkind_));
+        const int copy_lane = this->materialising_copy_lane();
+        const std::string tenant = component_tenant(label_, subkind_) + ":payload=" + this->key().hash.digest.hex() +
+            (copy_lane < 0 ? std::string{} : ":lane=" + std::to_string(copy_lane));
+        fb::WeightTenantScope _fb_tenant(tenant);
 
         if (host_fn_) {
             const bool had = static_cast<bool>(this->master());
@@ -551,6 +556,8 @@ protected:
             re.subkind        = subkind_;
             re.label          = label_;
             re.payload        = this->key().hash;
+            re.tenant         = tenant;
+            re.copy_lane      = copy_lane;
             re.bytes          = measured;
             re.evict_priority = evict_priority_;
             // DECLINE on the INNER module's refcount, exactly as
@@ -562,9 +569,9 @@ protected:
             // that, and a raw capture would leave this lambda calling into freed
             // memory on the next eviction. See ModelBase's enable_shared_from_this.
             std::weak_ptr<ModelBase> wself = this->weak_from_this();
-            re.unload = [wself, idx = g.cuda_index()]() -> bool {
+            re.unload = [wself, idx = g.cuda_index(), copy_lane]() -> bool {
                 const auto self = wself.lock();
-                return !self || self->drop_copy_idx(idx);
+                return !self || self->drop_copy_slot_idx(idx, copy_lane);
             };
             copy.set_token(g.register_model(std::move(re)));
         }
@@ -649,7 +656,7 @@ private:
     std::size_t                  stream_total_bytes_ = 0;
     // See needs_private_copy(): set when the family forwards this component
     // concurrently across lanes rather than under an exclusive guard.
-    bool                         private_copy_ = false;
+    std::atomic<bool>            private_copy_{false};
     HostFn                       host_fn_;
 };
 

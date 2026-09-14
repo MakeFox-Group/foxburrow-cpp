@@ -6,6 +6,7 @@
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/pcie_topology.hpp"
 #include "foxburrow/stage.hpp"
+#include "foxburrow/size_class.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -36,6 +37,19 @@ std::vector<StageResourcePlan> Stage::resource_plans(
     return {std::move(plan)};
 }
 
+std::vector<StageResourcePlan> Stage::cached_resource_plans(const std::string& key,
+    const std::function<std::vector<StageResourcePlan>()>& builder) const {
+    std::lock_guard lock(resource_cache_mu_);
+    if (const auto found = resource_cache_.find(key); found != resource_cache_.end())
+        return found->second;
+    auto plans = builder();
+    for (const auto& plan : plans)
+        if (!plan.prepared_models.empty())
+            throw std::logic_error("resource metadata cache cannot retain prepared host weights");
+    resource_cache_.emplace(key, plans);
+    return plans;
+}
+
 std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     const Gpu& card, const std::vector<torch::Tensor>& inputs) const {
     auto plans = resource_plans(card, inputs);
@@ -51,7 +65,7 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
         } else if (input_device(card, index) == card.device()) {
             // Distinct bus inputs may be separate views of one source. Each
             // migration produces its own contiguous destination tensor.
-            copy_bytes = checked_resource_add(copy_bytes, input.nbytes());
+            copy_bytes = checked_resource_add(copy_bytes, aligned_device_tensor_bytes(input.nbytes()));
         }
     }
     for (auto& plan : plans) {
@@ -171,14 +185,13 @@ double stage_eviction_cost_ms(const Gpu& card, std::size_t bytes,
 
 std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     const std::vector<StageResourcePlan>& alternatives,
-    std::size_t exact_resident_weight_bytes,
+    int copy_lane,
     const std::unordered_set<std::uint64_t>& protected_tokens) {
     auto* arena = fb::FbCudaAllocator::instance().arena(card.cuda_index());
     if (!arena) return std::nullopt;
     StagePlanSelection best;
     best.total_cost_ms = std::numeric_limits<double>::infinity();
     bool found = false;
-    (void)exact_resident_weight_bytes;
     const auto residency = card.residency_snapshot();
     for (std::size_t index = 0; index < alternatives.size(); ++index) {
         const auto& plan = alternatives[index];
@@ -189,6 +202,7 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
             if (!key.valid()) continue;
             for (const auto& row : residency) {
                 if (!row.payload.valid() || row.payload != key.hash) continue;
+                if (row.copy_lane >= 0 && row.copy_lane != copy_lane) continue;
                 const auto refs = residency_of(card.cuda_index()).allocation_refs(row.token, row.payload);
                 if (refs.empty()) continue;
                 allocations.insert(allocations.end(), refs.begin(), refs.end());

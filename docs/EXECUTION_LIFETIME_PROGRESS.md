@@ -104,8 +104,8 @@ uses the committed tile choice; its separate byte polling, make-room call,
 constant-factor sizing and internal tile reselection are removed from this path.
 The planner retains only the latest immutable geometry per device, while active
 stages retain their selected plans. Cached metadata does not retain host source
-owners. Device context generation/invalidation still needs integration if a
-context may be recreated inside the process.
+owners. An abandoned device cannot be restarted inside this process; the daemon must
+restart, so native plan metadata never crosses a recreated device context.
 
 The flat-output heuristic and whole-image standard-deviation reductions are
 removed: a flat image does not establish corruption. Non-finite validation uses
@@ -124,3 +124,46 @@ cancelled stages do not publish observations.
 All changes remain unbuilt and untested. Tagging and background-removal source
 preparation/operator declarations remain under implementation; this checkpoint
 does not establish auxiliary production readiness.
+
+
+## Tagger and background removal
+
+Tagging now prepares decoded/normalized model inputs on CPU, retains one shared
+host source through actual upload completion and declares GPU operators before
+placement. PILOT2, JTP-3 and Hydra 3.5 declarations follow their actual module
+geometry: convolution, masked attention, projections, normalization, positional
+interpolation and head storage. The old private CUDA memory pool and device-wide
+tagging mutex are removed. GPU model lookup consumes the prepared source owner.
+Host source admission is receiving a final source-view conversion audit.
+
+Background removal now has CPU source/image preparation, independently placed
+GPU forward and CPU resizing/PNG finalization. Original image dimensions no
+longer create an undeclared full-size GPU alpha canvas. The all-zero-alpha
+heuristic is removed because legitimate transparent output is valid; non-finite
+raw logits are rejected using the shared one-int32 validation kernel. Its Swin
+blocks receive H/W as invocation arguments, removing shared mutable geometry
+that raced concurrent full/half backbone passes. Inference batch normalization
+uses the native inference operator without an opaque cuDNN algorithm selection.
+
+The BiRefNet declaration mirrors both Swin passes, window padding/rolls/masks,
+manual window attention, deformable sampling/stacking, ASPP branches, decoder
+injections and overlapping outputs. It queries every executed convolution's
+native workspace from exact source shapes. Immutable declaration metadata is
+cached per physical device/source/selected library settings; cached metadata
+does not hold source memory. These declarations still need compiler and real
+workload verification before their completeness flag establishes evidence.
+
+## Private device copies
+
+Component device-copy identity now includes the exact payload and, for private
+copies, its physical-card split slot. Materialization receives that invocation
+identity through a restoring thread-local scope. Residency exposes copy_lane
+(-1 shared); a private copy's unload removes only that slot. This fixes the old
+same-tenant registration that replaced a sibling copy's row and combined its
+allocation census. The final copy is destroyed after releasing the copy-map
+mutex. Admission must select a compatible physical lane before granting private
+copy sharing credit; that scheduler integration is separate ongoing work.
+
+No accumulated changes have been built or exercised yet. Remaining work includes
+LTX exact stage declarations and mode migration, shared-event retirement audit,
+opaque encoder workspace accounting and the coordinated real-workload gate.

@@ -16,12 +16,11 @@ inline torch::Tensor upload_weight_tensor(const torch::Tensor& source, torch::De
 
 inline void copy_weight_tensor(torch::Tensor destination, const torch::Tensor& source,
                                bool non_blocking = false) {
-    // Convert before the boundary so attempted bytes also remain accurate when
-    // a caller supplies CPU weights at a different dtype than the destination.
-    const auto ready = source.device().is_cpu() ? source.to(destination.scalar_type()) : source;
-    H2DTransferScope transfer(ready.nbytes(),
+    if (source.device().is_cpu() && source.scalar_type() != destination.scalar_type())
+        throw std::logic_error("weight upload requires a CPU-prepared destination dtype");
+    H2DTransferScope transfer(source.nbytes(),
         source.device().is_cpu() && destination.device().is_cuda());
-    destination.copy_(ready, non_blocking);
+    destination.copy_(source, non_blocking);
 }
 
 }  // namespace foxburrow

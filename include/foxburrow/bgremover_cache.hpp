@@ -15,6 +15,11 @@
 
 namespace foxburrow {
 
+class ModelBase;
+struct StageResourcePlan;
+class Gpu;
+StageResourcePlan bgremover_resource_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card);
+
 // Process-wide cache of loaded background-remover models. Currently the only
 // supported architecture is BiRefNet (RMBG-2.0). Models are discovered by
 // directory layout:
@@ -32,12 +37,11 @@ public:
     // Names of all discoverable bgremover models.
     std::vector<std::string> available_names() const;
 
-    // Get (loading on first use) the model for `name` on `device`.
-    // Throws std::runtime_error if not found.
-    // Returns the OWNING handle (the DeviceCopy's module pointer): the caller
-    // holds it across its forward so the ledger's unload hook sees a holder
-    // and DECLINES. Copying the struct out of a temporary DeviceCopy left the
-    // weights evictable for the whole bgremove forward.
+    // CPU preparation resolves and admits the immutable source and transforms.
+    std::shared_ptr<ModelBase> prepare(const std::string& name,
+                                      c10::ScalarType dtype = c10::kHalf);
+
+    // GPU access consumes this stage's prepared owner and returns an owning copy.
     std::shared_ptr<LoadedBiRefNet> get(const std::string& name, torch::Device device,
                                         c10::ScalarType dtype = c10::kHalf);
 

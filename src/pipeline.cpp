@@ -1,6 +1,9 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/residency.hpp"
 #include "foxburrow/pipeline.hpp"
+#include "foxburrow/prepared_sdxl_model.hpp"
+#include "foxburrow/fp8_native.hpp"
+#include "foxburrow/reduction_plan.hpp"
 
 #include <limits>
 
@@ -159,6 +162,35 @@ InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
 
 std::shared_ptr<const PreparedInpaint> prepare_sdxl_inpaint_host(const GenerateParams& req) {
     return std::make_shared<PreparedInpaint>(prepare_inpaint(req, torch::kCPU));
+}
+
+std::shared_ptr<const PreparedSdxlPrompts> prepare_sdxl_prompts_host(
+    const GenerateParams& req, const ClipBPE& tokenizer) {
+    auto prepared = std::make_shared<PreparedSdxlPrompts>();
+    const auto add = [&](const std::string& text) {
+        if (prepared->by_text.count(text)) return;
+        const auto fragments = parse_attention(text);
+        auto& entry = prepared->by_text[text];
+        entry.clip_l = build_chunks(fragments, tokenizer, PadTokenPolicy::EOS);
+        entry.clip_g = build_chunks(fragments, tokenizer, PadTokenPolicy::Zero);
+        if (entry.clip_l.size() != entry.clip_g.size() || entry.clip_l.empty())
+            throw std::logic_error("CLIP preparation chunk layout mismatch");
+    };
+    add(""); add(req.positive_prompt); add(req.negative_prompt);
+    const auto base_steps = std::max(1, req.steps);
+    const auto hires_steps = req.hires_steps > 0 ? req.hires_steps : req.steps;
+    const auto scheduled = [&](const std::string& text) {
+        for (const auto& part : parse_prompt_schedule(text, base_steps)) add(part.text);
+        for (const auto& part : parse_prompt_schedule(text, hires_steps, base_steps, 1.0)) add(part.text);
+    };
+    scheduled(req.negative_prompt);
+    for (const auto& part : parse_composable(req.positive_prompt)) scheduled(part.text);
+    if (detect_regional_keywords(req.positive_prompt) && req.regional_mode != "off") {
+        const auto regions = parse_regional_prompt(req.positive_prompt, req.negative_prompt);
+        add(regions.base_prompt);
+        for (const auto& region : regions.regions) { add(region.prompt); add(region.negative); }
+    }
+    return prepared;
 }
 
 // Advisory wire/display value only; exact ownership uses resolved_stack_sig.
@@ -333,9 +365,9 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
         .to(z.device());                        // NO .to(z.dtype()) — that was the bug.
 
     const auto  zf        = z.to(torch::kFloat32);
-    const float orig_mean = zf.mean().item<float>();
+    const float orig_mean = reduce_fp32(zf.contiguous(), -1, Fp32Reduction::Mean).item<float>();
     auto        zw        = zf * w.unsqueeze(0).unsqueeze(-1);   // fp32 throughout
-    const float new_mean  = zw.mean().item<float>();
+    const float new_mean  = reduce_fp32(zw.contiguous(), -1, Fp32Reduction::Mean).item<float>();
 
     // The mean can still land near zero (SDXL penultimate outputs are roughly
     // zero-centered), which is what the 1e-4 skip is for. Make every rejection
@@ -378,17 +410,12 @@ struct EncodedSide {
     int num_chunks;
 };
 
-EncodedSide encode_prompt(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
-                          const ClipBPE& bpe, const std::string& prompt,
-                          torch::Device device)
-{
-    auto frags = parse_attention(prompt);
-    auto chunks_l = build_chunks(frags, bpe, PadTokenPolicy::EOS);
-    auto chunks_g = build_chunks(frags, bpe, PadTokenPolicy::Zero);
-    if (chunks_l.size() != chunks_g.size()) {
-        // Should be identical for same input — both produced from the same fragments.
-        throw std::logic_error("Chunk count mismatch between CLIP-L and CLIP-G chunking");
-    }
+EncodedSide encode_prepared_prompt(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
+                          const PreparedSdxlPrompt& prepared, torch::Device device) {
+    const auto& chunks_l = prepared.clip_l;
+    const auto& chunks_g = prepared.clip_g;
+    if (chunks_l.empty() || chunks_l.size() != chunks_g.size())
+        throw std::logic_error("prepared CLIP chunk counts differ");
     const int N = static_cast<int>(chunks_l.size());
 
     std::vector<torch::Tensor> l_pieces;
@@ -409,6 +436,14 @@ EncodedSide encode_prompt(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
     auto seq_g = torch::cat(g_pieces, /*dim=*/1);   // [1, 77N, 1280]
     auto seq   = torch::cat({seq_l, seq_g}, /*dim=*/-1);  // [1, 77N, 2048]
     return {seq, first_pooled, N};
+}
+
+EncodedSide encode_prompt(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
+    const ClipBPE& bpe, const std::string& prompt, torch::Device device) {
+    const auto fragments = parse_attention(prompt);
+    PreparedSdxlPrompt prepared{build_chunks(fragments, bpe, PadTokenPolicy::EOS),
+        build_chunks(fragments, bpe, PadTokenPolicy::Zero)};
+    return encode_prepared_prompt(clip_l, clip_g, prepared, device);
 }
 
 // Pad an EncodedSide up to `target` chunks by appending empty-prompt
@@ -563,15 +598,7 @@ struct SdxlHiresLatentResume {
 // CLIPs on its own GPU. sdxl_generate_impl skips its own encode block
 // and hydrates the device-side tensors from these CPU tensors via
 // .to(device, dtype). Regional + CLIP-LoRA jobs force pre=nullptr.
-struct SdxlPreEncodedIn {
-    torch::Tensor pos_sequence;   // CPU
-    torch::Tensor pos_pooled;
-    int           pos_chunks = 0;
-    torch::Tensor neg_sequence;   // CPU
-    torch::Tensor neg_pooled;
-    int           neg_chunks = 0;
-    bool valid() const { return pos_sequence.defined() && neg_sequence.defined(); }
-};
+using SdxlPreEncodedIn = SDXLPipeline::EncodedPrompts;
 
 static GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                          const ClipBPE& bpe,
@@ -650,8 +677,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // must outlive the ENCODE, not just the apply: the factors sit in the
     // weights until replaced, so releasing after apply() would let another lane
     // rewrite them mid-encode.
-    LoraScope clip_l_access;
-    LoraScope clip_g_access;
 
     // Transient VRAM reservation held against the deterministic ledger for the
     // duration of whichever stage is currently running on this card. Each
@@ -776,112 +801,30 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                      "path have drifted", shared, prompt_is_regional, advanced_cond);
     }
 
-    // resolved_loras being non-empty no longer blocks the pre fast-path: the SdxlTextEncodeStage's
-    // encode_prompts_only already applied the CLIP LoRAs at-output into `pre` (GPU-resident bake keeps
-    // resolved_loras populated precisely so CLIP is applied there — only the UNet is baked in place). So a
-    // valid `pre` already carries this request's exact CLIP LoRA stack; re-encoding locally would just drop
-    // it (the local encode block applies no LoRAs). Regional/advanced-cond paths still re-encode (guarded
-    // below) and would need a local CLIP apply for LoRAs — not exercised by the simple denoise path.
-    const bool can_use_pre = pre && pre->valid()
-        && !detect_regional_keywords(req.positive_prompt)
-        && !advanced_cond;
-    CLIPLEncoder* clip_l_ptr = nullptr;
-    CLIPGEncoder* clip_g_ptr = nullptr;
-    // Parsed HERE, above the reservation, because the reservation has to be
-    // sized from the region count. The regional path runs one full CLIP-L +
-    // CLIP-G encode per region and cats them into one stack, but the hold taken
-    // across that whole loop was sized for a SINGLE batch=1 encode — so every
-    // region past the first allocated against a reservation that never saw it.
-    // parse_regional_prompt is pure string work (no GPU, no allocation of
-    // consequence) and nothing between here and the old parse site touches the
-    // prompts, so hoisting it is free and keeps ONE parse rather than two that
-    // could diverge.
-    RegionalPromptResult rp_parsed;   // populated only when regional path is active
-    if (detect_regional_keywords(req.positive_prompt) && req.regional_mode != "off")
+    if (!pre || !pre->valid())
+        throw std::logic_error("SDXL denoise requires completed conditioning stage");
+    std::unordered_map<std::string, EncodedSide> prepared_on_device;
+    const auto encoded_for = [&](const std::string& text) -> EncodedSide {
+        if (const auto found = prepared_on_device.find(text); found != prepared_on_device.end())
+            return found->second;
+        const auto found = pre->by_text.find(text);
+        if (found == pre->by_text.end()) throw std::logic_error("undeclared SDXL conditioning text");
+        EncodedSide side{found->second.sequence.to(device, dtype),
+                         found->second.pooled.to(device, dtype), found->second.num_chunks};
+        prepared_on_device.emplace(text, side);
+        return side;
+    };
+    const auto pad_side = [&](EncodedSide& side, int target) {
+        if (side.num_chunks >= target) return;
+        const auto empty = encoded_for("");
+        std::vector<torch::Tensor> pieces{side.sequence};
+        for (int n = side.num_chunks; n < target; ++n) pieces.push_back(empty.sequence);
+        side.sequence = torch::cat(pieces, 1);
+        side.num_chunks = target;
+    };
+    RegionalPromptResult rp_parsed;
+    if (prompt_is_regional && req.regional_mode != "off")
         rp_parsed = parse_regional_prompt(req.positive_prompt, req.negative_prompt);
-    // Composable-conditioning (AND) subprompts encode independently too, and
-    // the advanced-cond cache holds one device encoding per distinct rendered
-    // text — so the encode batch is whichever of the two paths is active.
-    // kMaxRegions / kMaxComposableSubprompts bound both, which is what makes
-    // this a reservation rather than an unbounded promise.
-    const std::size_t encode_batch =
-        std::max<std::size_t>({1, rp_parsed.regions.size(),
-                               advanced_cond ? pos_subs.size() : 1});
-    if (!can_use_pre) {
-        vram_hold = mgr.ensure_vram_for_stage(
-            sdxl_clip_activation_reservation(mgr, static_cast<int>(encode_batch)),
-            {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
-        clip_l_ptr = &mgr.get_clip_l();
-        clip_g_ptr = &mgr.get_clip_g();
-        // GPU-RESIDENT bake keeps req.resolved_loras (only the UNet is baked; the clean checkpoint's CLIP
-        // is unbaked), on the contract that CLIP LoRAs apply at-output. That normally happens in
-        // encode_prompts_only and rides in via `pre` — but regional / advanced-cond prompts force this
-        // LOCAL re-encode (can_use_pre=false), and without this block the local encode would use CLEAN CLIP
-        // and silently drop the CLIP-side LoRA contribution. Apply the stack at-output now, before any local
-        // encode below (covers regional + advanced-cond + plain fallback). clear_loras first so a shared
-        // cached CLIP module never carries a prior request's factors. (cpu-bake clears resolved_loras, so
-        // this is a no-op there; the UNet at-output apply stays skipped via has_pending_bake().)
-        {
-            // GPU-SPLIT GUARD. These CLIP copies are shared content-keyed
-            // masters, and CLIP LoRA is ALWAYS at-output -- there is no CLIP
-            // equivalent of the UNet's per-stack baked master -- so this block
-            // mutates weights every other lane on this card is also using.
-            // Same stack => shared, parallel, and the re-apply is skipped
-            // entirely; a different stack => exclusive for the encode.
-            //
-            // Entered UNCONDITIONALLY, including with no LoRAs: an empty want-sig
-            // against a copy that still carries factors is a mismatch, so the
-            // scope goes exclusive and the clear below runs. Gating this on
-            // `!resolved_loras.empty()` is what let a clean request encode
-            // against another request's conditioning.
-            const std::string clip_sig = req.resolved_loras.empty()
-                ? std::string{} : resolved_stack_sig(req.resolved_loras);
-            clip_l_access = mgr.access_clip_l(clip_sig);
-            clip_g_access = mgr.access_clip_g(clip_sig);
-            // PER-ENCODER. CLIP-L and CLIP-G are separate copies with separate
-            // applied-sigs, so `needs_apply` must be honoured separately. Under
-            // the old `l.needs_apply() || g.needs_apply()` an encoder whose scope
-            // had taken the SHARED path got its weights rewritten and its sig
-            // written while holding only a shared_lock — a data race against
-            // every other lane reading those same weights, and exactly the case
-            // the shared path exists to make parallel.
-            int nl = 0, ng = 0;
-            const std::size_t before = allocated_bytes_on(device);
-            if (clip_l_access.needs_apply()) {
-                foxburrow::clear_loras(**clip_l_ptr);   // ptr -> holder -> Impl& (torch::nn::Module&)
-                for (const auto& [lfile, lscale] : req.resolved_loras) {
-                    if (!lfile) continue;
-                    nl += apply_lora(**clip_l_ptr, WeightSource(*lfile), "lora_te1_text_model_", lscale);
-                }
-                clip_l_access.mark_applied();
-            }
-            if (clip_g_access.needs_apply()) {
-                foxburrow::clear_loras(**clip_g_ptr);
-                for (const auto& [lfile, lscale] : req.resolved_loras) {
-                    if (!lfile) continue;
-                    ng += apply_lora_clip_g(**clip_g_ptr, WeightSource(*lfile), lscale);
-                }
-                clip_g_access.mark_applied();
-            }
-            const std::size_t after = allocated_bytes_on(device);
-            mgr.register_lora_residency(SDXLPipeline::LoraSlot::Clip,
-                                        after > before ? after - before : 0,
-                                        &vram_hold);
-            if (!req.resolved_loras.empty()) {
-                spdlog::info("sdxl: applied CLIP LoRAs at-output for local encode (te1={} + te2={} modules, "
-                             "{} lora(s)) — gpu-resident bake / regional / advanced-cond path", nl, ng,
-                             req.resolved_loras.size());
-            }
-        }
-    } else {
-        spdlog::info("sdxl: using upstream-encoded prompts (pos_chunks={}, neg_chunks={})",
-                     pre->pos_chunks, pre->neg_chunks);
-    }
-    // Accessors for the regional path (forbidden when can_use_pre is true):
-    // binding references through the null pointers on the fast path was UB
-    // executed on the common path, so dereference lazily instead.
-    // (uses below dereference clip_l_ptr / clip_g_ptr directly, inside the
-    // branches that already require !can_use_pre)
 
     // Regional prompting (sd-webui-regional-prompter syntax: ADDCOMM /
     // ADDCOL / ADDROW / ADDBASE). If the positive prompt contains any of
@@ -939,7 +882,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         // Encode every distinct text once (base + hires share the cache).
         std::unordered_map<std::string, EncodedSide> cache;
         auto touch = [&](const std::string& t) {
-            if (!cache.count(t)) cache.emplace(t, encode_prompt((*clip_l_ptr), (*clip_g_ptr), bpe, t, device));
+            if (!cache.count(t)) cache.emplace(t, encoded_for(t));
         };
         for (auto& e : neg_sched0) touch(e.text);
         for (auto& ps : pos_sched0) for (auto& e : ps) touch(e.text);
@@ -949,7 +892,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         // Pad all to a common chunk count BEFORE wiring (so copies are padded).
         int target = 0;
         for (auto& kv : cache) target = std::max(target, kv.second.num_chunks);
-        for (auto& kv : cache) pad_encoded_to(kv.second, target, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
+        for (auto& kv : cache) pad_side(kv.second, target);
 
         // EVERY cache entry can be swapped in by the step schedule (build_neg /
         // build_pos below wire them into adv_neg/adv_pos), so checking only the
@@ -996,18 +939,10 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     }
 
     if (!advanced_cond) {
-        if (can_use_pre) {
-            pos.sequence   = pre->pos_sequence.to(device, dtype);
-            pos.pooled     = pre->pos_pooled.to(device, dtype);
-            pos.num_chunks = pre->pos_chunks;
-            neg.sequence   = pre->neg_sequence.to(device, dtype);
-            neg.pooled     = pre->neg_pooled.to(device, dtype);
-            neg.num_chunks = pre->neg_chunks;
-        } else {
-            pos = encode_prompt((*clip_l_ptr), (*clip_g_ptr), bpe, req.positive_prompt, device);
-            neg = encode_prompt((*clip_l_ptr), (*clip_g_ptr), bpe, req.negative_prompt, device);
-            align_chunk_counts(pos, neg, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
-        }
+        pos = encoded_for(req.positive_prompt);
+        neg = encoded_for(req.negative_prompt);
+        const auto target = std::max(pos.num_chunks, neg.num_chunks);
+        pad_side(pos, target); pad_side(neg, target);
     }
     // Don't unload here — keep CLIPs warm for the next request. ensure_vram_for
     // in the next stage will evict if (and only if) VRAM is tight.
@@ -1025,7 +960,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         region_pos_sides.reserve(rp_parsed.regions.size());
         for (const auto& r : rp_parsed.regions) {
             region_pos_sides.push_back(
-                encode_prompt((*clip_l_ptr), (*clip_g_ptr), bpe, r.prompt, device));
+                encoded_for(r.prompt));
         }
         // ADDBASE: parse_regional_prompt strips the text before ADDBASE out of
         // the body and parks it in base_prompt. Nothing here used to read it,
@@ -1036,8 +971,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         EncodedSide base_side;
         const bool have_base = !rp_parsed.base_prompt.empty();
         if (have_base)
-            base_side = encode_prompt((*clip_l_ptr), (*clip_g_ptr), bpe,
-                                      rp_parsed.base_prompt, device);
+            base_side = encoded_for(rp_parsed.base_prompt);
 
         // Align all positive regions to the same chunk count. The base layer
         // participates in the max: it is concatenated against the same token
@@ -1048,9 +982,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         if (have_base)
             max_pos_chunks = std::max(max_pos_chunks, base_side.num_chunks);
         for (auto& s : region_pos_sides)
-            pad_encoded_to(s, max_pos_chunks, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
+            pad_side(s, max_pos_chunks);
         if (have_base) {
-            pad_encoded_to(base_side, max_pos_chunks, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
+            pad_side(base_side, max_pos_chunks);
             base_embeds_stack = base_side.sequence.to(dtype);   // [1, 77*chunks, 2048]
         }
         std::vector<torch::Tensor> seq_pieces;
@@ -1061,13 +995,13 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             region_neg_sides.reserve(rp_parsed.regions.size());
             for (const auto& r : rp_parsed.regions) {
                 region_neg_sides.push_back(
-                    encode_prompt((*clip_l_ptr), (*clip_g_ptr), bpe, r.negative, device));
+                    encoded_for(r.negative));
             }
             int max_neg_chunks = 0;
             for (const auto& s : region_neg_sides)
                 max_neg_chunks = std::max(max_neg_chunks, s.num_chunks);
             for (auto& s : region_neg_sides)
-                pad_encoded_to(s, max_neg_chunks, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
+                pad_side(s, max_neg_chunks);
             std::vector<torch::Tensor> neg_pieces;
             for (auto& s : region_neg_sides) neg_pieces.push_back(s.sequence);
             uncond_region_embeds_stack = torch::cat(neg_pieces, /*dim=*/0).to(dtype);
@@ -1101,21 +1035,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     auto context_batch    = torch::cat({neg.sequence, pos.sequence}, /*dim=*/0).to(dtype);
     auto added_cond_batch = torch::cat({added_cond_neg, added_cond_pos}, /*dim=*/0).to(dtype);
 
-    // GATED ON !can_use_pre — and that gate IS the cost argument.
-    //
-    // When can_use_pre is true, pos/neg are async H2D copies from `pre`: NO
-    // apply_emphasis runs on that path, so there are no existing .item() syncs
-    // to ride and this check would be a genuinely NEW device sync on the common
-    // path. It would also buy nothing — encode_prompts_only already probed those
-    // exact tensors before its D2H.
-    //
-    // When can_use_pre is false, this function encoded locally (plain fallback)
-    // or the regional path shares pos/neg — both already carrying 4N blocking
-    // readbacks per encode.
-    if (!can_use_pre)
-        check_conditioning_finite({{"context_batch",    context_batch},
-                                   {"added_cond_batch", added_cond_batch}},
-                                  device, "cfg batch");
+
 
     // Latent-mode prep: pre-build N (uncond, cond) context_batch/added_cond
     // pairs, one per region. The UNet sees a different conditioning each
@@ -1130,9 +1050,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         int target_chunks = neg.num_chunks;
         for (auto& s : region_pos_sides) target_chunks = std::max(target_chunks, s.num_chunks);
         for (auto& s : region_neg_sides) target_chunks = std::max(target_chunks, s.num_chunks);
-        pad_encoded_to(neg, target_chunks, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
-        for (auto& s : region_pos_sides) pad_encoded_to(s, target_chunks, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
-        for (auto& s : region_neg_sides) pad_encoded_to(s, target_chunks, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
+        pad_side(neg, target_chunks);
+        for (auto& s : region_pos_sides) pad_side(s, target_chunks);
+        for (auto& s : region_neg_sides) pad_side(s, target_chunks);
 
         latent_context_batches.reserve(rp_parsed.regions.size());
         latent_added_cond_batches.reserve(rp_parsed.regions.size());
@@ -1525,8 +1445,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // denoise+decode. The last CLIP forward is behind us; releasing here
     // records the reader/writer fence on this lane's stream at the right
     // point (after the encode kernels, before any UNet work).
-    clip_l_access = LoraScope{};
-    clip_g_access = LoraScope{};
 
     // ---------- Stage 2: denoise with UNet ----------
     //
@@ -3738,455 +3656,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     return out;
 }
 
-// Batched generation. Caller has already verified compatibility (same model,
-// resolution, steps, prediction, zsnr, lora stack, no hires) via can_batch.
-// All members of `reqs` are processed in one UNet+VAE pass (B = reqs.size()),
-// with per-sample seeds, prompts, negative prompts, and CFG scales.
-std::vector<GeneratedImage>
-sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
-                         const AuxDeviceFinder& aux_finder,
-                         const VAEAuxFinder& vae_aux_finder,
-                         const UpscalerAuxFinder& upscaler_aux_finder,
-                         const std::vector<GenerateParams>& reqs_in)
-{
-    throw_if_cancelled();
-    const int N = static_cast<int>(reqs_in.size());
-    if (N == 0) return {};
-    if (N == 1) {
-        std::vector<GeneratedImage> out;
-        out.push_back(sdxl_generate_impl(mgr, bpe, aux_finder, vae_aux_finder,
-                                          upscaler_aux_finder, reqs_in[0]));
-        return out;
-    }
-
-    // Transient ledger reservation, reassigned at each stage boundary; held
-    // across the forward, released on return (incl. exception unwind). See the
-    // Handles released on EVERY exit, throws included (D2) — declared BEFORE
-    // vram_hold so teardown order matches sdxl_generate_impl (audit L2:
-    // stage pins release first, then component handles).
-    SDXLPipeline::HandleScope _handles{&mgr};
-    // Stage-pin hold for the whole batch — the matching declaration in
-    // sdxl_generate_impl (audit r2 G3: comment re-attached to its object).
-    TenancyPins vram_hold;
-
-    // Patch all reqs with auto-detected prediction/zsnr (identical across the
-    // batch by can_batch contract; do it once on a representative).
-    std::vector<GenerateParams> reqs = reqs_in;
-    if (reqs[0].prediction == PredictionType::Epsilon && mgr.detected_v_prediction()) {
-        for (auto& r : reqs) r.prediction = PredictionType::VPrediction;
-        spdlog::info("[batch] auto-detected v_prediction from checkpoint");
-    }
-    // Fully resolve the zSNR auto sentinel from the ztsnr marker (see the
-    // txt2img path) — NOT from v-prediction. Resolve to 0 when the marker is
-    // absent so use_zsnr below can't blanket-enable on every v-pred model.
-    if (reqs[0].zsnr < 0) {
-        const int z = mgr.detected_ztsnr() ? 1 : 0;
-        for (auto& r : reqs) r.zsnr = z;
-    }
-
-    if (reqs[0].width % 8 != 0 || reqs[0].height % 8 != 0) {
-        throw std::invalid_argument("width and height must be multiples of 8");
-    }
-
-    const auto device = mgr.device();
-    const auto dtype  = mgr.inference_dtype();
-
-    // REMOVED: a `static thread_local bool last_request_had_loras_batch` that
-    // forced a full invalidate_loaded() whenever this request or the previous one
-    // carried LoRAs.
-    //
-    // It was wrong three ways. The flag was per-THREAD while the state it claimed
-    // to track is per-MANAGER, and one runner thread serves every checkpoint on
-    // its card — so a LoRA'd job on checkpoint A tore down checkpoint B's
-    // manager, unloading UNet+CLIP+VAE and calling emptyCache for a LoRA that had
-    // nothing to do with it. Its comment said it mirrored "the single-shot path",
-    // which has no such bookkeeping at all. And it is now unnecessary: at-output
-    // correctness comes from each DeviceCopy's applied_lora_sig and the LoraScope
-    // that reads it, so a stack change is handled by re-applying under an
-    // exclusive guard rather than by discarding the whole checkpoint.
-
-    torch::NoGradGuard no_grad;
-
-    auto t0 = std::chrono::steady_clock::now();
-    spdlog::info("[batch] generating {} samples at {}x{}, steps={}",
-                 N, reqs[0].width, reqs[0].height, reqs[0].steps);
-
-    // ---------- Stage 1: text encoding for all N requests ----------
-    throw_if_cancelled();
-    vram_hold = mgr.ensure_vram_for_stage(
-        sdxl_clip_activation_reservation(mgr, /*batch=*/N),
-        {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
-    auto& clip_l = mgr.get_clip_l();
-    throw_if_cancelled();
-    auto& clip_g = mgr.get_clip_g();
-    throw_if_cancelled();
-
-    // GPU-SPLIT GUARD — the batch path mutates the same shared CLIP masters as
-    // every other lane and had no guard at all. Taken unconditionally so a
-    // LoRA-free batch still clears whatever the previous request left behind.
-    // Both scopes are function-scope locals: they must outlive the ENCODE below,
-    // not just the apply, or another lane can rewrite the weights mid-encode.
-    const std::string batch_clip_sig = reqs[0].resolved_loras.empty()
-        ? std::string{} : resolved_stack_sig(reqs[0].resolved_loras);
-    LoraScope clip_l_access = mgr.access_clip_l(batch_clip_sig);
-    LoraScope clip_g_access = mgr.access_clip_g(batch_clip_sig);
-    // Measure what the at-output factors cost on-device so the VRAM ledger can
-    // see (and evict) them. Allocator delta is the same technique the component
-    // cache uses; the one-active-job-per-GPU gate keeps a concurrent runner from
-    // polluting it.
-    const std::size_t lora_alloc_before = allocated_bytes_on(device);
-    if (clip_l_access.needs_apply()) {
-        foxburrow::clear_loras(*clip_l);  // apply exactly this batch's set
-        for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
-            if (!lfile) continue;
-            int n = apply_lora(*clip_l, WeightSource(*lfile), "lora_te1_text_model_", lscale);
-            if (n > 0) spdlog::info("[batch] lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
-        }
-        clip_l_access.mark_applied();
-    }
-    if (clip_g_access.needs_apply()) {
-        foxburrow::clear_loras(*clip_g);
-        for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
-            if (!lfile) continue;
-            // CLIP-G (text-encoder 2) — SDXL LoRAs target BOTH encoders; A1111/Forge
-            // apply lora_te2_ as well. Omitting it changed every such LoRA's result.
-            int g = apply_lora_clip_g(*clip_g, WeightSource(*lfile), lscale);
-            if (g > 0) spdlog::info("[batch] lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
-        }
-        clip_g_access.mark_applied();
-    }
-    {
-        const std::size_t after = allocated_bytes_on(device);
-        mgr.register_lora_residency(
-            SDXLPipeline::LoraSlot::Clip,
-            after > lora_alloc_before ? after - lora_alloc_before : 0,
-            &vram_hold);
-    }
-
-    std::vector<EncodedSide> negs, poses;
-    negs.reserve(N); poses.reserve(N);
-    for (int i = 0; i < N; ++i) {
-        throw_if_cancelled();
-        auto pos = encode_prompt(clip_l, clip_g, bpe, reqs[i].positive_prompt, device);
-        auto neg = encode_prompt(clip_l, clip_g, bpe, reqs[i].negative_prompt, device);
-        align_chunk_counts(pos, neg, clip_l, clip_g, bpe, device);
-        // The batch path encodes locally and encode_prompts_only never runs for
-        // it. PER REQUEST rather than at a convergence point because the fused
-        // batch cats all N together — naming WHICH request went non-finite is
-        // what makes the failure actionable. The same 4N-readback argument
-        // applies: encode_prompt was just called twice, immediately above.
-        check_conditioning_finite(
-            {{"batch[" + std::to_string(i) + "].pos.sequence", pos.sequence},
-             {"batch[" + std::to_string(i) + "].pos.pooled",   pos.pooled},
-             {"batch[" + std::to_string(i) + "].neg.sequence", neg.sequence},
-             {"batch[" + std::to_string(i) + "].neg.pooled",   neg.pooled}},
-            device, "batch encode");
-        poses.push_back(std::move(pos));
-        negs.push_back(std::move(neg));
-    }
-
-    // Pad ALL sides to the global max chunk count.
-    int global_max_chunks = 0;
-    for (const auto& s : poses) global_max_chunks = std::max(global_max_chunks, s.num_chunks);
-    for (const auto& s : negs) global_max_chunks = std::max(global_max_chunks, s.num_chunks);
-
-    auto pad_to = [&](EncodedSide& s) {
-        if (s.num_chunks >= global_max_chunks) return;
-        const int need = global_max_chunks - s.num_chunks;
-        auto frags_empty = parse_attention("");
-        auto chunk_l = build_chunks(frags_empty, bpe, PadTokenPolicy::EOS)[0];
-        auto chunk_g = build_chunks(frags_empty, bpe, PadTokenPolicy::Zero)[0];
-        std::vector<torch::Tensor> extra_l, extra_g;
-        for (int i = 0; i < need; ++i) {
-            auto z_l = encode_clip_l_chunk(clip_l, chunk_l, device);
-            auto [z_g, _] = encode_clip_g_chunk(clip_g, chunk_g, device);
-            extra_l.push_back(z_l);
-            extra_g.push_back(z_g);
-        }
-        auto extra = torch::cat({torch::cat(extra_l, 1), torch::cat(extra_g, 1)}, -1);
-        s.sequence = torch::cat({s.sequence, extra}, /*dim=*/1);
-        s.num_chunks = global_max_chunks;
-    };
-    for (auto& s : poses) pad_to(s);
-    for (auto& s : negs)  pad_to(s);
-
-    // ---------- SDXL added cond + batch context ----------
-    std::vector<torch::Tensor> ac_neg, ac_pos, seq_neg, seq_pos;
-    for (int i = 0; i < N; ++i) {
-        ac_pos.push_back(make_added_cond(
-            poses[i].pooled, reqs[i].height, reqs[i].width, 0, 0,
-            reqs[i].height, reqs[i].width).to(device));
-        ac_neg.push_back(make_added_cond(
-            negs[i].pooled, reqs[i].height, reqs[i].width, 0, 0,
-            reqs[i].height, reqs[i].width).to(device));
-        seq_pos.push_back(poses[i].sequence);
-        seq_neg.push_back(negs[i].sequence);
-    }
-    auto all_neg = torch::cat(seq_neg, /*dim=*/0);   // [N, T, 2048]
-    auto all_pos = torch::cat(seq_pos, /*dim=*/0);
-    auto context_batch = torch::cat({all_neg, all_pos}, /*dim=*/0).to(dtype);  // [2N, T, 2048]
-    auto all_ac_neg = torch::cat(ac_neg, 0);
-    auto all_ac_pos = torch::cat(ac_pos, 0);
-    auto added_cond_batch = torch::cat({all_ac_neg, all_ac_pos}, 0).to(dtype); // [2N, 2816]
-
-    // ---------- Sigmas (shared across the batch) ----------
-    DDPMSchedule schedule;
-    // reqs[0].zsnr is fully resolved above (0/1). No v-prediction fallback —
-    // that corrupted non-ztsnr v-pred checkpoints (see txt2img path).
-    const bool use_zsnr = (reqs[0].zsnr > 0);
-    if (use_zsnr) {
-        auto rescaled = rescale_zero_terminal_snr_sigmas(schedule.sigmas);
-        schedule.sigmas = rescaled;
-        schedule.log_sigmas = torch::log(rescaled);
-    }
-    const double sigma_max = schedule.sigmas[schedule.num_timesteps - 1].item<double>();
-    const double sigma_min = schedule.sigmas[0].item<double>();
-    (void)sigma_max; (void)sigma_min;   // shared bounds; sigmas come from build_sigmas
-    // can_batch() already gated on identical sampler+scheduler across the
-    // batch, so reqs[0] is authoritative.
-    // Same rejection as the single-shot path. generate_params_can_batch already
-    // requires every member to parse to the SAME sampler and scheduler, so
-    // checking reqs[0] covers the whole batch — but only because unparseable
-    // values would all collapse to the same default and compare equal, which is
-    // precisely the silent substitution being removed here.
-    if (!reqs[0].sampler.empty() && !parse_sampler(reqs[0].sampler))
-        throw std::runtime_error("invalid sampler '" + reqs[0].sampler + "' for SDXL models");
-    if (!reqs[0].scheduler.empty() && !parse_scheduler(reqs[0].scheduler))
-        throw std::runtime_error("invalid scheduler '" + reqs[0].scheduler + "' for SDXL models");
-    const auto sampler_choice   = parse_sampler(reqs[0].sampler).value_or(Sampler::EulerA);
-    const auto scheduler_choice = parse_scheduler(reqs[0].scheduler).value_or(SigmaScheduler::Karras);
-    auto sigmas = build_sigmas_for_sampler(sampler_choice, scheduler_choice,
-                                           reqs[0].steps, schedule, device)
-                      .to(torch::kFloat32);
-
-    // ---------- Per-sample seeded initial noise ----------
-    const int64_t H_latent = reqs[0].height / 8;
-    const int64_t W_latent = reqs[0].width  / 8;
-    std::vector<torch::Tensor> noise_rows;
-    noise_rows.reserve(N);
-    int64_t first_seed = 0;
-    for (int i = 0; i < N; ++i) {
-        // -1 means "pick a random seed". Any other negative is a valid
-        // signed seed (bot's GetRandomInt32 returns signed int32).
-        int64_t seed = reqs[i].seed;
-        if (seed == -1) {
-            std::random_device rd;
-            seed = (static_cast<int64_t>(rd()) << 32) | rd();
-            if (seed < 0) seed = -seed;
-        }
-        if (i == 0) first_seed = seed;
-        // Per-row per-call generator — isolates each row's init noise from
-        // the global RNG (see the generator note at the base sample() call).
-        auto row_gen = foxburrow::make_job_generator(device, static_cast<uint64_t>(seed));
-        // VARIATION SEED, per row. This was a bare torch::randn, so the fused
-        // batch path silently ignored subseed/subseed_strength — the bot's
-        // re-roll came back bit-identical to the base image, with no error and
-        // no log line. Exactly the drop fixed for Anima, in the other executor.
-        // Per-ROW because subseed is a per-sample setting: the fusion predicate
-        // requires model/dims/steps/sampler to match but explicitly allows seed,
-        // prompt and cfg to differ, so two members of one batch can legitimately
-        // carry different variation settings.
-        auto row = foxburrow::build_init_noise_for(
-            row_gen, reqs[i].subseed, reqs[i].subseed_strength,
-            {1, 4, H_latent, W_latent}, device);
-        noise_rows.push_back(row);
-    }
-    // One generator drives the batched ancestral sampler below (seeded from
-    // the first row so the batch is reproducible). Isolated from global RNG.
-    auto gen = foxburrow::make_job_generator(device, static_cast<uint64_t>(first_seed));
-    auto x = torch::cat(noise_rows, /*dim=*/0);   // [N, 4, H, W]
-    x = x * sigmas[0].item<double>();
-    x = x.to(dtype);
-
-    // Release the CLIP handles before the denoise reservation, for the same
-    // reason as the stage path: holding them makes the cache's unload hook see
-    // use_count() > 1 and DECLINE, so the reservation below cannot free the
-    // 1567 MiB pair even when that is exactly the deficit. The modules stay
-    // resident and evictable; a later re-encode is a cache hit.
-    mgr.release_clip_handles();
-    // And the LoRA scopes, same reason as the single path (round-6).
-    clip_l_access = LoraScope{};
-    clip_g_access = LoraScope{};
-
-    // ---------- Stage 2: batched denoise ----------
-    throw_if_cancelled();
-    vram_hold = mgr.ensure_vram_for_stage(
-        sdxl_unet_activation_reservation(mgr, reqs[0].width, reqs[0].height,
-                                         /*batch=*/N, /*hires=*/false),
-        {ComponentKind::UNet},
-        static_cast<std::size_t>(reqs[0].width) * reqs[0].height);
-    auto& unet = mgr.get_unet();
-    // Same cold-load gap: the pin must be taken AFTER the load, not before.
-    // Landed-check for the same reason as the other two sites.
-    if (const auto tu = mgr.token_unet(); tu != kNoTenant) {
-        vram_hold.adopt(mgr.device().index(), tu);
-        if (!vram_hold.holds(tu))
-            spdlog::error("[unet-pin] {} '{}': batch adopt(token {}) DID NOT LAND — "
-                          "this batched denoise runs on an EVICTABLE UNet slot.",
-                          mgr.device().str(), mgr.label(),
-                          static_cast<unsigned long long>(tu));
-    } else {
-        spdlog::error("[unet-pin] {} '{}': token_unet() is kNoTenant after the batch "
-                      "get_unet() — nothing pinned for this denoise.",
-                      mgr.device().str(), mgr.label());
-    }
-    // GPU-SPLIT GUARD for the UNet's at-output factors, which the batch path also
-    // applied unguarded. Held for the whole denoise below: the factors live in the
-    // weights until replaced, so releasing after the apply would let another lane
-    // rewrite them mid-sample.
-    //
-    // Empty want-sig under a pending bake: the baked variant is its OWN keyed
-    // master with the stack already merged W+=Delta, so at-output must stay clean
-    // or the deltas double.
-    const std::string batch_unet_sig =
-        (!reqs[0].resolved_loras.empty() && !mgr.has_pending_bake())
-            ? resolved_stack_sig(reqs[0].resolved_loras) : std::string{};
-    LoraScope batch_unet_access = mgr.access_unet(batch_unet_sig);
-    if (batch_unet_access.needs_apply()) {
-        foxburrow::clear_loras(*unet);  // apply exactly this batch's set
-        const std::size_t before = allocated_bytes_on(device);
-        if (!mgr.has_pending_bake()) {
-            for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
-                if (!lfile) continue;
-                int n = apply_lora(*unet, WeightSource(*lfile), "lora_unet_", lscale);
-                spdlog::info("[batch] lora: applied {} UNet params (scale={:.2f})", n, lscale);
-            }
-        }
-        const std::size_t after = allocated_bytes_on(device);
-        mgr.register_lora_residency(SDXLPipeline::LoraSlot::Unet,
-                                    after > before ? after - before : 0,
-                                    &vram_hold);
-        batch_unet_access.mark_applied();
-    }
-
-    // Per-sample CFG scales broadcast to [N, 1, 1, 1].
-    std::vector<float> cfg_vals;
-    cfg_vals.reserve(N);
-    for (const auto& r : reqs) cfg_vals.push_back(r.cfg_scale);
-    auto cfg = torch::from_blob(cfg_vals.data(), {N},
-                                torch::TensorOptions().dtype(torch::kFloat32)).clone()
-                   .to(device).reshape({N, 1, 1, 1});
-
-    const bool v_pred = (reqs[0].prediction == PredictionType::VPrediction);
-
-    // Live progress (batched path).
-    int progress_step = 0;
-    const int progress_total = static_cast<int>(sigmas.size(0)) - 1;
-    // Memoized sigma->t (see note on the single-shot path above). Byte-identical:
-    // same double sigma -> same float t, minus the per-step searchsorted + D2H.
-    std::map<double, float> sigma_t_cache;
-    auto sigma_to_t_f = [&](double sigma) -> float {
-        auto it = sigma_t_cache.find(sigma);
-        if (it != sigma_t_cache.end()) return it->second;
-        auto sigma_t = torch::tensor({sigma}, torch::kFloat32);
-        float t = schedule.sigma_to_t(sigma_t).item<float>();
-        sigma_t_cache.emplace(sigma, t);
-        return t;
-    };
-    auto denoise = [&](const torch::Tensor& x_in, double sigma) -> torch::Tensor {
-        report_step(progress_step, progress_total);
-        ++progress_step;
-        const double c_in = 1.0 / std::sqrt(sigma * sigma + 1.0);
-        auto x_scaled = x_in * c_in;                       // [N, 4, H, W]
-        auto x_batched = torch::cat({x_scaled, x_scaled}, /*dim=*/0);  // [2N, 4, H, W]
-        float t = sigma_to_t_f(sigma);
-        auto t_batched = torch::full({2 * N}, t,
-                                     torch::TensorOptions().dtype(torch::kFloat32).device(device));  // fractional t (k-diff/Forge)
-
-        // The batched path carries the LARGEST activation footprint (2N) and so is the most
-        // OOM-prone. There is NO in-forward OOM recovery wrapper anywhere in the tree (an earlier
-        // comment here claimed one): an OOM propagates to the GpuRunner, whose evict + in-place
-        // retry ladder is the recovery.
-        auto model_out = ([&]{ return unet->forward(x_batched, t_batched, context_batch, added_cond_batch); })();
-        auto chunks = model_out.chunk(2, /*dim=*/0);
-        auto out_uncond = chunks[0];                       // [N, 4, H, W]
-        auto out_cond   = chunks[1];
-        // Per-sample CFG: out = uncond + cfg[i] * (cond - uncond)
-        auto out_cfg = out_uncond + cfg.to(out_uncond.dtype()) * (out_cond - out_uncond);
-        auto out = out_cfg.to(x_in.dtype());
-
-        if (v_pred) {
-            const double c_skip = 1.0 / (sigma * sigma + 1.0);
-            const double c_out  = -sigma / std::sqrt(sigma * sigma + 1.0);
-            return x_in * c_skip + out * c_out;
-        }
-        return x_in - sigma * out;
-    };
-
-    // Device-specific syncs so the timer reflects actual completion of
-    // the sampler's last UNet step, not just the host-side wrapper
-    // return. Without this, `sample()` may return while the last
-    // denoise forward is still in flight on the GPU.
-    auto sync_unet_dev = [&]{
-        const auto& dev = mgr.device();
-        if (dev.is_cuda()) {
-            c10::cuda::CUDAGuard g(dev);
-            at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
-        }
-    };
-    sync_unet_dev();
-    auto t_unet0 = std::chrono::steady_clock::now();
-    auto x_final = sample(sampler_choice, x, sigmas, denoise,
-                          /*generator=*/&gen, /*eta=*/1.0, /*s_noise=*/1.0);
-    sync_unet_dev();
-    auto t_unet1 = std::chrono::steady_clock::now();
-    spdlog::info("[batch] UNet sampling: {} ms ({} samples, {} steps)",
-                 std::chrono::duration_cast<std::chrono::milliseconds>(t_unet1 - t_unet0).count(),
-                 N, reqs[0].steps);
-
-    // Same release as the single-image path: the batched denoise is finished
-    // with the UNet, so let it become evictable before the decode reserves.
-    mgr.release_unet_handle();
-
-    // ---------- Stage 3: batched VAE decode ----------
-    throw_if_cancelled();
-    const int sdxl_tile_size = reqs[0].vae_tile_size > 0 ? reqs[0].vae_tile_size : 64;
-    const int sdxl_tile_batch = std::max(1, reqs[0].vae_tile_batch);
-    {
-        // N images in flight → effective tile_batch = N × per-image tile_batch.
-        const std::size_t act = cost_formulas::sdxl_vae_decode_activation_bytes(
-            reqs[0].height / 8, reqs[0].width / 8, sdxl_tile_size,
-            N * sdxl_tile_batch, c10::kHalf);
-        vram_hold = mgr.ensure_vram_for_stage(act, {ComponentKind::VAE});
-    }
-    auto z_for_vae = x_final.to(torch::kFloat32) / kSDXLScalingFactor;
-    auto vae = mgr.get_vae();
-    sync_unet_dev();   // sync before timing the VAE
-    auto t_vae0 = std::chrono::steady_clock::now();
-    torch::Tensor img;
-    {
-        img = tiled_vae_decode(vae, z_for_vae, sdxl_tile_size, reqs[0].vae_tile_overlap, sdxl_tile_batch);  // [N, 3, H, W]
-        sync_unet_dev();
-    }
-    auto t_vae1 = std::chrono::steady_clock::now();
-    spdlog::info("[batch] VAE decode: {} ms",
-                 std::chrono::duration_cast<std::chrono::milliseconds>(t_vae1 - t_vae0).count());
-
-    // ---------- Pack outputs ----------
-    throw_if_cancelled();
-    auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
-    auto img_u8 = (img_01 * 255.0f).round().to(torch::kUInt8).cpu();   // [N, 3, H, W]
-    auto img_nhwc = img_u8.permute({0, 2, 3, 1}).contiguous();           // [N, H, W, 3]
-
-    std::vector<GeneratedImage> out;
-    out.reserve(N);
-    for (int i = 0; i < N; ++i) {
-        const int W = reqs[i].width, H = reqs[i].height;
-        auto slice = img_nhwc[i].contiguous();
-        GeneratedImage g;
-        g.width  = W;
-        g.height = H;
-        g.rgb.assign(slice.data_ptr<uint8_t>(),
-                     slice.data_ptr<uint8_t>() + (W * H * 3));
-        out.push_back(std::move(g));
-    }
-
-    auto t_done = std::chrono::steady_clock::now();
-    spdlog::info("[batch] total: {} ms for N={}",
-                 std::chrono::duration_cast<std::chrono::milliseconds>(t_done - t0).count(), N);
-    return out;
-}
-
 }  // anonymous namespace
 
 // ---------- SDXLPipeline class ----------
@@ -4228,29 +3697,6 @@ void SDXLPipeline::apply_vae_dtype(const GenerateParams& req) {
     (*this).set_vae_dtype_override(dt);
 }
 
-GeneratedImage SDXLPipeline::generate(const GenerateParams& req) {
-    apply_vae_dtype(req);
-    return sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
-                              upscaler_aux_finder_, req);
-}
-
-GeneratedImage SDXLPipeline::generate_base_only(const GenerateParams& req) {
-    apply_vae_dtype(req);
-    // Force hires_upscale = 1.0 so the function's hires-fix branch is skipped
-    // and the final VAE decode runs at base resolution. Caller is responsible
-    // for invoking generate_hires_from_image() on the result if the original
-    // request was a hires job.
-    GenerateParams patched = req;
-    patched.hires_upscale = 1.0f;
-    return sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
-                              upscaler_aux_finder_, patched);
-}
-
-// Phase-split half: run the SDXL base pipeline through prompt-encode +
-// init-latent + denoise but STOP before the VAE decode. Returns the
-// post-denoise latent in CPU memory plus output dimensions. The
-// SdxlVaeDecodeFinalStage on a possibly-different GPU finishes the
-// pipeline via vae_decode_x_final().
 SDXLPipeline::PreDecodeResult
 SDXLPipeline::generate_base_no_decode(const GenerateParams& req,
                                       const EncodedPrompts* pre) {
@@ -4271,21 +3717,14 @@ SDXLPipeline::generate_base_no_decode(const GenerateParams& req,
     if (is_hires_job) patched.inpaint_full_res = false;
     SdxlSplitDecodeOut split;
     split.skip_decode = true;
-    SdxlPreEncodedIn pin{};
-    if (pre && pre->pos_sequence.defined() && pre->neg_sequence.defined()) {
-        pin.pos_sequence = pre->pos_sequence;
-        pin.pos_pooled   = pre->pos_pooled;
-        pin.pos_chunks   = pre->pos_chunks;
-        pin.neg_sequence = pre->neg_sequence;
-        pin.neg_pooled   = pre->neg_pooled;
-        pin.neg_chunks   = pre->neg_chunks;
-    }
+    if (!pre || !pre->valid())
+        throw std::logic_error("SDXL generation requires prepared conditioning");
     (void)sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
                              upscaler_aux_finder_, patched,
                              /*resume_base_image=*/nullptr,
                              /*resume_image_pre_upscaled=*/false,
                              &split,
-                             pin.valid() ? &pin : nullptr);
+                             pre);
     PreDecodeResult out;
     out.x_final = split.x_final;
     out.width   = split.width;
@@ -4305,9 +3744,8 @@ SDXLPipeline::generate_base_no_decode(const GenerateParams& req,
 SDXLPipeline::EncodedPrompts
 SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     EncodedPrompts out;
-    if (detect_regional_keywords(req.positive_prompt)) {
-        return out;   // fall back
-    }
+    if (!req.prepared_prompts)
+        throw std::logic_error("CLIP execution preceded CPU prompt preparation");
     // Handles released on EVERY exit (D2): the old release at the tail sat
     // AFTER the NonFiniteConditioning throw, so every tripwire hit leaked
     // the CLIP handles and wedged the tenant against eviction.
@@ -4363,307 +3801,18 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
             &vram_hold);
     }
     torch::NoGradGuard no_grad;
-    auto pos = encode_prompt(clip_l, clip_g, bpe_, req.positive_prompt,
-                             (*this).device());
-    auto neg = encode_prompt(clip_l, clip_g, bpe_, req.negative_prompt,
-                             (*this).device());
-    align_chunk_counts(pos, neg, clip_l, clip_g, bpe_, (*this).device());
-    // ---- ENCODER OUTPUT TRIPWIRE (MITIGATION, not the cure) --------------
-    // lactose 2026-08-29 boot 23:13:26, job 31823940: this encode returned a
-    // 2x1925x2048 context that was entirely NaN, and so were both pooled
-    // vectors. EVERY existing tripwire fires downstream of here, so the
-    // daemon spent 16 steps x 3 retries x two whole runs -- 48 s of
-    // user-visible burn -- proving over and over that a conditioning which
-    // was already dead produced a dead latent, and the user cancelled. Its
-    // own [nan-provenance] printed the correct verdict ("conditioning NaN =>
-    // text encoder side") only at the very end. Detect it where it is made.
-    //
-    // Checked on the DEVICE tensors, BEFORE the D2H below, so the four
-    // reductions ride the synchronisation the very next line performs anyway
-    // (.detach().cpu() is a blocking copy). One 4-byte readback for all four
-    // flags. NO sync is added to the hot path.
-    //
-    // WHICH tensor is bad names the producer, and that is the diagnostic
-    // value: pooled comes from CLIP-G's stack over CHUNK 0 ALONE (see
-    // encode_prompt, "A1111: pooled comes from first chunk only"), so a bad
-    // pooled implicates CLIP-G on 77 tokens -- identical work to a 1-chunk
-    // prompt, which is why prompt LENGTH cannot be the cause however tempting
-    // the 25-chunk correlation looks. A bad sequence with clean pooled
-    // implicates CLIP-L (the first 768 of the 2048 channels).
-    {
-        const torch::Tensor probe = torch::stack({
-            at::isfinite(pos.sequence).all(),
-            at::isfinite(pos.pooled).all(),
-            at::isfinite(neg.sequence).all(),
-            at::isfinite(neg.pooled).all(),
-        }).to(torch::kCPU);
-        const bool* ok = probe.data_ptr<bool>();
-        if (!(ok[0] && ok[1] && ok[2] && ok[3])) {
-            spdlog::error("[{}] [encode-tripwire] NON-FINITE CONDITIONING from "
-                          "'{}': pos.sequence={} pos.pooled={} neg.sequence={} "
-                          "neg.pooled={} (1=finite) | pos_chunks={} neg_chunks={}. "
-                          "pooled is CLIP-G-only (chunk 0); sequence-only means "
-                          "CLIP-L. Failing the stage; the encoders are dropped so "
-                          "the re-run reloads them COLD.",
-                          (*this).device().str(), (*this).label(),
-                          int(ok[0]), int(ok[1]), int(ok[2]), int(ok[3]),
-                          pos.num_chunks, neg.num_chunks);
-
-            // ---- DIAGNOSTIC PASS. FAILURE PATH ONLY -----------------------
-            //
-            // WRAPPED, AND THE WRAPPER IS LOAD-BEARING. Everything below runs
-            // on a card that has ALREADY produced a non-finite tensor, i.e.
-            // possibly torn weights or a poisoned context, and every reading
-            // launches kernels and blocks on .item()/.to(kCPU). If any of them
-            // threw, it would leave this function as its OWN type -- a
-            // c10::Error, a CUDA OOM, an illegal-memory-access -- and NOT as
-            // NonFiniteConditioning. The stage's catch in stage_decomposers.cpp
-            // is type-specific, so the cold CLIP reacquire would never run.
-            //
-            // Worse, if that escaping exception were OOM-shaped, the runner's
-            // OOM path keeps this stage's own CLIP-L/CLIP-G alive via
-            // keep_set()/sdxl_keep_keys and retries the stage IN PLACE up to
-            // twice on the very copies under suspicion -- silently reproducing
-            // the warm-weights case this whole mitigation exists to break.
-            //
-            // So: a broken diagnostic must never suppress or replace the
-            // primary signal. Swallow anything it throws and fall through to
-            // the NonFiniteConditioning throw regardless.
-            try {
-            // Everything below runs exactly once, on an encode that has
-            // already failed, and never on a healthy one. It exists because
-            // the first occurrence (lactose job 31823940) left a log that
-            // three independent investigations could not resolve: warm/cold
-            // and prompt-content were perfectly confounded, and nothing
-            // recorded WHERE in the stack the NaN appeared. These four
-            // readings break that confound in a single event.
-
-            // (1) WHICH ENCODER, WHICH CHUNK. The 2048 channels are a
-            // concatenation: [0,768) is CLIP-L, [768,2048) is CLIP-G. Chunk
-            // c occupies tokens [c*77,(c+1)*77). Naming the first bad
-            // (chunk, channel-range) pair identifies the producer DIRECTLY,
-            // instead of inferring it from pooled. If only chunk 0 is bad,
-            // that matches pooled's chunk-0-only provenance and prompt
-            // length is exonerated outright.
-            const auto localise = [](const char* side, const torch::Tensor& seq,
-                                     int chunks) {
-                if (!seq.defined() || seq.dim() != 3 || chunks <= 0) return;
-                const int64_t C   = seq.size(2);
-                const int64_t per = seq.size(1) / chunks;
-                const int64_t cut = std::min<int64_t>(768, C);
-                // NaN and inf are DIFFERENT routes to a non-finite tensor (an
-                // overflowed weight arrives as inf; poisoned arithmetic as NaN)
-                // and the old log printed the literal "NaN" for both, which
-                // cost the paren-bomb investigation a cold-reload round trip.
-                int reported = 0;
-                for (int c = 0; c < chunks && reported < 4; ++c) {
-                    const auto sl = seq.slice(1, c * per, (c + 1) * per);
-                    // ONE readback per chunk, not four: this runs while the
-                    // CLIP LoraScope is held EXCLUSIVELY (see the sync note
-                    // on the weight scan below) on an already-unhealthy card.
-                    const auto l = sl.slice(2, 0, cut);
-                    const auto g = cut < C ? sl.slice(2, cut, C) : l.slice(2, 0, 0);
-                    const auto probe = torch::stack({
-                        at::isnan(l).sum(), at::isinf(l).sum(),
-                        at::isnan(g).sum(), at::isinf(g).sum(),
-                    }).to(torch::kCPU);
-                    const int64_t* n = probe.data_ptr<int64_t>();
-                    const int64_t lnan = n[0], linf = n[1];
-                    const int64_t gnan = n[2], ginf = n[3];
-                    if (lnan || linf || gnan || ginf) {
-                        ++reported;
-                        spdlog::error("[encode-tripwire]   {} chunk {}/{}: "
-                                      "CLIP-L[0,{}): nan={} inf={}  "
-                                      "CLIP-G[{},{}): nan={} inf={}",
-                                      side, c, chunks, cut, lnan, linf,
-                                      cut, C, gnan, ginf);
-                    }
-                }
-                if (reported == 0)
-                    spdlog::error("[encode-tripwire]   {}: sequence itself is "
-                                  "finite — only pooled is bad", side);
-            };
-            // (1b) THE EMPHASIS WEIGHTS THEMSELVES. Host-only re-parse on the
-            // failure path (parse_attention is pure string work). max|w| is
-            // 1.1^depth, so this single number indicts or exonerates a
-            // nesting bomb instantly — the paren-bomb investigation had to
-            // pull the prompt from the prod DB to learn it. Numbers only,
-            // NEVER prompt text.
-            const auto wstats = [](const char* side, const std::string& p) {
-                float wmin = std::numeric_limits<float>::infinity();
-                float wmax = -std::numeric_limits<float>::infinity();
-                for (const auto& f : parse_attention(p)) {
-                    // The sentinel is text=="BREAK" AND weight<0 — a bare
-                    // weight<0 test would exclude real (x:-0.5) fragments,
-                    // and apply_emphasis reasons in fabs(), so match it.
-                    if (f.text == "BREAK" && f.weight < 0.0f) continue;
-                    const float a = std::fabs(f.weight);
-                    wmin = std::min(wmin, a);
-                    wmax = std::max(wmax, a);
-                }
-                if (!std::isfinite(wmin)) {
-                    spdlog::error("[encode-tripwire]   {} emphasis weights: "
-                                  "none (empty prompt)", side);
-                    return;
-                }
-                spdlog::error("[encode-tripwire]   {} emphasis |weights|: "
-                              "min={:.4e} max={:.4e}", side, wmin, wmax);
-            };
-            wstats("pos", req.positive_prompt);
-            wstats("neg", req.negative_prompt);
-
-            localise("pos", pos.sequence, pos.num_chunks);
-            localise("neg", neg.sequence, neg.num_chunks);
-
-            // (2) ARE THE RESIDENT WEIGHTS THEMSELVES CORRUPT? The UNet gets
-            // a FULL MODULE SCAN on every nan-retry and the text encoders got
-            // nothing, which is why "the warm device copy was torn" could
-            // never be tested. Clean weights + NaN output = arithmetic;
-            // dirty weights = a residency/allocator fault, and that verdict
-            // arrives without waiting for the cold-reload retry.
-            // ONE SYNC FOR THE WHOLE MODULE, not one per tensor. The obvious
-            // form calls .item<bool>() inside the loop, which blocks on the
-            // device hundreds of times per encoder — and this runs while the
-            // CLIP LoraScope is held EXCLUSIVELY, so every sibling lane on the
-            // card wanting a different LoRA stack on these shared copies waits
-            // out all of it, on a card that is already unhealthy. Build the
-            // per-tensor predicates on device, stack once, read back once.
-            const auto scan = [](const char* name, torch::nn::Module& m) {
-                std::vector<torch::Tensor> flags;
-                std::vector<std::string>   names;
-                const auto add = [&](const std::string& key,
-                                     const torch::Tensor& t, bool is_buf) {
-                    if (!t.defined() || !t.is_floating_point()) return;
-                    flags.push_back(at::isfinite(t).all());
-                    names.push_back(is_buf ? key + " (buffer)" : key);
-                };
-                for (const auto& kv : m.named_parameters(true))
-                    add(kv.key(), kv.value(), false);
-                for (const auto& kv : m.named_buffers(true))
-                    add(kv.key(), kv.value(), true);
-                const std::size_t n = flags.size();
-                std::size_t bad = 0;
-                std::string first;
-                if (n > 0) {
-                    const torch::Tensor all = torch::stack(flags).to(torch::kCPU);
-                    const bool* ok = all.data_ptr<bool>();
-                    for (std::size_t i = 0; i < n; ++i) {
-                        if (!ok[i]) {
-                            ++bad;
-                            if (first.empty()) first = names[i];
-                        }
-                    }
-                }
-                spdlog::error("[encode-tripwire]   {} WEIGHT SCAN: {} float "
-                              "tensors, {} non-finite{}. {}",
-                              name, n, bad,
-                              first.empty() ? std::string()
-                                            : (" first='" + first + "'"),
-                              bad ? "RESIDENT WEIGHTS ARE CORRUPT — this is a "
-                                    "residency/allocator fault, not arithmetic."
-                                  : "weights are clean — the NaN is produced by "
-                                    "ARITHMETIC, not a torn weight.");
-            };
-            scan("CLIP-L", *clip_l);
-            scan("CLIP-G", *clip_g);
-
-            // (3) REPRODUCIBILITY ON THE SAME WARM WEIGHTS. If a second
-            // encode of the same prompt against the same resident copy comes
-            // back clean, the first one was corrupted transiently and the
-            // fault is in the allocator/stream domain. If it NaNs again, the
-            // state is deterministic and the cold reload forced by the stage
-            // becomes the discriminator between corrupt-weights and
-            // content-dependent arithmetic.
-            {
-                const auto again = encode_prompt(clip_l, clip_g, bpe_,
-                                                 req.positive_prompt,
-                                                 (*this).device());
-                const bool rep =
-                    !at::isfinite(again.sequence).all().item<bool>() ||
-                    !at::isfinite(again.pooled).all().item<bool>();
-                spdlog::error("[encode-tripwire]   IN-PLACE RE-ENCODE, same warm "
-                              "weights, same prompt: {}. {}",
-                              rep ? "NaN AGAIN" : "CLEAN",
-                              rep ? "Deterministic in the current state — the "
-                                    "cold reload on the re-run now separates "
-                                    "corrupt-weights from content-dependent "
-                                    "arithmetic."
-                                  : "TRANSIENT — the same weights encode this "
-                                    "prompt correctly one call later, so the "
-                                    "first encode was corrupted in flight. "
-                                    "Look at the allocator/stream domain, NOT "
-                                    "at CLIP numerics.");
-            }
-
-            // (4) MAKE IT REPRODUCIBLE OFFLINE. The prompt lives in the prod
-            // DB, which is off limits for investigation, so without this the
-            // failing input cannot be replayed at all. Hash + length + a
-            // bounded preview identify it without dumping user text wholesale.
-            // NO PROMPT TEXT. An earlier revision logged a 160-char "preview",
-            // which for most real prompts is the WHOLE prompt, in cleartext at
-            // ERROR level, for an adult-content workload. The prod DB is
-            // already treated as off limits for investigation for exactly that
-            // reason; writing the same text into a log everyone greps is not a
-            // smaller version of that decision. Hash + length + chunk count is
-            // enough to recognise a recurrence and to match the job by id.
-            //
-            // std::hash is NOT stable across builds or libstdc++ versions, so
-            // it correlates occurrences WITHIN one binary only. That is the
-            // intended use (is this the same prompt failing again this boot?);
-            // for cross-rebuild identity, join on the job id instead.
-            spdlog::error("[encode-tripwire]   PROMPT FINGERPRINT: pos hash={:016x} "
-                          "len={} chunks={} | neg hash={:016x} len={} chunks={} "
-                          "(text deliberately not logged; join on the job id)",
-                          std::hash<std::string>{}(req.positive_prompt),
-                          req.positive_prompt.size(), pos.num_chunks,
-                          std::hash<std::string>{}(req.negative_prompt),
-                          req.negative_prompt.size(), neg.num_chunks);
-            } catch (const std::exception& de) {
-                spdlog::error("[encode-tripwire]   DIAGNOSTIC PASS ITSELF FAILED: "
-                              "{} — the readings above are incomplete, but the "
-                              "conditioning was still non-finite and the stage "
-                              "still fails cold.", de.what());
-            } catch (...) {
-                spdlog::error("[encode-tripwire]   DIAGNOSTIC PASS ITSELF FAILED "
-                              "(non-std exception) — readings incomplete; the "
-                              "stage still fails cold.");
-            }
-
-            throw NonFiniteConditioning(
-                "text encoder produced a non-finite conditioning tensor — "
-                "failing the stage at the point of production");
-        }
+    for (const auto& [text, chunks] : req.prepared_prompts->by_text) {
+        const auto side = encode_prepared_prompt(clip_l, clip_g, chunks, device());
+        const auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
+            side.sequence.options().dtype(torch::kInt32));
+        fp8::nan_flag_first(side.sequence, first_bad, 0);
+        fp8::nan_flag_first(side.pooled, first_bad, 0);
+        if (first_bad.item<int>() != std::numeric_limits<int>::max())
+            throw NonFiniteConditioning("text encoder produced nonfinite conditioning");
+        out.by_text.emplace(text, EncodedPrompt{
+            side.sequence.detach().cpu(), side.pooled.detach().cpu(), side.num_chunks});
     }
-    out.pos_sequence = pos.sequence.detach().cpu();
-    out.pos_pooled   = pos.pooled.detach().cpu();
-    out.pos_chunks   = pos.num_chunks;
-    out.neg_sequence = neg.sequence.detach().cpu();
-    out.neg_pooled   = neg.pooled.detach().cpu();
-    out.neg_chunks   = neg.num_chunks;
-    // Release our HANDLES on the text encoders -- not the modules. They stay
-    // resident in the content-addressed cache, so the next encode is a hit; what
-    // changes is that they become genuinely evictable.
-    //
-    // The policy below is unchanged and correct. What was missing is that it
-    // could not be carried out: holding a strong member made the cache's unload
-    // hook see use_count() > 1 and DECLINE, so "lazily evict if and only if
-    // there's a deficit" silently meant "never evict", and the deficit turned
-    // into a placement DEFER instead. The last use of clip_l/clip_g is
-    // align_chunk_counts above, so this is the correct point to let go.
-    (*this).release_clip_handles();
-
-    // Don't unconditionally unload CLIPs here. EXPECTATIONS §3 / §5(2)
-    // says "Maximise model residency. Models stay loaded until something
-    // else needs the space." The next stage's `ensure_vram_for_stage`
-    // will lazily evict CLIPs if and only if there's a deficit — and
-    // when it does, it does so via the two-tier reserve_for path with
-    // the cost-aware planner, which is strictly better than blind drop.
-    //
-    // The b0155cd workaround that lived here predated the lazy-eviction
-    // path; with that path proven, keeping CLIPs resident enables the
-    // scheduler's residency_bonus to co-locate the next same-checkpoint
-    // request on this GPU (UNet+LoRA placement requirement, EXPECTATIONS
-    // §5).
+    release_clip_handles();
     return out;
 }
 
@@ -4757,17 +3906,6 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
     return out;
 }
 
-GeneratedImage SDXLPipeline::generate_hires_from_image(const GeneratedImage& base,
-                                                       const GenerateParams& req) {
-    apply_vae_dtype(req);
-    if (req.hires_upscale <= 1.001f) {
-        throw std::invalid_argument(
-            "generate_hires_from_image called with hires_upscale <= 1");
-    }
-    return sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
-                              upscaler_aux_finder_, req, /*resume_base_image=*/&base);
-}
-
 GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
                                                 const GenerateParams& req)
 {
@@ -4850,7 +3988,7 @@ SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
     const auto host = torch::from_blob(const_cast<std::uint8_t*>(upscaled.rgb.data()),
         {height, width, 3}, torch::TensorOptions().dtype(torch::kUInt8));
     const auto image = host.to(device(), inference_dtype()).permute({2, 0, 1})
-        .unsqueeze(0).div(255.0f).clamp(0.0f, 1.0f);
+        .unsqueeze(0).contiguous().div(255.0f).clamp(0.0f, 1.0f);
     const auto latent = sdxl_vae_encode_to_latent(*this, image, inference_dtype(),
         req.vae_tile_overlap, {ComponentKind::VAE});
     HiresEncodeResult result;
@@ -4897,21 +4035,14 @@ SDXLPipeline::hires_denoise_only(const torch::Tensor& x_hr_cpu,
     // The skip-encode fast path inside sdxl_generate_impl gates on
     // non-regional + no CLIP-LoRAs; pre is silently ignored in those
     // cases (encode runs locally).
-    SdxlPreEncodedIn pin{};
-    if (pre && pre->pos_sequence.defined() && pre->neg_sequence.defined()) {
-        pin.pos_sequence = pre->pos_sequence;
-        pin.pos_pooled   = pre->pos_pooled;
-        pin.pos_chunks   = pre->pos_chunks;
-        pin.neg_sequence = pre->neg_sequence;
-        pin.neg_pooled   = pre->neg_pooled;
-        pin.neg_chunks   = pre->neg_chunks;
-    }
+    if (!pre || !pre->valid())
+        throw std::logic_error("SDXL generation requires prepared conditioning");
     (void)sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
                              upscaler_aux_finder_, req,
                              /*resume_base_image=*/&stub,
                              /*resume_image_pre_upscaled=*/true,
                              &split,
-                             pin.valid() ? &pin : nullptr,
+                             pre,
                              &hr);
     PreDecodeResult out;
     out.x_final = split.x_final;
@@ -4920,37 +4051,6 @@ SDXLPipeline::hires_denoise_only(const torch::Tensor& x_hr_cpu,
     return out;
 }
 
-namespace {
-
-// Per-LoRA-stack equality. Order matters (LoRAs are applied as a sequence).
-bool lora_stacks_match(const std::vector<LoraRequest>& a,
-                       const std::vector<LoraRequest>& b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (a[i].name != b[i].name) return false;
-        // Float-equality is fine here: scales come from the same query-string
-        // parse, so identical strings → identical bits.
-        if (a[i].scale != b[i].scale) return false;
-    }
-    return true;
-}
-
-}  // namespace
-
-std::vector<GeneratedImage>
-SDXLPipeline::generate_batch(const std::vector<GenerateParams>& reqs) {
-    if (!reqs.empty()) apply_vae_dtype(reqs.front());  // batch shares dtype
-    return sdxl_generate_batch_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
-                                     upscaler_aux_finder_, reqs);
-}
-
-// §7.10.7 authoritative batch-compatibility predicate — pipeline-instance-free so
-// the SCHEDULER coalescer groups by the EXACT same rules the executor's batched
-// forward enforces (no parallel/looser signature can let incompatible reqs fuse
-// and get silently coerced onto reqs[0]'s settings). Only SDXL batches in v1; other
-// families never fuse. Per-sample seed / prompt / negative_prompt / cfg_scale are
-// intentionally NOT compared (the batched mix handles them per-row).
 bool generate_needs_advanced_cond(const GenerateParams& p) {
     // Mirrors what sdxl_generate_impl derives at its top. Factored out because
     // TWO places need the same answer and they had silently diverged: the
@@ -4993,61 +4093,5 @@ bool generate_needs_advanced_cond(const GenerateParams& p) {
         return true;
     }
 }
-
-bool generate_params_can_batch(ModelFamily fam, const GenerateParams& a, const GenerateParams& b) {
-    if (fam != ModelFamily::SDXL)     return false;
-    // Regional / composable-AND / scheduled / weighted prompts: refuse. The
-    // batched executor has no branch for any of them, so fusing one would drop
-    // the feature silently — `[a|b]` alternation degrades to the literal token
-    // stream at 0.909 weight (parse_attention reads '[' as de-emphasis), and an
-    // AND-composed prompt loses every subprompt but the concatenation. Checked
-    // on BOTH sides: a compatible peer must not drag an incompatible one in.
-    if (generate_needs_advanced_cond(a) || generate_needs_advanced_cond(b)) return false;
-    if (a.model      != b.model)      return false;
-    if (a.width      != b.width)      return false;
-    if (a.height     != b.height)     return false;
-    if (a.steps      != b.steps)      return false;
-    if (a.prediction != b.prediction) return false;
-    if (a.zsnr       != b.zsnr)       return false;
-    // Different sampler or scheduler → different sigma schedule + different
-    // per-step update math → batching would silently coerce one of them.
-    if (parse_sampler(a.sampler)   != parse_sampler(b.sampler))   return false;
-    if (parse_scheduler(a.scheduler) != parse_scheduler(b.scheduler)) return false;
-    // Hires fix in v1: refuse to batch (different reqs may hit different paths).
-    if (a.hires_upscale > 1.001f || b.hires_upscale > 1.001f) return false;
-    // img2img / inpaint in v1: refuse to batch outright. sdxl_generate_batch_impl
-    // builds the batch latent from per-sample noise ONLY — it never consults
-    // init_image / init_mask / denoising_strength (nor the inpaint fill/blur/
-    // full-res/mask-invert/soft-inpaint state that the img2img+inpaint forward
-    // consumes). Fusing an init-bearing job would silently coerce it onto the
-    // txt2img path (or onto another job's init state) → wrong image. txt2img
-    // fuses with txt2img only; any init_image/init_mask on either side blocks.
-    if (!a.init_image.empty() || !b.init_image.empty()) return false;
-    if (!a.init_mask.empty()  || !b.init_mask.empty())  return false;
-    if (a.vae_tile_size    != b.vae_tile_size)    return false;
-    if (a.vae_tile_overlap != b.vae_tile_overlap) return false;
-    if (!lora_stacks_match(a.loras, b.loras))     return false;
-    // VAE source must agree — the pipeline only binds one bundle per batch,
-    // so different overrides can't be served together.
-    if (a.vae_override != b.vae_override) return false;
-    if (a.vae_dtype != b.vae_dtype) return false;
-    // DeepCache: sdxl_generate_batch_impl has NO feature-reuse branch — it never
-    // builds a UNetCache — so a fused member silently runs at full cost with no
-    // caching. DeepCache is an APPROXIMATION, so that is an output change, not
-    // just a slowdown: a caller who asked for cache_interval=2 gets a different
-    // image from the one the single path would produce.
-    //
-    // Refuse to fuse anything that asked for it, rather than fusing and
-    // dropping it. The default is 1 (off), so this costs nothing on the common
-    // path and only excludes requests that explicitly opted in.
-    if (a.cache_interval > 1 || b.cache_interval > 1) return false;
-    return true;
-}
-
-bool SDXLPipeline::can_batch(const GenerateParams& a, const GenerateParams& b) const {
-    return generate_params_can_batch(ModelFamily::SDXL, a, b);
-}
-
-// (detect_sdxl_markers REMOVED — zero callers.)
 
 }  // namespace foxburrow

@@ -95,7 +95,6 @@ public:
     void set_bundle(Bundle bundle) override;
     void invalidate_loaded() override;
     // Produces an MP4, not a GeneratedImage — every path goes through the DAG.
-    GeneratedImage generate(const GenerateParams& req) override;
 
     torch::Device   device()          const { return device_; }
     c10::ScalarType inference_dtype() const { return dtype_; }

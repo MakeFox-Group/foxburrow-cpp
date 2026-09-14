@@ -3,15 +3,26 @@
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/stage_model_identity.hpp"
+#include "foxburrow/tokenization.hpp"
 
 #include <array>
 #include <functional>
 #include <mutex>
+#include <map>
 
 namespace foxburrow {
 
 class Job;
 class ModelBase;
+
+struct PreparedSdxlPrompt {
+    std::vector<PromptChunk> clip_l, clip_g;
+};
+struct PreparedSdxlPrompts {
+    std::map<std::string, PreparedSdxlPrompt> by_text;
+};
+std::shared_ptr<const PreparedSdxlPrompts> prepare_sdxl_prompts_host(
+    const GenerateParams& req, const ClipBPE& tokenizer);
 
 struct PreparedSdxlWeights {
     FileContentIdentity base;
@@ -48,7 +59,8 @@ public:
         Job& owner, bool cached_only, bool require_bake, const Builder& build);
     std::shared_ptr<const PreparedSdxlWeights> snapshot() const;
     std::string commitment() const;
-    void prepare_image_inputs(Job& owner, const GenerateParams& req);
+    void prepare_image_inputs(Job& owner, const GenerateParams& req, const ClipBPE& tokenizer);
+    std::shared_ptr<const PreparedSdxlPrompts> prompt_inputs() const;
     std::shared_ptr<const PreparedInpaint> image_inputs() const;
     std::size_t component_bytes(ModelSubkind component, const torch::Device& device) const;
     ModelRef model_ref(const ModelRef& declared) const override;
@@ -61,6 +73,7 @@ private:
     mutable std::mutex mu_;
     std::weak_ptr<PreparedSdxlWeights> weights_;
     std::weak_ptr<const PreparedInpaint> image_inputs_;
+    std::weak_ptr<const PreparedSdxlPrompts> prompt_inputs_;
     std::string label_;
     std::string commitment_;
     std::string stack_sig_;

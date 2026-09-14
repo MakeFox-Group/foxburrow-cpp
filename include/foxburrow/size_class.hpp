@@ -109,6 +109,10 @@ struct SlotTensor {
     std::size_t          offset = 0;   // bump offset within the slot
 };
 
+// Descriptor-only counterpart; `bytes`/`offset` inputs are ignored. Order,
+// names, final dtypes and shapes use the same hash as the module walk.
+[[nodiscard]] ModuleLayout tensor_layout(const std::vector<SlotTensor>& tensors);
+
 [[nodiscard]] std::vector<SlotTensor> module_tensor_map(
     torch::nn::Module& m, c10::ScalarType float_dtype);
 

@@ -54,8 +54,8 @@ TORCH_MODULE(WindowAttention);
 struct SwinBlockImpl : torch::nn::Module {
     SwinBlockImpl(int dim, int num_heads, int window_size,
                   int shift_size, double mlp_ratio = 4.0);
-    // x: [B, L=H*W, C]. H, W set on the module before each call.
-    torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& attn_mask);
+    // x: [B, L=H*W, C]. Geometry belongs to the invocation, not shared weights.
+    torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& attn_mask, int H, int W);
 
     foxburrow::nn::LayerNorm norm1{nullptr};
     WindowAttention attn{nullptr};
@@ -66,8 +66,6 @@ struct SwinBlockImpl : torch::nn::Module {
     int num_heads_;
     int window_size_;
     int shift_size_;
-    int H_ = 0;
-    int W_ = 0;
 };
 TORCH_MODULE(SwinBlock);
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/anima_text.hpp"
+
 #include "foxburrow/pipeline.hpp"
 
 #include <torch/torch.h>
@@ -59,7 +61,6 @@ public:
     // injected cache pointer a caller could forget) and the AnimaCheckpoint bag
     // it fed (a per-FILE host store that double-charged the per-COMPONENT master).
     void invalidate_loaded() override;
-    GeneratedImage generate(const GenerateParams& req) override;
 
     // ──────────────────────── stage-DAG accessors ────────────────────────
     torch::Device   device()          const;
@@ -105,27 +106,10 @@ public:
         torch::Tensor t5w;   // [1, Nt]  float — A1111 per-token emphasis
     };
 
-    // Anima uses classifier-free guidance, so the text-encode stage must carry
-    // BOTH the positive and negative conditioning (Qwen3 hidden + T5 ids) to the
-    // dit-sample stage. (Z-Image is guidance-distilled and needs only one.)
-    struct TextCond {
-        torch::Tensor qh_pos;   // [1, Nq_pos, 1024]  inference dtype
-        torch::Tensor qh_neg;   // [1, Nq_neg, 1024]
-        torch::Tensor t5_pos;   // [1, Nt_pos]  int64
-        torch::Tensor t5_neg;   // [1, Nt_neg]  int64
-        torch::Tensor t5w_pos;  // [1, Nt_pos]  float — A1111 per-token emphasis (empty ⇒ all 1.0)
-        torch::Tensor t5w_neg;  // [1, Nt_neg]  float
-    };
-
-    // Encode ONE resolved prompt (A1111 attention markup stripped + per-T5-token weights)
-    // → Qwen3 hidden context + T5 ids + weights. Reused by stage_text_encode (pos/neg) AND
-    // by run_dit_sampler's advanced-conditioning path (scheduling/alternation/AND/regional),
-    // which re-encodes per schedule-segment / per region with Qwen kept resident.
-    // load_qwen() is invoked internally.
-    SingleCond encode_one(const std::string& prompt);
-
-    // Tokenize (qwen raw + t5) and run Qwen3-0.6B for pos & neg, applying the
-    // final RMSNorm. load_qwen() is invoked internally.
+    // All unique prepared prompts share three packed tensors. Immutable CPU
+    // offsets recover individual sequences after movement to another GPU.
+    struct TextCond { torch::Tensor qh, t5, t5w; };
+    SingleCond encode_one(const PreparedAnimaPrompt& prompt);
     TextCond stage_text_encode(const GenerateParams& req);
 
     // Initial noise latent [1, 16, H/8, W/8] fp32 on the pipeline's device.

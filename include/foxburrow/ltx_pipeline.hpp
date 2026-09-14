@@ -196,10 +196,6 @@ public:
     ModelFamily family() const override { return ModelFamily::LTX; }
     void set_bundle(Bundle bundle) override;
     void invalidate_loaded() override;
-    // LTX produces an MP4, not a GeneratedImage — same as Wan. GenerateJob::
-    // decomposes() returns true for LTX and every path goes through the DAG.
-    GeneratedImage generate(const GenerateParams& req) override;
-
     torch::Device   device()          const { return device_; }
     c10::ScalarType inference_dtype() const { return dtype_; }
 
@@ -218,7 +214,8 @@ public:
     static Geometry geometry_for(const GenerateParams& req);
 
     // ──────────────────────── stage entry points ────────────────────────
-    torch::Tensor stage_text_encode(const GenerateParams& req);   // -> [1,T,4096]
+    torch::Tensor stage_text_encode(const GenerateParams& req,
+                                    const PreparedLtxText& prepared); // -> [B,T,6144]
     torch::Tensor stage_connect(const GenerateParams& req,
                                 const torch::Tensor& ctx);        // -> [1,T,4096]
     // I2V ONLY. TAE-encodes req.init_image into the single clean conditioning

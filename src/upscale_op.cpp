@@ -79,8 +79,9 @@ UpscaleResult run_upscale(const UpscaleParams& params, torch::Device device,
     out.output_w = static_cast<int>(up.size(3));
 
     // ---- Encode -----------------------------------------------------------
-    auto out_u8 = (up * 255.0f).round().clamp(0.0f, 255.0f)
-                      .to(torch::kUInt8).cpu()
+    auto scaled = up * 255.0f;
+    scaled.round_().clamp_(0.0f, 255.0f);
+    auto out_u8 = scaled.to(torch::kUInt8).cpu()
                       .squeeze(0).permute({1, 2, 0}).contiguous();
     const auto t4 = std::chrono::steady_clock::now();
     std::span<const std::uint8_t> rgb_span(

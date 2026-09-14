@@ -16,13 +16,22 @@ namespace foxburrow {
 // mirror their actual forward expressions, so eager temporary lifetime follows
 // the same C++ evaluation and scope rules as execution.
 class ResourceLiveness {
-    struct State { std::size_t live = 0, peak = 0; };
+    struct State {
+        std::size_t live = 0, peak = 0, graph_pool = 0, graph_slots = 0;
+        bool capture = false;
+        std::vector<std::size_t> free_slots;
+    };
     struct Allocation {
         std::shared_ptr<State> state;
         std::size_t bytes = 0;
-        ~Allocation() { assert(state->live >= bytes); state->live -= bytes; }
+        ~Allocation() {
+            assert(state->live >= bytes);
+            state->live -= bytes;
+            if (bytes && state->capture) state->free_slots.push_back(bytes);
+        }
     };
 public:
+    explicit ResourceLiveness(bool capture = false) { state_->capture = capture; }
     struct Value {
         std::vector<std::int64_t> shape;
         c10::ScalarType dtype = c10::kFloat;
@@ -38,9 +47,24 @@ public:
         return checked_resource_mul(elements, c10::elementSize(dtype));
     }
     Value tensor(std::vector<std::int64_t> shape, c10::ScalarType dtype) {
-        const auto count = aligned_device_tensor_bytes(bytes(shape, dtype));
+        auto count = aligned_device_tensor_bytes(bytes(shape, dtype));
         auto storage = std::make_shared<Allocation>();
         storage->state = state_;
+        if (state_->capture && count) {
+            auto selected = state_->free_slots.end();
+            for (auto it = state_->free_slots.begin(); it != state_->free_slots.end(); ++it)
+                if (*it >= count && (selected == state_->free_slots.end() || *it < *selected)) selected = it;
+            if (selected != state_->free_slots.end()) {
+                count = *selected;
+                state_->free_slots.erase(selected);
+            } else {
+                // Every later destructor has a reserved no-allocation return
+                // slot, matching graph storage reuse without destructor throws.
+                state_->free_slots.reserve(state_->graph_slots + 1);
+                state_->graph_pool = checked_resource_add(state_->graph_pool, count);
+                ++state_->graph_slots;
+            }
+        }
         state_->live = checked_resource_add(state_->live, count);
         storage->bytes = count;
         state_->peak = std::max(state_->peak, state_->live);
@@ -56,8 +80,16 @@ public:
         return {std::move(shape), source.dtype, source.storage};
     }
     void scratch(std::size_t count) {
-        state_->peak = std::max(state_->peak, checked_resource_add(state_->live, aligned_device_tensor_bytes(count)));
+        if (state_->capture) {
+            if (count > static_cast<std::size_t>(INT64_MAX))
+                throw std::overflow_error("graph scratch extent overflow");
+            (void)tensor({static_cast<std::int64_t>(count)}, c10::kByte);
+        } else {
+            state_->peak = std::max(state_->peak, checked_resource_add(state_->live,
+                aligned_device_tensor_bytes(count)));
+        }
     }
+    std::size_t graph_pool_bytes() const noexcept { return state_->graph_pool; }
     std::size_t peak_bytes() const noexcept { return state_->peak; }
 private:
     std::shared_ptr<State> state_ = std::make_shared<State>();

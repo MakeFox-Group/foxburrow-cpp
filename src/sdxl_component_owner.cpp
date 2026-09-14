@@ -1,4 +1,5 @@
 #include "foxburrow/residency.hpp"
+#include "foxburrow/component_id.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // emptyStockCache in invalidate_components
 #include "foxburrow/gpus.hpp"   // was reached transitively via the ledger header
 #include "foxburrow/sdxl_pipeline.hpp"
@@ -593,7 +594,7 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
         // Identity is the checkpoint's CLIP-L payload, so two merges that ship
         // the same text encoder share one master and one residency entry.
         const ContentKey key{ModelRef{ModelFamily::SDXL, ModelSubkind::SdxlClipL, lbl},
-                             sdxl_ckpt_->clip_l_payload};
+                             component_representation_hash(sdxl_ckpt_->clip_l_payload, inference_dtype_, "clip_l")};
         auto model = clip_l_store().get_or_produce(key, lbl, inference_dtype_, evp,
                                                    sdxl_ckpt_, "clip_l");
         Gpu& card      = Gpus::instance().card(device_.index());
@@ -714,7 +715,7 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
             evp = baked_evict_priority_;
         }
         const ContentKey key{ModelRef{ModelFamily::SDXL, ModelSubkind::SdxlClipG, lbl},
-                             sdxl_ckpt_->clip_g_payload};
+                             component_representation_hash(sdxl_ckpt_->clip_g_payload, inference_dtype_, "clip_g")};
         auto model = clip_g_store().get_or_produce(key, lbl, inference_dtype_, evp,
                                                    sdxl_ckpt_, "clip_g");
         Gpu& card      = Gpus::instance().card(device_.index());

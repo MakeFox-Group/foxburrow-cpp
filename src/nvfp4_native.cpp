@@ -1,3 +1,4 @@
+#include "foxburrow/size_class.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
@@ -104,7 +105,7 @@ std::shared_ptr<const LinearPlan> prepare_linear(int device, std::int64_t m,
         "nvfp4: no supported planned GEMM algorithm for ", m, "x", n, "x", k);
     auto plan = std::make_shared<LinearPlan>();
     plan->cuda_index = device; plan->m = m; plan->n = n; plan->k = k;
-    plan->with_bias = with_bias; plan->workspace_bytes = selected.workspaceSize;
+    plan->with_bias = with_bias; plan->workspace_bytes = aligned_device_tensor_bytes(selected.workspaceSize);
     plan->algorithm = std::make_shared<cublasLtMatmulAlgo_t>(selected.algo);
     {
         std::lock_guard lock(mutex);

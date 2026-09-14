@@ -74,6 +74,8 @@ struct ComponentTenancy {
     // cannot answer that: two checkpoints have different names and identical
     // component bytes all the time.
     ComponentPayloadHash  payload{};
+    // Physical-card split slot; -1 identifies a copy shared across lanes.
+    int                  copy_lane = -1;
     std::size_t           bytes = 0;
     double                evict_priority = 1.0;
     // Adopt already pinned, for components pinned by POLICY rather than by a
@@ -120,6 +122,7 @@ struct ResidentComponent {
     // falls with whatever happens to be mid-forward, and the bot routes against
     // a number that was only ever true between two jobs.
     bool                 policy_pinned = false;
+    int                  copy_lane = -1;
 };
 
 // EvictionCost / estimate_eviction are GONE. "What would displacing a tenant

@@ -4,6 +4,8 @@
 
 namespace foxburrow {
 struct PreparedSdxlWeights;
+struct PreparedSdxlPrompts;
+struct GenerateParams;
 enum class SdxlConvolutionOperation { Denoise, Decode, Encode };
 
 // Queries every convolution geometry in the selected SDXL operation from the
@@ -21,5 +23,9 @@ namespace foxburrow {
 std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     const PreparedSdxlWeights& prepared, const Gpu& card,
     const std::vector<ContentKey>& components, int width, int height,
-    bool encode, int overlap, int max_tile_batch, int requested_tile = 0);
+    bool encode, int overlap, int max_tile_batch, int requested_tile,
+    const GenerateParams& request);
+std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeights& prepared,
+    const PreparedSdxlPrompts& prompts, const Gpu& card, const std::vector<ContentKey>& components);
+
 }

@@ -3,6 +3,10 @@
 #include "foxburrow/residency.hpp"    // component_tenant
 
 #include "foxburrow/content_digest.hpp"
+#include "foxburrow/model_source.hpp"
+#include "foxburrow/dtype.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_cache.hpp"
 #include "foxburrow/model_loader_gate.hpp"   // bound concurrent cold disk reads
@@ -33,41 +37,41 @@ public:
     // unpinned, and a master first created pinned for one card registered
     // pinned=true on another.
     using PinPredicate = std::function<bool(int cuda_index)>;
-    BgremoverModel(ContentKey key, FileContentIdentity source, std::string label,
+    BgremoverModel(ContentKey key, ModelSource source, std::string label,
                    c10::ScalarType dtype, PinPredicate pinned)
         : Model<LoadedBiRefNet>(std::move(key)), source_(std::move(source)),
           label_(std::move(label)), dtype_(dtype), pinned_(std::move(pinned)) {}
 
     // host_bytes() now comes from Model<LoadedBiRefNet>'s default: master_.bytes().
 
-    // PHASE A (plan §2/§6): read the weights ONCE into the host master, in the
-    // dtype the device will want, then let the file go. Called by the POOL
-    // PRODUCER -- ModelPool charges resident_ from host_bytes() at INSERT, so
-    // filling lazily in materialise() would insert the master at zero bytes and
-    // its budget would never be enforced.
-    //
-    // BiRefNet's architecture is FIXED (build_birefnet default-constructs
-    // BiRefNet()), so unlike the upscaler there is no config to capture -- phase
-    // B just constructs and pours. Building a throwaway CPU model here rather
-    // than reading the safetensors by hand is deliberate: it reuses
-    // load_state_dict_with_prefix's exact name mapping and missing/unused
-    // accounting, so the master cannot diverge from what the loader would
-    // produce.
+    c10::ScalarType dtype() const noexcept { return dtype_; }
+
     void produce_host_master() {
-        if (master()) return;
-        LoadedBiRefNet cpu = build_birefnet(source_.path, torch::kCPU, dtype_, source_.version);
-        // dtype_ here so load_into takes its matched-dtype fast path (one
-        // staged byte copy) instead of converting per tensor on every card.
-        auto w = std::make_shared<Weights>(label_, /*prefix=*/"",
-                                           dtype_, /*home_node=*/-1);
-        auto stash = [&](auto named) {
-            for (const auto& kv : named)
-                w->insert(kv.key(), kv.value().detach().contiguous());
+        SafetensorsFile::TensorPreparations transforms;
+        for (const auto& key : source_.keys()) {
+            const auto entry = source_.get(key);
+            const auto stored = safetensors_dtype_to_torch(entry->dtype);
+            if (c10::isFloatingType(stored)) transforms.emplace_back(key, dtype_);
+        }
+        auto source_owner = source_.prepare(key().ref, transforms);
+        const auto file = source_.read();
+        const auto shape = BiRefNet();
+        auto weights = std::make_shared<Weights>(label_, "", dtype_, file->home_node());
+        const auto collect = [&](const auto& named) {
+            for (const auto& kv : named) {
+                const auto entry = file->get(kv.key());
+                if (!entry || entry->shape != kv.value().sizes().vec())
+                    throw std::runtime_error("BiRefNet required tensor missing or wrong shape: " + kv.key());
+                const auto wanted = kv.value().is_floating_point() ? dtype_ : kv.value().scalar_type();
+                auto tensor = file->materialize_ready(kv.key(), wanted);
+                weights->retain_storage(file->storage_for(tensor.const_data_ptr()));
+                weights->insert(kv.key(), std::move(tensor));
+            }
         };
-        stash(cpu.model->named_parameters());
-        stash(cpu.model->named_buffers());
-        w->finalize();
-        set_master(std::move(w));
+        collect(shape->named_parameters());
+        collect(shape->named_buffers());
+        weights->finalize();
+        set_master(std::move(weights));
     }
 
 protected:
@@ -93,32 +97,17 @@ protected:
                     "bgremover '", label_, "': host master is absent -- "
                     "produce_host_master() did not run before materialise");
 
-        // PHASE B: construct the fixed shape, then pour the master in. No disk,
-        // no parse, no dtype conversion -- every copy_ below is a straight H2D.
-        // build_birefnet_structure, NOT `BiRefNet(); to(dev,dtype)`. Module::to
-        // casts integer buffers too, so the Swin relative_position_index must be
-        // restored to int64 -- open-coding construction here dropped that and
-        // produced the documented "gather(): Expected dtype int32/int64"
-        // explosion inside WindowAttention on the first bgremove.
         auto loaded = std::make_shared<LoadedBiRefNet>();
-        loaded->model = build_birefnet_structure(dev, dtype_);
-        // Weights::load_into, NOT a hand-rolled copy_ loop: it DMAs through
-        // PinnedStagingRing::copy_h2d and reports missing/unused, so a master
-        // that disagrees with its module says so rather than half-filling it.
-        {
-            torch::NoGradGuard ng;
-            const auto st = master()->load_into(*loaded->model, dev, dtype_);
-            TORCH_CHECK(st.missing.empty(),
-                        "bgremover '", label_, "': host master is missing ",
-                        st.missing.size(), " tensor(s), first '",
-                        st.missing.front(), "' -- phase A and phase B disagree "
-                        "about the module's shape");
-        }
+        loaded->model = BiRefNet();
+        const auto stats = restore_module_from_host(*loaded->model, *master(), dev, dtype_);
+        if (!stats.missing.empty() || !stats.shape_mismatches.empty())
+            throw std::runtime_error("BiRefNet host master and device structure disagree");
         loaded->model->eval();
         loaded->bytes = resident_module_bytes(*loaded->model, dev);
         const std::size_t footprint = loaded->bytes;
 
         DeviceCopy copy(loaded, footprint);
+        publish_writer_fence(copy.mutation_mu_ptr(), dev);
         if (g.has_residency()) {
             ComponentTenancy re;
             re.family  = "bgremover";
@@ -144,7 +133,7 @@ protected:
     }
 
 private:
-    FileContentIdentity source_;
+    ModelSource source_;
     std::string           label_;
     c10::ScalarType       dtype_;
     PinPredicate          pinned_;
@@ -202,9 +191,16 @@ std::vector<std::string> BgremoverCache::available_names() const {
     return {uniq.begin(), uniq.end()};
 }
 
-std::shared_ptr<LoadedBiRefNet> BgremoverCache::get(const std::string& name, torch::Device device,
-                                   c10::ScalarType dtype)
-{
+std::shared_ptr<ModelBase> BgremoverCache::prepare(const std::string& requested,
+                                                 c10::ScalarType dtype) {
+    if (fb::ExecutionScope::current())
+        throw std::logic_error("background-remover preparation cannot occupy GPU execution");
+    std::string name = requested;
+    if (name.empty()) {
+        const auto names = available_names();
+        if (names.empty()) throw std::runtime_error("no background-remover models installed");
+        name = names.front();
+    }
     // Snapshot the discovery dirs for this load (the producer runs out of our
     // lock; dirs_ is our state under meta_mu_). The pin state is NOT snapshotted
     // — see pin_pred below.
@@ -229,11 +225,10 @@ std::shared_ptr<LoadedBiRefNet> BgremoverCache::get(const std::string& name, tor
             "' (checked " + std::to_string(dirs_snapshot.size()) + " dir(s))");
     }
 
-    auto& gpu = Gpus::instance().card(device.index());
-    const auto source = file_content_identity(path);
+    const ModelSource source(path);
     ContentKey key;
     key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Bgremover, name};
-    key.hash = payload_hash_of(source.sha256 + ":" + std::string(to_string(key.ref.subkind)));
+    key.hash = component_representation_hash(payload_hash_of(source.content_tag()), dtype, "birefnet");
 
     // §6: produce opens, converts, closes. Filling the host master HERE (inside
     // the producer) rather than on first materialise is what lets ModelPool
@@ -243,15 +238,24 @@ std::shared_ptr<LoadedBiRefNet> BgremoverCache::get(const std::string& name, tor
     auto master = ModelCache::system().pool_for(key.type()).get_or_produce(
         key, [&]() -> std::shared_ptr<ModelBase> {
             auto m = std::make_shared<BgremoverModel>(key, source, name, dtype, pin_pred);
-            auto gate_token = model_loader_gate().acquire();
             m->produce_host_master();
             return m;
         });
-    // copy_on, not on(): the returned LoadedBiRefNet is copied out of a reference
-    // into the master's map, and an eviction can erase that node the instant on()
-    // releases its lock. Taking the DeviceCopy first keeps the module alive across
-    // the read.
-    return master->copy_on(gpu).ptr_as<LoadedBiRefNet>();   // owning: see the header
+    return master;
+}
+
+std::shared_ptr<LoadedBiRefNet> BgremoverCache::get(const std::string& name,
+    torch::Device device, c10::ScalarType dtype) {
+    if (!device.is_cuda()) throw std::invalid_argument("BiRefNet device copy requires CUDA");
+    const auto plan = StageResourcePlanScope::current();
+    if (!plan) throw std::logic_error("BiRefNet GPU execution has no admitted resource plan");
+    for (const auto& candidate : plan->prepared_models) {
+        const auto master = std::dynamic_pointer_cast<BgremoverModel>(candidate);
+        if (master && master->dtype() == dtype &&
+            (name.empty() || master->key().ref.label == name))
+            return master->copy_on(Gpus::instance().card(device.index())).ptr_as<LoadedBiRefNet>();
+    }
+    throw std::logic_error("BiRefNet GPU execution has no matching prepared source");
 }
 
 // ---------- Residency + pinning ----------

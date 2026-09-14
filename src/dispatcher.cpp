@@ -47,6 +47,7 @@
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/ltx_host_weights.hpp"
+#include "foxburrow/qwen_host_weights.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/t5_tokenizer.hpp"
 
@@ -1923,7 +1924,8 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             if (entry && c10::isFloatingType(safetensors_dtype_to_torch(entry->dtype)))
                 conversions.emplace_back(key, result->vae_dtype);
         }
-        owner.add_hold(result->verified_vae_source.prepare(ModelFamily::SDXL, conversions));
+        owner.add_hold(result->verified_vae_source.prepare(
+            ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, result->vae_label}, conversions));
     }
     if (!cached_only && result) {
         const auto base = unet_content_key(result->checkpoint->unet_payload,
@@ -2292,6 +2294,10 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     result.request_signature = lora_request_identity(req.loras);
     result.bundle = std::move(bundle);
     result.loras = req.resolved_loras;
+    if (family == ModelFamily::Anima) {
+        if (!qwen_tok_ || !t5_tok_) throw std::runtime_error("Anima tokenizers are not initialized");
+        result.anima_text = prepare_anima_text(req, *qwen_tok_, *t5_tok_);
+    }
     if (family == ModelFamily::ZImage || family == ModelFamily::Flux2) {
         if (!qwen_tok_) throw std::runtime_error("diffusion text preparation has no Qwen3 tokenizer");
         result.text_tokens = qwen_tok_->encode(qwen_tok_->apply_chat_template(
@@ -2302,6 +2308,11 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             result.text_tokens.push_back(qwen_tok_->bos_id);
     }
     return result;
+}
+
+const ClipBPE& Dispatcher::clip_tokenizer() const {
+    if (!bpe_) throw std::logic_error("CLIP tokenizer is not initialized");
+    return *bpe_;
 }
 
 void Dispatcher::prepare_generate_host(GenerateParams& req, Job& owner) {
@@ -2360,11 +2371,18 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
             const auto entry = source->get(key);
             if (!entry) throw std::logic_error("prepared source lost a header entry");
             const auto dtype = safetensors_dtype_to_torch(entry->dtype);
+            if (source == &prepared.bundle.text_encoder &&
+                (prepared.family == ModelFamily::ZImage || prepared.family == ModelFamily::Flux2 ||
+                 prepared.family == ModelFamily::Anima))
+                conversions.emplace_back(key,
+                    qwen_host_tensor_dtype(source->header(), key, config_.inference_dtype));
             if (source == &prepared.bundle.primary) {
                 if (prepared.family == ModelFamily::ZImage || prepared.family == ModelFamily::Flux2)
                     conversions.emplace_back(key, torch::kBFloat16);
                 else if (prepared.family == ModelFamily::MinimaxH3 && h3_host_fp32_weight(key, dtype))
                     conversions.emplace_back(key, torch::kFloat32);
+                else if (prepared.family == ModelFamily::Anima && c10::isFloatingType(dtype))
+                    conversions.emplace_back(key, config_.inference_dtype);
             }
             if (prepared.family == ModelFamily::LTX &&
                 (source == &prepared.bundle.primary || source == &prepared.bundle.text_encoder ||
@@ -2375,8 +2393,13 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 (prepared.family == ModelFamily::ZImage || prepared.family == ModelFamily::Flux2 ||
                  prepared.family == ModelFamily::Anima) && c10::isFloatingType(dtype))
                 conversions.emplace_back(key, torch::kFloat32);
+            if (source == &prepared.bundle.vae && prepared.family == ModelFamily::LTX &&
+                c10::isFloatingType(dtype))
+                conversions.emplace_back(key,
+                    key == "per_channel_statistics.mean-of-means" ||
+                    key == "per_channel_statistics.std-of-means" ? torch::kFloat32 : config_.inference_dtype);
         }
-        storage->owners.push_back(source->prepare(prepared.family, conversions));
+        storage->owners.push_back(source->prepare(ModelRef{prepared.family, ModelSubkind::Unknown, prepared.label}, conversions));
     }
     return storage;
 }

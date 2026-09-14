@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <typeindex>
 #include <unordered_map>
 #include <vector>
 
@@ -56,6 +57,20 @@ public:
     using TensorPreparations = std::vector<std::pair<std::string, c10::ScalarType>>;
     [[nodiscard]] std::size_t planned_conversion_bytes(const TensorPreparations& tensors) const;
     void prepare_tensors(const TensorPreparations& tensors, StorageAllocator allocator = {});
+    // Parsed immutable helper data follows this versioned source's cache
+    // lifetime. Concurrent CPU preparation shares one producer; GPU loaders
+    // consume prepared results rather than parsing the same asset per copy.
+    template<class T, class Producer>
+    std::shared_ptr<const T> prepare_metadata(Producer&& producer) {
+        std::lock_guard lock(auxiliary_mu_);
+        const std::type_index type(typeid(T));
+        if (const auto it = auxiliary_.find(type); it != auxiliary_.end())
+            return std::static_pointer_cast<const T>(it->second);
+        std::shared_ptr<const T> result = producer();
+        if (!result) throw std::logic_error("source metadata producer returned no value");
+        auxiliary_.emplace(type, result);
+        return result;
+    }
     // Parse the complete header, but read only tensors with these prefixes.
     // Unselected entries retain metadata and reject materialization. An empty
     // selection reads no tensor data; an empty prefix selects every tensor.
@@ -103,32 +118,14 @@ public:
     // Raw entry lookup (no torch::Tensor construction). nullopt if missing.
     std::optional<TensorEntry> get(std::string_view key) const;
 
-    // Materialize a CPU torch::Tensor referring to the mmap'd bytes
-    // (zero-copy when dtype is natively supported by libtorch).
-    // The returned tensor retains a shared_ptr to this file so the mmap stays alive.
+    // Return a CPU view retaining the actual selected storage allocation.
     torch::Tensor materialize(std::string_view key);
 
-    // Materialize a CPU tensor for `key` already converted to `dtype`,
-    // contiguous and ready to upload — the "after the weird math" form. The
-    // result is MEMOIZED on this file: the dtype conversion runs at most once
-    // per (key, dtype), then every load is a same-dtype byte copy that can be
-    // streamed straight to a GPU through the pinned staging ring. When the
-    // file's stored dtype already matches, this returns a zero-copy view over
-    // the resident buffer (no conversion, no extra RAM). Thread-safe.
+    // Return a CPU tensor prepared in the requested dtype. Matching source
+    // dtype returns a storage view; an unprepared conversion is an error.
+    // Physical conversion only occurs in CPU prepare_tensors.
     const torch::Tensor& materialize_ready(std::string_view key, c10::ScalarType dtype);
 
-
-    // Force all data-section bytes into RAM via one sequential read pass.
-    // Default-open's MADV_WILLNEED is async (the kernel may or may not have
-    // started prefetching by the time materialize_ready hits a tensor),
-    // which makes the first cold materialise pay per-page faults serialised
-    // on the loader thread — bad when the disk-loader gate is bounding
-    // parallel cold loads. Calling prefetch_data() once under the gate
-    // guarantees every byte is resident before the gate releases, so
-    // subsequent materialise calls become pure CPU work (memcpy + dtype
-    // convert) that can safely run in parallel with other loads. Cheap when
-    // the data is already in pinned/resident_buffer mode (no-op).
-    void prefetch_data();
 
     // NUMA node this file's host data (resident buffer + post-math `ready_`
     // tensors) was first-touched on, or -1 if unknown/single-node. Captured at
@@ -200,14 +197,15 @@ private:
     int home_node_ = -1;
 
     // Memoized post-math (dtype-converted, contiguous) CPU tensors, keyed by
-    // "<safetensors-key>@<scalar-type-int>". Populated lazily by
-    // materialize_ready(); each entry is the ready-to-upload form so repeat
-    // loads skip the conversion. Guarded by ready_mu_.
+    // "<safetensors-key>@<scalar-type-int>". CPU preparation publishes converted
+    // tensors; materialize_ready may add exact-dtype source views. Guarded by ready_mu_.
     mutable std::mutex ready_mu_;
     std::mutex conversion_mu_;
     std::unordered_map<std::string, torch::Tensor> ready_;
     std::vector<std::shared_ptr<HostWeightSlab>> ready_storage_;
     StorageAllocator storage_allocator_;
+    std::mutex auxiliary_mu_;
+    std::unordered_map<std::type_index, std::shared_ptr<const void>> auxiliary_;
 
     const std::byte* data_section_ = nullptr;
     std::unordered_map<std::string, TensorEntry> index_;

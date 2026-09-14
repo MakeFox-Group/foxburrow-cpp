@@ -610,14 +610,6 @@ void LtxPipeline::invalidate_loaded() {
     unload_text(); unload_conn(); unload_dit(); unload_tae();
 }
 
-GeneratedImage LtxPipeline::generate(const GenerateParams&) {
-    // Same contract as Wan: the output is an MP4, which GeneratedImage cannot
-    // express. GenerateJob::decomposes() returns true for LTX so nothing should
-    // ever reach here.
-    throw std::runtime_error(
-        "LtxPipeline::generate: LTX is stage-decomposed; the atomic path is not valid");
-}
-
 // CFG is only meaningful on a checkpoint that was NOT distilled to run
 // guidance-free. The distilled 1.1 checkpoint is trained at cfg 1.0, where a
 // negative pass would both halve throughput and fight the distillation.

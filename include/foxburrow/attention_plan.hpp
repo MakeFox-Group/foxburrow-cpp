@@ -23,7 +23,7 @@ struct AttentionGeometry {
     bool normalize_inputs = true;
 };
 
-enum class AttentionBackend { Flash, Efficient, Math };
+enum class AttentionBackend { Empty, Flash, Efficient, Math };
 
 class AttentionPlan final {
 public:
@@ -31,6 +31,7 @@ public:
     AttentionBackend backend() const noexcept { return backend_; }
     std::size_t workspace_bytes() const noexcept { return workspace_; }
     std::size_t output_bytes() const noexcept { return output_; }
+    const std::vector<std::size_t>& storage_allocations() const noexcept { return allocations_; }
     std::int64_t query_tile() const noexcept { return query_tile_; }
     bool matches(int device, const AttentionGeometry& geometry) const noexcept;
     at::Tensor execute(const at::Tensor& q, const at::Tensor& k,
@@ -41,6 +42,7 @@ private:
     AttentionGeometry geometry_;
     AttentionBackend backend_ = AttentionBackend::Math;
     std::size_t workspace_ = 0, output_ = 0;
+    std::vector<std::size_t> allocations_;
     std::int64_t query_tile_ = 0;
     friend std::shared_ptr<const AttentionPlan> prepare_attention(
         int, const AttentionGeometry&, std::int64_t);

@@ -48,89 +48,22 @@ void BlockPrefetcher::configure_host(const Weights* host, KeyMapper mapper) {
     mapper_ = std::move(mapper);
 }
 
-void BlockPrefetcher::configure_lookahead(torch::nn::Module& loaded_block, int requested)
-{
-    // EXACT bytes, measured from the DEVICE tensors when the block is
-    // actually loaded: every CUDA parameter and buffer at ITS OWN dtype and
-    // numel. Correct for any format without knowing the format -- a packed
-    // NVFP4 linear contributes its U8 weight + e4m3 scales + fp32 global
-    // scale. The is_cuda preference is load-bearing, not belt-and-braces:
-    // 'its dense weight, emptied to [0] by the loader, contributes nothing'
-    // is only true of loaders that set_data the dense param — the quantised
-    // adopt paths leave the full-shape HOST placeholder defined, and
-    // counting it measured H3's ~240 MiB streamed block as ~1680 MiB (~7x):
-    // a depth decision made against a fiction. When NOTHING is on the device
-    // yet (S3/Qwen3/LTX configure before block 0 has ever streamed), fall
-    // back to the old all-defined sum — an over-estimate, but the ring claim
-    // below must not be skipped for want of a measurement, and the first
-    // real measurement this family gets is the streamed load itself.
-    std::size_t total = 0;
-    std::size_t any_defined = 0;
-    for (auto& kv : loaded_block.named_parameters(/*recurse=*/true))
-        if (kv.value().defined()) {
-            const auto b = static_cast<std::size_t>(kv.value().numel())
-                         * kv.value().element_size();
-            any_defined += b;
-            if (kv.value().is_cuda()) total += b;
-        }
-    for (auto& kv : loaded_block.named_buffers(/*recurse=*/true))
-        if (kv.value().defined()) {
-            const auto b = static_cast<std::size_t>(kv.value().numel())
-                         * kv.value().element_size();
-            any_defined += b;
-            if (kv.value().is_cuda()) total += b;
-        }
-    if (total == 0) total = any_defined;
-    configure_lookahead(total, requested);
-
-    // CLAIM THE RING (plan section 1.13). Keyed by the block's LAYOUT, so it is
-    // stable across cycles and shared by every block of the same shape, and
-    // sized depth+1 x this block's footprint -- the +1 because block k+depth is
-    // prefetched while block k is still being read.
-    //
-    // Engine-agnostic on purpose: this is the prefetcher, not any one family, so
-    // whatever streams gets the ring. A failure here is not fatal -- the arena
-    // could not place the span -- and the loader falls back to ordinary band
-    // allocations, which is slower but correct.
-    if (!device_.is_cuda() || largest_block_bytes_ == 0) return;
-    auto* arena = fb::FbCudaAllocator::instance().arena(device_.index());
-    if (arena == nullptr) return;
-    // ONE RING PER BLOCK SHAPE, not one remembered key per prefetcher.
-    //
-    // configure_lookahead is called once per shape -- Z-Image's S3-DiT has two,
-    // context_refiner and noise_refiner -- and this used to assign a single
-    // ring_key_, so the SECOND call silently replaced the first. Every block
-    // then went into whichever ring won, at entry slots indexed by a shared
-    // block_seq_: two different shapes writing over each other's weights, one
-    // cycle apart.
-    //
-    // That is the second half of the black-frame bug and it is NOT the half the
-    // Lifetime::Ring guard fixed. The guard stopped a block claiming a weight
-    // SLOT; this stops two shapes sharing one RING. Measured on Z-Image bf16 at
-    // four lanes: "step=0 v mean=nan", a decode of nan, and a 3,129-byte black
-    // 1024x1024 PNG returned at HTTP 200.
-    //
-    // Each shape is now sized by ITS OWN footprint too. largest_block_bytes_ is
-    // the max across shapes and is right for the depth formula (it prices the
-    // worst case) but wrong for the entry: it made the smaller shape's ring
-    // twice the size it needed, which on an 11 GiB card is memory taken from
-    // the thing that was about to need it.
-    const auto lay = foxburrow::module_layout(loaded_block, dtype_);
-    const auto depth = static_cast<std::uint32_t>(lookahead_ + 1);
-    const std::size_t entry = std::max<std::size_t>(lay.bytes, 1);
-    ring_bytes_[lay.hash] = entry;
-    if (!arena->ensure_ring(ring_owner_, lay.hash, depth, entry, tenant_)) {
-        spdlog::warn("BlockPrefetcher[{}]: no ring for layout 0x{:x} "
-                     "({} x {} MiB) — streaming from the bands instead",
-                     device_.str(), lay.hash, depth, entry >> 20);
-    }
+void BlockPrefetcher::configure_lookahead(torch::nn::Module& block, int requested) {
+    const auto layout = module_layout(block, dtype_);
+    configure_lookahead(layout.bytes, requested);
+    const auto plan = StageResourcePlanScope::current();
+    const auto declared = std::find_if(plan->streaming_layouts.begin(), plan->streaming_layouts.end(),
+        [&](const auto& candidate) { return candidate.layout_hash == layout.hash; });
+    if (declared == plan->streaming_layouts.end() || declared->entry_bytes < layout.bytes)
+        throw std::logic_error("streaming module layout differs from committed representation");
+    ring_bytes_[layout.hash] = declared->entry_bytes;
 }
 
 void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested)
 {
     (void)requested;
     largest_block_bytes_ = std::max(largest_block_bytes_, block_bytes);
-    const auto* plan = current_stage_resource_plan();
+    const auto plan = StageResourcePlanScope::current();
     if (!plan || !plan->complete || !plan->streamed || plan->prefetch_depth < 1)
         throw std::logic_error("block streaming requires a committed prefetch depth");
     lookahead_ = plan->prefetch_depth;
@@ -138,7 +71,7 @@ void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested
 }
 
 void BlockPrefetcher::set_lookahead(int n) {
-    const auto* plan = current_stage_resource_plan();
+    const auto plan = StageResourcePlanScope::current();
     if (!plan || !plan->complete || !plan->streamed || n != plan->prefetch_depth)
         throw std::logic_error("block lookahead differs from committed resource plan");
     lookahead_ = n;
@@ -162,64 +95,22 @@ void BlockPrefetcher::synchronize() {
 }
 
 void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
-    torch::NoGradGuard ng;
-
-    // Ring lifetime for the whole walk, and the ring ENTRY for this block's
-    // sequence number. Between begin/end, every allocation below comes out of
-    // that entry at the same offset it used last cycle, so a steady-state
-    // streamed forward performs no allocation at all.
-    //
-    // The scope is RAII because the walk can throw (a shape mismatch, a host
-    // allocator failure): leaving ring_filling_ set would send the NEXT
-    // component's weights into this component's ring entry.
+    torch::NoGradGuard no_grad;
+    configure_lookahead(block);
+    const auto layout = module_layout(block, dtype_);
+    auto* arena = fb::FbCudaAllocator::instance().arena(device_.index());
+    if (!arena) throw std::logic_error("streaming module has no managed arena");
+    const auto depth = static_cast<std::uint32_t>(lookahead_ + 1);
+    if (!arena->ensure_ring(ring_owner_, layout.hash, depth, ring_bytes_.at(layout.hash), tenant_) ||
+        !arena->begin_ring_block(ring_owner_, layout.hash, block_seq_, depth))
+        throw std::logic_error("committed streaming module ring could not be materialized");
     struct RingScope {
-        fb::Arena* a = nullptr;
-        ~RingScope() { if (a != nullptr) a->end_ring_block(); }
-    } _ring;
-    fb::LifetimeScope _lt(fb::Lifetime::Ring);
-    if (device_.is_cuda()) {
-        if (auto* arena = fb::FbCudaAllocator::instance().arena(device_.index())) {
-            // THIS BLOCK'S OWN LAYOUT decides the ring, computed here rather
-            // than remembered. A prefetcher serves every shape its component
-            // has, and a single remembered key sent two shapes into one ring.
-            const auto lay = foxburrow::module_layout(block, dtype_);
-            auto it = ring_bytes_.find(lay.hash);
-            if (it != ring_bytes_.end()) {
-                // Retry a previously refused claim without surrendering this
-                // owner's identity. An existing compatible ring is reused.
-                //
-                // Both calls validate this owner's layout and in-flight
-                // depth. A refused claim leaves the block on ordinary
-                // allocations; it never adopts another owner's storage.
-                if (arena->ensure_ring(ring_owner_, lay.hash,
-                                       static_cast<std::uint32_t>(lookahead_ + 1),
-                                       it->second, tenant_)) {
-                    // min_depth = the same in-flight window the ensure asked
-                    // for: the bracket re-checks it under ITS OWN mu_ hold,
-                    // closing the ensure→begin gap with owner retirement.
-                    if (arena->begin_ring_block(
-                        ring_owner_, lay.hash, block_seq_,
-                        static_cast<std::uint32_t>(lookahead_ + 1)))
-                        _ring.a = arena;
-                }
-            }
-        }
-    }
+        fb::Arena* arena;
+        ~RingScope() { arena->end_ring_block(); }
+    } ring_scope{arena};
     ++block_seq_;
-
-    // THE shared loading path -- this walk used to be a third copy of it.
-    //
-    // Per-family loaders are how the two black-render bugs happened: Z-Image's
-    // private copy opened neither scope, and VAECache opened no tenant scope, so
-    // each missed an invariant the shared path had. This one differed only in
-    // leaving BUFFER dtypes alone (a RoPE cache built in fp32 stays fp32), which
-    // is now the convert_buffers=false argument rather than a reason to keep a
-    // separate function.
-    //
-    // The ring entry opened above is what the storage comes from:
-    // allocate_storage_on sees a live ring fill and stands its slot claim down.
-    foxburrow::allocate_storage_on(block, device_, dtype_,
-                                   /*convert_buffers=*/false);
+    fb::LifetimeScope lifetime(fb::Lifetime::Ring);
+    allocate_storage_on(block, device_, dtype_, false);
 }
 
 void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
@@ -277,19 +168,41 @@ void BlockPrefetcher::prefetch(torch::nn::Module& block,
     events_.push_back(std::move(ev));
 }
 
-void BlockPrefetcher::prefetch_via_loader(std::function<void()> loader) {
-    if (!loader) return;
-    // Lazy stream — same shape as the in-class prefetch().
-    if (!copy_stream_.has_value()) {
-        c10::cuda::CUDAGuard g(device_);
-        copy_stream_ = at::cuda::getStreamFromPool(/*isHighPriority=*/false,
-                                                    device_.index());
+void BlockPrefetcher::prefetch_via_loader(std::string_view layout_name,
+    std::function<void()> loader) {
+    if (!loader) throw std::logic_error("stream loader callback is missing");
+    const auto plan = StageResourcePlanScope::current();
+    if (!plan || !plan->complete || !plan->streamed || plan->prefetch_depth < 1)
+        throw std::logic_error("callback streaming requires a committed resource plan");
+    const auto found = std::find_if(plan->streaming_layouts.begin(), plan->streaming_layouts.end(),
+        [&](const auto& layout) { return layout.name == layout_name; });
+    if (found == plan->streaming_layouts.end() || !found->layout_hash || !found->entry_bytes)
+        throw std::logic_error("undeclared streaming callback layout: " + std::string(layout_name));
+    configure_lookahead(found->entry_bytes);
+    auto* arena = fb::FbCudaAllocator::instance().arena(device_.index());
+    if (!arena) throw std::logic_error("streaming callback has no managed arena");
+    ring_bytes_[found->layout_hash] = found->entry_bytes;
+    const auto depth = static_cast<std::uint32_t>(lookahead_ + 1);
+    if (!arena->ensure_ring(ring_owner_, found->layout_hash, depth, found->entry_bytes, tenant_))
+        throw std::logic_error("committed streaming ring could not be materialized");
+    if (!copy_stream_) {
+        c10::cuda::CUDAGuard device_guard(device_);
+        copy_stream_ = at::cuda::getStreamFromPool(false, device_.index());
     }
     c10::cuda::CUDAStreamGuard guard(*copy_stream_);
+    if (last_compute_ev_ && last_compute_ev_->isCreated()) last_compute_ev_->block(*copy_stream_);
+    if (!arena->begin_ring_block(ring_owner_, found->layout_hash, block_seq_, depth))
+        throw std::logic_error("committed streaming ring entry is unavailable");
+    struct RingScope {
+        fb::Arena* arena;
+        ~RingScope() { arena->end_ring_block(); }
+    } ring_scope{arena};
+    ++block_seq_;
+    fb::LifetimeScope lifetime(fb::Lifetime::Ring);
     loader();
-    at::cuda::CUDAEvent ev;
-    ev.record(*copy_stream_);
-    events_.push_back(std::move(ev));
+    at::cuda::CUDAEvent event;
+    event.record(*copy_stream_);
+    events_.push_back(std::move(event));
 }
 
 void BlockPrefetcher::wait_for_next() {

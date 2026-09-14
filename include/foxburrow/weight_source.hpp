@@ -74,8 +74,11 @@ public:
     torch::Tensor materialize_ready(std::string_view key, c10::ScalarType dt) const {
         if (h_) {
             const torch::Tensor* t = h_->get(key);
-            if (!t || !t->defined()) return {};
-            return t->scalar_type() == dt ? t->contiguous() : t->to(dt).contiguous();
+            if (!t || !t->defined())
+                throw std::out_of_range("prepared host weight is missing: " + std::string(key));
+            if (t->scalar_type() != dt || !t->is_contiguous())
+                throw std::logic_error("host weight layout was not prepared before execution: " + std::string(key));
+            return *t;
         }
         return f_->materialize_ready(key, dt);
     }

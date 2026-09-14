@@ -5,6 +5,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
+#include <c10/cuda/CUDAException.h>
 
 #include <stdexcept>
 #include <unordered_set>
@@ -62,17 +63,10 @@ void copy_one(
     }
 
     auto stream = at::cuda::getCurrentCUDAStream(target_device.index());
-    // (`same_dtype` REMOVED — it was computed and never read. materialize_ready
-    //  always returns the destination dtype now, so the comparison could only
-    //  ever be true and the branch it once guarded is gone.)
-
-
-    // Default path: the load source is ALWAYS our malloc'd, dest-dtype cache
-    // tensor (materialize_ready), built once from the transient mmap — for both
-    // the convert case AND the same-dtype case. This keeps the loaded model in
-    // our LRU-controlled RAM (the raw file is never retained) and lets every
-    // upload be a single staged byte copy through the pinned ring.
+    // Prepared source storage matches the destination representation exactly.
     const torch::Tensor& ready = weights.materialize_ready(key, dst.scalar_type());
+    if (!ready.is_contiguous() || !dst.is_contiguous() || ready.strides() != dst.strides())
+        throw std::logic_error("state-dict upload requires a prepared matching contiguous layout: " + key);
     PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), ready.data_ptr(),
                                            ready.nbytes(), stream.stream(),
                                            target_device.index());
@@ -80,6 +74,34 @@ void copy_one(
 }
 
 }  // namespace
+
+LoadStats bind_prepared_state_dict(torch::nn::Module& module, SafetensorsFile& weights,
+    const std::function<std::optional<std::string>(const std::string&)>& mapper,
+    c10::ScalarType float_dtype) {
+    torch::NoGradGuard no_grad;
+    std::vector<std::pair<torch::Tensor, torch::Tensor>> bindings;
+    std::unordered_set<std::string> consumed;
+    LoadStats stats;
+    const auto prepare = [&](const auto& named, std::size_t& count) {
+        for (const auto& kv : named) {
+            const auto key = mapper ? mapper(kv.key()) : std::optional<std::string>(kv.key());
+            if (!key) throw std::runtime_error("required host parameter has no source mapping: " + kv.key());
+            const auto entry = weights.get(*key);
+            if (!entry || entry->shape != kv.value().sizes().vec())
+                throw std::runtime_error("required host parameter missing or wrong shape: " + *key);
+            const auto dtype = kv.value().is_floating_point() ? float_dtype : kv.value().scalar_type();
+            bindings.emplace_back(kv.value(), weights.materialize_ready(*key, dtype));
+            consumed.insert(*key);
+            ++count;
+        }
+    };
+    prepare(module.named_parameters(), stats.params_loaded);
+    prepare(module.named_buffers(), stats.buffers_loaded);
+    for (const auto& key : weights.keys())
+        if (!consumed.contains(key)) stats.unused.push_back(key);
+    for (auto& [target, source] : bindings) target.set_data(source);
+    return stats;
+}
 
 LoadStats load_state_dict(
     torch::nn::Module& module,
@@ -118,7 +140,7 @@ LoadStats load_state_dict(
     // accurate.
     if (target_device.is_cuda()) {
         auto stream = at::cuda::getCurrentCUDAStream(target_device.index());
-        cudaStreamSynchronize(stream.stream());
+        C10_CUDA_CHECK(cudaStreamSynchronize(stream.stream()));
     }
 
     // Compute unused safetensors keys (informational only).

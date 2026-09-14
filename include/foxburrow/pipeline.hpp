@@ -21,6 +21,7 @@ namespace foxburrow {
 class Weights;
 class PreparedSdxlModel;
 struct PreparedGenerateHost;
+struct PreparedAnimaText;
 
 // ---------- Common request/response types (family-agnostic) ----------
 
@@ -51,6 +52,7 @@ std::string resolved_stack_sig(
 std::string baked_label(const std::string& stem, const std::string& sig);
 
 // CPU-prepared inpaint pixels and immutable crop geometry for this request.
+struct PreparedSdxlPrompts;
 struct PreparedInpaint {
     bool active = false, full_res = false;
     int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
@@ -105,6 +107,7 @@ struct GenerateParams {
     // Internal per-attempt identity/ownership handoff; never serialized.
     std::shared_ptr<PreparedSdxlModel> prepared_sdxl;
     std::shared_ptr<const PreparedInpaint> prepared_inpaint;
+    std::shared_ptr<const PreparedSdxlPrompts> prepared_prompts;
     std::shared_ptr<const PreparedGenerateHost> prepared_host;
 
     int width  = 1024;          // Z-Image defaults to 1024; SDXL caller still passes 768
@@ -318,7 +321,6 @@ struct GeneratedImage {
 // cross-checks its own derivation against it.
 bool generate_needs_advanced_cond(const GenerateParams& p);
 
-bool generate_params_can_batch(ModelFamily fam, const GenerateParams& a, const GenerateParams& b);
 
 // ---------- Pipeline abstract base ----------
 //
@@ -430,24 +432,6 @@ public:
     // from a clean state.
     virtual void invalidate_loaded() = 0;
 
-    // Run a single generation end-to-end. Throws on error.
-    virtual GeneratedImage generate(const GenerateParams& req) = 0;
-
-    // Can these two requests share one UNet pass? Default = no. Pipelines that
-    // batch override this; the dispatcher uses it to coalesce compatible jobs.
-    virtual bool can_batch(const GenerateParams& /*a*/,
-                           const GenerateParams& /*b*/) const { return false; }
-
-    // Run N samples in one batched pass. Default falls back to N sequential
-    // generate() calls so any pipeline works correctly; only pipelines that
-    // override are actually batched.
-    virtual std::vector<GeneratedImage>
-    generate_batch(const std::vector<GenerateParams>& reqs) {
-        std::vector<GeneratedImage> out;
-        out.reserve(reqs.size());
-        for (const auto& r : reqs) out.push_back(generate(r));
-        return out;
-    }
 
 private:
     // Resolved keep tokens for the stage currently running against this
@@ -482,6 +466,7 @@ struct PreparedGenerateHost {
     // Diffusion text tokens are immutable CPU preparation, shared by planning
     // and execution. GPU placement never repeats BPE or prompt formatting.
     std::vector<std::int64_t> text_tokens;
+    std::shared_ptr<const PreparedAnimaText> anima_text;
 };
 
 // Forge-style auto-detection on a SDXL checkpoint state_dict.

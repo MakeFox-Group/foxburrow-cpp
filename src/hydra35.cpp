@@ -187,10 +187,10 @@ torch::Tensor Hydra35Impl::forward(const torch::Tensor& patches,
 
 // ---------- Loader ----------
 
-LoadedHydra35 build_hydra35_tagger(const std::filesystem::path& weights_path,
-                                   torch::Device device, c10::ScalarType dtype)
+LoadedHydra35 prepare_hydra35_tagger(SafetensorsFile& weights,
+                                    c10::ScalarType dtype)
 {
-    auto wf = SafetensorsFile::open(weights_path);
+    auto* wf = &weights;
 
     const auto& meta = wf->metadata();
     auto meta_get = [&](const std::string& k) -> std::string {
@@ -267,22 +267,12 @@ LoadedHydra35 build_hydra35_tagger(const std::filesystem::path& weights_path,
                  cfg.ff_dim, cfg.mid_blocks);
 
     auto model = Hydra35(cfg);
-    model->to(device, dtype);
     // The `validation.*` tensor group (embedded calibration data) is not part
-    // of the module — load_state_dict simply never asks for it.
-    auto stats = load_state_dict(*model, *wf, /*mapper=*/{}, device, dtype);
-    if (!stats.missing.empty() || !stats.shape_mismatches.empty()) {
-        spdlog::warn("Hydra35: load reported missing={} mismatched={}",
-                     stats.missing.size(), stats.shape_mismatches.size());
-        for (std::size_t i = 0; i < std::min<std::size_t>(stats.missing.size(), 5); ++i)
-            spdlog::warn("  MISSING: {}", stats.missing[i]);
-        for (std::size_t i = 0; i < std::min<std::size_t>(stats.shape_mismatches.size(), 5); ++i)
-            spdlog::warn("  MISMATCH: {}", stats.shape_mismatches[i]);
-    }
+    // of the module and is excluded from its prepared views.
+    auto stats = bind_prepared_state_dict(*model, *wf, /*mapper=*/{}, dtype);
     model->eval();
-    spdlog::info("Hydra35: loaded {} params ({:.1f} MiB), {} labels to {} @ {}",
-                 stats.params_loaded, stats.bytes_copied / (1024.0 * 1024.0),
-                 tags.size(), device.str(), c10::toString(dtype));
+    spdlog::info("Hydra35: prepared {} parameters, {} labels @ {}",
+                 stats.params_loaded, tags.size(), c10::toString(dtype));
     return {model, std::move(tags)};
 }
 

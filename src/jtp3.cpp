@@ -334,10 +334,10 @@ std::string read_meta(SafetensorsFile& f, const std::string& key,
 
 }  // namespace
 
-LoadedJTP3 build_jtp3_tagger(const std::filesystem::path& weights_path,
-                             torch::Device device, c10::ScalarType dtype)
+LoadedJTP3 prepare_jtp3_tagger(SafetensorsFile& weights,
+                              c10::ScalarType dtype)
 {
-    auto wf = SafetensorsFile::open(weights_path);
+    auto* wf = &weights;
 
     // Validate architecture.
     const auto arch = read_meta(*wf, "modelspec.architecture");
@@ -418,22 +418,10 @@ LoadedJTP3 build_jtp3_tagger(const std::filesystem::path& weights_path,
 
     // Build module and load weights.
     auto model = NaFlexViTHydra(hcfg);
-    model->to(device, dtype);
-    auto stats = load_state_dict(*model, *wf, jtp3_key_mapper, device, dtype);
-    if (!stats.missing.empty() || !stats.shape_mismatches.empty()) {
-        spdlog::warn("JTP-3: load reported missing={} mismatched={}",
-                     stats.missing.size(), stats.shape_mismatches.size());
-        for (std::size_t i = 0; i < std::min<std::size_t>(stats.missing.size(), 5); ++i) {
-            spdlog::warn("  MISSING: {}", stats.missing[i]);
-        }
-        for (std::size_t i = 0; i < std::min<std::size_t>(stats.shape_mismatches.size(), 5); ++i) {
-            spdlog::warn("  MISMATCH: {}", stats.shape_mismatches[i]);
-        }
-    }
+    auto stats = bind_prepared_state_dict(*model, *wf, jtp3_key_mapper, dtype);
     model->eval();
-    spdlog::info("JTP-3: loaded {} params ({:.1f} MiB), {} labels to {} @ {}",
-                 stats.params_loaded, stats.bytes_copied / (1024.0 * 1024.0),
-                 tags.size(), device.str(), c10::toString(dtype));
+    spdlog::info("JTP-3: prepared {} parameters, {} labels @ {}",
+                 stats.params_loaded, tags.size(), c10::toString(dtype));
     return {model, std::move(tags)};
 }
 

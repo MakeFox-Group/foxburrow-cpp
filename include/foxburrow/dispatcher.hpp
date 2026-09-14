@@ -176,6 +176,7 @@ public:
     // `job_id` (when given) takes a job-lifetime HOLD on the clean bag — this is what makes the
     // "never evict a master a running job holds" rule true between the prep and the GPU stages.
     void load_checkpoint_for(GenerateParams& req, const std::string& job_id);
+    const ClipBPE& clip_tokenizer() const;
     void prepare_generate_host(GenerateParams& req, Job& owner);
     std::shared_ptr<PreparedHostStorage> prepare_generate_stage_host(
         const PreparedGenerateHost& prepared, const std::vector<ModelSubkind>& components);

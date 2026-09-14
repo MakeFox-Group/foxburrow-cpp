@@ -546,56 +546,20 @@ public:
     ModelFamily family() const override { return ModelFamily::SDXL; }
     void set_bundle(Bundle bundle) override;
     void invalidate_loaded() override { invalidate_components(); }
-    GeneratedImage generate(const GenerateParams& req) override;
-
-    bool can_batch(const GenerateParams& a, const GenerateParams& b) const override;
-    std::vector<GeneratedImage>
-    generate_batch(const std::vector<GenerateParams>& reqs) override;
-
-    // Stage-DAG entry points. For hires jobs, the stage scheduler splits the
-    // pipeline into two stages so that the aux-heavy middle (ESRGAN+VAE encode
-    // on the sibling GPU) can run in parallel with the NEXT job's base sample
-    // on the originating GPU. The two methods compose to a byte-identical
-    // result vs. generate() for the same request, the only difference being
-    // that the intermediate image crosses the StageBus between calls.
-    //
-    // Stage 1 — base phase. Runs text-encode + base UNet sample + base VAE
-    // decode. For non-hires requests, returns the final-resolution image
-    // directly (equivalent to generate(req)). For hires requests, returns the
-    // base-resolution image (the input to ESRGAN). The dispatcher's
-    // on_stage_job_done detects which case occurred from the request itself.
-    GeneratedImage generate_base_only(const GenerateParams& req);
-
-    // ---- Phase-split base path (EXPECTATIONS §1.3 + §5(4) "VAE card") ----
-    //
-    // generate_base_no_decode runs prompt-encode + init-latent + denoise
-    // and returns the post-denoise x_final latent in CPU memory plus
-    // output dimensions. The VAE decode is skipped.
-    //
-    // vae_decode_x_final picks up where generate_base_no_decode left off:
-    // takes the CPU-side latent + dims, runs the tiled VAE decode on
-    // THIS pipeline's GPU. Together they replace generate_base_only
-    // when the stage-DAG wants the VAE decode on a different card from
-    // the UNet (the "VAE card" optimization).
+    // Independently scheduled generation phases.
     struct PreDecodeResult {
         torch::Tensor x_final;     // CPU, shape [1, 4, H/8, W/8]
         int width  = 0;
         int height = 0;
     };
 
-    // Encoded-prompt handoff for cross-GPU TextEncode → DenoiseBase.
-    // CPU tensors so the consumer can `.to(device, dtype)` onto its
-    // own card. Empty .pos_sequence means "fall back to in-stage
-    // encoding" — set by encode_prompts_only when regional prompts
-    // are detected (regional needs per-region encodes the fast path
-    // doesn't carry).
+    struct EncodedPrompt {
+        torch::Tensor sequence, pooled;
+        int num_chunks = 0;
+    };
     struct EncodedPrompts {
-        torch::Tensor pos_sequence;   // CPU
-        torch::Tensor pos_pooled;
-        int           pos_chunks = 0;
-        torch::Tensor neg_sequence;
-        torch::Tensor neg_pooled;
-        int           neg_chunks = 0;
+        std::unordered_map<std::string, EncodedPrompt> by_text;
+        bool valid() const { return !by_text.empty(); }
     };
 
     PreDecodeResult generate_base_no_decode(const GenerateParams& req,
@@ -612,15 +576,6 @@ public:
     // pinned safetensors on the next encode — a few hundred ms but
     // worth it for the cross-GPU steering benefit on tight cards.
     EncodedPrompts encode_prompts_only(const GenerateParams& req);
-
-    // Stage 2 — hires-fix tail. Takes the base-resolution image from stage 1
-    // and runs ESRGAN upscale + VAE encode + hires UNet sample + final VAE
-    // decode. Only invoked for hires requests (hires_upscale > 1.001). The
-    // text-encode work is redone here (it's ~100 ms and lets the stage be
-    // routed to any sdxl_hires-capable worker, not necessarily the one that
-    // ran stage 1).
-    GeneratedImage generate_hires_from_image(const GeneratedImage& base,
-                                             const GenerateParams& req);
 
     // Stage 2a — pre-hires (split version). ESRGAN upscale + bicubic resize
     // to the hires target. Returns the upscaled RGB image at

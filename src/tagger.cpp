@@ -211,9 +211,8 @@ static std::optional<std::string> jtp_key_mapper(const std::string& name) {
     return name;
 }
 
-LoadedTagger build_jtp_tagger(const std::filesystem::path& weights_path,
+LoadedTagger prepare_jtp_tagger(SafetensorsFile& weights,
                               const std::filesystem::path& tags_json_path,
-                              torch::Device device,
                               c10::ScalarType dtype)
 {
     // ---- Load tags.json: {tag_name: class_index} ----
@@ -256,23 +255,11 @@ LoadedTagger build_jtp_tagger(const std::filesystem::path& weights_path,
 
     // ---- Build module and load weights ----
     auto model = SigLIPViTTagger(num_classes);
-    model->to(device, dtype);
-    auto wf = SafetensorsFile::open(weights_path);
-    auto stats = load_state_dict(*model, *wf, jtp_key_mapper, device, dtype);
-    if (!stats.missing.empty() || !stats.shape_mismatches.empty()) {
-        spdlog::warn("tagger: state-dict load reported missing={} mismatched={}",
-                     stats.missing.size(), stats.shape_mismatches.size());
-        for (std::size_t i = 0; i < std::min<std::size_t>(stats.missing.size(), 5); ++i) {
-            spdlog::warn("  MISSING: {}", stats.missing[i]);
-        }
-        for (std::size_t i = 0; i < std::min<std::size_t>(stats.shape_mismatches.size(), 5); ++i) {
-            spdlog::warn("  MISMATCH: {}", stats.shape_mismatches[i]);
-        }
-    }
+    auto* wf = &weights;
+    auto stats = bind_prepared_state_dict(*model, *wf, jtp_key_mapper, dtype);
     model->eval();
-    spdlog::info("tagger: loaded {} params ({:.1f} MiB) to {} @ {}",
-                 stats.params_loaded, stats.bytes_copied / (1024.0 * 1024.0),
-                 device.str(), c10::toString(dtype));
+    spdlog::info("tagger: prepared {} parameters, {} labels @ {}",
+                 stats.params_loaded, tags.size(), c10::toString(dtype));
 
     return {model, std::move(tags)};
 }

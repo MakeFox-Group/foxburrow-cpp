@@ -16,6 +16,7 @@
 #include "foxburrow/upscale_op.hpp"
 #include "foxburrow/upscaler_cache.hpp"
 #include "foxburrow/tagger_cache.hpp"
+#include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/work_queue.hpp"
@@ -472,27 +473,84 @@ private:
     std::vector<std::uint8_t> image_;
 };
 
-class BgremoveStage : public Stage {
+class BgremoveStage final : public Stage {
 public:
+    BgremoveStage(JobId jid, ModelRef model)
+        : Stage(jid, "bgremove", SchedulingClass::Bgremove, std::move(model)) {
+        declare_input(OutputRef{0, 0}); declare_output({0, 1});
+    }
+    std::shared_ptr<ModelBase> prepared_model() const {
+        const auto storage = retain_host_preparation();
+        if (!storage || storage->owners.size() != 1)
+            throw std::logic_error("background removal stage has no prepared host source");
+        return storage->owners.front();
+    }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        const auto storage = retain_host_preparation();
+        return storage && !storage->owners.empty()
+            ? std::vector<ContentKey>{storage->owners.front()->key()} : std::vector<ContentKey>{};
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& input) const override {
+        if (input.size() != 1 || input.front().sizes() != torch::IntArrayRef({1, 3, 1024, 1024}))
+            throw std::logic_error("background removal planning requires the prepared image");
+        return {bgremover_resource_plan(prepared_model(), card)};
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        const auto input = take_or_cached(bus, inputs().front(), lane.card().device());
+        auto result = run_bgremove(prepared_model()->key().ref.label, lane.card().device(), input);
+        bus.publish(id(), 0, std::move(result), lane.card().device());
+    }
+};
+
+class BgremoveHostPrepStage final : public Stage {
+public:
+    BgremoveHostPrepStage(const std::shared_ptr<BgremoveStage>& target, std::vector<std::uint8_t> image)
+        : Stage(target->job_id(), "bgremove_load", SchedulingClass::Bgremove, target->model_ref()),
+          target_(target), image_(std::move(image)) {
+        declare_output({0, 1}); declare_output({1, 1});
+    }
+    StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    BgremoveStage(JobId jid, ModelRef model, std::vector<std::uint8_t> image, std::string output_format)
-        : Stage(jid, "bgremove", SchedulingClass::Bgremove, std::move(model)),
-          image_(std::move(image)), output_format_(std::move(output_format)) {}
-    std::size_t expected_vram_cost(const Gpu&) const override { return 2ull * 1024 * 1024 * 1024; }
-    void run(Lane& lane, foxburrow::StageBus&) override { Gpu& g = lane.card();
-        foxburrow::BgremoveParams params;
-        params.bgremover_name = model_ref().label;
-        params.input          = image_;
-        params.output_format  = output_format_;
-        auto png = foxburrow::run_bgremove(params, g.device());
-        JobResult r;
-        r.content_type = "image/png";
-        r.bytes = std::move(png);
-        set_job_result(std::move(r));
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    void run(Lane&, StageBus& bus) override {
+        const auto target = target_.lock();
+        if (!target) throw std::logic_error("background preparation lost its target stage");
+        auto storage = std::make_shared<PreparedHostStorage>();
+        storage->owners.push_back(global_bgremover_cache().prepare(model_ref().label, c10::kHalf));
+        auto image = decode_image_bytes(image_, false);
+        auto normalized = birefnet_preprocess(image, torch::Device(torch::kCPU), c10::kHalf);
+        target->set_host_preparation(std::move(storage));
+        bus.publish(id(), 0, std::move(normalized), torch::Device(torch::kCPU));
+        bus.publish(id(), 1, std::move(image), torch::Device(torch::kCPU));
     }
 private:
+    std::weak_ptr<BgremoveStage> target_;
     std::vector<std::uint8_t> image_;
-    std::string output_format_;
+};
+
+class BgremoveFinalizeStage final : public Stage {
+public:
+    BgremoveFinalizeStage(JobId jid, ModelRef model, std::string format)
+        : Stage(jid, "bgremove_finalize", SchedulingClass::Bgremove, std::move(model)),
+          format_(std::move(format)) {
+        declare_input(OutputRef{1, 0}); declare_input(OutputRef{0, 1});
+    }
+    StageRole role() const override { return StageRole::Prep; }
+    torch::Device input_device(const Gpu&, std::size_t) const override { return torch::Device(torch::kCPU); }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    void run(Lane&, StageBus& bus) override {
+        const auto logit = take_or_cached(bus, inputs()[0], torch::Device(torch::kCPU));
+        const auto image = take_or_cached(bus, inputs()[1], torch::Device(torch::kCPU));
+        JobResult result;
+        result.content_type = "image/png";
+        result.bytes = finalize_bgremove(image, logit, format_);
+        set_job_result(std::move(result));
+    }
+private:
+    std::string format_;
 };
 
 class UpscaleStage final : public Stage {
@@ -616,15 +674,13 @@ BgremoveJob::BgremoveJob(JobId id, ModelRef bgrem,
       image_(std::move(image_bytes)),
       output_format_(std::move(output_format)) {}
 
-std::size_t BgremoveJob::expected_vram_cost(const Gpu& /*g*/) const {
-    return 2ull * 1024 * 1024 * 1024;
-}
+std::size_t BgremoveJob::expected_vram_cost(const Gpu&) const { return 0; }
 
-std::vector<std::shared_ptr<Stage>> BgremoveJob::decompose(const StageDecomposerCtx& /*ctx*/) {
-    std::vector<std::shared_ptr<Stage>> stages;
-    stages.push_back(std::make_shared<BgremoveStage>(
-        id(), bgrem_, std::move(image_), std::move(output_format_)));
-    return stages;
+std::vector<std::shared_ptr<Stage>> BgremoveJob::decompose(const StageDecomposerCtx&) {
+    auto remove = std::make_shared<BgremoveStage>(id(), bgrem_);
+    auto prepare = std::make_shared<BgremoveHostPrepStage>(remove, std::move(image_));
+    auto finalize = std::make_shared<BgremoveFinalizeStage>(id(), bgrem_, std::move(output_format_));
+    return {std::move(prepare), std::move(remove), std::move(finalize)};
 }
 
 UpscaleJob::UpscaleJob(JobId id, ModelRef upscaler,

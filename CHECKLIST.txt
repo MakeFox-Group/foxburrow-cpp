@@ -16,6 +16,8 @@ Completed source milestones (build and workload validation remain below):
 [x] Add per-stage host preparation and stage-held source storage for the five generic generation families.
 [x] Wire GPU stage/engine/model preferences alongside placement prohibitions through INI policy.
 [x] Add explicit convolution, attention and NVFP4 operator plans and enforce declared geometry at execution.
+[x] Move tagger and background-removal source/image preparation into CPU stages; remove their private GPU admission and card-wide forward serialization.
+[x] Separate private per-lane model identities and restrict reuse credit to the selected lane.
 
 These milestones describe implemented mechanisms, not completed release gates.
 

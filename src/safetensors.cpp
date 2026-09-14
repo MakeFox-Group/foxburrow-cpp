@@ -133,7 +133,7 @@ std::shared_ptr<SafetensorsFile> ModelSource::read() const {
     throw std::logic_error("model source reached execution before host preparation: " + path_.string());
 }
 
-std::shared_ptr<ModelBase> ModelSource::prepare(ModelFamily family,
+std::shared_ptr<ModelBase> ModelSource::prepare(const ModelRef& role,
     const SafetensorsFile::TensorPreparations& tensors) const {
     if (!captured_version_)
         throw std::runtime_error("model source unavailable at preparation: " + path_.string());
@@ -141,7 +141,8 @@ std::shared_ptr<ModelBase> ModelSource::prepare(ModelFamily family,
     const std::string content = content_tag();
     const std::string storage_key = content + ":" + selection_tag_;
     ContentKey key;
-    key.ref = ModelRef{family, ModelSubkind::Unknown, path_.filename().string()};
+    key.ref = role;
+    key.ref.label = path_.filename().string();
     key.hash = payload_hash_of(storage_key + ":host-source-v2");
     auto& pool = ModelCache::system().pool_for(key.type());
     auto owner = pool.get_or_prepare(key, [&](ModelPool::Preparation& preparation) {
@@ -754,20 +755,6 @@ std::size_t SafetensorsFile::sum_bytes_with_prefix(std::string_view prefix) cons
     return n;
 }
 
-void SafetensorsFile::prefetch_data() {
-    // NOTHING TO DO, BY CONSTRUCTION. open() reads the entire data section into
-    // its owned data buffer before it returns, so by the time any caller can reach
-    // this method every byte is already in RAM we own. This used to be the
-    // pread-through-the-page-cache warmup that made the first materialise fast;
-    // the design that needed it -- an mmap faulted on demand -- is gone. The
-    // disk-throughput instrumentation it carried moved into open(), where the
-    // read actually happens now.
-    //
-    // Kept as a callable no-op so the disk-loader gate's callers need no change:
-    // "prefetch under the gate, materialise outside it" is still the sequence,
-    // it is just that the prefetch has already happened.
-}
-
 std::optional<TensorEntry> SafetensorsFile::get(std::string_view key) const {
     auto it = index_.find(std::string(key));
     if (it == index_.end()) return std::nullopt;
@@ -822,46 +809,14 @@ const torch::Tensor& SafetensorsFile::materialize_ready(std::string_view key,
         if (cit != ready_.end()) return cit->second;
     }
 
-    // One conversion of this file runs at a time. Capacity admission never
-    // holds ready_mu_: the pool visits physical storage while holding its own
-    // ledger lock, so taking those locks in reverse would deadlock eviction.
-    std::lock_guard conversion_lock(conversion_mu_);
-    StorageAllocator allocator;
-    {
-        std::lock_guard lock(ready_mu_);
-        if (const auto found = ready_.find(cache_key); found != ready_.end())
-            return found->second;
-        allocator = storage_allocator_;
-    }
-    auto raw = materialize(key);
-    torch::Tensor ready;
-    std::shared_ptr<HostWeightSlab> storage;
-    if (raw.scalar_type() == dtype) {
-        ready = std::move(raw);
-    } else {
-        const auto elements = static_cast<std::size_t>(raw.numel());
-        const auto element_bytes = static_cast<std::size_t>(c10::elementSize(dtype));
-        if (elements > SIZE_MAX / element_bytes)
-            throw std::overflow_error("converted host tensor size overflow");
-        const auto bytes = HostWeightSlab::aligned_bytes(elements * element_bytes);
-        if (bytes == 0) {
-            ready = torch::empty(raw.sizes(), raw.options().dtype(dtype));
-        } else {
-            if (!allocator)
-                throw std::logic_error("host conversion has no storage funding: " + source_path_.string());
-            auto lifetime = allocator(bytes);
-            storage = HostWeightSlab::make(bytes, std::move(lifetime));
-            if (!storage) throw std::runtime_error("host conversion allocation failed: " + source_path_.string());
-            ready = torch::from_blob(storage->take(bytes), raw.sizes(),
-                [storage](void*) {}, raw.options().dtype(dtype));
-            ready.copy_(raw);
-        }
-    }
+    if (safetensors_dtype_to_torch(e.dtype) != dtype)
+        throw std::logic_error("tensor conversion was not prepared before execution: " +
+                               source_path_.string() + ":" + std::string(key));
+    // An exact-dtype view has no physical allocation. Publish only its handle;
+    // every actual conversion belongs to prepare_tensors on the CPU stage.
+    auto ready = materialize(key);
     std::lock_guard lock(ready_mu_);
-    if (storage) ready_storage_.push_back(std::move(storage));
-    auto [iter, inserted] = ready_.emplace(cache_key, std::move(ready));
-    (void)inserted;
-    return iter->second;
+    return ready_.try_emplace(cache_key, std::move(ready)).first->second;
 }
 
 }  // namespace foxburrow

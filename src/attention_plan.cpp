@@ -12,6 +12,7 @@
 #include <c10/core/Storage.h>
 #include <c10/core/TensorImpl.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cmath>
@@ -258,6 +259,12 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
     const at::Tensor& value, const std::optional<at::Tensor>& mask,
     std::optional<double> scale) const {
     const auto& g = geometry_;
+    if (spdlog::should_log(spdlog::level::debug))
+        spdlog::debug("[attention-plan] device={} target={} backend={} q={} k={} v={}",
+            query.device().str(), device_, static_cast<int>(backend_),
+            c10::str(query.sizes(), " strides=", query.strides()),
+            c10::str(key.sizes(), " strides=", key.strides()),
+            c10::str(value.sizes(), " strides=", value.strides()));
     const auto incoming = geometry_of(query, key, value, mask, g.causal, g.gqa);
     if (!(query.is_meta() ? same_geometry(g, incoming) : matches(query.get_device(), incoming)))
         throw std::logic_error("attention execution differs from its committed geometry");

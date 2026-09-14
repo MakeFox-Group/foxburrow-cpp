@@ -1,3 +1,4 @@
+#include "foxburrow/sdxl_vae_execution.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/residency.hpp"
 #include "foxburrow/pipeline.hpp"
@@ -88,7 +89,7 @@ namespace {
 using InpaintPrep = PreparedInpaint;
 
 InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
-    if (device.is_cuda()) {
+    if (device.is_cuda() || device.is_meta()) {
         if (!req.prepared_inpaint)
             throw std::logic_error("inpaint GPU operation preceded CPU image preparation");
         auto result = *req.prepared_inpaint;
@@ -1887,41 +1888,8 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     return out;
 }
 
-// Phase-split other half: take the CPU-side latent + dims from the
-// upstream stage, run the VAE decode on THIS pipeline's GPU. The
-// `(*this)` here may be a different SDXLPipeline on a different
-// device than the one that ran the denoise — the spec's "VAE card"
-// (EXPECTATIONS §5(4)).
-GeneratedImage
-SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
-                                 int width, int height,
-                                 const GenerateParams& req)
-{
-    // Handles released on EVERY exit (audit B2): this phase-split VAE path
-    // acquires get_vae's load pin, which nothing on this path released — a
-    // held load pin gives the slot pins>0, so forget() DECLINED retirement
-    // permanently: the exact D2 class, left open here.
-    SDXLPipeline::HandleScope _handles{this};
-    apply_vae_dtype(req);
-    // Don't unconditionally unload UNet+CLIPs. EXPECTATIONS §5(2)
-    // requires "Maximise model residency. Models stay loaded until
-    // something else needs the space." The VAE decode's
-    // `ensure_vram_for_stage` (called inside sdxl_vae_decode_to_image)
-    // will lazily evict via the two-tier reserve_for planner if (and
-    // only if) the decode's activation budget actually requires it.
-    // Keeping UNet+CLIPs resident here lets the scheduler's
-    // residency_bonus co-locate subsequent same-checkpoint requests
-    // (UNet+LoRA placement, EXPECTATIONS §5).
-    auto x_final = x_final_cpu.to((*this).device(), (*this).inference_dtype());
-    // Pass an EMPTY aux finder — the stage scheduler already placed
-    // this stage on its chosen GPU based on eviction-aware scoring.
-    // Letting sdxl_vae_decode_to_image's internal aux finder re-route
-    // mid-stream can land the larger hires latent on a card that
-    // doesn't fit it (observed: hires post-denoise UNet+CLIPs+VAE
-    // accumulated → aux picks the OTHER card thinking it's roomier,
-    // even though that card's true free is lower than reported).
-    auto img = sdxl_vae_decode_to_image(
-        (*this), x_final, req.vae_tile_overlap);
+// Shared device pixel conversion, including prepared inpaint paste-back.
+torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GenerateParams& req) {
     // Identical post-VAE conversion to sdxl_generate_impl: [-1,1] → uint8 HWC.
     auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
 
@@ -1934,7 +1902,7 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
     // yield masked=inpaint + unmasked=original-enhanced; pasting the raw
     // (bilinear-upscaled) original back would un-enhance the unmasked region.
     if (req.hires_upscale <= 1.001f) {
-        InpaintPrep ip = prepare_inpaint(req, (*this).device());
+        InpaintPrep ip = prepare_inpaint(req, img.device());
         if (ip.active && ip.orig_img.defined() && ip.overlay_mask.defined()) {
             namespace F = torch::nn::functional;
             const int64_t Hout = img_01.size(2), Wout = img_01.size(3);
@@ -1966,7 +1934,46 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
         }
     }
 
-    auto img_u8 = (img_01 * 255.0f).round().to(torch::kUInt8).cpu();
+    return (img_01 * 255.0f).round().to(torch::kUInt8);
+}
+
+torch::Tensor sdxl_hires_encode_pixels(const torch::Tensor& host, torch::Device device,
+    c10::ScalarType dtype) {
+    return host.to(device, dtype).permute({2, 0, 1})
+        .unsqueeze(0).contiguous().div(255.0f).clamp(0.0f, 1.0f);
+}
+
+GeneratedImage
+SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
+                                 int width, int height,
+                                 const GenerateParams& req)
+{
+    // Handles released on EVERY exit (audit B2): this phase-split VAE path
+    // acquires get_vae's load pin, which nothing on this path released — a
+    // held load pin gives the slot pins>0, so forget() DECLINED retirement
+    // permanently: the exact D2 class, left open here.
+    SDXLPipeline::HandleScope _handles{this};
+    apply_vae_dtype(req);
+    // Don't unconditionally unload UNet+CLIPs. EXPECTATIONS §5(2)
+    // requires "Maximise model residency. Models stay loaded until
+    // something else needs the space." The VAE decode's
+    // `ensure_vram_for_stage` (called inside sdxl_vae_decode_to_image)
+    // will lazily evict via the two-tier reserve_for planner if (and
+    // only if) the decode's activation budget actually requires it.
+    // Keeping UNet+CLIPs resident here lets the scheduler's
+    // residency_bonus co-locate subsequent same-checkpoint requests
+    // (UNet+LoRA placement, EXPECTATIONS §5).
+    auto x_final = x_final_cpu.to((*this).device(), (*this).inference_dtype());
+    // Pass an EMPTY aux finder — the stage scheduler already placed
+    // this stage on its chosen GPU based on eviction-aware scoring.
+    // Letting sdxl_vae_decode_to_image's internal aux finder re-route
+    // mid-stream can land the larger hires latent on a card that
+    // doesn't fit it (observed: hires post-denoise UNet+CLIPs+VAE
+    // accumulated → aux picks the OTHER card thinking it's roomier,
+    // even though that card's true free is lower than reported).
+    auto img = sdxl_vae_decode_to_image(
+        (*this), x_final, req.vae_tile_overlap);
+    auto img_u8 = sdxl_vae_decode_pixels(img, req).cpu();
     auto img_chw = img_u8.squeeze(0).contiguous();
     auto img_hwc = img_chw.permute({1, 2, 0}).contiguous();
     GeneratedImage out;
@@ -2059,8 +2066,7 @@ SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
         throw std::invalid_argument("hires VAE encode image byte count does not match geometry");
     const auto host = torch::from_blob(const_cast<std::uint8_t*>(upscaled.rgb.data()),
         {height, width, 3}, torch::TensorOptions().dtype(torch::kUInt8));
-    const auto image = host.to(device(), inference_dtype()).permute({2, 0, 1})
-        .unsqueeze(0).contiguous().div(255.0f).clamp(0.0f, 1.0f);
+    const auto image = sdxl_hires_encode_pixels(host, device(), inference_dtype());
     const auto latent = sdxl_vae_encode_to_latent(*this, image, inference_dtype(),
         req.vae_tile_overlap, {ComponentKind::VAE});
     HiresEncodeResult result;

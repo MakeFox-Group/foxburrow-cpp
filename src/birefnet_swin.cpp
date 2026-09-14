@@ -13,6 +13,21 @@ foxburrow::nn::LayerNorm make_ln(int dim) {
     return foxburrow::nn::LayerNorm(std::vector<int64_t>{dim}, kViTNormEps, /*affine=*/true);
 }
 
+torch::Tensor roll_spatial(const torch::Tensor& input, std::int64_t shift) {
+    auto value = input;
+    for (const std::int64_t axis : {1, 2}) {
+        // The installed multi-axis CUDA roll executes the two single-axis
+        // rolls in order, normalizing each input before allocating its output.
+        if (value.is_meta()) {
+            const auto contiguous = value.contiguous();
+            value = at::empty_like(contiguous, {}, at::MemoryFormat::Contiguous);
+        } else {
+            value = torch::roll(value, {shift}, {axis});
+        }
+    }
+    return value;
+}
+
 // window_partition: [B, H, W, C] → [B*nW, ws, ws, C]
 torch::Tensor window_partition(const torch::Tensor& x, int ws) {
     const auto B = x.size(0), H = x.size(1), W = x.size(2), C = x.size(3);
@@ -180,8 +195,7 @@ torch::Tensor SwinBlockImpl::forward(const torch::Tensor& x_in,
     // Cyclic shift.
     torch::Tensor shifted = x;
     if (shift_size_ > 0) {
-        shifted = torch::roll(x, /*shifts=*/{-shift_size_, -shift_size_},
-                                 /*dims=*/{1, 2});
+        shifted = roll_spatial(x, -shift_size_);
     }
 
     // W-MSA / SW-MSA.
@@ -195,8 +209,7 @@ torch::Tensor SwinBlockImpl::forward(const torch::Tensor& x_in,
 
     shifted = window_reverse(attn_windows, window_size_, Hp, Wp);
     auto y = (shift_size_ > 0)
-        ? torch::roll(shifted, /*shifts=*/{shift_size_, shift_size_},
-                                 /*dims=*/{1, 2})
+        ? roll_spatial(shifted, shift_size_)
         : shifted;
 
     if (pad_r > 0 || pad_b > 0) y = y.slice(1, 0, H).slice(2, 0, W).contiguous();

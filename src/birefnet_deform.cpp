@@ -65,8 +65,12 @@ torch::Tensor deform_conv2d_v2(const torch::Tensor& input,
             // grid_sample expects [B, H, W, 2] with (x, y) order.
             auto grid = torch::stack({nx, ny}, /*dim=*/-1);
 
-            auto sampled = torch::nn::functional::grid_sample(
-                input, grid,
+            const auto sample_input = input.contiguous();
+            const auto sample_grid = grid.contiguous();
+            auto sampled = input.is_meta()
+                ? at::empty({B, C, H, W}, input.options())
+                : torch::nn::functional::grid_sample(
+                sample_input, sample_grid,
                 torch::nn::functional::GridSampleFuncOptions()
                     .mode(torch::kBilinear)
                     .padding_mode(torch::kZeros)

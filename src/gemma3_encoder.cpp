@@ -193,6 +193,7 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
     auto states = torch::empty({B, static_cast<int64_t>(cfg_.layers) + 1,
                                 real_tokens, cfg_.hidden}, fopt);
     for (int i = 0; i < cfg_.layers; ++i) {
+        spdlog::debug("[gemma-layer] device={} index={}", device.str(), i);
         states.select(1, i).copy_(x.narrow(1, T - real_tokens, real_tokens));
         auto& L = layers_[static_cast<std::size_t>(i)];
         const bool sliding = L->sliding_;

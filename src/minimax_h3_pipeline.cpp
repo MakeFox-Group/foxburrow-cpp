@@ -24,6 +24,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/util/ScopeExit.h>
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
@@ -832,6 +833,7 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
 MinimaxH3Pipeline::TextOut
 MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
     torch::NoGradGuard ng;
+    const auto release = c10::make_scope_exit([this] { release_text(); });
     // Name the encoder that ACTUALLY runs -- the bundle's, which may be a
     // per-request override -- so the queue_stages row says which TE this job
     // used, not the INI default.
@@ -848,19 +850,15 @@ MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
     record_module_stream(*te, device_);
     auto enc = te->encode(*req.prepared_host->h3_inputs->text);
 
-    // RELEASE THE HANDLE ON THE LANE THAT HOLDS IT. Stages hop lanes, so the
-    // DiT lane's unload_text() cannot reach a handle THIS pipeline keeps —
-    // measured: 14.7 GiB of Qwen3VL alive through the whole DiT sample
-    // because every eviction DECLINED against this handle's refcount. The
-    // module stays warm in the store; only the holdership ends with the
-    // stage that used it. (The SDXL release_clip_handles lesson, applied.)
-    release_text();
+    // The scope releases this lane's handle after its guards, including when
+    // encoding throws. Cached storage remains available for subsequent jobs.
     return {enc.states, enc.tags};
 }
 
 torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
                                                     const Geometry&) {
     torch::NoGradGuard ng;
+    const auto release = c10::make_scope_exit([this] { release_vvae(); });
     set_stage_model(h3_video_vae_path().filename().string());
     if (req.init_image.empty() && req.end_image.empty()) return {};
 
@@ -891,9 +889,6 @@ torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
         auto z = vae->encode(frame.to(device_));
         rows.push_back(blend(minimax_h3_patchify_video(z.to(torch::kFloat32), dcfg), req.seed));
     }
-    // Same cross-lane-handle release as text encode: the conditioning rows
-    // are computed; the VAE handle must not outlive the stage on this lane.
-    release_vvae();
     return rows.size() == 1 ? rows[0] : torch::cat(rows, 0);
 }
 
@@ -903,6 +898,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
                                     const torch::Tensor&,
                                     const torch::Tensor& cond_rows) {
     torch::NoGradGuard ng;
+    const auto release = c10::make_scope_exit([this] { release_dit(); });
     // Name the DiT this job ACTUALLY samples with: the bundle's primary is the
     // registry entry the request named (w4a8_mixed, nvfp4, ...). This used to
     // report h3_dit_path() -- the hard-coded nvfp4 default -- so every
@@ -1140,11 +1136,6 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         spdlog::info("[minimax-h3] VDN profile (synchronised, all blocks x steps): total {:.0f}ms | {}",
                      total, parts);
     }
-    // Sampling is the DiT's last use this job — release the handle on this
-    // lane (see release_dit: the applied-LoRA record rides the copy, so
-    // nothing is lost). The decode/encode tail and the whole inter-job window
-    // stop holding ~12 GiB the eviction market could otherwise only quote.
-    release_dit();
     return {x_v, x_a};
 }
 
@@ -1152,6 +1143,7 @@ torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
                                                   const Geometry& geo,
                                                   const torch::Tensor& latent) {
     torch::NoGradGuard ng;
+    const auto release = c10::make_scope_exit([this] { release_vvae(); });
     set_stage_model(h3_video_vae_path().filename().string());
     const std::size_t act = static_cast<std::size_t>(geo.width) *
                             static_cast<std::size_t>(geo.height) *
@@ -1167,11 +1159,6 @@ torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
     auto clip = pix.squeeze(0).permute({1, 0, 2, 3}).add_(1.0f).mul_(0.5f).clamp_(0.f, 1.f);
     if (clip.size(0) > geo.frames) clip = clip.narrow(0, 0, geo.frames);
     auto out = clip.contiguous();
-    // LAST video-VAE use this job — release the handle (see release_vvae: the
-    // store keeps it warm; only the live-holder decline goes away). In-flight
-    // decode kernels are safe: the arena parks frees behind stream events, so
-    // even an immediate eviction cannot reuse the bytes under them.
-    release_vvae();
     return out;
 }
 
@@ -1179,6 +1166,7 @@ torch::Tensor MinimaxH3Pipeline::stage_audio_decode(const GenerateParams&,
                                                     const Geometry&,
                                                     const torch::Tensor& latent) {
     torch::NoGradGuard ng;
+    const auto release = c10::make_scope_exit([this] { release_avae(); });
     set_stage_model(h3_audio_vae_path().filename().string());
     auto& vae = load_avae();
     const auto _pin = Gpus::instance().card(device_.index()).pin(
@@ -1186,8 +1174,6 @@ torch::Tensor MinimaxH3Pipeline::stage_audio_decode(const GenerateParams&,
     const SharedModuleGuard _lk(avae_mu_, device_, SharedModuleGuard::Mode::Exclusive);
     record_module_stream(*vae, device_);
     auto wav = vae->decode(latent.to(device_)).squeeze(0);   // [2, L] fp32
-    // Last audio-VAE use this job — same handle release as the video VAE.
-    release_avae();
     return wav;
 }
 

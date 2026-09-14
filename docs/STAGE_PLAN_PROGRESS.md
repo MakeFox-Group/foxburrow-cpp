@@ -122,3 +122,11 @@ Third protocol run (`ae16eda32c64496ea7fc8c6a1edb8850`, build 11):
   paths were compared with their declarations. Convolution bias is an in-place
   add through a reshaped view and introduces no additional allocation. No extra
   SDXL reserve or arbitrary margin was added.
+
+## Fourth protocol run and VAE replay correction
+
+The build-12 canonical run (`e090e6bed96848d7beca3e4d2cc03ea3`) completed multiple SDXL denoise stages after the shared attention allocation-layout correction. Final VAE decodes then rejected convolution geometry missing from the manually mirrored VAE graph; RRDB planning stopped at the missing installed Meta reflection-padding kernel.
+
+The VAE planner now executes the actual AutoencoderKL and the actual tiled encode/decode wrappers on Meta tensors. Physical execution and planning share latent scaling, nonfinite validation storage, image upload normalization, and final inpaint/pixel conversion. The former manual VAE graph and its unused convolution enumeration are removed. Repeated full tile groups are skipped only after their exact pool capacity, live bytes, and sorted free-size multiset repeat; remaining operation costs are retained and remainder batches still execute.
+
+The reflection-padding Meta boundary now follows the installed CUDA order: contiguous output allocation, then any input-contiguous normalization. These changes await the accumulated build and real daemon workload; they do not constitute a passing production gate.

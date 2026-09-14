@@ -171,7 +171,7 @@ std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
             if (plan.streamed) {
                 plan.streaming_layouts.push_back({"qwen3-layer", storage.block.hash, storage.block.bytes});
                 plan.streaming_ring_bytes = checked_resource_mul(static_cast<std::size_t>(depth + 1),
-                    fb::align_up(storage.block.bytes, fb::kSlotAlign));
+                    aligned_device_tensor_bytes(storage.block.bytes));
                 plan.h2d_bytes_per_forward = storage.layer_upload;
             } else {
                 plan.resident_weights_bytes = checked_resource_add(storage.resident,

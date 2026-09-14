@@ -1,4 +1,6 @@
 #include "foxburrow/tiled_vae.hpp"
+#include "foxburrow/meta_pool_state.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -130,30 +132,52 @@ torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
 
     const int64_t tile_img_h = static_cast<int64_t>(tile_h) * image_scale;
     const int64_t tile_img_w = static_cast<int64_t>(tile_w) * image_scale;
+    const bool dev_meta = z_in.is_meta();
+    if (dev_meta) {
+        if (auto* planning = MetaOperatorPlanningScope::current())
+            planning->plan().forward_count = (tiles.size() + tile_batch - 1) / tile_batch;
+    }
     for (size_t i = 0; i < tiles.size(); i += static_cast<size_t>(tile_batch)) {
         const size_t end = std::min(tiles.size(), i + static_cast<size_t>(tile_batch));
-        // Gather B*tile_batch slices of the input.
-        std::vector<torch::Tensor> z_tiles;
-        z_tiles.reserve(end - i);
-        for (size_t t = i; t < end; ++t) {
-            const int sh = tiles[t].sh, sw = tiles[t].sw;
-            z_tiles.push_back(
-                z_in.slice(2, sh, sh + tile_h).slice(3, sw, sw + tile_w));
-        }
-        // cat on batch dim: [B*K, C, tile_h, tile_w]
-        auto z_group = torch::cat(z_tiles, /*dim=*/0).contiguous();
-        auto img_group = decode_fn(z_group);   // [B*K, 3, tile_h*8, tile_w*8]
+        auto* planning = MetaOperatorPlanningScope::current();
+        const bool replay = planning && dev_meta;
+        const auto before_pool = replay ? current_meta_pool_state() : MetaPoolState{};
+        const auto before_operations = replay ? planning->plan().compute_operations : 0.0;
+        const auto before_calls = replay ? planning->plan().operator_invocations : 0;
+        {
+            // Gather B*tile_batch slices of the input.
+            std::vector<torch::Tensor> z_tiles;
+            z_tiles.reserve(end - i);
+            for (size_t t = i; t < end; ++t) {
+                const int sh = tiles[t].sh, sw = tiles[t].sw;
+                z_tiles.push_back(
+                    z_in.slice(2, sh, sh + tile_h).slice(3, sw, sw + tile_w));
+            }
+            // cat on batch dim: [B*K, C, tile_h, tile_w]
+            auto z_group = torch::cat(z_tiles, /*dim=*/0).contiguous();
+            auto img_group = decode_fn(z_group);   // [B*K, 3, tile_h*8, tile_w*8]
 
-        // Split back and scatter into accum/weights.
-        for (size_t t = i; t < end; ++t) {
-            const size_t k = t - i;
-            auto img_tile = img_group.slice(0, k * B, (k + 1) * B);
-            const int sh_i = tiles[t].sh * image_scale;
-            const int sw_i = tiles[t].sw * image_scale;
-            accum.slice(2, sh_i, sh_i + tile_img_h).slice(3, sw_i, sw_i + tile_img_w)
-                 += img_tile * feather_4d;
-            weights.slice(2, sh_i, sh_i + tile_img_h).slice(3, sw_i, sw_i + tile_img_w)
-                 += feather_4d;
+            // Split back and scatter into accum/weights.
+            for (size_t t = i; t < end; ++t) {
+                const size_t k = t - i;
+                auto img_tile = img_group.slice(0, k * B, (k + 1) * B);
+                const int sh_i = tiles[t].sh * image_scale;
+                const int sw_i = tiles[t].sw * image_scale;
+                accum.slice(2, sh_i, sh_i + tile_img_h).slice(3, sw_i, sw_i + tile_img_w)
+                     += img_tile * feather_4d;
+                weights.slice(2, sh_i, sh_i + tile_img_h).slice(3, sw_i, sw_i + tile_img_w)
+                     += feather_4d;
+            }
+        }
+        if (replay && end - i == static_cast<size_t>(tile_batch) &&
+            before_pool == current_meta_pool_state()) {
+            // All group-owned tensors have died and the exact free-size
+            // multiset is unchanged. Remaining full groups repeat this state.
+            const auto remaining = (tiles.size() - end) / static_cast<size_t>(tile_batch);
+            auto& plan = planning->plan();
+            plan.compute_operations += (plan.compute_operations - before_operations) * remaining;
+            plan.operator_invocations += (plan.operator_invocations - before_calls) * remaining;
+            i += remaining * static_cast<size_t>(tile_batch);
         }
     }
     // IN PLACE. `accum / weights.clamp_min(1e-6f)` holds FOUR full-output
@@ -309,27 +333,49 @@ torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size
 
     const int tile_lat_h = tile_h / 8;
     const int tile_lat_w = tile_w / 8;
+    const bool dev_meta = x.is_meta();
+    if (dev_meta) {
+        if (auto* planning = MetaOperatorPlanningScope::current())
+            planning->plan().forward_count = (tiles.size() + tile_batch - 1) / tile_batch;
+    }
     for (size_t i = 0; i < tiles.size(); i += static_cast<size_t>(tile_batch)) {
         const size_t end = std::min(tiles.size(), i + static_cast<size_t>(tile_batch));
-        std::vector<torch::Tensor> x_tiles;
-        x_tiles.reserve(end - i);
-        for (size_t t = i; t < end; ++t) {
-            const int sh = tiles[t].sh, sw = tiles[t].sw;
-            x_tiles.push_back(
-                x.slice(2, sh, sh + tile_h).slice(3, sw, sw + tile_w));
-        }
-        auto x_group = torch::cat(x_tiles, /*dim=*/0).contiguous();   // [B*K, 3, tile_h, tile_w]
-        auto z_group = encode_fn(x_group);                            // [B*K, C, tile_h/8, tile_w/8]
+        auto* planning = MetaOperatorPlanningScope::current();
+        const bool replay = planning && dev_meta;
+        const auto before_pool = replay ? current_meta_pool_state() : MetaPoolState{};
+        const auto before_operations = replay ? planning->plan().compute_operations : 0.0;
+        const auto before_calls = replay ? planning->plan().operator_invocations : 0;
+        {
+            std::vector<torch::Tensor> x_tiles;
+            x_tiles.reserve(end - i);
+            for (size_t t = i; t < end; ++t) {
+                const int sh = tiles[t].sh, sw = tiles[t].sw;
+                x_tiles.push_back(
+                    x.slice(2, sh, sh + tile_h).slice(3, sw, sw + tile_w));
+            }
+            auto x_group = torch::cat(x_tiles, /*dim=*/0).contiguous();   // [B*K, 3, tile_h, tile_w]
+            auto z_group = encode_fn(x_group);                            // [B*K, C, tile_h/8, tile_w/8]
 
-        for (size_t t = i; t < end; ++t) {
-            const size_t k = t - i;
-            auto z_tile = z_group.slice(0, k * B, (k + 1) * B);
-            const int sh_l = tiles[t].sh / 8;
-            const int sw_l = tiles[t].sw / 8;
-            accum.slice(2, sh_l, sh_l + tile_lat_h).slice(3, sw_l, sw_l + tile_lat_w)
-                 += z_tile * feather_4d;
-            weights.slice(2, sh_l, sh_l + tile_lat_h).slice(3, sw_l, sw_l + tile_lat_w)
-                 += feather_4d;
+            for (size_t t = i; t < end; ++t) {
+                const size_t k = t - i;
+                auto z_tile = z_group.slice(0, k * B, (k + 1) * B);
+                const int sh_l = tiles[t].sh / 8;
+                const int sw_l = tiles[t].sw / 8;
+                accum.slice(2, sh_l, sh_l + tile_lat_h).slice(3, sw_l, sw_l + tile_lat_w)
+                     += z_tile * feather_4d;
+                weights.slice(2, sh_l, sh_l + tile_lat_h).slice(3, sw_l, sw_l + tile_lat_w)
+                     += feather_4d;
+            }
+        }
+        if (replay && end - i == static_cast<size_t>(tile_batch) &&
+            before_pool == current_meta_pool_state()) {
+            // All group-owned tensors have died and the exact free-size
+            // multiset is unchanged. Remaining full groups repeat this state.
+            const auto remaining = (tiles.size() - end) / static_cast<size_t>(tile_batch);
+            auto& plan = planning->plan();
+            plan.compute_operations += (plan.compute_operations - before_operations) * remaining;
+            plan.operator_invocations += (plan.operator_invocations - before_calls) * remaining;
+            i += remaining * static_cast<size_t>(tile_batch);
         }
     }
     // In place, same reasoning as the decode core's final divide above: four

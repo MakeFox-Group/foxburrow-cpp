@@ -5,6 +5,7 @@
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/state_dict_loader.hpp"
+#include "foxburrow/reduction_plan.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -23,14 +24,26 @@ torch::nn::BatchNorm2d make_bn(int channels) {
         torch::nn::BatchNorm2dOptions(channels).eps(1e-5).momentum(0.1).affine(true).track_running_stats(true));
 }
 
+torch::Tensor eval_bn_meta(const torch::Tensor& input) {
+    // native_batch_norm CUDA allocates its output first, then independent
+    // per-channel mean and inverse-standard-deviation buffers even in eval.
+    const auto output = at::empty_like(input);
+    const auto options = input.options().dtype(input.scalar_type() == at::kDouble ? at::kDouble : at::kFloat);
+    const auto mean = at::empty({input.size(1)}, options);
+    const auto invstd = at::empty({input.size(1)}, options);
+    return output;
+}
+
 torch::Tensor eval_bn(const torch::Tensor& input, const torch::nn::BatchNorm2d& module) {
     if (module->is_training()) throw std::logic_error("BiRefNet requires inference normalization");
+    if (input.is_meta()) return eval_bn_meta(input);
     return std::get<0>(at::native_batch_norm(input, module->weight, module->bias,
         module->running_mean, module->running_var, false, 0.1, module->options.eps()));
 }
 
 torch::Tensor eval_bn(const torch::Tensor& input, torch::nn::BatchNorm2dImpl& module) {
     if (module.is_training()) throw std::logic_error("BiRefNet requires inference normalization");
+    if (input.is_meta()) return eval_bn_meta(input);
     return std::get<0>(at::native_batch_norm(input, module.weight, module.bias,
         module.running_mean, module.running_var, false, 0.1, module.options.eps()));
 }
@@ -106,7 +119,7 @@ torch::Tensor ASPPDeformableImpl::forward(const torch::Tensor& x) {
     for (std::size_t i = 0; i < aspp_deforms->size(); ++i) {
         parts.push_back(aspp_deforms[i]->as<ASPPModuleDeformableImpl>()->forward(x));
     }
-    auto x5 = global_avg_pool[0]->as<torch::nn::AdaptiveAvgPool2dImpl>()->forward(x);
+    auto x5 = reduce_tensor(x.flatten(2).contiguous(), 2, Fp32Reduction::Mean, true).unsqueeze(-1);
     x5 = global_avg_pool[1]->as<foxburrow::nn::Conv2dImpl>()->forward(x5);
     x5 = eval_bn(x5, *global_avg_pool[2]->as<torch::nn::BatchNorm2dImpl>());
     x5.relu_();

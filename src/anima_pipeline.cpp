@@ -446,6 +446,10 @@ std::shared_ptr<PreparedAnimaWeights> prepare_anima_dit_weights(
         preparation.protect(protected_sources);
         if (!prepared.loras.empty())
             clean = bake_loras_into_component(clean, prepared.loras, "lora_unet_", preparation);
+        else
+            // Clean preparation only aliases the protected source storage;
+            // no additional tensor allocation is required for publication.
+            preparation.reserve(0);
         return std::make_shared<PreparedAnimaWeights>(key, std::move(clean));
     });
     auto typed = std::dynamic_pointer_cast<PreparedAnimaWeights>(result);

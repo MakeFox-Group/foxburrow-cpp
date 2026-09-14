@@ -232,6 +232,8 @@ async def run_job(job, url, job_id, deadline_s):
 
 async def run(jobs, cfg, output, run_id):
     results = [None] * len(jobs)
+    error_limit = cfg.getint("max_errors", fallback=0)
+    error_count = 0
     entries = list(enumerate(jobs))
     # Exercise an early representative of each requested model without
     # altering fixtures, their stable indexes, or the remaining workload.
@@ -253,7 +255,8 @@ async def run(jobs, cfg, output, run_id):
             queue.put_nowait(entry)
 
     async def worker(queue):
-        while not queue.empty():
+        nonlocal error_count
+        while not queue.empty() and not stopped.is_set():
             i, job = queue.get_nowait()
             job_id = f"testset-{run_id}-{i}"
             cancelled = False
@@ -271,6 +274,11 @@ async def run(jobs, cfg, output, run_id):
                 stream.write(json.dumps(result) + "\n")
             done = sum(r is not None for r in results)
             print(f"[testset] {done}/{len(jobs)} {job_id} {result['status']}", flush=True)
+            if result["status"] == "error":
+                error_count += 1
+                if error_limit and error_count >= error_limit:
+                    print(f"[testset] stopping after {error_count} errors", flush=True)
+                    stopped.set()
             queue.task_done()
             if cancelled:
                 return
@@ -329,6 +337,8 @@ def main():
            cfg.getint("repeat"), cfg.getfloat("job_deadline_s"),
            cfg.getfloat("run_deadline_s")) <= 0:
         parser.error("workers, repeat and deadline must be positive")
+    if cfg.getint("max_errors", fallback=0) < 0:
+        parser.error("max_errors must be nonnegative")
     root = args.config.resolve().parent
     jobs = [json.loads(line) for line in (root / cfg["set"]).read_text().splitlines()
             if line.strip()]

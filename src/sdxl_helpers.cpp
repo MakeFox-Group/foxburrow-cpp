@@ -1,3 +1,4 @@
+#include "foxburrow/sdxl_vae_execution.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/gpus.hpp"   // was reached transitively via the ledger header
 
@@ -77,6 +78,29 @@ torch::Tensor hop_via_pinned_host(const torch::Tensor& src, torch::Device dst) {
     }
 }
 
+torch::Tensor sdxl_vae_decode_tensor(AutoencoderKL& vae, const torch::Tensor& latent,
+    int tile, int overlap, int batch) {
+    auto z = latent.to(torch::kFloat32) / kSDXLScalingFactor;
+    auto image = tiled_vae_decode(vae, z, tile, overlap, batch);
+    auto nonfinite = torch::full({1}, std::numeric_limits<int>::max(), image.options().dtype(torch::kInt32));
+    if (image.is_meta()) {
+        // nan_flag_first normalizes its input and writes only the one flag.
+        auto contiguous = image.contiguous();
+    } else {
+        fp8::nan_flag_first(image, 0, nonfinite);
+        if (nonfinite.item<int>() != std::numeric_limits<int>::max())
+            throw std::runtime_error("VAE decode produced nonfinite image values");
+    }
+    return image;
+}
+
+torch::Tensor sdxl_vae_encode_tensor(AutoencoderKL& vae, const torch::Tensor& image01,
+    c10::ScalarType output_dtype, int tile, int overlap, int batch) {
+    auto image = image01.mul(2.0f).sub(1.0f);
+    auto mean = tiled_vae_encode_mean(vae, image, tile, overlap, batch);
+    return (mean * kSDXLScalingFactor).to(output_dtype);
+}
+
 torch::Tensor sdxl_vae_decode_to_image(
     SDXLPipeline& mgr, const torch::Tensor& x_latent, int tile_overlap)
 {
@@ -84,14 +108,9 @@ torch::Tensor sdxl_vae_decode_to_image(
     const auto plan = StageResourcePlanScope::current();
     auto hold = mgr.ensure_vram_for_stage(plan->workspace_bytes(), {ComponentKind::VAE});
     auto vae = mgr.get_vae();
-    auto z = x_latent.to(torch::kFloat32) / kSDXLScalingFactor;
     report_active_stage(mgr.device(), PipelineStage::Decoding);
     const auto begin = std::chrono::steady_clock::now();
-    auto image = tiled_vae_decode(vae, z, choice.tile_size, tile_overlap, choice.tile_batch);
-    auto nonfinite = torch::full({1}, std::numeric_limits<int>::max(), image.options().dtype(torch::kInt32));
-    fp8::nan_flag_first(image, 0, nonfinite);
-    if (nonfinite.item<int>() != std::numeric_limits<int>::max())
-        throw std::runtime_error("VAE decode produced nonfinite image values");
+    auto image = sdxl_vae_decode_tensor(vae, x_latent, choice.tile_size, tile_overlap, choice.tile_batch);
     spdlog::info("VAE decode: {:.1f} ms tile={} batch={}",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(),
         choice.tile_size, choice.tile_batch);
@@ -235,11 +254,9 @@ torch::Tensor sdxl_vae_encode_to_latent(
     const auto plan = StageResourcePlanScope::current();
     auto hold = mgr.ensure_vram_for_stage(plan->workspace_bytes(), keep_components);
     auto vae = mgr.get_vae();
-    auto image = img01.mul(2.0f).sub(1.0f);
     report_active_stage(mgr.device(), PipelineStage::Encoding);
-    auto mean = tiled_vae_encode_mean(vae, image, choice.tile_size,
-                                      tile_overlap, choice.tile_batch);
-    return (mean * kSDXLScalingFactor).to(out_dtype);
+    return sdxl_vae_encode_tensor(vae, img01, out_dtype,
+        choice.tile_size, tile_overlap, choice.tile_batch);
 }
 
 }  // namespace foxburrow

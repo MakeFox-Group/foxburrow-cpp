@@ -40,6 +40,27 @@ std::vector<at::Tensor> MetaOperatorPlanningScope::workspaces(const std::vector<
 }
 
 namespace {
+at::Tensor reflection_pad2d_meta(const at::Tensor& input, c10::SymIntArrayRef padding) {
+    TORCH_CHECK((input.dim() == 3 || input.dim() == 4) && padding.size() == 4,
+                "reflection_pad2d requires rank three or four and four padding values");
+    const auto left = padding[0].expect_int(), right = padding[1].expect_int();
+    const auto top = padding[2].expect_int(), bottom = padding[3].expect_int();
+    const auto height = input.size(-2), width = input.size(-1);
+    TORCH_CHECK(height > 0 && width > 0 && input.size(-3) > 0,
+                "reflection_pad2d requires nonempty channel and spatial dimensions");
+    TORCH_CHECK(left < width && right < width && top < height && bottom < height,
+                "reflection_pad2d padding must be smaller than its input dimension");
+    auto shape = input.sizes().vec();
+    shape[shape.size() - 2] += top + bottom;
+    shape[shape.size() - 1] += left + right;
+    TORCH_CHECK(shape[shape.size() - 2] >= 0 && shape.back() >= 0 &&
+                (shape[shape.size() - 2] > 0 || shape.back() > 0),
+                "reflection_pad2d output dimensions are invalid");
+    // Installed CUDA creates the contiguous output before normalizing input.
+    auto output = at::empty(shape, input.options(), at::MemoryFormat::Contiguous);
+    if (output.numel()) { auto contiguous = input.contiguous(); }
+    return output;
+}
 at::Tensor index_select_meta(const at::Tensor& input, std::int64_t dim,
                              const at::Tensor& index) {
     TORCH_CHECK(index.dim() <= 1, "index_select: index must be a vector or scalar");
@@ -128,6 +149,7 @@ void install_meta_operator_planning() {
     std::call_once(installed, [] {
         implementation->impl("convolution", TORCH_FN(convolution_meta));
         implementation->impl("index_select", TORCH_FN(index_select_meta));
+        implementation->impl("reflection_pad2d", TORCH_FN(reflection_pad2d_meta));
     });
 }
 }  // namespace foxburrow

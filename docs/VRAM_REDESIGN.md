@@ -1143,3 +1143,32 @@ contiguous output had changed subsequent aliasing and best-fit pool reuse.
 H3 normalization now uses native layer normalization with explicit metadata
 storage, and stage planning establishes its target CUDA context before replay.
 These corrections await the next combined build and real workload.
+
+## Build 12 broader family coverage
+
+Build12 included commit3bd8680 and the native attention replay correction.
+PID419726 ran four lanes at03:39:09. SDXL denoising passed the previous
+workspace failure. Tagger run7df53737259d4b35aa602930a4adf2f2 passed all12 jobs
+again. Canonical run e090e6bed96848d7beca3e4d2cc03ea3 reached every generation
+family and stopped with15 errors, four interrupted and259 not run.
+
+The errors exposed six distinct boundaries: RRDB lacked reflection_pad2d Meta
+support; SDXL VAE omitted actual convolution geometry; H3's ring entries were
+padded to2MiB despite a512-byte declared layout; BiRefNet's manual decoder
+trace missed actual live tensors; clean Anima preparation failed to declare
+its zero additional bytes over protected source storage; LTX text exceeded its
+workspace in Gemma MLP on CUDA1. SDXL VAE and BiRefNet now replay their actual
+networks, including native boundaries and shared tensor preprocessing. VAE
+planning preserves actual latent strides and cross-card copy layout. The
+other confirmed declarations are corrected, and H3 component handles now
+release on exceptions and cancellation as well as success.
+
+LTX remains unresolved: the264,241,152-byte pooled plan reached237,072,896
+owned bytes before a31,457,280-byte MLP allocation failed. Native NVFP4,
+ordinary tensor operators and pool eligibility reviews found no concrete
+cause. New debug-level pool-growth, attention-layout and Gemma-layer records
+will compare actual execution with Meta replay; local server.log_level=debug
+controls them through the INI. Debug runs establish correctness diagnostics,
+not production latency. The workload now has INI max_errors=6 to stop repeated
+failures automatically while preserving every failed/interrupted/unsubmitted
+result. Healthy shutdown again completed with exit0 and no automatic restart.

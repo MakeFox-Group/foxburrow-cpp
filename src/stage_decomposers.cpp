@@ -777,7 +777,8 @@ private:
 // decode so its call sites are unchanged. The decode reports VAE_DECODE_TILED at runtime (set_stage_kind)
 // when it actually tiled.
 std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu& card,
-    int width, int height, bool encode, bool source_prepared_pixels = false) {
+    int width, int height, bool encode, bool source_prepared_pixels = false,
+    const std::vector<torch::Tensor>& inputs = {}) {
     const auto job = generate_job_for(stage);
     const auto req = params_copy_for(*job, &stage);
     const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
@@ -796,14 +797,25 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
     }
     if (encode && req.vae_enc_tile_batch > 0) max_batch = req.vae_enc_tile_batch;
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
-    const auto key = card.uuid() + ":" + req.prepared_sdxl->commitment() + ":" +
+    std::string input_key;
+    if (!encode) {
+        if (inputs.size() != 1 || !inputs.front().defined())
+            throw std::logic_error("VAE decode planning requires one retained latent");
+        const auto& input = inputs.front();
+        input_key = ":dtype=" + std::to_string(static_cast<int>(input.scalar_type()))
+            + ":local=" + std::to_string(input.device() == card.device());
+        for (const auto size : input.sizes()) input_key += ":d" + std::to_string(size);
+        for (const auto stride : input.strides()) input_key += ":s" + std::to_string(stride);
+    }
+    const auto key = card.uuid() + input_key + ":" + req.prepared_sdxl->commitment() + ":" +
         std::to_string(width) + ":" + std::to_string(height) + ":" + std::to_string(max_batch) + ":" +
         std::to_string(req.vae_tile_size) + ":" + std::to_string(req.vae_tile_overlap) + ":" +
         std::to_string(workspace) + ":" + std::to_string(at::globalContext().deterministicCuDNN()) + ":" +
         std::to_string(at::globalContext().allowTF32CuDNN());
     return stage.cached_resource_plans(key, [&] {
         return sdxl_vae_resource_plans(*prepared, card, stage.keep_set(card), width, height,
-            encode, req.vae_tile_overlap, max_batch, req.vae_tile_size, req, source_prepared_pixels);
+            encode, req.vae_tile_overlap, max_batch, req.vae_tile_size, req, source_prepared_pixels,
+            encode ? torch::Tensor{} : inputs.front());
     });
 }
 
@@ -851,8 +863,8 @@ public:
     }
     StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
-        const std::vector<torch::Tensor>&) const override {
-        return sdxl_vae_plans_for(*this, card, width_, height_, false);
+        const std::vector<torch::Tensor>& inputs) const override {
+        return sdxl_vae_plans_for(*this, card, width_, height_, false, false, inputs);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto latent = take_or_cached(bus, 0, g.device());

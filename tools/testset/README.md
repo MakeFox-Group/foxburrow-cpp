@@ -35,6 +35,8 @@ Execution failures are not retried into a passing result. `run_deadline_s` bound
 the entire run. A deadline or SIGINT/SIGTERM cancels this run's active claims,
 saves partial evidence, and distinguishes interrupted jobs from unsubmitted
 fixtures; either status prevents a passing result.
+The INI's `max_errors` also stops the run after that many errors, retaining
+all failures and marking unsubmitted work explicitly. Zero disables this bound.
 
 Each run writes a manifest, per-job records, summary, daemon log window and
 tripwire matches under logs/testset. The log begins at the byte offset captured

@@ -1,3 +1,4 @@
+#include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/pinned_staging.hpp"
@@ -73,6 +74,8 @@ public:
                 if (bytes > SIZE_MAX - trace.graph_pool) throw std::overflow_error("Meta graph pool overflow");
                 trace.graph_pool += bytes;
                 ++trace.graph_slots;
+                spdlog::debug("[meta-pool] trace={} grow={} total={} live={} slots={}",
+                    static_cast<const void*>(&trace), bytes, trace.graph_pool, trace.live, trace.graph_slots);
             } else {
                 bytes = *selected;
                 trace.free_slots.erase(selected);
@@ -807,6 +810,8 @@ MetaAllocationTraceScope::MetaAllocationTraceScope(std::size_t alignment, bool g
     state_->alignment = alignment;
     state_->capture = graph_pool;
     active_meta_trace = state_;
+    if (graph_pool)
+        spdlog::debug("[meta-pool] trace={} begin", static_cast<const void*>(state_.get()));
 }
 MetaAllocationTraceScope::~MetaAllocationTraceScope() { active_meta_trace = previous_; }
 std::size_t MetaAllocationTraceScope::live_bytes() const noexcept { return state_->live; }
@@ -815,6 +820,15 @@ std::size_t MetaAllocationTraceScope::allocation_count() const noexcept { return
 std::size_t MetaAllocationTraceScope::allocated_bytes() const noexcept { return state_->allocated; }
 
 std::size_t MetaAllocationTraceScope::graph_pool_bytes() const noexcept { return state_->graph_pool; }
+MetaPoolState current_meta_pool_state() {
+    if (!active_meta_trace || !active_meta_trace->capture)
+        throw std::logic_error("tile replay requires a managed Meta workspace pool");
+    MetaPoolState state{active_meta_trace->graph_pool, active_meta_trace->live,
+        active_meta_trace->free_slots};
+    std::sort(state.free_slots.begin(), state.free_slots.end());
+    return state;
+}
+
 MetaAllocationTracePause::MetaAllocationTracePause() : previous_(active_meta_trace) { active_meta_trace.reset(); }
 MetaAllocationTracePause::~MetaAllocationTracePause() { active_meta_trace = previous_; }
 

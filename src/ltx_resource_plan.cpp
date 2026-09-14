@@ -25,7 +25,7 @@ std::size_t tensor_bytes(const torch::Tensor& tensor) {
     return tensor.defined() ? aligned_device_tensor_bytes(tensor.nbytes()) : 0;
 }
 std::size_t ring_bytes(std::size_t entry, int depth) {
-    const auto rounded = checked_resource_add(entry, fb::kSlotAlign - 1) / fb::kSlotAlign * fb::kSlotAlign;
+    const auto rounded = aligned_device_tensor_bytes(entry);
     return checked_resource_mul(rounded, static_cast<std::size_t>(depth + 1));
 }
 ContentKey component_key(const Stage& stage, const std::string& payload,

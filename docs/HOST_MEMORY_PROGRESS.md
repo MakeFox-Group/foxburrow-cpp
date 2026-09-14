@@ -254,3 +254,20 @@ Build11 real workload evidence, 2026-09-14:
   explicitly replays its output/mean/rstd allocations for metadata planning;
   H3 text normalization has the same explicit metadata boundary. These H3
   changes await accumulated compilation and an actual generation result.
+
+
+Build12 real workload evidence, 2026-09-14:
+
+- JTP-3 passed all 12 jobs again in the simultaneous tagger workload:
+  logs/testset/7df53737259d4b35aa602930a4adf2f2/.
+- H3 reached actual text execution and exposed unnecessary per-entry 2 MiB
+  ring padding. Two entries required exactly 1,238,016 bytes beyond the declared
+  tensor layout, on both cold and warm attempts. Ring entries now use the same
+  512-byte alignment as their loader plans; VMM still owns and accounts for the
+  full backing span and physical granules.
+- The failed H3 stage also retained its pipeline handle and blocked subsequent
+  cache eviction. Component handles now release through scope guards after
+  their stream/tenancy guards on success, exceptions and cancellation. Cached
+  device copies remain available for reuse.
+- These corrections await the next accumulated build. H3 output and the other
+  failing generation/auxiliary paths have not yet passed the real workload.

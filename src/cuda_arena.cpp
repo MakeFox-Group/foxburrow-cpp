@@ -1276,9 +1276,11 @@ bool Arena::ensure_ring(RingOwner owner, LayoutKey key, std::uint32_t depth,
                         std::size_t entry_bytes, const std::string& tenant) {
     if (!carved() || owner == 0 || key == 0 || depth == 0 || entry_bytes == 0)
         return false;
-    if (entry_bytes > std::numeric_limits<std::size_t>::max() - (kSlotAlign - 1))
+    if (entry_bytes > std::numeric_limits<std::size_t>::max() - (kAlign - 1))
         return false;
-    const std::size_t entry = align_up(entry_bytes, kSlotAlign);
+    // Entries share one owned VMM span. Tensor alignment reproduces the
+    // declared loader layout; individual entries need no granule padding.
+    const std::size_t entry = align_up(entry_bytes);
     if (entry > std::numeric_limits<std::size_t>::max() / depth) return false;
     const std::size_t want = entry * depth;
     std::unique_lock<std::mutex> lk(mu_);
@@ -3120,6 +3122,13 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             stream_uses_.erase(s.base);
             out.error = std::current_exception();
             return out;
+        }
+        if (pool.execution_workspace && spdlog::should_log(spdlog::level::debug)) {
+            try {
+                spdlog::debug("[execution-pool] dev={} owner={} grow={} blocks={} live={} stream={}",
+                    device_, ExecutionScope::current().value_or(""), s.bytes,
+                    pool.blocks.size(), pool.live_blocks, static_cast<const void*>(stream));
+            } catch (...) {}
         }
     }
     // THE LANE'S MEASURED WORKING SET — Transient AND Workspace.

@@ -7,7 +7,6 @@
 #include "foxburrow/io_meter.hpp"   // pin/D2H phase accounting
 
 #include <ATen/cuda/CUDAContext.h>
-#include <ATen/core/CachingHostAllocator.h>   // host-allocator census + empty_cache (recovery)
 #include <c10/cuda/CUDAGuard.h>
 #include <optional>
 #include <cuda_runtime.h>
@@ -80,30 +79,8 @@ void copy_one(torch::Tensor& dst,
         throw std::logic_error("Weights::load_into requires prepared source layout for '" + key + "'");
     (void)target_dtype;
 
-    // ONE cudaMemcpyAsync PER TENSOR, and cudaMemcpyBatchAsync does NOT beat it
-    // here. Tried, measured, reverted -- recorded so it is not tried again.
-    //
-    // A standalone benchmark said batching was worth +10% to +40%, the gain
-    // rising with tensor count (2310 chunks: 9.79 -> 13.69 GB/s). It was
-    // measuring the wrong thing: that harness sliced ONE contiguous pinned
-    // allocation and ONE contiguous device allocation into N pieces, so the
-    // batch API could merge adjacent pieces back into a few large DMAs. The gain
-    // was coalescing, not reduced submission cost.
-    //
-    // Real weights have neither property -- every master tensor is its own
-    // pinned allocation and every destination its own arena offset -- so there
-    // is nothing adjacent to merge and the batch call is pure bookkeeping on top
-    // of the same N transfers. Controlled A/B in the daemon, uncontended, same
-    // models back to back:
-    //
-    //                    per-tensor      batched
-    //     UNet(fp8)     13.44-13.45   13.24-13.30 GB/s
-    //     CLIP-G        13.74-13.77   13.58-13.67
-    //     CLIP-L        13.50-13.53   12.37-13.17
-    //
-    // Batching lost on every component. The per-tensor path already reaches
-    // 96-99% of the achievable link with scattered sources, which is BETTER than
-    // the contiguous-slice benchmark predicted for the same chunk counts.
+    // The ring snapshots the CPU source before returning and owns its DMA
+    // lifetime. Model-source storage never needs CUDA page locking.
     PinnedStagingRing::instance().copy_h2d(
         dst.data_ptr(),
         src_cpu.data_ptr(),
@@ -114,6 +91,49 @@ void copy_one(torch::Tensor& dst,
 }
 
 }  // namespace
+
+torch::Tensor transfer_prepared_tensor(const torch::Tensor& source, torch::Device device) {
+    if (!source.defined()) return {};
+    if (source.device() == device) return source;
+    if (!source.device().is_cpu() || !device.is_cuda()) return source.to(device);
+    const bool dense = source.is_non_overlapping_and_dense();
+    const auto options = source.options().device(device).pinned_memory(false);
+    auto destination = dense
+        ? torch::empty_strided(source.sizes(), source.strides(), options)
+        : torch::empty(source.sizes(), options);
+    if (source.numel()) {
+        const auto stream = at::cuda::getCurrentCUDAStream(device.index());
+        auto& ring = PinnedStagingRing::instance();
+        if (dense) {
+            ring.copy_h2d(destination.data_ptr(), source.const_data_ptr(),
+                source.nbytes(), stream.stream(), device.index());
+        } else {
+            // Native Preserve-format copies compact sliced/expanded sources.
+            // Walk their contiguous suffixes directly into the ring instead of
+            // creating an undeclared whole-input CPU materialization.
+            int suffix = source.dim();
+            int64_t run = 1;
+            while (suffix > 0 && (source.size(suffix - 1) == 1 || source.stride(suffix - 1) == run)) {
+                --suffix;
+                run *= source.size(suffix);
+            }
+            const auto element = source.element_size();
+            auto* output = static_cast<std::byte*>(destination.data_ptr());
+            const auto* input = static_cast<const std::byte*>(source.const_data_ptr());
+            for (int64_t start = 0; start < source.numel(); start += run) {
+                auto index = start / run;
+                int64_t offset = 0;
+                for (int axis = suffix; axis-- > 0;) {
+                    offset += (index % source.size(axis)) * source.stride(axis);
+                    index /= source.size(axis);
+                }
+                ring.copy_h2d(output + start * element, input + offset * element,
+                    run * element, stream.stream(), device.index());
+            }
+        }
+    }
+    return destination;
+}
 
 struct Weights::DigestCache {
     std::once_flag once;
@@ -132,122 +152,8 @@ Weights::Weights(std::string label,
       home_node_(home_node)
 {}
 
-// ---------------------------------------------------------------------------
-// HostWeightSlab — one page-lock per master. See the header for why the
-// per-tensor pin_memory() this replaces cost maltose 54,488 mappings.
-// ---------------------------------------------------------------------------
 namespace {
-std::atomic<std::size_t> g_slab_count{0};
-std::atomic<std::size_t> g_slab_bytes{0};
-std::atomic<std::size_t> g_slab_refusals{0};
-std::atomic<std::int64_t> g_slab_alloc_us{0};
-std::atomic<std::int64_t> g_slab_free_us{0};
 constexpr std::size_t kSlabAlign = 256;
-}  // namespace
-
-PinnedHostCensus pinned_host_census() noexcept {
-    PinnedHostCensus c;
-    try {
-        auto* ha = at::getHostAllocator(at::kCUDA);
-        if (!ha) return c;
-        const at::HostStats st = ha->get_stats();
-        const auto nn = [](std::int64_t v) {
-            return v > 0 ? static_cast<std::size_t>(v) : std::size_t{0};
-        };
-        c.blocks = nn(st.allocations.current);
-        c.bytes  = nn(st.allocated_bytes.current);
-        // "Idle" = held but not handed out: exactly what empty_cache can return.
-        c.idle_blocks = c.blocks - std::min(c.blocks, nn(st.active_requests.current));
-        c.idle_bytes  = c.bytes  - std::min(c.bytes,  nn(st.active_bytes.current));
-        c.alloc_us     = st.host_alloc_time.total;
-        c.alloc_calls  = st.host_alloc_time.count;
-        c.alloc_max_us = st.host_alloc_time.max;
-        c.free_us      = st.host_free_time.total;
-        c.free_calls   = st.host_free_time.count;
-    } catch (...) {
-        // Stats are a diagnostic; never let them fail a caller.
-    }
-    return c;
-}
-
-std::size_t reclaim_pinned_host(const char* why, bool force) noexcept try {
-    fb::VmmSpace::CaptureSensitiveClaim capture_claim;
-    if (!capture_claim) return 0;
-    // RATE LIMIT. empty_cache walks the free lists and issues one cudaHostFree
-    // per cached block; with a blown-up cache that is tens of thousands of
-    // driver calls, so a periodic guard must not run it every tick. An
-    // allocation that has ALREADY failed passes force=true and is never
-    // throttled — that is the point-of-pain recovery and it must not be
-    // skipped because a monitor happened to run a moment ago.
-    static std::mutex mu;
-    static std::chrono::steady_clock::time_point last{};
-    static std::atomic<std::uint64_t> generation{0};
-
-    const std::uint64_t seen = generation.load(std::memory_order_acquire);
-    std::unique_lock<std::mutex> lk(mu, std::defer_lock);
-    if (force) {
-        // A FORCED reclaim must never be skipped. It is called by an
-        // allocation that has ALREADY failed, and returning 0 here would make
-        // the caller skip its retry and record a hard refusal — while the
-        // thread holding this lock is at that very moment freeing the memory
-        // that would have satisfied it. So block, and if someone else
-        // reclaimed while we waited, take their result as ours (non-zero, so
-        // the caller retries) rather than doing the work twice.
-        lk.lock();
-        if (generation.load(std::memory_order_acquire) != seen) return 1;
-    } else {
-        // try_lock() is [[nodiscard]]; owns_lock() below is the real test,
-        // so the result is discarded deliberately and said so.
-        (void)lk.try_lock();
-        if (!lk.owns_lock()) return 0;      // another thread is already reclaiming
-        const auto now = std::chrono::steady_clock::now();
-        if (last.time_since_epoch().count() != 0 &&
-            now - last < std::chrono::seconds(60))
-            return 0;
-    }
-
-    const PinnedHostCensus before = pinned_host_census();
-    // Nothing cached means nothing to give back; do NOT burn the throttle
-    // window on a no-op, or the next reclaim that could have helped is
-    // blocked for a minute.
-    if (before.idle_blocks == 0 && before.idle_bytes == 0) return 0;
-    last = std::chrono::steady_clock::now();
-    // TIMED: empty_cache issues one cudaHostFree per cached block while
-    // holding the allocator's own locks, so with a blown-up cache this is
-    // thousands of driver calls and it BLOCKS every other pinned allocation
-    // in the process for the duration. If it ever runs long, that has to be
-    // visible rather than inferred.
-    const auto t0 = std::chrono::steady_clock::now();
-    try {
-        if (auto* ha = at::getHostAllocator(at::kCUDA)) ha->empty_cache();
-    } catch (const std::exception& e) {
-        spdlog::warn("[pinned-host] empty_cache threw ({}) — nothing reclaimed", e.what());
-        return 0;
-    } catch (...) {
-        return 0;
-    }
-    cudaGetLastError();   // a refused free must not poison an unrelated caller
-    const auto reclaim_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - t0).count();
-    const PinnedHostCensus after = pinned_host_census();
-    const std::size_t freed_bytes =
-        before.bytes > after.bytes ? before.bytes - after.bytes : 0;
-    const std::size_t freed_blocks =
-        before.blocks > after.blocks ? before.blocks - after.blocks : 0;
-    generation.fetch_add(1, std::memory_order_release);
-    if (freed_blocks || freed_bytes)
-        spdlog::log(reclaim_ms > 100.0 ? spdlog::level::warn : spdlog::level::info,
-                    "[pinned-host] reclaimed {} cached page-locked block(s) / "
-                    "{:.1f} GiB back to the machine in {:.0f} ms ({}); torch host "
-                    "allocator now holds {} block(s) / {:.1f} GiB",
-                    freed_blocks, freed_bytes / (1024.0 * 1024.0 * 1024.0),
-                    reclaim_ms, why ? why : "unspecified",
-                    after.blocks, after.bytes / (1024.0 * 1024.0 * 1024.0));
-    return freed_bytes;
-} catch (...) {
-    // noexcept: a logging or allocation failure in a recovery path must never
-    // take the daemon down.
-    return 0;
 }
 
 std::size_t HostWeightSlab::aligned_bytes(std::size_t bytes) {
@@ -260,112 +166,19 @@ std::shared_ptr<HostWeightSlab> HostWeightSlab::make(
     std::size_t bytes, std::shared_ptr<HostStorageClaim> lifetime) noexcept try {
     if (bytes == 0) return {};
     bytes = aligned_bytes(bytes);
-    // Install the owner and its control block before allocating driver storage.
-    auto slab = std::shared_ptr<HostWeightSlab>(new HostWeightSlab(),
-        [](HostWeightSlab* owned) { owned->dispose(); });
+    auto slab = std::shared_ptr<HostWeightSlab>(new HostWeightSlab());
     slab->lifetime_ = std::move(lifetime);
     if (slab->lifetime_) slab->lifetime_->bind(slab.get());
-    void* pointer = nullptr;
-    const auto start = std::chrono::steady_clock::now();
-    fb::VmmSpace::CaptureSensitiveClaim capture_claim;
-    auto status = cudaErrorNotReady;
-    if (capture_claim) status = cudaHostAlloc(&pointer, bytes, cudaHostAllocDefault);
-    if (capture_claim && status != cudaSuccess) {
-        cudaGetLastError();
-        if (reclaim_pinned_host("host slab pin refused", true) > 0) {
-            pointer = nullptr;
-            status = cudaHostAlloc(&pointer, bytes, cudaHostAllocDefault);
-        }
-    }
-    if (status == cudaSuccess && pointer) {
-        slab->pinned_ = true;
-        slab->p_ = static_cast<std::uint8_t*>(pointer);
-        slab->cap_ = bytes;
-        g_slab_count.fetch_add(1, std::memory_order_relaxed);
-        g_slab_bytes.fetch_add(bytes, std::memory_order_relaxed);
-    } else {
-        if (capture_claim) {
-            cudaGetLastError();
-            g_slab_refusals.fetch_add(1, std::memory_order_relaxed);
-        }
-        // Capture excludes pinning, but does not prevent CPU preparation.
-        // The pageable representation uses exactly the same declared layout.
-        slab->p_ = static_cast<std::uint8_t*>(std::aligned_alloc(kSlabAlign, bytes));
-        if (!slab->p_) return {};
-        slab->cap_ = bytes;
-    }
-    if (capture_claim) {
-        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - start).count();
-        g_slab_alloc_us.fetch_add(elapsed, std::memory_order_relaxed);
-        io_meter_add(IoPhase::Pin, elapsed, slab->pinned_ ? bytes : 0);
-    }
+    slab->p_ = static_cast<std::uint8_t*>(std::aligned_alloc(kSlabAlign, bytes));
+    if (!slab->p_) return {};
+    slab->cap_ = bytes;
     return slab;
 } catch (...) {
     return {};
 }
 
 HostWeightSlab::~HostWeightSlab() {
-    assert(p_ == nullptr);
-}
-
-std::atomic<HostWeightSlab*> HostWeightSlab::deferred_{nullptr};
-
-bool HostWeightSlab::has_deferred_releases() noexcept {
-    return deferred_.load(std::memory_order_acquire) != nullptr;
-}
-
-void HostWeightSlab::settle_deferred_releases(std::size_t limit) noexcept {
-    fb::VmmSpace::CaptureSensitiveClaim capture_claim;
-    if (!capture_claim) return;
-    // One owned reaper task consumes this queue; producers only push nodes.
-    while (limit-- != 0) {
-        auto* owner = deferred_.load(std::memory_order_acquire);
-        if (!owner) return;
-        while (!deferred_.compare_exchange_weak(owner, owner->quarantine_next_,
-                std::memory_order_acq_rel, std::memory_order_acquire)) {
-            if (!owner) return;
-        }
-        owner->quarantine_next_ = nullptr;
-        owner->dispose();
-    }
-}
-
-void HostWeightSlab::dispose() noexcept {
-    if (pinned_ && p_) {
-        fb::VmmSpace::CaptureSensitiveClaim capture_claim;
-        if (!capture_claim) {
-            auto* head = deferred_.load(std::memory_order_relaxed);
-            do { quarantine_next_ = head; }
-            while (!deferred_.compare_exchange_weak(head, this,
-                std::memory_order_release, std::memory_order_relaxed));
-            return;
-        }
-        const auto start = std::chrono::steady_clock::now();
-        const auto status = cudaFreeHost(p_);
-        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - start).count();
-        g_slab_free_us.fetch_add(elapsed, std::memory_order_relaxed);
-        io_meter_add(IoPhase::Pin, elapsed, 0);
-        if (status != cudaSuccess) {
-            // Keep both the address and its physical census charge. This node
-            // was allocated before the driver call; quarantine cannot allocate.
-            static std::atomic<HostWeightSlab*> quarantined{nullptr};
-            auto* head = quarantined.load(std::memory_order_relaxed);
-            do { quarantine_next_ = head; }
-            while (!quarantined.compare_exchange_weak(head, this,
-                std::memory_order_release, std::memory_order_relaxed));
-            try { spdlog::error("host slab release failed ({}); retaining {} bytes", static_cast<int>(status), cap_); }
-            catch (...) {}
-            return;
-        }
-        g_slab_count.fetch_sub(1, std::memory_order_relaxed);
-        g_slab_bytes.fetch_sub(cap_, std::memory_order_relaxed);
-    } else {
-        std::free(p_);
-    }
-    p_ = nullptr;
-    delete this;
+    std::free(p_);
 }
 
 bool HostWeightSlab::contains(const void* pointer) const noexcept {
@@ -387,22 +200,6 @@ std::uint8_t* HostWeightSlab::take(std::size_t n) noexcept {
                                         std::memory_order_relaxed))
             return p_ + off;
     }
-}
-
-std::size_t HostWeightSlab::live_slabs() noexcept {
-    return g_slab_count.load(std::memory_order_relaxed);
-}
-std::size_t HostWeightSlab::live_bytes() noexcept {
-    return g_slab_bytes.load(std::memory_order_relaxed);
-}
-std::size_t HostWeightSlab::refusals() noexcept {
-    return g_slab_refusals.load(std::memory_order_relaxed);
-}
-std::int64_t HostWeightSlab::alloc_us() noexcept {
-    return g_slab_alloc_us.load(std::memory_order_relaxed);
-}
-std::int64_t HostWeightSlab::free_us() noexcept {
-    return g_slab_free_us.load(std::memory_order_relaxed);
 }
 
 void Weights::retain_preparation(std::shared_ptr<HostStorageClaim> lifetime) {
@@ -459,18 +256,6 @@ void Weights::for_each_host_alloc(
         const auto* identity = storage.unsafeGetStorageImpl();
         if (seen.insert(identity).second) visit(identity, storage.nbytes(), nullptr);
     }
-}
-
-std::size_t Weights::pinned_slabs() const noexcept {
-    return std::count_if(slabs_.begin(), slabs_.end(), [](const auto& slab) {
-        return slab && slab->pinned();
-    });
-}
-
-std::size_t Weights::pinned_bytes() const noexcept {
-    std::size_t n = 0;
-    for (const auto& sp : slabs_) if (sp && sp->pinned()) n += sp->capacity();
-    return n;
 }
 
 torch::Tensor Weights::stage_host(const torch::Tensor& cpu_tensor,

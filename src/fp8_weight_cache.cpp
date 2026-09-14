@@ -204,7 +204,6 @@ std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label
         auto w = std::make_shared<Weights>(label, prefix, dtype, /*home_node=*/-1);
         w->retain_storage(f->storage());
         for (const auto& key : keys) w->insert(key, f->materialize(key));
-        const auto pinned = w->pinned_bytes();
         w->finalize();
 
         // TOUCH IT. mtime is what the reaper sorts on, so without this the cache
@@ -216,9 +215,9 @@ std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label
 
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - t0).count();
-        spdlog::info("[fp8w] HIT {} — {} tensors, {} MiB ({} MiB page-locked), {} ms "
+        spdlog::info("[fp8w] HIT {} — {} tensors, {} MiB, {} ms "
                      "(no bf16 read, no quantise)", p.filename().string(), keys.size(),
-                     w->bytes() >> 20, pinned >> 20, ms);
+                     w->bytes() >> 20, ms);
         return w;
     } catch (const HostCapacityUnavailable&) {
         throw;

@@ -1,5 +1,6 @@
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/h2d_transfer_scope.hpp"
+#include "foxburrow/vmm_space.hpp"
 
 #include <chrono>
 
@@ -147,6 +148,17 @@ PinnedStagingRing::DeviceRing* PinnedStagingRing::ring_for(int device_index) {
 void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                                  cudaStream_t stream, int device_index) {
     if (bytes == 0) return;
+
+    if (fb::VmmSpace::capture_gate_up()) {
+        c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_index));
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (auto error = cudaStreamIsCapturing(stream, &capture); error != cudaSuccess)
+            throw_staging_cuda_error(device_index, "cudaStreamIsCapturing", error);
+        // A captured memcpy would retain this reusable host address across
+        // replays. Graph inputs must be uploaded before capture/replay begins.
+        if (capture != cudaStreamCaptureStatusNone)
+            throw std::logic_error("pinned_staging: host uploads must precede graph capture");
+    }
 
     H2DTransferScope transfer(bytes);
     DeviceRing* drp = ring_for(device_index);

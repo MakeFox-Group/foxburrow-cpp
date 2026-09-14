@@ -359,3 +359,32 @@ Build17 real workload and H3 slot correction, 2026-09-14:
   module memory exhaustion; the first preload tranche did not resolve it.
 - The slot correction has not yet been built or exercised. H3 denoising,
   decoding and final encoded output still require complete workload proof.
+
+Build18 evidence and pageable-master correction, 2026-09-14:
+
+- H3 completed all 20 diffusion steps in 36.422 seconds, using streamed
+  NVFP4 blocks and ten FBCache forecasts. Video VAE planning and its complete
+  2,666 MiB weight load then passed. Its first convolution failed with driver
+  memory already exhausted; cuMemCreate failures had begun 25 seconds earlier.
+  Evidence: logs/testset/cc07f8f227fe4cae80e92d9bd5afe54d/.
+- During CPU source preparation, cuda:1's driver memory grew by about 130 MiB
+  while VMM backing stayed exactly 34 MiB and external surfaces stayed 96 MiB.
+  Both cards gained similar unowned storage as large host slabs were pinned.
+  The process reported 68.8 GiB of pinning by 05:00:57. CUDA's automatic
+  device mappings for pinned host allocations explain an uncharged storage
+  category that the full-source slab implementation had omitted. This finding
+  is stronger than attributing all late growth to native kernel code.
+- HostWeightSlab now allocates only funded pageable memory. The old dynamic
+  pinning, failed-pin fallback, CUDA host-free quarantine, pin-refusal shedding
+  and related obsolete APIs were removed. HostStorageClaim ownership remains
+  attached to the allocation and all tensor views.
+- Shared and H3 CPU uploads now snapshot through the boot-owned staging ring.
+  Dense strides are preserved; sliced/expanded CPU tensors compact directly
+  through contiguous runs without an undeclared whole-input temporary.
+  Transport completion protects the staging source. Native GPU storage layouts
+  remain unchanged. Other family callers are coordinated in the same batch.
+- Every card finishes native initialization before any card's final budget
+  measurement. Missing staging storage is fatal at boot. Runtime native module
+  inventory reporting is diagnostic only and does not adjust admission budgets.
+- These corrective sources have not yet been exercised. Full H3 output and
+  removal of the observed physical exhaustion require the next daemon run.

@@ -6,6 +6,7 @@
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/reduction_plan.hpp"
+#include "foxburrow/weights.hpp"
 
 #include <limits>
 
@@ -94,9 +95,9 @@ InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
             throw std::logic_error("inpaint GPU operation preceded CPU image preparation");
         auto result = *req.prepared_inpaint;
         if (result.active) {
-            result.orig_img = result.orig_img.to(device);
-            result.overlay_mask = result.overlay_mask.to(device);
-            result.mask_proc = result.mask_proc.to(device);
+            result.orig_img = transfer_prepared_tensor(result.orig_img, device);
+            result.overlay_mask = transfer_prepared_tensor(result.overlay_mask, device);
+            result.mask_proc = transfer_prepared_tensor(result.mask_proc, device);
         }
         return result;
     }
@@ -250,7 +251,7 @@ torch::Tensor ids_to_tensor(const std::vector<int32_t>& ids, torch::Device devic
     std::vector<int64_t> v(ids.begin(), ids.end());
     auto t = torch::from_blob(v.data(), {1, static_cast<int64_t>(v.size())},
                               torch::TensorOptions().dtype(torch::kLong)).clone();
-    return t.to(device);
+    return transfer_prepared_tensor(t, device);
 }
 
 // Run CLIP-L over a chunk; returns penultimate hidden state [1, 77, 768].
@@ -324,12 +325,12 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
     // >= because FLT_MAX/65504 rounds UP: 65504 * (FLT_MAX/65504) == inf.
     if (wmax >= kSafeWMax) for (float& v : wv) v /= wmax;
 
-    auto w = torch::from_blob(
+    auto w_host = torch::from_blob(
         wv.data(),
         {static_cast<int64_t>(wv.size())},
         torch::TensorOptions().dtype(torch::kFloat32))
-        .clone()
-        .to(z.device());                        // NO .to(z.dtype()) — that was the bug.
+        .clone();
+    auto w = transfer_prepared_tensor(w_host, z.device());  // Keep fp32 emphasis weights.
 
     const auto  zf        = z.to(torch::kFloat32);
     const float orig_mean = reduce_fp32(zf.contiguous(), -1, Fp32Reduction::Mean).item<float>();
@@ -658,8 +659,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             planning->plan().initial_h2d_bytes = checked_resource_add(planning->plan().initial_h2d_bytes,
                 checked_resource_add(found->second.sequence.nbytes(), found->second.pooled.nbytes()));
         }
-        EncodedSide side{found->second.sequence.to(device, dtype),
-                         found->second.pooled.to(device, dtype), found->second.num_chunks};
+        EncodedSide side{transfer_prepared_tensor(found->second.sequence.to(dtype), device),
+                         transfer_prepared_tensor(found->second.pooled.to(dtype), device), found->second.num_chunks};
         prepared_on_device.emplace(text, side);
         return side;
     };
@@ -1028,11 +1029,11 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     if (!resume_mode && !req.init_image.empty()) {
         if (!initial_latent_input.defined())
             throw std::logic_error("SDXL image denoise preceded initial VAE encoding stage");
-        init_latent = initial_latent_input.to(device, dtype);
+        init_latent = transfer_prepared_tensor(initial_latent_input.to(dtype), device);
         const bool have_mask = req.prepared_inpaint && req.prepared_inpaint->active;
         if (have_mask) {
             const auto& pixels = *req.prepared_inpaint;
-            mask_proc = pixels.mask_proc.to(device);
+            mask_proc = transfer_prepared_tensor(pixels.mask_proc, device);
             inpaint_full_res_active = pixels.full_res;
         }
 
@@ -1114,7 +1115,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     if (resume_mode && !req.init_mask.empty()) {
         if (!req.prepared_inpaint || !req.prepared_inpaint->mask_proc.defined())
             throw std::logic_error("SDXL hires mask was not prepared on CPU");
-        mask_proc = req.prepared_inpaint->mask_proc.to(device);
+        mask_proc = transfer_prepared_tensor(req.prepared_inpaint->mask_proc, device);
         inpaint_active = true;
         inpaint_soft   = req.soft_inpainting;
         soft_power     = std::max(0.0, static_cast<double>(req.soft_mask_blend_power));
@@ -1534,7 +1535,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                     + std::to_string(hr_width) + "x"
                     + std::to_string(hr_height));
             }
-            x_hr = hires_resume->x_hr_cpu.to(device, dtype);
+            x_hr = transfer_prepared_tensor(hires_resume->x_hr_cpu.to(dtype), device);
             spdlog::info("sdxl hires-resume: using upstream x_hr "
                          "[{},{},{},{}] from CPU",
                          x_hr.size(0), x_hr.size(1), x_hr.size(2), x_hr.size(3));
@@ -1817,7 +1818,7 @@ torch::Tensor SDXLPipeline::initial_vae_encode_only(const GenerateParams& req) {
     apply_vae_dtype(req);
     if (!req.prepared_inpaint || !req.prepared_inpaint->encode_image.defined())
         throw std::logic_error("initial VAE stage has no prepared input pixels");
-    const auto image = req.prepared_inpaint->encode_image.to(device(), inference_dtype());
+    const auto image = transfer_prepared_tensor(req.prepared_inpaint->encode_image.to(inference_dtype()), device());
     return sdxl_vae_encode_to_latent(*this, image, inference_dtype(), req.vae_tile_overlap,
         {ComponentKind::VAE});
 }
@@ -1939,7 +1940,7 @@ torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GeneratePar
 
 torch::Tensor sdxl_hires_encode_pixels(const torch::Tensor& host, torch::Device device,
     c10::ScalarType dtype) {
-    return host.to(device, dtype).permute({2, 0, 1})
+    return transfer_prepared_tensor(host.to(dtype), device).permute({2, 0, 1})
         .unsqueeze(0).contiguous().div(255.0f).clamp(0.0f, 1.0f);
 }
 
@@ -1963,7 +1964,7 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
     // Keeping UNet+CLIPs resident here lets the scheduler's
     // residency_bonus co-locate subsequent same-checkpoint requests
     // (UNet+LoRA placement, EXPECTATIONS §5).
-    auto x_final = x_final_cpu.to((*this).device(), (*this).inference_dtype());
+    auto x_final = transfer_prepared_tensor(x_final_cpu.to(inference_dtype()), device());
     // Pass an EMPTY aux finder — the stage scheduler already placed
     // this stage on its chosen GPU based on eviction-aware scoring.
     // Letting sdxl_vae_decode_to_image's internal aux finder re-route
@@ -2018,7 +2019,7 @@ GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
         const_cast<uint8_t*>(base.rgb.data()),
         {base.height, base.width, 3},
         torch::TensorOptions().dtype(torch::kUInt8)).clone();
-    auto img01 = cpu_u8.to(device, dtype)
+    auto img01 = transfer_prepared_tensor(cpu_u8.to(dtype), device)
                        .permute({2, 0, 1})
                        .unsqueeze(0)
                        .div(255.0f)

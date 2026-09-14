@@ -9,6 +9,7 @@
 
 #include "foxburrow/regional.hpp"
 #include "foxburrow/state_dict_loader.hpp"
+#include "foxburrow/weights.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
@@ -500,9 +501,10 @@ torch::Tensor make_added_cond(
 {
     const auto B = pooled.size(0);
     auto device = pooled.device();
-    auto ids = torch::tensor(
+    auto host_ids = torch::tensor(
         {(double)orig_h, (double)orig_w, (double)crop_top, (double)crop_left, (double)target_h, (double)target_w},
-        torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        torch::TensorOptions().dtype(torch::kFloat32));
+    auto ids = transfer_prepared_tensor(host_ids, device);
     // Each id -> 256-dim sincos.
     auto emb = sinusoidal_timestep_embedding(ids, 256);   // [6, 256]
     auto flat = emb.view({1, 6 * 256}).expand({B, -1});

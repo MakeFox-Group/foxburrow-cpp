@@ -261,7 +261,7 @@ torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden, BlockPref
     // PREFIX, so without this the first ~1000 context tokens carry real
     // activations instead of zeros.
     if (mask.defined() && mask.numel() > 0) {
-        auto m = mask.to(x.device()).to(torch::kBool).unsqueeze(-1);   // [B,T,1]
+        auto m = transfer_prepared_tensor(mask, x.device()).to(torch::kBool).unsqueeze(-1);   // [B,T,1]
         x = torch::where(m, x, torch::zeros_like(x));
     }
 

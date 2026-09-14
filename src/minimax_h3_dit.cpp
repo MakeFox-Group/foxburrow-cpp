@@ -1,3 +1,4 @@
+#include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
@@ -462,7 +463,7 @@ torch::Tensor seg_row_map(const std::vector<std::array<int64_t, 3>>& segs,
     for (const auto& sg : segs)
         for (int64_t i = sg[0]; i < sg[1] && i < tokens; ++i)
             p[i] = static_cast<int>(sg[2]);
-    return cpu.to(dev);
+    return transfer_prepared_tensor(cpu, dev);
 }
 }  // namespace
 
@@ -597,8 +598,8 @@ std::vector<torch::Tensor> minimax_h3_rope(const torch::Tensor& position_ids,
     // [S,3] -> per-axis [S,3,16] -> concat to [S,48] -> duplicate to [S,96].
     // The duplication is what makes the split-half rotation valid: the second
     // half carries the same angles as the first.
-    auto pos = position_ids.to(torch::kFloat32).to(dev);
-    auto inv = inv_freq.to(dev).view({1, 1, -1});
+    auto pos = transfer_prepared_tensor(position_ids.to(torch::kFloat32), dev);
+    auto inv = transfer_prepared_tensor(inv_freq, dev).view({1, 1, -1});
     auto per = pos.unsqueeze(-1) * inv;                      // [S,3,16]
     auto half = torch::cat({per.select(1, 0), per.select(1, 1), per.select(1, 2)}, -1);
     return {half.cos().to(dt), half.sin().to(dt)};
@@ -808,20 +809,10 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
     // on the first mismatched pair, and the version that silently "works" is the
     // one where a bias kept libtorch's default fp32 while its weight became
     // bf16.
-    // H2D ACCOUNTING for this walk. This family's loader is bespoke -- it does
-    // not go through load_module_from_weights and its copies are plain ATen
-    // `.to(device)`, so it appears in NEITHER the per-component load line nor
-    // the PinnedStagingRing census. H3 was consequently the one engine whose
-    // link utilisation nothing measured. Counting the bytes and the wall clock
-    // here costs nothing and makes it comparable with every other family.
-    // TIMED INSIDE THE COPY, not around the whole walk. The first cut wrapped
-    // the entire load and divided this path's bytes by that -- but the 200
-    // NVFP4 layers are the checkpoint's bulk and they do NOT come through here
-    // (they take the quantised branch below), so the denominator carried ~12 GiB
-    // of somebody else's work and the result read 1.00 GB/s for a path that had
-    // barely been measured at all.
-    std::size_t h2d_bytes = 0, h2d_converted = 0;
-    double h2d_ms = 0.0, cvt_ms = 0.0;
+    // Count the ordinary tensor staging/submission work separately from packed
+    // block uploads. Completion is ordered on the active stream by the ring.
+    std::size_t h2d_bytes = 0;
+    double h2d_ms = 0.0;
     auto put = [&](torch::Tensor dst, const std::string& key,
                    std::optional<c10::ScalarType> dt = std::nullopt) {
         auto e = f.get(key);
@@ -835,7 +826,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
         if (dt && t.scalar_type() != *dt) t = f.materialize_ready(key, *dt);
         h2d_bytes += static_cast<std::size_t>(t.nbytes());
         const auto x0 = std::chrono::steady_clock::now();
-        bind_inference_tensor(dst, t.to(device));
+        bind_inference_tensor(dst, transfer_prepared_tensor(t, device));
         h2d_ms += std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - x0).count();
         ++loaded;
@@ -860,14 +851,12 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
             // exports), so detection is by sibling keys and the group size is
             // recovered from the shapes: K / s_rel_groups. ConvRot group stays
             // the format default (256); there is no metadata to say otherwise.
-            auto qd   = f.materialize(wk).to(device);                       // I8 [N, K/2]
-            auto srel = f.materialize(base + ".weight_s_rel").to(device);   // fp8 e4m3
-            auto sch  = f.materialize(base + ".weight_s_channel")
-                            .to(torch::kFloat32).to(device);
+            auto qd   = transfer_prepared_tensor(f.materialize(wk), device);                       // I8 [N, K/2]
+            auto srel = transfer_prepared_tensor(f.materialize(base + ".weight_s_rel"), device);   // fp8 e4m3
+            auto sch  = transfer_prepared_tensor(f.materialize(base + ".weight_s_channel").to(torch::kFloat32), device);
             torch::Tensor cb;
             if (f.get(base + ".weight_codebook"))
-                cb = f.materialize(base + ".weight_codebook")
-                         .to(torch::kFloat32).to(device);
+                cb = transfer_prepared_tensor(f.materialize(base + ".weight_codebook").to(torch::kFloat32), device);
             const int64_t gs = (qd.size(1) * 2) / srel.size(1);
             l->use_w4a8(std::move(qd), std::move(srel), std::move(sch),
                         std::move(cb), gs, foxburrow::int8cr::kGroupSize);
@@ -876,8 +865,8 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
             ++quantised;
         } else if (we && se && se2 && we->dtype == "U8"
             && foxburrow::nvfp4::has_nvfp4_tensorcores(device)) {
-            auto packed = f.materialize(wk).to(device);
-            auto g2     = f.materialize(base + ".weight_scale_2").to(torch::kFloat32).to(device);
+            auto packed = transfer_prepared_tensor(f.materialize(wk), device);
+            auto g2     = transfer_prepared_tensor(f.materialize(base + ".weight_scale_2").to(torch::kFloat32), device);
             // NATIVE W4A4 -- the same kernel load_block() uses for the streamed
             // path, so resident and streamed now run identical arithmetic.
             //
@@ -901,7 +890,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
             // the tensor cores read, and unswizzling is only for the weight-only
             // path's plain [N, K/16] indexing.
             l->use_nvfp4(std::move(packed),
-                         f.materialize(base + ".weight_scale").to(device),
+                         transfer_prepared_tensor(f.materialize(base + ".weight_scale"), device),
                          std::move(g2));
             bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
@@ -916,9 +905,8 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
             // than a constant, because it is per-layer metadata and a wrong group
             // does not fail -- it silently mixes the wrong channels together.
             const int64_t gs = convrot_group_of(f, base);
-            auto packed = f.materialize(wk).to(device);
-            auto sc     = f.materialize(base + ".weight_scale")
-                              .to(torch::kFloat32).to(device);
+            auto packed = transfer_prepared_tensor(f.materialize(wk), device);
+            auto sc     = transfer_prepared_tensor(f.materialize(base + ".weight_scale").to(torch::kFloat32), device);
             l->use_int8_convrot(std::move(packed), std::move(sc), gs);
             bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
@@ -937,7 +925,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
             // bf16. Without this branch the 135 FP8 tensors fall through to the
             // plain loader, which reinterprets E4M3 bytes as bf16 and yields
             // noise rather than a load error.
-            auto packed8 = f.materialize(wk).to(device);
+            auto packed8 = transfer_prepared_tensor(f.materialize(wk), device);
             const float sc8 = f.materialize(base + ".weight_scale")
                                   .to(torch::kFloat32).item<float>();
             l->weight_fp8        = std::move(packed8);
@@ -1023,26 +1011,11 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
     put_lin(video_out, "final_layer.video_out");
     put_lin(audio_out, "final_layer.audio_out");
 
-    // The copies above are synchronous per tensor (plain `.to(device)`), so
-    // each interval measured really is that tensor's transfer -- no stream sync
-    // is needed to make this honest.
-    const double h2d_mib = h2d_bytes / (1024.0 * 1024.0);
-    const double h2d_gbps = h2d_ms > 0.0
-        ? (h2d_mib * 1048576.0 / 1e9) / (h2d_ms / 1000.0) : 0.0;
-    const double h2d_ceil = device.is_cuda()
-        ? PcieTopology::instance().leaf_achievable_bpms(device.index()) * 1000.0 / 1e9
-        : 0.0;
-    spdlog::info("[minimax-h3] loaded {} tensors ({} NVFP4 layers, {} missing) "
-                 "onto {} — {} blocks, hidden {}, ffn {} | H2D {:.1f} MiB in "
-                 "{:.0f} ms = {:.2f} GB/s{}{}",
+    spdlog::info("[minimax-h3] loaded {} tensors ({} quantized layers, {} missing) "
+                 "onto {} — {} blocks, hidden {}, ffn {} | ordinary H2D {:.1f} MiB "
+                 "staged/submitted in {:.0f} ms",
                  loaded, quantised, missing, device.str(), cfg_.num_layers,
-                 cfg_.hidden, cfg_.ffn, h2d_mib, h2d_ms, h2d_gbps,
-                 h2d_ceil > 0.0 ? fmt::format(" [{:.0f}% of {:.2f} link]",
-                                              100.0 * h2d_gbps / h2d_ceil, h2d_ceil)
-                                : std::string{},
-                 h2d_converted ? fmt::format(", {} host-converted costing {:.0f} ms",
-                                             h2d_converted, cvt_ms)
-                               : std::string{});
+                 cfg_.hidden, cfg_.ffn, h2d_bytes / (1024.0 * 1024.0), h2d_ms);
     if (missing > 0)
         throw std::runtime_error("minimax-h3: " + std::to_string(missing) +
                                  " tensors missing from the checkpoint");
@@ -1141,8 +1114,8 @@ MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg,
     p.audio_t = audio_t;
     p.position_ids = torch::cat(pos);   // stays on the host; rope moves it once
     const auto lo = torch::TensorOptions().dtype(torch::kLong);
-    p.mod_tag = torch::tensor(tags, lo).to(device);
-    p.t_class = torch::tensor(tcls, lo).to(device);
+    p.mod_tag = transfer_prepared_tensor(torch::tensor(tags, lo), device);
+    p.t_class = transfer_prepared_tensor(torch::tensor(tcls, lo), device);
     return p;
 }
 
@@ -1252,8 +1225,8 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     }
     const int64_t n_t = static_cast<int64_t>(unique_t.size());
 
-    auto t_vals = torch::tensor(unique_t,
-                                torch::TensorOptions().dtype(torch::kFloat32)).to(device);
+    auto t_vals = transfer_prepared_tensor(torch::tensor(unique_t,
+                                torch::TensorOptions().dtype(torch::kFloat32)), device);
     auto t_emb = t_embed(t_vals);                       // [M, t_dim]
 
     // CURVE-MODE adaLN LoRA input: silu(t_emb) in the ORIGINAL 2688-dim space,
@@ -1274,7 +1247,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             auto hi = adaln_curve_grid_[i0 + 1].to(torch::kFloat32);
             rows.push_back(lo + (hi - lo) * frac);
         }
-        silu_temb = torch::stack(rows).to(device);      // [M, 2688]
+        silu_temb = transfer_prepared_tensor(torch::stack(rows), device);      // [M, 2688]
     }
 
     // Per-SEGMENT modulation row. The adaLN output is laid out
@@ -1518,20 +1491,8 @@ void MinimaxH3DiTImpl::load_block(int i) {
     const std::string p = "blocks." + std::to_string(i) + ".";
     auto& b = blocks_[static_cast<std::size_t>(i)];
 
-    // THE STREAMING PATH'S OWN LINK METER.
-    //
-    // This is the H2D that matters for HQ: a checkpoint too large to sit
-    // resident re-crosses the bus EVERY step, so on a 38 GiB DiT the whole job
-    // is paced by it. Nothing measured it. The copies below are plain ATen
-    // `.to(device_)`, so they appear in neither the PinnedStagingRing census nor
-    // any per-component load line -- the census recorded literally zero bytes
-    // across a full 20-step HQ sample.
-    //
-    // And the obvious substitute is wrong: dividing streamed bytes by sample
-    // wall-clock gives an EFFECTIVE rate (6.75 GB/s on the run that prompted
-    // this), not a link rate, because the prefetcher deliberately overlaps
-    // these copies with compute. Only timing the copies themselves separates
-    // "the link is slow" from "the link is busy while the GPU works".
+    // Measure host staging/submission. BlockPrefetcher records the completion
+    // event after this callback; return does not claim DMA has completed.
     const auto blk_t0 = std::chrono::steady_clock::now();
     std::size_t blk_bytes = 0;
 
@@ -1549,28 +1510,24 @@ void MinimaxH3DiTImpl::load_block(int i) {
             // W4A8 -- MUST mirror put_lin's branch (same reasoning as the FP8
             // mirror below: this dispatch is separate and a block streamed
             // through it must land on the same arithmetic).
-            auto qd   = f.materialize(base + ".weight").to(device_);
-            auto srel = f.materialize(base + ".weight_s_rel").to(device_);
-            auto sch  = f.materialize(base + ".weight_s_channel")
-                            .to(torch::kFloat32).to(device_);
+            auto qd   = transfer_prepared_tensor(f.materialize(base + ".weight"), device_);
+            auto srel = transfer_prepared_tensor(f.materialize(base + ".weight_s_rel"), device_);
+            auto sch  = transfer_prepared_tensor(f.materialize(base + ".weight_s_channel").to(torch::kFloat32), device_);
             torch::Tensor cb;
             if (f.get(base + ".weight_codebook"))
-                cb = f.materialize(base + ".weight_codebook")
-                         .to(torch::kFloat32).to(device_);
+                cb = transfer_prepared_tensor(f.materialize(base + ".weight_codebook").to(torch::kFloat32), device_);
             const int64_t gs = (qd.size(1) * 2) / srel.size(1);
             l->use_w4a8(std::move(qd), std::move(srel), std::move(sch),
                         std::move(cb), gs, foxburrow::int8cr::kGroupSize);
         } else if (we && se && se2 && we->dtype == "U8"
             && foxburrow::nvfp4::has_nvfp4_tensorcores(device_)) {
-            l->use_nvfp4(f.materialize(base + ".weight").to(device_),
-                         f.materialize(base + ".weight_scale").to(device_),
-                         f.materialize(base + ".weight_scale_2")
-                             .to(torch::kFloat32).to(device_));
+            l->use_nvfp4(transfer_prepared_tensor(f.materialize(base + ".weight"), device_),
+                         transfer_prepared_tensor(f.materialize(base + ".weight_scale"), device_),
+                         transfer_prepared_tensor(f.materialize(base + ".weight_scale_2").to(torch::kFloat32), device_));
         } else if (we && se && we->dtype == "I8"
                    && foxburrow::int8cr::has_int8_tensorcores(device_)) {
-            l->use_int8_convrot(f.materialize(base + ".weight").to(device_),
-                                f.materialize(base + ".weight_scale")
-                                    .to(torch::kFloat32).to(device_),
+            l->use_int8_convrot(transfer_prepared_tensor(f.materialize(base + ".weight"), device_),
+                                transfer_prepared_tensor(f.materialize(base + ".weight_scale").to(torch::kFloat32), device_),
                                 convrot_group_of(f, base));
         } else if (we && se && we->dtype == "F8_E4M3") {
             // MUST mirror put_lin's FP8 branch. This dispatch is separate, and a
@@ -1579,7 +1536,7 @@ void MinimaxH3DiTImpl::load_block(int i) {
             // bf16, which loads without error and renders noise.
             const float sc8 = f.materialize(base + ".weight_scale")
                                   .to(torch::kFloat32).item<float>();
-            l->weight_fp8        = f.materialize(base + ".weight").to(device_);
+            l->weight_fp8        = transfer_prepared_tensor(f.materialize(base + ".weight"), device_);
             l->weight_scale      = torch::full({1}, sc8,
                 at::TensorOptions().device(device_).dtype(torch::kFloat32));
             l->weight_scale_host = sc8;
@@ -1591,7 +1548,7 @@ void MinimaxH3DiTImpl::load_block(int i) {
             if (we->dtype == "U8")
                 throw std::runtime_error("minimax-h3: " + base + " is NVFP4-packed and this card has no "
                                          "fp4 tensor cores; dequantised H3 streaming is not supported");
-            bind_inference_tensor(l->weight, f.materialize(base + ".weight").to(dtype_).to(device_));
+            bind_inference_tensor(l->weight, transfer_prepared_tensor(f.materialize(base + ".weight").to(dtype_), device_));
         }
     };
     put_one(b->attn->qkv_proj, p + "attn.qkv_proj");
@@ -1599,9 +1556,6 @@ void MinimaxH3DiTImpl::load_block(int i) {
     put_one(b->mlp->fc1,       p + "mlp.fc1");
     put_one(b->mlp->fc2,       p + "mlp.fc2");
 
-    // `.to(device_)` is SYNCHRONOUS, so by here the block's bytes have landed
-    // and the interval really is this block's transfer -- no stream sync needed
-    // to make the number honest.
     {
         const double ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - blk_t0).count();
@@ -1614,17 +1568,9 @@ void MinimaxH3DiTImpl::load_block(int i) {
         if (n % 50 == 0) {
             const double mib = acc.bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
             const double sec = acc.micros.load(std::memory_order_relaxed) / 1e6;
-            const double gbps = sec > 0.0 ? (mib * 1048576.0 / 1e9) / sec : 0.0;
-            const double ceil_ = device_.is_cuda()
-                ? PcieTopology::instance().leaf_achievable_bpms(device_.index()) * 1000.0 / 1e9
-                : 0.0;
-            spdlog::info("[minimax-h3] STREAM H2D: {} blocks, {:.0f} MiB in {:.1f} s "
-                         "= {:.2f} GB/s{} (source: {})",
-                         n, mib, sec, gbps,
-                         ceil_ > 0.0 ? fmt::format(" [{:.0f}% of {:.2f} link]",
-                                                   100.0 * gbps / ceil_, ceil_)
-                                     : std::string{},
-                         stream_host_ ? "pinned host master" : "FILE (no master!)");
+            spdlog::info("[minimax-h3] STREAM H2D: {} blocks, {:.0f} MiB "
+                         "staged/submitted in {:.1f} s through the boot transport ring",
+                         n, mib, sec);
         }
     }
 }
@@ -1745,8 +1691,8 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
                 ++skipped;
                 continue;
             }
-            auto A = f.materialize(key).to(device).to(dtype);      // [r, 2688]
-            auto B = f.materialize(*up).to(device).to(dtype);      // [out, r]
+            auto A = transfer_prepared_tensor(f.materialize(key).to(dtype), device);      // [r, 2688]
+            auto B = transfer_prepared_tensor(f.materialize(*up).to(dtype), device);      // [out, r]
             if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1)
                 || A.size(1) != adaln_curve_grid.size(1)) {
                 spdlog::warn("[minimax-h3] lora {}: adaLN shape mismatch "
@@ -1768,8 +1714,8 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
         auto it = map.find(h3_canon(base));
         if (it == map.end()) { ++unmatched; continue; }
 
-        auto A = f.materialize(key).to(device).to(dtype);      // [r, in]
-        auto B = f.materialize(*up).to(device).to(dtype);      // [out, r]
+        auto A = transfer_prepared_tensor(f.materialize(key).to(dtype), device);      // [r, in]
+        auto B = transfer_prepared_tensor(f.materialize(*up).to(dtype), device);      // [out, r]
         if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1)) {
             spdlog::warn("[minimax-h3] lora {}: rank mismatch (A {}x{}, B {}x{}); skipped",
                          base, A.size(0), A.dim() > 1 ? A.size(1) : 0,

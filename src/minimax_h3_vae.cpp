@@ -1,3 +1,4 @@
+#include "foxburrow/weights.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
@@ -391,7 +392,7 @@ void MinimaxH3VideoVAEImpl::load(const WeightSource& f, torch::Device device,
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; return; }
-        bind_inference_tensor(dst, f.materialize_ready(key, dt).to(device));
+        bind_inference_tensor(dst, transfer_prepared_tensor(f.materialize_ready(key, dt), device));
         ++loaded;
     };
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
@@ -411,9 +412,8 @@ void MinimaxH3VideoVAEImpl::load(const WeightSource& f, torch::Device device,
                     reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()),
                     static_cast<std::size_t>(blob.numel()), base);
             }
-            l->use_int8_convrot(f.materialize(base + ".weight").to(device),
-                                f.materialize(base + ".weight_scale")
-                                    .to(torch::kFloat32).to(device), gs);
+            l->use_int8_convrot(transfer_prepared_tensor(f.materialize(base + ".weight"), device),
+                                transfer_prepared_tensor(f.materialize(base + ".weight_scale").to(torch::kFloat32), device), gs);
             bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             if (l->bias.defined()) put(l->bias, base + ".bias", dtype);
@@ -538,8 +538,8 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in) {
     }
 
     dec = dec.to(torch::kFloat32)
-              .mul(pixel_std.to(dec.device()))
-              .add(pixel_mean.to(dec.device()))
+              .mul(transfer_prepared_tensor(pixel_std, dec.device()))
+              .add(transfer_prepared_tensor(pixel_mean, dec.device()))
               .clamp(0.0, 1.0)
               .mul(2.0)
               .sub(1.0);
@@ -756,8 +756,8 @@ torch::Tensor MinimaxH3VideoVAEImpl::encode(const torch::Tensor& x_in) {
     auto x = x_in.dim() == 4 ? x_in.unsqueeze(2) : x_in;
     const auto wdt = encoder->conv_in->weight.scalar_type();
     // [-1,1] -> [0,1] -> ImageNet-normalised, in the encoder's own dtype.
-    x = ((x.to(torch::kFloat32) + 1.0) * 0.5 - pixel_mean.to(x.device()))
-            / pixel_std.to(x.device());
+    x = ((x.to(torch::kFloat32) + 1.0) * 0.5 - transfer_prepared_tensor(pixel_mean, x.device()))
+            / transfer_prepared_tensor(pixel_std, x.device());
     x = x.to(wdt);
 
     torch::Tensor moments;

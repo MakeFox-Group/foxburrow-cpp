@@ -1,3 +1,4 @@
+#include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/attention_plan.hpp"
@@ -551,8 +552,8 @@ void LtxConnectorImpl::load(const WeightSource& f, torch::Device device, c10::Sc
             auto sc = at::empty(ssizes, at::TensorOptions()
                                             .device(device).dtype(c10::kFloat8_e4m3fn));
             stage(sc, P + base + ".weight_scale", c10::kFloat8_e4m3fn);
-            auto g2 = f.materialize_ready(P + base + ".weight_scale_2", torch::kFloat32)
-                          .to(device);
+            auto g2 = transfer_prepared_tensor(
+                f.materialize_ready(P + base + ".weight_scale_2", torch::kFloat32), device);
             l->use_nvfp4(std::move(packed), std::move(sc), std::move(g2));
             bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
@@ -569,14 +570,13 @@ void LtxConnectorImpl::load(const WeightSource& f, torch::Device device, c10::Sc
             // so the row count is never needed. It used to be read for a narrow()
             // that turned out to be wrong.
             const int64_t in_dim = static_cast<int64_t>(e->shape[1]) * 2;
-            auto u8 = f.materialize(wk).to(device, /*non_blocking=*/true);
+            auto u8 = transfer_prepared_tensor(f.materialize(wk), device);
             // Scale rows are padded up to a multiple of 128 in this checkpoint;
             // the dequant wants exactly out_dim rows.
             // Passed whole: the scale is in ComfyUI's blocked layout and the
             // dequant undoes the swizzle and the padding together. Narrowing the
             // rows here would silently keep the wrong 32 of 128.
-            auto sc = f.materialize(P + base + ".weight_scale")
-                          .to(device, /*non_blocking=*/true);
+            auto sc = transfer_prepared_tensor(f.materialize(P + base + ".weight_scale"), device);
             const float g = f.materialize_ready(P + base + ".weight_scale_2", torch::kFloat32).item<float>();
             auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
             bind_inference_tensor(l->weight, bf.to(dtype));
@@ -1005,8 +1005,8 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
             auto sc = at::empty(ssizes, at::TensorOptions()
                                             .device(device).dtype(c10::kFloat8_e4m3fn));
             stage(sc, P + base + ".weight_scale", c10::kFloat8_e4m3fn);
-            auto g2 = S.ready(P + base + ".weight_scale_2", torch::kFloat32)
-                          .to(device);
+            auto g2 = transfer_prepared_tensor(
+                S.ready(P + base + ".weight_scale_2", torch::kFloat32), device);
             l->use_nvfp4(std::move(packed), std::move(sc), std::move(g2));
             bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
@@ -1023,14 +1023,13 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
             // so the row count is never needed. It used to be read for a narrow()
             // that turned out to be wrong.
             const int64_t in_dim = static_cast<int64_t>(e.shape[1]) * 2;
-            auto u8 = S.raw(wk).to(device, /*non_blocking=*/true);
+            auto u8 = transfer_prepared_tensor(S.raw(wk), device);
             // Scale rows are padded up to a multiple of 128 in this checkpoint;
             // the dequant wants exactly out_dim rows.
             // Passed whole: the scale is in ComfyUI's blocked layout and the
             // dequant undoes the swizzle and the padding together. Narrowing the
             // rows here would silently keep the wrong 32 of 128.
-            auto sc = S.raw(P + base + ".weight_scale")
-                          .to(device, /*non_blocking=*/true);
+            auto sc = transfer_prepared_tensor(S.raw(P + base + ".weight_scale"), device);
             const float g = S.ready(P + base + ".weight_scale_2", torch::kFloat32).item<float>();
             auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
             bind_inference_tensor(l->weight, bf.to(dtype));
@@ -1608,8 +1607,8 @@ LtxDiTImpl::GraphCaptureResult LtxDiTImpl::ltx_graph_try_capture_(
         auto set_sig = [&]() {
             float sv[2] = { static_cast<float>(cond_sigma * 1000.0),
                             static_cast<float>(sigma * 1000.0) };
-            g_sig_.copy_(torch::from_blob(sv, {2}, torch::kFloat32),
-                         /*non_blocking=*/false);
+            PinnedStagingRing::instance().copy_h2d(g_sig_.data_ptr(), sv, sizeof(sv),
+                at::cuda::getCurrentCUDAStream(dev.index()).stream(), dev.index());
         };
         g_x_.copy_(x_in);
         g_ax_.copy_(ax_in);
@@ -1780,7 +1779,8 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
     {
         float sv[2] = { static_cast<float>(cond_sigma * 1000.0),
                         static_cast<float>(sigma * 1000.0) };
-        g_sig_.copy_(torch::from_blob(sv, {2}, torch::kFloat32), /*non_blocking=*/false);
+        PinnedStagingRing::instance().copy_h2d(g_sig_.data_ptr(), sv, sizeof(sv),
+            at::cuda::getCurrentCUDAStream(g_sig_.device().index()).stream(), g_sig_.device().index());
     }
     graph_->replay();
     return { g_v_out_.clone(), g_a_out_.clone() };
@@ -1841,8 +1841,8 @@ int LtxDiTImpl::apply_lora(const WeightSource& f, float scale, torch::Device dev
         auto it = map.find(canon(base));
         if (it == map.end()) { ++unmatched; continue; }
 
-        auto A = f.materialize(key).to(device).to(dtype);        // [r, in]
-        auto B = f.materialize(*up).to(device).to(dtype);        // [out, r]
+        auto A = transfer_prepared_tensor(f.materialize(key), device).to(dtype);        // [r, in]
+        auto B = transfer_prepared_tensor(f.materialize(*up), device).to(dtype);        // [out, r]
         if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1)) {
             spdlog::warn("[ltx-dit] lora {}: A dim {} B dim {} rank mismatch; skipped",
                          base, A.dim(), B.dim());

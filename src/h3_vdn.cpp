@@ -1,3 +1,4 @@
+#include "foxburrow/weights.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/h3_vdn.hpp"
 #include "foxburrow/model_source.hpp"
@@ -597,7 +598,7 @@ int load_h3_vdn(MinimaxH3DiTImpl& dit, const ModelSource& branch, const ModelSou
                     c10::ScalarType dt) {
         auto e = bw.get(key);
         if (!e) throw std::runtime_error("h3-vdn: missing tensor " + key + " in " + bpath.string());
-        auto t = bw.materialize(key).to(device).to(dt);
+        auto t = transfer_prepared_tensor(bw.materialize(key).to(dt), device);
         std::vector<int64_t> exp(shape);
         if (t.sizes().vec() != exp)
             throw std::runtime_error("h3-vdn: " + key + " has an unexpected shape");
@@ -673,8 +674,8 @@ int load_h3_vdn(MinimaxH3DiTImpl& dit, const ModelSource& branch, const ModelSou
         else if (proj != "to_out.0") lin = nullptr;
         if (!lin) { ++unmatched; continue; }
 
-        auto A = aw.materialize(key).to(device).to(dtype);            // [r, in]
-        auto B = aw.materialize(base + b_suf).to(device).to(dtype);   // [rows, r]
+        auto A = transfer_prepared_tensor(aw.materialize(key).to(dtype), device);            // [r, in]
+        auto B = transfer_prepared_tensor(aw.materialize(base + b_suf).to(dtype), device);   // [rows, r]
         if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1))
             throw std::runtime_error("h3-vdn: adapter " + base + " rank mismatch");
         const int64_t rows_expected = row_size ? row_size : cfg.hidden;

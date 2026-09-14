@@ -1,3 +1,4 @@
+#include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_text.hpp"
@@ -58,7 +59,7 @@ std::vector<torch::Tensor> minimax_h3_mrope(const torch::Tensor& position_ids,
                              torch::TensorOptions().dtype(torch::kFloat32).device(dev));
     auto inv = torch::pow(theta, -(num / static_cast<double>(head_dim)));   // [half]
 
-    auto pos = position_ids.to(dev).to(torch::kFloat32);                    // [3, T]
+    auto pos = transfer_prepared_tensor(position_ids.to(torch::kFloat32), dev);                    // [3, T]
     auto freqs = pos.unsqueeze(-1) * inv.view({1, 1, -1});                  // [3, T, half]
 
     // INTERLEAVED: the T axis owns every slot by default; H and W reclaim the
@@ -217,7 +218,7 @@ H3VisionOutput MinimaxH3VisionImpl::forward(const torch::Tensor& patches,
     const int64_t m = cfg_.merge_size;
     const int64_t S = grid_h * grid_w;
 
-    auto x = patch_proj->forward(patches.to(dev).to(dt));           // [S, 1152]
+    auto x = patch_proj->forward(transfer_prepared_tensor(patches.to(dt), dev));           // [S, 1152]
 
     // ---- learned positional grid, bilinearly resampled to this image -------
     // The table is a fixed 48x48 grid, so every non-48x48 image needs a real
@@ -808,11 +809,11 @@ MinimaxH3TextEncoderImpl::encode(const PreparedH3Text& prepared) {
     torch::NoGradGuard ng;
     std::vector<H3VisionOutput> vis;
     for (const auto& image : prepared.images)
-        vis.push_back(visual->forward(image.patches.to(device_, dtype_), image.grid_h, image.grid_w));
+        vis.push_back(visual->forward(transfer_prepared_tensor(image.patches.to(dtype_), device_), image.grid_h, image.grid_w));
     std::vector<torch::Tensor> pieces;
     for (const auto& piece : prepared.pieces)
         pieces.push_back(piece.image >= 0 ? vis.at(piece.image).merged.to(dtype_)
-                                         : embed_ids(piece.ids.to(device_)));
+                                         : embed_ids(transfer_prepared_tensor(piece.ids, device_)));
     auto embeds = torch::cat(pieces, 0).unsqueeze(0);
     std::vector<torch::Tensor> deepstack;
     if (!vis.empty()) {
@@ -824,9 +825,9 @@ MinimaxH3TextEncoderImpl::encode(const PreparedH3Text& prepared) {
     }
     auto rope = minimax_h3_mrope(prepared.positions, cfg_.head_dim, cfg_.rope_theta,
                                 cfg_.rope_dims, device_, dtype_);
-    auto mask = prepared.visual_mask.defined() ? prepared.visual_mask.to(device_) : torch::Tensor{};
+    auto mask = prepared.visual_mask.defined() ? transfer_prepared_tensor(prepared.visual_mask, device_) : torch::Tensor{};
     auto states = llm->encode_embeds_mrope(embeds, rope[0], rope[1], deepstack, mask);
-    return {states, prepared.tags.to(device_)};
+    return {states, transfer_prepared_tensor(prepared.tags, device_)};
 }
 
 }  // namespace foxburrow

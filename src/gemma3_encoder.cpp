@@ -1,3 +1,4 @@
+#include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/reduction_plan.hpp"
@@ -176,7 +177,7 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
                 "Gemma requires prepared CPU embedding and mask tensors");
     const int64_t B = embedding.size(0), T = embedding.size(1);
     TORCH_CHECK(real_tokens > 0 && real_tokens <= T, "Gemma has an invalid real-token suffix");
-    auto x = embedding.to(device, dtype, /*non_blocking=*/true);
+    auto x = transfer_prepared_tensor(embedding, device).to(dtype);
     // Gemma scales the embedding by sqrt(hidden). Do it in fp32: sqrt(3840) is
     // ~62 and bf16 has 8 mantissa bits.
     x = (x.to(torch::kFloat32) * std::sqrt(static_cast<double>(cfg_.hidden))).to(dtype);
@@ -184,7 +185,7 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
     // Additive bias: padding + causal, then (for sliding layers) the window.
     const auto neg = std::numeric_limits<float>::lowest() / 4.0;
     auto fopt = torch::TensorOptions().dtype(dtype).device(device);
-    auto m = mask.to(device).to(dtype).view({B, 1, 1, T}).expand({B, 1, T, T}).clone();
+    auto m = transfer_prepared_tensor(mask, device).to(dtype).view({B, 1, 1, T}).expand({B, 1, T, T}).clone();
     m = (1.0 - m).masked_fill((1.0 - m).to(torch::kBool), neg);
     auto causal = torch::full({T, T}, neg, fopt).triu_(1);
     auto full_mask = m + causal;
@@ -289,8 +290,8 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
             if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(packed.data_ptr(), source.data_ptr(), source.nbytes(),
                 at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
             l->use_nvfp4(std::move(packed),
-                         f.materialize(base + ".weight_scale").to(device),
-                         f.materialize_ready(base + ".weight_scale_2", torch::kFloat32).to(device));
+                         transfer_prepared_tensor(f.materialize(base + ".weight_scale"), device),
+                         transfer_prepared_tensor(f.materialize_ready(base + ".weight_scale_2", torch::kFloat32), device));
             bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++loaded; ++nvfp4n;
@@ -301,8 +302,8 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
             // checkpoint by choice.
             const int64_t out_dim = static_cast<int64_t>(e->shape[0]);
             const int64_t in_dim  = static_cast<int64_t>(e->shape[1]) * 2;
-            auto u8 = f.materialize(wk).to(device, /*non_blocking=*/true);
-            auto sc = f.materialize(base + ".weight_scale").to(device, /*non_blocking=*/true);
+            auto u8 = transfer_prepared_tensor(f.materialize(wk), device);
+            auto sc = transfer_prepared_tensor(f.materialize(base + ".weight_scale"), device);
             const float g = f.materialize_ready(base + ".weight_scale_2", torch::kFloat32).item<float>();
             bind_inference_tensor(l->weight,
                 dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true).to(dtype));

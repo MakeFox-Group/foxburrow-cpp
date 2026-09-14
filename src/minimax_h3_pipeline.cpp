@@ -1,3 +1,4 @@
+#include "foxburrow/weights.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 
@@ -203,7 +204,7 @@ torch::Tensor h3_randn(at::IntArrayRef shape, std::int64_t seed, torch::Device d
     // CPU generator so a given seed reproduces regardless of which card runs it.
     auto gen = at::detail::createCPUGenerator(static_cast<std::uint64_t>(seed));
     auto t = torch::randn(shape, gen, torch::TensorOptions().dtype(torch::kFloat32));
-    return t.to(dev);
+    return transfer_prepared_tensor(t, dev);
 }
 
 }  // namespace
@@ -502,7 +503,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                     const auto file = sources.h3_adaln_curve_grid.read();
                     const auto keys = file->keys();
                     if (keys.size() != 1) throw std::logic_error("H3 adaLN grid must contain one tensor");
-                    grid = file->materialize_ready(keys.front(), torch::kFloat32).to(device);
+                    grid = transfer_prepared_tensor(file->materialize_ready(keys.front(), torch::kFloat32), device);
                 }
                 for (const auto& [weights, scale] : loras)
                     model->apply_lora(WeightSource(*weights), scale, device, dtype, grid);
@@ -881,12 +882,12 @@ torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
     const double aug = MinimaxH3Geom::kVisualCondTimestep;
     auto blend = [&](torch::Tensor r, std::int64_t seed) {
         if (aug >= 1.0) return r;
-        auto n = req.prepared_host->h3_inputs->condition_noise.to(r.device(), r.scalar_type());
+        auto n = transfer_prepared_tensor(req.prepared_host->h3_inputs->condition_noise.to(r.scalar_type()), r.device());
         (void)seed;
         return r * aug + n * (1.0 - aug);
     };
     for (const auto& frame : keyframes) {
-        auto z = vae->encode(frame.to(device_));
+        auto z = vae->encode(transfer_prepared_tensor(frame, device_));
         rows.push_back(blend(minimax_h3_patchify_video(z.to(torch::kFloat32), dcfg), req.seed));
     }
     return rows.size() == 1 ? rows[0] : torch::cat(rows, 0);
@@ -943,8 +944,8 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         throw std::logic_error("H3 sampling requires CPU prepared pack");
     auto pack = req.prepared_host->h3_inputs->pack;
     if (pack.text_len != text_len) throw std::logic_error("H3 prepared text geometry changed");
-    pack.mod_tag = pack.mod_tag.to(device_);
-    pack.t_class = pack.t_class.to(device_);
+    pack.mod_tag = transfer_prepared_tensor(pack.mod_tag, device_);
+    pack.t_class = transfer_prepared_tensor(pack.t_class, device_);
     auto rope = minimax_h3_rope(pack.position_ids, dit->rope_inv_freq, device_, dtype_);
 
     // ONE DENOISE AT A TIME PER CARD. See ltx_pipeline.cpp: two lanes feeding one
@@ -971,8 +972,8 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
 
     auto text = dit->refine_text(text_states[0].to(dtype_));
 
-    auto x_v = req.prepared_host->h3_inputs->video_noise.to(device_);
-    auto x_a = req.prepared_host->h3_inputs->audio_noise.to(device_);
+    auto x_v = transfer_prepared_tensor(req.prepared_host->h3_inputs->video_noise, device_);
+    auto x_a = transfer_prepared_tensor(req.prepared_host->h3_inputs->audio_noise, device_);
     // FIXED SHIFT, 12/3, at every step count -- with or without a LoRA.
     //
     // A previous revision scaled the shift with the step count whenever a LoRA
@@ -1154,7 +1155,7 @@ torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
     const SharedModuleGuard _lk(vvae_mu_, device_, SharedModuleGuard::Mode::Exclusive);
     record_module_stream(*vae, device_);
 
-    auto pix = vae->decode(latent.to(device_));          // [1,3,T,H,W] in [-1,1]
+    auto pix = vae->decode(transfer_prepared_tensor(latent, device_));          // [1,3,T,H,W] in [-1,1]
     // NVENC wants [T,3,H,W] in [0,1] and takes it straight off the GPU.
     auto clip = pix.squeeze(0).permute({1, 0, 2, 3}).add_(1.0f).mul_(0.5f).clamp_(0.f, 1.f);
     if (clip.size(0) > geo.frames) clip = clip.narrow(0, 0, geo.frames);
@@ -1173,7 +1174,7 @@ torch::Tensor MinimaxH3Pipeline::stage_audio_decode(const GenerateParams&,
         h3_active({avae_token_}));
     const SharedModuleGuard _lk(avae_mu_, device_, SharedModuleGuard::Mode::Exclusive);
     record_module_stream(*vae, device_);
-    auto wav = vae->decode(latent.to(device_)).squeeze(0);   // [2, L] fp32
+    auto wav = vae->decode(transfer_prepared_tensor(latent, device_)).squeeze(0);   // [2, L] fp32
     return wav;
 }
 

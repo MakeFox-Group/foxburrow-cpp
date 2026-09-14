@@ -1,3 +1,4 @@
+#include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/minimax_h3_audio_vae.hpp"
 
@@ -227,7 +228,7 @@ void MinimaxH3AudioVAEImpl::load(const WeightSource& f, torch::Device device,
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; return; }
-        bind_inference_tensor(dst, f.materialize_ready(key, dt).to(device));
+        bind_inference_tensor(dst, transfer_prepared_tensor(f.materialize_ready(key, dt), device));
         ++loaded;
     };
     auto put_conv = [&](H3Conv1d& c, const std::string& base) {

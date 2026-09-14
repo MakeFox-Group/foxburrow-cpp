@@ -145,7 +145,6 @@ public:
     // materialize() hands back is already DMA-ready and a caller building a
     // host master can take the VIEW instead of copying -- which is the
     // difference between a peak host cost of one file and two.
-    bool host_pinned() const;
 
     // Optional __metadata__ JSON object if present (key/value strings).
     const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }

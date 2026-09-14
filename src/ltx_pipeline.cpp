@@ -1,3 +1,4 @@
+#include "foxburrow/weights.hpp"
 #include "foxburrow/ltx_host_weights.hpp"
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/fp8_quant.hpp"
@@ -868,7 +869,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
     // exactly the same thing at the same time.
     auto gen = foxburrow::make_job_generator(device, static_cast<uint64_t>(seed));
 
-    auto packed = ctx.to(device).to(dtype);
+    auto packed = transfer_prepared_tensor(ctx, device).to(dtype);
     auto c  = packed.narrow(2, 0, LtxTextEncoderImpl::kContextDim).contiguous();
     auto ac = packed.narrow(2, LtxTextEncoderImpl::kContextDim, kLtxAudioDim).contiguous();
     // Two context rows means stage_text_encode built a negative branch for us.
@@ -1092,7 +1093,7 @@ std::vector<std::uint8_t> LtxPipeline::stage_encode_video(const GenerateParams& 
     // shape of silent drop as Anima's variation seed.
     vp.cq      = req.video_cq;
     VideoEncoderSession enc(vp, device_.index());
-    enc.submit(clip.to(device_));
+    enc.submit(transfer_prepared_tensor(clip, device_));
     auto out = enc.finish();
 
     // Job's over — hand the caching allocator's freed blocks (the decode's large

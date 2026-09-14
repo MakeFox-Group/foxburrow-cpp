@@ -1,3 +1,4 @@
+#include "foxburrow/weights.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/qwen3_encoder.hpp"
@@ -22,48 +23,15 @@ namespace foxburrow {
 namespace {
 
 
-// Stream a single Qwen3DecoderLayer in: allocate GPU storage for each of its
-// params, then for each one either dequant-load from fp8+scale or direct-load
-// from bf16. Keys in the file: "model.layers.{idx}.{tail}".
-//
-// `sync_at_end` defaults to true (legacy behavior — block until H→D finishes
-// so the caller can immediately use the loaded weights). The prefetcher
-// callback path passes false: it lets the prefetcher's own cudaEvent
-// handle ordering, and a sync here would defeat the whole overlap.
-// Async H→D from the safetensors file's host buffer.
-//
-// Historical note: when the data section was page-LOCKED, the
-// source pointer is a real pinned buffer and we issue a raw cudaMemcpyAsync.
-// The libtorch path (Tensor::copy_(non_blocking=true)) was silently degrading
-// to a SYNCHRONOUS memcpy because tensors made via at::from_blob over a
-// safetensors-owned pinned buffer don't carry the `is_pinned()` flag, and
-// non_blocking only takes effect when the source is marked pinned. The raw
-// cudaMemcpyAsync with the known-pinned pointer recovers the real async
-// behavior the BlockPrefetcher relies on.
-//
-// The source is always PAGEABLE now, so an
-// async H→D directly from that pointer is UNSAFE: a non-blocking copy from
-// pageable memory may be staged by the driver behind the host's back, and the
-// async copy can race the source if its pages are reused/unmapped → torn or
-// incorrect weights. In that case we stage through the per-device pinned ring
-// (same mechanism the BlockPrefetcher's generic copy path uses), which keeps
-// the H→D genuinely async + ordered on `stream` while making the source safe.
-// Values are identical either way; only the pageable path's copy is made safe.
-static inline void async_h2d_pinned(void* dst_gpu, const void* src_host,
-                                    std::size_t bytes, cudaStream_t stream,
-                                    int device_index)
-{
-    // Always stage through the device's pinned ring: async + ordered on `stream`,
-    // with a synchronous per-chunk host memcpy so the pageable source is safe to
-    // reuse immediately on return.
-    //
-    // The direct cudaMemcpyAsync-from-source fast path is gone with the pinned
-    // model cache. It required the safetensors data section to be page-locked,
-    // which only happened under pin_model_cache — off by default, now removed.
-    // Copying pageable -> pinned at ~15 GB/s is fully hidden behind a ~5.7 GB/s
-    // PCIe ceiling by the ring's double buffering, so this costs nothing.
+// Upload each prepared tensor on the caller's current stream. Streaming loaders
+// use their copy stream; resident loads use the execution stream. The boot ring
+// snapshots pageable bytes before returning, then retains each staging buffer
+// until its DMA completion event permits reuse.
+static inline void stage_h2d(void* dst_gpu, const void* src_host,
+                              std::size_t bytes, cudaStream_t stream,
+                              int device_index) {
     PinnedStagingRing::instance().copy_h2d(dst_gpu, src_host, bytes,
-                                           stream, device_index);
+                                          stream, device_index);
 }
 
 
@@ -172,7 +140,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         auto pqs = src_fetch(src, pqs_key);
         if (!pqs) continue;
         auto cpu = src_cpu(src, pqs_key);
-        lin->pre_quant_scale = cpu.to(src.dtype).to(src.device, /*non_blocking=*/true);
+        lin->pre_quant_scale = transfer_prepared_tensor(cpu.to(src.dtype), src.device);
     }
 
     // ---- NVFP4 WEIGHT-ONLY (W4A16), BEFORE the parameter walk and driven off
@@ -198,16 +166,14 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
 
             auto wq = at::empty(c10::IntArrayRef(we.shape),
                                 at::TensorOptions().device(src.device).dtype(torch::kInt8));
-            if (raw_stream) {
-                async_h2d_pinned(wq.data_ptr(), we.data, we.bytes, raw_stream, dev_idx);
+            if (src.device.is_cuda()) {
+                stage_h2d(wq.data_ptr(), we.data, we.bytes, raw_stream, dev_idx);
             } else {
                 wq.copy_(src_cpu(src, base + ".weight"), /*non_blocking=*/true);
             }
-            // The per-output-channel scale is [N, 1] fp32 — 32 KiB at N=8192,
-            // small enough that staging it through the ring costs more than the
-            // copy saves, but it must land on the device for the epilogue kernel.
-            auto sc = src_cpu(src, base + ".weight_scale")
-                          .to(torch::kFloat32).to(src.device, /*non_blocking=*/true);
+            // The epilogue reads the prepared per-output-channel Float32 scale.
+            auto sc = transfer_prepared_tensor(
+                src_cpu(src, base + ".weight_scale").to(torch::kFloat32), src.device);
 
             int64_t gs = foxburrow::int8cr::kGroupSize;
             if (auto cq = src_fetch(src, base + ".comfy_quant")) {
@@ -237,8 +203,8 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                              c10::ScalarType dt) {
                 auto g = at::empty(c10::IntArrayRef(s.shape),
                                    at::TensorOptions().device(src.device).dtype(dt));
-                if (raw_stream) {
-                    async_h2d_pinned(g.data_ptr(), s.data, s.bytes, raw_stream, dev_idx);
+                if (src.device.is_cuda()) {
+                    stage_h2d(g.data_ptr(), s.data, s.bytes, raw_stream, dev_idx);
                 } else {
                     g.copy_(src_cpu(src, key), /*non_blocking=*/true);
                 }
@@ -312,8 +278,8 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
             auto u8_gpu = at::empty(
                 c10::IntArrayRef(entry.shape),
                 at::TensorOptions().device(src.device).dtype(torch::kUInt8));
-            if (raw_stream) {
-                async_h2d_pinned(u8_gpu.data_ptr(), entry.data,
+            if (src.device.is_cuda()) {
+                stage_h2d(u8_gpu.data_ptr(), entry.data,
                                  entry.bytes, raw_stream, dev_idx);
             } else {
                 auto u8_cpu = src_cpu(src, file_key);
@@ -324,8 +290,8 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
             auto scale_gpu = at::empty(
                 c10::IntArrayRef(scale_entry.shape),
                 at::TensorOptions().device(src.device).dtype(c10::kFloat8_e4m3fn));
-            if (raw_stream) {
-                async_h2d_pinned(scale_gpu.data_ptr(), scale_entry.data,
+            if (src.device.is_cuda()) {
+                stage_h2d(scale_gpu.data_ptr(), scale_entry.data,
                                  scale_entry.bytes, raw_stream, dev_idx);
             } else {
                 auto scale_cpu = src_cpu(src, file_key + "_scale");
@@ -387,7 +353,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
             const float scale = scale_tensor.item<float>();
             auto fp8_gpu = at::empty(dst_sizes,
                 at::TensorOptions().device(src.device).dtype(c10::kFloat8_e4m3fn));
-            async_h2d_pinned(fp8_gpu.data_ptr(), entry.data, entry.bytes, raw_stream, dev_idx);
+            stage_h2d(fp8_gpu.data_ptr(), entry.data, entry.bytes, raw_stream, dev_idx);
             dst.data().copy_(fp8_gpu.to(torch::kFloat32).mul_(scale).to(torch::kBFloat16), true);
             continue;
         }
@@ -402,9 +368,9 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                           layer_idx, kv.key(), ds, cs, entry.dtype);
             throw std::runtime_error("qwen3 direct-load shape mismatch on " + file_key);
         }
-        TORCH_CHECK(cpu.scalar_type() == dst.scalar_type() && cpu.is_contiguous() && raw_stream,
+        TORCH_CHECK(cpu.scalar_type() == dst.scalar_type() && cpu.is_contiguous() && src.device.is_cuda(),
                     "Qwen3 direct weight was not prepared in its execution representation: ", file_key);
-        async_h2d_pinned(dst.data_ptr(), cpu.const_data_ptr(), cpu.nbytes(), raw_stream, dev_idx);
+        stage_h2d(dst.data_ptr(), cpu.const_data_ptr(), cpu.nbytes(), raw_stream, dev_idx);
     }
 
     if (sync_at_end && src.device.is_cuda()) {

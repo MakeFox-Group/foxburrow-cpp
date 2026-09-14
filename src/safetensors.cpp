@@ -736,10 +736,6 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
 
 SafetensorsFile::~SafetensorsFile() = default;
 
-bool SafetensorsFile::host_pinned() const {
-    return resident_owner_ && resident_owner_->pinned();
-}
-
 std::vector<std::string> SafetensorsFile::keys() const {
     std::vector<std::string> out;
     out.reserve(index_.size());

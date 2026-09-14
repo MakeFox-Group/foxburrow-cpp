@@ -235,3 +235,35 @@ Accumulated build 12 follow-up (2026-09-14):
 - Removed Anima's unused private ESRGAN free-memory budget and its redundant local pin. The committed upscaler alternative remains the execution authority. Anima cost plans now preserve actual native operation counts and arithmetic work instead of replacing them with allocation counts and allocated bytes.
 - Anima inpaint no longer loads and executes the VAE inside DiT sampling. Init publishes its noised input, the original clean latent, and the keep mask as independent declared outputs; both conditioning tensors become explicit retained inputs of the base denoiser. The original clean latent also seeds init directly unless fill mode requires encoding a modified image. Inpaint hires has a separate VAE conditioning stage after its hires-input producer, at the exact hires geometry, and publishes the two additional inputs consumed by hires denoise. The shared Meta replay retains and charges all published outputs, and the denoise plan receives all six actual input layouts. This replacement and the source-audit fixes await the combined build and real workload.
 - Build 17 compiled the complete Anima changes. Fresh run c2332700391445a89e0f7c0f0cce2eda completed background-removal fixture 17 with a 2,457,830-byte PNG in 22.990 seconds wall; its GPU stage took 10.700 seconds. Anima fixture 58 completed init, text and DiT; DiT took 11.692 seconds wall, including 11.263 seconds compute and 430 milliseconds loading. Its VAE then failed with CUDNN_STATUS_EXECUTION_FAILED_CUDART at 04:44:01.943, with driver-free=1 MiB and arena committed=28,138 MiB. Physical cuMemCreate failures on that card had begun at 04:43:48.795. No local Anima plan-overrun or missing operator preceded this failure. The run remains unsuccessful, and neither full Anima output nor inpaint DAG execution is validated by it.
+
+
+## Run 18 physical pressure and pageable upload migration
+
+The canonical run `cc07f8f227fe4cae80e92d9bd5afe54d` started September 14 at
+05:00:20 local time (manifest log offset 1220609691). Background-removal fixture
+17 completed with a real 2,457,830-byte PNG. Anima fixture 58 completed its DiT
+stage in 34.087 seconds; its VAE then failed with native execution failure after
+the first physical allocation failure and approximately 1 MiB driver free
+memory. This run does not establish a valid Anima final image or production
+readiness.
+
+The initial and failure telemetry differ by 190 MiB of storage outside tracked
+VMM and external claims. Native-library inspection showed that all runner lane
+and default-stream BLAS workspaces were already initialized before the boot
+budget seal. Actual stages use those same execution streams. Convolution
+planning uses context-free descriptors; execution still instantiates its exact
+native descriptor on the owning runner thread. Separate host-memory inspection
+correlated the 190 MiB increase on both cards with 104.8 GiB of dynamically
+pinned host masters. Host masters now use ordinary host storage, with transfers
+routed through the fixed staging ring allocated before the budget seal.
+
+Gemma embeddings, masks and quantization scales, LTX packed weights, scales,
+LoRA factors and graph sigma updates, Anima prompt/image/mask inputs, and tagger
+prepared inputs now use staged H2D. The common StageBus transfer normalizes
+non-dense publications before staging and preserves its existing completion and
+quarantine sequence. Qwen loading now recognizes CUDA default stream zero as a
+valid transfer stream. Existing block prefetcher completion events continue to
+order subsequent computation; the ring snapshots each source chunk on the host
+and retains staging storage through DMA completion. No independent builds or
+workload runs were performed for this source batch; validation belongs to the
+next combined real-daemon workload.

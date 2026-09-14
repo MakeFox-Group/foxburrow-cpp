@@ -1,3 +1,4 @@
+#include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/dtype.hpp"
@@ -54,9 +55,9 @@ std::size_t loaded_module_bytes(const Module& m) {
 
 torch::Tensor Tagger::forward_image(const torch::Tensor& image, torch::Device device, c10::ScalarType) {
     auto input = prepare_image(image);
-    input.image = input.image.to(device);
-    if (input.coordinates.defined()) input.coordinates = input.coordinates.to(device);
-    if (input.valid.defined()) input.valid = input.valid.to(device);
+    input.image = transfer_prepared_tensor(input.image, device);
+    if (input.coordinates.defined()) input.coordinates = transfer_prepared_tensor(input.coordinates, device);
+    if (input.valid.defined()) input.valid = transfer_prepared_tensor(input.valid, device);
     return forward_prepared(input, device);
 }
 PreparedTaggerInput PILOT2Tagger::prepare_image(const torch::Tensor& image) const {

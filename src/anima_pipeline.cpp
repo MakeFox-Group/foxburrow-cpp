@@ -1,3 +1,4 @@
+#include "foxburrow/weights.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
 // anima_pipeline.cpp — production pipeline for the Anima (Cosmos-Predict2-2B) family.
 //
@@ -291,7 +292,8 @@ static torch::Tensor anima_repaint_mask(const GenerateParams& req, const AnimaIn
     if (box.full_res)
         mh = lanczos_resize_u8(
             mh.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
-    auto r = mh.to(torch::kFloat32).div_(255.0f).permute({2, 0, 1}).contiguous().unsqueeze(0).to(dev);
+    auto r = transfer_prepared_tensor(mh.to(torch::kFloat32).div_(255.0f)
+        .permute({2, 0, 1}).contiguous().unsqueeze(0), dev);
     if (req.mask_invert) r = (1.0 - r);
     return r;   // [1,1,Himg,Wimg] 1=repaint
 }
@@ -644,8 +646,8 @@ AnimaPipeline::SingleCond AnimaPipeline::encode_one(const PreparedAnimaPrompt& p
         {1, static_cast<std::int64_t>(prompt.t5_weights.size())}, torch::TensorOptions().dtype(torch::kFloat32));
     auto hidden = prompt.qwen_ids.empty()
         ? torch::empty({1, 0, 1024}, torch::TensorOptions().device(impl_->device).dtype(impl_->dtype))
-        : q->norm->forward(q->encode_penultimate(qids.to(impl_->device)));
-    return {std::move(hidden), tids.to(impl_->device), weights.to(impl_->device)};
+        : q->norm->forward(q->encode_penultimate(transfer_prepared_tensor(qids, impl_->device)));
+    return {std::move(hidden), transfer_prepared_tensor(tids, impl_->device), transfer_prepared_tensor(weights, impl_->device)};
 }
 
 std::shared_ptr<const PreparedLoraFactors> prepare_anima_text_lora(
@@ -814,8 +816,9 @@ AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateP
     if (box.full_res)
         img_hwc = lanczos_resize_u8(
             img_hwc.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
-    auto img_pm1 = img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
-                       .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
+    auto img_pm1 = transfer_prepared_tensor(
+        img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
+            .permute({2, 0, 1}).contiguous().unsqueeze(0), impl_->device);
 
     // inpaint_fill: how the MASKED region seeds regeneration. 0="fill" (bleed surrounding colours —
     // Forge default), 1="original" (keep the original content — no-op), 2/3 = latent noise / nothing.
@@ -877,8 +880,9 @@ AnimaPipeline::InpaintConditioning AnimaPipeline::stage_inpaint_encode(
     if (box.full_res)
         img_hwc = lanczos_resize_u8(
             img_hwc.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
-    auto img_pm1 = img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
-                       .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
+    auto img_pm1 = transfer_prepared_tensor(
+        img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
+            .permute({2, 0, 1}).contiguous().unsqueeze(0), impl_->device);
     result.clean = encode_image_to_latent(img_pm1, "inpaint_vae_encode");   // [1,16,Hlat,Wlat]
     // Mask → repaint prob (white=1=repaint) → feather-blur → bicubic to latent → keep = 1 - repaint.
     auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
@@ -888,8 +892,8 @@ AnimaPipeline::InpaintConditioning AnimaPipeline::stage_inpaint_encode(
     if (box.full_res)
         mh = lanczos_resize_u8(
             mh.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
-    auto repaint = mh.to(torch::kFloat32).div_(255.0f)
-                     .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);  // [1,1,Himg,Wimg]
+    auto repaint = transfer_prepared_tensor(mh.to(torch::kFloat32).div_(255.0f)
+        .permute({2, 0, 1}).contiguous().unsqueeze(0), impl_->device);  // [1,1,Himg,Wimg]
     if (req.mask_invert) repaint = (1.0 - repaint);   // consistent with box + paste-back overlay
     if (req.mask_blur > 0)
         repaint = mask_feather(repaint, static_cast<double>(req.mask_blur));
@@ -1315,8 +1319,9 @@ torch::Tensor AnimaPipeline::stage_decode_init_pixels(const GenerateParams& req)
     // SDXL enhance path, at the sites that fix did not reach. LA PNGs reach this
     // daemon in production; this file documents the incident.
     img_hwc = foxburrow::to_rgb_hwc(img_hwc);
-    return img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
-                  .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
+    return transfer_prepared_tensor(
+        img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
+            .permute({2, 0, 1}).contiguous().unsqueeze(0), impl_->device);
 }
 
 // ─────────────────────── hires (LATENT-upscale) pass ────────────────────────
@@ -1373,8 +1378,9 @@ torch::Tensor AnimaPipeline::stage_encode_init_only(const GenerateParams& req) {
     const int Himg = Hlat * 8, Wimg = Wlat * 8;
     if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
         img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
-    auto img_pm1 = img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
-                       .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
+    auto img_pm1 = transfer_prepared_tensor(
+        img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
+            .permute({2, 0, 1}).contiguous().unsqueeze(0), impl_->device);
     return encode_image_to_latent(img_pm1, "vae_encode");   // tiled encode + normalize [1,16,Hlat,Wlat]
 }
 
@@ -1454,13 +1460,14 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         auto oh = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
         oh = foxburrow::to_rgb_hwc(oh);   // also covers C==2 (grey+alpha)
         if (oh.size(0) != Himg || oh.size(1) != Wimg) oh = lanczos_resize_u8(oh, Himg, Wimg);
-        auto orig = oh.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
-                      .permute({2, 0, 1}).contiguous().unsqueeze(0).to(dev);   // [1,3,Himg,Wimg] [-1,1]
+        auto orig = transfer_prepared_tensor(
+            oh.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
+                .permute({2, 0, 1}).contiguous().unsqueeze(0), dev);   // [1,3,Himg,Wimg] [-1,1]
         auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
         if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
         if (mh.size(0) != Himg || mh.size(1) != Wimg) mh = lanczos_resize_u8(mh, Himg, Wimg);
-        auto overlay = mh.to(torch::kFloat32).div_(255.0f).permute({2, 0, 1}).contiguous()
-                         .unsqueeze(0).to(dev);   // [1,1,Himg,Wimg] 1=repaint
+        auto overlay = transfer_prepared_tensor(mh.to(torch::kFloat32).div_(255.0f)
+            .permute({2, 0, 1}).contiguous().unsqueeze(0), dev);   // [1,1,Himg,Wimg] 1=repaint
         if (req.mask_invert) overlay = (1.0 - overlay);
         if (req.mask_blur > 0) overlay = mask_feather(overlay, static_cast<double>(req.mask_blur));
         overlay = overlay.clamp(0.0f, 1.0f);

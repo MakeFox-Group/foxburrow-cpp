@@ -282,7 +282,6 @@ int main(int argc, char** argv) {
     // The reaper is the sole task producer. Declare its children first so
     // every early-return path joins the producer before draining children.
     std::array<std::atomic<bool>, fb::kMaxDevices> external_cleanup_running{};
-    std::atomic<bool> host_cleanup_running{false};
     std::atomic<bool> graph_cleanup_running{false};
     foxburrow::OwnedTasks external_cleanup_tasks;
     foxburrow::OwnedTasks quiesce_tasks;
@@ -294,7 +293,7 @@ int main(int argc, char** argv) {
     } event_reaper_guard;
     event_reaper_guard.t = std::thread([&quiesce_tasks, &allocator_retirement_ready,
                                       &external_cleanup_running, &external_cleanup_tasks,
-                                      &host_cleanup_running, &graph_cleanup_running] {
+                                      &graph_cleanup_running] {
         unsigned tick = 0;
         std::array<bool, fb::kMaxDevices> quiesce_started{};
         while (!g_reaper_stop.load(std::memory_order_relaxed)) {
@@ -310,19 +309,9 @@ int main(int argc, char** argv) {
                     graph_cleanup_running.store(false, std::memory_order_release);
                 }
             }
-            if (foxburrow::HostWeightSlab::has_deferred_releases() &&
-                !fb::VmmSpace::capture_gate_up() &&
-                !host_cleanup_running.exchange(true, std::memory_order_acq_rel)) {
-                try {
-                    external_cleanup_tasks.start([&host_cleanup_running] {
-                        foxburrow::HostWeightSlab::settle_deferred_releases();
-                        host_cleanup_running.store(false, std::memory_order_release);
-                    });
-                } catch (...) {
-                    host_cleanup_running.store(false, std::memory_order_release);
-                }
-            }
-            const bool ab_tick = (++tick % 240) == 0;   // ~60 s
+            ++tick;
+            if (tick % 20 == 0) foxburrow::report_native_module_inventory();
+            const bool ab_tick = (tick % 240) == 0;   // ~60 s
             // ONCE PER TICK, not once per device: stats() builds a vector
             // covering every ring, so calling it inside the device loop threw
             // away N-1 of every N it constructed.
@@ -517,38 +506,15 @@ int main(int argc, char** argv) {
                         prev_bytes[d] = ss.bytes;
                         prev_oom[d]   = ss.oom;
 
-                        // H2D ROUTE CENSUS, one line per device per minute.
-                        //
-                        // Every engine's host->device traffic passes through
-                        // PinnedStagingRing::copy_h2d, streaming block
-                        // prefetch included, so this is the only place that
-                        // sees ALL of it -- including components that emit no
-                        // load line of their own. `pageable` is the number
-                        // that matters: it is bytes that did NOT come out of
-                        // a page-locked host master, and each one costs a
-                        // full extra host pass plus roughly two thirds of the
-                        // link. In steady state it should be flat at zero.
-                        static std::array<std::uint64_t, fb::kMaxDevices>
-                            prev_dir{}, prev_pag{};
+                        // The transport owns every pinned byte from boot onward.
+                        static std::array<std::uint64_t, fb::kMaxDevices> previous_bytes{};
                         for (const auto& rs : ring_stats) {
                             if (rs.device != static_cast<int>(d)) continue;
-                            const std::uint64_t dd = rs.bytes_direct - prev_dir[d];
-                            const std::uint64_t pp = rs.bytes_pageable - prev_pag[d];
-                            if (dd || pp) {
-                                spdlog::info(
-                                    "[h2d] dev={} pinned=+{}MiB in {} xfer(s) | "
-                                    "PAGEABLE=+{}MiB in {} xfer(s) | lifetime "
-                                    "{}MiB pinned / {}MiB pageable ({:.1f}% pinned)",
-                                    d, dd >> 20, rs.direct_xfers, pp >> 20,
-                                    rs.pageable_xfers,
-                                    rs.bytes_direct >> 20, rs.bytes_pageable >> 20,
-                                    100.0 * static_cast<double>(rs.bytes_direct) /
-                                        std::max<double>(
-                                            1.0, static_cast<double>(rs.bytes_direct +
-                                                                     rs.bytes_pageable)));
-                            }
-                            prev_dir[d] = rs.bytes_direct;
-                            prev_pag[d] = rs.bytes_pageable;
+                            const auto transferred = rs.bytes_staged - previous_bytes[d];
+                            if (transferred)
+                                spdlog::info("[h2d] dev={} staged=+{}MiB lifetime={}MiB transfers={}",
+                                    d, transferred >> 20, rs.bytes_staged >> 20, rs.transfers);
+                            previous_bytes[d] = rs.bytes_staged;
                         }
                     }
                     // D51 wire: quarantined deferred frees (D52) are the one
@@ -1554,21 +1520,8 @@ int main(int argc, char** argv) {
         foxburrow::PinnedStagingRing::instance().configure(cnt, bb);
     }
 
-    // THIS COMMENT WAS FALSE AND COST AN INVESTIGATION. It used to claim the
-    // PinnedStagingRing is "the ONLY page-locked host memory in the process"
-    // and that the pinned MODEL cache "has been removed". The bilateral NUMA
-    // MIRRORS were removed; the pinned model cache was not. safetensors.cpp
-    // cudaHostAlloc's whole data sections and reads straight into them (see
-    // [[safetensors-pinned-at-read]] — peak host is 1x the file, never 2x), and
-    // that is hundreds of GiB of page-locked memory on maltose. Reading this
-    // paragraph in 2026-08-30 sent a NUMA investigation to the wrong file
-    // entirely, looking for a pool that main.cpp said did not exist.
-    //
-    // What DID stay true: the ring is the only pinned memory main.cpp itself
-    // configures, and mirroring the cache across nodes was the wrong trade — a
-    // ~15 GB/s host memcpy into a small pinned buffer hides fully behind the
-    // ~5.7 GB/s PCIe ceiling, so it bought no bandwidth while locking tens of
-    // GB away from the page cache / ZFS ARC that make the next cold load fast.
+    // Model masters remain pageable. Only the fixed transport rings acquire
+    // CUDA host mappings, and all rings are initialized before the boot seal.
 
     // -------- foxburrow event bus must outlive Dispatcher so that its
     // ModelRegistry can attach before scanning. ----------------------
@@ -2270,14 +2223,7 @@ int main(int argc, char** argv) {
             // would otherwise silently skip a real card's ring). 0 = "the only node".
             device_nodes[static_cast<std::size_t>(ci)] = std::max(0, g.cpu_numa_node());
         }
-        // A staging-ring failure must never take the daemon down — copy_h2d already
-        // falls back to pageable copies.
-        try {
-            foxburrow::PinnedStagingRing::instance().preallocate(device_nodes);
-        } catch (const std::exception& e) {
-            spdlog::error("PinnedStagingRing::preallocate failed: {} — H2D falls back "
-                          "to pageable copies", e.what());
-        }
+        foxburrow::PinnedStagingRing::instance().preallocate(device_nodes);
     }
 
     // Warm the pinned aux models NOW — after the carve and the staging rings,
@@ -2439,6 +2385,16 @@ int main(int argc, char** argv) {
         initialize_cudnn(cudnnOpsVersionCheck(), "ops");
         initialize_cudnn(cudnnGraphVersionCheck(), "graph");
         foxburrow::preload_registered_cuda_kernels(dev);
+    }
+    // Native libraries can initialize process-wide state while another card's
+    // functions are resolved. Finish every card's preload before measuring any
+    // context, so no later boot preload can consume an already-sealed budget.
+    for (auto* card : foxburrow::Gpus::instance().all()) {
+        if (card->lane_indices().empty()) continue;
+        const int dev = card->cuda_index();
+        auto* arena = fb::FbCudaAllocator::instance().arena(dev);
+        if (!arena || !arena->carved()) continue;
+        c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev));
         std::size_t free_bytes = 0, total_bytes = 0;
         C10_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         const auto physical = arena->space_stats();
@@ -2450,6 +2406,7 @@ int main(int argc, char** argv) {
                      dev, owned >> 20, (total_bytes - capacity) >> 20,
                      arena->space_stats().budget >> 20);
     }
+    foxburrow::report_native_module_inventory();
     for (auto* card : foxburrow::Gpus::instance().all())
         if (!card->lane_indices().empty()) card->start_nvml_probe();
     foxburrow::set_use_predicted_free_ms(ini.scheduler.use_predicted_free_ms);   // §S.3.1 (default off)
@@ -2603,7 +2560,6 @@ int main(int argc, char** argv) {
             if (arena && !arena->failed_completion()) arena->settle_deferred_releases();
         }
         native_exit_safe = foxburrow::shutdown_video_encoder_pool();
-        foxburrow::HostWeightSlab::settle_deferred_releases(SIZE_MAX);
         foxburrow::CpuMeter::instance().stop();
         foxburrow::DemandTracker::instance().detach();
         foxburrow::set_residency_event_bus(nullptr);

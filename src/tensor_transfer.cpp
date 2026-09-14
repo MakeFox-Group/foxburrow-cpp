@@ -1,3 +1,4 @@
+#include "foxburrow/weights.hpp"
 #include "foxburrow/tensor_transfer.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/shared_module_guard.hpp"
@@ -37,7 +38,9 @@ torch::Tensor copy_stage_tensor(const torch::Tensor& input, torch::Device destin
     torch::Tensor source, result;
     try {
         source = input.contiguous();
-        result = source.to(destination, /*non_blocking=*/source.is_cuda() && destination.is_cuda());
+        result = source.device().is_cpu() && destination.is_cuda()
+            ? transfer_prepared_tensor(source, destination)
+            : source.to(destination, /*non_blocking=*/source.is_cuda() && destination.is_cuda());
         complete_transfer_stream(destination);
         complete_transfer_stream(source_device);
         return result;

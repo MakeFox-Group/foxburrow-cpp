@@ -31,9 +31,14 @@ inline bool h3_host_fp32_weight(std::string_view key, c10::ScalarType dtype) {
          key == "adaln_t_table" || key == "rope.inv_freq");
 }
 
-// One declared allocation per component storage layout. Page locking is a
-// transport property: a refused pin uses one pageable allocation of the same
-// capacity, never partial slabs plus unplanned per-tensor allocations.
+// Copy a prepared CPU tensor through the boot-owned staging ring. Dense inputs
+// preserve strides; sliced/expanded inputs compact directly through the ring,
+// matching native Preserve format without a whole-input host temporary.
+torch::Tensor transfer_prepared_tensor(const torch::Tensor& source, torch::Device device);
+
+// One funded pageable allocation per component storage layout. CUDA pinning is
+// confined to the boot-owned transport buffers; masters never create device
+// page-table storage while another job is executing.
 class HostWeightSlab {
 public:
     static std::shared_ptr<HostWeightSlab> make(std::size_t bytes,
@@ -46,7 +51,6 @@ public:
     std::uint8_t* take(std::size_t n) noexcept;
     [[nodiscard]] std::size_t capacity() const noexcept { return cap_; }
     [[nodiscard]] std::uint8_t* data() const noexcept { return p_; }
-    [[nodiscard]] bool pinned() const noexcept { return pinned_; }
     [[nodiscard]] const void* accounting_owner() const noexcept {
         return lifetime_ ? lifetime_->accounting_owner() : nullptr;
     }
@@ -54,66 +58,14 @@ public:
     [[nodiscard]] std::size_t used() const noexcept {
         return used_.load(std::memory_order_relaxed);
     }
-    // Census covers pinned allocations, including quarantined failed releases.
-    static std::size_t live_slabs() noexcept;
-    static std::size_t live_bytes() noexcept;
-    static std::size_t refusals() noexcept;
-    static std::int64_t alloc_us() noexcept;
-    static std::int64_t free_us() noexcept;
-    static bool has_deferred_releases() noexcept;
-    static void settle_deferred_releases(std::size_t limit = 1) noexcept;
-
 private:
     HostWeightSlab() = default;
-    void dispose() noexcept;
     std::shared_ptr<HostStorageClaim> lifetime_;
     std::uint8_t* p_ = nullptr;
     std::size_t cap_ = 0;
-    bool pinned_ = false;
     std::atomic<std::size_t> used_{0};
-    HostWeightSlab* quarantine_next_ = nullptr;
-    static std::atomic<HostWeightSlab*> deferred_;
 };
 
-// What PyTorch's caching host allocator is holding right now. It is the one
-// pinning path we do not own — every `.pin_memory()` and every non-blocking
-// D2H destination lands there — and it never returns a segment to the OS on
-// its own, so it is also the one that can quietly accumulate. It reports
-// itself cheaply (an internal counter read, no /proc scan, no kernel lock),
-// which is what makes it safe to sample beside a live allocator.
-struct PinnedHostCensus {
-    std::size_t blocks      = 0;   // page-locked blocks it holds (in use + cached)
-    std::size_t bytes       = 0;
-    std::size_t idle_blocks = 0;   // cached and reclaimable RIGHT NOW
-    std::size_t idle_bytes  = 0;
-    // WHAT PAGE-LOCKING ACTUALLY COSTS IN TIME. cudaHostAlloc is not a
-    // bookkeeping call: the driver has to pin and map every page, so the cost
-    // scales with BYTES, and cudaHostFree scales the same way. The allocator
-    // has always tracked this and we were not reading it.
-    std::int64_t alloc_us    = 0;  // cumulative time inside cudaHostAlloc
-    std::int64_t alloc_calls = 0;
-    std::int64_t alloc_max_us= 0;  // worst single call
-    std::int64_t free_us     = 0;  // cumulative time inside cudaHostFree
-    std::int64_t free_calls  = 0;
-};
-[[nodiscard]] PinnedHostCensus pinned_host_census() noexcept;
-
-// RECOVERY, not just a diagnosis.
-//
-// Returns every cached-but-unreferenced page-locked block held by PyTorch's
-// caching host allocator to the OS (its empty_cache: process the pending
-// events, then cudaFreeHost the free lists). Live tensors are untouched, so
-// this is safe to call at any time from any thread.
-//
-// Called from two places, and both matter: the point of PAIN — a master that
-// cannot get its slab retries after this — and the host monitor's periodic
-// guard. Without it the daemon could sit on hundreds of GiB of page-locked
-// cache that no eviction could reach, which is exactly the state that took
-// maltose out of production on 2026-09-05. Rate-limited internally (the free
-// list can be tens of thousands of blocks and each cudaFreeHost is a driver
-// call), except when `force` is set by an allocation that has already failed.
-// Returns bytes handed back. Never throws.
-std::size_t reclaim_pinned_host(const char* why, bool force = false) noexcept;
 
 // Weights — the materialised host-side tensors for ONE component of a
 // checkpoint (UNet, CLIP-L, CLIP-G, VAE, ...) at a specific inference
@@ -178,23 +130,17 @@ public:
     // Pool accounting uses these identities rather than this bag's logical bytes.
     void for_each_host_alloc(const HostAllocationVisitor&) const;
 
-    // Page-locked bytes this master actually holds (0 when it went pageable),
-    // and how many pinned slabs carry them.
-    [[nodiscard]] std::size_t pinned_bytes() const noexcept;
-    [[nodiscard]] std::size_t pinned_slabs() const noexcept;
-
     // CONVERT SELECTED ENTRIES ONCE, AT CAPTURE, instead of on every load.
     //
     // A family whose module wants a tensor at a dtype the checkpoint does not
-    // store it at pays a HOST-side `.to()` per tensor per load -- and the result
-    // is pageable, so it also drops off the DMA fast path. Measured on the H3
+    // store it at pays a HOST-side `.to()` per tensor per load. Measured on the H3
     // DiT: 102 tensors upcast f16->fp32 on every materialise, costing 638-771 ms
     // against 159 ms of actual transfer, i.e. the conversion was four times the
     // copy it was feeding.
     //
     // The master is built once and read many times, so the conversion belongs
-    // here. `pred` picks the keys by name; the result is page-locked like the
-    // rest of the master so the load stays on the direct-DMA path. Call before
+    // here. `pred` picks the keys by name; the result uses the same funded
+    // pageable storage as the rest of the master. Call before
     // finalize(), or after -- bytes_ is recomputed either way.
     void retype_if(const std::function<bool(const std::string&)>& pred,
                    c10::ScalarType to);
@@ -261,8 +207,8 @@ private:
     int                                            home_node_;
     std::size_t                                    bytes_ = 0;
     std::unordered_map<std::string, torch::Tensor> params_;
-    // The master's page-locked buffers (normally exactly one). Every pinned
-    // tensor in params_ is a view into one of them, and each slab outlives
+    // The master's funded pageable buffers. Each tensor in params_ is a view
+    // into one of them, and each slab outlives
     // this object if any of its views does.
     std::vector<std::shared_ptr<HostWeightSlab>>   slabs_;
 };
@@ -321,27 +267,8 @@ inline Weights capture_module_to_host(torch::nn::Module& m,
     // legal, and the callers that quantise deliberately withhold their BuildFn so
     // they never reach here. This is the tripwire for the NEXT family that adds an
     // in-place transform and does not realise it has to.
-    // PAGE-LOCK WHAT WE CAPTURE. `.to(kCPU)` lands in ordinary pageable memory,
-    // so every master captured from a live module -- the text encoders, the
-    // VAEs, anything restored rather than read from a file -- was a pageable
-    // H2D source, and each restore had to be staged through the pinned ring
-    // instead of DMA'd straight to the card.
-    //
-    // Measured once the FILE-captured masters were pinned and the gap showed:
-    // CLIP-G moved 1325 MiB at 4.48 GB/s, CLIP-L at 3.46, the VAE at 1.99,
-    // while H3's pinned DiT reached 13.4 GB/s across the same 15.76 GB/s link.
-    // Same hardware, same ring -- the only difference was where the bytes sat.
-    //
-    // The extra host copy is paid ONCE, at capture. Every later restore is a
-    // direct DMA out of page-locked memory. Falls back to pageable when
-    // page-locking is refused: slower, never a failed capture.
-    //
-    // ONE SLAB FOR THE WHOLE MASTER (2026-09-05). This used to be a per-tensor
-    // `.pin_memory()`, i.e. one driver mapping and one power-of-two-rounded
-    // block per parameter — 54,488 mappings holding 549 GiB on maltose, none of
-    // which an eviction could give back (PyTorch's caching host allocator never
-    // returns a segment). Size first, page-lock once, then copy each tensor in
-    // as a view. See HostWeightSlab.
+    // Fund one pageable slab from the complete final host layout, then capture
+    // tensor views into it. Restores use the boot-owned pinned transport ring.
     const auto host_bytes_of = [](const torch::Tensor& t) -> std::size_t {
         return static_cast<std::size_t>(t.numel())
              * static_cast<std::size_t>(c10::elementSize(t.scalar_type()));

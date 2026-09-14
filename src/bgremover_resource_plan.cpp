@@ -71,8 +71,9 @@ public:
         // LayerNorm may normalize a strided token view before its row kernel.
         const auto contiguous = live.like(input);
         const auto result = live.like(input);
-        auto shape = input.shape; shape.back() = 2;
-        const auto statistics = tensor(std::move(shape), c10::kFloat);
+        auto shape = input.shape; shape.back() = 1;
+        const auto mean = tensor(shape, c10::kFloat);
+        const auto rstd = tensor(shape, c10::kFloat);
         ++plan_.operator_invocations;
         return result;
     }

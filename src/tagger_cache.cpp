@@ -1,3 +1,4 @@
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/dtype.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
@@ -305,7 +306,10 @@ protected:
         const std::string kind = blueprint_->architecture() == "jtp_pilot2" ? "pilot2" : "jtp3";
         fb::WeightTenantScope tenant(component_tenant(label, kind));
         ComponentLoadScope load(StageKind::LOAD_CHECKPOINT, stage_model_or(label));
-        auto tagger = blueprint_->make_structure();
+        auto tagger = [&] {
+            ShapeModuleConstructionScope shape;
+            return blueprint_->make_structure();
+        }();
         tagger->restore(*master(), card.device());
         DeviceCopy copy(tagger, tagger->parameter_bytes());
         ComponentTenancy entry;
@@ -451,8 +455,9 @@ public:
     Value norm(const Value& input) {
         auto result = live.like(input);
         auto stats = input.shape;
-        stats.back() = 2;
-        const auto temporary = live.tensor(std::move(stats), c10::kFloat);
+        stats.back() = 1;
+        const auto mean = live.tensor(stats, c10::kFloat);
+        const auto rstd = live.tensor(stats, c10::kFloat);
         ++plan_.operator_invocations;
         return result;
     }

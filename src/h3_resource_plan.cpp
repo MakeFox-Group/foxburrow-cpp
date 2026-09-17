@@ -17,7 +17,10 @@
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/work_queue.hpp"
 #include <algorithm>
+#include <deque>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace foxburrow {
@@ -125,6 +128,34 @@ std::vector<StageResourcePlan> modes(StageResourcePlan resident, const Stage& st
     }
     return alternatives;
 }
+
+// Resource metadata is a pure function of the key below, but Stage's cache is
+// intentionally scoped to one job attempt. H3's exact Meta trace is expensive
+// enough that rebuilding it for every reroll costs almost a second on the
+// placement path. Retain a small process-wide set of immutable plans; live
+// residency and fit are still evaluated after this metadata is returned.
+std::vector<StageResourcePlan> cached_h3_metadata(
+    const std::string& key,
+    const std::function<std::vector<StageResourcePlan>()>& builder) {
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::vector<StageResourcePlan>> cache;
+    static std::deque<std::string> order;
+    constexpr std::size_t kMaximumEntries = 64;
+    std::lock_guard lock(mutex);
+    if (const auto found = cache.find(key); found != cache.end())
+        return found->second;
+    auto plans = builder();
+    for (const auto& plan : plans)
+        if (!plan.prepared_models.empty())
+            throw std::logic_error("H3 resource metadata cache cannot retain prepared host weights");
+    if (cache.size() >= kMaximumEntries) {
+        cache.erase(order.front());
+        order.pop_front();
+    }
+    order.push_back(key);
+    cache.emplace(key, plans);
+    return plans;
+}
 }
 
 std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& card,
@@ -144,10 +175,21 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     key << stage.op_tag() << ':' << card.cuda_index() << ':' << static_cast<int>(dtype) << ':' << workspace;
     key << ':' << prepared->request_signature << ':' << geometry.width << ':' << geometry.height
         << ':' << geometry.frames << ':' << cpu.text->tokens << ':' << req.steps << ':' << req.sampler;
+    key << ':' << req.scheduler << ':' << req.fbcache_override
+        << ':' << !req.init_image.empty() << ':' << !req.end_image.empty()
+        << ':' << prepared->bundle.h3_auxiliary_identity;
     for (const auto& source : {prepared->bundle.primary, prepared->bundle.text_encoder,
                               prepared->bundle.vae, prepared->bundle.audio_vae})
         if (source) key << ':' << source.content_tag();
-    return stage.cached_resource_plans(key.str(), [&] {
+    for (const auto& [weights, scale] : prepared->loras)
+        key << ":lora:" << weights->content_payload().digest.hex() << '@' << scale;
+    for (const auto& input : inputs) {
+        key << ":input:" << static_cast<int>(input.scalar_type()) << ':';
+        for (const auto size : input.sizes()) key << size << ',';
+        key << ':';
+        for (const auto stride : input.strides()) key << stride << ',';
+    }
+    return cached_h3_metadata(key.str(), [&] {
         torch::NoGradGuard no_grad;
         StageResourcePlan plan;
         plan.representation = stage.op_tag() + ":prepared";

@@ -527,7 +527,6 @@ def main():
         r"\[job-reservation\] action=(acquire|release) job=(\S+) attempt=(\d+) family=(\S+) cuda=(\d+)")
     if cfg.getboolean("assert_reservations", fallback=False):
         active = collections.defaultdict(dict)
-        active_global = {}
         acquisitions = collections.Counter()
         releases = collections.Counter()
         seen = 0
@@ -542,12 +541,10 @@ def main():
                 seen += 1
                 acquisitions[job_id] += 1
                 held = active[cuda]
-                if key in active_global:
-                    prior_cuda, prior_family = active_global[key]
+                if key in held:
                     assertion_failures.append(
-                        f"duplicate reservation acquire for {job_id}@{attempt_id}: "
-                        f"cuda:{prior_cuda}/{prior_family} then cuda:{cuda}/{family}")
-                active_global[key] = (cuda, family)
+                        f"duplicate reservation acquire for {job_id}@{attempt_id} "
+                        f"on cuda:{cuda}: held {held[key]}, acquired {family}")
                 videos = {"h3", "ltx"}
                 images = {"sdxl", "sd15", "zimage", "flux2", "anima"}
                 if family in videos and any(value in videos for value in held.values()):
@@ -562,23 +559,27 @@ def main():
                                       sum(value == "sdxl" for value in held.values()))
             else:
                 releases[job_id] += 1
-                prior = active_global.get(key)
+                prior = active[cuda].get(key)
                 if prior is None:
                     assertion_failures.append(
                         f"reservation release without acquire for {job_id}@{attempt_id} on cuda:{cuda}")
-                elif prior != (cuda, family):
+                elif prior != family:
                     assertion_failures.append(
                         f"reservation release mismatch for {job_id}@{attempt_id}: "
-                        f"held cuda:{prior[0]}/{prior[1]}, released cuda:{cuda}/{family}")
-                else:
-                    active_global.pop(key, None)
-                active[cuda].pop(key, None)
+                        f"held cuda:{cuda}/{prior}, released cuda:{cuda}/{family}")
+                if prior == family:
+                    active[cuda].pop(key, None)
         if not seen:
             assertion_failures.append("reservation assertions requested but no telemetry was emitted")
-        if active_global:
+        leaked_rows = [
+            (job, attempt, family, cuda)
+            for cuda, held in active.items()
+            for (job, attempt), family in held.items()
+        ]
+        if leaked_rows:
             leaked = ", ".join(
                 f"{job}@{attempt}={family}/cuda:{cuda}"
-                for (job, attempt), (cuda, family) in sorted(active_global.items()))
+                for job, attempt, family, cuda in sorted(leaked_rows))
             assertion_failures.append("unreleased job reservations at end of run: " + leaked)
         for job_id in sorted(successful_ids):
             if acquisitions[job_id] == 0:

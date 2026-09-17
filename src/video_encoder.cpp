@@ -1400,6 +1400,13 @@ StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& 
     plan.activation_bytes = frames.scalar_type() == torch::kUInt8 ? 0 : aligned_device_tensor_bytes(sizeof(std::int32_t));
     if (!frames.is_contiguous()) plan.activation_bytes = checked_resource_add(plan.activation_bytes,
         aligned_device_tensor_bytes(frames.nbytes()));
+    // set_audio() transfers a possibly strided CUDA waveform to CPU. ATen may
+    // materialize a contiguous device source before the D2H copy, so reserve
+    // that exact input-sized scratch rather than discovering it in _to_copy.
+    for (std::size_t index = 1; index < inputs.size(); ++index)
+        if (inputs[index].defined() && inputs[index].is_cuda())
+            plan.activation_bytes = checked_resource_add(plan.activation_bytes,
+                aligned_device_tensor_bytes(inputs[index].nbytes()));
     // The pooled session owns its NVENC surfaces persistently, but encoding can
     // create a replacement surface ring for this exact geometry. Declare the
     // driver allocation against the stage instead of discovering it after the

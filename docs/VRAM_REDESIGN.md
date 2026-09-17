@@ -1377,3 +1377,35 @@ diagnostic stack unwinding or per-allocation logging; failed public allocations
 still retain the bounded call-site diagnostic. This removed a production hot
 path that had limited the two-worker diagnostic run to 241 successful jobs at
 its 900-second deadline.
+## 2026-09-17 production-policy restoration
+
+Live production work invalidated the previous release evidence: transient
+stage claims allowed two H3 jobs and SDXL to overlap on the RTX 5090. The
+restoration now keeps a per-attempt physical-card reservation through all DAG
+gaps and terminal CUDA unwind, enforces `video:1` and video/image exclusion at
+placement and atomic claim, and makes dispatcher openings use the same state.
+H3 again hard-unloads its text encoder before the DiT resource commitment;
+121-frame videos have resident-only text and DiT plans. The RTX 5080 H3 ban is
+revalidated at the physical claim boundary.
+
+Loopback real-protocol evidence after the repair:
+
+- `38a9644c55f240f1a4a947d9a9513e7e`: two concurrent H3 plus four massive
+  SDXL requests, 6/6 successful, no tripwires, no overlapping video
+  reservations, no video/image reservation overlap, and every H3 stage stayed
+  on `5090-1`.
+- `f49f0c7e506d4d3f96d4f79fe81b5d03`: resident 121-frame H3 succeeded with no
+  streaming on `5090-1`, but took 46.241 seconds and therefore failed the
+  30-second release ceiling.
+- `4f0d199dbbc649868eaa938bb082ca36`: four simultaneous 1536x2048 SDXL jobs
+  succeeded on `5090-1` with peak reservation concurrency at least three, but
+  took 22.101--25.297 seconds each and failed the 5-second ceiling.
+- `aabdde4c14e74a0fa89cde7e2629e8c0`: the warm LTX case took 29.431 seconds
+  and crossed between the 5090 and 5080. WS/API GPU pinning is being restored
+  so the 5090-specific 18-second target can be measured honestly.
+- `7040bd0f0e67437a8d7e18b479423096`: 241-frame H3 reached final video encode
+  in about 81 seconds, then exposed an underdeclared 2.57 MiB audio-transfer
+  scratch allocation. The encoder plan now charges CUDA audio input scratch.
+
+The daemon remains out of production. Safety overlap is proven for this batch;
+performance and the 10-second encoder-plan rerun remain release blockers.

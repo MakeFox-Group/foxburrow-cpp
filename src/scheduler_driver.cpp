@@ -390,7 +390,14 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 throw std::logic_error("scheduler selected an invalid runner");
             auto& card = Gpus::instance().lane(lane).card();
             std::string reason;
-            stage->prepare_for_claim(Gpus::instance().lane(lane));
+            set_stage_load_context(stage->job_id(), stage->id(), lane, stage->attempt_id());
+            try {
+                stage->prepare_for_claim(Gpus::instance().lane(lane));
+                clear_stage_load_context();
+            } catch (...) {
+                clear_stage_load_context();
+                throw;
+            }
             // Revalidate and commit on the physical card before the runner can
             // observe this item. Every sibling lane sees this same claim.
             if (!card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs,

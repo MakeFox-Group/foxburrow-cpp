@@ -1717,6 +1717,12 @@ void ws_handle_submit(WSSession& session,
     } catch (const std::exception& e) {
         return err("bad_params", e.what());
     }
+    if (auto it = q.find("gpu"); job && it != q.end()) {
+        const int lane = get_or<int>(q, "gpu", -1);
+        if (lane < 0 || lane >= static_cast<int>(foxburrow::Gpus::instance().lane_count()))
+            return err("bad_params", "gpu lane is out of range");
+        job->set_pinned_gpu(lane);
+    }
     if (!job) {
         return err("unknown_kind", "unrecognized submit kind: " + kind_str);
     }
@@ -2117,6 +2123,12 @@ void ws_handle_claim(WSSession& session,
         }
     } catch (const std::exception& e) {
         return err("bad_params", e.what());
+    }
+    if (auto it = q.find("gpu"); job && it != q.end()) {
+        const int lane = get_or<int>(q, "gpu", -1);
+        if (lane < 0 || lane >= static_cast<int>(foxburrow::Gpus::instance().lane_count()))
+            return err("bad_params", "gpu lane is out of range");
+        job->set_pinned_gpu(lane);
     }
     if (!job)
         return err("unknown_kind", "claim: unsupported kind '" + kind_str + "'");

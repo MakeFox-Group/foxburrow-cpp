@@ -7,6 +7,7 @@
 
 #include <ATen/ATen.h>
 #include <ATen/cudnn/Handle.h>
+#include <ATen/native/ConvUtils.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/library.h>
 #include <cudnn.h>

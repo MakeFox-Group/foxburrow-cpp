@@ -534,11 +534,9 @@ public:
     // Total main-lane parallelism for this burrow. A worker's main async
     // thread serializes Generate / Upscale / Bgremove / Caption — only
     // Tag runs on its own lane (separate thread + CUDA stream). So the
-    // honest "how many non-tag jobs can run in parallel" is the count of
-    // workers with at least one main-lane capability, *not* the sum of
-    // per-kind ceilings. The bot uses this single number to gate all
-    // non-tag dispatch into the burrow; tag stays on its own counter.
-    // Excludes warming-up workers.
+    // honest live value is projected from slot_openings(), including durable
+    // reservations, policy caps, drain demand and accepted-unplaced work.
+    // Tag stays on its own counter.
     std::size_t max_concurrent_main_lane() const;
 
     // TOTAL count of healthy, capable main-lane workers — does NOT change
@@ -610,8 +608,8 @@ public:
     // The top queued model labels the bot last reported (for drain prefetch).
     std::vector<std::string> demand_models() const;
 
-    // Count of workers that declare a specific capability and are
-    // ready to take work (excludes warming-up). Lets the
+    // Count of authoritative slot_openings that can accept this capability
+    // now. Lets the
     // bot enforce sub-capability ceilings — e.g. on a 2-GPU burrow
     // where one card lacks sdxl_hires, dispatching 2 hires jobs in
     // parallel still serializes on the one capable card. With this

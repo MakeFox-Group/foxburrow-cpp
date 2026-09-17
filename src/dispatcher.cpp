@@ -2299,36 +2299,18 @@ bool Dispatcher::capability_enabled_anywhere(const std::string& cap) const {
 std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) const {
     if (cap == "tag" || cap == "tags") return max_concurrent("tag");
     if (cap.empty()) return 0;
+
+    // Project the authoritative per-card admission promises. This keeps the
+    // legacy scalar field aligned with slots_v2 when durable reservations,
+    // family/group caps, queued-video drain or accepted-unplaced work removes
+    // an opening. Reimplementing any of those gates here caused the historical
+    // /status-versus-welcome capacity divergence.
     std::size_t n = 0;
-    for (const auto& w : workers_) {
-        if (w->warming_up.load(std::memory_order_relaxed)) continue;
-        // Quarantined workers must not advertise capacity. They keep
-        // their entries in worker_statuses() (so the operator can see
-        // them flagged DOWN) but contribute 0 to every kind/cap count,
-        // forcing the bot's scheduler to route elsewhere on its next
-        // status_update read. See [foxburrow Worker::Health].
-        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
-        // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().lane_count())
-            && (Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online
-                || Gpus::instance().lane(w->index).card().defragging())) continue;   // B3 + defrag: not placeable → not capacity
-        std::shared_lock lk(w->gpu_mu);
-        // Honest-capacity contract: only count workers IMMEDIATELY
-        // available, matching max_concurrent(kind).
-        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().lane_count())) {
-            const auto& g = Gpus::instance().lane(w->index);
-            if (g.busy_status() == Gpu::Busy::Busy) continue;
-            if (g.pending_work() > 0) continue;
-        }
-        if (!w->gpu.capabilities_derived.count(cap)) continue;
-        // Same rule as total_for_capability: holding a family capability to run
-        // one PERIPHERAL stage does not make the card a concurrent slot for that
-        // family. Silver's 4070S has `ltx` only for the VAE ends; counting it
-        // advertised ltx=2 here (while the WS welcome correctly said 1) and the
-        // bot dispatched three video jobs at a box with ONE video pipeline.
-        if (const char* defining = family_defining_stage(cap))
-            if (!gpu_allows_op(w->gpu, defining)) continue;
-        ++n;
+    for (const auto& [device, opening] : slot_openings()) {
+        (void)device;
+        if (std::find(opening.caps.begin(), opening.caps.end(), cap)
+            != opening.caps.end())
+            n += opening.lanes_free;
     }
     return n;
 }
@@ -2659,7 +2641,8 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         // bot assign more work than the card can admit.
         const auto reserved = card.job_reservation_count();
         reserved_jobs += reserved;
-        opening.lanes_free = opening.lanes - std::min(opening.lanes, reserved);
+        const auto occupied = card.occupied_lane_count();
+        opening.lanes_free = opening.lanes - std::min(opening.lanes, occupied);
         opening.headroom_bytes = card.stage_claim_headroom();
         if (!opening.lanes_free) continue;
         for (const auto& capability : capabilities[device]) {
@@ -2719,71 +2702,19 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
 }
 
 std::size_t Dispatcher::max_concurrent_main_lane() const {
-    // Each worker contributes ONE main-lane slot regardless of how many
-    // main-lane caps it advertises; every stage uses its GpuRunner.
-    //
-    // HONEST-CAPACITY CONTRACT: we only count workers that can pick up a
-    // job RIGHT NOW. Warming-up, quarantined, currently-executing, and
-    // workers with anything queued in their GpuRunner inbox all contribute
-    // 0. Advertising a slot the daemon cannot immediately fill caused the
-    // bot's BurrowFreeSlots to oversend: jobs landed in WorkQueue behind
-    // already-running stages and the bot saw them as in-flight even though
-    // no GPU was actually starting them. Now `BurrowFreeSlots = n_idle -
-    // bot_in_flight` so the bot only dispatches when a worker is truly
-    // ready to execute the job's next stage on the cycle.
-    //
-    // VIDEO PREEMPTION, step 1: a video stage is clearing a card. Advertise
-    // NOTHING until it is done.
-    //
-    // Only one card in the fleet runs H3 and only two run LTX, so a video job
-    // that dies here is not re-routed, it is lost. While we are tearing peers
-    // off a card to let one finish, accepting new work would refill the card we
-    // are emptying -- the honest free-slot count during that window is zero.
-    //
-    // Burrow-wide rather than per-device because BurrowFreeSlots is one scalar
-    // and the bot cannot aim a dispatch at a particular card. Bounded by the
-    // preemption's own grace deadline, never open-ended.
+    // Emergency card recovery fences all new main-lane traffic until the
+    // existing bounded preemption finishes.
     if (VideoPreemption::instance().any_armed()) return 0;
 
+    // Main-lane live capacity is the sum of authoritative openings that can
+    // honour at least one main-lane capability. slot_openings already applies
+    // runner health, durable reservations, concurrent sibling claims,
+    // family/group caps, drain demand and accepted-unplaced backpressure.
     std::size_t n = 0;
-    for (const auto& w : workers_) {
-        if (w->warming_up.load(std::memory_order_relaxed)) continue;
-        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
-        // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().lane_count())
-            && (Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online
-                || Gpus::instance().lane(w->index).card().defragging())) continue;   // B3 + defrag: not placeable → not capacity
-        std::shared_lock lk(w->gpu_mu);
-        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().lane_count())) {
-            const auto& g = Gpus::instance().lane(w->index);
-            if (g.busy_status() == Gpu::Busy::Busy) continue;
-            if (g.pending_work() > 0) continue;
-            // A non-IMAGE card's idle worker is not main-lane capacity (SM-5):
-            // DRAINING advertises nothing, and an idle VIDEO card between two
-            // video jobs advertises only video caps — counting either made
-            // BurrowFreeSlots overstate for the (mostly image) main lane.
-        }
-        const auto& caps = w->gpu.capabilities_derived;
-        if (has_main_lane_capability(caps)) {
-            ++n;
-        }
-    }
-    // DRAIN-BEFORE-PULL backpressure: an idle GPU is not actually free for NEW bot work if the burrow
-    // already has post-prep stages waiting to run on a GPU RIGHT NOW. A stage enters the ReadyPool ONLY
-    // after its CPU prep (sdxl_load / sdxl_bake) has COMPLETED — preps still in flight live in the prep
-    // lane, never the pool — so ready_pool().size() is exactly the "I need a GPU now" set (prep done,
-    // head/denoise waiting for a card). It deliberately does NOT reserve a slot for a job that merely
-    // started a multi-second checkpoint load. Subtract that imminent demand so we don't advertise an idle
-    // card the bot would fill with a fresh job, racing ahead of a stage about to be shoved onto it. Soft +
-    // self-draining: holds NO resource (no pin, no VRAM — the opposite of the pinned-models trap),
-    // recomputed every status tick; as cards free, the pooled stages claim them (claim-drain), the count
-    // falls, slots re-open. Under light load (waiting < idle) it is a no-op; it only bites under
-    // saturation — exactly when the fleet must finish what it has before taking on more.
-    if (auto* drv = foxburrow::scheduler_driver_instance()) {
-        // Imminent demand: stages with prep done, waiting for a card.
-        const std::size_t waiting = drv->ready_pool().size();
-        const std::size_t demand = waiting;
-        n = (demand >= n) ? 0 : (n - demand);
+    for (const auto& [device, opening] : slot_openings()) {
+        (void)device;
+        const std::set<std::string> caps(opening.caps.begin(), opening.caps.end());
+        if (has_main_lane_capability(caps)) n += opening.lanes_free;
     }
     return n;
 }

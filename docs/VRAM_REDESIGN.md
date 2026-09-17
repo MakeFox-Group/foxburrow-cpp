@@ -1449,3 +1449,16 @@ Cross-card reservation migration retains the source card's policy row until
 its final local stage claim completes. A destination reservation may coexist
 during that handoff, so parallel branches cannot remove source-card video/image
 exclusion or family-cap accounting while source CUDA work is still active.
+
+Legacy live `max_concurrent` fields now project the same per-card openings used
+by `slots_v2`. Durable reservations, family and video caps, queued-video drain,
+and accepted-unplaced backpressure therefore produce one administrative answer
+across the status and WebSocket surfaces.
+
+Administrative placement now carries two additional production invariants.
+Advertised lane occupancy counts one lane for every durable job reservation
+and every additional concurrent stage claim from that same attempt, so parallel
+branches cannot be offered twice. A stage requeued after an unrecoverable OOM
+first excludes every lane on the failed physical card; if policy leaves no
+other capable card, the scheduler drops that advisory exclusion once and
+retries rather than stranding single-card families.

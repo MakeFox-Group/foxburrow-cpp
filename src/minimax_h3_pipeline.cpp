@@ -265,6 +265,19 @@ torch::Tensor h3_randn(at::IntArrayRef shape, std::int64_t seed, torch::Device d
 
 }  // namespace
 
+std::optional<std::pair<std::size_t, std::size_t>> h3_text_embedding_cached_bytes(
+    const GenerateParams& req, const ModelSource& source) {
+    if (runtime_tuning().h3_text_cache_entries <= 0) return std::nullopt;
+    const auto key = h3_text_embedding_key(req, source);
+    std::lock_guard lock(g_h3_text_embeddings_mutex);
+    for (const auto& entry : g_h3_text_embeddings) {
+        if (entry.key != key) continue;
+        return std::pair{entry.states.defined() ? entry.states.nbytes() : 0,
+                         entry.tags.defined() ? entry.tags.nbytes() : 0};
+    }
+    return std::nullopt;
+}
+
 // ---------------------------------------------------------------------------
 void set_h3_dir(const std::filesystem::path& p) { if (!p.empty()) g_h3_dir = p; }
 std::filesystem::path h3_dir() { return g_h3_dir; }

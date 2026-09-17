@@ -56,7 +56,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
+#include <utility>
 #include <vector>
 
 namespace foxburrow {
@@ -81,6 +83,8 @@ struct PreparedH3Inputs {
 };
 std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     const GenerateParams& req, const Pipeline::Bundle& bundle);
+std::optional<std::pair<std::size_t, std::size_t>> h3_text_embedding_cached_bytes(
+    const GenerateParams& req, const ModelSource& source);
 
 c10::ScalarType h3_prepared_tensor_dtype(std::string_view key, c10::ScalarType stored,
     ModelSubkind component, c10::ScalarType inference);

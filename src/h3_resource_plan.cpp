@@ -154,6 +154,15 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
         if (stage.op_tag() == "h3_text_encode") {
             const auto& source = prepared->bundle.text_encoder;
+            if (const auto cached = h3_text_embedding_cached_bytes(req, source)) {
+                plan.representation = "h3-text-embedding-cache";
+                plan.output_bytes = checked_resource_add(
+                    aligned_device_tensor_bytes(cached->first),
+                    aligned_device_tensor_bytes(cached->second));
+                plan.initial_h2d_bytes = checked_resource_add(cached->first, cached->second);
+                plan.complete = true;
+                return std::vector<StageResourcePlan>{std::move(plan)};
+            }
             auto host = h3_prepared_host_weights(source, ModelSubkind::H3Text, dtype);
             const WeightSource weights(host);
             MinimaxH3TextEncoder model{nullptr};

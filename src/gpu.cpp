@@ -1136,8 +1136,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 // this exact commitment now; sleeping until the driver's
                 // five-second maintenance tick adds pure latency and leaves an
                 // accepted stage idle after its required space was arranged.
-                const auto settled = arena()->settle_wait_all();
-                if (settled == 0 || !arena()->claim_execution(execution, budget, shared))
+                (void)arena()->settle_wait_all();
+                if (!arena()->claim_execution(execution, budget, shared))
                     continue;
             }
             stage.commit_resource_plan(cuda_index(), std::move(plan));

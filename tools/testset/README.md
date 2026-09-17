@@ -16,7 +16,7 @@ or environment settings are used.
 
 The canonical `fb_testset_v1.jsonl` contains 278 fixed jobs: 220 SDXL, 24 Anima,
 12 LTX, 6 H3, 10 upscale and 6 background removal. Preserve this set. The default
-run uses two image workers and two video workers concurrently; each pool
+run uses four image workers and two video workers concurrently; each pool
 consumes its jobs in fixture order after one representative of each model in
 the INI's `first_models` list. This exposes the restored families early while
 preserving every fixture and its original result index. The manifest records

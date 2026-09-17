@@ -136,13 +136,46 @@ std::mutex& job_delivery_mutex(const std::string& id) {
 // watermark on reconnect.
 std::mutex                                       g_claim_fence_mu;
 std::unordered_map<std::string, foxburrow::Epoch> g_claim_fence;
+struct RetiredClaimFence {
+    foxburrow::Epoch epoch{};
+    std::uint64_t retirement = 0;
+};
+std::unordered_map<std::string, RetiredClaimFence> g_retired_claim_fence;
+std::deque<std::pair<std::string, std::uint64_t>> g_retired_claim_order;
+std::uint64_t g_claim_retirement = 0;
+constexpr std::size_t kRetiredClaimFenceCap = 65536;
 
-// #19: drop a terminalized job's fence entry so g_claim_fence can't grow unbounded
-// (one entry per distinct bot job_id, forever). A Done/Failed/Cancelled job never
-// re-claims, so forgetting its fence is safe; a stray late re-claim re-seeds it.
-void prune_claim_fence(const std::string& job_id) {
+// Terminal claims remain fenced after their queue/result retention expires.
+// Otherwise a delayed same-epoch replay is accepted as a new job as soon as
+// the terminal callback erases the active fence. The retired set is a bounded
+// in-process replay window; daemon restart still delegates reconciliation to
+// the bot, as before.
+void retire_claim_fence(const std::string& job_id) {
     std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-    g_claim_fence.erase(job_id);
+    const auto active = g_claim_fence.find(job_id);
+    if (active == g_claim_fence.end()) return;
+    const auto serial = ++g_claim_retirement;
+    g_retired_claim_fence[job_id] = RetiredClaimFence{active->second, serial};
+    g_retired_claim_order.emplace_back(job_id, serial);
+    g_claim_fence.erase(active);
+    while (g_retired_claim_fence.size() > kRetiredClaimFenceCap
+           && !g_retired_claim_order.empty()) {
+        auto [old_id, old_serial] = std::move(g_retired_claim_order.front());
+        g_retired_claim_order.pop_front();
+        const auto old = g_retired_claim_fence.find(old_id);
+        if (old != g_retired_claim_fence.end()
+            && old->second.retirement == old_serial)
+            g_retired_claim_fence.erase(old);
+    }
+}
+
+std::optional<foxburrow::Epoch> highest_claim_epoch_locked(const std::string& job_id) {
+    if (const auto active = g_claim_fence.find(job_id); active != g_claim_fence.end())
+        return active->second;
+    if (const auto retired = g_retired_claim_fence.find(job_id);
+        retired != g_retired_claim_fence.end())
+        return retired->second.epoch;
+    return std::nullopt;
 }
 
 // ── Terminal outbox: AT-LEAST-ONCE terminal delivery ─────────────────────────
@@ -177,7 +210,7 @@ struct TerminalRecord {
     std::string error;         // failed only
     std::string error_class;   // failed only
     // The ACCEPTED CLAIM epoch of the attempt this terminal describes,
-    // captured from g_claim_fence BEFORE prune erases it (audit of 4a51740,
+    // captured from g_claim_fence before it moves to retired storage,
     // CRITICAL). The bot compares it against the epoch of the attempt it is
     // currently processing: a re-dispatch — even back to this same burrow —
     // carries a strictly greater epoch, so a stale buffered terminal can
@@ -190,7 +223,7 @@ std::map<std::string, TerminalRecord> g_term_outbox;
 constexpr std::size_t kTermOutboxCap = 2048;   // runaway backstop, never near it
 
 // The accepted-claim epoch for a job, read from the fence. MUST be called
-// BEFORE prune_claim_fence for the same id — the terminal handlers capture it
+// before retire_claim_fence for the same id — the terminal handlers capture it
 // first for exactly that reason. {0,0} when no fence entry exists.
 foxburrow::Epoch fence_epoch(const std::string& job_id) {
     std::lock_guard<std::mutex> lk(g_claim_fence_mu);
@@ -1786,15 +1819,18 @@ void ws_handle_submit(WSSession& session,
         return err("wont_fit", e.what());
     }
     std::lock_guard delivery_lock(job_delivery_mutex(id));
+    try {
+        foxburrow::WorkQueue::instance().submit(job);
+    } catch (const std::exception& e) {
+        return err("wont_fit", std::string("queue admission failed: ") + e.what());
+    }
+    // The per-id delivery lock prevents the asynchronous submitted/terminal
+    // callbacks from overtaking this ownership install.
     outbox_clear(id);
-    // Register THIS session as the submitter so result_ready routes
-    // back point-to-point.
     WSManager::get().register_submitter(
         id,
         std::const_pointer_cast<WSSession>(session.shared_from_this()),
         req_id);
-
-    foxburrow::WorkQueue::instance().submit(job);
     admission.unlock();
 
     nlohmann::json ok;
@@ -1890,8 +1926,8 @@ void ws_handle_claim(WSSession& session,
     // runs twice.
     if (!bot_job_id.empty()) {
         std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-        auto it = g_claim_fence.find(job_id);
-        if (it != g_claim_fence.end() && !(attempt_epoch > it->second)) {
+        const auto fenced = highest_claim_epoch_locked(job_id);
+        if (fenced && !(attempt_epoch > *fenced)) {
             // Logged like every other claim refusal (this one bypasses err()
             // because it runs under g_claim_fence_mu and carries job_id).
             static std::atomic<std::uint64_t> ns{0};
@@ -2193,6 +2229,17 @@ void ws_handle_claim(WSSession& session,
         }
     }
 
+    // Capacity inspection and the eventual queue insertion are one admission
+    // transaction. Without this lease, concurrent WS handlers can all observe
+    // inflight==cap-1, all pass, then enqueue serially above the advertised hard
+    // cap. Queue shutdown is fenced by the same lease.
+    std::unique_lock<std::mutex> admission;
+    try {
+        admission = foxburrow::WorkQueue::instance().acquire_admission();
+    } catch (const foxburrow::QueueUnavailable& e) {
+        return err("wont_fit", e.what());
+    }
+
     // BURROW CAPACITY BACKSTOP (hard per-burrow cap). The bot's main_lane slot gate is the primary
     // limiter, but its distributed claim-ahead accounting can transiently skew — the bot clears a job
     // from its in-flight set at result-RECEIVE, while the daemon still owns that job until it EMITS the
@@ -2288,12 +2335,6 @@ void ws_handle_claim(WSSession& session,
     // §U.7 bot-owned SLA ceiling; 0/absent keeps this daemon's per-tier INI budget.
     job->set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
     const std::string id = job->id();
-    std::unique_lock<std::mutex> admission;
-    try {
-        admission = foxburrow::WorkQueue::instance().acquire_admission();
-    } catch (const foxburrow::QueueUnavailable& e) {
-        return err("wont_fit", e.what());
-    }
 
     std::lock_guard delivery_lock(job_delivery_mutex(id));
     // §7.2.2 ACCEPT phase ONLY. claim_ok answers the cheap provisional ACCEPT
@@ -2301,19 +2342,19 @@ void ws_handle_claim(WSSession& session,
     // denoise is committed LATER by a separate per-stage CLAIM CAS, fired when the
     // denoise stage becomes ready (scheduler_driver) — so a job whose provisional
     // pin loses a race never wastes the denoise.
-    // Commit the burrow-local claim fence HERE — past every rejection path — so only
-    // a genuinely accepted claim advances it (a later terminal prunes it via
-    // prune_claim_fence). Read/compared at the epoch-fence check above.
+    // Re-check the burrow-local claim fence here, past every rejection path.
+    // The fence advances only after WorkQueue::submit succeeds below, so an
+    // allocation/queue exception cannot poison this epoch without owning work.
     if (!bot_job_id.empty()) {
         std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-        auto& fenced = g_claim_fence[job_id];
+        const auto fenced = highest_claim_epoch_locked(job_id);
         // MONOTONE + RE-CHECKED. The check at the top of this function and this commit
         // are separate lock acquisitions, so two concurrent claims for the same job can
         // both pass the check; and a blind assign could also move the fence BACKWARDS
         // (a slower, lower-epoch claim committing after a higher one). Both would let a
         // superseded denoise through. Re-verify under this hold and only ever advance:
         // whoever commits second and is not strictly greater loses and is refused.
-        if (fenced != foxburrow::Epoch{} && !(attempt_epoch > fenced)) {
+        if (fenced && !(attempt_epoch > *fenced)) {
             // The RARE exit — two concurrent claims for one job, and this one
             // committed second. Logged like the pre-check exit; the distinct
             // code makes the race countable apart from stale retransmits.
@@ -2332,7 +2373,6 @@ void ws_handle_claim(WSSession& session,
             session.push_json(e);
             return;
         }
-        fenced = attempt_epoch;
     }
 
     {
@@ -2356,12 +2396,24 @@ void ws_handle_claim(WSSession& session,
     }
 
 
+    try {
+        // Event delivery for this id is blocked by delivery_lock until the
+        // submitter and fence below are installed, so even a very short job
+        // cannot outrun its ownership metadata.
+        foxburrow::WorkQueue::instance().submit(job);
+    } catch (const std::exception& e) {
+        return err("wont_fit", std::string("queue admission failed: ") + e.what(), 1000);
+    }
+    outbox_clear(id);
     WSManager::get().register_submitter(
         id,
         std::const_pointer_cast<WSSession>(session.shared_from_this()),
         req_id, attempt_epoch);
-    outbox_clear(id);
-    foxburrow::WorkQueue::instance().submit(job);
+    if (!bot_job_id.empty()) {
+        std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+        g_claim_fence[job_id] = attempt_epoch;
+        g_retired_claim_fence.erase(job_id);
+    }
     admission.unlock();
     // The job is taken HERE. A readiness hint registered for it on this burrow
     // (the bot's, or the one a refused claim registered) has done its work —
@@ -4748,7 +4800,12 @@ void handle_one_request(
                         // without waiting for the first status_update tick.
                         // Same shape as status_update's slots.
                         welcome["slots"] = build_slots_json(dispatcher);
-                        welcome["slots_v2"] = build_slots_v2_json(dispatcher);
+                        // Evaluate the live opening planner once for this frame. It is
+                        // stateful (drain policy and reservation accounting), so two
+                        // evaluations in one welcome can disagree when a claim lands
+                        // between them and needlessly doubles reconnect-time planning.
+                        const auto welcome_openings = admission_openings(dispatcher);
+                        welcome["slots_v2"] = build_slots_v2_json(welcome_openings);
                         welcome["scheduler_healthy"] = foxburrow::WorkQueue::instance().accepting();
                         welcome["tag_slots"] = dispatcher.total_for_kind("tag");
                         // Per-GPU snapshot (incl. `idle` + resident model set)
@@ -4766,13 +4823,22 @@ void handle_one_request(
                         {
                             nlohmann::json inflight = nlohmann::json::array();
                             auto& wq = foxburrow::WorkQueue::instance();
-                            for (auto st : {foxburrow::JobState::Assigned,
+                            // Queued is already daemon-owned: admission succeeded and
+                            // the job may simply be waiting for decomposition or its
+                            // first placement. Omitting it made a reconnect briefly
+                            // classify accepted work as orphaned and mint a duplicate
+                            // claim before the first status heartbeat corrected the
+                            // ownership view.
+                            for (auto st : {foxburrow::JobState::Queued,
+                                            foxburrow::JobState::Assigned,
                                             foxburrow::JobState::Running}) {
                                 for (const auto& j : wq.list_jobs(st)) {
                                     nlohmann::json e;
                                     e["job_id"]   = j->id();
                                     e["phase"]    = (st == foxburrow::JobState::Running)
-                                                        ? "running" : "assigned";
+                                                        ? "running"
+                                                    : (st == foxburrow::JobState::Assigned)
+                                                        ? "assigned" : "queued";
                                     e["progress"] = j->progress_pct();
                                     inflight.push_back(std::move(e));
                                 }
@@ -4875,6 +4941,13 @@ void handle_one_request(
                     // so a status_update / inventory_delta can never overtake the base
                     // snapshot on a freshly-connected session.
                     WSManager::get().add(session);
+                    // A new connection must receive the canonical ownership and
+                    // terminal-outbox view immediately. Welcome carries the compact
+                    // restart baseline, while status_update carries active_jobs and
+                    // every unacknowledged terminal token. Waking after registration
+                    // preserves welcome/inventory ordering and closes the old <=5 s
+                    // reconnect window without a second bespoke snapshot format.
+                    StatusBroadcaster::get().notify_dirty();
 
                     // Async lifecycle: every Beast stream op (read/write -- and Beast internal
                     // auto-pong, emitted while servicing async_read) runs on the session io_strand,
@@ -6960,8 +7033,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // Terminal → release the job's admitted lane slot(s). No-op for jobs
         // that never admitted (e.g. WS tag, which releases inline).
         lane_release_job(ev.job_id);
-        const auto term_epoch = fence_epoch(ev.job_id);   // BEFORE the prune
-        prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
+        const auto term_epoch = fence_epoch(ev.job_id);   // before active -> retired
+        retire_claim_fence(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
@@ -7000,8 +7073,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         if (!j || j->attempt_id() != ev.attempt_id) return;
         // Terminal → release the job's admitted lane slot(s).
         lane_release_job(ev.job_id);
-        const auto term_epoch = fence_epoch(ev.job_id);   // BEFORE the prune
-        prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
+        const auto term_epoch = fence_epoch(ev.job_id);   // before active -> retired
+        retire_claim_fence(ev.job_id);
         // This frame is built by hand rather than through frame_for, so it never
         // reached frame_for's terminal branch — every failed job leaked one
         // progress-floor entry for the life of the process.
@@ -7037,8 +7110,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         if (!j || j->attempt_id() != ev.attempt_id) return;
         // Terminal → release the job's admitted lane slot(s).
         lane_release_job(ev.job_id);
-        const auto term_epoch = fence_epoch(ev.job_id);   // BEFORE the prune
-        prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
+        const auto term_epoch = fence_epoch(ev.job_id);   // before active -> retired
+        retire_claim_fence(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},

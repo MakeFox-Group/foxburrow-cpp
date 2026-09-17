@@ -2402,11 +2402,24 @@ int main(int argc, char** argv) {
         C10_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         const auto physical = arena->space_stats();
         const auto owned = foxburrow::checked_resource_add(physical.physical, physical.external);
-        const auto capacity = std::min(total_bytes, free_bytes + owned);
+        // Preserve the configured driver fence in addition to the native
+        // footprint already present at this exact boot measurement. The carve
+        // applied this fence against total memory, but a larger measured CUDA
+        // context made the later `free + owned` seal the tighter ceiling and
+        // accidentally refunded the entire fence. That let VMM consume the
+        // last physical MiB, after which lazy cuBLAS/cuDNN plans and driver
+        // function materialization failed despite successful stage admission.
+        const auto driver_fence = std::max<std::size_t>(
+            static_cast<std::size_t>(std::max(0, ini.defaults.fb_arena_reserve_mib)) << 20,
+            fb::kDriverFenceFloor);
+        const auto measured = free_bytes + owned;
+        const auto capacity = measured > driver_fence
+            ? std::min(total_bytes, measured - driver_fence)
+            : std::size_t{0};
         arena->seal_boot_budget(capacity);
         card->raise_ctx_overhead(total_bytes - capacity);
-        spdlog::info("[boot-memory] cuda:{} owned={} MiB external={} MiB budget={} MiB",
-                     dev, owned >> 20, (total_bytes - capacity) >> 20,
+        spdlog::info("[boot-memory] cuda:{} owned={} MiB total-excluded={} MiB driver-fence={} MiB budget={} MiB",
+                     dev, owned >> 20, (total_bytes - capacity) >> 20, driver_fence >> 20,
                      arena->space_stats().budget >> 20);
     }
     foxburrow::report_native_module_inventory();

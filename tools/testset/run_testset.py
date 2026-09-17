@@ -618,6 +618,27 @@ def main():
         if peak < minimum_stage:
             assertion_failures.append(
                 f"peak simultaneous SDXL stage execution {peak} is below {minimum_stage}")
+    max_sdxl_spi = cfg.getfloat("max_sdxl_seconds_per_image", fallback=0.0)
+    if max_sdxl_spi > 0:
+        batch = []
+        for job, result in zip(jobs, results):
+            if (job.get("model") != "novaFurryXL_V160" or job.get("_warmup")
+                    or result.get("status") != "ok"):
+                continue
+            stamps = [event.get("recv_monotonic_ns") for event in result.get("events", [])
+                      if isinstance(event.get("recv_monotonic_ns"), int)]
+            if stamps:
+                batch.append((min(stamps), max(stamps)))
+        if not batch:
+            assertion_failures.append(
+                "SDXL aggregate performance requested but no successful timed jobs were observed")
+        else:
+            elapsed_s = (max(end for _, end in batch) - min(start for start, _ in batch)) / 1e9
+            seconds_per_image = elapsed_s / len(batch)
+            if seconds_per_image > max_sdxl_spi:
+                assertion_failures.append(
+                    f"SDXL aggregate {seconds_per_image:.3f}s/image exceeds {max_sdxl_spi}s/image "
+                    f"({len(batch)} images in {elapsed_s:.3f}s)")
     counts = collections.Counter(r["status"] if r else "missing" for r in results)
     success = (counts["ok"] == len(jobs) and valid_log and not tripwires
                and not assertion_failures)

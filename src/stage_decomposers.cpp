@@ -31,9 +31,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace foxburrow {
 
@@ -813,9 +816,56 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
         std::to_string(workspace) + ":" + std::to_string(at::globalContext().deterministicCuDNN()) + ":" +
         std::to_string(at::globalContext().allowTF32CuDNN());
     return stage.cached_resource_plans(key, [&] {
-        return sdxl_vae_resource_plans(*prepared, card, stage.keep_set(card), width, height,
-            encode, req.vae_tile_overlap, max_batch, req.vae_tile_size, req, source_prepared_pixels,
-            encode ? torch::Tensor{} : inputs.front());
+        // Metadata replay constructs the complete VAE and exercises every
+        // candidate tile through Meta. Four identical large-image jobs used to
+        // repeat that CPU-heavy work serially on the scheduler thread, leaving
+        // an already-idle card unused for several seconds. The allocation and
+        // native-operator plan is immutable for this exact device, VAE contents,
+        // geometry, input layout and library configuration. Content ownership
+        // is deliberately absent from the shared template and attached below
+        // for this exact attempt.
+        static std::mutex template_mu;
+        static std::unordered_map<std::string, std::vector<StageResourcePlan>> templates;
+        static std::deque<std::string> template_order;
+        constexpr std::size_t kMaxTemplates = 128;
+        const bool plain_decode = !encode && req.init_mask.empty();
+        const auto template_key = card.uuid() + input_key + ":vae=" + prepared->vae_commitment
+            + ":dtype=" + std::to_string(static_cast<int>(prepared->vae_dtype))
+            + ":infer=" + std::to_string(static_cast<int>(prepared->inference_dtype))
+            + ":w=" + std::to_string(width) + ":h=" + std::to_string(height)
+            + ":batch=" + std::to_string(max_batch) + ":tile=" + std::to_string(req.vae_tile_size)
+            + ":overlap=" + std::to_string(req.vae_tile_overlap)
+            + ":workspace=" + std::to_string(workspace)
+            + ":det=" + std::to_string(at::globalContext().deterministicCuDNN())
+            + ":tf32=" + std::to_string(at::globalContext().allowTF32CuDNN());
+        std::vector<StageResourcePlan> plans;
+        if (plain_decode) {
+            std::lock_guard lock(template_mu);
+            if (const auto found = templates.find(template_key); found != templates.end()) {
+                plans = found->second;
+            } else {
+                plans = sdxl_vae_resource_plans(*prepared, card, {}, width, height,
+                    false, req.vae_tile_overlap, max_batch, req.vae_tile_size, req,
+                    source_prepared_pixels, inputs.front());
+                for (const auto& plan : plans) {
+                    if (!plan.retained_components.empty() || !plan.prepared_models.empty())
+                        throw std::logic_error("shared VAE plan template captured request ownership");
+                }
+                if (templates.size() == kMaxTemplates) {
+                    templates.erase(template_order.front());
+                    template_order.pop_front();
+                }
+                template_order.push_back(template_key);
+                templates.emplace(template_key, plans);
+            }
+        } else {
+            plans = sdxl_vae_resource_plans(*prepared, card, {}, width, height,
+                encode, req.vae_tile_overlap, max_batch, req.vae_tile_size, req,
+                source_prepared_pixels, encode ? torch::Tensor{} : inputs.front());
+        }
+        const auto components = stage.keep_set(card);
+        for (auto& plan : plans) plan.retained_components = components;
+        return plans;
     });
 }
 

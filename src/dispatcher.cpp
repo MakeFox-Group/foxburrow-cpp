@@ -2768,11 +2768,18 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         }
         if (job_caps.empty()) continue;
 
+        std::optional<int> pinned_device;
+        if (const auto pinned_lane = job->pinned_gpu()) {
+            if (*pinned_lane < 0
+                || *pinned_lane >= static_cast<int>(Gpus::instance().lane_count()))
+                continue;
+            pinned_device = Gpus::instance().lane(*pinned_lane).card().cuda_index();
+        }
         int best = -1;
         std::size_t best_generality = std::numeric_limits<std::size_t>::max();
         for (const auto& [device, opening] : out) {
             if (!opening.lanes_free) continue;
-            if (job->pinned_gpu() && *job->pinned_gpu() != device) continue;
+            if (pinned_device && *pinned_device != device) continue;
             bool cap_match = false;
             for (const auto& cap : job_caps)
                 cap_match = cap_match || std::find(opening.caps.begin(), opening.caps.end(), cap)

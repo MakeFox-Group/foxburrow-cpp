@@ -357,6 +357,8 @@ public:
 
     ModelFamily      family()        const { return family_; }
     const GenerateParams& params()   const { return params_; }
+    int requested_width() const { return requested_width_; }
+    int requested_height() const { return requested_height_; }
 
     ModelRef primary_model() const override;
 
@@ -366,6 +368,8 @@ public:
 private:
     ModelFamily      family_;
     GenerateParams   params_;
+    int requested_width_;
+    int requested_height_;
 };
 
 }  // namespace foxburrow

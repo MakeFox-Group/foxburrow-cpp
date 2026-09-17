@@ -695,6 +695,8 @@ GenerateJob::GenerateJob(JobId id, ModelFamily family, GenerateParams params)
           (params.hires_upscale > 1.0 ? SchedulingClass::GenerateHires
                                       : SchedulingClass::Generate)),
       family_(family), params_(std::move(params)) {
+    requested_width_ = params_.width;
+    requested_height_ = params_.height;
     // Every accepted life owns a fresh identity, including same-ID retries.
     params_.prepared_sdxl = family_ == ModelFamily::SDXL
         ? std::make_shared<PreparedSdxlModel>(attempt_id(), params_.model) : nullptr;

@@ -1134,9 +1134,11 @@ public:
     // ONLY because no input-locality term exists yet.
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     SdxlFinalizeStage(JobId jid, SchedulingClass sc, ModelRef m,
-                      OutputRef img_ref)
+                      OutputRef img_ref, int output_width = 0,
+                      int output_height = 0)
         : Stage(jid, "sdxl_finalize",
-                sc, std::move(m))
+                sc, std::move(m)),
+          output_width_(output_width), output_height_(output_height)
     {
         declare_input(img_ref);
     }
@@ -1153,6 +1155,15 @@ public:
         auto gj = generate_job_for(*this);
         auto img_t = take_or_cached(bus, 0, torch::kCPU);
         (void)g;
+        if (output_width_ > 0 && output_height_ > 0 &&
+            (img_t.size(1) != output_width_ || img_t.size(0) != output_height_)) {
+            if (img_t.size(1) < output_width_ || img_t.size(0) < output_height_)
+                throw std::runtime_error("SDXL working canvas is smaller than requested output");
+            const auto left = (img_t.size(1) - output_width_) / 2;
+            const auto top = (img_t.size(0) - output_height_) / 2;
+            img_t = img_t.narrow(0, top, output_height_)
+                         .narrow(1, left, output_width_).contiguous();
+        }
         auto img = image_from_tensor(img_t);
 
         JobResult r;
@@ -1164,6 +1175,8 @@ public:
         // Release any cached per-job state from the four-stage chain.
         SdxlBaseContextRegistry::instance().release(gj->attempt_id());
     }
+private:
+    int output_width_, output_height_;
 };
 
 }  // namespace
@@ -1258,7 +1271,8 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             OutputRef{dn, kSlotSdxlXFinal}, /*consumers=*/1, w, h));
         push(std::make_shared<SdxlFinalizeStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-            OutputRef{vd, kSlotSdxlImage}));
+            OutputRef{vd, kSlotSdxlImage},
+            g.requested_width(), g.requested_height()));
         return stages;
     }
 

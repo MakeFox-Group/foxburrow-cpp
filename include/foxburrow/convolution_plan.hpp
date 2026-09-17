@@ -33,6 +33,7 @@ class ConvolutionPlan final : public std::enable_shared_from_this<ConvolutionPla
 public:
     std::size_t workspace_bytes() const noexcept;
     const std::vector<std::int64_t>& output_shape() const noexcept;
+    const ConvolutionGeometry& geometry() const noexcept;
     bool matches(int cuda_index, const ConvolutionGeometry& geometry) const;
     at::Tensor execute(const at::Tensor& input, const at::Tensor& weight) const;
     ~ConvolutionPlan();

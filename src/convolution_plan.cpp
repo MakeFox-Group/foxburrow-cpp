@@ -307,6 +307,7 @@ ConvolutionPlan::ConvolutionPlan(std::unique_ptr<Impl> impl) : impl_(std::move(i
 ConvolutionPlan::~ConvolutionPlan() { if (auto* state = impl_.release()) state->arena.defer_release(state); }
 std::size_t ConvolutionPlan::workspace_bytes() const noexcept { return aligned_device_tensor_bytes(impl_->workspace); }
 const std::vector<std::int64_t>& ConvolutionPlan::output_shape() const noexcept { return impl_->output; }
+const ConvolutionGeometry& ConvolutionPlan::geometry() const noexcept { return impl_->geometry; }
 bool ConvolutionPlan::matches(int device, const ConvolutionGeometry& geometry) const {
     return impl_->key == geometry_key(device, canonical(geometry));
 }
@@ -517,7 +518,7 @@ at::Tensor convolution(const at::Tensor& input, const at::Tensor& weight,
         std::ostringstream message;
         message << "convolution geometry omitted from stage plan '" << resources->representation
                 << "' tile=" << resources->tile_width << " batch=" << resources->tile_batch
-                << " device=" << device << " dtype=" << geometry.dtype;
+                << " device=" << static_cast<int>(device) << " dtype=" << geometry.dtype;
         const auto append = [&](const char* name, const auto& values) {
             message << ' ' << name << "=[";
             for (std::size_t index = 0; index < values.size(); ++index) {
@@ -533,6 +534,18 @@ at::Tensor convolution(const at::Tensor& input, const at::Tensor& weight,
         message << " groups=" << groups << " transposed=" << transposed
                 << " deterministic=" << deterministic << " tf32=" << allow_tf32
                 << " declared=" << resources->convolution_plans.size();
+        for (std::size_t index = 0; index < resources->convolution_plans.size(); ++index) {
+            const auto& declared = resources->convolution_plans[index]->geometry();
+            message << " plan" << index << '{';
+            append("input", declared.input_shape);
+            append("input_strides", declared.input_strides);
+            append("weight", declared.weight_shape);
+            append("weight_strides", declared.weight_strides);
+            append("padding", declared.padding); append("stride", declared.stride);
+            append("dilation", declared.dilation);
+            message << " groups=" << declared.groups << " transposed=" << declared.transposed
+                    << " dtype=" << declared.dtype << '}';
+        }
         throw std::logic_error(message.str());
     }
     if (fb::ExecutionScope::current())

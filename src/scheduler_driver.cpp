@@ -498,11 +498,26 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         }
         try {
         const auto inputs = stage->retained_inputs(bus_);
-        std::set<int> excluded;
+        std::set<int> oom_excluded;
+        for (const int cuda : stage->oom_devices()) {
+            if (cuda < 0 || cuda >= static_cast<int>(Gpus::instance().card_count())) continue;
+            for (const int lane : Gpus::instance().card(cuda).lane_indices())
+                oom_excluded.insert(lane);
+        }
+        std::set<int> excluded = oom_excluded;
+        bool may_retry_oom_card = !oom_excluded.empty();
         while (excluded.size() < runners_.size()) {
             auto decision = scheduler_.place(*stage, excluded, false, inputs);
             auto* placement = std::get_if<Placement>(&decision);
             if (!placement) {
+                // Avoid a card that already failed this stage, but never turn
+                // that preference into a permanent ban for a family with only
+                // one capable card.
+                if (may_retry_oom_card) {
+                    for (const int lane : oom_excluded) excluded.erase(lane);
+                    may_retry_oom_card = false;
+                    continue;
+                }
                 const auto& reason = std::get<RejectReason>(decision);
                 if (!reason.transient && excluded.empty()) {
                     ready_pool_.withdraw(stage->id());

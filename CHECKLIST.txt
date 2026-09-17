@@ -94,7 +94,7 @@ items are implemented and proven through the real protocol:
 [ ] Forbid every H3 stage on the RTX 5080.
 [ ] Restore H3 TE execute -> full TE unload -> DiT load ordering.
 [ ] Guarantee fully resident, zero-streaming H3 for videos up to five seconds.
-[ ] Audit and restore lost dispatcher advertisement, placement bans/preferences,
+[x] Audit and restore lost dispatcher advertisement, placement bans/preferences,
     card modes, cancellation/retry ownership, and terminal-release semantics.
 [ ] Prove 5-second H3 <=30s and 10-second H3 approximately 100s with no worse
     result in the acceptance workload.

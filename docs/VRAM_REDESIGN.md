@@ -53,6 +53,27 @@ per-linear amax reductions. The settings were not altered. Administrative
 restoration has source and build evidence, but production readiness remains
 blocked on SDXL performance and the remaining real-protocol gates.
 
+The subsequent administrative history sweep restored four additional control
+plane guarantees in commits `af135d9d`, `cdd855b8`, `ab574d4b` and `13596bb9`.
+REST and WebSocket now use one status and ownership snapshot; bot claims require
+a stable ID and bounded real epoch; direct submissions cannot occupy the bot's
+terminal outbox; and stale cache-map sequences cannot replace current host-cache
+policy. Live GPU-policy reload holds queue admission while proving every
+unfinished accepted GPU stage retains a legal lane under the complete new
+stage, engine, model, pin and card policy. Offline cancellation derives current
+Assigned and Running placement from WorkQueue and validates the exact Job owner
+and current lane atomically, so an old card event cannot cancel migrated work or
+a replacement attempt. The old post-video dwell fields were dead after the
+card-state replacement and are now removed; the durable whole-job reservation,
+queued-video drain and exact physical admission are the active mechanism.
+
+The consolidated daemon rebuild passed after these changes. The focused
+`job_lifetime_check --config tests/job_lifetime.ini` also passed, including
+old-attempt cancellation, Assigned-before-Started offline visibility and
+migration away from an old card. This proves the audited lifecycle cases. It
+does not replace the still-open real API cancellation/recovery, sustained-load,
+ten-second H3 and SDXL performance gates.
+
 September 17 administrative restoration audit: commits `fdacdd89` and
 `3a3bdf6e` removed durable whole-job/card policy while replacing the execution
 mechanism. The current restoration keeps exact per-stage physical commitments

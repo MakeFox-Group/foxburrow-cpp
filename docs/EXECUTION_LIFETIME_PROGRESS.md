@@ -369,6 +369,19 @@ or physical-card family cap changes. This preserves the accept-to-terminal
 ownership promise while still allowing safe preference, gate and `video:1`
 changes without restarting the daemon.
 
+History audit also found that the all-staged conversion retained an atomic
+JobAssigned-to-first-GPU record indefinitely, so a later card failure could
+cancel a job whose active stage had already migrated. Offline handling now
+derives current Assigned and Running placements from WorkQueue, with the lane
+recorded in the inbox assignment transaction. Cancellation verifies the exact
+immutable Job owner and, for offline events, the still-current lane under the
+same queue lock. A delayed event or administrative snapshot therefore cannot
+cancel a replacement attempt or a stage that moved after observation. REST,
+WebSocket and shutdown use the same exact-owner cancellation API. Existing
+lifetime-test source covers old-attempt cancellation, Assigned-before-Started
+visibility and old-card rejection after migration; those cases await the next
+consolidated test run.
+
 The audit also removed the remaining writes for the former timestamp-based
 video dwell. `mark_video_active`, `note_video_streamed` and their two atomics
 had no reader after commit `7bb984b0` retired dwell and the later staged

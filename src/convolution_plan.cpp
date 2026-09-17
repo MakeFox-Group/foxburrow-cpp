@@ -96,10 +96,12 @@ ConvolutionGeometry canonical(ConvolutionGeometry geometry) {
     if (geometry.weight_strides.empty()) geometry.weight_strides = packed_strides(geometry.weight_shape);
     if (geometry.input_strides.size() != rank || geometry.weight_strides.size() != rank)
         throw std::invalid_argument("invalid convolution tensor strides");
-    for (const auto stride : geometry.input_strides)
-        if (stride <= 0) throw std::invalid_argument("convolution requires positive input strides");
-    for (const auto stride : geometry.weight_strides)
-        if (stride <= 0) throw std::invalid_argument("convolution requires positive filter strides");
+    for (std::size_t axis = 0; axis < rank; ++axis) {
+        if (geometry.input_shape[axis] != 1 && geometry.input_strides[axis] <= 0)
+            throw std::invalid_argument("convolution requires positive input strides");
+        if (geometry.weight_shape[axis] != 1 && geometry.weight_strides[axis] <= 0)
+            throw std::invalid_argument("convolution requires positive filter strides");
+    }
     for (std::size_t axis = 0; axis + 2 < rank; ++axis) {
         if (geometry.stride[axis] <= 0 || geometry.dilation[axis] <= 0 ||
             geometry.padding[axis] < 0 || geometry.output_padding[axis] < 0)

@@ -721,6 +721,15 @@ GenerateJob::GenerateJob(JobId id, ModelFamily family, GenerateParams params)
     // makes every downstream consumer agree at once — the decomposer reads the
     // already-scaled params, per-stage expected_vram_cost is computed at the
     // real output resolution, and the submit-time wont_fit check sees the truth.
+    if (family_ == ModelFamily::SDXL) {
+        constexpr int kMaxEdge = 8192;
+        const auto round8 = [](int value) {
+            value = std::clamp(value, 1, kMaxEdge);
+            return std::max(8, ((value + 4) / 8) * 8);
+        };
+        params_.width = round8(params_.width);
+        params_.height = round8(params_.height);
+    }
     if ((family_ == ModelFamily::ZImage || family_ == ModelFamily::Flux2)
         && params_.hires_upscale > 1.001) {
         // Finding C (defense in depth): clamp the upscaled dimension so the

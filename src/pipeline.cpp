@@ -550,30 +550,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             "sdxl_generate_impl: resume mode requires hires_upscale > 1.0 "
             "(nothing to do otherwise)");
     }
-    // The VAE down/upsamples by 8, so the working dimensions must be multiples
-    // of 8 and the decoded image is inherently 8×(latent grid). Rather than
-    // reject a non-/8 request, round it to the nearest multiple of 8 and operate
-    // there — the daemon accepts any input size. A normal SDXL image is already
-    // /8, so this is a no-op for it.
-    {
-        // Finding C (defense in depth): clamp to a sane max edge BEFORE the
-        // `(v+4)/8*8` round so a hostile huge dimension can't overflow the
-        // signed-int add. The HTTP boundary already rejects out-of-range
-        // sizes with a 400; this guards any other caller. 8192 leaves the
-        // round8 result identical for every legitimate size.
-        constexpr int kMaxEdge = 8192;
-        req.width  = std::clamp(req.width,  1, kMaxEdge);
-        req.height = std::clamp(req.height, 1, kMaxEdge);
-        auto round8 = [](int v) { return std::max(8, ((v + 4) / 8) * 8); };
-        const int rw = round8(req.width), rh = round8(req.height);
-        if (rw != req.width || rh != req.height) {
-            spdlog::info("sdxl: rounding requested {}×{} to nearest /8 {}×{}",
-                         req.width, req.height, rw, rh);
-            req.width  = rw;
-            req.height = rh;
-        }
-    }
-
     const auto device = mgr.device();
     const auto dtype  = mgr.inference_dtype();
 

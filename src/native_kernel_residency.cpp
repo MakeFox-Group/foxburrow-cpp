@@ -240,7 +240,11 @@ bool allocation_event(Registry& state, CUpti_CallbackId id,
             static_cast<const cuMemHostUnregister_params*>(call.functionParams)->p); break;
     default: return false;
     }
-    enqueue_allocation(state, call, record);
+    // Successful public allocations are already owned and accounted by their
+    // callers.  Stack-unwinding every success serialized the CUDA hot path and
+    // produced enough diagnostic I/O to miss the workload deadline.  Retain
+    // full call-site evidence only for failures, where it is actionable.
+    if (record.result != CUDA_SUCCESS) enqueue_allocation(state, call, record);
     return true;
 }
 
@@ -280,7 +284,7 @@ void runtime_host_event(Registry& state, CUpti_CallbackId id,
             static_cast<const cudaHostUnregister_v4000_params*>(call.functionParams)->ptr); break;
     default: return;
     }
-    enqueue_allocation(state, call, record);
+    if (record.result != CUDA_SUCCESS) enqueue_allocation(state, call, record);
 }
 
 void report_native_allocations() {
@@ -553,9 +557,8 @@ void install_native_module_inventory() {
         state.allocation_started = std::chrono::steady_clock::now();
         NativeAllocationRecord prime{};
         _Unwind_Backtrace(allocation_frame, &prime);
-        spdlog::info("[native-allocation] installed bounded public allocation diagnostics: {} records, {} bytes; "
-                     "requests only, not physical code/static/local/driver-storage accounting; "
-                     "runtime and driver events can describe the same host allocation",
+        spdlog::info("[native-allocation] installed bounded failed-allocation diagnostics: {} records, {} bytes; "
+                     "successful allocation calls stay off the diagnostic hot path",
                      kAllocationRecords, kAllocationRecords * sizeof(NativeAllocationRecord));
         checked(cuptiSubscribe(&state.subscriber, module_event, &state), "subscription");
         for (const auto id : {CUPTI_DRIVER_TRACE_CBID_cuModuleLoad,

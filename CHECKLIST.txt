@@ -109,7 +109,11 @@ Administrative audit source checkpoint, September 17 (not acceptance proof):
 [x] Restore queued-video drain ownership, video-first decomposition, policy-aware
     card selection, and physical-card retry exclusion.
 [x] Restore truthful multi-lane openings and accepted-but-unplaced backpressure.
+[x] Count concurrent sibling-stage claims in advertised lane occupancy and
+    prefer a different physical card after a stage OOM, with a single-card fallback.
 [x] Restore demand-aware opening suppression without old whole-job byte guesses.
 [x] Preserve current attempt ownership/cancellation fencing instead of reviving
     the deleted accept gate, planner shadow, progress bond, or tail dispatcher.
+[x] Preserve source-card policy reservations through the final local CUDA claim
+    when a parallel job establishes a reservation on another card.
 [ ] Build and prove this complete restoration checkpoint with real API/WS work.

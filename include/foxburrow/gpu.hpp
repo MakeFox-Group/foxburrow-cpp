@@ -216,6 +216,7 @@ public:
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> active_stage_models() const;
     [[nodiscard]] std::size_t active_stage_count() const;
     [[nodiscard]] std::size_t job_reservation_count() const;
+    [[nodiscard]] std::size_t occupied_lane_count() const;
     [[nodiscard]] bool has_job_reservation(const std::string& job,
                                            std::uint64_t attempt) const;
     [[nodiscard]] bool video_stages_active() const;
@@ -660,6 +661,10 @@ private:
         std::string family;
         bool established = false;
         bool terminal = false;
+        // A later stage established the attempt on another card. Keep this
+        // card's policy row until its final local claim retires: parallel DAG
+        // branches may still be executing here during the migration.
+        bool moved = false;
     };
     // Per-card job ownership outlives individual stage claims. In particular,
     // video:1 must remain held while a video job moves from text encode through

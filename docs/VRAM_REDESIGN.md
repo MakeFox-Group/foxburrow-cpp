@@ -1444,3 +1444,8 @@ Loopback real-protocol evidence after the repair:
 
 The daemon remains out of production. Safety overlap is proven for this batch;
 performance and the 10-second encoder-plan rerun remain release blockers.
+
+Cross-card reservation migration retains the source card's policy row until
+its final local stage claim completes. A destination reservation may coexist
+during that handoff, so parallel branches cannot remove source-card video/image
+exclusion or family-cap accounting while source CUDA work is still active.

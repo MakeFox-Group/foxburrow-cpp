@@ -77,8 +77,9 @@ public:
     // function-local static and outlives it otherwise. Idempotent.
     void stop_probes();
 
-    // Terminal reservations remain until their final asynchronous stage claim
-    // has retired. A moved job keeps exactly one physical-card reservation.
+    // Terminal and migrated reservations remain on each old card until that
+    // card's final asynchronous stage claim has retired. The destination may
+    // hold its reservation concurrently during the handoff.
     void mark_job_reservations_terminal(const std::string& job, std::uint64_t attempt);
     void move_job_reservation(const std::string& job, std::uint64_t attempt, int cuda_index);
 

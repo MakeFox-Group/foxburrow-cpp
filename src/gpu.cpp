@@ -1089,7 +1089,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     }
     const bool inserted_reservation = job_reservations_.try_emplace(
         reservation_key,
-        JobReservation{claim.job, claim.attempt, family, false, false}).second;
+        JobReservation{claim.job, claim.attempt, family, false, false, false}).second;
     const auto execution = claim.execution;
     stage_claims_.emplace(stage.id(), std::move(claim));
     // Provisional metadata closes duplicate dispatch and parallelism races.
@@ -1207,7 +1207,7 @@ void Gpu::release_stage_claim(const std::string& stage) {
                 });
             auto reservation = job_reservations_.find(key);
             if (!another_claim && reservation != job_reservations_.end()
-                && reservation->second.terminal) {
+                && (reservation->second.terminal || reservation->second.moved)) {
                 released_reservation = reservation->second;
                 job_reservations_.erase(reservation);
             }
@@ -1215,9 +1215,10 @@ void Gpu::release_stage_claim(const std::string& stage) {
     }
     if (!retired.empty() && arena()) arena()->release_execution(stage);
     if (released_reservation)
-        spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason=terminal",
+        spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason={}",
                      released_reservation->job, released_reservation->attempt,
-                     released_reservation->family, cuda_index_);
+                     released_reservation->family, cuda_index_,
+                     released_reservation->terminal ? "terminal" : "moved");
     // Releasing resident ownership may synchronize captured streams. Never
     // hold the card's admission lock while a driver operation can block.
 }
@@ -1247,6 +1248,18 @@ std::size_t Gpu::active_stage_count() const {
 std::size_t Gpu::job_reservation_count() const {
     std::lock_guard lk(stage_claim_mu_);
     return job_reservations_.size();
+}
+std::size_t Gpu::occupied_lane_count() const {
+    std::lock_guard lk(stage_claim_mu_);
+    std::size_t occupied = job_reservations_.size();
+    std::unordered_map<std::string, std::size_t> claims_by_attempt;
+    for (const auto& [id, claim] : stage_claims_)
+        ++claims_by_attempt[claim.job + "@" + std::to_string(claim.attempt)];
+    for (const auto& [attempt, claims] : claims_by_attempt) {
+        const std::size_t covered = job_reservations_.count(attempt) ? 1 : 0;
+        occupied += claims > covered ? claims - covered : 0;
+    }
+    return occupied;
 }
 bool Gpu::has_job_reservation(const std::string& job, std::uint64_t attempt) const {
     std::lock_guard lk(stage_claim_mu_);
@@ -1302,6 +1315,17 @@ void Gpu::release_job_reservation(const std::string& job, std::uint64_t attempt)
     const auto key = job + "@" + std::to_string(attempt);
     auto found = job_reservations_.find(key);
     if (found == job_reservations_.end()) return;
+    const bool claimed = std::any_of(stage_claims_.begin(), stage_claims_.end(),
+        [&](const auto& item) {
+            return item.second.job == job && item.second.attempt == attempt;
+        });
+    if (claimed) {
+        // Migration establishes the destination before retiring the source.
+        // Keep exclusion and parallelism accounting on this card until CUDA
+        // completion releases its final local stage claim.
+        found->second.moved = true;
+        return;
+    }
     const auto family = found->second.family;
     job_reservations_.erase(found);
     spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason=moved",

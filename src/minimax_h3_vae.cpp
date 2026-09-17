@@ -537,12 +537,12 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in) {
         dec = decode_temporal(z);
     }
 
-    dec = dec.to(torch::kFloat32)
-              .mul(transfer_prepared_tensor(pixel_std, dec.device()))
-              .add(transfer_prepared_tensor(pixel_mean, dec.device()))
-              .clamp(0.0, 1.0)
-              .mul(2.0)
-              .sub(1.0);
+    dec = dec.to(torch::kFloat32);
+    dec.mul_(transfer_prepared_tensor(pixel_std, dec.device()))
+       .add_(transfer_prepared_tensor(pixel_mean, dec.device()))
+       .clamp_(0.0, 1.0)
+       .mul_(2.0)
+       .sub_(1.0);
     return dec;
 }
 

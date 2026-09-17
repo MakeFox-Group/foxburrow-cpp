@@ -293,33 +293,33 @@ must be resolved. Ring migration alone has not established safe pressure
 handling or successful Anima/VAE completion.
 
 
-## Persistent address-space backing implementation
+## Run 20 rejects retained placeholder address-space backing
 
-`VmmSpace::prepare_address_space()` now runs at the explicit boot boundary. It
-claims one queried allocation granule as a permanent named external allocation,
-creates one driver handle with the same allocation properties as data handles,
-and maps read-only aliases across every currently data-unmapped granule of the
-existing reserved VA. Existing real mappings remain intact. The handle and
-external claim survive partial boot failure and device abandonment until process
-exit; aliases never count as independent physical data storage. Timed progress
-reports expose preparation cost. The budget seal rejects missing preparation.
+Commit `df77ca5` introduced one permanently retained driver allocation whose
+read-only aliases covered every idle granule in the reserved virtual address
+space. Real data mappings replaced those aliases and restored them on release.
+The purpose was to provision driver page-table storage before sealing capacity.
+Build 20 compiled and the daemon completed full alias coverage on both cards:
+62,675 aliases across 125,672 MiB on cuda:0 in 2.1 seconds, and 30,832 aliases
+across 61,824 MiB on cuda:1 in 1.1 seconds. The two allocation anchors were
+tracked as exactly one granule each, and no alias transition failure was logged.
 
-Data commitment removes each placeholder, maps its real handle and grants
-read/write access before advancing to the next granule. Cached backed
-allocations still require no driver calls. All central real-unmap paths restore
-the read-only placeholder before publishing a reusable address. Failure to
-remove an alias quarantines that VA. If real unmap succeeds but placeholder
-restoration fails, the now-unmapped real handle is safely released (or retained
-in the existing failed-release ledger), its in-flight harvest charge is settled,
-and the VA remains quarantined. Rollback skips quarantined ownership rather than
-pooling or releasing the handle a second time. Harvest finalization explicitly
-skips quarantined rows and asserts retained alias coverage.
+Canonical run `1c277c3581a8401089fa97ea5db0c299`, started September 14 at
+05:53:54 local time with log offset 1248052852, still failed: 7 successes,
+6 errors, 1 interrupted fixture and 264 not run, with 5 tripwires. Background
+removal fixture 17 produced a real 2,457,830-byte PNG in 7.623 seconds. Anima
+fixture 58 reached its VAE and failed native convolution after physical memory
+was exhausted. The first physical allocation failure was at 05:54:15.753.
+The cuda:0 residual outside VMM and external claims increased from 4045 MiB to
+4051 MiB; cuda:1 increased from 2428 MiB to 2430 MiB. Full retained alias coverage
+did not eliminate the driver/native allocation gap or establish readiness.
 
-Boot requires stable mapping states; unfinished or quarantined mapping work
-causes a clear startup failure instead of publishing partial coverage. The two
-existing standalone callers of the budget-seal API were updated to prepare
-backing and include the external anchor in owned-byte accounting. No standalone
-checks, builds, or workloads were run during this implementation. The combined
-real-daemon run must verify the actual driver page-table footprint and the extra
-per-granule remapping cost; matching API allocation properties is not a direct
-measurement of the driver's private page-size selection.
+The placeholder implementation, its boot API, extra anchor ownership and all
+runtime alias replacement/restoration calls have therefore been removed. Normal
+mapping, failure quarantine, deferred physical release and the earlier lifetime
+fixes remain. Batched access grants for contiguous real mapping runs are restored.
+The independent staging-ring initialization remains: its retained transfer
+buffers, DMA state and events serve actual uploads and are provisioned before
+the final boot measurement. No tests were run during this bounded removal; the
+next combined build and real workload must validate the remaining native
+allocation corrections.

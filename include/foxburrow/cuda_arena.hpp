@@ -1184,7 +1184,6 @@ public:
     void seal_boot_budget(std::size_t measured_capacity) {
         space_.seal_boot_budget(measured_capacity);
     }
-    void prepare_address_space() { space_.prepare_address_space(); }
     [[nodiscard]] VmmSpace::Stats space_stats() const noexcept {
         return space_.stats();
     }

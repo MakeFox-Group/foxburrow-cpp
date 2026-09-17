@@ -313,6 +313,7 @@ MinimaxH3Pipeline::geometry_for(const GenerateParams& req) {
     Geometry g;
     g.width = req.width; g.height = req.height;
     snap_canvas(g.width, g.height);
+    g.output_frames = std::max(1, req.frames);
     g.frames = snap_frames(req.frames);
     g.fps    = static_cast<int>(MinimaxH3Geom::kFps);
     g.lat_t  = latent_frames(g.frames);
@@ -1158,7 +1159,8 @@ torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
     auto pix = vae->decode(transfer_prepared_tensor(latent, device_));          // [1,3,T,H,W] in [-1,1]
     // NVENC wants [T,3,H,W] in [0,1] and takes it straight off the GPU.
     auto clip = pix.squeeze(0).permute({1, 0, 2, 3}).add_(1.0f).mul_(0.5f).clamp_(0.f, 1.f);
-    if (clip.size(0) > geo.frames) clip = clip.narrow(0, 0, geo.frames);
+    if (clip.size(0) > geo.output_frames)
+        clip = clip.narrow(0, 0, geo.output_frames);
     auto out = clip.contiguous();
     return out;
 }
@@ -1190,7 +1192,11 @@ MinimaxH3Pipeline::stage_encode_video(const GenerateParams& req, const Geometry&
     p.cq      = req.video_cq;
     // NVENC, straight off the GPU: the clip is submitted in chunks from VRAM so
     // no raw frame ever crosses PCIe. Only the compressed bitstream comes back.
-    return encode_video_h264_with_audio(clip, waveform,
+    auto audio = waveform;
+    const auto samples = (static_cast<std::int64_t>(geo.output_frames) *
+        MinimaxH3AudioVaeConfig{}.sample_rate + geo.fps - 1) / geo.fps;
+    if (audio.size(-1) > samples) audio = audio.narrow(-1, 0, samples);
+    return encode_video_h264_with_audio(clip, audio,
                                         static_cast<int>(MinimaxH3AudioVaeConfig{}.sample_rate),
                                         p);
 }

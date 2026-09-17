@@ -112,6 +112,7 @@ public:
     // disagree about size.
     struct Geometry {
         int width = 0, height = 0, frames = 0;
+        int output_frames = 0;
         int64_t lat_t = 0, lat_h = 0, lat_w = 0;   // video latent [1,24,lat_t,lat_h,lat_w]
         int64_t audio_t = 0;                       // audio latent [1,32,2,audio_t]
         int fps = 24;

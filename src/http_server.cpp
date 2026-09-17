@@ -235,6 +235,11 @@ foxburrow::Epoch fence_epoch(const std::string& job_id) {
 void outbox_note_terminal(const std::string& job_id, std::string state,
                           foxburrow::Epoch attempt,
                           std::string error = {}, std::string error_class = {}) {
+    // Only bot claims participate in reconnect reconciliation and carry a real
+    // epoch. REST and direct WS submissions deliver through their own retained
+    // result contract; inserting them here filled the bounded bot outbox with
+    // records no bot could acknowledge.
+    if (attempt < foxburrow::GENESIS_EPOCH) return;
     std::lock_guard<std::mutex> lk(g_term_outbox_mu);
     if (g_term_outbox.size() >= kTermOutboxCap &&
         g_term_outbox.find(job_id) == g_term_outbox.end()) {
@@ -275,6 +280,30 @@ bool outbox_acknowledge(const std::string& job_id, const std::string& token) {
     if (it == g_term_outbox.end() || it->second.terminal_token != token) return false;
     g_term_outbox.erase(it);
     return true;
+}
+
+void append_ownership_snapshot(nlohmann::json& out) {
+    nlohmann::json active = nlohmann::json::array();
+    for (const auto& id : foxburrow::WorkQueue::instance().active_job_ids())
+        active.push_back(id);
+    out["active_jobs"] = std::move(active);
+
+    std::lock_guard<std::mutex> lk(g_term_outbox_mu);
+    if (g_term_outbox.empty()) return;
+    nlohmann::json terms = nlohmann::json::array();
+    for (const auto& [id, rec] : g_term_outbox) {
+        nlohmann::json terminal{
+            {"id", id},
+            {"state", rec.state},
+            {"epoch_gen", rec.epoch_gen},
+            {"epoch_seq", rec.epoch_seq},
+            {"terminal_token", rec.terminal_token},
+        };
+        if (!rec.error.empty()) terminal["error"] = rec.error;
+        if (!rec.error_class.empty()) terminal["error_class"] = rec.error_class;
+        terms.push_back(std::move(terminal));
+    }
+    out["terminal_jobs"] = std::move(terms);
 }
 
 // Side map: job id → its CURRENTLY-active placements, keyed by stage id
@@ -534,10 +563,6 @@ std::map<int, foxburrow::Dispatcher::Opening> admission_openings(
     if (!foxburrow::WorkQueue::instance().accepting()) return {};
     return dispatcher.slot_openings();
 }
-nlohmann::json build_slots_v2_json(foxburrow::Dispatcher& dispatcher) {
-    return build_slots_v2_json(admission_openings(dispatcher));
-}
-
 // ===========================================================================
 // WebSocket support.
 //
@@ -2973,41 +2998,10 @@ nlohmann::json StatusBroadcaster::build_snapshot() {
         for (const auto& cg : drv->ready_pool().resident_demand()) demand.push_back(cg);
         if (!demand.empty()) snap["pool_demand"] = std::move(demand);
     }
-    // Liveness: every job the daemon STILL OWNS (non-terminal). The bot renews each owned job's lease off
-    // this on every status push, so a long render the daemon is actively working never falsely lease-expires
-    // (the cause of finished jobs being re-queued + their results discarded). A job the daemon has genuinely
-    // lost — absent here AND with no result delivered — gets no renewal, so its lease expires and the bot
-    // reclaims it. The lease now tracks real daemon ownership instead of the gappy per-stage event stream.
-    {
-        nlohmann::json active = nlohmann::json::array();
-        for (const auto& id : foxburrow::WorkQueue::instance().active_job_ids())
-            active.push_back(id);
-        snap["active_jobs"] = std::move(active);
-    }
-    // Terminal outbox: every unacknowledged terminal, re-presented on EVERY
-    // status frame until the bot acks (ack_terminals). See the outbox note at
-    // the top of this file — this is what makes a terminal unlosable.
-    {
-        std::lock_guard<std::mutex> lk(g_term_outbox_mu);
-        if (!g_term_outbox.empty()) {
-            nlohmann::json terms = nlohmann::json::array();
-            for (const auto& [id, rec] : g_term_outbox) {
-                nlohmann::json t;
-                t["id"]    = id;
-                t["state"] = rec.state;
-                if (!rec.error.empty())       t["error"]       = rec.error;
-                if (!rec.error_class.empty()) t["error_class"] = rec.error_class;
-                // The attempt this terminal belongs to — the bot refuses to
-                // apply it to any newer attempt (audit CRITICAL). {0,0} =
-                // unknown; the bot then relies on its ownership guards alone.
-                t["epoch_gen"] = rec.epoch_gen;
-                t["epoch_seq"] = rec.epoch_seq;
-                t["terminal_token"] = rec.terminal_token;
-                terms.push_back(std::move(t));
-            }
-            snap["terminal_jobs"] = std::move(terms);
-        }
-    }
+    // Active ownership and unacknowledged terminals are one canonical view,
+    // shared with REST /status so reconnect and administrative inspection
+    // cannot disagree about work the daemon still owns.
+    append_ownership_snapshot(snap);
     return snap;
 }
 
@@ -4437,12 +4431,28 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             else if (it->is_number_integer())
                 job_id = std::to_string(it->get<std::int64_t>());
         }
-        foxburrow::Epoch attempt{};
+        long long epoch_gen = 0;
+        long long epoch_seq = 0;
         if (auto it = j.find("attempt_epoch");
             it != j.end() && it->is_object()) {
-            attempt.gen = static_cast<decltype(attempt.gen)>(std::max(0LL, jnum(*it, "gen", 0)));
-            attempt.seq = static_cast<decltype(attempt.seq)>(std::max(0LL, jnum(*it, "seq", 0)));
+            epoch_gen = jnum(*it, "gen", 0);
+            epoch_seq = jnum(*it, "seq", 0);
         }
+        if (job_id.empty() || epoch_gen < foxburrow::GENESIS_EPOCH.gen
+            || epoch_seq < 0
+            || epoch_gen > std::numeric_limits<std::uint32_t>::max()
+            || epoch_seq > std::numeric_limits<std::uint32_t>::max()) {
+            nlohmann::json e;
+            e["type"] = "claim_error";
+            e["req_id"] = req_id;
+            e["code"] = "bad_frame";
+            e["message"] = "claim requires a stable job_id and a valid real attempt_epoch";
+            session->push_json(e);
+            return;
+        }
+        const foxburrow::Epoch attempt{
+            static_cast<std::uint32_t>(epoch_gen),
+            static_cast<std::uint32_t>(epoch_seq)};
         const std::size_t cbytes =
             static_cast<std::size_t>(std::max(0LL, jnum(j, "payload_bytes", 0)));
         if (cbytes > 0) {
@@ -6381,165 +6391,12 @@ void handle_one_request(
                 continue;
             }
 
-            // === GET /status — canonical snapshot. Folds /capacity, /gpus
-            // and per-cache info into one JSON payload (matches the WS
-            // status_update event shape).
+            // GET /status is the same authoritative control-plane snapshot sent
+            // over WebSocket. Keeping a second assembler here had drifted in
+            // card indexing, health, slot accounting and residency fields.
             if (req.method() == http::verb::get && path_only == "/status") {
-                nlohmann::json out;
-                out["fleet"]["gpus"] = dispatcher.worker_count();
-                // Per-GPU detail.
-                nlohmann::json gpus = nlohmann::json::array();
-                // worker_statuses() carries device_name (operator-supplied
-                // GpuConfig.name, falling back to nvidia model). Walk them
-                // in parallel with the VRAM registries so the snapshot
-                // includes the display name clients show to users.
-                auto wsts = dispatcher.worker_statuses();
-                for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {
-                    const auto& card =
-                        foxburrow::Gpus::instance().lane(static_cast<int>(i)).card();
-                    nlohmann::json g;
-                    g["index"] = i;
-                    if (card.has_residency()) {
-                        g["device"] = card.device().str();
-                        g["vram"]["free"]     = card.arena_free_vram();
-                        g["vram"]["total"]    = card.arena_total_vram();
-                        g["vram"]["resident"] = card.resident_bytes();
-                    }
-                    if (i < wsts.size()) {
-                        g["name"] = wsts[i].device_name;
-                    }
-                    gpus.push_back(std::move(g));
-                }
-                out["gpus"] = std::move(gpus);
-                // PCIe topology: the full CPU→GPU chain per card (every bridge/switch hop),
-                // the real bandwidth bottleneck, and shared-uplink contention groups — the
-                // burrow's detected fabric, exposed for the bot + a future visualizer.
-                try {
-                    out["pcie_topology"] = nlohmann::json::parse(
-                        foxburrow::PcieTopology::instance().to_json());
-                } catch (...) { /* best-effort; omit if the topology is unavailable */ }
-                // Plan item #6: REST parity — expose the authoritative slot
-                // snapshot (same builder the WS status_update uses) so /status
-                // is honest and verifiable, not just the WS path.
-                out["slots"] = build_slots_json(dispatcher);
-    out["slots_v2"] = build_slots_v2_json(dispatcher);
-    out["scheduler_healthy"] = foxburrow::WorkQueue::instance().accepting();
-    out["tag_slots"] = dispatcher.total_for_kind("tag");
-                // Per-kind capacity.
-                auto snap = global_traffic_stats().snapshot();
-                static const std::array<const char*, 5> kinds =
-                    {"generate","upscale","tag","bgremove","caption"};
-                nlohmann::json endpoints = nlohmann::json::object();
-                for (std::size_t i = 0; i < kinds.size(); ++i) {
-                    nlohmann::json e;
-                    e["max_concurrent"]       = dispatcher.max_concurrent(kinds[i]);
-                    e["in_flight"]            = snap[i].in_flight;
-                    e["queue_depth"]          = snap[i].queued;
-                    e["p50_ms"]               = snap[i].p50_ms;
-                    e["p95_ms"]               = snap[i].p95_ms;
-                    e["p99_ms"]               = snap[i].p99_ms;
-                    e["completed_last_hour"]  = snap[i].completed_last_hour;
-                    e["completed_lifetime"]   = snap[i].completed_lifetime;
-                    endpoints[kinds[i]] = std::move(e);
-                }
-                out["endpoints"] = std::move(endpoints);
-                out["max_concurrent_main_lane"] = dispatcher.max_concurrent_main_lane();
-                // Per-capability ceilings (sdxl, sdxl_hires, etc.) — the
-                // bot consults these in addition to main_lane so a
-                // sub-cap like sdxl_hires with fewer slots than
-                // main_lane gets its own admission gate.
-                nlohmann::json cap_caps;
-                for (const auto& cap : foxburrow::slot_capabilities()) {
-        if (foxburrow::conditional_capabilities().count(cap)
-            && !dispatcher.capability_enabled_anywhere(cap)) continue;
-                    cap_caps[cap] = dispatcher.max_concurrent_for_capability(cap);
-                }
-                out["max_concurrent_caps"] = std::move(cap_caps);
-
-                // Operator-level advertisement (phase 7). Mirrors the
-                // status_update WS frame so REST polls and WS pushes
-                // expose the same view.
-                {
-                    auto ad = dispatcher.build_ops_advertisement();
-                    nlohmann::json ops = nlohmann::json::array();
-                    for (const auto& o : ad.ops_available) ops.push_back(o);
-                    out["ops_available"] = std::move(ops);
-                    nlohmann::json models = nlohmann::json::object();
-                    for (const auto& [group, set] : ad.models_available) {
-                        nlohmann::json arr = nlohmann::json::array();
-                        for (const auto& m : set) arr.push_back(m);
-                        models[group] = std::move(arr);
-                    }
-                    out["models_available"] = std::move(models);
-                    nlohmann::json jk;
-                    jk["generate"]       = ad.job_kinds.generate;
-                    jk["generate_hires"] = ad.job_kinds.generate_hires;
-                    jk["tag"]            = ad.job_kinds.tag;
-                    jk["upscale"]        = ad.job_kinds.upscale;
-                    jk["bgremove"]       = ad.job_kinds.bgremove;
-                    jk["caption"]        = ad.job_kinds.caption;
-                    jk["video"]          = ad.job_kinds.video;
-                    out["job_kinds"]     = std::move(jk);
-
-                    auto lim = dispatcher.pixel_limits();
-                    nlohmann::json pl;
-                    pl["generate"]       = lim.generate_pixels;
-                    pl["generate_hires"] = lim.generate_hires_pixels;
-                    out["pixel_limits"]  = std::move(pl);
-
-                    out["samplers_available"] = build_samplers_available_json();
-                }
-
-                // Per-stage timing histograms (PLAN.md Step 2.L). Every
-                // Stage op logs its wall-clock duration via
-                // TrafficStats::on_stage_complete in GpuRunner::loop;
-                // op_snapshot exposes them with p50/p95/p99.
-                {
-                    nlohmann::json per_op = nlohmann::json::array();
-                    for (const auto& s :
-                         global_traffic_stats().op_snapshot())
-                    {
-                        nlohmann::json e;
-                        e["op_tag"]  = s.op_tag;
-                        e["samples"] = s.samples;
-                        e["p50_ms"]  = s.p50_ms;
-                        e["p95_ms"]  = s.p95_ms;
-                        e["p99_ms"]  = s.p99_ms;
-                        per_op.push_back(std::move(e));
-                    }
-                    out["per_op_stats"] = std::move(per_op);
-                    // Pinned staging ring utilisation. This is the ONLY page-locked host
-                    // memory in the process, and its depth had never been measured — read
-                    // these before touching [caches] staging_ring_count / staging_buffer_mib.
-                    // ev_syncs ~ 0 means the ring is deeper than needed and is locking host
-                    // RAM the page cache / ZFS ARC could use; a large blocked_ms share means
-                    // it is too shallow to keep the DMA engine continuously fed.
-                    {
-                        nlohmann::json rings = nlohmann::json::array();
-                        for (const auto& r : foxburrow::PinnedStagingRing::instance().stats()) {
-                            rings.push_back({
-                                {"device",         r.device},
-                                {"numa_node",      r.numa_node},
-                                {"buffers",        r.buffers},
-                                {"buffer_mib",     r.buffer_bytes / (1024 * 1024)},
-                                {"pinned_mib",     (r.buffers * r.buffer_bytes) / (1024 * 1024)},
-                                {"chunks",         r.chunks},
-                                {"transfers",      r.transfers},
-                                {"gib_staged",     r.bytes_staged / (1024.0 * 1024.0 * 1024.0)},
-                                {"ev_syncs",      r.ev_syncs},
-                                {"blocked_ms",     r.ev_block_ms},
-                                {"freelist_waits", r.freelist_waits},
-                            });
-                        }
-                        out["staging_ring"] = std::move(rings);
-                    }
-                }
-
-                // (Removed: a local `pools` array built and dropped without ever
-                // being assigned into `out`, mirroring the same vestigial block in
-                // status_snapshot_json. The pinned memory in this process is the
-                // staging ring, already published as `staging_ring` above.)
-
+                auto out = status_snapshot_json(dispatcher);
+                append_ownership_snapshot(out);
                 if (!write_json(out)) break;
                 if (!req.keep_alive()) break;
                 continue;

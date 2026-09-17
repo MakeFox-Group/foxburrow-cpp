@@ -5,6 +5,7 @@
 #include <cmath>   // std::isnan in the uniform-output tripwire
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/sdxl_helpers.hpp"
+#include "foxburrow/weights.hpp"
 
 #include "foxburrow/esrgan_common.hpp"
 #include "foxburrow/fp8_quant.hpp"
@@ -40,7 +41,7 @@ torch::Tensor sdxl_vae_decode_tensor(AutoencoderKL& vae, const torch::Tensor& la
         auto contiguous = image.contiguous();
     } else {
         fp8::nan_flag_first(image, 0, nonfinite);
-        if (nonfinite.item<int>() != std::numeric_limits<int>::max())
+        if (transfer_prepared_scalar<int>(nonfinite) != std::numeric_limits<int>::max())
             throw std::runtime_error("VAE decode produced nonfinite image values");
     }
     return image;

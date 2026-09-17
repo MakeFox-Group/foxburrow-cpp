@@ -12,6 +12,7 @@
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/tagger.hpp"
 #include "foxburrow/tagger_cache.hpp"
+#include "foxburrow/weights.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/vlm_model.hpp"
 
@@ -35,7 +36,7 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device, const Prep
     const auto& mname = params.tagger_name;
     const auto tagger = global_tagger_cache().get(mname, device);
     const auto probs = tagger->forward_prepared(input, device);
-    if (!probs.isfinite().all().item<bool>())
+    if (!transfer_prepared_scalar<bool>(probs.isfinite().all()))
         throw std::runtime_error("tagger returned non-finite scores");
     auto top     = jtp_top_tags(probs, tagger->tags(),
                                 params.threshold, params.top_k);
@@ -65,7 +66,7 @@ torch::Tensor run_bgremove(const std::string& name, torch::Device device,
     auto result = outputs.back().squeeze(0).squeeze(0);
     auto nonfinite = torch::full({1}, INT_MAX, result.options().dtype(torch::kInt32));
     fp8::nan_flag_first(result, 0, nonfinite);
-    if (nonfinite.item<int>() != INT_MAX)
+    if (transfer_prepared_scalar<int>(nonfinite) != INT_MAX)
         throw std::runtime_error("background removal returned non-finite logits");
     return result;
 }

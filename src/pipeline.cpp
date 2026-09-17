@@ -333,9 +333,11 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
     auto w = transfer_prepared_tensor(w_host, z.device());  // Keep fp32 emphasis weights.
 
     const auto  zf        = z.to(torch::kFloat32);
-    const float orig_mean = reduce_fp32(zf.contiguous(), -1, Fp32Reduction::Mean).item<float>();
+    const float orig_mean = transfer_prepared_scalar<float>(
+        reduce_fp32(zf.contiguous(), -1, Fp32Reduction::Mean));
     auto        zw        = zf * w.unsqueeze(0).unsqueeze(-1);   // fp32 throughout
-    const float new_mean  = reduce_fp32(zw.contiguous(), -1, Fp32Reduction::Mean).item<float>();
+    const float new_mean  = transfer_prepared_scalar<float>(
+        reduce_fp32(zw.contiguous(), -1, Fp32Reduction::Mean));
 
     // The mean can still land near zero (SDXL penultimate outputs are roughly
     // zero-centered), which is what the 1e-4 skip is for. Make every rejection
@@ -438,7 +440,7 @@ void check_conditioning_finite(
         if (!value.is_meta()) {
             flag.fill_(std::numeric_limits<int>::max());
             fp8::nan_flag_first(value, 0, flag);
-            if (flag.item<int>() != std::numeric_limits<int>::max()) {
+            if (transfer_prepared_scalar<int>(flag) != std::numeric_limits<int>::max()) {
                 if (!bad.empty()) bad += ", ";
                 bad += name;
             }
@@ -1734,7 +1736,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
         x_final.options().dtype(torch::kInt32));
     if (!x_final.is_meta()) fp8::nan_flag_first(x_final, 0, first_bad);
-    if (!x_final.is_meta() && first_bad.item<int>() != std::numeric_limits<int>::max())
+    if (!x_final.is_meta() && transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
         throw std::runtime_error("SDXL denoise produced nonfinite latent");
 
     // Denoise is done with the UNet -- drop this manager's handle before the
@@ -1880,7 +1882,7 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
             side.sequence.options().dtype(torch::kInt32));
         fp8::nan_flag_first(side.sequence, 0, first_bad);
         fp8::nan_flag_first(side.pooled, 0, first_bad);
-        if (first_bad.item<int>() != std::numeric_limits<int>::max())
+        if (transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
             throw NonFiniteConditioning("text encoder produced nonfinite conditioning");
         out.by_text.emplace(text, EncodedPrompt{
             side.sequence.detach().cpu(), side.pooled.detach().cpu(), side.num_chunks});

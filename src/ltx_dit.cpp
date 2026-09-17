@@ -1677,8 +1677,8 @@ LtxDiTImpl::GraphCaptureResult LtxDiTImpl::ltx_graph_try_capture_(
             if (reference.numel() == 0) return 0.0;
             auto expected = reference.to(torch::kFloat32);
             auto observed = actual.to(torch::kFloat32);
-            const double difference = (observed - expected).abs().max().item<double>();
-            const double magnitude = expected.abs().max().item<double>();
+            const double difference = transfer_prepared_scalar<double>((observed - expected).abs().max());
+            const double magnitude = transfer_prepared_scalar<double>(expected.abs().max());
             const double tolerance = 1e-2 * std::max(1.0, magnitude);
             TORCH_CHECK(std::isfinite(difference) && difference <= tolerance,
                         "LTX graph ", output, " verification failed: maximum difference ",

@@ -36,6 +36,16 @@ inline bool h3_host_fp32_weight(std::string_view key, c10::ScalarType dtype) {
 // matching native Preserve format without a whole-input host temporary.
 torch::Tensor transfer_prepared_tensor(const torch::Tensor& source, torch::Device device);
 
+// Read a scalar without entering LibTorch's lazy pinned-host scalar cache.
+// CUDA values use the boot-owned staging ring; CPU values keep the native path.
+template<class T>
+T transfer_prepared_scalar(const torch::Tensor& source) {
+    if (!source.defined() || source.numel() != 1)
+        throw std::logic_error("scalar transfer requires exactly one element");
+    if (!source.device().is_cuda()) return source.item<T>();
+    return transfer_prepared_tensor(source, torch::Device(torch::kCPU)).item<T>();
+}
+
 // One funded pageable allocation per component storage layout. CUDA pinning is
 // confined to the boot-owned transport buffers; masters never create device
 // page-table storage while another job is executing.

@@ -51,6 +51,13 @@ public:
     void copy_h2d(void* dst, const void* src, std::size_t bytes,
                   cudaStream_t stream, int device_index);
 
+    // Copy device storage into PAGEABLE host memory through the same retained
+    // buffers. This operation is synchronous because `dst` is owned by the
+    // caller and cannot be filled until the DMA into staging has completed.
+    // No CUDA host allocation or registration occurs after boot.
+    void copy_d2h(void* dst, const void* src, std::size_t bytes,
+                  cudaStream_t stream, int device_index);
+
     std::size_t buffer_bytes() const { return buf_bytes_; }
 
     // Per-device utilisation for status and transfer cost telemetry. Event

@@ -3,6 +3,7 @@
 
 #include "foxburrow/fbcache.hpp"
 #include "foxburrow/runtime_tuning.hpp"
+#include "foxburrow/weights.hpp"
 #include <spdlog/spdlog.h>
 
 namespace foxburrow {
@@ -37,7 +38,7 @@ bool FBCache::decide_skip(const torch::Tensor& first_now) {
             b.consec_skips = 0;
             return false;
         }
-        const float rel = relative.item<float>();
+        const float rel = transfer_prepared_scalar<float>(relative);
         skip = (rel < threshold);
         spdlog::info("[fbcache] step {}/{} rel={:.4f} thr={:.3f} -> {}",
                      step, total_steps, rel, threshold,

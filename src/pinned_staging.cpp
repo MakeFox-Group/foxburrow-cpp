@@ -1,5 +1,6 @@
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/h2d_transfer_scope.hpp"
+#include "foxburrow/io_meter.hpp"
 #include "foxburrow/vmm_space.hpp"
 #include "foxburrow/cuda_arena.hpp"
 
@@ -281,6 +282,77 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         off += n;
     }
     failure.complete = true;
+}
+
+void PinnedStagingRing::copy_d2h(void* dst, const void* src, std::size_t bytes,
+                                 cudaStream_t stream, int device_index) {
+    if (bytes == 0) return;
+    IoScope transfer(IoPhase::D2H, bytes);
+    DeviceRing* drp = ring_for(device_index);
+    if (!drp || drp->bufs.empty())
+        throw std::runtime_error("pinned_staging: device has no boot-allocated staging buffers");
+    if (drp->transfer_failed.load(std::memory_order_acquire))
+        throw std::runtime_error("pinned_staging: device staging buffers are quarantined");
+    DeviceRing& dr = *drp;
+    dr.transfers.fetch_add(1, std::memory_order_relaxed);
+    c10::cuda::CUDAGuard dev_guard(static_cast<c10::DeviceIndex>(device_index));
+
+    auto* destination = static_cast<std::byte*>(dst);
+    const auto* source = static_cast<const std::byte*>(src);
+    std::size_t offset = 0;
+    while (offset < bytes) {
+        const auto count = std::min(buf_bytes_, bytes - offset);
+        std::size_t index;
+        {
+            std::unique_lock lock(dr.mu);
+            if (dr.free.empty()) dr.freelist_waits.fetch_add(1, std::memory_order_relaxed);
+            dr.cv.wait(lock, [&] {
+                return dr.transfer_failed.load(std::memory_order_acquire) || !dr.free.empty();
+            });
+            if (dr.transfer_failed.load(std::memory_order_acquire))
+                throw std::runtime_error("pinned_staging: device staging buffers are quarantined");
+            index = dr.free.front();
+            dr.free.pop_front();
+        }
+        Buf& buffer = dr.bufs[index];
+        const auto fail = [&](const char* operation, cudaError_t error) -> void {
+            {
+                std::lock_guard lock(dr.mu);
+                dr.transfer_failed.store(true, std::memory_order_release);
+            }
+            dr.cv.notify_all();
+            throw_staging_cuda_error(device_index, operation, error);
+        };
+        if (buffer.ev_pending) {
+            const auto started = std::chrono::steady_clock::now();
+            if (auto error = cudaEventSynchronize(buffer.ev); error != cudaSuccess)
+                fail("cudaEventSynchronize", error);
+            dr.ev_syncs.fetch_add(1, std::memory_order_relaxed);
+            dr.ev_block_ns.fetch_add(static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+            buffer.ev_pending = false;
+        }
+        dr.chunks.fetch_add(1, std::memory_order_relaxed);
+        dr.bytes_staged.fetch_add(count, std::memory_order_relaxed);
+        if (auto error = cudaMemcpyAsync(buffer.ptr, source + offset, count,
+                                        cudaMemcpyDeviceToHost, stream);
+            error != cudaSuccess)
+            fail("cudaMemcpyAsync D2H", error);
+        if (auto error = cudaEventRecord(buffer.ev, stream); error != cudaSuccess)
+            fail("cudaEventRecord D2H", error);
+        buffer.ev_pending = true;
+        if (auto error = cudaEventSynchronize(buffer.ev); error != cudaSuccess)
+            fail("cudaEventSynchronize D2H", error);
+        buffer.ev_pending = false;
+        std::memcpy(destination + offset, buffer.ptr, count);
+        {
+            std::lock_guard lock(dr.mu);
+            dr.free.push_back(index);
+        }
+        dr.cv.notify_one();
+        offset += count;
+    }
 }
 
 

@@ -695,7 +695,7 @@ std::shared_ptr<const PreparedLoraFactors> prepare_anima_text_lora(
             auto scale = file->materialize(scale_key);
             const auto global = file->materialize_ready(global_key, torch::kFloat32);
             if (global.numel() != 1) throw std::runtime_error("Anima NVFP4 global scale is not scalar");
-            const auto strength = global.item<float>();
+            const auto strength = transfer_prepared_scalar<float>(global);
             const auto input = target.shape[1];
             target.clean_weight = [weight, scale, strength, input](torch::Device device, c10::ScalarType dt) {
                 const auto packed = lora_preparation_view(weight, device, torch::kUInt8);
@@ -705,7 +705,7 @@ std::shared_ptr<const PreparedLoraFactors> prepare_anima_text_lora(
         } else if (fp8) {
             const auto scale = file->materialize_ready(scale_key, torch::kFloat32);
             if (scale.numel() != 1) throw std::runtime_error("Anima FP8 scale is not scalar");
-            const auto strength = scale.item<float>();
+            const auto strength = transfer_prepared_scalar<float>(scale);
             target.clean_weight = [weight, strength](torch::Device device, c10::ScalarType dt) {
                 return lora_preparation_view(weight, device, torch::kFloat32).mul_(strength).to(dt);
             };

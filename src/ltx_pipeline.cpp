@@ -494,7 +494,7 @@ void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& tensor, Te
         throw std::runtime_error(std::string("LTX stage produced no tensor: ") + stage);
     auto flag = torch::full({1}, INT_MAX, tensor.options().dtype(torch::kInt32));
     fp8::nan_flag_first(tensor, 0, flag);
-    if (flag.item<int>() != INT_MAX)
+    if (transfer_prepared_scalar<int>(flag) != INT_MAX)
         throw std::runtime_error(std::string("LTX stage produced non-finite values: ") + stage);
     spdlog::info("[ltx-output] lane={} stage={} shape={} token={}", lane_slot(), stage, shape_str(tensor), token);
 }

@@ -95,6 +95,19 @@ void copy_one(torch::Tensor& dst,
 torch::Tensor transfer_prepared_tensor(const torch::Tensor& source, torch::Device device) {
     if (!source.defined()) return {};
     if (source.device() == device) return source;
+    if (source.device().is_cuda() && device.is_cpu()) {
+        const bool dense = source.is_non_overlapping_and_dense();
+        auto destination = dense
+            ? torch::empty_strided(source.sizes(), source.strides(), source.options().device(device).pinned_memory(false))
+            : torch::empty(source.sizes(), source.options().device(device).pinned_memory(false));
+        if (!source.numel()) return destination;
+        if (!dense)
+            throw std::logic_error("device-to-host transfer requires dense source storage");
+        const auto stream = at::cuda::getCurrentCUDAStream(source.device().index());
+        PinnedStagingRing::instance().copy_d2h(destination.data_ptr(), source.const_data_ptr(),
+            source.nbytes(), stream.stream(), source.device().index());
+        return destination;
+    }
     if (!source.device().is_cpu() || !device.is_cuda()) return source.to(device);
     const bool dense = source.is_non_overlapping_and_dense();
     const auto options = source.options().device(device).pinned_memory(false);

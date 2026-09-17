@@ -25,6 +25,7 @@
 //     distinctly if it ever does slip through.
 
 #include "foxburrow/video_encoder.hpp"
+#include "foxburrow/weights.hpp"
 #include "foxburrow/fp8_quant.hpp"
 #include "foxburrow/size_class.hpp"
 #include <climits>
@@ -1630,7 +1631,8 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
     if (src.scalar_type() != torch::kUInt8) {
         auto first_bad = torch::full({1}, INT_MAX, src.options().dtype(torch::kInt32));
         fp8::nan_flag_first(src, 0, first_bad);
-        TORCH_CHECK(first_bad.item<int>() == INT_MAX, "video encoder input contains non-finite pixels");
+        TORCH_CHECK(transfer_prepared_scalar<int>(first_bad) == INT_MAX,
+                    "video encoder input contains non-finite pixels");
     }
 
     const std::size_t elem_size = src.element_size();

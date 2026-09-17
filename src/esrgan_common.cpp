@@ -3,6 +3,7 @@
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/fp8_quant.hpp"
+#include "foxburrow/weights.hpp"
 #include <climits>
 
 #include <spdlog/spdlog.h>
@@ -51,7 +52,7 @@ EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
     if (dev.is_cuda()) {
         auto flag = torch::full({1}, INT_MAX, out.img01.options().dtype(torch::kInt32));
         fp8::nan_flag_first(out.img01, 0, flag);
-        nonfinite = flag.item<int>() != INT_MAX;
+        nonfinite = transfer_prepared_scalar<int>(flag) != INT_MAX;
     } else {
         nonfinite = !out.img01.isfinite().all().item<bool>();
     }

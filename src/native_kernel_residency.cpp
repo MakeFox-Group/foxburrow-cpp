@@ -4,9 +4,11 @@
 #include <cuda.h>
 #include <cupti.h>
 #include <cupti_driver_cbid.h>
+#include <cupti_runtime_cbid.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -14,9 +16,12 @@
 #include <dlfcn.h>
 #include <mutex>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_set>
+#include <unwind.h>
 #include <vector>
 
 namespace {
@@ -25,6 +30,22 @@ struct RegisteredKernel {
     void** module;
     const void* host;
     const char* name;
+};
+
+constexpr std::size_t kAllocationRecords = 8192;
+constexpr std::size_t kAllocationFrames = 32;
+struct NativeAllocationRecord {
+    const char* api = nullptr; // CUPTI documents functionName as a global constant.
+    CUcontext context = nullptr;
+    CUstream stream = nullptr;
+    CUmemoryPool pool = nullptr;
+    std::uint64_t sequence = 0, elapsed_ns = 0;
+    std::uint64_t bytes = 0, pitch = 0, height = 0, pointer = 0;
+    std::uint32_t context_uid = 0, correlation = 0;
+    CUresult result = CUDA_SUCCESS;
+    bool freeing = false, host = false, runtime = false;
+    std::size_t frame_count = 0;
+    std::array<std::uintptr_t, kAllocationFrames> frames{};
 };
 
 struct Registry {
@@ -39,6 +60,14 @@ struct Registry {
     std::uint64_t module_unloads = 0, library_unloads = 0;
     CUpti_SubscriberHandle subscriber = nullptr;
     std::atomic<bool> incomplete{false};
+    // Public allocation APIs only. Arena VMM commits and kernel launches do
+    // not enter this diagnostic path. Storage is allocated before CUDA boot.
+    std::mutex allocation_mutex;
+    std::unique_ptr<NativeAllocationRecord[]> allocation_records;
+    std::size_t allocation_read = 0, allocation_count = 0;
+    std::uint64_t allocation_sequence = 0, allocation_dropped = 0;
+    std::uint64_t allocation_reported_drops = 0;
+    std::chrono::steady_clock::time_point allocation_started;
 };
 
 // Registration happens in dependency constructors before main and teardown
@@ -85,14 +114,246 @@ void checked(CUptiResult result, const char* operation) {
                              (message ? message : "unknown callback error"));
 }
 
+_Unwind_Reason_Code allocation_frame(_Unwind_Context* context, void* opaque) noexcept {
+    auto& record = *static_cast<NativeAllocationRecord*>(opaque);
+    if (record.frame_count == record.frames.size()) return _URC_END_OF_STACK;
+    const auto pc = static_cast<std::uintptr_t>(_Unwind_GetIP(context));
+    if (pc) record.frames[record.frame_count++] = pc;
+    return _URC_NO_REASON;
+}
+
+template<class Params>
+void allocation_request(const CUpti_CallbackData& call, NativeAllocationRecord& record) {
+    const auto& params = *static_cast<const Params*>(call.functionParams);
+    record.bytes = params.bytesize;
+    if (record.result == CUDA_SUCCESS && params.dptr) record.pointer = *params.dptr;
+    if constexpr (requires { params.hStream; }) record.stream = params.hStream;
+    if constexpr (requires { params.pool; }) record.pool = params.pool;
+}
+
+template<class Params>
+void pitched_request(const CUpti_CallbackData& call, NativeAllocationRecord& record) {
+    const auto& params = *static_cast<const Params*>(call.functionParams);
+    record.bytes = static_cast<std::uint64_t>(params.WidthInBytes) * params.Height;
+    record.height = params.Height;
+    if (record.result == CUDA_SUCCESS) {
+        if (params.dptr) record.pointer = *params.dptr;
+        if (params.pPitch) record.pitch = *params.pPitch;
+    }
+}
+
+template<class Params>
+void free_request(const CUpti_CallbackData& call, NativeAllocationRecord& record) {
+    const auto& params = *static_cast<const Params*>(call.functionParams);
+    record.freeing = true;
+    record.pointer = params.dptr;
+    if constexpr (requires { params.hStream; }) record.stream = params.hStream;
+}
+
+template<class Params>
+void host_allocation_request(const CUpti_CallbackData& call, NativeAllocationRecord& record) {
+    const auto& params = *static_cast<const Params*>(call.functionParams);
+    record.host = true;
+    record.bytes = params.bytesize;
+    if (record.result == CUDA_SUCCESS && params.pp)
+        record.pointer = reinterpret_cast<std::uintptr_t>(*params.pp);
+}
+
+template<class Params>
+void host_registration_request(const CUpti_CallbackData& call, NativeAllocationRecord& record) {
+    const auto& params = *static_cast<const Params*>(call.functionParams);
+    record.host = true;
+    record.bytes = params.bytesize;
+    record.pointer = reinterpret_cast<std::uintptr_t>(params.p);
+}
+
+void enqueue_allocation(Registry& state, const CUpti_CallbackData& call,
+                        NativeAllocationRecord& record) {
+    record.api = call.functionName;
+    record.context = call.context;
+    record.context_uid = call.contextUid;
+    record.correlation = call.correlationId;
+    record.elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - state.allocation_started).count();
+    // Capture raw return addresses only. Symbol lookup and logging occur after
+    // the callback; unwinding is primed before subscription and CUDA startup.
+    _Unwind_Backtrace(allocation_frame, &record);
+    std::lock_guard lock(state.allocation_mutex);
+    record.sequence = ++state.allocation_sequence;
+    if (state.allocation_count == kAllocationRecords) {
+        ++state.allocation_dropped;
+        return;
+    }
+    state.allocation_records[(state.allocation_read + state.allocation_count) %
+                             kAllocationRecords] = record;
+    ++state.allocation_count;
+}
+
+bool allocation_event(Registry& state, CUpti_CallbackId id,
+    const CUpti_CallbackData& call) {
+    NativeAllocationRecord record{};
+    record.result = *static_cast<const CUresult*>(call.functionReturnValue);
+    switch (id) {
+    case CUPTI_DRIVER_TRACE_CBID_cuMemAlloc:
+        allocation_request<cuMemAlloc_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemAlloc_v2:
+        allocation_request<cuMemAlloc_v2_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemAllocPitch:
+        pitched_request<cuMemAllocPitch_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemAllocPitch_v2:
+        pitched_request<cuMemAllocPitch_v2_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemAllocManaged:
+        allocation_request<cuMemAllocManaged_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemAllocAsync:
+        allocation_request<cuMemAllocAsync_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemAllocAsync_ptsz:
+        allocation_request<cuMemAllocAsync_ptsz_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemAllocFromPoolAsync:
+        allocation_request<cuMemAllocFromPoolAsync_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemAllocFromPoolAsync_ptsz:
+        allocation_request<cuMemAllocFromPoolAsync_ptsz_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemFree:
+        free_request<cuMemFree_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemFree_v2:
+        free_request<cuMemFree_v2_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemFreeAsync:
+        free_request<cuMemFreeAsync_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemFreeAsync_ptsz:
+        free_request<cuMemFreeAsync_ptsz_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemAllocHost:
+        host_allocation_request<cuMemAllocHost_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemAllocHost_v2:
+        host_allocation_request<cuMemAllocHost_v2_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemHostAlloc:
+        host_allocation_request<cuMemHostAlloc_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemHostRegister:
+        host_registration_request<cuMemHostRegister_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemHostRegister_v2:
+        host_registration_request<cuMemHostRegister_v2_params>(call, record); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemFreeHost:
+        record.host = record.freeing = true;
+        record.pointer = reinterpret_cast<std::uintptr_t>(
+            static_cast<const cuMemFreeHost_params*>(call.functionParams)->p); break;
+    case CUPTI_DRIVER_TRACE_CBID_cuMemHostUnregister:
+        record.host = record.freeing = true;
+        record.pointer = reinterpret_cast<std::uintptr_t>(
+            static_cast<const cuMemHostUnregister_params*>(call.functionParams)->p); break;
+    default: return false;
+    }
+    enqueue_allocation(state, call, record);
+    return true;
+}
+
+void runtime_host_event(Registry& state, CUpti_CallbackId id,
+                        const CUpti_CallbackData& call) {
+    NativeAllocationRecord record{};
+    record.runtime = record.host = true;
+    record.result = static_cast<CUresult>(*static_cast<const cudaError_t*>(call.functionReturnValue));
+    switch (id) {
+    case CUPTI_RUNTIME_TRACE_CBID_cudaMallocHost_v3020: {
+        const auto& params = *static_cast<const cudaMallocHost_v3020_params*>(call.functionParams);
+        record.bytes = params.size;
+        if (record.result == CUDA_SUCCESS && params.ptr)
+            record.pointer = reinterpret_cast<std::uintptr_t>(*params.ptr);
+        break;
+    }
+    case CUPTI_RUNTIME_TRACE_CBID_cudaHostAlloc_v3020: {
+        const auto& params = *static_cast<const cudaHostAlloc_v3020_params*>(call.functionParams);
+        record.bytes = params.size;
+        if (record.result == CUDA_SUCCESS && params.pHost)
+            record.pointer = reinterpret_cast<std::uintptr_t>(*params.pHost);
+        break;
+    }
+    case CUPTI_RUNTIME_TRACE_CBID_cudaHostRegister_v4000: {
+        const auto& params = *static_cast<const cudaHostRegister_v4000_params*>(call.functionParams);
+        record.bytes = params.size;
+        record.pointer = reinterpret_cast<std::uintptr_t>(params.ptr);
+        break;
+    }
+    case CUPTI_RUNTIME_TRACE_CBID_cudaFreeHost_v3020:
+        record.freeing = true;
+        record.pointer = reinterpret_cast<std::uintptr_t>(
+            static_cast<const cudaFreeHost_v3020_params*>(call.functionParams)->ptr); break;
+    case CUPTI_RUNTIME_TRACE_CBID_cudaHostUnregister_v4000:
+        record.freeing = true;
+        record.pointer = reinterpret_cast<std::uintptr_t>(
+            static_cast<const cudaHostUnregister_v4000_params*>(call.functionParams)->ptr); break;
+    default: return;
+    }
+    enqueue_allocation(state, call, record);
+}
+
+void report_native_allocations() {
+    auto& state = registry();
+    std::array<NativeAllocationRecord, 64> records;
+    std::size_t report_budget = kAllocationRecords;
+    while (report_budget) {
+        std::size_t count = 0;
+        std::uint64_t dropped = 0;
+        {
+            std::lock_guard lock(state.allocation_mutex);
+            count = std::min({records.size(), state.allocation_count, report_budget});
+            for (std::size_t i = 0; i < count; ++i) {
+                records[i] = state.allocation_records[state.allocation_read];
+                state.allocation_read = (state.allocation_read + 1) % kAllocationRecords;
+            }
+            state.allocation_count -= count;
+            dropped = state.allocation_dropped - state.allocation_reported_drops;
+            state.allocation_reported_drops = state.allocation_dropped;
+        }
+        if (dropped) spdlog::warn("[native-allocation] lost {} events: bounded diagnostic buffer full", dropped);
+        if (!count) break;
+        report_budget -= count;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& record = records[i];
+            int device = -1;
+            {
+                std::lock_guard lock(state.mutex);
+                if (const auto found = state.context_devices.find(record.context);
+                    found != state.context_devices.end()) device = found->second;
+            }
+            std::string callers;
+            for (std::size_t frame = 0; frame < record.frame_count; ++frame) {
+                Dl_info info{};
+                const auto pc = record.frames[frame];
+                if (::dladdr(reinterpret_cast<const void*>(pc), &info) && info.dli_fname) {
+                    const std::string_view file(info.dli_fname);
+                    if (file.find("libcupti") != std::string_view::npos ||
+                        file.find("libcuda.so") != std::string_view::npos) continue;
+                    // Ignore only this recorder's own first stack frame. Keep
+                    // executable callers: they distinguish owned NVENC buffers.
+                    if (frame == 0) continue;
+                    callers += fmt::format("{}{}+0x{:x}({})", callers.empty() ? "" : " <- ",
+                        file, pc - reinterpret_cast<std::uintptr_t>(info.dli_fbase),
+                        info.dli_sname ? info.dli_sname : "?");
+                } else callers += fmt::format("{}0x{:x}", callers.empty() ? "" : " <- ", pc);
+            }
+            spdlog::info("[native-allocation] seq={} elapsed-ns={} cuda:{} context={} uid={} correlation={} "
+                         "domain={} api={} host={} free={} requested-bytes={} returned-pitch={} height={} pointer=0x{:x} "
+                         "stream={} pool={} result={} callers=[{}]",
+                         record.sequence, record.elapsed_ns, device,
+                         static_cast<void*>(record.context), record.context_uid, record.correlation,
+                         record.runtime ? "runtime" : "driver", record.api ? record.api : "?",
+                         record.host, record.freeing, record.bytes, record.pitch,
+                         record.height, record.pointer, static_cast<void*>(record.stream),
+                         static_cast<void*>(record.pool), static_cast<int>(record.result), callers);
+        }
+    }
+}
+
 void CUPTIAPI module_event(void* userdata, CUpti_CallbackDomain domain,
     CUpti_CallbackId id, const void* raw) noexcept {
-    if (domain != CUPTI_CB_DOMAIN_DRIVER_API) return;
+    if (domain != CUPTI_CB_DOMAIN_DRIVER_API && domain != CUPTI_CB_DOMAIN_RUNTIME_API) return;
     const auto& call = *static_cast<const CUpti_CallbackData*>(raw);
-    if (call.callbackSite != CUPTI_API_EXIT || !call.functionReturnValue ||
-        *static_cast<const CUresult*>(call.functionReturnValue) != CUDA_SUCCESS) return;
+    if (call.callbackSite != CUPTI_API_EXIT || !call.functionReturnValue) return;
     auto& state = *static_cast<Registry*>(userdata);
     try {
+        if (domain == CUPTI_CB_DOMAIN_RUNTIME_API) {
+            runtime_host_event(state, id, call);
+            return;
+        }
+        if (allocation_event(state, id, call)) return;
+        if (*static_cast<const CUresult*>(call.functionReturnValue) != CUDA_SUCCESS) return;
         // Copy only handles and scalar metadata. Callback argument storage
         // expires on return; CUDA APIs must never be called from this callback.
         std::lock_guard lock(state.mutex);
@@ -243,6 +504,7 @@ void CUDARTAPI __cudaUnregisterFatBinary(void** module) {
 namespace foxburrow {
 
 void report_native_module_inventory() noexcept try {
+    report_native_allocations();
     struct ContextCount { int device; std::size_t live = 0, recent = 0; };
     std::map<CUcontext, ContextCount> contexts;
     std::size_t libraries = 0, recent_libraries = 0, modules = 0;
@@ -287,6 +549,14 @@ void install_native_module_inventory() {
     static std::once_flag once;
     std::call_once(once, [] {
         auto& state = registry();
+        state.allocation_records = std::make_unique<NativeAllocationRecord[]>(kAllocationRecords);
+        state.allocation_started = std::chrono::steady_clock::now();
+        NativeAllocationRecord prime{};
+        _Unwind_Backtrace(allocation_frame, &prime);
+        spdlog::info("[native-allocation] installed bounded public allocation diagnostics: {} records, {} bytes; "
+                     "requests only, not physical code/static/local/driver-storage accounting; "
+                     "runtime and driver events can describe the same host allocation",
+                     kAllocationRecords, kAllocationRecords * sizeof(NativeAllocationRecord));
         checked(cuptiSubscribe(&state.subscriber, module_event, &state), "subscription");
         for (const auto id : {CUPTI_DRIVER_TRACE_CBID_cuModuleLoad,
              CUPTI_DRIVER_TRACE_CBID_cuModuleLoadData, CUPTI_DRIVER_TRACE_CBID_cuModuleLoadDataEx,
@@ -294,6 +564,22 @@ void install_native_module_inventory() {
              CUPTI_DRIVER_TRACE_CBID_cuLibraryLoadData, CUPTI_DRIVER_TRACE_CBID_cuLibraryLoadFromFile,
              CUPTI_DRIVER_TRACE_CBID_cuLibraryUnload, CUPTI_DRIVER_TRACE_CBID_cuLibraryGetModule})
             checked(cuptiEnableCallback(1, state.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, id), "callback enable");
+        for (const auto id : {CUPTI_DRIVER_TRACE_CBID_cuMemAlloc,
+             CUPTI_DRIVER_TRACE_CBID_cuMemAlloc_v2, CUPTI_DRIVER_TRACE_CBID_cuMemAllocPitch,
+             CUPTI_DRIVER_TRACE_CBID_cuMemAllocPitch_v2, CUPTI_DRIVER_TRACE_CBID_cuMemAllocManaged,
+             CUPTI_DRIVER_TRACE_CBID_cuMemAllocAsync, CUPTI_DRIVER_TRACE_CBID_cuMemAllocAsync_ptsz,
+             CUPTI_DRIVER_TRACE_CBID_cuMemAllocFromPoolAsync, CUPTI_DRIVER_TRACE_CBID_cuMemAllocFromPoolAsync_ptsz,
+             CUPTI_DRIVER_TRACE_CBID_cuMemFree, CUPTI_DRIVER_TRACE_CBID_cuMemFree_v2,
+             CUPTI_DRIVER_TRACE_CBID_cuMemFreeAsync, CUPTI_DRIVER_TRACE_CBID_cuMemFreeAsync_ptsz,
+             CUPTI_DRIVER_TRACE_CBID_cuMemAllocHost, CUPTI_DRIVER_TRACE_CBID_cuMemAllocHost_v2,
+             CUPTI_DRIVER_TRACE_CBID_cuMemHostAlloc, CUPTI_DRIVER_TRACE_CBID_cuMemFreeHost,
+             CUPTI_DRIVER_TRACE_CBID_cuMemHostRegister, CUPTI_DRIVER_TRACE_CBID_cuMemHostRegister_v2,
+             CUPTI_DRIVER_TRACE_CBID_cuMemHostUnregister})
+            checked(cuptiEnableCallback(1, state.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, id), "allocation callback enable");
+        for (const auto id : {CUPTI_RUNTIME_TRACE_CBID_cudaMallocHost_v3020,
+             CUPTI_RUNTIME_TRACE_CBID_cudaHostAlloc_v3020, CUPTI_RUNTIME_TRACE_CBID_cudaHostRegister_v4000,
+             CUPTI_RUNTIME_TRACE_CBID_cudaFreeHost_v3020, CUPTI_RUNTIME_TRACE_CBID_cudaHostUnregister_v4000})
+            checked(cuptiEnableCallback(1, state.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, id), "host allocation callback enable");
     });
 }
 

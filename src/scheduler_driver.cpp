@@ -83,6 +83,8 @@ void SchedulerDriver::start() {
     sub_stage_ready_   = events_.subscribe<StageReady>(wake_now);
     sub_gpu_ready_     = events_.subscribe<GpuReady>(wake_now);
     sub_gpu_online_    = events_.subscribe<GpuOnline>(wake_now);
+    sub_job_failed_    = events_.subscribe<JobFailed>(wake_now);
+    sub_job_cancelled_ = events_.subscribe<JobCancelled>(wake_now);
     // LAST-RESORT NET on the thread entry, matching GpuRunner's. loop() drives
     // placement, admission and requeue across every card, and an exception
     // escaping the thread entry is an unconditional std::terminate for the whole
@@ -131,11 +133,14 @@ void SchedulerDriver::stop() {
     if (sub_stage_ready_)   events_.unsubscribe(sub_stage_ready_);
     if (sub_gpu_ready_)     events_.unsubscribe(sub_gpu_ready_);
     if (sub_gpu_online_)    events_.unsubscribe(sub_gpu_online_);
+    if (sub_job_failed_)    events_.unsubscribe(sub_job_failed_);
+    if (sub_job_cancelled_) events_.unsubscribe(sub_job_cancelled_);
     // Drain any dispatch already queued with our [this] wake callback so it
     // cannot run after `this` is destroyed (queued lambdas snapshot the
     // callback before unsubscribe and run regardless of later detach).
     events_.flush();
     sub_job_submitted_ = sub_stage_ready_ = sub_gpu_ready_ = sub_gpu_online_ = 0;
+    sub_job_failed_ = sub_job_cancelled_ = 0;
     // Every prep owns a joinable thread. Never destroy its captured driver,
     // stage bus, or runners merely because a disk read exceeded a deadline.
     prep_tasks_.join();
@@ -586,7 +591,14 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             } rollback{card, *stage, owner};
             if (!ready_pool_.try_claim(stage->id(), item.enqueued_epoch, lane)) break;
             ready_pool_.withdraw(stage->id());
-            if (!runners_[lane]->try_push(stage, item.enqueued_epoch)) break;
+            if (!runners_[lane]->try_push(stage, item.enqueued_epoch)) {
+                if (!terminal_job(owner)) {
+                    ready_pool_.admit(stage, stage->job_id(),
+                                      component_group(stage->model_ref().label));
+                    wake();
+                }
+                break;
+            }
             rollback.transferred = true;
             break;
         }

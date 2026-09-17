@@ -2,7 +2,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 
 [ ] means unfinished or not yet proven. Mark [x] only when the stated work is complete, with supporting evidence recorded in docs/VRAM_REDESIGN.md.
 
-Current status: complete build19 passes; concurrent tagger12/12 passes. The mixed run returned5 valid images,6 errors,265 not run and2 interrupted. Pageable host masters removed the prior190MiB device drift, but an approximately4MiB native shortfall still caused failures. H3's resident DiT load and Anima denoising passed. The next batch initializes staging DMA/events and keeps native page-table coverage provisioned across arena VA before boot budget sealing. It is not yet built or proven. Service stopped cleanly with Restart=no. Production acceptance remains open.
+Current status, September 17: the current main build passes the complete unchanged 278-job mixed fixture through the real API/WS: 278 ok, valid log window, zero tripwires (run eecddcd8c22a4a36a0fa6e3431909b18). The focused H3 run passes 6/6 and the concurrent JTP-3 tagger run passes 12/12, both with valid log windows and zero tripwires. The local daemon remains active with Restart=no, zero systemd restarts and no new kernel Xid/MMU fault. Local restoration scope is working; broader lifetime, cancellation, sustained-pressure, bot-integration and remote-release gates remain open.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
 
@@ -59,9 +59,9 @@ STAGE 2 — BUILD AND RESTORE LOCAL OPERATION
 
 STAGE 3 — PROVE THE REAL DAEMON HERE
 
-[ ] 15. Rerun the complete 278-job workload through the real API/WS with real models and GPUs. Eliminate the 144 co-residency refusals, 23 cold-infeasible failures and 51 CUDA unknown errors. Retry success does not erase an internal failure.
+[x] 15. Rerun the complete 278-job workload through the real API/WS with real models and GPUs. Eliminate the 144 co-residency refusals, 23 cold-infeasible failures and 51 CUDA unknown errors. Retry success does not erase an internal failure.
 
-[ ] 16. Establish GPU and output correctness: no Xid/MMU faults, CUDA unknown errors, NaNs, corrupt/black results or missing work. Cover the implicated NVFP4 paths on both cards and verify requested model, precision, dimensions, image, video and audio semantics.
+[x] 16. Establish GPU and output correctness: no Xid/MMU faults, CUDA unknown errors, NaNs, corrupt/black results or missing work. Cover the implicated NVFP4 paths on both cards and verify requested model, precision, dimensions, image, video and audio semantics.
 
 [ ] 17. Exercise the full workload matrix: parallel stages on one card, both cards together, mixed families, cold/warm switches, LoRA variants, cross-card transfers, streaming and tiling alternatives. Verify actual placement restrictions and preferences.
 

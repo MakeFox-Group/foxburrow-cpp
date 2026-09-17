@@ -1351,3 +1351,29 @@ Remapping adds driver calls, which still require workload performance evidence.
 Partial initialization aborts startup; failed runtime mapping restoration must
 quarantine the range. The allocator integration is still being implemented;
 this checkpoint is not a build or workload pass for the new mechanism.
+
+## September 17 local restoration acceptance
+
+The current main build completed the unchanged 278-job mixed fixture through
+the real loopback API/WebSocket protocol. Run
+`eecddcd8c22a4a36a0fa6e3431909b18` recorded 278 `ok` results, a valid daemon
+log window and zero tripwires. Its four image workers and two video workers
+kept all four configured execution lanes supplied; no global or per-model
+error bound was enabled. The fixture covered 220 SDXL jobs, 24 Anima jobs,
+12 LTX videos, six H3 videos with audio, ten upscales and six background
+removals. Both 1024x900 SDXL requests returned exact requested dimensions.
+
+Focused H3 run `06d93a893fc645bd9f2fd0b0c4efaed9` passed 6/6 after Conv1d planning
+was made identical to PyTorch's rank-four cuDNN execution geometry, padded
+model frames were trimmed to the requested duration, and pixel normalization
+stopped allocating five simultaneous full-resolution float tensors. Concurrent
+tagger run `78488214d9064021b90b243ae4287e0e` passed 12/12. Both evidence windows
+were valid with zero tripwires.
+
+The daemon remained active after acceptance with `Restart=no`, zero systemd
+restarts, and retained free driver space on both cards. The kernel journal had
+no new Xid or MMU fault. Successful native CUDA allocations no longer perform
+diagnostic stack unwinding or per-allocation logging; failed public allocations
+still retain the bounded call-site diagnostic. This removed a production hot
+path that had limited the two-worker diagnostic run to 241 successful jobs at
+its 900-second deadline.

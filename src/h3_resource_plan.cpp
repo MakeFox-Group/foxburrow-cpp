@@ -183,6 +183,12 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         if (source) key << ':' << source.content_tag();
     for (const auto& [weights, scale] : prepared->loras)
         key << ":lora:" << weights->content_payload().digest.hex() << '@' << scale;
+    if (stage.op_tag() == "h3_text_encode") {
+        const auto cached = h3_text_embedding_cached_bytes(
+            req, prepared->bundle.text_encoder);
+        key << ":embedding-cache=" << cached.has_value();
+        if (cached) key << ':' << cached->first << ':' << cached->second;
+    }
     for (const auto& input : inputs) {
         key << ":input:" << static_cast<int>(input.scalar_type()) << ':';
         for (const auto size : input.sizes()) key << size << ',';

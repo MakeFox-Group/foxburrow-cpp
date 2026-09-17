@@ -269,6 +269,22 @@ at::Tensor convolution_meta_impl(const at::Tensor& input, const at::Tensor& weig
         geometry.dtype = input.scalar_type();
         geometry.deterministic = at::globalContext().deterministicCuDNN();
         geometry.allow_tf32 = at::globalContext().allowTF32CuDNN();
+        // PyTorch presents Conv1d to cuDNN as a 2-D convolution with a
+        // singleton leading spatial axis.  The metadata boundary runs before
+        // that adapter, so mirror it here or the prepared rank-3 geometry can
+        // never match the rank-4 tensors at the managed cuDNN boundary.
+        if (dims == 1) {
+            geometry.input_shape.insert(geometry.input_shape.begin() + 2, 1);
+            geometry.input_strides.insert(geometry.input_strides.begin() + 2,
+                geometry.input_strides.back() * geometry.input_shape.back());
+            geometry.weight_shape.insert(geometry.weight_shape.begin() + 2, 1);
+            geometry.weight_strides.insert(geometry.weight_strides.begin() + 2,
+                geometry.weight_strides.back() * geometry.weight_shape.back());
+            geometry.stride.insert(geometry.stride.begin(), 1);
+            geometry.padding.insert(geometry.padding.begin(), 0);
+            geometry.dilation.insert(geometry.dilation.begin(), 1);
+            geometry.output_padding.insert(geometry.output_padding.begin(), 0);
+        }
         std::shared_ptr<const ConvolutionPlan> native;
         { MetaAllocationTracePause pause; native = prepare_convolution(scope->cuda_index(), geometry, scope->workspace_limit()); }
         auto& plan = scope->plan();

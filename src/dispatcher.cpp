@@ -2617,7 +2617,6 @@ Dispatcher::aggregate_slot_groups(const std::map<int, Opening>& openings) {
 std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
     std::map<int, Opening> out;
     std::map<int, std::set<std::string>> capabilities;
-    std::size_t reserved_jobs = 0;
     for (const auto& worker : workers_) {
         if (worker->warming_up.load(std::memory_order_acquire)
             || worker->health.load(std::memory_order_acquire) == Worker::Health::Quarantined)
@@ -2639,8 +2638,6 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         // gap in its DAG. Stage claims alone briefly fall to zero between text,
         // denoise and decode, and advertising those gaps as openings lets the
         // bot assign more work than the card can admit.
-        const auto reserved = card.job_reservation_count();
-        reserved_jobs += reserved;
         const auto occupied = card.occupied_lane_count();
         opening.lanes_free = opening.lanes - std::min(opening.lanes, occupied);
         opening.headroom_bytes = card.stage_claim_headroom();
@@ -2667,36 +2664,109 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
             // Exact stage geometry and components are committed at dispatch.
             opening.caps.push_back(capability);
         }
-        // Demand is an administrative reservation signal from the bot. When a
-        // card can serve a queued family, do not advertise that same opening to
-        // unrelated traffic that can continually refill it. This preserves the
-        // old starvation drain without reviving guessed whole-job byte tables;
-        // exact geometry is still admitted only by the stage planner.
-        std::vector<std::string> demanded;
-        for (const auto& capability : opening.caps) {
-            std::string family = capability;
-            if (const auto* traits = FamilyRegistry::instance().find_by_capability(capability))
-                family = std::string(family_to_string(traits->family));
-            if (demand_for(capability) > 0 || demand_for(family) > 0)
-                demanded.push_back(capability);
-        }
-        if (!demanded.empty()) opening.caps = std::move(demanded);
     }
 
-    // A claim is owned by this burrow before its first GPU stage establishes a
-    // physical-card reservation. Those accepted-but-unplaced jobs will consume
-    // the next available lanes, so withhold the same number of openings now.
-    // This uses only live queue ownership and the durable reservation book; it
-    // makes no guessed whole-job byte promise.
-    const auto in_flight = WorkQueue::instance().main_lane_in_flight();
-    std::size_t accepted_unplaced =
-        in_flight > reserved_jobs ? in_flight - reserved_jobs : 0;
+    // Demand reserves only enough compatible openings to cover the live
+    // depth. Filtering every capable card whenever one family had demand let a
+    // single cold request suppress the whole fleet. Assign demanded slots to
+    // the least-general compatible cards, then leave all other cards available
+    // for useful work. Exact geometry remains a dispatch-time decision.
+    std::set<std::string> all_caps;
+    for (const auto& [device, opening] : out) {
+        (void)device;
+        all_caps.insert(opening.caps.begin(), opening.caps.end());
+    }
+    std::map<int, std::set<std::string>> demand_caps;
+    std::map<int, std::size_t> demand_slots;
+    for (const auto& capability : all_caps) {
+        std::string family = capability;
+        if (const auto* traits = FamilyRegistry::instance().find_by_capability(capability))
+            family = std::string(family_to_string(traits->family));
+        std::size_t need = static_cast<std::size_t>(
+            std::max(demand_for(capability), demand_for(family)));
+        while (need > 0) {
+            int best = -1;
+            std::size_t best_generality = std::numeric_limits<std::size_t>::max();
+            for (const auto& [device, opening] : out) {
+                if (demand_slots[device] >= opening.lanes_free) continue;
+                if (std::find(opening.caps.begin(), opening.caps.end(), capability)
+                    == opening.caps.end()) continue;
+                if (opening.caps.size() < best_generality) {
+                    best = device;
+                    best_generality = opening.caps.size();
+                }
+            }
+            if (best < 0) break;
+            demand_caps[best].insert(capability);
+            ++demand_slots[best];
+            --need;
+        }
+    }
     for (auto& [device, opening] : out) {
-        if (accepted_unplaced == 0) break;
-        const auto trim = std::min(opening.lanes_free, accepted_unplaced);
-        opening.lanes_free -= trim;
-        accepted_unplaced -= trim;
-        if (opening.lanes_free == 0) opening.caps.clear();
+        const auto reserved = demand_caps.find(device);
+        if (reserved == demand_caps.end()) continue;
+        std::erase_if(opening.caps, [&](const std::string& capability) {
+            return !reserved->second.count(capability);
+        });
+    }
+
+    // Reserve openings for accepted jobs that have not reached their first GPU
+    // claim yet. Match each job to a card that can actually serve its family,
+    // model and explicit pin; subtracting a fleet-wide scalar in CUDA order
+    // could hide the 5080 opening for a 5090-only H3 job while still advertising
+    // the 5090 to unrelated traffic.
+    for (const auto& job : WorkQueue::instance().list_jobs()) {
+        if (!job || job->sched_class() == SchedulingClass::Tag) continue;
+        const auto state = job->state();
+        if (state == JobState::Done || state == JobState::Failed
+            || state == JobState::Cancelled) continue;
+        bool placed = false;
+        for (auto* card : Gpus::instance().all()) {
+            if (card->has_job_reservation(job->id(), job->attempt_id())) {
+                placed = true;
+                break;
+            }
+        }
+        if (placed) continue;
+
+        std::vector<std::string> job_caps;
+        switch (job->kind()) {
+            case JobKind::Generate:
+                if (const auto* traits = FamilyRegistry::instance().find(
+                        job->primary_model().family))
+                    job_caps = traits->capabilities;
+                break;
+            case JobKind::Upscale:  job_caps = {"upscale"}; break;
+            case JobKind::Bgremove: job_caps = {"bgremove"}; break;
+            case JobKind::Caption:  job_caps = {"vlm"}; break;
+            default: break;
+        }
+        if (job_caps.empty()) continue;
+
+        int best = -1;
+        std::size_t best_generality = std::numeric_limits<std::size_t>::max();
+        for (const auto& [device, opening] : out) {
+            if (!opening.lanes_free) continue;
+            if (job->pinned_gpu() && *job->pinned_gpu() != device) continue;
+            bool cap_match = false;
+            for (const auto& cap : job_caps)
+                cap_match = cap_match || std::find(opening.caps.begin(), opening.caps.end(), cap)
+                                             != opening.caps.end();
+            if (!cap_match) continue;
+            bool model_match = false;
+            for (const int lane : Gpus::instance().card(device).lane_indices())
+                model_match = model_match || gpu_model_allowed(lane, job->primary_model().label);
+            if (!model_match) continue;
+            if (opening.caps.size() < best_generality) {
+                best = device;
+                best_generality = opening.caps.size();
+            }
+        }
+        if (best >= 0) {
+            auto& opening = out[best];
+            --opening.lanes_free;
+            if (!opening.lanes_free) opening.caps.clear();
+        }
     }
     return out;
 }

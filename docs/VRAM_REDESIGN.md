@@ -1462,3 +1462,12 @@ branches cannot be offered twice. A stage requeued after an unrecoverable OOM
 first excludes every lane on the failed physical card; if policy leaves no
 other capable card, the scheduler drops that advisory exclusion once and
 retries rather than stranding single-card families.
+### September 17 administrative restoration follow-up
+
+Live opening calculation no longer subtracts accepted work as a fleet-wide
+scalar in CUDA order. Each unplaced job with no durable reservation is matched
+to an opening that supports its family capabilities, model policy and explicit
+pin. Demand likewise reserves only the number of compatible slots represented
+by current depth, preferring less-general cards, rather than narrowing every
+capable card to one demanded family. These calculations feed both `slots_v2`
+and the legacy live concurrency fields.

@@ -118,4 +118,8 @@ Administrative audit source checkpoint, September 17 (not acceptance proof):
     the deleted accept gate, planner shadow, progress bond, or tail dispatcher.
 [x] Preserve source-card policy reservations through the final local CUDA claim
     when a parallel job establishes a reservation on another card.
+[x] Bound demand drain to compatible openings instead of suppressing every
+    capable card, and match accepted-unplaced work to its eligible card/model.
+[x] Make acceptance evidence fail closed on missing daemon telemetry, terminal
+    timing, stable GPU UUID placement, per-job reservations and H3 streaming.
 [ ] Build and prove this complete restoration checkpoint with real API/WS work.

@@ -506,7 +506,18 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         }
         std::set<int> excluded = oom_excluded;
         bool may_retry_oom_card = !oom_excluded.empty();
-        while (excluded.size() < runners_.size()) {
+        while (true) {
+            // A single-capable-card family can have every runner excluded by
+            // its previous physical OOM. Enter once to clear that advisory set
+            // instead of leaving the Ready stage parked forever.
+            if (excluded.size() >= runners_.size()) {
+                if (may_retry_oom_card) {
+                    for (const int lane : oom_excluded) excluded.erase(lane);
+                    may_retry_oom_card = false;
+                } else {
+                    break;
+                }
+            }
             auto decision = scheduler_.place(*stage, excluded, false, inputs);
             auto* placement = std::get_if<Placement>(&decision);
             if (!placement) {
@@ -556,14 +567,23 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             struct ClaimRollback {
                 Gpu& card;
                 const Stage& stage;
+                std::shared_ptr<Job> owner;
                 bool transferred = false;
                 ~ClaimRollback() {
                     if (!transferred) {
+                        // Cancellation may race the expensive physical claim
+                        // after WorkQueue's terminal sweep observed no row. Mark
+                        // the newly-created row before dropping its last claim
+                        // so release_stage_claim retires it rather than leaving
+                        // a permanent established reservation.
+                        if (terminal_job(owner))
+                            Gpus::instance().mark_job_reservations_terminal(
+                                stage.job_id(), stage.attempt_id());
                         card.release_stage_claim(stage.id());
                         stage.clear_resource_plan();
                     }
                 }
-            } rollback{card, *stage};
+            } rollback{card, *stage, owner};
             if (!ready_pool_.try_claim(stage->id(), item.enqueued_epoch, lane)) break;
             ready_pool_.withdraw(stage->id());
             if (!runners_[lane]->try_push(stage, item.enqueued_epoch)) break;

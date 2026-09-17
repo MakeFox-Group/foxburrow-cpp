@@ -1154,8 +1154,14 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 found->second.shared = std::move(shared);
                 found->second.resident_hold = std::move(resident_hold);
                 if (auto reservation = job_reservations_.find(reservation_key);
-                    reservation != job_reservations_.end())
+                    reservation != job_reservations_.end()) {
                     reservation->second.established = true;
+                    // This card is the destination again. A row marked moved
+                    // during an earlier A→B handoff must become durable when a
+                    // later branch returns B→A, or the next zero-claim gap
+                    // erases the live job's class/cap protection.
+                    reservation->second.moved = false;
+                }
             }
             if (inserted_reservation)
                 spdlog::info("[job-reservation] action=acquire job={} attempt={} family={} cuda={}",

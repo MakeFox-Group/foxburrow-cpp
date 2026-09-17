@@ -250,30 +250,19 @@ at::Tensor convolution_meta_impl(const at::Tensor& input, const at::Tensor& weig
     (void)bias;
     const auto memory_format = at::native::cudnn_conv_suggest_memory_format(input, weight);
     // The installed _convolution normalizes its input before entering the
-    // managed cudnn_convolution boundary; the original filter is passed through.
+    // managed cudnn_convolution boundary. Expanded filters must also become
+    // dense: cuDNN filter descriptors cannot represent overlapping strides.
     const auto normalized = input.contiguous(memory_format);
+    const auto normalized_weight = weight.contiguous(memory_format);
     auto options = input.options();
     auto output = at::empty_strided(shape,
         convolution_output_strides(normalized.strides().vec(), shape), options);
     if (auto* scope = MetaOperatorPlanningScope::current()) {
         ConvolutionGeometry geometry;
         geometry.input_shape = input.sizes().vec();
-        geometry.weight_shape = weight.sizes().vec();
+        geometry.weight_shape = normalized_weight.sizes().vec();
         geometry.input_strides = normalized.strides().vec();
-        geometry.weight_strides = weight.strides().vec();
-        // Shape-only module construction can leave an expanded Meta filter
-        // with zero strides even though inference binds dense checkpoint
-        // storage into that parameter before execution. Plan the bound storage
-        // layout; cuDNN cannot consume an overlapping filter descriptor.
-        if (std::any_of(geometry.weight_strides.begin(), geometry.weight_strides.end(),
-                        [](std::int64_t value) { return value <= 0; })) {
-            geometry.weight_strides.assign(geometry.weight_shape.size(), 1);
-            std::int64_t stride = 1;
-            for (std::size_t axis = geometry.weight_shape.size(); axis-- > 0;) {
-                geometry.weight_strides[axis] = stride;
-                stride *= geometry.weight_shape[axis];
-            }
-        }
+        geometry.weight_strides = normalized_weight.strides().vec();
         geometry.stride = stride.vec(); geometry.padding = padding.vec();
         geometry.dilation = dilation.vec(); geometry.output_padding = output_padding.vec();
         geometry.transposed = transposed; geometry.groups = groups;

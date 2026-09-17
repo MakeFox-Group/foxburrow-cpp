@@ -498,9 +498,12 @@ at::Tensor convolution(const at::Tensor& input, const at::Tensor& weight,
     at::IntArrayRef padding, at::IntArrayRef stride, at::IntArrayRef dilation,
     std::int64_t groups, bool deterministic, bool allow_tf32,
     bool transposed, at::IntArrayRef output_padding) {
+    const auto memory_format = at::native::cudnn_conv_suggest_memory_format(input, weight);
+    const auto normalized_weight = weight.contiguous(memory_format);
     ConvolutionGeometry geometry;
     geometry.input_shape = input.sizes().vec(); geometry.weight_shape = weight.sizes().vec();
-    geometry.input_strides = input.strides().vec(); geometry.weight_strides = weight.strides().vec();
+    geometry.input_strides = input.strides().vec();
+    geometry.weight_strides = normalized_weight.strides().vec();
     geometry.padding = padding.vec(); geometry.stride = stride.vec(); geometry.dilation = dilation.vec();
     geometry.groups = groups; geometry.dtype = input.scalar_type(); geometry.deterministic = deterministic;
     geometry.allow_tf32 = allow_tf32; geometry.transposed = transposed;
@@ -509,7 +512,7 @@ at::Tensor convolution(const at::Tensor& input, const at::Tensor& weight,
     const auto resources = StageResourcePlanScope::current();
     if (resources) {
         for (const auto& plan : resources->convolution_plans)
-            if (plan->matches(device, geometry)) return plan->execute(input, weight);
+            if (plan->matches(device, geometry)) return plan->execute(input, normalized_weight);
         std::ostringstream message;
         message << "convolution geometry omitted from stage plan '" << resources->representation
                 << "' tile=" << resources->tile_width << " batch=" << resources->tile_batch

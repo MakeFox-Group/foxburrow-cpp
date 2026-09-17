@@ -2503,6 +2503,10 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap,
         // not the lane table: on a split-lane card lane(dev) is a different card.
         if (dev >= 0 && dev < static_cast<int>(Gpus::instance().card_count())) {
             auto& card = Gpus::instance().card(dev);
+            const auto advertised_family = family_from_string(fam_key);
+            if (subtract_running && advertised_family != ModelFamily::Unknown
+                && !card.accepts_job_family(advertised_family))
+                allowed = 0;
             const int lim = card.max_parallel_for(fam_key);
             // <0 = uncapped (no entry); 0 = disabled here. Never raise the count
             // above the lanes that actually exist.
@@ -2658,6 +2662,9 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
             std::string family = capability;
             if (const auto* traits = FamilyRegistry::instance().find_by_capability(capability))
                 family = std::string(family_to_string(traits->family));
+            const auto family_kind = family_from_string(family);
+            if (family_kind != ModelFamily::Unknown
+                && !card.accepts_job_family(family_kind)) continue;
             const auto limit = card.max_parallel_for(family);
             if (limit >= 0 && card.family_active_jobs(family) >= static_cast<std::size_t>(limit)) continue;
             if (family_is_video(family_from_string(family))) {

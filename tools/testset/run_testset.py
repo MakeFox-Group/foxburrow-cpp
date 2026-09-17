@@ -108,8 +108,8 @@ def validate_video_result(path, job, timeout):
 
 
 async def attempt(job, url, job_id, req_id, deadline, payload):
-    params = {k: v for k, v in job.items() if k != "kind"}
-    stages, accepted, metadata = [], False, None
+    params = {k: v for k, v in job.items() if k != "kind" and not k.startswith("_")}
+    stages, events, accepted, metadata = [], [], False, None
     async with websockets.connect(url, max_size=512 * 1024 * 1024,
                                   open_timeout=max(0.1, deadline - time.monotonic()),
                                   close_timeout=2) as ws:
@@ -153,7 +153,8 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                     await ws.send(json.dumps({
                         "type": "result_ack", "job_id": job_id,
                         "result_token": metadata["result_token"]}))
-                    return {"status": "ok", "bytes": len(frame), "stages": stages, **artifact}
+                    return {"status": "ok", "bytes": len(frame), "stages": stages,
+                            "events": events, **artifact}
                 event = json.loads(frame)
                 kind = event.get("type")
                 if kind in ("claim_error", "error"):
@@ -168,6 +169,7 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                 if kind == "claim_ok":
                     accepted = True
                 elif kind == "job_event":
+                    events.append({"recv_monotonic_ns": time.monotonic_ns(), **event})
                     stage = event.get("stage_kind") or event.get("stage")
                     if stage:
                         stages.append(stage)
@@ -187,7 +189,7 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                         await ws.send(json.dumps({
                             "type": "result_ack", "job_id": job_id,
                             "result_token": event["result_token"]}))
-                        return {"status": "ok", "stages": stages, **artifact}
+                        return {"status": "ok", "stages": stages, "events": events, **artifact}
                     if event.get("transport") == "rest":
                         raise ValueError("unexpected REST handoff without negotiation")
                     metadata = event
@@ -277,7 +279,9 @@ async def run(jobs, cfg, output, run_id):
                     cancelled = True
                 except Exception as exc:
                     result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
-            result.update(index=i, job_id=job_id, kind=job["kind"], model=job.get("model"))
+            result.update(index=i, job_id=job_id, kind=job["kind"], model=job.get("model"),
+                          case=job.get("_case"), assertions={k: v for k, v in job.items()
+                                                           if k.startswith("_")})
             results[i] = result
             with output.open("a") as stream:
                 stream.write(json.dumps(result) + "\n")
@@ -383,10 +387,69 @@ def main():
         log = daemon_log.read().decode("utf-8", errors="replace")
         (directory / "daemon.log").write_text(log)
     tripwires = [line for line in log.splitlines() if TRIPWIRE.search(line)]
+    assertion_failures = []
+    for job, result in zip(jobs, results):
+        if result.get("status") != "ok" or job.get("_warmup"):
+            continue
+        case = job.get("_case", result["job_id"])
+        if "_max_wall_s" in job and result.get("wall_s", float("inf")) > float(job["_max_wall_s"]):
+            assertion_failures.append(
+                f"{case}: wall {result.get('wall_s')}s exceeds {job['_max_wall_s']}s")
+        gpu_names = {str(event.get("gpu_name")) for event in result.get("events", [])
+                     if event.get("gpu_name") not in (None, "")}
+        if job.get("_required_gpu_name") and job["_required_gpu_name"] not in gpu_names:
+            assertion_failures.append(
+                f"{case}: required GPU {job['_required_gpu_name']} absent; observed {sorted(gpu_names)}")
+        if job.get("_forbidden_gpu_name") and job["_forbidden_gpu_name"] in gpu_names:
+            assertion_failures.append(
+                f"{case}: forbidden GPU {job['_forbidden_gpu_name']} executed a stage")
+        if job.get("_forbid_log_regex"):
+            pattern = re.compile(str(job["_forbid_log_regex"]), re.IGNORECASE)
+            matching = [line for line in log.splitlines()
+                        if result["job_id"] in line and pattern.search(line)]
+            if matching:
+                assertion_failures.append(f"{case}: forbidden log pattern matched {len(matching)} lines")
+    reservation_re = re.compile(
+        r"\[job-reservation\] action=(acquire|release) job=(\S+) attempt=(\d+) family=(\S+) cuda=(\d+)")
+    if cfg.getboolean("assert_reservations", fallback=False):
+        active = collections.defaultdict(dict)
+        seen = 0
+        peak_sdxl = collections.Counter()
+        for line in log.splitlines():
+            match = reservation_re.search(line)
+            if not match:
+                continue
+            action, job_id, attempt_id, family, cuda = match.groups()
+            key = (job_id, attempt_id)
+            if action == "acquire":
+                seen += 1
+                held = active[cuda]
+                videos = {"h3", "ltx"}
+                images = {"sdxl", "sd15", "zimage", "flux2", "anima"}
+                if family in videos and any(value in videos for value in held.values()):
+                    assertion_failures.append(
+                        f"cuda:{cuda}: overlapping video reservations at {job_id}")
+                if ((family in videos and any(value in images for value in held.values()))
+                        or (family in images and any(value in videos for value in held.values()))):
+                    assertion_failures.append(
+                        f"cuda:{cuda}: overlapping video/image reservations at {job_id}")
+                held[key] = family
+                peak_sdxl[cuda] = max(peak_sdxl[cuda],
+                                      sum(value == "sdxl" for value in held.values()))
+            else:
+                active[cuda].pop(key, None)
+        if not seen:
+            assertion_failures.append("reservation assertions requested but no telemetry was emitted")
+        minimum = cfg.getint("min_sdxl_concurrency", fallback=0)
+        if minimum and max(peak_sdxl.values(), default=0) < minimum:
+            assertion_failures.append(
+                f"peak SDXL reservation concurrency {max(peak_sdxl.values(), default=0)} is below {minimum}")
     counts = collections.Counter(r["status"] if r else "missing" for r in results)
-    success = (counts["ok"] == len(jobs) and valid_log and not tripwires)
+    success = (counts["ok"] == len(jobs) and valid_log and not tripwires
+               and not assertion_failures)
     summary = {"passed": success, "expected": len(jobs), "counts": dict(counts),
-               "valid_log_window": valid_log, "tripwires": len(tripwires)}
+               "valid_log_window": valid_log, "tripwires": len(tripwires),
+               "assertion_failures": assertion_failures}
     (directory / "summary.json").write_text(json.dumps(summary, indent=2))
     (directory / "tripwires.log").write_text("\n".join(tripwires))
     print(f"[testset] RESULT {json.dumps(summary)}; evidence={directory}", flush=True)

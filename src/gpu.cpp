@@ -1145,6 +1145,9 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                     reservation != job_reservations_.end())
                     reservation->second.established = true;
             }
+            if (inserted_reservation)
+                spdlog::info("[job-reservation] action=acquire job={} attempt={} family={} cuda={}",
+                             stage.job_id(), stage.attempt_id(), family, cuda_index_);
             return true;
         }
     } catch (...) {
@@ -1179,6 +1182,7 @@ std::shared_ptr<const std::string> Gpu::stage_execution_owner(const std::string&
 
 void Gpu::release_stage_claim(const std::string& stage) {
     decltype(stage_claims_)::node_type retired;
+    std::optional<JobReservation> released_reservation;
     {
         std::lock_guard lk(stage_claim_mu_);
         retired = stage_claims_.extract(stage);
@@ -1191,11 +1195,17 @@ void Gpu::release_stage_claim(const std::string& stage) {
                 });
             auto reservation = job_reservations_.find(key);
             if (!another_claim && reservation != job_reservations_.end()
-                && reservation->second.terminal)
+                && reservation->second.terminal) {
+                released_reservation = reservation->second;
                 job_reservations_.erase(reservation);
+            }
         }
     }
     if (!retired.empty() && arena()) arena()->release_execution(stage);
+    if (released_reservation)
+        spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason=terminal",
+                     released_reservation->job, released_reservation->attempt,
+                     released_reservation->family, cuda_index_);
     // Releasing resident ownership may synchronize captured streams. Never
     // hold the card's admission lock while a driver operation can block.
 }
@@ -1236,9 +1246,45 @@ std::size_t Gpu::family_active_jobs(const std::string& family) const {
     return jobs;
 }
 
+bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
+                             std::uint64_t attempt) const {
+    if (family == ModelFamily::Unknown) return true;
+    const auto family_name = std::string(family_to_string(family));
+    const auto own = job.empty() ? std::string{} : job + "@" + std::to_string(attempt);
+    std::lock_guard lk(stage_claim_mu_);
+    std::size_t same_family = 0;
+    std::size_t same_group = 0;
+    for (const auto& [key, held] : job_reservations_) {
+        if (!own.empty() && key == own) continue;
+        const auto held_family = family_from_string(held.family);
+        if ((family_is_video(family) && family_is_image(held_family))
+            || (family_is_image(family) && family_is_video(held_family)))
+            return false;
+        if (held.family == family_name) ++same_family;
+        if (family_is_video(family) && family_is_video(held_family)) ++same_group;
+    }
+    if (const auto limit = max_parallel_.find(family_name);
+        limit != max_parallel_.end() && limit->second >= 0
+        && same_family >= static_cast<std::size_t>(limit->second))
+        return false;
+    if (family_is_video(family)) {
+        if (const auto limit = max_parallel_.find("video");
+            limit != max_parallel_.end() && limit->second >= 0
+            && same_group >= static_cast<std::size_t>(limit->second))
+            return false;
+    }
+    return true;
+}
+
 void Gpu::release_job_reservation(const std::string& job, std::uint64_t attempt) {
     std::lock_guard lk(stage_claim_mu_);
-    job_reservations_.erase(job + "@" + std::to_string(attempt));
+    const auto key = job + "@" + std::to_string(attempt);
+    auto found = job_reservations_.find(key);
+    if (found == job_reservations_.end()) return;
+    const auto family = found->second.family;
+    job_reservations_.erase(found);
+    spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason=moved",
+                 job, attempt, family, cuda_index_);
 }
 
 void Gpu::mark_job_reservation_terminal(const std::string& job, std::uint64_t attempt) {
@@ -1251,7 +1297,12 @@ void Gpu::mark_job_reservation_terminal(const std::string& job, std::uint64_t at
             return item.second.job == job && item.second.attempt == attempt;
         });
     if (claimed) reservation->second.terminal = true;
-    else job_reservations_.erase(reservation);
+    else {
+        const auto family = reservation->second.family;
+        job_reservations_.erase(reservation);
+        spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason=terminal",
+                     job, attempt, family, cuda_index_);
+    }
 }
 
 namespace {

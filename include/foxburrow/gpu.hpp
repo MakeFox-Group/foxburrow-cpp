@@ -217,6 +217,9 @@ public:
     [[nodiscard]] std::size_t active_stage_count() const;
     [[nodiscard]] bool video_stages_active() const;
     [[nodiscard]] std::size_t family_active_jobs(const std::string& family) const;
+    [[nodiscard]] bool accepts_job_family(ModelFamily family,
+                                          const std::string& job = {},
+                                          std::uint64_t attempt = 0) const;
     void mark_job_reservation_terminal(const std::string& job, std::uint64_t attempt);
     void release_job_reservation(const std::string& job, std::uint64_t attempt);
 

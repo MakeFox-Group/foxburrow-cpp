@@ -40,6 +40,7 @@ struct Schedulable {
     // in-flight work on a DRAINING card: a stage of a job already committed
     // there is exempt from the family refusal.
     std::string     job_id{};
+    std::uint64_t   attempt_id = 0;
     OpTag           op_tag;
     ModelRef        model_ref;
     SchedulingClass sched_class = SchedulingClass::Generate;

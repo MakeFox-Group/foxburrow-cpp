@@ -373,6 +373,7 @@ PlacementDecision Scheduler::place(const Stage& stage,
     s.quiet        = quiet;
     s.blocked_gpus = blocked_gpus;
     s.job_id      = stage.job_id();
+    s.attempt_id  = stage.attempt_id();
     s.op_tag      = stage.op_tag();
     s.model_ref   = stage.model_ref();
     // The stage's declared content keep-set, re-queried per candidate card.
@@ -640,6 +641,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // card). This is the auto-route counterpart to the pinned-branch + HTTP gate.
         if (!gpu_op_allowed(static_cast<int>(i), sch.op_tag) || !models_allowed(static_cast<int>(i))) {
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " denies op " + sch.op_tag;
+            continue;
+        }
+        if (!g.accepts_job_family(sch.model_ref.family, sch.job_id, sch.attempt_id)) {
+            deferred_busy = true;
+            last_reason = lane_tag(gpus, static_cast<int>(i))
+                        + " has an incompatible whole-job reservation";
             continue;
         }
 

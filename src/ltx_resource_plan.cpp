@@ -234,6 +234,7 @@ std::vector<StageResourcePlan> dit_plans(const Stage& stage, const Gpu& card,
     for (int depth = 1; depth <= std::min(4, config.num_layers); ++depth) {
         auto streamed = plan;
         streamed.streamed = true; streamed.prefetch_depth = depth;
+        streamed.representation = "ltx-dit-stream-" + std::to_string(depth);
         streamed.resident_weights_bytes -= block_live;
         streamed.streaming_layouts = {{"ltx-block", layout.hash, maximum_entry}};
         streamed.streaming_ring_bytes = ring_bytes(maximum_entry, depth);

@@ -353,7 +353,9 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             if (auto* dispatcher = dispatcher_for_generate()) {
                 for (const int lane : card->lane_indices())
                     preference = std::max(preference, gpu_placement_preference(
-                        dispatcher->gpu_config(lane), defining, job->params().model));
+                        dispatcher->gpu_config(lane), defining,
+                        std::string(family_to_string(job->family())),
+                        job->params().model));
             }
             int video_caps = 0;
             for (const auto family : kVideoFamilies) {

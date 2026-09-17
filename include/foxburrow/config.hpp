@@ -240,6 +240,8 @@ struct CachesConfig {
     // equal RAM). Total pinned RAM = count × mib × (#GPUs).
     int staging_ring_count = 8;
     int staging_buffer_mib = 128;
+    int staging_copy_threads = 4;
+    int staging_copy_chunk_mib = 32;
 };
 
 // Per-card knobs that may live in [defaults] (apply to all GPUs unless

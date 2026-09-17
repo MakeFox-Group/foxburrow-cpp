@@ -1517,7 +1517,10 @@ int main(int argc, char** argv) {
         const std::size_t cnt = std::max<int>(2, ini.caches.staging_ring_count);
         const std::size_t bb  = static_cast<std::size_t>(std::max<int>(32, ini.caches.staging_buffer_mib))
                                 * 1024 * 1024;
-        foxburrow::PinnedStagingRing::instance().configure(cnt, bb);
+        const std::size_t copy_threads = static_cast<std::size_t>(ini.caches.staging_copy_threads);
+        const std::size_t copy_chunk = static_cast<std::size_t>(ini.caches.staging_copy_chunk_mib)
+                                     * 1024 * 1024;
+        foxburrow::PinnedStagingRing::instance().configure(cnt, bb, copy_threads, copy_chunk);
     }
 
     // Model masters remain pageable. Only the fixed transport rings acquire

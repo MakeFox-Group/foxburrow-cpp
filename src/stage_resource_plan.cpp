@@ -251,7 +251,26 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
         if (!projected.valid) continue;
         const auto shared = std::min(projected.shared_bytes, plan.resident_weights_bytes);
         const auto deficit = projected.deficit_bytes;
-        const auto evict_cost = stage_eviction_cost_ms(card, deficit, protected_here);
+        auto evict_cost = stage_eviction_cost_ms(card, deficit, protected_here);
+        // A released execution can remain physically charged until its CUDA
+        // fence retires. Those bytes are reclaimable by the claim path's one
+        // bounded settle, but they are not resident rows and therefore cannot
+        // appear in stage_eviction_cost_ms. Treating that gap as infinity
+        // discarded structurally fitting resident plans and selected block
+        // streaming after the preceding stage had already released its pool.
+        if (!std::isfinite(evict_cost) && deficit) {
+            std::size_t resident_reclaimable = 0;
+            for (const auto& row : residency) {
+                if (!row.bytes || row.pinned || row.policy_pinned
+                    || protected_here.count(row.token)) continue;
+                resident_reclaimable = checked_resource_add(resident_reclaimable, row.bytes);
+            }
+            const auto immediate = std::min(deficit, resident_reclaimable);
+            const auto unsettled = checked_resource_add(arena->pending_free_bytes(),
+                                                        arena->fenced_slot_bytes());
+            if (deficit - immediate <= unsettled)
+                evict_cost = stage_eviction_cost_ms(card, immediate, protected_here);
+        }
         const auto transferred = plan.h2d_bytes();
         const auto warm_credit = std::min(shared, plan.initial_h2d_bytes);
         const double transfer = stage_transfer_cost_ms(card, transferred - warm_credit);

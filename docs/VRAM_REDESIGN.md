@@ -36,6 +36,19 @@ the release gates in CHECKLIST.txt; in particular the prior warm LTX run chose
 block streaming even though the preceding resident run fit, and that selection
 still requires workload proof and correction if reproduced.
 
+The follow-up performance batch keeps resident LTX alternatives eligible when
+their only uncovered deficit is storage already released behind completion
+fences; the physical claim then performs its bounded settle and exact retry.
+Streamed LTX depths now have distinct cost identities, so a measured streamed
+forward cannot overwrite the resident compute model. Pageable H3 text weights
+now fill multiple existing boot-owned pinned-ring buffers concurrently before
+ordered DMA submission. The ring's pinned byte charge is unchanged, and the
+copy width and logical chunk size are INI settings. The acceptance harness now
+requires balanced reservation telemetry, captures status/readiness frames, and
+measures simultaneous SDXL stage intervals rather than inferring execution
+concurrency from reservations alone. The full source build completed; workload
+performance evidence remains pending.
+
 Production scope correction: the owner uses the tagger and does not use
 captioning/VLM inference. Further captioning/VLM redesign and validation are
 out of scope. Completed source edits remain an unvalidated checkpoint; effort

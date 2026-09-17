@@ -921,6 +921,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             get_or<double>(*s, "sdxl_baked_evict_priority", c.caches.sdxl_baked_evict_priority);
         c.caches.staging_ring_count = get_or<int>(*s, "staging_ring_count", c.caches.staging_ring_count);
         c.caches.staging_buffer_mib = get_or<int>(*s, "staging_buffer_mib", c.caches.staging_buffer_mib);
+        c.caches.staging_copy_threads = get_or<int>(
+            *s, "staging_copy_threads", c.caches.staging_copy_threads);
+        c.caches.staging_copy_chunk_mib = get_or<int>(
+            *s, "staging_copy_chunk_mib", c.caches.staging_copy_chunk_mib);
         // Clamped HERE to the gate's own contract [1, 64] so Config is never in an invalid
         // state whichever consumer reads it, and so the reload handler's "changed?" test
         // compares like with like (an out-of-range INI value otherwise reported the key
@@ -933,6 +937,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         // size. Floor each to >= 0 at the parse boundary so no downstream cast
         // can underflow. Non-negative values are unchanged.
         c.caches.staging_buffer_mib = std::max(0, c.caches.staging_buffer_mib);
+        c.caches.staging_copy_threads = std::clamp(c.caches.staging_copy_threads, 1, 64);
+        c.caches.staging_copy_chunk_mib = std::max(1, c.caches.staging_copy_chunk_mib);
     }
 
     if (auto* s = find_section(ini, "defaults")) {

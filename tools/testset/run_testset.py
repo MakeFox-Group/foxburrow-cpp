@@ -109,7 +109,7 @@ def validate_video_result(path, job, timeout):
 
 async def attempt(job, url, job_id, req_id, deadline, payload):
     params = {k: v for k, v in job.items() if k != "kind" and not k.startswith("_")}
-    stages, events, accepted, metadata = [], [], False, None
+    stages, events, stage_timings, accepted, metadata = [], [], [], False, None
     async with websockets.connect(url, max_size=512 * 1024 * 1024,
                                   open_timeout=max(0.1, deadline - time.monotonic()),
                                   close_timeout=2) as ws:
@@ -154,7 +154,7 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                         "type": "result_ack", "job_id": job_id,
                         "result_token": metadata["result_token"]}))
                     return {"status": "ok", "bytes": len(frame), "stages": stages,
-                            "events": events, **artifact}
+                            "events": events, "stage_timings": stage_timings, **artifact}
                 event = json.loads(frame)
                 kind = event.get("type")
                 if kind in ("claim_error", "error"):
@@ -163,6 +163,7 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                     return {"status": "error", "accepted": accepted,
                             "error": event.get("message", event.get("code", "protocol error")),
                             "code": event.get("code"), "stages": stages,
+                            "stage_timings": stage_timings,
                             "retry_after_ms": event.get("retry_after_ms", 1000)}
                 if str(event.get("job_id", "")) != job_id:
                     continue
@@ -173,6 +174,8 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                     stage = event.get("stage_kind") or event.get("stage")
                     if stage:
                         stages.append(stage)
+                elif kind == "stage_timing":
+                    stage_timings.append({"recv_monotonic_ns": time.monotonic_ns(), **event})
                 elif kind == "result_ready":
                     if event.get("req_id") != req_id:
                         raise ValueError("result belongs to another request")
@@ -189,7 +192,8 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                         await ws.send(json.dumps({
                             "type": "result_ack", "job_id": job_id,
                             "result_token": event["result_token"]}))
-                        return {"status": "ok", "stages": stages, "events": events, **artifact}
+                        return {"status": "ok", "stages": stages, "events": events,
+                                "stage_timings": stage_timings, **artifact}
                     if event.get("transport") == "rest":
                         raise ValueError("unexpected REST handoff without negotiation")
                     metadata = event
@@ -232,7 +236,7 @@ async def run_job(job, url, job_id, deadline_s):
             0.01, float(result.get("retry_after_ms", 1000)) / 1000)))
 
 
-async def run(jobs, cfg, output, run_id):
+async def run(jobs, cfg, output, run_id, status_records=None):
     results = [None] * len(jobs)
     error_limit = cfg.getint("max_errors", fallback=0)
     model_error_limit = cfg.getint("max_errors_per_model", fallback=0)
@@ -298,12 +302,33 @@ async def run(jobs, cfg, output, run_id):
             if cancelled:
                 return
 
+    stopped = asyncio.Event()
     tasks = [asyncio.create_task(worker(queues[0]))
              for _ in range(cfg.getint("image_workers"))]
     if video:
         tasks += [asyncio.create_task(worker(queues[1]))
                   for _ in range(cfg.getint("video_workers"))]
-    stopped = asyncio.Event()
+    async def capture_status():
+        try:
+            async with websockets.connect(cfg["url"], max_size=64 * 1024 * 1024,
+                                          close_timeout=2) as ws:
+                await ws.send(json.dumps({"type": "subscribe", "topics": ["status"]}))
+                while not stopped.is_set():
+                    try:
+                        frame = await asyncio.wait_for(ws.recv(), 1.0)
+                    except asyncio.TimeoutError:
+                        continue
+                    if isinstance(frame, bytes):
+                        continue
+                    event = json.loads(frame)
+                    if event.get("type") == "status_update":
+                        status_records.append(
+                            {"recv_monotonic_ns": time.monotonic_ns(), **event})
+        except asyncio.CancelledError:
+            raise
+
+    status_task = (asyncio.create_task(capture_status())
+                   if status_records is not None else None)
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stopped.set)
@@ -318,8 +343,12 @@ async def run(jobs, cfg, output, run_id):
                 task.cancel()
         await completion
     finally:
+        stopped.set()
         stop_wait.cancel()
         await asyncio.gather(stop_wait, return_exceptions=True)
+        if status_task is not None:
+            status_task.cancel()
+            await asyncio.gather(status_task, return_exceptions=True)
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(sig)
     # Never call unsubmitted fixtures failed executions or silently omit them.
@@ -379,7 +408,12 @@ def main():
         (directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
         with tempfile.TemporaryDirectory(prefix="fb-testset-") as fixtures:
             FIXTURE_DIR = fixtures
-            results = asyncio.run(run(jobs, cfg, directory / "jobs.jsonl", run_id))
+            status_records = []
+            results = asyncio.run(run(jobs, cfg, directory / "jobs.jsonl", run_id,
+                                      status_records))
+            with (directory / "status.jsonl").open("w") as stream:
+                for record in status_records:
+                    stream.write(json.dumps(record) + "\n")
         # Read only this run's append window; rotation/truncation invalidates
         # the evidence instead of silently producing a clean count.
         end_stat = log_path.stat()
@@ -388,6 +422,25 @@ def main():
         (directory / "daemon.log").write_text(log)
     tripwires = [line for line in log.splitlines() if TRIPWIRE.search(line)]
     assertion_failures = []
+    if cfg.getboolean("assert_status", fallback=False) and not status_records:
+        assertion_failures.append("status assertions requested but no status_update was captured")
+    for position, status in enumerate(status_records):
+        advertised = collections.Counter()
+        for group in status.get("slots_v2", []) or []:
+            caps = tuple(sorted(str(cap) for cap in group.get("caps", [])))
+            count = group.get("count", 0)
+            if caps and isinstance(count, int) and count >= 0:
+                advertised[caps] += count
+        ready = collections.Counter()
+        for card in status.get("readiness", []) or []:
+            caps = tuple(sorted(str(cap) for cap in card.get("caps", [])))
+            lanes_free = card.get("lanes_free", 0)
+            if caps and isinstance(lanes_free, int) and lanes_free >= 0:
+                ready[caps] += lanes_free
+        if advertised != ready:
+            assertion_failures.append(
+                f"status_update {position}: slots_v2 {dict(advertised)} differs from "
+                f"readiness free lanes {dict(ready)}")
     for job, result in zip(jobs, results):
         if result.get("status") != "ok" or job.get("_warmup"):
             continue
@@ -418,6 +471,7 @@ def main():
         r"\[job-reservation\] action=(acquire|release) job=(\S+) attempt=(\d+) family=(\S+) cuda=(\d+)")
     if cfg.getboolean("assert_reservations", fallback=False):
         active = collections.defaultdict(dict)
+        active_global = {}
         seen = 0
         peak_sdxl = collections.Counter()
         for line in log.splitlines():
@@ -429,6 +483,12 @@ def main():
             if action == "acquire":
                 seen += 1
                 held = active[cuda]
+                if key in active_global:
+                    prior_cuda, prior_family = active_global[key]
+                    assertion_failures.append(
+                        f"duplicate reservation acquire for {job_id}@{attempt_id}: "
+                        f"cuda:{prior_cuda}/{prior_family} then cuda:{cuda}/{family}")
+                active_global[key] = (cuda, family)
                 videos = {"h3", "ltx"}
                 images = {"sdxl", "sd15", "zimage", "flux2", "anima"}
                 if family in videos and any(value in videos for value in held.values()):
@@ -442,13 +502,53 @@ def main():
                 peak_sdxl[cuda] = max(peak_sdxl[cuda],
                                       sum(value == "sdxl" for value in held.values()))
             else:
+                prior = active_global.get(key)
+                if prior is None:
+                    assertion_failures.append(
+                        f"reservation release without acquire for {job_id}@{attempt_id} on cuda:{cuda}")
+                elif prior != (cuda, family):
+                    assertion_failures.append(
+                        f"reservation release mismatch for {job_id}@{attempt_id}: "
+                        f"held cuda:{prior[0]}/{prior[1]}, released cuda:{cuda}/{family}")
+                else:
+                    active_global.pop(key, None)
                 active[cuda].pop(key, None)
         if not seen:
             assertion_failures.append("reservation assertions requested but no telemetry was emitted")
+        if active_global:
+            leaked = ", ".join(
+                f"{job}@{attempt}={family}/cuda:{cuda}"
+                for (job, attempt), (cuda, family) in sorted(active_global.items()))
+            assertion_failures.append("unreleased job reservations at end of run: " + leaked)
         minimum = cfg.getint("min_sdxl_concurrency", fallback=0)
         if minimum and max(peak_sdxl.values(), default=0) < minimum:
             assertion_failures.append(
                 f"peak SDXL reservation concurrency {max(peak_sdxl.values(), default=0)} is below {minimum}")
+    minimum_stage = cfg.getint("min_sdxl_stage_concurrency", fallback=0)
+    if minimum_stage:
+        edges = []
+        for job, result in zip(jobs, results):
+            if job.get("model") != "novaFurryXL_V160":
+                continue
+            for timing in result.get("stage_timings", []):
+                if timing.get("gpu_name") != "5090-1":
+                    continue
+                start, end = timing.get("started_at_ms"), timing.get("ended_at_ms")
+                if isinstance(start, int) and isinstance(end, int) and end > start:
+                    edges.append((start, 1, result["job_id"]))
+                    edges.append((end, -1, result["job_id"]))
+        active_jobs, peak = collections.Counter(), 0
+        for _, delta, job_id in sorted(edges, key=lambda edge: (edge[0], edge[1])):
+            if delta > 0:
+                active_jobs[job_id] += 1
+            else:
+                active_jobs[job_id] -= 1
+                if active_jobs[job_id] <= 0:
+                    active_jobs.pop(job_id, None)
+            peak = max(peak, len(active_jobs))
+        if peak < minimum_stage:
+            assertion_failures.append(
+                f"peak simultaneous SDXL stage execution {peak} is below {minimum_stage}")
     counts = collections.Counter(r["status"] if r else "missing" for r in results)
     success = (counts["ok"] == len(jobs) and valid_log and not tripwires
                and not assertion_failures)

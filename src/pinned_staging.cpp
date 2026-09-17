@@ -12,6 +12,7 @@
 #include "foxburrow/gpus.hpp"      // local sticky-fault exclusion
 
 #include <c10/cuda/CUDAGuard.h>
+#include <ATen/Parallel.h>
 #include <ATen/ops/empty.h>
 #include <spdlog/spdlog.h>
 
@@ -80,13 +81,20 @@ PinnedStagingRing& PinnedStagingRing::instance() {
     return ring;
 }
 
-void PinnedStagingRing::configure(std::size_t count_per_device, std::size_t buffer_bytes) {
+void PinnedStagingRing::configure(std::size_t count_per_device, std::size_t buffer_bytes,
+                                  std::size_t copy_threads,
+                                  std::size_t copy_chunk_bytes) {
     count_per_device_ = std::max<std::size_t>(2, count_per_device);
     buf_bytes_        = std::max<std::size_t>(std::size_t{1} << 20, buffer_bytes);
+    copy_threads_     = std::clamp<std::size_t>(copy_threads, 1, count_per_device_);
+    copy_chunk_bytes_ = std::clamp<std::size_t>(copy_chunk_bytes,
+                                                std::size_t{1} << 20, buf_bytes_);
     spdlog::info("PinnedStagingRing: configured {} × {:.0f} MiB pinned staging buffers "
-                 "per device ({:.2f} GiB/device)",
+                 "per device ({:.2f} GiB/device), {} pageable-copy workers, "
+                 "{:.0f} MiB logical chunks",
                  count_per_device_, buf_bytes_ / (1024.0 * 1024.0),
-                 count_per_device_ * buf_bytes_ / (1024.0 * 1024.0 * 1024.0));
+                 count_per_device_ * buf_bytes_ / (1024.0 * 1024.0 * 1024.0),
+                 copy_threads_, copy_chunk_bytes_ / (1024.0 * 1024.0));
 }
 
 void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
@@ -232,54 +240,68 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
             ring.cv.notify_all();
         }
     } failure{dr};
+    struct Chunk { std::size_t index, offset, bytes; };
     while (off < bytes) {
-        const std::size_t n = std::min(buf_bytes_, bytes - off);
+        std::vector<Chunk> wave;
+        wave.reserve(copy_threads_);
+        while (wave.size() < copy_threads_ && off < bytes) {
+            std::size_t idx;
+            {
+                std::unique_lock<std::mutex> lk(dr.mu);
+                if (dr.free.empty()) dr.freelist_waits.fetch_add(1, std::memory_order_relaxed);
+                dr.cv.wait(lk, [&] {
+                    return dr.transfer_failed.load(std::memory_order_acquire) || !dr.free.empty();
+                });
+                if (dr.transfer_failed.load(std::memory_order_acquire))
+                    throw std::runtime_error("pinned_staging: device staging buffers are quarantined");
+                idx = dr.free.front();
+                dr.free.pop_front();
+            }
+            Buf& b = dr.bufs[idx];
+            if (b.ev_pending) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (auto e = cudaEventSynchronize(b.ev); e != cudaSuccess)
+                    throw_staging_cuda_error(device_index, "cudaEventSynchronize", e);
+                dr.ev_syncs.fetch_add(1, std::memory_order_relaxed);
+                dr.ev_block_ns.fetch_add(static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t0).count()),
+                    std::memory_order_relaxed);
+                b.ev_pending = false;
+            }
+            const auto n = std::min(copy_chunk_bytes_, bytes - off);
+            wave.push_back({idx, off, n});
+            off += n;
+        }
 
-        std::size_t idx;
-        {
-            std::unique_lock<std::mutex> lk(dr.mu);
-            if (dr.free.empty()) dr.freelist_waits.fetch_add(1, std::memory_order_relaxed);
-            dr.cv.wait(lk, [&] {
-                return dr.transfer_failed.load(std::memory_order_acquire) || !dr.free.empty();
+        at::parallel_for(0, static_cast<std::int64_t>(wave.size()), 1,
+            [&](std::int64_t begin, std::int64_t end) {
+                for (auto i = begin; i < end; ++i) {
+                    const auto& chunk = wave[static_cast<std::size_t>(i)];
+                    std::memcpy(dr.bufs[chunk.index].ptr,
+                                s + chunk.offset, chunk.bytes);
+                }
             });
-            if (dr.transfer_failed.load(std::memory_order_acquire))
-                throw std::runtime_error("pinned_staging: device staging buffers are quarantined");
-            idx = dr.free.front();   // FIFO: oldest buffer, DMA most likely done
-            dr.free.pop_front();
-        }
-        Buf& b = dr.bufs[idx];
-        if (b.ev_pending) {
-            // Reuse caught up with an in-flight DMA. Time it: this is the ring's
-            // real backpressure signal and the only thing that tells us whether
-            // the depth is right (see DeviceRing's counters).
-            const auto t0 = std::chrono::steady_clock::now();
-            if (auto e = cudaEventSynchronize(b.ev); e != cudaSuccess)
-                throw_staging_cuda_error(device_index, "cudaEventSynchronize", e);
-            const auto dt = std::chrono::steady_clock::now() - t0;
-            dr.ev_syncs.fetch_add(1, std::memory_order_relaxed);
-            dr.ev_block_ns.fetch_add(
-                static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count()),
-                std::memory_order_relaxed);
-            b.ev_pending = false;
-        }
-        dr.chunks.fetch_add(1, std::memory_order_relaxed);
-        dr.bytes_staged.fetch_add(n, std::memory_order_relaxed);
 
-        std::memcpy(b.ptr, s + off, n);                                      // pageable -> pinned
-        if (auto e = cudaMemcpyAsync(d + off, b.ptr, n, cudaMemcpyHostToDevice, stream);
-            e != cudaSuccess)
-            throw_staging_cuda_error(device_index, "cudaMemcpyAsync", e);
-        if (auto e = cudaEventRecord(b.ev, stream); e != cudaSuccess)
-            throw_staging_cuda_error(device_index, "cudaEventRecord", e);
-        b.ev_pending = true;
-
-        {
-            std::lock_guard<std::mutex> lk(dr.mu);
-            dr.free.push_back(idx);
+        // Preserve caller-stream order. Any consumer submitted after this call
+        // sees every DMA ahead of it, exactly as on the former serial path.
+        for (const auto chunk : wave) {
+            Buf& b = dr.bufs[chunk.index];
+            dr.chunks.fetch_add(1, std::memory_order_relaxed);
+            dr.bytes_staged.fetch_add(chunk.bytes, std::memory_order_relaxed);
+            if (auto e = cudaMemcpyAsync(d + chunk.offset, b.ptr, chunk.bytes,
+                                         cudaMemcpyHostToDevice, stream);
+                e != cudaSuccess)
+                throw_staging_cuda_error(device_index, "cudaMemcpyAsync", e);
+            if (auto e = cudaEventRecord(b.ev, stream); e != cudaSuccess)
+                throw_staging_cuda_error(device_index, "cudaEventRecord", e);
+            b.ev_pending = true;
+            {
+                std::lock_guard<std::mutex> lk(dr.mu);
+                dr.free.push_back(chunk.index);
+            }
+            dr.cv.notify_one();
         }
-        dr.cv.notify_one();
-        off += n;
     }
     failure.complete = true;
 }

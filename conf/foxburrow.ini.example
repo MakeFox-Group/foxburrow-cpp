@@ -195,6 +195,8 @@ materialise_threads = 0
 # staging capacity is ring_count * buffer_mib, outside the host-master budget.
 # staging_ring_count = 8
 # staging_buffer_mib = 128
+# staging_copy_threads = 4
+# staging_copy_chunk_mib = 32
 
 # -----------------------------------------------------------------------------
 # Per-card defaults. Each [GPU-...] section may override any key listed below.

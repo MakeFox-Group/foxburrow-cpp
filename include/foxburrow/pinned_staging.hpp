@@ -25,7 +25,8 @@ public:
 
     // Record the per-device ring geometry (count of buffers and bytes each).
     // Does not allocate; call before preallocate(). Safe to call once at start.
-    void configure(std::size_t count_per_device, std::size_t buffer_bytes);
+    void configure(std::size_t count_per_device, std::size_t buffer_bytes,
+                   std::size_t copy_threads, std::size_t copy_chunk_bytes);
 
     // Allocate every device's ring up front. `device_nodes[d]` is the NUMA node
     // of CUDA device d; a negative entry denotes a disabled device.
@@ -42,9 +43,10 @@ public:
 
     // Stream `bytes` from PAGEABLE host `src` to `dst` on device `device_index`,
     // chunked through that device's ring on `stream` (async w.r.t. the host;
-    // ordered on `stream`). The per-chunk host memcpy is synchronous, but each
-    // DMA is enqueued and overlapped with the next chunk's memcpy. Returns once
-    // all chunks are enqueued on `stream`; the caller syncs `stream` as usual.
+    // ordered on `stream`). A bounded group of pageable snapshots fills distinct
+    // retained buffers concurrently; their DMAs are then enqueued in offset
+    // order and overlap the following group. Returns once all chunks are
+    // enqueued on `stream`; the caller syncs `stream` as usual.
     // A staging CUDA failure throws and quarantines the device's staging
     // buffers. Their pinned storage is retained without reuse for the process
     // lifetime, because a failed completion event cannot prove DMA is finished.
@@ -117,6 +119,8 @@ private:
     std::vector<std::unique_ptr<DeviceRing>> rings_;
     std::size_t  count_per_device_ = 8;
     std::size_t  buf_bytes_        = 256ULL * 1024 * 1024;
+    std::size_t  copy_threads_     = 4;
+    std::size_t  copy_chunk_bytes_ = 32ULL * 1024 * 1024;
     bool transfers_initialized_ = false;
 };
 

@@ -400,6 +400,11 @@ def main():
         if job.get("_required_gpu_name") and job["_required_gpu_name"] not in gpu_names:
             assertion_failures.append(
                 f"{case}: required GPU {job['_required_gpu_name']} absent; observed {sorted(gpu_names)}")
+        if job.get("_required_gpu_name"):
+            unexpected = gpu_names - {job["_required_gpu_name"], "CPU"}
+            if unexpected:
+                assertion_failures.append(
+                    f"{case}: stages escaped required GPU onto {sorted(unexpected)}")
         if job.get("_forbidden_gpu_name") and job["_forbidden_gpu_name"] in gpu_names:
             assertion_failures.append(
                 f"{case}: forbidden GPU {job['_forbidden_gpu_name']} executed a stage")

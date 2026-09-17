@@ -261,6 +261,19 @@ at::Tensor convolution_meta_impl(const at::Tensor& input, const at::Tensor& weig
         geometry.weight_shape = weight.sizes().vec();
         geometry.input_strides = normalized.strides().vec();
         geometry.weight_strides = weight.strides().vec();
+        // Shape-only module construction can leave an expanded Meta filter
+        // with zero strides even though inference binds dense checkpoint
+        // storage into that parameter before execution. Plan the bound storage
+        // layout; cuDNN cannot consume an overlapping filter descriptor.
+        if (std::any_of(geometry.weight_strides.begin(), geometry.weight_strides.end(),
+                        [](std::int64_t value) { return value <= 0; })) {
+            geometry.weight_strides.assign(geometry.weight_shape.size(), 1);
+            std::int64_t stride = 1;
+            for (std::size_t axis = geometry.weight_shape.size(); axis-- > 0;) {
+                geometry.weight_strides[axis] = stride;
+                stride *= geometry.weight_shape[axis];
+            }
+        }
         geometry.stride = stride.vec(); geometry.padding = padding.vec();
         geometry.dilation = dilation.vec(); geometry.output_padding = output_padding.vec();
         geometry.transposed = transposed; geometry.groups = groups;

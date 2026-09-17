@@ -2052,10 +2052,7 @@ public:
     StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>& inputs) const override {
-        // clamp/add/multiply/round can retain three float outputs while the
-        // byte conversion is allocated. The source bus tensor is charged by
-        // its producer and is deliberately not duplicated here.
-        return {image_pack_resource_plan(inputs, 3)};
+        return {image_pack_resource_plan(inputs, 1)};
     }
 
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();

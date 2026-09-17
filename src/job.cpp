@@ -723,7 +723,7 @@ GenerateJob::GenerateJob(JobId id, ModelFamily family, GenerateParams params)
     // real output resolution, and the submit-time wont_fit check sees the truth.
     if (family_ == ModelFamily::SDXL) {
         constexpr int kMaxEdge = 8192;
-        const auto round8 = [](int value) {
+        const auto round8 = [kMaxEdge](int value) {
             value = std::clamp(value, 1, kMaxEdge);
             return std::max(8, ((value + 4) / 8) * 8);
         };

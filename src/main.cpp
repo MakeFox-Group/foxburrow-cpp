@@ -2526,6 +2526,14 @@ int main(int argc, char** argv) {
                     spdlog::info("model loader gate: max {} concurrent disk loads (reloaded)",
                                  foxburrow::model_loader_gate().permits());
                 }
+                // Placement policy is consulted under each worker's gpu_mu,
+                // while family/group limits live on the physical card under
+                // its stage-claim mutex. Replace both from one validated INI
+                // snapshot so bans, preferences and video:1 take effect
+                // together and the next status frame advertises the same law.
+                dispatcher.reload_gpu_policy(new_ini);
+                applied.push_back("gpu.policy");
+                applied.push_back("gpu.max_parallel");
                 spdlog::info("config reload from '{}': {} key(s) applied",
                              ini_path, applied.size());
             } catch (const std::exception& e) {

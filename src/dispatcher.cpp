@@ -2137,28 +2137,53 @@ GpuConfig Dispatcher::gpu_config(int worker_index) const {
     return w->gpu;
 }
 
+void Dispatcher::reload_gpu_policy(const foxburrow::Config& config) {
+    if (!registry_) throw std::logic_error("GPU policy reload preceded model registry");
+    std::unordered_map<std::string, GpuConfig> by_uuid;
+    for (const auto& gpu : config.gpus) {
+        if (!gpu.enabled) continue;
+        if (!by_uuid.emplace(gpu.uuid, gpu).second)
+            throw std::runtime_error("duplicate enabled GPU section during policy reload: " + gpu.uuid);
+    }
+
+    const auto extra = non_registry_model_groups();
+    for (auto& [uuid, gpu] : by_uuid)
+        finalize_gpu_model_gates(gpu, *registry_, extra, true);
+
+    // Validate the complete replacement before changing any live worker.
+    for (const auto& worker : workers_) {
+        std::shared_lock lk(worker->gpu_mu);
+        if (!by_uuid.contains(worker->gpu.uuid))
+            throw std::runtime_error("GPU policy reload cannot disable or remove live card "
+                                     + worker->gpu.uuid);
+    }
+
+    std::set<int> configured_cards;
+    for (auto& worker : workers_) {
+        std::string uuid;
+        {
+            std::shared_lock lk(worker->gpu_mu);
+            uuid = worker->gpu.uuid;
+        }
+        GpuConfig replacement = by_uuid.at(uuid);
+        {
+            std::unique_lock lk(worker->gpu_mu);
+            worker->gpu = std::move(replacement);
+        }
+        const int device = worker->device.index();
+        if (configured_cards.insert(device).second)
+            Gpus::instance().card(device).set_max_parallel(
+                eff_max_parallel(by_uuid.at(uuid), config.defaults));
+    }
+    fire_status_dirty();
+}
+
 torch::Device Dispatcher::worker_device(int worker_index) const {
     if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
         throw std::out_of_range("Dispatcher::worker_device: index out of range");
     }
     return workers_[worker_index]->device;
 }
-
-// ===========================================================================
-// Async job path.
-// ===========================================================================
-
-
-
-
-
-
-// Quarantine a worker. Idempotent — repeated calls overwrite the reason
-// but never re-trigger the recovery thread (it watches health_cv
-// state changes). Marks the status broadcaster dirty so the bot sees
-// zero capacity on this card immediately. The recovery thread (started
-// at Worker construction) will attempt a clean teardown + probe to
-
 
 namespace {
 bool gpu_has_available_tagger(const GpuConfig& gpu, const std::vector<std::string>& names) {

@@ -599,6 +599,11 @@ std::map<std::string, int> parse_max_parallel(const Section& s,
                 "config: [" + where + "] max_parallel " + key +
                 " must be >= 0 (0 disables the type on this card)");
         }
+        if (key == "video" && n != 1) {
+            throw std::runtime_error(
+                "config: [" + where + "] max_parallel video must be 1; "
+                "video jobs are exclusive for the lifetime of the job");
+        }
         out[key] = n;
     }
     return out;

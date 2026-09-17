@@ -270,10 +270,8 @@ struct DefaultsConfig {
     // with the config above four bgremove jobs may run in parallel. Absence
     // means "no opinion", never "one".
     //
-    // ONE EXCEPTION, applied in eff_max_parallel(): h3 defaults to 1. Its
-    // working set is too large for two concurrent jobs on any card in the fleet,
-    // so leaving it uncapped by omission is a misconfiguration rather than a
-    // choice. An explicit h3:N still wins.
+    // Video is always exclusive by default. An explicit family cap may further
+    // restrict one engine, but may not make two video jobs share a card.
     //
     // Keys are family names as they appear in a job: sdxl, anima, ltx, wan,
     // zimage, flux2 — plus the standalone kinds upscale, bgremove, vlm, tag.
@@ -1275,7 +1273,7 @@ inline int eff_vae_tile_batch(const GpuConfig& g, const DefaultsConfig& d) {
 // [defaults] or the card's own section wins.
 inline std::map<std::string, int>
 eff_max_parallel(const GpuConfig& g, const DefaultsConfig& d) {
-    std::map<std::string, int> out = { {"h3", 1} };
+    std::map<std::string, int> out = { {"video", 1} };
     for (const auto& [k, v] : d.max_parallel) out[k] = v;
     for (const auto& [k, v] : g.max_parallel) out[k] = v;
     return out;

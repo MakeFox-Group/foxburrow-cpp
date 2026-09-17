@@ -221,6 +221,11 @@ hires_cache_interval   = 5
 overprovision_resident = 2
 overprovision_cold     = 0
 
+# Every video family shares this physical-card job cap. It spans all stages
+# and the gaps between them, so H3 and LTX cannot overlap each other or a
+# second job from the same engine on one card.
+max_parallel = video:1
+
 
 
 # VAE tile-batched forward — pack this many tiles into one VAE forward call.

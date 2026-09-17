@@ -254,6 +254,11 @@ public:
     // the dispatcher worker loop (e.g. the /tag and /bgremove endpoints).
     GpuConfig gpu_config(int worker_index) const;
 
+    // Atomically replace the runtime-safe placement policy read by workers and
+    // refresh the physical-card family caps. Device membership and lane counts
+    // remain startup geometry and must match the live dispatcher.
+    void reload_gpu_policy(const foxburrow::Config& config);
+
     // Expand allow_models / deny_models GROUP ALIASES (e.g. `sdxl_checkpoints`) into
     // concrete model names for every worker. Needs the registry, so it can't run during
     // INI parse — call it once after construction (the directory scan completes in the

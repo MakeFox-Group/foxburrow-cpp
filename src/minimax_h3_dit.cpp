@@ -12,6 +12,7 @@
 #include "foxburrow/sage3.hpp"
 #include "foxburrow/fbcache.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn
 #include "foxburrow/runtime_tuning.hpp"  // [minimax_h3] sage / fbcache toggles
+#include "foxburrow/stage_bus.hpp"       // active job identity for stream telemetry
 #include "foxburrow/fbcache.hpp"         // First-Block-Cache step skipping
 #include "foxburrow/h3_attn_profile.hpp" // sparse-attention feasibility probe
 #include "foxburrow/nvfp4_native.hpp"
@@ -1568,8 +1569,10 @@ void MinimaxH3DiTImpl::load_block(int i) {
         if (n % 50 == 0) {
             const double mib = acc.bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
             const double sec = acc.micros.load(std::memory_order_relaxed) / 1e6;
-            spdlog::info("[minimax-h3] STREAM H2D: {} blocks, {:.0f} MiB "
-                         "staged/submitted in {:.1f} s through the boot transport ring",
+            spdlog::info("[minimax-h3] STREAM H2D job={} attempt={} cuda={}: "
+                         "{} blocks, {:.0f} MiB staged/submitted in {:.1f} s "
+                         "through the boot transport ring",
+                         stage_load_job_id(), stage_load_attempt_id(), device_.index(),
                          n, mib, sec);
         }
     }

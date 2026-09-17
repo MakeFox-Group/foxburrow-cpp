@@ -417,11 +417,18 @@ def main():
         # Read only this run's append window; rotation/truncation invalidates
         # the evidence instead of silently producing a clean count.
         end_stat = log_path.stat()
-        valid_log = (end_stat.st_ino == start_stat.st_ino and end_stat.st_size >= offset)
+        # Every accepted daemon job emits lifecycle and RTT telemetry. Merely
+        # retaining the inode and old EOF is not evidence: a daemon started
+        # with another log sink used to produce an empty window that appeared
+        # valid and consequently reported zero tripwires and zero streaming.
+        valid_log = (end_stat.st_ino == start_stat.st_ino and end_stat.st_size > offset)
         log = daemon_log.read().decode("utf-8", errors="replace")
         (directory / "daemon.log").write_text(log)
     tripwires = [line for line in log.splitlines() if TRIPWIRE.search(line)]
     assertion_failures = []
+    if not valid_log:
+        assertion_failures.append(
+            "daemon log did not append after the captured offset; telemetry window is invalid")
     if cfg.getboolean("assert_status", fallback=False) and not status_records:
         assertion_failures.append("status assertions requested but no status_update was captured")
     for position, status in enumerate(status_records):
@@ -441,15 +448,48 @@ def main():
             assertion_failures.append(
                 f"status_update {position}: slots_v2 {dict(advertised)} differs from "
                 f"readiness free lanes {dict(ready)}")
+    successful_ids = {result["job_id"] for result in results
+                      if result.get("status") == "ok"}
+    # A non-empty window can still belong to an unrelated process. Each
+    # successful daemon job must identify itself in its own telemetry window.
+    for job_id in sorted(successful_ids):
+        if job_id not in log:
+            assertion_failures.append(
+                f"{job_id}: absent from daemon telemetry window")
     for job, result in zip(jobs, results):
-        if result.get("status") != "ok" or job.get("_warmup"):
+        if result.get("status") != "ok":
             continue
         case = job.get("_case", result["job_id"])
-        if "_max_wall_s" in job and result.get("wall_s", float("inf")) > float(job["_max_wall_s"]):
+        terminal = [event for event in result.get("events", [])
+                    if event.get("new_state") == "done"]
+        if len(terminal) != 1:
+            assertion_failures.append(
+                f"{case}: expected exactly one terminal done event, observed {len(terminal)}")
+            terminal_event = {}
+        else:
+            terminal_event = terminal[0]
+            queue_ms = terminal_event.get("queue_ms")
+            exec_ms = terminal_event.get("exec_ms")
+            if (not isinstance(queue_ms, (int, float)) or not math.isfinite(queue_ms)
+                    or queue_ms < 0 or not isinstance(exec_ms, (int, float))
+                    or not math.isfinite(exec_ms) or exec_ms < 0):
+                assertion_failures.append(
+                    f"{case}: terminal timing is absent, non-finite, or negative")
+        # Warmups must still prove correctness, placement, reservations and
+        # streaming policy. They are exempt only from performance ceilings.
+        if (not job.get("_warmup") and "_max_wall_s" in job
+                and result.get("wall_s", float("inf")) > float(job["_max_wall_s"])):
             assertion_failures.append(
                 f"{case}: wall {result.get('wall_s')}s exceeds {job['_max_wall_s']}s")
+        if not job.get("_warmup") and "_max_exec_s" in job:
+            exec_s = terminal_event.get("exec_ms", float("inf")) / 1000.0
+            if exec_s > float(job["_max_exec_s"]):
+                assertion_failures.append(
+                    f"{case}: execution {exec_s:.3f}s exceeds {job['_max_exec_s']}s")
         gpu_names = {str(event.get("gpu_name")) for event in result.get("events", [])
                      if event.get("gpu_name") not in (None, "")}
+        gpu_uuids = {str(event.get("gpu_uuid")) for event in result.get("events", [])
+                     if event.get("gpu_uuid") not in (None, "", "CPU")}
         if job.get("_required_gpu_name") and job["_required_gpu_name"] not in gpu_names:
             assertion_failures.append(
                 f"{case}: required GPU {job['_required_gpu_name']} absent; observed {sorted(gpu_names)}")
@@ -461,6 +501,22 @@ def main():
         if job.get("_forbidden_gpu_name") and job["_forbidden_gpu_name"] in gpu_names:
             assertion_failures.append(
                 f"{case}: forbidden GPU {job['_forbidden_gpu_name']} executed a stage")
+        if job.get("_required_gpu_uuid") and job["_required_gpu_uuid"] not in gpu_uuids:
+            assertion_failures.append(
+                f"{case}: required GPU UUID {job['_required_gpu_uuid']} absent; "
+                f"observed {sorted(gpu_uuids)}")
+        if job.get("_required_gpu_uuid"):
+            unexpected = gpu_uuids - {job["_required_gpu_uuid"]}
+            if unexpected:
+                assertion_failures.append(
+                    f"{case}: stages escaped required GPU UUID onto {sorted(unexpected)}")
+        if job.get("_forbidden_gpu_uuid") and job["_forbidden_gpu_uuid"] in gpu_uuids:
+            assertion_failures.append(
+                f"{case}: forbidden GPU UUID {job['_forbidden_gpu_uuid']} executed a stage")
+        gpu_events = [event for event in result.get("events", [])
+                      if event.get("gpu_index", -1) >= 0]
+        if gpu_events and any(not event.get("gpu_uuid") for event in gpu_events):
+            assertion_failures.append(f"{case}: GPU stage event omitted stable GPU UUID")
         if job.get("_forbid_log_regex"):
             pattern = re.compile(str(job["_forbid_log_regex"]), re.IGNORECASE)
             matching = [line for line in log.splitlines()
@@ -472,6 +528,8 @@ def main():
     if cfg.getboolean("assert_reservations", fallback=False):
         active = collections.defaultdict(dict)
         active_global = {}
+        acquisitions = collections.Counter()
+        releases = collections.Counter()
         seen = 0
         peak_sdxl = collections.Counter()
         for line in log.splitlines():
@@ -482,6 +540,7 @@ def main():
             key = (job_id, attempt_id)
             if action == "acquire":
                 seen += 1
+                acquisitions[job_id] += 1
                 held = active[cuda]
                 if key in active_global:
                     prior_cuda, prior_family = active_global[key]
@@ -502,6 +561,7 @@ def main():
                 peak_sdxl[cuda] = max(peak_sdxl[cuda],
                                       sum(value == "sdxl" for value in held.values()))
             else:
+                releases[job_id] += 1
                 prior = active_global.get(key)
                 if prior is None:
                     assertion_failures.append(
@@ -520,6 +580,14 @@ def main():
                 f"{job}@{attempt}={family}/cuda:{cuda}"
                 for (job, attempt), (cuda, family) in sorted(active_global.items()))
             assertion_failures.append("unreleased job reservations at end of run: " + leaked)
+        for job_id in sorted(successful_ids):
+            if acquisitions[job_id] == 0:
+                assertion_failures.append(
+                    f"{job_id}: successful GPU job emitted no reservation acquire")
+            if acquisitions[job_id] != releases[job_id]:
+                assertion_failures.append(
+                    f"{job_id}: reservation acquire/release count differs "
+                    f"({acquisitions[job_id]}/{releases[job_id]})")
         minimum = cfg.getint("min_sdxl_concurrency", fallback=0)
         if minimum and max(peak_sdxl.values(), default=0) < minimum:
             assertion_failures.append(

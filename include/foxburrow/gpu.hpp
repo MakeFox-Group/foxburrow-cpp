@@ -215,6 +215,9 @@ public:
     [[nodiscard]] std::vector<std::string> active_stage_jobs() const;
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> active_stage_models() const;
     [[nodiscard]] std::size_t active_stage_count() const;
+    [[nodiscard]] std::size_t job_reservation_count() const;
+    [[nodiscard]] bool has_job_reservation(const std::string& job,
+                                           std::uint64_t attempt) const;
     [[nodiscard]] bool video_stages_active() const;
     [[nodiscard]] std::size_t family_active_jobs(const std::string& family) const;
     [[nodiscard]] bool accepts_job_family(ModelFamily family,

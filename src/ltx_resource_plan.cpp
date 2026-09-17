@@ -189,7 +189,35 @@ std::vector<StageResourcePlan> dit_plans(const Stage& stage, const Gpu& card,
             lora_key + ":" + mode, dtype, ModelSubkind::LtxDit, "ltx_dit")};
     };
     make_identity(plan);
-    std::vector<StageResourcePlan> plans{plan};
+    std::vector<StageResourcePlan> plans;
+    // A captured forward retains one complete execution pool at stable virtual
+    // addresses for the lifetime of the DiT copy.  The metadata trace's
+    // best-fit pool high-water is the conservative byte-exact bound for that
+    // storage: it covers every tensor allocation made by the same forward plus
+    // the sampler's surrounding tensors.  Charge a distinct alternative so a
+    // card may select graph replay only when it can own both the ordinary stage
+    // workspace and the captured pool.  The eager resident alternative remains
+    // available when that additional durable storage does not fit.
+    //
+    // First-block cache changes which blocks execute on every step and cannot
+    // replay a fixed graph.  Mirror forward_av_graphed's eligibility rule here
+    // so the scheduler never buys graph storage for an execution that must use
+    // eager forwards.
+    if (ltx_cuda_graph_enabled()
+        && !(runtime_tuning().ltx_fbcache && request.steps > 12)) {
+        auto graph = plan;
+        graph.representation = "ltx-dit-cuda-graph";
+        graph.graph_storage_bytes = graph.workspace_reuse_bytes;
+        // Graph replay submits the captured forward as one driver operation per
+        // diffusion step.  Arithmetic is unchanged; only the thousands of
+        // eager launches represented by operator_invocations are collapsed.
+        // This distinction lets measured launch cost select the graph while
+        // preserving the ordinary compute-operation price.
+        graph.operator_invocations = static_cast<std::uint64_t>(
+            std::max(1, request.steps));
+        plans.push_back(std::move(graph));
+    }
+    plans.push_back(plan);
     // Replay each actual block loader once to measure its bump allocation
     // sequence. A ring retains temporary load storage until that block retires.
     std::size_t maximum_entry = 0, block_live = 0, block_h2d = 0;

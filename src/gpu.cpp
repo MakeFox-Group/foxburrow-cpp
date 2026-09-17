@@ -1244,6 +1244,14 @@ std::size_t Gpu::active_stage_count() const {
     std::lock_guard lk(stage_claim_mu_);
     return stage_claims_.size();
 }
+std::size_t Gpu::job_reservation_count() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return job_reservations_.size();
+}
+bool Gpu::has_job_reservation(const std::string& job, std::uint64_t attempt) const {
+    std::lock_guard lk(stage_claim_mu_);
+    return job_reservations_.count(job + "@" + std::to_string(attempt)) != 0;
+}
 bool Gpu::video_stages_active() const {
     std::lock_guard lk(stage_claim_mu_);
     for (const auto& [id, claim] : stage_claims_)

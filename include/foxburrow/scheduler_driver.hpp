@@ -108,6 +108,7 @@ public:
 
 private:
     void loop();
+    void reconcile_video_demand(WorkQueue& wq);
     void run_stage_pool_tick(WorkQueue& wq);   // all ready GPU stages use this dispatch path
     void run_prep_on_cpu(const std::shared_ptr<Stage>& s);  // off-GPU CPU bake (no set_busy/bump_pending)
     void wake();
@@ -143,6 +144,11 @@ private:
         std::weak_ptr<Stage> stage;
     };
     std::unordered_map<StageId, HostDeferred> host_deferred_;
+    // Pre-first-stage card ownership for queued video attempts. The durable
+    // Gpu reservation takes over after the first successful physical claim;
+    // this map prevents image admission from reopening during decomposition,
+    // CPU preparation, or a transient placement refusal before that claim.
+    std::unordered_map<std::string, int> video_drain_card_;
 
     // Event subscriptions held so we can unsubscribe at shutdown.
     SubscriberId sub_job_submitted_ = 0;

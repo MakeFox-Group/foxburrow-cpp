@@ -14,6 +14,28 @@ release gates are in [CHECKLIST.txt](../CHECKLIST.txt). The fourth complete mixe
 Keep Restart=no and loopback isolation. Remote hosts remain read-only.
 Current owner instructions in REQUIREMENTS.md supersede older plans below.
 
+September 17 administrative restoration audit: commits `fdacdd89` and
+`3a3bdf6e` removed durable whole-job/card policy while replacing the execution
+mechanism. The current restoration keeps exact per-stage physical commitments
+and restores the lost administrative guarantees on top of them: per-attempt
+card reservations through DAG gaps, video/image exclusion, `video:1`, stable
+queued-video drain ownership, video-first decomposition, policy-aware drain
+selection, physical-card retry exclusion, accepted-but-unplaced backpressure,
+and multi-lane truthful openings. Ordinary placement and the physical claim
+both revalidate stage/model policy. The obsolete accept gate, planner shadow,
+whole-job byte guesses, and tail dispatcher remain deleted.
+
+The same audit found two removed performance paths. H3 exact text embeddings
+are again cached by encoder content, prompt, and keyframe content with the INI
+entry limit; a hit skips both encoder loading and execution without weakening
+the required text-encoder unload before DiT. LTX graph execution now has an
+explicitly funded plan alternative instead of being unreachable because every
+plan declared zero graph storage. This source batch has not yet been built or
+accepted through the real protocol. The measured performance blockers remain
+the release gates in CHECKLIST.txt; in particular the prior warm LTX run chose
+block streaming even though the preceding resident run fit, and that selection
+still requires workload proof and correction if reproduced.
+
 Production scope correction: the owner uses the tagger and does not use
 captioning/VLM inference. Further captioning/VLM redesign and validation are
 out of scope. Completed source edits remain an unvalidated checkpoint; effort

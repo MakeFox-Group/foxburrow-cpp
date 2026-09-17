@@ -253,7 +253,15 @@ void SchedulerDriver::loop() {
             if (stop_.load(std::memory_order_acquire)) break;
         }
         auto& wq = WorkQueue::instance();
-        for (auto& job : wq.jobs_needing_decomposition()) {
+        auto undecomposed = wq.jobs_needing_decomposition();
+        // Video must establish its drain before a later image job can refill
+        // the card in this same tick. Stable ordering preserves FIFO within
+        // each class.
+        std::stable_partition(undecomposed.begin(), undecomposed.end(), [](const auto& job) {
+            const auto* generate = dynamic_cast<const GenerateJob*>(job.get());
+            return generate && family_is_video(generate->family());
+        });
+        for (auto& job : undecomposed) {
             try {
                 StageDecomposerCtx ctx{job->id(), job->sched_class()};
                 auto stages = job->decompose(ctx);
@@ -263,46 +271,7 @@ void SchedulerDriver::loop() {
                 wq.on_job_failed(*job, std::string("decompose failed: ") + e.what());
             }
         }
-        // Reserve one capable physical card for every live video family before
-        // its CPU preparation completes. This is the IMAGE -> DRAINING part of
-        // the card mode: existing image reservations finish, while new image
-        // work stops entering the card so video cannot lose its home during a
-        // five-to-ten-second host-preparation gap.
-        if (Gpus::initialised()) {
-            auto& gpus = Gpus::instance();
-            for (auto* card : gpus.all()) card->set_video_demanded(false);
-            for (const auto& job : wq.list_jobs()) {
-                const auto state = job->state();
-                if (state == JobState::Done || state == JobState::Failed
-                    || state == JobState::Cancelled) continue;
-                const auto* generate = dynamic_cast<const GenerateJob*>(job.get());
-                if (!generate || !family_is_video(generate->family())) continue;
-                const auto family = generate->family();
-                const auto family_name = std::string(family_to_string(family));
-                Gpu* selected = nullptr;
-                for (auto* card : gpus.all()) {
-                    if (card->family_active_jobs(family_name) > 0) {
-                        selected = card;
-                        break;
-                    }
-                }
-                if (!selected) {
-                    const std::string defining = family_name + "_text_encode";
-                    for (auto* card : gpus.all()) {
-                        if (card->power_status() != Gpu::Power::Online) continue;
-                        bool allowed = false;
-                        for (const int lane : card->lane_indices())
-                            allowed = allowed || (gpu_op_allowed(lane, defining)
-                                && gpu_model_allowed(lane, generate->params().model));
-                        if (!allowed) continue;
-                        if (!selected || card->properties().multiProcessorCount
-                                               > selected->properties().multiProcessorCount)
-                            selected = card;
-                    }
-                }
-                if (selected) selected->set_video_demanded(true);
-            }
-        }
+        reconcile_video_demand(wq);
         run_stage_pool_tick(wq);
         if (auto* d = dispatcher_for_generate()) d->host_warmer().pump();
         wq.reap_terminal(reap_ttl_);
@@ -311,6 +280,120 @@ void SchedulerDriver::loop() {
         DemandTracker::instance().prune_all();
     }
     spdlog::info("scheduler driver: stopped");
+}
+
+void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
+    if (!Gpus::initialised()) return;
+    auto& gpus = Gpus::instance();
+    const auto jobs = wq.list_jobs();
+    std::unordered_set<std::string> live;
+    std::unordered_map<int, std::size_t> assigned;
+
+    auto eligible = [&](Gpu& card, const GenerateJob& job) {
+        if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
+        const auto stages = wq.stages_of(job.id());
+        bool saw_gpu_stage = false;
+        for (const auto& stage : stages) {
+            if (!stage || stage->role() == StageRole::Prep) continue;
+            saw_gpu_stage = true;
+            bool stage_allowed = false;
+            for (const int lane : card.lane_indices())
+                stage_allowed = stage_allowed || gpu_stage_allowed(lane, *stage);
+            if (!stage_allowed) return false;
+        }
+        if (saw_gpu_stage) return true;
+        const auto* traits = FamilyRegistry::instance().find(job.family());
+        if (!traits || !traits->defining_stage) return false;
+        for (const int lane : card.lane_indices())
+            if (gpu_op_allowed(lane, traits->defining_stage)
+                && gpu_model_allowed(lane, job.params().model)) return true;
+        return false;
+    };
+
+    for (const auto& base : jobs) {
+        const auto state = base->state();
+        if (state == JobState::Done || state == JobState::Failed
+            || state == JobState::Cancelled) continue;
+        const auto* job = dynamic_cast<const GenerateJob*>(base.get());
+        if (!job || !family_is_video(job->family())) continue;
+        const auto key = job->id() + "@" + std::to_string(job->attempt_id());
+        live.insert(key);
+        // Once execution has established a durable reservation, it is the
+        // authority. Follow migrations instead of leaving the old drain card
+        // blocked while the job actually owns another card.
+        bool followed_reservation = false;
+        for (auto* card : gpus.all()) {
+            if (!card->has_job_reservation(job->id(), job->attempt_id())) continue;
+            video_drain_card_[key] = card->cuda_index();
+            ++assigned[card->cuda_index()];
+            followed_reservation = true;
+            break;
+        }
+        if (followed_reservation) continue;
+        auto existing = video_drain_card_.find(key);
+        if (existing != video_drain_card_.end()) {
+            auto& card = gpus.card(existing->second);
+            if (eligible(card, *job)) {
+                ++assigned[existing->second];
+                continue;
+            }
+            video_drain_card_.erase(existing);
+        }
+
+        Gpu* best = nullptr;
+        int best_preference = std::numeric_limits<int>::min();
+        std::size_t best_assigned = std::numeric_limits<std::size_t>::max();
+        int best_video_caps = std::numeric_limits<int>::max();
+        const auto* traits = FamilyRegistry::instance().find(job->family());
+        const std::string defining = traits && traits->defining_stage
+            ? traits->defining_stage : std::string(family_to_string(job->family())) + "_text_encode";
+        for (auto* card : gpus.all()) {
+            if (!eligible(*card, *job)) continue;
+            int preference = 0;
+            if (auto* dispatcher = dispatcher_for_generate()) {
+                for (const int lane : card->lane_indices())
+                    preference = std::max(preference, gpu_placement_preference(
+                        dispatcher->gpu_config(lane), defining, job->params().model));
+            }
+            int video_caps = 0;
+            for (const auto family : kVideoFamilies) {
+                const auto* family_traits = FamilyRegistry::instance().find(family);
+                if (!family_traits || !family_traits->defining_stage) continue;
+                for (const int lane : card->lane_indices()) {
+                    if (gpu_op_allowed(lane, family_traits->defining_stage)) {
+                        ++video_caps;
+                        break;
+                    }
+                }
+            }
+            const auto load = assigned[card->cuda_index()];
+            if (!best || preference > best_preference
+                || (preference == best_preference && load < best_assigned)
+                || (preference == best_preference && load == best_assigned
+                    && video_caps < best_video_caps)
+                || (preference == best_preference && load == best_assigned
+                    && video_caps == best_video_caps
+                    && card->properties().multiProcessorCount
+                       > best->properties().multiProcessorCount)) {
+                best = card;
+                best_preference = preference;
+                best_assigned = load;
+                best_video_caps = video_caps;
+            }
+        }
+        if (best) {
+            video_drain_card_[key] = best->cuda_index();
+            ++assigned[best->cuda_index()];
+            spdlog::info("[video-drain] job={} attempt={} family={} cuda={} preference={}",
+                         job->id(), job->attempt_id(), family_to_string(job->family()),
+                         best->cuda_index(), best_preference);
+        }
+    }
+    std::erase_if(video_drain_card_, [&](const auto& item) {
+        return !live.count(item.first);
+    });
+    for (auto* card : gpus.all())
+        card->set_video_demanded(assigned[card->cuda_index()] > 0);
 }
 
 namespace {
@@ -442,9 +525,13 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // observe this item. Every sibling lane sees this same claim.
             if (!card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs,
                                       Gpus::instance().lane(lane).split_slot(), reason)) {
-                // A sibling can reuse its own private streamed copy and have
-                // a different additional footprint on this same card.
-                excluded.insert(lane);
+                // Admission and exact memory commitments are physical-card
+                // decisions. Retrying sibling lanes repeats the same refusal
+                // and can starve a different card behind several useless
+                // placement passes. Exclude the whole card for this pass;
+                // Scheduler::place still falls back on a later tick when it is
+                // the only eligible device.
+                for (const int sibling : card.lane_indices()) excluded.insert(sibling);
                 continue;
             }
             Gpus::instance().move_job_reservation(

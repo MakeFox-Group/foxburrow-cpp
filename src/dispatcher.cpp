@@ -2622,8 +2622,8 @@ Dispatcher::aggregate_slot_groups(const std::map<int, Opening>& openings) {
     // from the groups but present in slot_openings() for the readiness advert.
     std::map<std::vector<std::string>, std::size_t> agg;   // caps-set → count
     for (const auto& [dev, op] : openings) {
-        if (op.caps.empty()) continue;
-        ++agg[op.caps];
+        if (op.caps.empty() || op.lanes_free == 0) continue;
+        agg[op.caps] += op.lanes_free;
     }
     std::vector<SlotGroup> out;
     out.reserve(agg.size());
@@ -2635,6 +2635,7 @@ Dispatcher::aggregate_slot_groups(const std::map<int, Opening>& openings) {
 std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
     std::map<int, Opening> out;
     std::map<int, std::set<std::string>> capabilities;
+    std::size_t reserved_jobs = 0;
     for (const auto& worker : workers_) {
         if (worker->warming_up.load(std::memory_order_acquire)
             || worker->health.load(std::memory_order_acquire) == Worker::Health::Quarantined)
@@ -2652,8 +2653,13 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
     }
     for (auto& [device, opening] : out) {
         auto& card = Gpus::instance().card(device);
-        const auto claimed = card.active_stage_count();
-        opening.lanes_free = opening.lanes - std::min(opening.lanes, claimed);
+        // A durable job reservation occupies one logical lane through every
+        // gap in its DAG. Stage claims alone briefly fall to zero between text,
+        // denoise and decode, and advertising those gaps as openings lets the
+        // bot assign more work than the card can admit.
+        const auto reserved = card.job_reservation_count();
+        reserved_jobs += reserved;
+        opening.lanes_free = opening.lanes - std::min(opening.lanes, reserved);
         opening.headroom_bytes = card.stage_claim_headroom();
         if (!opening.lanes_free) continue;
         for (const auto& capability : capabilities[device]) {
@@ -2678,6 +2684,36 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
             // Exact stage geometry and components are committed at dispatch.
             opening.caps.push_back(capability);
         }
+        // Demand is an administrative reservation signal from the bot. When a
+        // card can serve a queued family, do not advertise that same opening to
+        // unrelated traffic that can continually refill it. This preserves the
+        // old starvation drain without reviving guessed whole-job byte tables;
+        // exact geometry is still admitted only by the stage planner.
+        std::vector<std::string> demanded;
+        for (const auto& capability : opening.caps) {
+            std::string family = capability;
+            if (const auto* traits = FamilyRegistry::instance().find_by_capability(capability))
+                family = std::string(family_to_string(traits->family));
+            if (demand_for(capability) > 0 || demand_for(family) > 0)
+                demanded.push_back(capability);
+        }
+        if (!demanded.empty()) opening.caps = std::move(demanded);
+    }
+
+    // A claim is owned by this burrow before its first GPU stage establishes a
+    // physical-card reservation. Those accepted-but-unplaced jobs will consume
+    // the next available lanes, so withhold the same number of openings now.
+    // This uses only live queue ownership and the durable reservation book; it
+    // makes no guessed whole-job byte promise.
+    const auto in_flight = WorkQueue::instance().main_lane_in_flight();
+    std::size_t accepted_unplaced =
+        in_flight > reserved_jobs ? in_flight - reserved_jobs : 0;
+    for (auto& [device, opening] : out) {
+        if (accepted_unplaced == 0) break;
+        const auto trim = std::min(opening.lanes_free, accepted_unplaced);
+        opening.lanes_free -= trim;
+        accepted_unplaced -= trim;
+        if (opening.lanes_free == 0) opening.caps.clear();
     }
     return out;
 }

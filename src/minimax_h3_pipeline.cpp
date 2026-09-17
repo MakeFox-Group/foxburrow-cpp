@@ -4,6 +4,7 @@
 
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/component_model.hpp"
+#include "foxburrow/content_digest.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/gpu.hpp"
@@ -31,6 +32,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -58,6 +60,60 @@ ComponentStore<MinimaxH3VideoVAE>& h3_vvae_cache() {
 }
 ComponentStore<MinimaxH3AudioVAE>& h3_avae_cache() {
     static ComponentStore<MinimaxH3AudioVAE> inst; return inst;
+}
+
+struct H3TextEmbedding {
+    std::string key;
+    torch::Tensor states;
+    torch::Tensor tags;
+};
+
+std::mutex g_h3_text_embeddings_mutex;
+std::deque<H3TextEmbedding> g_h3_text_embeddings;
+
+std::string h3_text_embedding_key(const GenerateParams& req,
+                                  const ModelSource& source) {
+    ContentDigest digest;
+    digest.field("foxburrow-h3-text-embedding-v1");
+    digest.field(source.content_tag());
+    digest.field(req.positive_prompt);
+    for (const auto* image : {&req.init_image, &req.end_image}) {
+        digest.integer(image->size());
+        digest.bytes(image->data(), image->size());
+    }
+    return digest.finish();
+}
+
+std::optional<H3TextEmbedding> h3_text_embedding_lookup(const std::string& key) {
+    if (runtime_tuning().h3_text_cache_entries <= 0) return std::nullopt;
+    std::lock_guard lock(g_h3_text_embeddings_mutex);
+    for (auto it = g_h3_text_embeddings.begin(); it != g_h3_text_embeddings.end(); ++it) {
+        if (it->key != key) continue;
+        auto hit = *it;
+        g_h3_text_embeddings.erase(it);
+        g_h3_text_embeddings.push_front(hit);
+        return hit;
+    }
+    return std::nullopt;
+}
+
+void h3_text_embedding_store(std::string key, const torch::Tensor& states,
+                             const torch::Tensor& tags) {
+    const int limit = runtime_tuning().h3_text_cache_entries;
+    if (limit <= 0 || !states.defined()) return;
+    H3TextEmbedding entry{
+        std::move(key), transfer_prepared_tensor(states, torch::kCPU),
+        tags.defined() ? transfer_prepared_tensor(tags, torch::kCPU) : torch::Tensor{}};
+    std::lock_guard lock(g_h3_text_embeddings_mutex);
+    for (auto it = g_h3_text_embeddings.begin(); it != g_h3_text_embeddings.end(); ++it) {
+        if (it->key == entry.key) {
+            g_h3_text_embeddings.erase(it);
+            break;
+        }
+    }
+    g_h3_text_embeddings.push_front(std::move(entry));
+    while (static_cast<int>(g_h3_text_embeddings.size()) > limit)
+        g_h3_text_embeddings.pop_back();
 }
 
 // The tokenizer is a pure CPU table shared by every lane; load it once.
@@ -832,7 +888,6 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
 MinimaxH3Pipeline::TextOut
 MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
     torch::NoGradGuard ng;
-    const auto release = c10::make_scope_exit([this] { unload_text(); });
     // Name the encoder that ACTUALLY runs -- the bundle's, which may be a
     // per-request override -- so the queue_stages row says which TE this job
     // used, not the INI default.
@@ -841,6 +896,20 @@ MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
 
     if (!req.prepared_host || !req.prepared_host->h3_inputs || !req.prepared_host->h3_inputs->text)
         throw std::logic_error("H3 text stage requires CPU prepared input");
+
+    const ModelSource source = bundle_.text_encoder ? bundle_.text_encoder
+                                                    : ModelSource(h3_text_path());
+    const auto cache_key = h3_text_embedding_key(req, source);
+    if (const auto hit = h3_text_embedding_lookup(cache_key)) {
+        spdlog::info("[h3-text] embedding cache HIT — skipped encoder load + encode");
+        return {transfer_prepared_tensor(hit->states, device_),
+                transfer_prepared_tensor(hit->tags, device_)};
+    }
+
+    // A cache hit never acquires the encoder. On a miss this scope preserves the
+    // mandatory phase boundary: all text work and the host cache copy complete,
+    // then the encoder is released before the DiT can load.
+    const auto release = c10::make_scope_exit([this] { unload_text(); });
     auto& te = load_text();
     const auto _pin = Gpus::instance().card(device_.index()).pin(
         h3_active({text_token_}));
@@ -848,6 +917,8 @@ MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
     const SharedModuleGuard _lk(text_mu_, device_, SharedModuleGuard::Mode::Exclusive);
     record_module_stream(*te, device_);
     auto enc = te->encode(*req.prepared_host->h3_inputs->text);
+
+    h3_text_embedding_store(cache_key, enc.states, enc.tags);
 
     // The scope releases this lane's handle after its guards, including when
     // encoding throws. Cached storage remains available for subsequent jobs.

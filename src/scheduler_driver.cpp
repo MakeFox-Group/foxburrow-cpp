@@ -83,8 +83,11 @@ void SchedulerDriver::start() {
     sub_stage_ready_   = events_.subscribe<StageReady>(wake_now);
     sub_gpu_ready_     = events_.subscribe<GpuReady>(wake_now);
     sub_gpu_online_    = events_.subscribe<GpuOnline>(wake_now);
+    sub_gpu_offline_   = events_.subscribe<GpuOffline>(wake_now);
+    sub_job_done_      = events_.subscribe<JobDone>(wake_now);
     sub_job_failed_    = events_.subscribe<JobFailed>(wake_now);
     sub_job_cancelled_ = events_.subscribe<JobCancelled>(wake_now);
+    sub_config_reloaded_ = events_.subscribe<ConfigReloaded>(wake_now);
     // LAST-RESORT NET on the thread entry, matching GpuRunner's. loop() drives
     // placement, admission and requeue across every card, and an exception
     // escaping the thread entry is an unconditional std::terminate for the whole
@@ -109,6 +112,17 @@ void SchedulerDriver::start() {
         }
         WorkQueue::instance().set_accepting(false);
         healthy_.store(false, std::memory_order_release);
+        if (!stop_.load(std::memory_order_acquire)) {
+            // A dead scheduler cannot advance accepted work. Terminate the
+            // exact owners now; running stages keep their physical claims
+            // until their own completion barriers retire them.
+            try {
+                for (const auto& job : WorkQueue::instance().list_jobs()) {
+                    try { WorkQueue::instance().on_job_failed(*job,
+                        "scheduler unavailable: execution dispatcher stopped"); } catch (...) {}
+                }
+            } catch (...) {}
+        }
     });
     // The loop begins by taking mu_. It cannot exit and close admission until
     // this startup transaction has made the newly constructed thread visible.
@@ -129,18 +143,27 @@ void SchedulerDriver::stop() {
         cv_.notify_all();
     }
     if (thread_.joinable()) thread_.join();
+    // stop() is also used without an HTTP server, including startup unwind.
+    // Accepted stages must not survive a scheduler that can no longer place
+    // their successors. In-flight runners still own all asynchronous storage.
+    for (const auto& job : WorkQueue::instance().list_jobs())
+        WorkQueue::instance().cancel(job->id());
     if (sub_job_submitted_) events_.unsubscribe(sub_job_submitted_);
     if (sub_stage_ready_)   events_.unsubscribe(sub_stage_ready_);
     if (sub_gpu_ready_)     events_.unsubscribe(sub_gpu_ready_);
     if (sub_gpu_online_)    events_.unsubscribe(sub_gpu_online_);
+    if (sub_gpu_offline_)   events_.unsubscribe(sub_gpu_offline_);
+    if (sub_job_done_)      events_.unsubscribe(sub_job_done_);
     if (sub_job_failed_)    events_.unsubscribe(sub_job_failed_);
     if (sub_job_cancelled_) events_.unsubscribe(sub_job_cancelled_);
+    if (sub_config_reloaded_) events_.unsubscribe(sub_config_reloaded_);
     // Drain any dispatch already queued with our [this] wake callback so it
     // cannot run after `this` is destroyed (queued lambdas snapshot the
     // callback before unsubscribe and run regardless of later detach).
     events_.flush();
     sub_job_submitted_ = sub_stage_ready_ = sub_gpu_ready_ = sub_gpu_online_ = 0;
     sub_job_failed_ = sub_job_cancelled_ = 0;
+    sub_gpu_offline_ = sub_job_done_ = sub_config_reloaded_ = 0;
     // Every prep owns a joinable thread. Never destroy its captured driver,
     // stage bus, or runners merely because a disk read exceeded a deadline.
     prep_tasks_.join();
@@ -296,21 +319,26 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
 
     auto eligible = [&](Gpu& card, const GenerateJob& job) {
         if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
+        const auto pin = job.pinned_gpu();
+        if (pin && (*pin < 0 || *pin >= static_cast<int>(gpus.lane_count())
+            || gpus.lane(*pin).card().cuda_index() != card.cuda_index())) return false;
         const auto stages = wq.stages_of(job.id());
-        bool saw_gpu_stage = false;
         for (const auto& stage : stages) {
             if (!stage || stage->role() == StageRole::Prep) continue;
-            saw_gpu_stage = true;
-            bool stage_allowed = false;
+            const auto state = stage->state();
+            if (state == StageState::Done || state == StageState::Failed ||
+                state == StageState::Cancelled) continue;
+            // Drain toward the next GPU operation. Requiring every operation
+            // to fit one card defeats independently placed stages with distinct
+            // device restrictions, and cannot drain their next destination.
             for (const int lane : card.lane_indices())
-                stage_allowed = stage_allowed || gpu_stage_allowed(lane, *stage);
-            if (!stage_allowed) return false;
+                if ((!pin || *pin == lane) && gpu_stage_allowed(lane, *stage)) return true;
+            return false;
         }
-        if (saw_gpu_stage) return true;
         const auto* traits = FamilyRegistry::instance().find(job.family());
         if (!traits || !traits->defining_stage) return false;
         for (const int lane : card.lane_indices())
-            if (gpu_op_allowed(lane, traits->defining_stage)
+            if ((!pin || *pin == lane) && gpu_op_allowed(lane, traits->defining_stage)
                 && gpu_model_allowed(lane, job.params().model)) return true;
         return false;
     };
@@ -329,6 +357,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         bool followed_reservation = false;
         for (auto* card : gpus.all()) {
             if (!card->has_job_reservation(job->id(), job->attempt_id())) continue;
+            if (!eligible(*card, *job)) continue;
             video_drain_card_[key] = card->cuda_index();
             ++assigned[card->cuda_index()];
             followed_reservation = true;

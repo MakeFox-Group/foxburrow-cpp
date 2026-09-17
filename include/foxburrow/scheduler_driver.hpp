@@ -155,8 +155,11 @@ private:
     SubscriberId sub_stage_ready_   = 0;
     SubscriberId sub_gpu_ready_     = 0;
     SubscriberId sub_gpu_online_    = 0;
+    SubscriberId sub_gpu_offline_   = 0;
+    SubscriberId sub_job_done_      = 0;
     SubscriberId sub_job_failed_    = 0;
     SubscriberId sub_job_cancelled_ = 0;
+    SubscriberId sub_config_reloaded_ = 0;
 };
 
 // §S.6.2 process-lifetime accessor so the credit-grant builder (StatusBroadcaster) can read

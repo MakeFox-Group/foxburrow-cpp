@@ -625,6 +625,8 @@ public:
     // on it) WITHOUT the broadcast — for a sticky context-corrupting fault on one card of a healthy burrow,
     // so the bot fails just the one job (via the ParamInvalid result) and the burrow stays up (audit B3).
     void                go_offline(std::string reason, bool announce = true);
+    // A stopped execution thread cannot be recovered by a device probe.
+    void                mark_runner_unavailable(std::string reason);
     void                go_online();
 
     // Bump the per-GPU error counter without changing power state.
@@ -708,6 +710,7 @@ private:
     std::thread         recovery_probe_thread_;
 
     mutable std::mutex  state_mu_;
+    bool               runner_unavailable_ = false;
     std::string         offline_reason_;
     std::chrono::steady_clock::time_point last_error_at_{};
     std::chrono::steady_clock::time_point last_teardown_at_{};

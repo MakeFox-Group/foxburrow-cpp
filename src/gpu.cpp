@@ -1053,19 +1053,21 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     claim.inputs = inputs;
     std::unique_lock lk(stage_claim_mu_);
     if (stage_claims_.count(stage.id())) { reason = "stage already claimed"; return false; }
-    const auto group = family_group_key(family_from_string(family));
+    const auto incoming_family = family_from_string(family);
+    const auto group = family_group_key(incoming_family);
     const bool incoming_video = !group.empty();
-    if (family_is_image(stage.model_ref().family) && video_demanded()) {
+    const auto reservation_key = claim.job + "@" + std::to_string(claim.attempt);
+    if (family_is_image(incoming_family) && video_demanded()
+        && !job_reservations_.count(reservation_key)) {
         reason = "card is draining for queued video work";
         return false;
     }
-    const auto reservation_key = claim.job + "@" + std::to_string(claim.attempt);
     for (const auto& [key, held] : job_reservations_) {
         if (key == reservation_key) continue;
         const auto held_family = family_from_string(held.family);
         const bool held_video = family_is_video(held_family);
         if ((incoming_video && family_is_image(held_family))
-            || (family_is_image(stage.model_ref().family) && held_video)) {
+            || (family_is_image(incoming_family) && held_video)) {
             reason = "video and image generation are mutually exclusive on one card";
             return false;
         }
@@ -1288,10 +1290,13 @@ std::size_t Gpu::family_active_jobs(const std::string& family) const {
 bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
                              std::uint64_t attempt) const {
     if (family == ModelFamily::Unknown) return true;
-    if (family_is_image(family) && video_demanded()) return false;
     const auto family_name = std::string(family_to_string(family));
     const auto own = job.empty() ? std::string{} : job + "@" + std::to_string(attempt);
     std::lock_guard lk(stage_claim_mu_);
+    // Draining stops new jobs. Existing image owners must finish their DAGs
+    // before video can acquire the mutually exclusive whole-job reservation.
+    if (family_is_image(family) && video_demanded()
+        && (own.empty() || !job_reservations_.count(own))) return false;
     std::size_t same_family = 0;
     std::size_t same_group = 0;
     for (const auto& [key, held] : job_reservations_) {
@@ -1674,6 +1679,15 @@ void Gpu::go_offline(std::string reason, bool announce) {
     }
 }
 
+void Gpu::mark_runner_unavailable(std::string reason) {
+    {
+        std::lock_guard lock(state_mu_);
+        runner_unavailable_ = true;
+    }
+    recovery_probe_stop_.store(true, std::memory_order_release);
+    go_offline(std::move(reason));
+}
+
 void Gpu::go_online() {
     // AN ABANDONED (OR STILL-DYING) ARENA IS STILL CARVED: FbCudaAllocator::
     // arena() returns it and has_residency() answers true, but every allocate
@@ -1691,9 +1705,15 @@ void Gpu::go_online() {
                       cuda_index_, a->abandoned() ? "abandoned" : "poisoned", why);
         return;
     }
-    Power prev = power_.exchange(Power::Online, std::memory_order_acq_rel);
+    Power prev;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
+        if (runner_unavailable_) {
+            spdlog::error("[cuda:{}] go_online refused: an execution thread exited; restart required",
+                          cuda_index_);
+            return;
+        }
+        prev = power_.exchange(Power::Online, std::memory_order_acq_rel);
         offline_reason_.clear();
     }
     // The fence quarantine for this card is lifted here and ONLY here: a
@@ -1780,6 +1800,10 @@ std::string decode_throttle_reasons(unsigned long long bits) {
 }  // namespace
 
 void Gpu::start_recovery_probe(int probe_interval_s) {
+    {
+        std::lock_guard lock(state_mu_);
+        if (runner_unavailable_) return;
+    }
     // Idempotent — already running, don't start again.
     bool expected = false;
     if (!recovery_probe_running_.compare_exchange_strong(

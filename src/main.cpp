@@ -2554,6 +2554,7 @@ int main(int argc, char** argv) {
     // does or static destruction runs over live threads.
     bool native_exit_safe = true;
     const auto teardown = [&]() {
+        foxburrow::register_reload_handler({});
         driver.stop();
         // Background fp8 weight-cache writes outlive the stage that started
         // them -- 3.2 GB takes a second or two -- and driver.stop() only

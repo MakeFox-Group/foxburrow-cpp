@@ -84,20 +84,23 @@ GpuRunner::GpuRunner(Lane& lane, foxburrow::StageBus& bus)
               // escaped cancellation ends this runner, so its card must stop
               // advertising execution capacity even though it is not poisoned.
               spdlog::error("[gpu-{}] runner: cancel escaped to the thread entry; runner unavailable", lane_.index());
-              try { lane_.card().go_offline("runner thread exited after escaped cancellation"); } catch (...) {}
+              try { lane_.card().mark_runner_unavailable("runner thread exited after escaped cancellation"); } catch (...) {}
+              fail_pending("GPU execution thread exited before queued work could start");
           } catch (const std::exception& e) {
               startup_failed(std::current_exception());
               shutdown();
               spdlog::critical("[gpu-{}] runner thread died with an unhandled "
                                "exception (card going offline, daemon survives): {}",
                                lane_.index(), e.what());
-              try { lane_.card().go_offline("runner thread died"); } catch (...) {}
+              try { lane_.card().mark_runner_unavailable("runner thread died"); } catch (...) {}
+              fail_pending("GPU execution thread exited before queued work could start");
           } catch (...) {
               startup_failed(std::current_exception());
               shutdown();
               spdlog::critical("[gpu-{}] runner thread died with a non-std exception "
                                "(card going offline, daemon survives)", lane_.index());
-              try { lane_.card().go_offline("runner thread died"); } catch (...) {}
+              try { lane_.card().mark_runner_unavailable("runner thread died"); } catch (...) {}
+              fail_pending("GPU execution thread exited before queued work could start");
           }
           stop_.store(true, std::memory_order_release);
       }) {}
@@ -150,6 +153,32 @@ void GpuRunner::shutdown() {
         stop_.store(true, std::memory_order_release);
     }
     cv_.notify_all();
+}
+
+void GpuRunner::fail_pending(const char* reason) noexcept {
+    for (;;) {
+        Work stage;
+        {
+            std::lock_guard lock(mu_);
+            if (inbox_.empty()) return;
+            stage = std::move(inbox_.front());
+            inbox_.pop_front();
+            lane_.bump_pending(-1);
+        }
+        if (!stage) continue;
+        // These items never entered loop's execution scope or submitted CUDA
+        // work. Retire their exact attempt after dropping the inbox lock;
+        // cancellation alone cannot release a dead runner's physical claims.
+        try { WorkQueue::instance().on_stage_failed(stage->id(), reason); } catch (...) {}
+        try {
+            lane_.card().mark_job_reservation_terminal(stage->job_id(), stage->attempt_id());
+            lane_.card().release_stage_claim(stage->id());
+            stage->clear_resource_plan();
+        } catch (...) {
+            try { spdlog::error("[gpu-{}] unable to retire unstarted stage {}",
+                               lane_.index(), stage->id()); } catch (...) {}
+        }
+    }
 }
 
 std::size_t GpuRunner::inbox_depth() const {

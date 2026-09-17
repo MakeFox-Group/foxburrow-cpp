@@ -51,6 +51,7 @@ public:
 private:
     void loop();
     void startup_failed(std::exception_ptr error);
+    void fail_pending(const char* reason) noexcept;
 
     Lane&                   lane_;
     foxburrow::StageBus&    bus_;

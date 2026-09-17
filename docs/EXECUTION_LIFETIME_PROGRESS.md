@@ -323,3 +323,39 @@ buffers, DMA state and events serve actual uploads and are provisioned before
 the final boot measurement. No tests were run during this bounded removal; the
 next combined build and real workload must validate the remaining native
 allocation corrections.
+
+## September 17 administrative lifecycle audit
+
+History reviewed included the original dispatcher recovery loop before
+`602a3b56`, polite shutdown in `7ec740c1`, scheduler administration in `22def4ea`,
+and the reservation/retry corrections through `d2c12ecc`. Replaced private
+worker admission and allocator-reset paths remain removed; CUDA context recovery
+is not inferred from a small allocation while managed execution owners survive.
+
+The queued-video drain introduced in `30acfc1e` rejected later stages of image
+jobs already holding a reservation. Those jobs could not finish, and their
+reservations prevented the waiting video from starting. Both placement policy
+and physical admission now exempt only the exact existing `job@attempt` owner
+from the new-image drain. Admission uses the authoritative whole-job family,
+including auxiliary/tail stages whose model reference has an unknown family.
+Drain selection honors logical lane pins and the next unfinished GPU stage's
+policy; it no longer requires every DAG operation to be legal on one card.
+
+An execution thread that escaped its per-stage handlers previously left queued
+inbox entries and their pending counts/physical claims permanently owned. Thread
+failure now closes admission, fails those never-started stages using their
+immutable attempt IDs, and retires their claims outside the inbox lock. A card
+with an exited runner cannot be reopened by an already-running recovery probe.
+Running CUDA work retains its existing completion/quarantine requirements.
+
+Job completion, GPU offlining and applied config reloads now wake scheduling.
+In particular, `GpuReady` can be delivered before the subsequent whole-job
+reservation release; `JobDone` must provide another wake after that release.
+Unexpected scheduler death fails its accepted owners instead of leaving live
+jobs with no scheduling thread. Explicit stop also cancels outstanding owners
+when used without HTTP teardown. Normal teardown unregisters the reload callback
+before the driver and dispatcher captured by it can be destroyed.
+
+These are source and history audit findings. No workloads, builds or standalone
+tests were run for this batch; runtime cancellation, thread-failure and mixed
+image/video drain acceptance remain required.

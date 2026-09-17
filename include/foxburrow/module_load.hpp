@@ -21,7 +21,6 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
 #include "foxburrow/stage_bus.hpp"        // add_stage_alloc_ms — alloc-bracket overlay
-#include "foxburrow/gpus.hpp"             // note_video_streamed — the dwell needs the stream decision
 #include "foxburrow/pcie_topology.hpp"    // leaf_achievable_bpms — the link rate to judge against
 #include "foxburrow/residency.hpp"        // residency_of — evict for real before commit_fill
 #include "foxburrow/runtime_tuning.hpp"   // stream_always, the debugging override
@@ -467,7 +466,6 @@ void load_module_from_weights(Module& m,
                  component ? component : "component", plan->streamed ? "streamed" : "resident",
                  plan->resident_weights_bytes >> 20, plan->streaming_ring_bytes >> 20,
                  plan->workspace_bytes() >> 20);
-    Gpus::instance().card(dev.index()).note_video_streamed(plan->streamed);
     return plan->streamed;
 }
 

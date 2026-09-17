@@ -359,3 +359,22 @@ before the driver and dispatcher captured by it can be destroyed.
 These are source and history audit findings. No workloads, builds or standalone
 tests were run for this batch; runtime cancellation, thread-failure and mixed
 image/video drain acceptance remain required.
+
+GPU policy reload now preflights every unfinished GPU stage belonging to an
+accepted job against the complete replacement policy. Operation, raw-stage,
+engine/capability and model bans are evaluated together, with an explicit GPU
+pin restricting the check to its logical lane. A reload that would leave an
+accepted stage with no legal destination is rejected before any worker policy
+or physical-card family cap changes. This preserves the accept-to-terminal
+ownership promise while still allowing safe preference, gate and `video:1`
+changes without restarting the daemon.
+
+The audit also removed the remaining writes for the former timestamp-based
+video dwell. `mark_video_active`, `note_video_streamed` and their two atomics
+had no reader after commit `7bb984b0` retired dwell and the later staged
+reservation design replaced the old card-state machine. The old writes could
+not enforce video exclusion or OOM recovery; those guarantees now come from
+the `video:1` group cap, whole-job card reservations, image/video mutual
+exclusion, queued-video drain and exact stage admission. Deployed INI keys are
+still called out as retired during parsing rather than silently presented as
+working controls.

@@ -141,11 +141,6 @@ struct RuntimeTuning {
     // via the address index, but still off by default: it is a diagnostic, and
     // an assertion that costs nothing to state is one nobody checks.
     bool arena_verify = false;
-    // [defaults] video_mode_dwell_ms: keep a card in video mode (refuse image)
-    // this many ms after its video job leaves, so the next queued video lands on
-    // a clean card. 0 = exclude only while a video is committed.
-    int video_mode_dwell_ms = 1500;
-    int video_oom_reclaim_ms = 2000;
     // Video model stickiness (throughput): keep dispatching the SAME video model
     // (H3/LTX) to a card while its ~12 GiB DiT is warm and same-model work is
     // queued, so the card batches instead of paying a ~3 s DiT reload on every

@@ -872,15 +872,6 @@ void GpuRunner::loop() {
                 || m.find("out of VRAM headroom") != std::string::npos;
         };
 
-        // VIDEO-MODE STICKINESS: stamp the card the moment a video stage runs on
-        // it, so the class exclusion keeps image off through the post-video dwell
-        // (video_mode_dwell_ms) even if no image job happens to probe admission
-        // in that gap. Authoritative signal — the exclusion also stamps on
-        // committed-video, but only when something checks the card.
-        if (auto* vsp = &w;
-            vsp && *vsp && family_is_video((*vsp)->model_ref().family))
-            lane_.card().mark_video_active();
-
         try {
             run_and_finish();
         } catch (const foxburrow::CancelledSignal&) {

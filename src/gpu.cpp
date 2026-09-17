@@ -1361,19 +1361,6 @@ void Gpu::mark_job_reservation_terminal(const std::string& job, std::uint64_t at
     }
 }
 
-namespace {
-inline std::int64_t steady_now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-}
-void Gpu::mark_video_active() {
-    last_video_ms_.store(steady_now_ms(), std::memory_order_relaxed);
-}
-void Gpu::note_video_streamed(bool streamed) {
-    last_video_streamed_.store(streamed, std::memory_order_relaxed);
-}
-
 void Gpu::set_max_parallel(std::map<std::string, int> caps) {
     std::lock_guard lk(stage_claim_mu_);
     max_parallel_ = std::move(caps);

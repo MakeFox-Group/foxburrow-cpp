@@ -989,7 +989,6 @@ int main(int argc, char** argv) {
             rt.prefetch_depth_override      = ini.defaults.prefetch_depth_override;
             rt.block_probe                  = ini.defaults.block_probe;
             rt.arena_verify                 = ini.defaults.arena_verify;
-            // video_mode_dwell_ms / video_oom_reclaim_ms retired (card-state machine).
             rt.video_model_sticky_jobs      = ini.defaults.video_model_sticky_jobs;
             rt.video_model_sticky_ms        = ini.defaults.video_model_sticky_ms;
             rt.test_fault_inject            = ini.defaults.test_fault_inject;

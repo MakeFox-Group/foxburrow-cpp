@@ -445,23 +445,6 @@ struct DefaultsConfig {
     // question: the birthplace flag already says the output went non-finite,
     // this only says how big it got on the way. Requires fp8_nan_trace.
     bool fp8_nan_trace_amax = false;
-    // [defaults] video_mode_dwell_ms — VIDEO STICKINESS. While a card runs a
-    // video (h3/ltx) job it already excludes image; this keeps it in "video
-    // mode" (refusing SDXL/anima) for this many ms AFTER the video leaves, so a
-    // queued next video runs on the still-clean card instead of one an image
-    // job checkerboarded in the gap (the H3 activation needs ~11 GiB contiguous;
-    // image residuals fragment it → dit_sample OOM-retries). Bridges the video→
-    // video hand-off (teardown+schedule+load is typically 1-3 s, so 200 ms is
-    // too short). 0 disables the dwell (revert to exclude-only-while-committed).
-    int video_mode_dwell_ms     = 1500;
-    // [defaults] video_oom_reclaim_ms — VIDEO OOM REPAIR. When a video stage
-    // OOMs (its ~11 GiB activation can't get a contiguous run because in-flight
-    // SDXL/anima is still pinned on the card), don't bounce it. Hold the card in
-    // video mode (refusing new image) and loop for up to this long: let the
-    // running image DRAIN out, evict-everything to defragment, and retry the
-    // stage. Only if the whole window expires still-OOM does the job go back to
-    // the bot as "unable" (capacity). 0 disables (immediate in-place retry only).
-    int video_oom_reclaim_ms    = 2000;
     // [defaults] video_model_sticky_jobs / video_model_sticky_ms — VIDEO MODEL
     // STICKINESS. H3 and LTX alternating on one card reload the ~12 GiB DiT
     // (~3 s) on every swap. Keep dispatching the warm model while same-model work

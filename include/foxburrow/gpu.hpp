@@ -231,26 +231,6 @@ public:
     void mark_job_reservation_terminal(const std::string& job, std::uint64_t attempt);
     void release_job_reservation(const std::string& job, std::uint64_t attempt);
 
-    // mark_video_active() stamps the card the moment a video (h3/ltx) stage
-    // touches it — an input to the warm/streamed bookkeeping. The dwell test
-    // (in_video_dwell) is DELETED with the class-exclusion apparatus: the
-    // card-state machine holds a VIDEO card by state, not by timestamp.
-    void        mark_video_active();
-    // WHETHER THE LAST VIDEO DiT ON THIS CARD WAS STREAMED.
-    //
-    // The dwell exists to protect HOT WEIGHTS: it holds the gap between two
-    // queued video jobs so an image job cannot grab the card, load a UNet and
-    // fragment the arena before the next video lands on a still-warm one. A
-    // streamed DiT has nothing warm to protect -- what stays resident is the
-    // ~1.6 GiB residue, and every block crosses the bus per step whether or not
-    // the card was held. Holding it then costs an image job its slot and buys
-    // the next video job nothing.
-    //
-    // Set by the family's stream/resident decision, which is the only place
-    // that knows. RECORDED WITH NO READER today: the video-mode dwell that
-    // consumed it is deleted; kept as telemetry for the card-state redesign.
-    void        note_video_streamed(bool streamed);
-
     // ---- PER-JOB-TYPE PARALLELISM CAP ([GPU-...] max_parallel) -------------
     //
     // parallel_stages is the card's total lane count; this caps how many of
@@ -641,8 +621,6 @@ private:
 
     int                 cuda_index_;                // physical CUDA device ordinal
     std::vector<int>    lane_indices_;              // scheduler slots on this card
-    std::atomic<std::int64_t> last_video_ms_{0};    // steady-clock ms of last video stage on this card (no reader today; ex-dwell)
-    std::atomic<bool> last_video_streamed_{false};  // see note_video_streamed — a streamed DiT leaves nothing to hold the card for
     std::atomic<bool> video_demanded_{false};
     mutable std::mutex stage_claim_mu_;
     struct StageClaim {

@@ -2158,6 +2158,60 @@ void Dispatcher::reload_gpu_policy(const foxburrow::Config& config) {
                                      + worker->gpu.uuid);
     }
 
+    // Keep claim admission closed from the accepted-job preflight through the
+    // replacement. Otherwise a claim can enter under the old policy after the
+    // scan and become the one job the new policy strands.
+    auto admission = WorkQueue::instance().acquire_admission();
+    (void)admission;
+
+    // Accepted ownership must remain executable across a live policy change.
+    // A deny_stages/engine/model edit previously took effect immediately and
+    // could remove the final legal lane for a later DAG stage after claim_ok;
+    // the job then sat accepted until the stall watchdog failed it. Preflight
+    // the complete replacement before mutating any worker. Running stages have
+    // already crossed their gate, while every unfinished GPU stage must retain
+    // at least one permitted destination (or its one explicitly pinned lane).
+    auto replacement_allows = [](const GpuConfig& gpu, const Stage& stage,
+                                 const Gpu& card) {
+        if (!gpu_allows_op(gpu, stage.op_tag())) return false;
+        for (const auto& key : stage.keep_set(card))
+            if (!key.ref.label.empty() && !gpu_allows_model(gpu, key.ref.label)) return false;
+        const auto& model = stage.model_ref();
+        return model.label.empty() || gpu_allows_model(gpu, model.label);
+    };
+    for (const auto& job : WorkQueue::instance().list_jobs()) {
+        if (!job) continue;
+        const auto state = job->state();
+        if (state == JobState::Done || state == JobState::Failed
+            || state == JobState::Cancelled) continue;
+        for (const auto& stage : WorkQueue::instance().stages_of(job->id())) {
+            if (!stage || stage->role() == StageRole::Prep) continue;
+            const auto stage_state = stage->state();
+            if (stage_state == StageState::Running || stage_state == StageState::Done
+                || stage_state == StageState::Failed || stage_state == StageState::Cancelled)
+                continue;
+            bool permitted = false;
+            for (const auto& worker : workers_) {
+                if (const auto pin = job->pinned_gpu(); pin && *pin != worker->index) continue;
+                std::string uuid;
+                {
+                    std::shared_lock lk(worker->gpu_mu);
+                    uuid = worker->gpu.uuid;
+                }
+                if (replacement_allows(by_uuid.at(uuid), *stage,
+                        Gpus::instance().lane(worker->index).card())) {
+                    permitted = true;
+                    break;
+                }
+            }
+            if (!permitted) {
+                throw std::runtime_error(
+                    "GPU policy reload would strand accepted job " + job->id()
+                    + " at stage " + stage->id());
+            }
+        }
+    }
+
     std::set<int> configured_cards;
     for (auto& worker : workers_) {
         std::string uuid;

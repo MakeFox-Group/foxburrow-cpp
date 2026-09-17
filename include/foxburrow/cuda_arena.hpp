@@ -994,8 +994,7 @@ public:
     // space there is no separate activation region: weights and activations
     // draw from the same physical budget, so the resident-or-stream decision
     // tests activation <= a fraction of (B - its own weight bytes) at the one
-    // live caller (module_load.hpp), which makes note_video_streamed
-    // deterministic again.
+    // live caller (module_load.hpp), making the decision deterministic again.
     [[nodiscard]] std::size_t scratch_capacity() const noexcept;
     // weights_capacity() is DELETED (section 4): its only caller was dead code.
 

@@ -46,9 +46,10 @@ int main(int argc, char** argv) {
         auto old_stage = std::make_shared<ProbeStage>(old->id());
         check(queue.admit_stage_dag(*old, {old_stage}), "old DAG admitted");
         old_stage->set_job_result(JobResult{{1}, "image/png", 0, {}});
-        queue.cancel(old->id());
+        check(queue.cancel(*old), "old attempt cancelled");
         auto replacement = std::make_shared<ProbeJob>(old->id());
         queue.submit(replacement);
+        check(!queue.cancel(*old), "old cancellation cannot mutate replacement");
         queue.on_stage_complete(old_stage->id());
         queue.on_job_complete(*old, JobResult{{2}, "image/png", 0, {}});
         queue.on_job_failed(*old, "late old error");
@@ -78,13 +79,29 @@ int main(int argc, char** argv) {
         check(queue.release_result(replacement->id(), result.revision), "exact result acknowledgement releases payload");
         check(!queue.release_result(replacement->id(), result.revision), "repeated acknowledgement refused");
 
+        auto migrating = std::make_shared<ProbeJob>("offline-migration");
+        queue.submit(migrating);
+        auto source = std::make_shared<ProbeStage>(migrating->id());
+        auto destination = std::make_shared<ProbeStage>(migrating->id(), true);
+        check(queue.admit_stage_dag(*migrating, {source, destination}), "migration DAG admitted");
+        check(queue.assign_stage(*source, 7, 1), "source inbox assigned");
+        const auto old_placement = queue.jobs_on_execution_lane(7);
+        check(old_placement.size() == 1 && old_placement.front() == migrating,
+              "offline snapshot includes assigned work before start event");
+        source->set_state(StageState::Running);
+        queue.on_stage_complete(source->id());
+        check(queue.assign_stage(*destination, 8, 2), "destination inbox assigned");
+        check(queue.jobs_on_execution_lane(7).empty(), "completed stage no longer owns old lane");
+        check(!queue.cancel(*old_placement.front(), 7), "old lane cannot cancel migrated work");
+        check(queue.cancel(*migrating, 8), "current lane cancels its actual attempt");
+
         auto cancelled = std::make_shared<ProbeJob>("cancel-before-barrier");
         queue.submit(cancelled);
         auto cancelled_stage = std::make_shared<ProbeStage>(cancelled->id());
         check(queue.admit_stage_dag(*cancelled, {cancelled_stage}), "cancellation DAG admitted");
         cancelled_stage->set_state(StageState::Running);
         cancelled_stage->set_job_result(JobResult{{7}, "image/png", 0, {}});
-        queue.cancel(cancelled->id());
+        check(queue.cancel(*cancelled), "active attempt cancelled");
         queue.on_stage_complete(cancelled_stage->id());
         check(cancelled->state() == JobState::Cancelled && cancelled->result().bytes.empty(),
               "cancellation before completion suppresses prepared result");

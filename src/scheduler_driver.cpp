@@ -147,7 +147,7 @@ void SchedulerDriver::stop() {
     // Accepted stages must not survive a scheduler that can no longer place
     // their successors. In-flight runners still own all asynchronous storage.
     for (const auto& job : WorkQueue::instance().list_jobs())
-        WorkQueue::instance().cancel(job->id());
+        WorkQueue::instance().cancel(*job);
     if (sub_job_submitted_) events_.unsubscribe(sub_job_submitted_);
     if (sub_stage_ready_)   events_.unsubscribe(sub_stage_ready_);
     if (sub_gpu_ready_)     events_.unsubscribe(sub_gpu_ready_);

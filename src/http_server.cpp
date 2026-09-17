@@ -306,71 +306,6 @@ void append_ownership_snapshot(nlohmann::json& out) {
     out["terminal_jobs"] = std::move(terms);
 }
 
-// Side map: job id → its CURRENTLY-active placements, keyed by stage id
-// (the job id itself for an atomic Job's single placement). Each entry is the
-// GPU a still-running unit of work sits on. Populated from JobAssigned (atomic
-// placement) and StageStarted (a composite stage begins on its GPU); a stage's
-// entry is cleared when that stage reaches terminal (StageDone/StageFailed/
-// StageCancelled), and the whole job is cleared at the job's terminal. Used by
-// the GpuOffline handler to fail jobs whose CURRENT work is on a downed GPU —
-// composite Generate jobs aren't pinned_gpu()-pinned, so pinned_gpu() alone
-// misses their stages and would leak the admission slot when the card faults
-// mid-job. Tracking per-stage (and dropping finished stages) is what keeps a
-// cross-GPU job from being failed because an EARLIER stage merely once touched
-// the offline card while its live stage runs on a healthy one.
-std::mutex                                                              g_job_gpus_mu;
-std::unordered_map<std::string, std::unordered_map<std::string, int>>  g_job_gpus;
-
-// Record that `job_id`'s unit of work `stage_key` is currently on `gpu_index`.
-void note_job_gpu(const std::string& job_id, const std::string& stage_key,
-                  int gpu_index) {
-    if (gpu_index < 0) return;
-    std::lock_guard<std::mutex> lk(g_job_gpus_mu);
-    g_job_gpus[job_id][stage_key] = gpu_index;
-}
-
-// Drop a single stage's placement record (called when that stage finishes), so
-// a completed stage's GPU no longer makes its job look "on" that card.
-void forget_stage_gpu(const std::string& job_id, const std::string& stage_key) {
-    std::lock_guard<std::mutex> lk(g_job_gpus_mu);
-    auto it = g_job_gpus.find(job_id);
-    if (it == g_job_gpus.end()) return;
-    it->second.erase(stage_key);
-    if (it->second.empty()) g_job_gpus.erase(it);
-}
-
-// Drop the GPU-assignment record for `job_id` (called at every terminal).
-void forget_job_gpu(const std::string& job_id) {
-    std::lock_guard<std::mutex> lk(g_job_gpus_mu);
-    g_job_gpus.erase(job_id);
-}
-
-// Jobs that have a CURRENTLY-active unit of work on `gpu_index`.
-std::vector<std::string> jobs_on_gpu(int gpu_index) {
-    std::vector<std::string> ids;
-    std::lock_guard<std::mutex> lk(g_job_gpus_mu);
-    for (const auto& [id, stages] : g_job_gpus) {
-        for (const auto& [stage_key, gpu] : stages) {
-            if (gpu == gpu_index) { ids.push_back(id); break; }
-        }
-    }
-    return ids;
-}
-
-// (lane_keys_for_job was removed with the last of the push-model lane bookkeeping:
-// both callers had already been reduced to computing the keys and discarding them.)
-
-// Release: pop the stored keys for this job id and release the slots. A
-// no-op if the job never admitted (e.g. tag jobs, which release inline).
-// Always drops the GPU-assignment record too, so a terminal can never leave a
-// stale entry the GpuOffline path would re-fail.
-void lane_release_job(const std::string& job_id) {
-    // Push lane-bookkeeping DELETED (pull/claim model): the only live job of this
-    // terminal hook now is dropping the GPU-assignment record so a terminal never
-    // leaves a stale entry the GpuOffline path would re-fail.
-    forget_job_gpu(job_id);
-}
-
 // Build the per-lane slot snapshot: {total, busy, free} for "main_lane" and
 // each per-capability lane. total comes from the Dispatcher (healthy capable
 // workers, ignoring busy state); busy is the live admission occupancy; free is
@@ -4125,8 +4060,8 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                 && s != foxburrow::JobState::Failed
                 && s != foxburrow::JobState::Cancelled)
             {
-                foxburrow::WorkQueue::instance().cancel(jid);
-                ok = true;
+                ok = foxburrow::WorkQueue::instance().cancel(*jp);
+                if (!ok) reason = "job completed or attempt replaced";
             } else {
                 reason = "already terminal";
             }
@@ -5778,20 +5713,16 @@ void handle_one_request(
 
                     // DELETE /jobs/<id> → cancel any non-terminal job (Running too:
                     // WorkQueue::cancel cascade-cancels its live stages).
-                    const auto s = jp->state();
-                    if (s == foxburrow::JobState::Done
-                        || s == foxburrow::JobState::Failed
-                        || s == foxburrow::JobState::Cancelled)
+                    if (!foxburrow::WorkQueue::instance().cancel(*jp))
                     {
                         auto r = make_error_response(req.version(), req.keep_alive(),
                             http::status::conflict,
-                            "cannot cancel (already terminal)",
+                            "cannot cancel (already terminal or attempt replaced)",
                             "cancel_too_late");
                         write_http(socket, r, ec);
                         if (ec || !req.keep_alive()) break;
                         continue;
                     }
-                    foxburrow::WorkQueue::instance().cancel(id);
                     http::response<http::string_body> r{
                         http::status::ok, req.version()};
                     r.set(http::field::content_type, "application/json");
@@ -6728,9 +6659,6 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         if (!j || j->attempt_id() != ev.attempt_id || terminal_job_state(j->state())) return;
-        // Record the GPU this (atomic) job landed on so GpuOffline can fail it.
-        // An atomic job has a single placement, keyed by its own id.
-        note_job_gpu(ev.job_id, ev.job_id, ev.gpu_index);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
@@ -6747,12 +6675,6 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job_for_stage(ev.stage_id);
         if (!j || terminal_job_state(j->state())) return;
-        // Record the GPU this composite job's stage runs on. Composite jobs are
-        // not pinned_gpu()-pinned, so this is how GpuOffline learns a Generate
-        // job's CURRENT stage is on the downed card and must be failed (else its
-        // slot leaks). Keyed by stage id so the entry can be dropped when this
-        // stage finishes, leaving only live stages visible to jobs_on_gpu().
-        note_job_gpu(ev.job_id, ev.stage_id, ev.gpu_index);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         // The op TYPE rides the event (ev.op_tag) so the live label is independent of the stage_id
@@ -6870,26 +6792,10 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["duration_ms"]   = ev.ended_at_ms - ev.started_at_ms;
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f);
     });
-    // A composite stage reaching terminal drops its per-stage GPU record, so a
-    // job no longer looks "on" a card whose stage has already finished. Without
-    // this, g_job_gpus would accumulate every card a cross-GPU job ever touched
-    // and GpuOffline on an unrelated, now-idle card would wrongly fail the job.
-    bus.subscribe<StageDone>([](const StageDone& ev) {
-        forget_stage_gpu(ev.job_id, ev.stage_id);
-    });
-    bus.subscribe<StageFailed>([](const StageFailed& ev) {
-        forget_stage_gpu(ev.job_id, ev.stage_id);
-    });
-    bus.subscribe<StageCancelled>([](const StageCancelled& ev) {
-        forget_stage_gpu(ev.job_id, ev.stage_id);
-    });
     bus.subscribe<JobDone>([frame_for](const JobDone& ev) {
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         if (!j || j->attempt_id() != ev.attempt_id) return;
-        // Terminal → release the job's admitted lane slot(s). No-op for jobs
-        // that never admitted (e.g. WS tag, which releases inline).
-        lane_release_job(ev.job_id);
         const auto term_epoch = fence_epoch(ev.job_id);   // before active -> retired
         retire_claim_fence(ev.job_id);
         const std::string kind =
@@ -6928,8 +6834,6 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         if (!j || j->attempt_id() != ev.attempt_id) return;
-        // Terminal → release the job's admitted lane slot(s).
-        lane_release_job(ev.job_id);
         const auto term_epoch = fence_epoch(ev.job_id);   // before active -> retired
         retire_claim_fence(ev.job_id);
         // This frame is built by hand rather than through frame_for, so it never
@@ -6965,8 +6869,6 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         if (!j || j->attempt_id() != ev.attempt_id) return;
-        // Terminal → release the job's admitted lane slot(s).
-        lane_release_job(ev.job_id);
         const auto term_epoch = fence_epoch(ev.job_id);   // before active -> retired
         retire_claim_fence(ev.job_id);
         const std::string kind =
@@ -6983,13 +6885,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         StatusBroadcaster::get().notify_dirty();
     });
 
-    // GPU lifecycle events → wire frames the bot subscribes to. The
-    // `in_flight` job list is enriched at emit time by walking
-    // WorkQueue for jobs whose pinned_gpu matches the failed GPU —
-    // covers both atomic Jobs (set_pinned_gpu via ?gpu=N) and the
-    // composite Job whose Stages were assigned there. The bot's
-    // recovery path then re-queues each via the preserveQueuePosition
-    // flow (EXPECTATIONS.md §8 + §5.1).
+    // GPU lifecycle frames use the logical lane indices exposed by the API.
+    // WorkQueue owns the current stage assignments and immutable job attempts.
     // Runner busy/ready transitions change max_concurrent.main_lane
     // (honest-capacity contract: only count workers IMMEDIATELY available).
     // Without this hook the bot waits up to one 1 Hz heartbeat to learn
@@ -7002,68 +6899,23 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     });
 
     bus.subscribe<GpuOffline>([](const GpuOffline& ev) {
-        // Terminate EVERY job with CURRENT work on the downed GPU, not just
-        // pinned_gpu() ones: a composite Generate job isn't pinned but its
-        // Stages run on real cards (tracked per-stage in g_job_gpus). Without
-        // this, a card faulting mid-job leaves the runner thread unable to emit
-        // a terminal, so the admission slot leaks forever (the "stuck Maltose
-        // 0%" symptom).
-        //
-        // Composite/decomposed jobs are terminated via WorkQueue::cancel(),
-        // which CASCADE-marks every not-yet-terminal Stage Cancelled and emits a
-        // single JobCancelled — matching the WS/REST cancel paths. on_job_failed
-        // does NOT touch stages, so using it here would leave the dead card's
-        // still-Pending sibling stages placeable and emitting a second terminal.
-        // Atomic/pinned jobs (no stages) still go through on_job_failed.
-        //
-        // The duplicate-terminal race with the runner's own terminal is made
-        // harmless at the PUBLISH layer: cancel(), on_job_failed and
-        // on_job_complete only publish when THIS call performed the transition,
-        // and lane_release_job's idempotent erase releases the slot exactly once.
-        auto& wq = foxburrow::WorkQueue::instance();
-        std::unordered_set<std::string> affected_set;
-        // (a) explicitly pinned jobs (?gpu=N atomic jobs).
-        for (const auto& j : wq.list_jobs()) {
-            if (auto p = j->pinned_gpu(); p && *p == ev.index) {
-                if (j->state() == foxburrow::JobState::Assigned
-                 || j->state() == foxburrow::JobState::Running) {
-                    affected_set.insert(j->id());
-                }
-            }
-        }
-        // (b) jobs whose atomic placement or composite stages landed on this
-        //     GPU (side map populated from JobAssigned / StageStarted).
-        for (const auto& id : jobs_on_gpu(ev.index)) {
-            auto j = wq.get_job(id);
-            if (!j) continue;
-            if (j->state() == foxburrow::JobState::Assigned
-             || j->state() == foxburrow::JobState::Running) {
-                affected_set.insert(id);
-            }
-        }
-        std::vector<std::string> affected(affected_set.begin(), affected_set.end());
-
-        nlohmann::json f;
-        f["type"]      = "gpu_offline";
-        f["gpu_index"] = ev.index;
-        f["reason"]    = ev.reason;
-        f["in_flight"] = affected;
-        WSManager::get().broadcast({"gpus", "status"}, f);
-
-        // Terminate them AFTER broadcasting the offline frame — the resulting
-        // terminal (JobCancelled for composite, JobFailed for atomic) releases
-        // the lane slot and lets the bot re-queue the job onto another GPU /
-        // burrow. Composite jobs route through cancel() so their orphaned
-        // sibling stages on the dead card are cascade-cancelled, not left to run.
-        for (const auto& id : affected) {
-            auto j = wq.get_job(id);
-            if (j) {
-                wq.cancel(id);
-            } else if (j) {
-                wq.on_job_failed(*j, "gpu " + std::to_string(ev.index)
-                                      + " went offline: " + ev.reason);
-            }
-        }
+        auto& queue = foxburrow::WorkQueue::instance();
+        // Include assigned inbox work, not only stages whose Started event
+        // reached this thread. Completed stages on a former card are absent.
+        const auto affected = queue.jobs_on_execution_lane(ev.index);
+        nlohmann::json ids = nlohmann::json::array();
+        for (const auto& job : affected) ids.push_back(job->id());
+        nlohmann::json frame{
+            {"type", "gpu_offline"},
+            {"gpu_index", ev.index},
+            {"reason", ev.reason},
+            {"in_flight", std::move(ids)},
+        };
+        WSManager::get().broadcast({"gpus", "status"}, frame);
+        // The offline frame precedes resulting terminal frames. Revalidate
+        // both owner and placement atomically: completion, migration, or a new
+        // attempt between the snapshot and this call must remain untouched.
+        for (const auto& job : affected) queue.cancel(*job, ev.index);
     });
     bus.subscribe<GpuOnline>([](const GpuOnline& ev) {
         nlohmann::json f;
@@ -7190,7 +7042,7 @@ void HttpServer::stop() {
     request_stop();
     auto& queue = WorkQueue::instance();
     queue.set_accepting(false);
-    for (const auto& job : queue.list_jobs()) queue.cancel(job->id());
+    for (const auto& job : queue.list_jobs()) queue.cancel(*job);
     asio::post(impl_->ioc, [this] {
         beast::error_code ignored;
         impl_->acceptor.cancel(ignored);

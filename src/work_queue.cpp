@@ -143,7 +143,8 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
     }
 }
 
-void WorkQueue::cancel(const JobId& id) {
+bool WorkQueue::cancel(const Job& expected_attempt, std::optional<int> required_lane) {
+    const auto& id = expected_attempt.id();
     EventBus* bus = nullptr;
     foxburrow::StageBus* sb = nullptr;
     std::vector<StageId> cascaded;
@@ -154,7 +155,9 @@ void WorkQueue::cancel(const JobId& id) {
     {
         std::lock_guard lk(mu_);
         auto it = jobs_.find(id);
-        if (it == jobs_.end()) return;
+        if (it == jobs_.end() || it->second.get() != &expected_attempt) return false;
+        if (required_lane && !job_occupies_lane_locked(expected_attempt, *required_lane))
+            return false;
         // #7: only cancel a job that is in a cancellable (non-terminal) state. An already Done/Failed/
         // Cancelled job must NOT be overwritten to Cancelled nor re-publish JobCancelled (that
         // contradicts the only-live contract and double-publishes a terminal). This STILL force-cancels
@@ -163,9 +166,9 @@ void WorkQueue::cancel(const JobId& id) {
         {
             const JobState cur = it->second->state();
             if (cur == JobState::Done || cur == JobState::Failed || cur == JobState::Cancelled)
-                return;
+                return false;
         }
-        if (!it->second->set_state(JobState::Cancelled)) return;
+        if (!it->second->set_state(JobState::Cancelled)) return false;
         job_was_present = true;
         attempt_id = it->second->attempt_id();
         auto sit = stages_by_job_.find(id);
@@ -209,6 +212,7 @@ void WorkQueue::cancel(const JobId& id) {
             bus->publish(StageCancelled{sid, id});
         }
     }
+    return true;
 }
 
 bool WorkQueue::admit_stage_dag(const Job& expected_attempt,
@@ -397,6 +401,7 @@ bool WorkQueue::assign_stage(const Stage& expected_stage, int lane, std::uint64_
     if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) return false;
     if (expected_stage.state() != StageState::Ready) return false;
     if (!found->second.stage->set_state(StageState::Assigned)) return false;
+    found->second.exec_gpu = lane;
     if (owner->home_gpu() < 0) {
         owner->set_home_gpu(lane);
         if (bus_) {
@@ -433,6 +438,37 @@ void WorkQueue::on_stage_started(const StageId& id, int gpu_index) {
         it->second.op_tag     = op_tag;
         if (bus_) bus_->publish(StageStarted{id, job_id, gpu_index, op_tag});
     }
+}
+
+bool WorkQueue::job_occupies_lane_locked(const Job& job, int lane) const {
+    if (lane < 0) return false;
+    const auto state = job.state();
+    if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled)
+        return false;
+    // An explicit lane pin is binding even between stages. An unpinned job's
+    // first home lane is history and must never determine offline impact.
+    if (const auto pin = job.pinned_gpu(); pin && *pin == lane
+        && (state == JobState::Assigned || state == JobState::Running)) return true;
+    const auto admitted = stages_by_job_.find(job.id());
+    if (admitted == stages_by_job_.end()) return false;
+    for (const auto& id : admitted->second) {
+        const auto entry = stages_.find(id);
+        if (entry == stages_.end() || entry->second.exec_gpu != lane) continue;
+        const auto owner = entry->second.owner.lock();
+        if (!owner || owner.get() != &job) continue;
+        const auto stage_state = entry->second.stage->state();
+        if (stage_state == StageState::Assigned || stage_state == StageState::Running)
+            return true;
+    }
+    return false;
+}
+
+std::vector<std::shared_ptr<Job>> WorkQueue::jobs_on_execution_lane(int lane) const {
+    std::lock_guard lock(mu_);
+    std::vector<std::shared_ptr<Job>> jobs;
+    for (const auto& [id, job] : jobs_)
+        if (job_occupies_lane_locked(*job, lane)) jobs.push_back(job);
+    return jobs;
 }
 
 int WorkQueue::stage_exec_gpu(const StageId& id) const {

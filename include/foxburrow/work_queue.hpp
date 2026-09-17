@@ -42,8 +42,8 @@ struct StageBookkeeping {
     // Counts of outputs (slot → published count). When a downstream
     // input's referenced slot has count > 0, the input is satisfied.
     std::unordered_map<int, int> published;
-    // The GPU this stage RAN on (set by on_stage_started); -1 until started. Lets the placer charge a
-    // real peer-PCIe penalty for a consumer whose producer ran on another card (consumer-locality).
+    // The logical lane assigned in the inbox transaction; retained after
+    // completion for consumer locality. A requeue clears it before placement.
     int exec_gpu = -1;
     // When this stage began executing (set by on_stage_started; epoch until then).
     // The stall watchdog needs a LIVENESS signal, and this is it: a job whose
@@ -87,7 +87,10 @@ public:
     void set_accepting(bool accepting);
     bool accepting() const;
     void submit(std::shared_ptr<Job> job);
-    void cancel(const JobId& id);
+    // Cancel only the owner observed by the caller. Offline handling also
+    // requires a current assignment/pin on the failed logical lane, checked
+    // under the same lock as the terminal transition.
+    bool cancel(const Job& expected_attempt, std::optional<int> required_lane = std::nullopt);
 
     // ------- Stage admission (called by StageDecomposer::decompose) -------
     // Returns false without installing anything if the exact attempt went
@@ -99,6 +102,7 @@ public:
     std::shared_ptr<Job>   get_job(const JobId& id) const;
     // Resolve the admitted owner, never a replacement with the same public ID.
     std::shared_ptr<Job>   get_job_for_stage(const StageId& id) const;
+    std::vector<std::shared_ptr<Job>> jobs_on_execution_lane(int lane) const;
     int                    stage_exec_gpu(const StageId& id) const;  // GPU a stage ran on; -1 if unknown
     // The lane a job's currently-RUNNING stage executes on; -1 when none is
     // running (between stages, pooled, not started). The torch victim filter
@@ -281,6 +285,7 @@ private:
     // Internal: check if a stage's inputs are all satisfied (publisher
     // exists + has published the referenced slot).
     bool inputs_satisfied_locked(const Stage& s) const;
+    bool job_occupies_lane_locked(const Job& job, int lane) const;
 };
 
 }  // namespace foxburrow

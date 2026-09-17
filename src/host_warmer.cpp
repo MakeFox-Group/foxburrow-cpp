@@ -143,6 +143,16 @@ void HostWarmer::queue_front_(const std::string& stem, const std::string& reason
 HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
                                             const std::vector<MapEntry>& ranked) {
     MapAck ack;
+    {
+        std::lock_guard lk(mu_);
+        // Frames can cross during reconnect or concurrent policy ticks. A
+        // delayed older map must not replace the newer rank order or renew an
+        // obsolete lease. Sequence zero is not a valid authored map.
+        if (seq == 0 || seq <= map_seq_) {
+            ack.ignored = static_cast<int>(ranked.size());
+            return ack;
+        }
+    }
     std::vector<std::string> order, prefetch;
     std::unordered_map<std::string, int> rank, weight;
     // RANK IS A BUCKET, NOT A POSITION. See the assignment below.
@@ -197,6 +207,13 @@ HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
     std::sort(set.begin(), set.end());
     {
         std::lock_guard lk(mu_);
+        // Another handler may have committed a newer frame while registry
+        // resolution ran above. Revalidate at the mutation point.
+        if (seq <= map_seq_) {
+            ack.ignored = static_cast<int>(ranked.size());
+            ack.accepted = 0;
+            return ack;
+        }
         map_seq_    = seq;
         map_ttl_ms_ = ttl_ms;
         map_at_     = std::chrono::steady_clock::now();

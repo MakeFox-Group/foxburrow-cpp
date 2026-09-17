@@ -124,4 +124,18 @@ Administrative audit source checkpoint, September 17 (not acceptance proof):
     capable card, and match accepted-unplaced work to its eligible card/model.
 [x] Make acceptance evidence fail closed on missing daemon telemetry, terminal
     timing, stable GPU UUID placement, per-job reservations and H3 streaming.
+[x] Restore atomic claim admission, retired-attempt replay fences, queued-job
+    reconnect ownership, immediate terminal-outbox replay and live GPU-policy
+    reload without reviving the removed whole-job dispatcher.
+[x] Revalidate logical-lane pins against physical-card openings so a four-lane
+    5090 reports and consumes one authoritative physical capacity state.
+[x] Let an incumbent image attempt finish while its card drains for video;
+    reject new image attempts, preserve exact attempt ownership and select the
+    next unfinished GPU stage using current policy and pin eligibility.
+[x] Retire queued claims and pending counts when a runner dies, prevent a dead
+    runner from reopening during recovery and wake scheduling on every terminal,
+    offline and configuration-reload capacity change.
 [ ] Build and prove this complete restoration checkpoint with real API/WS work.
+    The consolidated build and warm five-second H3 proof pass. SDXL reaches four
+    simultaneous stages but misses the required aggregate throughput; ten-second
+    H3, cancellation/recovery and sustained mixed-workload proof remain open.

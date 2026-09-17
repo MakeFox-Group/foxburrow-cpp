@@ -14,6 +14,45 @@ release gates are in [CHECKLIST.txt](../CHECKLIST.txt). The fourth complete mixe
 Keep Restart=no and loopback isolation. Remote hosts remain read-only.
 Current owner instructions in REQUIREMENTS.md supersede older plans below.
 
+September 17 restoration and acceptance update: atomic admission and submit are
+now serialized under the queue admission lease and per-ID delivery lock. A
+bounded retired-attempt fence prevents an old accepted epoch from replaying
+after queue retention expires. Reconnect restores queued ownership and sends
+the current status and retained terminal outbox immediately. GPU policy reload
+rebuilds bans, preferences, model gates and limits, and the built-in physical
+video limit remains one. Logical lane pins are mapped through their physical
+card before opening and capacity decisions.
+
+Draining now admits only the exact incumbent image attempt while rejecting new
+image work. Video drain selection evaluates the next unfinished GPU stage with
+current pin and policy eligibility. A dead runner retires its queued claims and
+pending counts, remains unavailable through recovery, and wakes scheduling;
+terminal completion and configuration reload do the same. These changes are in
+commits `81817e63`, `40770107`, `6c84c7a1` and `e5077733`.
+
+The consolidated 88-target build passed, including `check_no_bus_take`. A real
+API H3 acceptance run passed at
+`/tmp/foxburrow-h3-pair/e3573eeb08f24108a2a1c2d25376fb2a`: the warm 480x608,
+121-frame, 24-fps job completed in 27.965 seconds. DiT took 23.962 seconds,
+video VAE decode 3.814 seconds and encode 165 ms. It used the required RTX 5090,
+held exactly one physical-card video reservation and performed no streaming H2D.
+The text embedding cache hit allowed the text encoder stage to be skipped; the
+DiT and both VAEs remained resident. This proves the warm five-second H3 gate,
+not the ten-second, cancellation, recovery or sustained-pressure gates.
+
+The real API SDXL acceptance run at
+`/tmp/foxburrow-sdxl/7087ae55aeeb40f4accffcc10b4b902d` exercised all four
+logical 5090 lanes and reached at least three simultaneous stage executions.
+All four images completed on the required RTX 5090, but the 25.255-second span
+was 6.314 seconds per image and fails the required two-to-five-second aggregate
+target. Repeating with three image workers at
+`/tmp/foxburrow-sdxl/7049bdb792534fdd8712714a661ee7e3` took 25.416 seconds,
+or 6.354 seconds per image. The daemon reported software power-cap throttling,
+and the reviewed original INI enables both FP8 NaN tracing and its additional
+per-linear amax reductions. The settings were not altered. Administrative
+restoration has source and build evidence, but production readiness remains
+blocked on SDXL performance and the remaining real-protocol gates.
+
 September 17 administrative restoration audit: commits `fdacdd89` and
 `3a3bdf6e` removed durable whole-job/card policy while replacing the execution
 mechanism. The current restoration keeps exact per-stage physical commitments

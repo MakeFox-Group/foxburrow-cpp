@@ -977,8 +977,14 @@ torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
 
 void MinimaxH3Pipeline::release_for_dit_sample() {
     unload_text();
-    unload_vvae();
-    unload_avae();
+    // Video/audio VAE copies are small beside the 5090 budget and are needed
+    // immediately after sampling. Keep them evictable and warm. The committed
+    // stage plan and arena may reclaim them if this exact job needs their bytes;
+    // destroying them unconditionally made every warm five-second job pay the
+    // same H2D again and defeated residency without helping the mandatory
+    // text-encoder-before-DiT transition.
+    release_vvae();
+    release_avae();
     if (device_.is_cuda())
         Gpus::instance().card(device_.index()).evict_foreign_video_dits("h3_dit");
     if (device_.is_cuda()) {

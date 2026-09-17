@@ -51,12 +51,15 @@ inline ValuePick argmax_value(const std::vector<ValueCandidate>& cands, bool for
     int best_preference = -1;
     for (const auto& c : cands) {
         const double v = candidate_value_ms(c, forced);
-        const bool strictly_better = !best.found || v > best.value_ms + 1e-6;
-        const bool tie_better = best.found && std::abs(v - best.value_ms) <= 1e-6
-                                && (c.policy_preference > best_preference
-                                    || (c.policy_preference == best_preference
-                                        && c.switch_load < best_load));
-        if (strictly_better || tie_better) {
+        // An explicit INI preference is policy, not a final floating-point
+        // tiebreak. Rank permitted cards by it first, then minimize measured
+        // execution cost within that policy class.
+        const bool preferred = !best.found || c.policy_preference > best_preference;
+        const bool same_preference = best.found && c.policy_preference == best_preference;
+        const bool strictly_better = same_preference && v > best.value_ms + 1e-6;
+        const bool tie_better = same_preference && std::abs(v - best.value_ms) <= 1e-6
+                                && c.switch_load < best_load;
+        if (preferred || strictly_better || tie_better) {
             best.found = true; best.gpu_id = c.gpu_id; best.value_ms = v; best_load = c.switch_load;
             best_preference = c.policy_preference;
         }

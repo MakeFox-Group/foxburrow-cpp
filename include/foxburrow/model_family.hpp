@@ -62,6 +62,12 @@ inline bool family_is_video(ModelFamily f) {
     return false;
 }
 
+inline bool family_is_image(ModelFamily f) {
+    return f == ModelFamily::SDXL || f == ModelFamily::SD15
+        || f == ModelFamily::ZImage || f == ModelFamily::Flux2
+        || f == ModelFamily::Anima;
+}
+
 // The cap key a family shares with its group, or empty when it is capped only
 // under its own name. Kept next to family_is_video so the two cannot drift.
 inline std::string_view family_group_key(ModelFamily f) {

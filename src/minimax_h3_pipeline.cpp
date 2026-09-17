@@ -423,9 +423,6 @@ void MinimaxH3Pipeline::unload_text() {
     const bool had = static_cast<bool>(text_);
     text_token_ = kNoTenant;
     text_ = MinimaxH3TextEncoder{nullptr};
-    if (runtime_tuning().h3_stream_text_encoder
-        || runtime_tuning().stream_always("h3_dit"))
-        return;
     // DROP THE BUNDLE'S ENTRY, NOT ONLY THE LANE'S MEMORY (round-6 audit).
     // Pipelines are per LANE and the H3 DAG hops lanes: text_payload_ is set
     // only by load_text() on the lane that ran text_encode, so when
@@ -835,7 +832,7 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
 MinimaxH3Pipeline::TextOut
 MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
     torch::NoGradGuard ng;
-    const auto release = c10::make_scope_exit([this] { release_text(); });
+    const auto release = c10::make_scope_exit([this] { unload_text(); });
     // Name the encoder that ACTUALLY runs -- the bundle's, which may be a
     // per-request override -- so the queue_stages row says which TE this job
     // used, not the INI default.
@@ -894,6 +891,21 @@ torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
     return rows.size() == 1 ? rows[0] : torch::cat(rows, 0);
 }
 
+void MinimaxH3Pipeline::release_for_dit_sample() {
+    unload_text();
+    unload_vvae();
+    unload_avae();
+    if (device_.is_cuda())
+        Gpus::instance().card(device_.index()).evict_foreign_video_dits("h3_dit");
+    if (device_.is_cuda()) {
+        if (auto* card = Gpus::instance().card(device_.index()).arena(); card != nullptr) {
+            const auto settled = card->settle_wait_all();
+            spdlog::info("[h3-dit] pre-sample releases settled ({} MiB) — arena {}",
+                         settled >> 20, card->occupancy());
+        }
+    }
+}
+
 MinimaxH3Pipeline::SampleOut
 MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& geo,
                                     const torch::Tensor& text_states,
@@ -913,6 +925,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // — running it only here handed the reserve a card still carrying the
     // job's own 25.9 GiB text encoder, hot-vetoed, and torched it); kept
     // here too, idempotently, so any future direct caller stays correct.
+    release_for_dit_sample();
     auto& dit = load_dit(req);
     const auto _pin = Gpus::instance().card(device_.index()).pin(
         h3_active({dit_token_}));

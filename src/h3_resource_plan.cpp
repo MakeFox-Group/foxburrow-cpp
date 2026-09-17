@@ -166,6 +166,12 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             MetaAllocationTraceScope trace(512, true);
             const auto output = model->encode(*cpu.text);
             finish_trace(plan, trace, {output.states, output.tags});
+            const bool short_video = geometry.output_frames <= geometry.fps * 5 + 1;
+            if (short_video) {
+                plan.initial_h2d_bytes = plan.resident_weights_bytes;
+                identify(plan, stage, *prepared, ModelSubkind::H3Text, dtype);
+                return std::vector<StageResourcePlan>{std::move(plan)};
+            }
             return modes(plan, stage, *prepared, ModelSubkind::H3Text, dtype, blocks,
                 std::max(1, runtime_tuning().h3_text_prefetch_depth), runtime_tuning().h3_stream_text_encoder);
         }
@@ -287,6 +293,12 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                     return model->forward(v, a, condition, text, pack, rope, sigma, shift_v, shift_v / 4.0);
                 });
             finish_trace(plan, trace, {output.first, output.second});
+            const bool short_video = geometry.output_frames <= geometry.fps * 5 + 1;
+            if (short_video) {
+                plan.initial_h2d_bytes = plan.resident_weights_bytes;
+                identify(plan, stage, *prepared, ModelSubkind::H3Dit, dtype);
+                return std::vector<StageResourcePlan>{std::move(plan)};
+            }
             return modes(plan, stage, *prepared, ModelSubkind::H3Dit, dtype, blocks,
                 config.prefetch_depth, runtime_tuning().stream_always("h3_dit"));
         }

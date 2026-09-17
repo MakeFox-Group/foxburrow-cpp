@@ -226,6 +226,7 @@ bool WorkQueue::admit_stage_dag(const Job& expected_attempt,
         if (!stage) throw std::invalid_argument("admit_stage_dag: null stage");
         stage->set_service_tier(scheduling.tier);
         stage->set_urgency_budget_ms(scheduling.urgency_budget_ms);
+        stage->set_attempt_id(expected_attempt.attempt_id());
     }
     // Position is the DAG-local identity. The immutable attempt ID prevents
     // aliasing after retention cleanup erases admit_gen_: a cancelled runner

@@ -151,6 +151,7 @@ public:
     // the release that would have freed it ran 5 ms later. Idempotent: the
     // second call inside stage_dit_sample unloads nothing and settles 0.
 
+    void release_for_dit_sample();
     SampleOut stage_dit_sample(const GenerateParams& req, const Geometry& geo,
                                const torch::Tensor& text_states,
                                const torch::Tensor& text_tags,

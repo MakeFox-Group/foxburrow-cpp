@@ -2,7 +2,11 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 
 [ ] means unfinished or not yet proven. Mark [x] only when the stated work is complete, with supporting evidence recorded in docs/VRAM_REDESIGN.md.
 
-Current status, September 17: the current main build passes the complete unchanged 278-job mixed fixture through the real API/WS: 278 ok, valid log window, zero tripwires (run eecddcd8c22a4a36a0fa6e3431909b18). The focused H3 run passes 6/6 and the concurrent JTP-3 tagger run passes 12/12, both with valid log windows and zero tripwires. The local daemon remains active with Restart=no, zero systemd restarts and no new kernel Xid/MMU fault. Local restoration scope is working; broader lifetime, cancellation, sustained-pressure, bot-integration and remote-release gates remain open.
+Current status, September 17: NOT READY. Live production work invalidated the
+earlier fixture result. Transient stage claims allowed two H3 jobs and SDXL to
+overlap on the RTX 5090, every observed H3 video failed, and a massive SDXL job
+took about 40 seconds. The local daemon is stopped. Readiness requires the
+restoration and real-protocol performance gates below.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
 
@@ -80,3 +84,21 @@ STAGE 4 — RELEASE
 ONGOING WORKING RULES
 
 Commit and push often on main in the normal checkout. A checkpoint is not a stopping point. Keep project-only attribution. Do not run builds or workloads before the substantial implementation batch is complete. Mark checklist items as their completion criteria are met; do not mark untested mechanisms as proven.
+PRODUCTION READINESS INVALIDATED 2026-09-17
+The live workload exposed lost whole-job admission, card-class exclusion, and
+H3 component-lifetime policy. The daemon remains offline until the following
+items are implemented and proven through the real protocol:
+[ ] Restore durable whole-job admission across all stages and inter-stage gaps.
+[ ] Enforce video:1 per physical GPU; never overlap two H3 jobs on one card.
+[ ] Enforce video/SDXL mutual exclusion per physical GPU.
+[ ] Forbid every H3 stage on the RTX 5080.
+[ ] Restore H3 TE execute -> full TE unload -> DiT load ordering.
+[ ] Guarantee fully resident, zero-streaming H3 for videos up to five seconds.
+[ ] Audit and restore lost dispatcher advertisement, placement bans/preferences,
+    card modes, cancellation/retry ownership, and terminal-release semantics.
+[ ] Prove 5-second H3 <=30s and 10-second H3 approximately 100s with no worse
+    result in the acceptance workload.
+[ ] Prove LTX on the RTX 5090 approximately 18s.
+[ ] Prove 3-4 parallel massive SDXL on the RTX 5090 at approximately 2-5s/image.
+[ ] Prove the production protocol workload with exact overlap and placement
+    assertions, then update readiness evidence before returning to production.

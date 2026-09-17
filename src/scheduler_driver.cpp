@@ -390,6 +390,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 throw std::logic_error("scheduler selected an invalid runner");
             auto& card = Gpus::instance().lane(lane).card();
             std::string reason;
+            stage->prepare_for_claim(Gpus::instance().lane(lane));
             // Revalidate and commit on the physical card before the runner can
             // observe this item. Every sibling lane sees this same claim.
             if (!card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs,
@@ -399,6 +400,8 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 excluded.insert(lane);
                 continue;
             }
+            Gpus::instance().move_job_reservation(
+                stage->job_id(), stage->attempt_id(), card.cuda_index());
             struct ClaimRollback {
                 Gpu& card;
                 const Stage& stage;

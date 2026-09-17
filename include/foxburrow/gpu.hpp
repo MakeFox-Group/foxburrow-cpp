@@ -217,6 +217,8 @@ public:
     [[nodiscard]] std::size_t active_stage_count() const;
     [[nodiscard]] bool video_stages_active() const;
     [[nodiscard]] std::size_t family_active_jobs(const std::string& family) const;
+    void mark_job_reservation_terminal(const std::string& job, std::uint64_t attempt);
+    void release_job_reservation(const std::string& job, std::uint64_t attempt);
 
     // mark_video_active() stamps the card the moment a video (h3/ltx) stage
     // touches it — an input to the warm/streamed bookkeeping. The dwell test
@@ -631,6 +633,7 @@ private:
     mutable std::mutex stage_claim_mu_;
     struct StageClaim {
         std::string stage, job, family, model;
+        std::uint64_t attempt = 0;
         fb::VmmSpace::ExecutionBudget budget{};
         // Only exact resident payloads earn sharing credit. Unresolved and
         // differently represented copies remain charged independently.
@@ -640,6 +643,17 @@ private:
         std::shared_ptr<const std::string> execution;
     };
     std::unordered_map<std::string, StageClaim> stage_claims_;
+    struct JobReservation {
+        std::string job;
+        std::uint64_t attempt = 0;
+        std::string family;
+        bool established = false;
+        bool terminal = false;
+    };
+    // Per-card job ownership outlives individual stage claims. In particular,
+    // video:1 must remain held while a video job moves from text encode through
+    // denoise, decode and NVENC; otherwise another lane can enter in the gaps.
+    std::unordered_map<std::string, JobReservation> job_reservations_;
     std::map<std::string, int> max_parallel_;
     std::string         uuid_;
     std::string         name_;

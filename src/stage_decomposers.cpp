@@ -2902,6 +2902,11 @@ public:
         const std::vector<torch::Tensor>& inputs) const override {
         return h3_resource_plans(*this, card, inputs);
     }
+    void prepare_for_claim(Lane& lane) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj, this);
+        ensure_h3_pipeline_for(lane, req)->release_for_dit_sample();
+    }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);

@@ -228,8 +228,29 @@ across hosts.
     local burrow within the next one to two hours. Prioritize completing,
     building and proving those paths through the real daemon. Other families
     can follow later. Preserve the full requirements and report any remaining
-    release work honestly; a runnable process alone is not passing workload
-    evidence.
+release work honestly; a runnable process alone is not passing workload
+evidence.
+
+33. **Video admission is exclusive per physical GPU.** Every video family has
+    a whole-job concurrency limit of one on a card. Two H3 jobs may never
+    overlap on one card, and video and SDXL work may never overlap on one card.
+    This limit spans all stages and the gaps between them; transient stage
+    claims cannot stand in for the job-level admission commitment. Configure
+    the limit explicitly as `video:1` in INI and enforce it at dispatch.
+
+34. **H3 placement and component order are strict.** The RTX 5080 may never
+    execute any H3 stage. H3 loads and executes its text encoder, completely
+    unloads the text encoder, and only then loads the DiT. H3 videos up to five
+    seconds must execute fully resident without weight streaming.
+
+35. **Minimum production performance is an acceptance requirement.** A
+    five-second H3 video must complete within 30 seconds and a ten-second H3
+    video in approximately 100 seconds, never slower under the acceptance
+    workload. LTX work on the RTX 5090 should complete in approximately 18
+    seconds. The RTX 5090 must sustain three to four parallel SDXL jobs,
+    including massive images, with approximately two to five seconds per
+    image. Validate these targets through the real protocol and record exact
+    geometry, model, concurrency, placement, and timings with the result.
 
 
 ## Continuity

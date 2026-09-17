@@ -15,6 +15,7 @@
 #include "foxburrow/demand_tracker.hpp"   // heat for the eviction market
 #include "foxburrow/eviction_market.hpp"
 #include "foxburrow/shared_module_guard.hpp"   // unpoison_device on recovery
+#include "foxburrow/scheduler.hpp"
 
 #include <cuda_runtime.h>
 #include <nvml.h>
@@ -1030,6 +1031,10 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                           const std::vector<torch::Tensor>& inputs, int copy_lane, std::string& reason) {
     if (copy_lane < 0 || copy_lane >= static_cast<int>(lane_indices_.size()))
         throw std::logic_error("stage admission has an invalid physical-card lane");
+    if (!gpu_stage_allowed(lane_indices_[copy_lane], stage)) {
+        reason = "stage is forbidden by GPU policy";
+        return false;
+    }
     if (power_status() != Power::Online) { reason = "card offline"; return false; }
     if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
     auto alternatives = stage.resource_plans_for_inputs(*this, inputs);
@@ -1040,6 +1045,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     claim.stage = stage.id();
     claim.execution = std::make_shared<const std::string>(claim.stage);
     claim.job = stage.job_id();
+    claim.attempt = stage.attempt_id();
     claim.family = family;
     claim.model = stage.model_ref().label;
     // Keep the same input owners used by placement until execution completion.
@@ -1048,23 +1054,38 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     std::unique_lock lk(stage_claim_mu_);
     if (stage_claims_.count(stage.id())) { reason = "stage already claimed"; return false; }
     const auto group = family_group_key(family_from_string(family));
+    const bool incoming_video = !group.empty();
+    const auto reservation_key = claim.job + "@" + std::to_string(claim.attempt);
+    for (const auto& [key, held] : job_reservations_) {
+        if (key == reservation_key) continue;
+        const auto held_family = family_from_string(held.family);
+        const bool held_video = family_is_video(held_family);
+        if ((incoming_video && family_is_image(held_family))
+            || (family_is_image(stage.model_ref().family) && held_video)) {
+            reason = "video and image generation are mutually exclusive on one card";
+            return false;
+        }
+    }
     auto at_limit = [&](const std::string& type, bool grouped) {
         auto limit = max_parallel_.find(type);
         if (limit == max_parallel_.end() || limit->second < 0) return false;
-        std::set<std::string> jobs;
-        for (const auto& [id, held] : stage_claims_) {
+        std::size_t jobs = 0;
+        for (const auto& [key, held] : job_reservations_) {
             const bool matches = grouped
                 ? family_group_key(family_from_string(held.family)) == type
                 : held.family == type;
-            if (matches) jobs.insert(held.job);
+            if (matches) ++jobs;
         }
-        if (jobs.count(claim.job)) return false;
-        return jobs.size() >= static_cast<std::size_t>(limit->second);
+        if (job_reservations_.count(reservation_key)) return false;
+        return jobs >= static_cast<std::size_t>(limit->second);
     };
     if (at_limit(family, false) || (!group.empty() && at_limit(std::string(group), true))) {
         reason = "configured parallelism limit";
         return false;
     }
+    const bool inserted_reservation = job_reservations_.try_emplace(
+        reservation_key,
+        JobReservation{claim.job, claim.attempt, family, false, false}).second;
     const auto execution = claim.execution;
     stage_claims_.emplace(stage.id(), std::move(claim));
     // Provisional metadata closes duplicate dispatch and parallelism races.
@@ -1120,15 +1141,26 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 found->second.budget = budget;
                 found->second.shared = std::move(shared);
                 found->second.resident_hold = std::move(resident_hold);
+                if (auto reservation = job_reservations_.find(reservation_key);
+                    reservation != job_reservations_.end())
+                    reservation->second.established = true;
             }
             return true;
         }
     } catch (...) {
         release_stage_claim(stage.id());
+        if (inserted_reservation)
+            release_job_reservation(stage.job_id(), stage.attempt_id());
         stage.clear_resource_plan();
         throw;
     }
     release_stage_claim(stage.id());
+    if (inserted_reservation) {
+        std::lock_guard lock(stage_claim_mu_);
+        const auto found = job_reservations_.find(reservation_key);
+        if (found != job_reservations_.end() && !found->second.established)
+            job_reservations_.erase(found);
+    }
     reason = "execution storage and commitments require capacity";
     return false;
 }
@@ -1150,6 +1182,18 @@ void Gpu::release_stage_claim(const std::string& stage) {
     {
         std::lock_guard lk(stage_claim_mu_);
         retired = stage_claims_.extract(stage);
+        if (!retired.empty()) {
+            const auto& claim = retired.mapped();
+            const auto key = claim.job + "@" + std::to_string(claim.attempt);
+            const bool another_claim = std::any_of(stage_claims_.begin(), stage_claims_.end(),
+                [&](const auto& item) {
+                    return item.second.job == claim.job && item.second.attempt == claim.attempt;
+                });
+            auto reservation = job_reservations_.find(key);
+            if (!another_claim && reservation != job_reservations_.end()
+                && reservation->second.terminal)
+                job_reservations_.erase(reservation);
+        }
     }
     if (!retired.empty() && arena()) arena()->release_execution(stage);
     // Releasing resident ownership may synchronize captured streams. Never
@@ -1186,10 +1230,28 @@ bool Gpu::video_stages_active() const {
 }
 std::size_t Gpu::family_active_jobs(const std::string& family) const {
     std::lock_guard lk(stage_claim_mu_);
-    std::set<std::string> jobs;
-    for (const auto& [id, claim] : stage_claims_)
-        if (claim.family == family) jobs.insert(claim.job);
-    return jobs.size();
+    std::size_t jobs = 0;
+    for (const auto& [id, reservation] : job_reservations_)
+        if (reservation.family == family) ++jobs;
+    return jobs;
+}
+
+void Gpu::release_job_reservation(const std::string& job, std::uint64_t attempt) {
+    std::lock_guard lk(stage_claim_mu_);
+    job_reservations_.erase(job + "@" + std::to_string(attempt));
+}
+
+void Gpu::mark_job_reservation_terminal(const std::string& job, std::uint64_t attempt) {
+    std::lock_guard lk(stage_claim_mu_);
+    const auto key = job + "@" + std::to_string(attempt);
+    auto reservation = job_reservations_.find(key);
+    if (reservation == job_reservations_.end()) return;
+    const bool claimed = std::any_of(stage_claims_.begin(), stage_claims_.end(),
+        [&](const auto& item) {
+            return item.second.job == job && item.second.attempt == attempt;
+        });
+    if (claimed) reservation->second.terminal = true;
+    else job_reservations_.erase(reservation);
 }
 
 namespace {

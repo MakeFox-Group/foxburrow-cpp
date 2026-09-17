@@ -87,6 +87,8 @@ public:
     // concrete stage constructor has declared its operation-specific edges.
     void require_preparation(OutputRef ref) { declare_after(std::move(ref)); }
     const JobId&    job_id()       const { return job_id_; }
+    std::uint64_t   attempt_id()   const { return attempt_id_; }
+    void            set_attempt_id(std::uint64_t id) { attempt_id_ = id; }
     const OpTag&    op_tag()       const { return op_tag_; }
     SchedulingClass sched_class()  const { return sched_class_; }
     ServiceTier     service_tier() const { return service_tier_; }   // §U.7 (stamped from parent job)
@@ -149,6 +151,7 @@ public:
     // Current footprint declaration. Resource-plan migration replaces family estimates.
     virtual std::vector<StageResourcePlan> resource_plans(
         const Gpu& g, const std::vector<torch::Tensor>& inputs) const;
+    virtual void prepare_for_claim(Lane&) {}
     virtual torch::Device input_device(const Gpu& card, std::size_t) const {
         return card.device();
     }
@@ -308,6 +311,7 @@ private:
     std::unique_ptr<JobResult> job_result_;
     StageId         id_;
     JobId           job_id_;
+    std::uint64_t   attempt_id_ = 0;
     OpTag           op_tag_;
     SchedulingClass sched_class_;
     ServiceTier     service_tier_ = ServiceTier::Premium;

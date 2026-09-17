@@ -77,6 +77,11 @@ public:
     // function-local static and outlives it otherwise. Idempotent.
     void stop_probes();
 
+    // Terminal reservations remain until their final asynchronous stage claim
+    // has retired. A moved job keeps exactly one physical-card reservation.
+    void mark_job_reservations_terminal(const std::string& job, std::uint64_t attempt);
+    void move_job_reservation(const std::string& job, std::uint64_t attempt, int cuda_index);
+
 private:
     Gpus() = default;
     static std::unique_ptr<Gpus>& instance_holder();

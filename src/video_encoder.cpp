@@ -1400,6 +1400,12 @@ StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& 
     plan.activation_bytes = frames.scalar_type() == torch::kUInt8 ? 0 : aligned_device_tensor_bytes(sizeof(std::int32_t));
     if (!frames.is_contiguous()) plan.activation_bytes = checked_resource_add(plan.activation_bytes,
         aligned_device_tensor_bytes(frames.nbytes()));
+    // The pooled session owns its NVENC surfaces persistently, but encoding can
+    // create a replacement surface ring for this exact geometry. Declare the
+    // driver allocation against the stage instead of discovering it after the
+    // 2 MiB VMM granule has already been committed.
+    plan.external_bytes = video_encoder_surface_bytes(static_cast<int>(width),
+                                                       static_cast<int>(height), device);
     plan.operator_invocations = frames.size(0);
     plan.compute_operations = static_cast<double>(frames.numel());
     plan.complete = true;

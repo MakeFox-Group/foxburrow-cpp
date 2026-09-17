@@ -1,4 +1,5 @@
 #include "foxburrow/job.hpp"
+#include "foxburrow/gpus.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
 
 #include <openssl/rand.h>   // result delivery secrets (next_result_secret)
@@ -141,6 +142,9 @@ bool Job::set_state(JobState s) {
     }
     // Releasing the final reference can free GiB of host storage. Do that
     // outside mu_, after the terminal transition prevents new holds.
+    if ((s == JobState::Done || s == JobState::Failed || s == JobState::Cancelled)
+        && Gpus::initialised())
+        Gpus::instance().mark_job_reservations_terminal(id_, attempt_id_);
     return true;
 }
 
@@ -174,6 +178,7 @@ bool Job::fail(std::string error) {
         error_ = std::move(error);
         transition_locked_(JobState::Failed, released);
     }
+    if (Gpus::initialised()) Gpus::instance().mark_job_reservations_terminal(id_, attempt_id_);
     return true;
 }
 

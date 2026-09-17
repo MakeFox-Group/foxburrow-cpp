@@ -263,6 +263,46 @@ void SchedulerDriver::loop() {
                 wq.on_job_failed(*job, std::string("decompose failed: ") + e.what());
             }
         }
+        // Reserve one capable physical card for every live video family before
+        // its CPU preparation completes. This is the IMAGE -> DRAINING part of
+        // the card mode: existing image reservations finish, while new image
+        // work stops entering the card so video cannot lose its home during a
+        // five-to-ten-second host-preparation gap.
+        if (Gpus::initialised()) {
+            auto& gpus = Gpus::instance();
+            for (auto* card : gpus.all()) card->set_video_demanded(false);
+            for (const auto& job : wq.list_jobs()) {
+                const auto state = job->state();
+                if (state == JobState::Done || state == JobState::Failed
+                    || state == JobState::Cancelled) continue;
+                const auto* generate = dynamic_cast<const GenerateJob*>(job.get());
+                if (!generate || !family_is_video(generate->family())) continue;
+                const auto family = generate->family();
+                const auto family_name = std::string(family_to_string(family));
+                Gpu* selected = nullptr;
+                for (auto* card : gpus.all()) {
+                    if (card->family_active_jobs(family_name) > 0) {
+                        selected = card;
+                        break;
+                    }
+                }
+                if (!selected) {
+                    const std::string defining = family_name + "_text_encode";
+                    for (auto* card : gpus.all()) {
+                        if (card->power_status() != Gpu::Power::Online) continue;
+                        bool allowed = false;
+                        for (const int lane : card->lane_indices())
+                            allowed = allowed || (gpu_op_allowed(lane, defining)
+                                && gpu_model_allowed(lane, generate->params().model));
+                        if (!allowed) continue;
+                        if (!selected || card->properties().multiProcessorCount
+                                               > selected->properties().multiProcessorCount)
+                            selected = card;
+                    }
+                }
+                if (selected) selected->set_video_demanded(true);
+            }
+        }
         run_stage_pool_tick(wq);
         if (auto* d = dispatcher_for_generate()) d->host_warmer().pump();
         wq.reap_terminal(reap_ttl_);

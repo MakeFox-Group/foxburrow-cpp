@@ -1055,6 +1055,10 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     if (stage_claims_.count(stage.id())) { reason = "stage already claimed"; return false; }
     const auto group = family_group_key(family_from_string(family));
     const bool incoming_video = !group.empty();
+    if (family_is_image(stage.model_ref().family) && video_demanded()) {
+        reason = "card is draining for queued video work";
+        return false;
+    }
     const auto reservation_key = claim.job + "@" + std::to_string(claim.attempt);
     for (const auto& [key, held] : job_reservations_) {
         if (key == reservation_key) continue;
@@ -1127,7 +1131,15 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                     break;
                 }
             }
-            if (!arena()->claim_execution(execution, budget, shared)) continue;
+            if (!arena()->claim_execution(execution, budget, shared)) {
+                // Eviction releases behind CUDA fences. Settle once and retry
+                // this exact commitment now; sleeping until the driver's
+                // five-second maintenance tick adds pure latency and leaves an
+                // accepted stage idle after its required space was arranged.
+                const auto settled = arena()->settle_wait_all();
+                if (settled == 0 || !arena()->claim_execution(execution, budget, shared))
+                    continue;
+            }
             stage.commit_resource_plan(cuda_index(), std::move(plan));
             {
                 std::lock_guard lock(stage_claim_mu_);
@@ -1249,6 +1261,7 @@ std::size_t Gpu::family_active_jobs(const std::string& family) const {
 bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
                              std::uint64_t attempt) const {
     if (family == ModelFamily::Unknown) return true;
+    if (family_is_image(family) && video_demanded()) return false;
     const auto family_name = std::string(family_to_string(family));
     const auto own = job.empty() ? std::string{} : job + "@" + std::to_string(attempt);
     std::lock_guard lk(stage_claim_mu_);

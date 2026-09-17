@@ -220,6 +220,10 @@ public:
     [[nodiscard]] bool accepts_job_family(ModelFamily family,
                                           const std::string& job = {},
                                           std::uint64_t attempt = 0) const;
+    void set_video_demanded(bool value) { video_demanded_.store(value, std::memory_order_release); }
+    [[nodiscard]] bool video_demanded() const {
+        return video_demanded_.load(std::memory_order_acquire);
+    }
     void mark_job_reservation_terminal(const std::string& job, std::uint64_t attempt);
     void release_job_reservation(const std::string& job, std::uint64_t attempt);
 
@@ -633,6 +637,7 @@ private:
     std::vector<int>    lane_indices_;              // scheduler slots on this card
     std::atomic<std::int64_t> last_video_ms_{0};    // steady-clock ms of last video stage on this card (no reader today; ex-dwell)
     std::atomic<bool> last_video_streamed_{false};  // see note_video_streamed — a streamed DiT leaves nothing to hold the card for
+    std::atomic<bool> video_demanded_{false};
     mutable std::mutex stage_claim_mu_;
     struct StageClaim {
         std::string stage, job, family, model;

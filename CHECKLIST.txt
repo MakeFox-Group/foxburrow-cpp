@@ -141,7 +141,9 @@ Administrative audit source checkpoint, September 17 (not acceptance proof):
     H3, cancellation/recovery and sustained mixed-workload proof remain open.
 
 SDXL comparison follow-up, September 17:
-[x] Verify actual production step counts, strength, conditioning and overlap.
+[x] Verify cited IMG2IMG rows request 20 steps; distinguish strength-truncated sampling.
+[ ] Compare matched production SDXL workloads at 20–40 requested steps; do not
+    generalize from the three IMG2IMG examples or treat them as lower-step requests.
 [x] Run the copied Sucrose executable locally against the same full-step workload.
 [x] Restore convolution alignment/eligibility and known Blackwell engine exclusions.
 [x] Capture a complete bounded kernel trace without disabling memory diagnostics.

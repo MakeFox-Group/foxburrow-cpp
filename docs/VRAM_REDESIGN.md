@@ -1563,9 +1563,11 @@ inventory or allocator safety. Build and real workload evidence are pending.
 
 The SDXL investigation is recorded in `docs/performance/SDXL_20260917.md`.
 The copied Sucrose executable also takes about 6.5 seconds/image on the same
-full-step local workload; production's apparent advantage was overstated by
-comparing IMG2IMG requests with 16 or 7 actual steps against full-20-step
-TXT2IMG. This does not waive the performance target. Current sustained real
+full-step local workload. The three cited production IMG2IMG requests all
+specified 20 steps; 16 and 7 describe strength-truncated sampler schedules.
+These examples do not establish the cause of production's performance advantage
+or characterize all production SDXL. A matched comparison of the owner's
+20–40-step workload remains outstanding. This does not waive the performance target. Current sustained real
 protocol runs on 44fe1a0d completed 12/12 production-shaped IMG2IMG requests
 at 5.321 seconds/image and 16/16 full-step TXT2IMG requests at 6.040. Both had
 zero tripwires and passed placement/concurrency/status/output assertions, but

@@ -2420,6 +2420,15 @@ checkpoint is pushed but not yet built or exercised. Binding those transport
 allocations to authoritative host accounting and releasing generation inputs
 after all preparation consumers publish remain open.
 
+Commit `f7f3b81f` closes that source-level ownership gap. Job admission adopts
+the actual HTTP string capacity, WebSocket flat-buffer capacity, or native
+vector capacity into the shared physical host ledger without copying it or
+inventing pending credit. The ledger claim and receive allocation retire
+together after every declared encoded-input consumer completes. The declared
+barrier covers ordinary preparation stages and SDXL's direct enhance-source
+decode; a DAG with no declared consumer retains its bytes until terminal rather
+than releasing speculatively. Build and real-workload proof remain pending.
+
 
 ### Anima repeat divergence localized to Qwen attention selection (source fix pending validation)
 

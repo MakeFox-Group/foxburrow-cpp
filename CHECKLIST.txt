@@ -365,6 +365,7 @@ BUILD DEPENDENCY RELEASE BLOCKER:
 [x] Remove HTTP and WebSocket full-payload copy chains with immutable shared
     encoded-image ownership; atomic preparation releases its source bytes.
     Source checkpoint6311fb13 is pushed; build/workload proof remains pending.
-[ ] Fund transport-owned encoded inputs in the authoritative host ledger and
-    release generation-family source bytes when all CPU preparation consumers
-    have published their derived inputs.
+[x] Fund transport-owned encoded inputs in the authoritative host ledger and
+    release source bytes only after every declared CPU preparation consumer has
+    published its derived inputs. Source checkpointf7f3b81f is pushed;
+    build/workload proof remains pending.

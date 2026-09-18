@@ -5,7 +5,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 Current status, September 17: NOT READY. Live production work invalidated the
 earlier fixture result. Transient stage claims allowed two H3 jobs and SDXL to
 overlap on the RTX 5090, every observed H3 video failed, and a massive SDXL job
-took about 40 seconds. The local acceptance daemon is stopped cleanly while the September 17/18 build-7 batch compiles. Readiness requires the
+took about 40 seconds. The local build-8 acceptance daemon is running on loopback. Its first corrected SDXL cohort completed four valid outputs but failed throughput at 9.460 seconds per image. Readiness requires the
 restoration and real-protocol performance gates below.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
@@ -271,3 +271,10 @@ September17/18 next coherent batch (source reviewed, unbuilt):
     even when the prior residency row was already removed.
 [ ] Build and prove this batch; host source composition and bounded whole-model
     providers remain separate unfinished implementation requirements.
+
+BUILD DEPENDENCY RELEASE BLOCKER:
+[x] Identify four CUDA objects with zero tracked header dependencies, surviving
+    resource-plan layout changes; build7 failed4/4 before denoising.
+[x] Add always-run dependency guard and clean the four stale object targets.
+[ ] Finish consistent build8 and confirm complete CUDA dependency records.
+[ ] Re-establish workload/performance evidence from the consistent binary.

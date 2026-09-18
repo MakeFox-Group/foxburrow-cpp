@@ -2017,3 +2017,35 @@ recarving; the reviewed next batch fixes that fallback. Actual timing table
 is in docs/performance/H3_20260917.md. Daemon drained and SIGTERM requested
 before consolidated build7. LTX VAE transfer cost telemetry exposed a separate
 ~1e12ms anomaly under investigation before that build.
+
+Build7 run8d146950e0a145cc9b71c535c7621119 failed4/4 at SDXL text encoding:
+reduction workspace absent from committed plan. No denoising ran. Investigation
+found Ninja recorded zero header dependencies for four CUDA objects last built
+at15:22: reduction_plan, ltx_pixel_norm, sage_attention and sage3_glue. They
+therefore survived StageResourcePlan layout changes. A stale reduction object
+reads wrong field offsets; stale planning helpers can also write wrong offsets,
+consistent with the build6 LTX transfer-cost anomaly. Prior outputs/timings
+remain recorded observations but do not prove correctness of the mixed build.
+
+Build8 at5e31d454 recompiles all four explicitly cleaned objects and adds an
+always-run dependency guard after the core target, before daemon linking. The
+guard rejects zero-dependency CUDA objects rather than accepting a silently
+stale incremental build. Build8 also includes the reviewed generic source
+recipe API boundary; Anima/provider integration remains unimplemented.
+Daemon7 shut down politely before rebuilding; systemd restart remains disabled.
+
+Build8 compiled successfully at5e31d454. The dependency guard now also rejects
+missing records, and all four rebuilt objects track both resource/operator
+plan headers. Runtime runb0ad856633f44132b1070f217e824a6c completed4/4 SDXL
+40-step 1024-square ->2048-square hires jobs with valid outputs and zero
+scoped tripwires. FAIL throughput9.460s/image,37.842s cohort; individual
+35.934–37.842s. All hires UNets selected resident execution; total observed
+H2D7.6GiB instead of the prior roughly100GiB. Base denoising overlaps four
+lanes for roughly14.4s, hires roughly8.5s. This fixes excessive UNet streaming
+but does not meet performance acceptance. Resident/streamed parity is next.
+
+Next source batch narrows H3 audio/video decode metadata identity to actual
+latent layout, VAE version, model retention label, workspace/operator policy
+and video output frame cropping. Prompt/sampler/DiT factor changes cannot alter
+these decode graphs. Text, image encode and DiT keep their full exact keys.
+This source change is not part of build8 and has not been runtime validated.

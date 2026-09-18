@@ -275,6 +275,23 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         if (cached) key << ':' << cached->states.nbytes() << ':'
                         << (cached->tags.defined() ? cached->tags.nbytes() : 0);
     }
+    // Decode graphs depend on their actual latent and VAE representation, not
+    // the prompt layout, sampler or DiT factors which produced that latent.
+    // Keep the model label because the cached plan also carries its retention
+    // reference, and keep operator policy and workspace in the trace identity.
+    if (stage.op_tag() == "h3_vae_decode" || stage.op_tag() == "h3_audio_decode") {
+        const bool video = stage.op_tag() == "h3_vae_decode";
+        const auto& source = video ? prepared->bundle.vae : prepared->bundle.audio_vae;
+        key.str(std::string{});
+        key.clear();
+        key << stage.op_tag() << ':' << card.cuda_index() << ':' << static_cast<int>(dtype)
+            << ':' << workspace << ':' << std::quoted(stage.model_ref().label)
+            << ':' << source.content_tag()
+            << ':' << at::globalContext().deterministicCuDNN()
+            << ':' << at::globalContext().allowTF32CuDNN()
+            << ':' << at::globalContext().allowTF32CuBLAS();
+        if (video) key << ":output_frames:" << geometry.output_frames;
+    }
     key << ":inputs:" << inputs.size();
     for (const auto& input : inputs) tensor_key(input);
     return cached_h3_metadata(key.str(), [&] {

@@ -58,10 +58,13 @@ template<class T, class I>
 __global__ void partial_moments(const T* input, float* partial,
     int64_t channels, int64_t spatial, int64_t groups, int64_t tiles,
     Divider<I> tile_div, Divider<I> group_div, Divider<I> width_div) {
-    const auto tile_row = tile_div.divmod(static_cast<I>(blockIdx.x));
-    const int64_t tile = tile_row.mod, group_row = tile_row.div;
-    const auto location = group_div.divmod(static_cast<I>(group_row));
-    const int64_t batch = location.div, group = location.mod;
+    // Neighboring blocks consume neighboring channel groups of the same
+    // spatial tile, so their sector reads can share L2 cache lines.
+    const auto location = group_div.divmod(static_cast<I>(blockIdx.x));
+    const int64_t group = location.mod;
+    const auto tile_row = tile_div.divmod(location.div);
+    const int64_t batch = tile_row.div, tile = tile_row.mod;
+    const int64_t group_row = batch * groups + group;
     const int64_t width = channels / groups, length = spatial * width;
     const int64_t begin = tile * kTile;
     Moments moments{0,0,0};

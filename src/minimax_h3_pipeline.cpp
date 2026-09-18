@@ -1218,6 +1218,11 @@ torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
                                                   const Geometry& geo,
                                                   const torch::Tensor& latent) {
     torch::NoGradGuard ng;
+    const auto plan = StageResourcePlanScope::current();
+    if (!plan || !plan->complete)
+        throw std::logic_error("H3 video decode requires its committed resource plan");
+    if (plan->tile_width != plan->tile_height || plan->tile_width < 0)
+        throw std::logic_error("H3 video decode received an invalid spatial tile plan");
     const auto release = c10::make_scope_exit([this] { release_vvae(); });
     set_stage_model(h3_video_vae_path().filename().string());
     const std::size_t act = static_cast<std::size_t>(geo.width) *
@@ -1229,7 +1234,9 @@ torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
     const SharedModuleGuard _lk(vvae_mu_, device_, SharedModuleGuard::Mode::Exclusive);
     record_module_stream(*vae, device_);
 
-    auto pix = vae->decode(transfer_prepared_tensor(latent, device_));          // [1,3,T,H,W] in [-1,1]
+    if (plan->tiled()) set_stage_kind(StageKind::VAE_DECODE_TILED);
+    auto pix = vae->decode(transfer_prepared_tensor(latent, device_),
+                           plan->tile_width);          // [1,3,T,H,W] in [-1,1]
     // NVENC wants [T,3,H,W] in [0,1] and takes it straight off the GPU.
     auto clip = pix.squeeze(0).permute({1, 0, 2, 3}).add_(1.0f).mul_(0.5f).clamp_(0.f, 1.f);
     if (clip.size(0) > geo.output_frames)

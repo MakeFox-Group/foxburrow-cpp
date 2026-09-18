@@ -519,15 +519,21 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode_chunk(const torch::Tensor& z_raw) {
 namespace {
 // Scoped cuDNN autotune for the H3 VAE only. main.cpp disables benchmark mode
 // GLOBALLY because SDXL-hires convs under full residency picked multi-GB
-// workspaces and OOM'd; that policy stands. The H3 decode is the one conv-heavy
-// path where the trade flips: its tile shapes are FIXED (256px spatial tiles,
-// 17-frame temporal chunks), so autotune runs once per shape and every later
-// tile hits the cache — and nsys showed the heuristic choice landing on
-// sm80-era cutlass f16 kernels (5.7s/job of a ~9s decode) on a Blackwell card.
+// workspaces and OOM'd; that policy stands. H3's temporal chunk shapes repeat,
+// and the tiled alternative also repeats its 256px spatial shapes, so autotune
+// pays once for each committed decode geometry. Profiling showed the heuristic
+// choice landing on sm80-era cutlass f16 kernels on a Blackwell card.
 }  // namespace
 
-torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in) {
+torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in,
+                                            int64_t spatial_tile_pixels) {
     torch::NoGradGuard ng;
+    TORCH_CHECK(spatial_tile_pixels >= 0,
+                "minimax-h3 vae spatial tile must be non-negative");
+    TORCH_CHECK(spatial_tile_pixels == 0 ||
+                (spatial_tile_pixels >= cfg_.vae_ratio &&
+                 spatial_tile_pixels % cfg_.vae_ratio == 0),
+                "minimax-h3 vae spatial tile must align to the latent grid");
     // Undo the sampler's normalisation before the decoder sees the latents.
     auto lm = latents_mean.view({1, -1, 1, 1, 1}).to(z_in.options());
     auto ls = latents_std.view({1, -1, 1, 1, 1}).to(z_in.options());
@@ -535,9 +541,11 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in) {
 
     torch::Tensor dec;
     if (z.size(2) == 1) {
-        dec = decode_tiles(z).narrow(2, -1, 1);
+        dec = (spatial_tile_pixels
+            ? decode_tiles(z, spatial_tile_pixels)
+            : decode_chunk(z)).narrow(2, -1, 1);
     } else {
-        dec = decode_temporal(z);
+        dec = decode_temporal(z, spatial_tile_pixels);
     }
 
     dec = dec.to(torch::kFloat32);
@@ -606,9 +614,11 @@ int64_t MinimaxH3VideoVAEImpl::temporal_frame_plan(int64_t z_len, int64_t num_ch
 static torch::Tensor h3_blend(const torch::Tensor&, const torch::Tensor&, int64_t, int64_t);
 
 MinimaxH3VideoVAEImpl::TileSplit
-MinimaxH3VideoVAEImpl::split_tiles(int64_t input_len) const {
+MinimaxH3VideoVAEImpl::split_tiles(int64_t input_len, int64_t tile_size_pixels) const {
     TileSplit s;
-    const int64_t ts = cfg_.tile_size;
+    const int64_t ts = tile_size_pixels;
+    TORCH_CHECK(ts >= cfg_.vae_ratio && ts % cfg_.vae_ratio == 0,
+                "minimax-h3 vae tile must align to the latent grid");
     if (ts >= input_len) {
         s.start = {0};
         s.len   = {input_len};
@@ -637,12 +647,13 @@ MinimaxH3VideoVAEImpl::split_tiles(int64_t input_len) const {
     return s;
 }
 
-torch::Tensor MinimaxH3VideoVAEImpl::decode_tiles(const torch::Tensor& z) {
+torch::Tensor MinimaxH3VideoVAEImpl::decode_tiles(const torch::Tensor& z,
+                                                  int64_t tile_size_pixels) {
     torch::NoGradGuard ng;
     const int64_t R = cfg_.vae_ratio;
     const int64_t height = z.size(3) * R, width = z.size(4) * R;
-    const auto ys = split_tiles(height);
-    const auto xs = split_tiles(width);
+    const auto ys = split_tiles(height, tile_size_pixels);
+    const auto xs = split_tiles(width, tile_size_pixels);
     if (ys.start.size() == 1 && xs.start.size() == 1) return decode_chunk(z);
 
     torch::Tensor canvas;
@@ -685,7 +696,8 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode_tiles(const torch::Tensor& z) {
     return canvas;
 }
 
-torch::Tensor MinimaxH3VideoVAEImpl::decode_temporal(const torch::Tensor& z_in) {
+torch::Tensor MinimaxH3VideoVAEImpl::decode_temporal(const torch::Tensor& z_in,
+                                                     int64_t spatial_tile_pixels) {
     torch::NoGradGuard ng;
     const int64_t chunk     = cfg_.tokens_chunk();
     const int64_t ov        = cfg_.token_overlap();
@@ -730,7 +742,10 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode_temporal(const torch::Tensor& z_in) 
     for (int64_t i = 0; i < num_chunks; ++i) {
         const int64_t t0 = std::min(i * chunk, z.size(2));
         const int64_t t1 = std::min(t0 + chunk + ov, z.size(2));
-        auto clip_dec = decode_tiles(z.narrow(2, t0, t1 - t0));
+        auto clip_latent = z.narrow(2, t0, t1 - t0);
+        auto clip_dec = spatial_tile_pixels
+            ? decode_tiles(clip_latent, spatial_tile_pixels)
+            : decode_chunk(clip_latent);
         for (int64_t j = 0; j < splits; ++j) {
             const int64_t f0 = j * chunk_dec;
             const int64_t f1 = std::min(f0 + chunk_dec, clip_dec.size(2));

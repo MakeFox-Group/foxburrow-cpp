@@ -296,6 +296,46 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     for (const auto& input : inputs) tensor_key(input);
     return cached_h3_metadata(key.str(), [&] {
         torch::NoGradGuard no_grad;
+        if (stage.op_tag() == "h3_vae_decode") {
+            if (inputs.size() != 1)
+                throw std::logic_error("H3 video decode input geometry missing");
+            const auto& source = prepared->bundle.vae;
+            auto host = h3_prepared_host_weights(source, ModelSubkind::H3VideoVae, dtype);
+            const WeightSource weights(host);
+            const auto config = MinimaxH3VideoVAEImpl::config_from_file(weights);
+            const auto latent = inputs.front().to(meta);
+            const auto build = [&](int64_t tile) {
+                StageResourcePlan candidate;
+                candidate.representation = tile
+                    ? "h3_vae_decode:prepared:tile=" + std::to_string(tile)
+                    : "h3_vae_decode:prepared:untiled";
+                candidate.tile_width = candidate.tile_height = static_cast<int>(tile);
+                MetaOperatorPlanningScope operators(card.cuda_index(), candidate, workspace);
+                MinimaxH3VideoVAE model{nullptr};
+                { ShapeModuleConstructionScope shape; model = MinimaxH3VideoVAE(config); }
+                MetaAllocationTraceScope trace(512, true);
+                model->load(weights, meta, torch::kFloat16);
+                const auto layout = h3_vae_resident_layout(*model);
+                candidate.resident_weights_bytes = layout.bytes;
+                candidate.resident_load_layouts.push_back(
+                    {"h3-video-vae", layout.hash, layout.bytes});
+                auto pixels = model->decode(latent, tile);
+                auto clip = pixels.squeeze(0).permute({1, 0, 2, 3})
+                    .add_(1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);
+                if (clip.size(0) > geometry.output_frames)
+                    clip = clip.narrow(0, 0, geometry.output_frames);
+                auto output = clip.contiguous();
+                finish_trace(candidate, trace, {output});
+                candidate.initial_h2d_bytes = candidate.resident_weights_bytes;
+                identify(candidate, stage, *prepared, ModelSubkind::H3VideoVae, dtype);
+                return candidate;
+            };
+            std::vector<StageResourcePlan> alternatives;
+            alternatives.push_back(build(0));
+            if (config.tile_size < geometry.width || config.tile_size < geometry.height)
+                alternatives.push_back(build(config.tile_size));
+            return alternatives;
+        }
         StageResourcePlan plan;
         plan.representation = stage.op_tag() + ":prepared";
         MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
@@ -343,37 +383,26 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             return modes(plan, stage, *prepared, ModelSubkind::H3Text, dtype, blocks,
                 std::max(1, runtime_tuning().h3_text_prefetch_depth), runtime_tuning().h3_stream_text_encoder);
         }
-        if (stage.op_tag() == "h3_image_encode" || stage.op_tag() == "h3_vae_decode") {
+        if (stage.op_tag() == "h3_image_encode") {
             const auto& source = prepared->bundle.vae;
             auto host = h3_prepared_host_weights(source, ModelSubkind::H3VideoVae, dtype);
             const WeightSource weights(host);
             MinimaxH3VideoVAE model{nullptr};
             { ShapeModuleConstructionScope shape; model = MinimaxH3VideoVAE(MinimaxH3VideoVAEImpl::config_from_file(weights)); }
-            auto latent = stage.op_tag() == "h3_vae_decode" && inputs.size() == 1 ? inputs.front().to(meta) : torch::Tensor{};
             MetaAllocationTraceScope trace(512, true);
             model->load(weights, meta, torch::kFloat16);
             const auto layout = h3_vae_resident_layout(*model);
             plan.resident_weights_bytes = layout.bytes;
             plan.resident_load_layouts.push_back({"h3-video-vae", layout.hash, layout.bytes});
-            torch::Tensor output;
-            if (stage.op_tag() == "h3_image_encode") {
-                std::vector<torch::Tensor> rows;
-                const auto config = MinimaxH3DiTImpl::config_from_file(prepared->bundle.primary.header());
-                for (const auto& frame : cpu.keyframes) {
-                    auto encoded = model->encode(frame.to(meta));
-                    auto row = minimax_h3_patchify_video(encoded.to(torch::kFloat32), config);
-                    auto noise = cpu.condition_noise.to(meta, row.scalar_type());
-                    rows.push_back(row * MinimaxH3Geom::kVisualCondTimestep + noise * (1.0 - MinimaxH3Geom::kVisualCondTimestep));
-                }
-                output = rows.size() == 1 ? rows.front() : torch::cat(rows, 0);
-            } else {
-                if (inputs.size() != 1) throw std::logic_error("H3 video decode input geometry missing");
-                auto pixels = model->decode(latent);
-                auto clip = pixels.squeeze(0).permute({1, 0, 2, 3}).add_(1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);
-                if (clip.size(0) > geometry.output_frames)
-                    clip = clip.narrow(0, 0, geometry.output_frames);
-                output = clip.contiguous();
+            std::vector<torch::Tensor> rows;
+            const auto config = MinimaxH3DiTImpl::config_from_file(prepared->bundle.primary.header());
+            for (const auto& frame : cpu.keyframes) {
+                auto encoded = model->encode(frame.to(meta));
+                auto row = minimax_h3_patchify_video(encoded.to(torch::kFloat32), config);
+                auto noise = cpu.condition_noise.to(meta, row.scalar_type());
+                rows.push_back(row * MinimaxH3Geom::kVisualCondTimestep + noise * (1.0 - MinimaxH3Geom::kVisualCondTimestep));
             }
+            auto output = rows.size() == 1 ? rows.front() : torch::cat(rows, 0);
             finish_trace(plan, trace, {output});
             plan.initial_h2d_bytes = plan.resident_weights_bytes;
             identify(plan, stage, *prepared, ModelSubkind::H3VideoVae, dtype);

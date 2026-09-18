@@ -77,7 +77,7 @@ struct MinimaxH3VaeConfig {
     int64_t clip_length = 17;
     int64_t token_drop  = 3;
     int64_t vae_ratio_t = 4;
-    // SPATIAL TILING. NOT a memory optimisation — it is part of the decode.
+    // Spatial tile geometry for the tiled decode alternative.
     //
     // The ViT's positions are LENGTH-NORMALISED: create_token_ids spans [-1, 1]
     // across whatever grid it is handed. Tiled, the decoder always sees a
@@ -87,8 +87,8 @@ struct MinimaxH3VaeConfig {
     // cells, which shows up as a fine hatch at the latent-cell pitch on an
     // otherwise correct image.
     //
-    // So "untiled is more accurate" is exactly backwards here, and the config
-    // ships tiling ON (vae_decoder_tiling 1) for that reason.
+    // This remains the canonical tiled geometry. The scheduler also measures
+    // an untiled alternative and commits one exact mode for execution.
     int64_t vae_ratio        = 16;   // spatial compression
     int64_t tile_size        = 256;  // PIXEL units
     int64_t tile_overlap_min = 64;   // PIXEL units
@@ -230,29 +230,29 @@ public:
 
     // z: [B, 24, T_lat, H_lat, W_lat] NORMALISED latents (the sampler's output
     // space) -> pixels [B, 3, T, H, W] in [-1, 1].
-    torch::Tensor decode(const torch::Tensor& z);
+    // spatial_tile_pixels == 0 selects one full-frame spatial pass. A positive
+    // value selects explicit spatial tiling at that pixel extent.
+    torch::Tensor decode(const torch::Tensor& z, int64_t spatial_tile_pixels);
 
-    // One ViT pass over a latent chunk -> [B, 3, T*4, H*16, W*16]. UNTILED —
-    // callers want decode_tiles(), which is what the reference actually runs.
+    // One full-frame ViT pass over a latent chunk -> [B, 3, T*4, H*16, W*16].
     torch::Tensor decode_chunk(const torch::Tensor& z);
 
-    // Spatially tiled decode: 256px tiles with blended overlaps, matching the
-    // reference's split_tiles/tiled_decode. See tile_size in the config for why
-    // this is correctness rather than a memory trick.
-    torch::Tensor decode_tiles(const torch::Tensor& z);
+    // Spatially tiled decode with blended overlaps, matching the reference's
+    // split_tiles/tiled_decode for the supplied tile geometry.
+    torch::Tensor decode_tiles(const torch::Tensor& z, int64_t tile_size_pixels);
 
     // Tile starts / lengths / overlaps along one PIXEL axis.
     struct TileSplit {
         std::vector<int64_t> start, len, overlap;
     };
-    TileSplit split_tiles(int64_t input_len) const;
+    TileSplit split_tiles(int64_t input_len, int64_t tile_size_pixels) const;
 
     // Overlapping-window decode for multi-frame latents. The window bookkeeping
     // is the reference's exactly, because it is not a smoothing heuristic: the
     // encoder DROPS 3 tokens off the tail and clip_length (17) does not divide
     // the temporal ratio (4), so a plainer scheme lands the frame boundaries in
     // the wrong places and the clip stutters rather than failing.
-    torch::Tensor decode_temporal(const torch::Tensor& z);
+    torch::Tensor decode_temporal(const torch::Tensor& z, int64_t spatial_tile_pixels);
 
     // pixels [B, 3, T, H, W] (or [B,3,H,W] for a single frame) in [-1, 1] ->
     // NORMALISED latents [B, 24, T_lat, H/16, W/16]. Only the posterior MEAN is

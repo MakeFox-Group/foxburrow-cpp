@@ -100,15 +100,12 @@ void note_staging_cuda_error(int device_index, const char* what, cudaError_t e) 
 }  // namespace
 
 // Copies must not depend on the inference library's optional OpenMP build or
-// process-wide intraop pool. Keep a bounded set of workers per card; concurrent
-// uploaders share it without multiplying their CPU parallelism. The pinned
-// destination buffers stay on the GPU's NUMA node, but the workers themselves
-// must remain schedulable across the host: immutable masters are deliberately
-// placed wherever RAM has room. Pinning these readers to the GPU node made
-// automatic NUMA balancing migrate an entire 25 GiB H3 master toward each
-// upload. A repeated restore then incurred millions of hint faults and halved
-// effective H2D bandwidth. Let the scheduler move the small worker set to the
-// source pages instead of moving the long-lived source pages to the workers.
+// process-wide intraop pool. Keep a bounded set of NUMA-local workers per card;
+// concurrent uploaders share it without multiplying their CPU parallelism.
+// Immutable multi-GiB source slabs carry an explicit non-migrating memory
+// policy before publication, so binding these workers no longer pulls source
+// mappings toward the GPU node. It does keep writes into the pinned destination
+// buffers local to the PCIe root complex.
 class PinnedStagingRing::CopyPool {
 public:
     struct Slice { void* destination; const void* source; std::size_t bytes; };
@@ -123,10 +120,15 @@ public:
         std::uint64_t queue_ns = 0;
     };
 
-    explicit CopyPool(std::size_t count) {
+    CopyPool(std::size_t count, int node) {
         try {
             for (std::size_t i = 0; i < count; ++i)
-                workers_.emplace_back([this] {
+                workers_.emplace_back([this, node] {
+                    try { if (node >= 0) numa::bind_thread_to_node(node); }
+                    catch (...) {
+                        try { spdlog::warn("PinnedStagingRing: copy worker NUMA binding failed for node {}", node); }
+                        catch (...) {}
+                    }
                     for (;;) {
                         std::shared_ptr<Batch> batch;
                         Slice slice;
@@ -278,7 +280,7 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
         }
         if (allocation_error != cudaSuccess)
             throw_staging_cuda_error(static_cast<int>(dev), "boot staging allocation", allocation_error);
-        dr->copy_pool = std::make_unique<CopyPool>(copy_threads_);
+        dr->copy_pool = std::make_unique<CopyPool>(copy_threads_, node);
         spdlog::info("PinnedStagingRing[dev {}]: {} × {:.0f} MiB pinned staging buffers "
                      "ready on NUMA node {} ({:.2f} GiB)",
                      dev, count_per_device_, buf_bytes_ / (1024.0 * 1024.0), node,
@@ -378,10 +380,17 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         }
     } failure{dr};
     struct Chunk { std::size_t index, offset, bytes; };
+    // Preserve a second buffer bank for the following wave. With one wave as
+    // large as the whole ring, each cycle copied 2 GiB on CPU, submitted it,
+    // then waited for every buffer before doing more CPU work: pageable copy
+    // and PCIe DMA alternated. Half-ring waves let the next bank fill while the
+    // previous bank is in flight, without adding storage or changing ordering.
+    const auto wave_buffers = std::max<std::size_t>(1,
+        std::min(copy_threads_, dr.bufs.size() / 2));
     while (off < bytes) {
         std::vector<Chunk> wave;
-        wave.reserve(copy_threads_);
-        while (wave.size() < copy_threads_ && off < bytes) {
+        wave.reserve(wave_buffers);
+        while (wave.size() < wave_buffers && off < bytes) {
             std::size_t idx;
             {
                 std::unique_lock<std::mutex> lk(dr.mu);

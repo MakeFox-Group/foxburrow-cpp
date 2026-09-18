@@ -2374,6 +2374,15 @@ for allocations at least64MiB while retaining the same declared logical bytes,
 allocator/free path and authoritative claim identity. This makes the owned
 range directly eligible for mbind without widening across allocator metadata.
 
+The page-aligned081e47a4 replay installed MPOL_BIND on the25.3GiB text and
+11.7GiB DiT masters. At the corresponding point the staging counters reported
+38 minor faults instead of6.38M. Fresh case2 improved37.397→33.391s but remained
+above30s: TE load3.892s, DiT load1.517s, DiT compute24.156s, VAE about2.56s.
+The remaining staging serialization was then removed: half-ring waves preserve
+one pinned buffer bank for CPU filling while the other bank performs ordered
+PCIe DMA. GPU-node worker affinity is restored because the immutable source
+policy now prevents automatic migration. Build and full timing proof pending.
+
 
 ### Anima repeat divergence localized to Qwen attention selection (source fix pending validation)
 

@@ -350,3 +350,7 @@ BUILD DEPENDENCY RELEASE BLOCKER:
     4.44M minor faults and15.36 worker CPU-seconds on one24.17GiB TE restore.
 [ ] Build and prove schedulable staging readers restore stable H3 upload
     bandwidth, then rerun five/ten-second and LTX performance gates.
+[x] Prevent automatic NUMA migration on page-aligned immutable masters; partial
+    replay reduced repeat faults6.38M→38 and fresh H3 case37.397→33.391s.
+[ ] Build and prove double-buffered pageable-copy/PCIe overlap; five-second H3
+    remains above its30s gate until the real workload says otherwise.

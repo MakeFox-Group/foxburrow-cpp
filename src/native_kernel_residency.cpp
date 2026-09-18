@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -22,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <unwind.h>
 #include <vector>
@@ -95,6 +97,11 @@ struct KernelProfile {
     std::map<std::pair<std::uint32_t, std::string>, Totals> kernels;
     std::ofstream output;
     std::uint64_t records = 0, omitted = 0, incomplete = 0, refused_buffers = 0, parse_errors = 0;
+    // Flush uses a separate lock: completion callbacks acquire mutex above.
+    std::mutex flush_mutex;
+    std::condition_variable_any flush_wakeup;
+    std::jthread flusher;
+    std::uint64_t flush_calls = 0, flush_errors = 0;
     bool active = false;
 };
 KernelProfile& kernel_profile() {
@@ -689,8 +696,32 @@ void start_native_kernel_profile(const std::string& path) {
     checked(cuptiActivitySetAttribute_v2(subscriber, CUPTI_ACTIVITY_ATTR_DEVICE_BUFFER_PRE_ALLOCATE_VALUE, &size, &count), "profile preallocation");
     checked(cuptiActivityRegisterCallbacks_v2(subscriber, request_kernel_buffer, complete_kernel_buffer), "profile callbacks");
     checked(cuptiActivityEnable_v2(subscriber, CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, nullptr), "profile concurrent kernels");
+    try {
+        state.flusher = std::jthread([&state](std::stop_token stop) {
+            std::unique_lock wait_lock(state.flush_mutex);
+            while (!stop.stop_requested()) {
+                state.flush_wakeup.wait_for(wait_lock, stop, std::chrono::milliseconds(500), [] { return false; });
+                if (stop.stop_requested()) break;
+                wait_lock.unlock();
+                // Non-forced flush delivers completed activity buffers without
+                // synchronizing CUDA. Otherwise CUPTI can retain full buffers
+                // until shutdown and exhaust this deliberately bounded pool.
+                const auto result = cuptiActivityFlushAll(0);
+                {
+                    std::lock_guard lock(state.mutex);
+                    ++state.flush_calls;
+                    if (result != CUPTI_SUCCESS) ++state.flush_errors;
+                }
+                wait_lock.lock();
+            }
+        });
+    } catch (...) {
+        (void)cuptiActivityDisable_v2(subscriber, CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, nullptr);
+        (void)cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
+        throw;
+    }
     state.active = true;
-    spdlog::warn("[kernel-profile] enabled diagnostic collection; timing includes tracing overhead and boot kernels; output={}", path);
+    spdlog::warn("[kernel-profile] enabled diagnostic collection with 500ms asynchronous flush; timing includes tracing overhead and boot kernels; output={}", path);
 }
 
 void finish_native_kernel_profile() noexcept {
@@ -698,6 +729,9 @@ void finish_native_kernel_profile() noexcept {
     if (!state.active) return;
     state.active = false;
     try {
+        // No periodic flush may race disable/final flush or output traversal.
+        state.flusher.request_stop();
+        if (state.flusher.joinable()) state.flusher.join();
         checked(cuptiActivityDisable_v2(registry().subscriber, CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, nullptr), "profile disable");
         checked(cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED), "profile flush");
         std::size_t dropped = 0;
@@ -705,7 +739,8 @@ void finish_native_kernel_profile() noexcept {
         std::lock_guard lock(state.mutex);
         state.output << "# records=" << state.records << " dropped=" << dropped
                      << " omitted=" << state.omitted << " incomplete=" << state.incomplete
-                     << " refused_buffers=" << state.refused_buffers << " parse_errors=" << state.parse_errors << '\n';
+                     << " refused_buffers=" << state.refused_buffers << " parse_errors=" << state.parse_errors
+                     << " flush_calls=" << state.flush_calls << " flush_errors=" << state.flush_errors << '\n';
         state.output << "device\tcount\ttotal_ns\tmax_ns\tfirst_ns\tlast_ns\tkernel\n";
         for (const auto& [key, total] : state.kernels) {
             auto name = key.second;
@@ -715,8 +750,9 @@ void finish_native_kernel_profile() noexcept {
         }
         state.output.flush();
         if (!state.output) throw std::runtime_error("native kernel profile write failed");
-        spdlog::info("[kernel-profile] wrote {} kernel records in {} groups; dropped={} omitted={} incomplete={} refused-buffers={} parse-errors={}",
-                     state.records, state.kernels.size(), dropped, state.omitted, state.incomplete, state.refused_buffers, state.parse_errors);
+        spdlog::info("[kernel-profile] wrote {} kernel records in {} groups; dropped={} omitted={} incomplete={} refused-buffers={} parse-errors={} periodic-flushes={} flush-errors={}",
+                     state.records, state.kernels.size(), dropped, state.omitted, state.incomplete, state.refused_buffers, state.parse_errors,
+                     state.flush_calls, state.flush_errors);
     } catch (const std::exception& error) {
         spdlog::error("[kernel-profile] could not finalize: {}", error.what());
     } catch (...) {

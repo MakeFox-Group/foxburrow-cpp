@@ -1,5 +1,52 @@
 # VRAM execution redesign
 
+## September 18 canonical production acceptance
+
+Fresh-daemon canonical run `6e8f9f652b5c45828b6c8b9fb4017003`
+completed all 278 production-protocol jobs with valid outputs, zero scoped
+tripwires and zero assertion failures. Its retained summary is
+`logs/testset/6e8f9f652b5c45828b6c8b9fb4017003/summary.json`. This includes the
+previously failing SDXL, LTX and Anima fixtures. The only suspicious scoped log
+line was the nonterminal startup prewarm warning that the H3 model source had
+reached execution before optional host preparation; no job used that failed
+prewarm attempt and no CUDA, Xid, OOM, watchdog, streaming or declared-plan
+excess followed it.
+
+Focused pressure run `89c052a502dd48f6b9616f42e2a1533c` completed 83/83
+jobs without a tripwire. It combined H3, two large LTX requests and 80 images.
+One LTX attempt began on cuda:1, then its exact next-stage resource plan showed
+that the 17.7 GiB VAE could execute only on cuda:0. The video drain migrated the
+attempt immediately rather than waiting for the watchdog or retaining an
+infeasible home-card choice. The scheduler now evaluates every next-ready-stage
+alternative against the physical arena when selecting a video drain target.
+
+Anima resident run `d58d9cc137f142ff841f05db7449b3b0` and forced-streamed
+run `21cc571d71024c9ea3dd0a5af1f4a1a2` each completed 8/8. Every paired
+decoded output was pixel-identical, stream sessions balanced, and the maximum
+simultaneous private session count was one. Regression run
+`dc80cbc427f44d5fa96eb76c14e89cf3` completed 4/4 after resident DiT plans
+were corrected to count registered buffers as well as parameters; the former
+plan was exactly 8 MiB short during host restoration.
+
+Two other exact-accounting corrections were covered before the canonical run.
+Stage workspace totals now retain library workspace when reusable workspace is
+also present; SDXL regression `ae9e1d2b17004d56b117c1a256b7cb1f` passed 4/4
+after the former 256 MiB VAE underclaim was removed. Host-pool workers establish
+the selected CUDA primary context before diagnostic device guards, eliminating
+invalid-context failures from CUDA-naive threads. Cancellation and replacement
+run `d33d74da564d41e39804150c7af3e199` completed with balanced reservations,
+no stale publication and successful following work. The actual local C# bot
+roundtrip `20260918-030229-7073412` persisted generation and GPU-stage timings
+and exercised current/stale cancellation behavior.
+
+The authoritative local INI now carries the proven RTX 5090 cohort values
+`batch_window_ms=10` and `batch_max=4`; other card sections retain their prior
+batch settings. Its checksum after this intentional change is
+`8d105591ee3de6fcd3f6b6d51a3f87f3f1700a9d533d55e99365039f4b914f8b`.
+The loopback daemon was stopped cleanly after acceptance. The system service
+remains inactive/dead with `Restart=no`; remote deployment still requires the
+owner's specific authorization.
+
 ## September 18 core production performance evidence
 
 The production-shaped NVFP4 H3 run
@@ -25,9 +72,10 @@ Matched Sucrose-shaped 40-step SDXL run `fd09a94dfa82478984fa4ff5dfc5c6e7`
 completed 12/12 at 3.694 seconds/image aggregate with four concurrent RTX 5090
 lanes. This meets the owner's 2--5 second/image throughput requirement and
 compares directly with the retained read-only Sucrose rows in
-`docs/performance/SUCROSE_SDXL_CURRENT_20260918.tsv`. The broader canonical,
-cancellation/recovery and sustained-pressure release gates remain open in
-`CHECKLIST.txt`.
+`docs/performance/SUCROSE_SDXL_CURRENT_20260918.tsv`. The canonical workload,
+local bot integration, cancellation/replacement and focused pressure gates now
+have passing evidence above. The broader universal redesign gates that remain
+unproven are kept open in `CHECKLIST.txt`.
 
 Status, September 13 at 07:15 CDT: the owner requires the sweeping redesign
 to be approximately 98% implemented BEFORE any further testing. The fifth

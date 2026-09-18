@@ -133,7 +133,7 @@ ACTIVE SEQUENCE — DO NOT REORDER OR LOOP
        inactive and Restart=no. The reviewed original INI remains authoritative;
        its only intentional diagnostic changes disable fp8_nan_trace and
        fp8_nan_trace_amax. Current checksum is
-       c42cd236fa2160c1c4b0f2a477bcdc365c8e4c448ca641be4731885d65348b51.
+       8d105591ee3de6fcd3f6b6d51a3f87f3f1700a9d533d55e99365039f4b914f8b.
 [x] 3. Run the 12-job, four-worker, 40-step massive SDXL hires workload once.
        Require valid outputs, <=5 seconds/image aggregate, four-wide physical
        cohorts in both base and hires, and no reservation/tripwire failure.
@@ -146,21 +146,36 @@ ACTIVE SEQUENCE — DO NOT REORDER OR LOOP
 [x] 6. If video fails, stop and analyze that evidence window. Do not rerun until
        the failed design assumption is corrected.
 [x] 7. Run tagger, upscaler and background-removal acceptance.
-[ ] 8. Run Anima resident/streamed parity and required image-path acceptance.
-[ ] 9. Run cancellation/recovery, mixed-family pressure, and the canonical
+[x] 8. Run Anima resident/streamed parity and required image-path acceptance.
+       Resident run d58d9cc137f142ff841f05db7449b3b0 and forced-streamed run
+       21cc571d71024c9ea3dd0a5af1f4a1a2 passed 8/8 with exact decoded-pixel
+       parity and balanced private sessions. Regression run
+       dc80cbc427f44d5fa96eb76c14e89cf3 passed 4/4 after resident DiT plans
+       were corrected to include registered buffers.
+[x] 9. Run cancellation/recovery, mixed-family pressure, and the canonical
        278-job real-protocol workload. Resolve every internal failure; a retry
        does not convert a failed execution into a pass.
-[ ] 10. Update CHECKLIST.txt and docs/VRAM_REDESIGN.md with exact evidence,
+       Cancellation run d33d74da564d41e39804150c7af3e199 passed replacement,
+       reconnect and stale-attempt fencing. Mixed run
+       76149d8a4ec24fd0875b754fac6f0f2a passed 6/6. Focused pressure run
+       89c052a502dd48f6b9616f42e2a1533c passed 83/83. Fresh-daemon canonical
+       run 6e8f9f652b5c45828b6c8b9fb4017003 passed 278/278 with zero tripwires
+       and zero assertion failures.
+[x] 10. Update CHECKLIST.txt and docs/VRAM_REDESIGN.md with exact evidence,
         commit and push. Do not mark production ready while any gate is open.
-[ ] 11. Restore the intended production INI batching values only after local
+[x] 11. Restore the intended production INI batching values only after local
         proof. Remote deployment or restart still requires owner permission.
+        The authoritative local INI now uses batch_window_ms=10 and batch_max=4
+        for the RTX 5090 only. Its checksum is
+        8d105591ee3de6fcd3f6b6d51a3f87f3f1700a9d533d55e99365039f4b914f8b.
 
 CURRENT STATE
 
 - systemd foxburrow: inactive/dead, Restart=no, NRestarts=0.
-- A manual loopback acceptance daemon is running; systemd remains inactive.
-- Local acceptance overlay: loopback listener; RTX 5090 batch_window_ms=10 and
-  batch_max=4; all other cards keep batching disabled.
-- Original conf/foxburrow.ini remains authoritative; only the two expensive
-  FP8 diagnostic flags were intentionally disabled. Acceptance-only listener
-  and batching changes remain confined to /tmp/foxburrow-loopback.ini.
+- The manual loopback acceptance daemon was stopped cleanly after the final
+  canonical run. No foxburrowd process remains.
+- systemd remains inactive/dead with Restart=no and NRestarts=0.
+- Original conf/foxburrow.ini remains authoritative. The locally proven RTX
+  5090 batching values are now present there; all other card sections retain
+  their prior values. No listener address or other acceptance-only setting was
+  copied from /tmp/foxburrow-loopback.ini.

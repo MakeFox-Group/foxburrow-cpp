@@ -2,15 +2,17 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 
 [ ] means unfinished or not yet proven. Mark [x] only when the stated work is complete, with supporting evidence recorded in docs/VRAM_REDESIGN.md.
 
-Current status, September 18: CORE PERFORMANCE GATES PASS; broader release
-coverage below remains open. Production-shaped NVFP4 H3 measured 26.163,
-29.372 and 29.486 seconds for fresh five-second jobs after one cold warmup;
-ten-second H3 measured roughly 55--59 seconds and LTX 8.797--9.928 seconds.
-The matched Sucrose-shaped 40-step SDXL workload completed 12/12 at 3.694
-seconds/image aggregate. Mixed H3/SDXL pressure completed 6/6 with strict
-physical-card exclusion, H3 only on the RTX 5090 and no scoped CUDA-driver,
-Xid, OOM, streaming or test-tool tripwire. Readiness still requires the broader
-real-protocol gates below.
+Current status, September 18: CORE PERFORMANCE AND CANONICAL WORKLOAD GATES
+PASS; broader universal redesign coverage below remains open. Production-shaped
+NVFP4 H3 measured 26.163, 29.372 and 29.486 seconds for fresh five-second jobs
+after one cold warmup; ten-second H3 measured roughly 55--59 seconds and LTX
+8.797--9.928 seconds. The matched Sucrose-shaped 40-step SDXL workload completed
+12/12 at 3.694 seconds/image aggregate. Mixed H3/SDXL pressure completed 6/6
+with strict physical-card exclusion and H3 only on the RTX 5090. Focused
+mixed-family pressure completed 83/83, and fresh-daemon canonical run
+6e8f9f652b5c45828b6c8b9fb4017003 completed 278/278 with zero scoped
+tripwires or assertion failures. The local daemon was then stopped cleanly;
+systemd remains inactive/dead with Restart=no.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
 
@@ -69,7 +71,7 @@ STAGE 2 — BUILD AND RESTORE LOCAL OPERATION
 
 STAGE 3 — PROVE THE REAL DAEMON HERE
 
-[ ] 15. Rerun the complete 278-job workload through the real API/WS with real models and GPUs. Eliminate the 144 co-residency refusals, 23 cold-infeasible failures and 51 CUDA unknown errors. Retry success does not erase an internal failure.
+[x] 15. Rerun the complete 278-job workload through the real API/WS with real models and GPUs. Eliminate the 144 co-residency refusals, 23 cold-infeasible failures and 51 CUDA unknown errors. Retry success does not erase an internal failure. Fresh-daemon run 6e8f9f652b5c45828b6c8b9fb4017003 passed 278/278 with zero scoped tripwires and zero assertion failures.
 
 [ ] 16. Establish GPU and output correctness: no Xid/MMU faults, CUDA unknown errors, NaNs, corrupt/black results or missing work. Cover the implicated NVFP4 paths on both cards and verify requested model, precision, dimensions, image, video and audio semantics.
 
@@ -79,7 +81,7 @@ STAGE 3 — PROVE THE REAL DAEMON HERE
 
 [ ] 19. Complete sustained pressure and efficiency runs. Demonstrate stable RAM/VRAM use without graph/stream leaks, deadlocks, starvation or repeated recovery. Record latency, throughput, reloads and transfer bytes; resolve unnecessary H2D and hidden serialization.
 
-[ ] 20. Verify the actual local bot integration: demand/preparation, submission, progress, timing records, cancellation, errors and final results. Retain workload manifests and scoped logs.
+[x] 20. Verify the actual local bot integration: demand/preparation, submission, progress, timing records, cancellation, errors and final results. Retain workload manifests and scoped logs. C# bot roundtrip 20260918-030229-7073412 persisted generation and GPU timing rows; cancellation run d33d74da564d41e39804150c7af3e199 proved reconnect, stale-attempt fencing and successful replacements.
 
 STAGE 4 — RELEASE
 
@@ -176,7 +178,11 @@ September 17 further source milestones (workload proof still pending):
 [x] Retry deferred conversion only after its exact source representation publishes.
 [x] Price bounded peer completion against immediate tiling without allocator sleeps.
 [x] Reap explicitly retired empty weight slots through existing CUDA fences.
-[ ] Prove resident/streamed SDXL and Anima result parity and stage-lifetime cleanup.
+[x] Prove resident/streamed SDXL and Anima result parity and stage-lifetime cleanup.
+    SDXL build9 passed text, UNet and VAE paired output checks with overlapping
+    private sessions. Anima resident run d58d9cc137f142ff841f05db7449b3b0
+    and forced-streamed run 21cc571d71024c9ea3dd0a5af1f4a1a2 passed 8/8
+    with exact decoded-pixel parity and balanced private sessions.
 [ ] Prove cold and warm massive hires at both 20 and 40 requested base steps.
 [x] Complete actual bot generation, timing persistence and epoch-cancellation
     roundtrips against the isolated local database (20260918-030229-7073412).
@@ -341,13 +347,17 @@ BUILD DEPENDENCY RELEASE BLOCKER:
 [x] Prove plain bounded host source together with GPU streaming: build9
     4GiB run8469cd721c27435d87a700ac7765d28b passed4/4, exact pixel
     parity to full-host resident baseline, with valid private session.
-[ ] Resolve Anima identical-repeat and resident/streamed pixel divergence;
+[x] Resolve Anima identical-repeat and resident/streamed pixel divergence;
     first-divergence fingerprints and corrected Anima2 test overlays ready.
 
 [x] Complete consistent build10 and identify Anima repeat divergence at Qwen
     text output using bounded stage fingerprints (8/8 outputs, parity fails).
-[ ] Prove correction of memory-dominated attention alternatives and restore
+[x] Prove correction of memory-dominated attention alternatives and restore
     exact Anima repeat/resident-streamed parity with private-session overlap.
+    Runs d58d9cc137f142ff841f05db7449b3b0 and
+    21cc571d71024c9ea3dd0a5af1f4a1a2 passed exact parity; regression run
+    dc80cbc427f44d5fa96eb76c14e89cf3 passed 4/4 after registered-buffer
+    accounting was added to the resident DiT plan.
 [x] Implement funded native GIF/PSD/HDR/PIC decode plans; source reviewed,
     nine real LTX input fixtures appended without altering existing18 cases.
 [ ] Build and exercise all27 native input codec fixtures; implementation

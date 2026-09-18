@@ -104,6 +104,11 @@ inline bool is_sticky_gpu_fault(const std::string& s) {
     // measured occurrence was that; zero were a poisoned context. Treating
     // it as sticky offlined a healthy card — on a one-card host, the whole
     // burrow.
+    // Native library executable loading can fail persistently without a CUDA
+    // sticky-context flag. Stop routing work to that card until restart instead
+    // of spending every job's retry budget on the same failed executable.
+    if (s.find("CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER") != std::string::npos)
+        return true;
     return s.find("illegal memory access")     != std::string::npos
         || s.find("device-side assert")        != std::string::npos
         || s.find("misaligned address")        != std::string::npos
@@ -149,6 +154,10 @@ inline ErrorClass classify_error(const std::string& s) {
     // backstop forced a healthy job terminal.
     if (s.find("accept: ") == 0
      || s.find("failed: accept: ") != std::string::npos)  return ErrorClass::Capacity;
+    // Internal driver-executable failure requires local card quarantine, not
+    // a user retry charge. The runner's restart-required gate handles offlining.
+    if (s.find("CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER") != std::string::npos)
+        return ErrorClass::Capacity;
     if (s.find("cancel") != std::string::npos)            return ErrorClass::Cancelled;
     // ADMISSION-GATE CAPACITY BOUNCE: the job was accepted but the planner
     // could not seat it within the 2s ceiling — the card is full right now,

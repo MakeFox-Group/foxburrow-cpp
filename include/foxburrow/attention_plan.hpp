@@ -11,7 +11,6 @@
 #include <vector>
 
 namespace foxburrow {
-class CudnnAttentionPlan;
 
 struct AttentionGeometry {
     std::int64_t batch = 1, heads = 1, kv_heads = 1;
@@ -25,7 +24,7 @@ struct AttentionGeometry {
     bool requires_lse = false;
 };
 
-enum class AttentionBackend { Empty, Flash, Efficient, Math, Cudnn };
+enum class AttentionBackend { Empty, Flash, Efficient, Math };
 
 class AttentionPlan final {
 public:
@@ -40,7 +39,6 @@ public:
                        const at::Tensor& v, const std::optional<at::Tensor>& mask,
                        std::optional<double> scale) const;
 private:
-    std::shared_ptr<const CudnnAttentionPlan> cudnn_;
     int device_ = -1;
     AttentionGeometry geometry_;
     AttentionBackend backend_ = AttentionBackend::Math;

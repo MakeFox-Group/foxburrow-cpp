@@ -1,3 +1,17 @@
+NATIVE ATTENTION DRIVER EXHAUSTION — 2026-09-18
+
+[x] Stop local daemon to halt repeated production failures. First failure was
+    13:57:55, job 32454626: cuKernelGetFunction CUDA_ERROR_OUT_OF_MEMORY,
+    generated cuDNN SDPA function not loaded, then launch error. Driver-free
+    was 1 MiB while arena committed 29278 MiB. Later jobs exhausted retries.
+[x] Remove native cuDNN attention implementation and selection entirely. Its
+    dynamic executable allocation escaped the declared workspace accounting;
+    earlier measured speed gain was not material. Use managed Flash attention.
+[x] Treat specific cuDNN driver-execution failure as restart-required locally
+    and capacity on the wire, so it quarantines the card without retry charges.
+[ ] Build and replay failing production shapes before restoring network service.
+[ ] Preserve failure evidence and confirm production resumes without repeat.
+
 H3 CORRUPTION / SUCROSE PARITY — 2026-09-18
 
 [x] Retrieve production output 32450667 read-only. Visible corruption in decoded

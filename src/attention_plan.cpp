@@ -1,5 +1,4 @@
 #include "foxburrow/attention_plan.hpp"
-#include "foxburrow/cudnn_attention_plan.hpp"
 #include "foxburrow/size_class.hpp"
 
 #include "foxburrow/cuda_allocator.hpp"
@@ -206,14 +205,6 @@ std::shared_ptr<const AttentionPlan> prepare_attention(int device,
     const auto k = metadata(device, {g.batch, g.kv_heads, g.key_tokens, g.query_width}, g.dtype);
     const auto v = metadata(device, {g.batch, g.kv_heads, g.key_tokens, g.value_width}, g.dtype);
     sdp::sdp_params parameters{q, k, v, {}, 0.0, g.causal, g.gqa};
-    if (!query_tile) {
-        if (auto native = prepare_cudnn_attention(device, g)) {
-            plan->backend_ = AttentionBackend::Cudnn;
-            reserve_buffer(native->workspace_bytes());
-            plan->cudnn_ = std::move(native);
-            return plan;
-        }
-    }
     if (!g.has_mask && !query_tile && g.query_width == g.value_width &&
         g.query_width % 8 == 0 && sdp::can_use_flash_attention(parameters, false)) {
         plan->backend_ = AttentionBackend::Flash;
@@ -281,8 +272,6 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
         throw std::logic_error("attention execution differs from its committed geometry");
     if (backend_ == AttentionBackend::Empty)
         return at::zeros({g.batch, g.heads, g.query_tokens, g.value_width}, query.options());
-    if (backend_ == AttentionBackend::Cudnn)
-        return cudnn_->execute(query, key, value, scale);
     const auto normalize = [&](const at::Tensor& input) {
         const bool math_copy = backend_ == AttentionBackend::Math && !input.is_contiguous();
         // Flash accepts strided heads and sequence slices. Preserve KV-cache

@@ -80,7 +80,7 @@ std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
             auto pixels = (tile || temporal_tile)
                 ? model->decode_tiled(metadata_input, tile, temporal_tile)
                 : model->decode(metadata_input);
-            output = pixels.squeeze(0).clamp(0.0f, 1.0f).contiguous();
+            output = pixels.squeeze(0).contiguous();
             // The trace already executes every tile, so forward_count remains
             // one; multiplying it again would double-charge tiled compute.
         }

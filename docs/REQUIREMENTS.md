@@ -244,7 +244,8 @@ evidence.
     seconds must execute fully resident without weight streaming.
 
 35. **Minimum production performance is an acceptance requirement.** A
-    five-second H3 video must complete within 30 seconds and a ten-second H3
+    five-second H3 video may complete in approximately 42 seconds (owner
+    acceptance revised September 18), and a ten-second H3
     video in approximately 100 seconds, never slower under the acceptance
     workload. LTX work on the RTX 5090 should complete in approximately 18
     seconds. The RTX 5090 must sustain three to four parallel SDXL jobs,

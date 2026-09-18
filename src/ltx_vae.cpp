@@ -49,12 +49,14 @@ torch::Tensor pad_t(const torch::Tensor& x, bool causal) {
     if (x.size(2) == 0) return x;
     const int64_t k = 3;
     const int64_t front = causal ? (k - 1) : ((k - 1) / 2);
-    auto out = torch::cat({x.narrow(2, 0, 1).repeat({1, 1, front, 1, 1}), x}, 2);
-    if (!causal) {
-        const int64_t tail = (k - 1) / 2;
-        out = torch::cat({out, x.narrow(2, x.size(2) - 1, 1).repeat({1, 1, tail, 1, 1})}, 2);
-    }
-    return out;
+    // One destination, with broadcast edge views: two successive cats kept
+    // two near-full activations alive and fragmented the execution reuse pool.
+    auto edge_shape = x.sizes().vec();
+    edge_shape[2] = front;
+    const auto first = x.narrow(2, 0, 1).expand(edge_shape);
+    if (causal) return torch::cat({first, x}, 2);
+    const auto last = x.narrow(2, x.size(2) - 1, 1);
+    return torch::cat({first, x, last}, 2);
 }
 
 // The decoder is non-causal for this checkpoint; the ENCODER remains causal.
@@ -77,7 +79,7 @@ torch::Tensor LtxVaeResBlockImpl::forward(const torch::Tensor& x) {
     h = causal_conv(conv2, ltx_pixel_norm_silu(h), causal_);
     // norm3 is Identity and there is no conv_shortcut (in == out), so the
     // residual is the raw input.
-    return x + h;
+    return h.add_(x);
 }
 
 // ---------------------------------------------------------------------------
@@ -323,13 +325,14 @@ torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z,
     const auto height_window = std::min(height, spatial_step + 2 * halo);
     const auto width_window = std::min(width, spatial_step + 2 * halo);
     torch::Tensor result;
-    for (int64_t t = 0; t < frames; t += temporal_step) {
+    for (int64_t t = 0; t < frames;) {
         const auto t0 = std::min(std::max<int64_t>(0, t - temporal_halo), frames - temporal_window);
         const auto t1 = t0 + temporal_window;
         // Each temporal shuffle drops one leading frame: three shuffles give
         // 8*T-7 frames. A window beginning at latent t0 has global offset 8*t0.
         const auto frame_begin = t * 8;
-        const auto frame_end = std::min(output_frames, (t + temporal_step) * 8);
+        const auto next_t = t1 == frames ? frames : t1 - temporal_halo;
+        const auto frame_end = std::min(output_frames, next_t * 8);
         for (int64_t y = 0; y < height; y += spatial_step) {
             const auto y0 = std::min(std::max<int64_t>(0, y - halo), height - height_window);
             const auto y1 = y0 + height_window;
@@ -352,6 +355,7 @@ torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z,
                                      .narrow(4, (x - x0) * kSpatialScale, core_w * kSpatialScale));
             }
         }
+        t = next_t;
     }
     return result;
 }
@@ -401,7 +405,7 @@ torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z) {
          .reshape({B, T, 3, H * kPatch, W * kPatch});
 
     // The decoder emits in [-1,1]; the encoder's input convention.
-    return (x + 1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);
+    return x.add_(1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);
 }
 
 Weights ltx_vae_host_weights(const ModelSource& source, c10::ScalarType dtype) {

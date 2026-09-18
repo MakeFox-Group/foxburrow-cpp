@@ -1,0 +1,2570 @@
+{
+  "date": "2026-09-18",
+  "production_ini_sha256": "6b02470aa6b6eb8b9a9892a6aa3d8d6f40b9e9a88206884521d5df431a37ebc1",
+  "binary_sha256": "d6ab5e32eb438a397ae7e7ddcf5480d40ba14775cd54749a7c86ca355069e3fd",
+  "vmm_two_cards": "PASS",
+  "ltx_temporal_parity": {
+    "latent_frames": 76,
+    "cores": [
+      38,
+      25
+    ],
+    "max_error": [
+      0,
+      0
+    ],
+    "mean_error": [
+      0,
+      0
+    ]
+  },
+  "runs": {
+    "initial_mixed_stall": {
+      "id": "f87685f4e8a544b58178916511d68cab",
+      "summary": {
+        "passed": false,
+        "expected": 10,
+        "counts": {
+          "interrupted": 2,
+          "not_run": 4,
+          "ok": 4
+        },
+        "valid_log_window": true,
+        "tripwires": 0,
+        "assertion_failures": [
+          "status_update 0: slots_v2 {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 4}",
+          "status_update 46: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+          "status_update 47: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+          "status_update 49: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+          "status_update 50: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+          "status_update 51: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+          "status_update 52: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+          "status_update 53: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+          "status_update 54: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+          "status_update 55: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+          "status_update 56: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+          "status_update 57: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+          "status_update 58: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+          "status_update 59: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+          "status_update 60: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+          "status_update 61: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+          "status_update 62: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+          "status_update 63: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+          "status_update 64: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+          "status_update 65: slots_v2 {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2} differs from readiness free lanes {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+          "status_update 66: slots_v2 {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2} differs from readiness free lanes {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}"
+        ]
+      },
+      "jobs": [
+        {
+          "index": 6,
+          "case": "sdxl-concurrent-control-0",
+          "job_id": "testset-f87685f4e8a544b58178916511d68cab-6",
+          "kind": "generate",
+          "model": "molKeunMix_XL",
+          "status": "ok",
+          "wall_s": 16.05,
+          "input_bytes": 0,
+          "input_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256": "9293b394a1b9a198415b9dcf24a3e50bda2ef1f774495b8bf12b63c161b2506f",
+          "geometry": {
+            "width": 768,
+            "height": 1024,
+            "steps": 20,
+            "sampler": "euler_a",
+            "scheduler": "",
+            "cfg": 5.0
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 2290,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "LOAD_CLIP_L",
+              "duration_ms": 59,
+              "alloc_ms": 9,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 578,
+              "load_ms": 59,
+              "alloc_ms": 9,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DENOISE_BASE",
+              "duration_ms": 2540,
+              "load_ms": 1228,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "UPSCALE",
+              "duration_ms": 1,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DENOISE_HIRES",
+              "duration_ms": 2857,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_VAE",
+              "duration_ms": 28,
+              "alloc_ms": 4,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 1091,
+              "load_ms": 28,
+              "alloc_ms": 4,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 277,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 8,
+          "case": "sdxl-concurrent-control-2",
+          "job_id": "testset-f87685f4e8a544b58178916511d68cab-8",
+          "kind": "generate",
+          "model": "molKeunMix_XL",
+          "status": "ok",
+          "wall_s": 16.06,
+          "input_bytes": 0,
+          "input_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256": "9293b394a1b9a198415b9dcf24a3e50bda2ef1f774495b8bf12b63c161b2506f",
+          "geometry": {
+            "width": 768,
+            "height": 1024,
+            "steps": 20,
+            "sampler": "euler_a",
+            "scheduler": "",
+            "cfg": 5.0
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 2290,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "LOAD_CLIP_G",
+              "duration_ms": 374,
+              "alloc_ms": 68,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 261,
+              "load_ms": 374,
+              "alloc_ms": 68,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_UNET",
+              "duration_ms": 1228,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DENOISE_BASE",
+              "duration_ms": 2540,
+              "load_ms": 1228,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "UPSCALE",
+              "duration_ms": 0,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DENOISE_HIRES",
+              "duration_ms": 2857,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 1257,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 241,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 7,
+          "case": "sdxl-concurrent-control-1",
+          "job_id": "testset-f87685f4e8a544b58178916511d68cab-7",
+          "kind": "generate",
+          "model": "xavier_v10",
+          "status": "ok",
+          "wall_s": 19.071,
+          "input_bytes": 0,
+          "input_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256": "8562c1b3381b123155607579535f746cbbfd28fb1af495e289868dee8af3f667",
+          "geometry": {
+            "width": 1024,
+            "height": 1024,
+            "steps": 30,
+            "sampler": "dpmpp_2m_sde",
+            "scheduler": "karras",
+            "cfg": 2.5
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 3527,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 2,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "LOAD_CLIP_L",
+              "duration_ms": 54,
+              "alloc_ms": 8,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_CLIP_G",
+              "duration_ms": 248,
+              "alloc_ms": 77,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 59,
+              "load_ms": 302,
+              "alloc_ms": 85,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_UNET",
+              "duration_ms": 1329,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DENOISE_BASE",
+              "duration_ms": 4433,
+              "load_ms": 1329,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "UPSCALE",
+              "duration_ms": 0,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DENOISE_HIRES",
+              "duration_ms": 2569,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 455,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 421,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 9,
+          "case": "sdxl-concurrent-control-3",
+          "job_id": "testset-f87685f4e8a544b58178916511d68cab-9",
+          "kind": "generate",
+          "model": "xavier_v10",
+          "status": "ok",
+          "wall_s": 6.608,
+          "input_bytes": 0,
+          "input_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256": "8562c1b3381b123155607579535f746cbbfd28fb1af495e289868dee8af3f667",
+          "geometry": {
+            "width": 1024,
+            "height": 1024,
+            "steps": 30,
+            "sampler": "dpmpp_2m_sde",
+            "scheduler": "karras",
+            "cfg": 2.5
+          },
+          "stage_timings": [
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 57,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DENOISE_BASE",
+              "duration_ms": 3658,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "UPSCALE",
+              "duration_ms": 1,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DENOISE_HIRES",
+              "duration_ms": 1850,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 427,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 388,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 1,
+          "case": "prod-32457691",
+          "job_id": "testset-f87685f4e8a544b58178916511d68cab-1",
+          "kind": "generate",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "interrupted",
+          "geometry": {
+            "width": 768,
+            "height": 768,
+            "frames": 601,
+            "fps": 60,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0
+          },
+          "stage_timings": [],
+          "error": "whole-run deadline or stop request"
+        },
+        {
+          "index": 0,
+          "case": "prod-32457581",
+          "job_id": "testset-f87685f4e8a544b58178916511d68cab-0",
+          "kind": "generate",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "interrupted",
+          "geometry": {
+            "width": 576,
+            "height": 768,
+            "frames": 241,
+            "fps": 24,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0,
+            "vae": "LTX23_video_vae_bf16"
+          },
+          "stage_timings": [],
+          "error": "whole-run deadline or stop request"
+        },
+        {
+          "index": 2,
+          "job_id": "testset-f87685f4e8a544b58178916511d68cab-2",
+          "kind": "generate",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "not_run",
+          "geometry": {
+            "width": 512,
+            "height": 768,
+            "frames": 241,
+            "fps": 24,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0,
+            "vae": "LTX23_video_vae_bf16"
+          },
+          "stage_timings": [],
+          "error": "whole-run deadline or stop request before submission"
+        },
+        {
+          "index": 3,
+          "job_id": "testset-f87685f4e8a544b58178916511d68cab-3",
+          "kind": "generate",
+          "model": "minimax_h3_fl2va_pruned_w4a8_mixed",
+          "status": "not_run",
+          "geometry": {
+            "width": 544,
+            "height": 544,
+            "frames": 241,
+            "fps": 24,
+            "steps": 40,
+            "sampler": "res_multistep",
+            "scheduler": "",
+            "cfg": 1.0,
+            "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+          },
+          "stage_timings": [],
+          "error": "whole-run deadline or stop request before submission"
+        },
+        {
+          "index": 4,
+          "job_id": "testset-f87685f4e8a544b58178916511d68cab-4",
+          "kind": "generate",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "not_run",
+          "geometry": {
+            "width": 768,
+            "height": 768,
+            "frames": 241,
+            "fps": 24,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0,
+            "vae": "LTX23_video_vae_bf16"
+          },
+          "stage_timings": [],
+          "error": "whole-run deadline or stop request before submission"
+        },
+        {
+          "index": 5,
+          "job_id": "testset-f87685f4e8a544b58178916511d68cab-5",
+          "kind": "generate",
+          "model": "minimax_h3_fl2va_pruned_w4a8_mixed",
+          "status": "not_run",
+          "geometry": {
+            "width": 544,
+            "height": 544,
+            "frames": 121,
+            "fps": 24,
+            "steps": 40,
+            "sampler": "res_multistep",
+            "scheduler": "",
+            "cfg": 1.0,
+            "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+          },
+          "stage_timings": [],
+          "error": "whole-run deadline or stop request before submission"
+        }
+      ]
+    },
+    "metadata_guard_failure": {
+      "id": "4706d6b570d446b58fd390b5b2ec8a83",
+      "summary": {
+        "passed": false,
+        "expected": 10,
+        "counts": {
+          "error": 1,
+          "not_run": 5,
+          "ok": 3,
+          "interrupted": 1
+        },
+        "valid_log_window": true,
+        "tripwires": 0,
+        "assertion_failures": [
+          "status_update 1: grouped h3 seats exceed scalar free capacity",
+          "status_update 2: grouped h3 seats exceed scalar free capacity",
+          "status_update 3: grouped h3 seats exceed scalar free capacity",
+          "status_update 4: grouped h3 seats exceed scalar free capacity",
+          "status_update 5: grouped h3 seats exceed scalar free capacity",
+          "status_update 6: grouped h3 seats exceed scalar free capacity",
+          "status_update 7: grouped h3 seats exceed scalar free capacity",
+          "status_update 8: grouped h3 seats exceed scalar free capacity",
+          "status_update 9: grouped h3 seats exceed scalar free capacity",
+          "status_update 10: grouped h3 seats exceed scalar free capacity",
+          "status_update 11: grouped h3 seats exceed scalar free capacity",
+          "status_update 12: grouped h3 seats exceed scalar free capacity",
+          "status_update 13: grouped h3 seats exceed scalar free capacity",
+          "status_update 14: grouped h3 seats exceed scalar free capacity",
+          "status_update 15: grouped h3 seats exceed scalar free capacity",
+          "status_update 16: grouped sdxl_hires seats exceed scalar free capacity",
+          "status_update 16: grouped sdxl seats exceed scalar free capacity",
+          "status_update 21: grouped sdxl_hires seats exceed scalar free capacity",
+          "status_update 21: grouped sdxl seats exceed scalar free capacity",
+          "status_update 68: grouped h3 seats exceed scalar free capacity",
+          "status_update 69: grouped h3 seats exceed scalar free capacity"
+        ]
+      },
+      "jobs": [
+        {
+          "index": 6,
+          "case": "sdxl-concurrent-control-0",
+          "job_id": "testset-4706d6b570d446b58fd390b5b2ec8a83-6",
+          "kind": "generate",
+          "model": "molKeunMix_XL",
+          "status": "ok",
+          "wall_s": 16.998,
+          "input_bytes": 0,
+          "input_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256": "d0996bf0c5e0dca253c44825f3ec67f007b47cc2ac00b7608f5cab2dc508dd23",
+          "geometry": {
+            "width": 768,
+            "height": 1024,
+            "steps": 20,
+            "sampler": "euler_a",
+            "scheduler": "",
+            "cfg": 5.0
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 2995,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "LOAD_CLIP_L",
+              "duration_ms": 49,
+              "alloc_ms": 8,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_CLIP_G",
+              "duration_ms": 214,
+              "alloc_ms": 70,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 188,
+              "load_ms": 263,
+              "alloc_ms": 78,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_UNET",
+              "duration_ms": 828,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "DENOISE_BASE",
+              "duration_ms": 2372,
+              "load_ms": 828,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "UPSCALE",
+              "duration_ms": 61,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_UNET",
+              "duration_ms": 650,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DENOISE_HIRES",
+              "duration_ms": 1824,
+              "load_ms": 650,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_VAE",
+              "duration_ms": 26,
+              "alloc_ms": 7,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 860,
+              "load_ms": 26,
+              "alloc_ms": 7,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 226,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 8,
+          "case": "sdxl-concurrent-control-2",
+          "job_id": "testset-4706d6b570d446b58fd390b5b2ec8a83-8",
+          "kind": "generate",
+          "model": "molKeunMix_XL",
+          "status": "ok",
+          "wall_s": 17.216,
+          "input_bytes": 0,
+          "input_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256": "d1593049eff6de1f2b94327e90023e207b9bd2263b846ba597acd622e191b8c1",
+          "geometry": {
+            "width": 768,
+            "height": 1024,
+            "steps": 20,
+            "sampler": "euler_a",
+            "scheduler": "",
+            "cfg": 5.0
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_CLIP_L",
+              "duration_ms": 45,
+              "alloc_ms": 18,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_CLIP_G",
+              "duration_ms": 249,
+              "alloc_ms": 129,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 174,
+              "load_ms": 294,
+              "alloc_ms": 147,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DENOISE_BASE",
+              "duration_ms": 2224,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "UPSCALE",
+              "duration_ms": 0,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "DENOISE_HIRES",
+              "duration_ms": 1887,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 1090,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 268,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 7,
+          "case": "sdxl-concurrent-control-1",
+          "job_id": "testset-4706d6b570d446b58fd390b5b2ec8a83-7",
+          "kind": "generate",
+          "model": "xavier_v10",
+          "status": "ok",
+          "wall_s": 20.848,
+          "input_bytes": 0,
+          "input_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256": "01d307dd93072b936a7063e323c1362896f849105b844c122c147ee382b03fdb",
+          "geometry": {
+            "width": 1024,
+            "height": 1024,
+            "steps": 30,
+            "sampler": "dpmpp_2m_sde",
+            "scheduler": "karras",
+            "cfg": 2.5
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 3008,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 1,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "LOAD_CLIP_L",
+              "duration_ms": 61,
+              "alloc_ms": 7,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_CLIP_G",
+              "duration_ms": 314,
+              "alloc_ms": 112,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 76,
+              "load_ms": 375,
+              "alloc_ms": 119,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_UNET",
+              "duration_ms": 939,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DENOISE_BASE",
+              "duration_ms": 4797,
+              "load_ms": 939,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "UPSCALE",
+              "duration_ms": 0,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DENOISE_HIRES",
+              "duration_ms": 2417,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 484,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 428,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 0,
+          "case": "prod-32458429",
+          "job_id": "testset-4706d6b570d446b58fd390b5b2ec8a83-0",
+          "kind": "generate",
+          "model": "minimax_h3_fl2va_pruned_w4a8_mixed",
+          "status": "error",
+          "wall_s": 23.922,
+          "input_bytes": 4391993,
+          "input_sha256": "a9bdf67c84ed8a6deea987ae49f58a6c84993318ca7141836ee91165e6c4f5b9",
+          "geometry": {
+            "width": 544,
+            "height": 544,
+            "frames": 241,
+            "fps": 24,
+            "steps": 40,
+            "sampler": "res_multistep",
+            "scheduler": "",
+            "cfg": 1.0,
+            "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+          },
+          "stage_timings": [],
+          "error": "stage testset-4706d6b570d446b58fd390b5b2ec8a83-0~4.0#2 failed: stage planning failed: Qwen3 direct weight was not prepared in its execution representation: model.layers.0.self_attn.q_norm.weight"
+        },
+        {
+          "index": 9,
+          "case": "sdxl-concurrent-control-3",
+          "job_id": "testset-4706d6b570d446b58fd390b5b2ec8a83-9",
+          "kind": "generate",
+          "model": "xavier_v10",
+          "status": "interrupted",
+          "geometry": {
+            "width": 1024,
+            "height": 1024,
+            "steps": 30,
+            "sampler": "dpmpp_2m_sde",
+            "scheduler": "karras",
+            "cfg": 2.5
+          },
+          "stage_timings": [],
+          "error": "whole-run deadline or stop request"
+        },
+        {
+          "index": 1,
+          "job_id": "testset-4706d6b570d446b58fd390b5b2ec8a83-1",
+          "kind": "generate",
+          "model": "minimax_h3_fl2va_pruned_w4a8_mixed",
+          "status": "not_run",
+          "geometry": {
+            "width": 544,
+            "height": 544,
+            "frames": 121,
+            "fps": 24,
+            "steps": 40,
+            "sampler": "res_multistep",
+            "scheduler": "",
+            "cfg": 1.0,
+            "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+          },
+          "stage_timings": [],
+          "error": "whole-run deadline or stop request before submission"
+        },
+        {
+          "index": 2,
+          "job_id": "testset-4706d6b570d446b58fd390b5b2ec8a83-2",
+          "kind": "generate",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "not_run",
+          "geometry": {
+            "width": 768,
+            "height": 768,
+            "frames": 601,
+            "fps": 60,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0
+          },
+          "stage_timings": [],
+          "error": "whole-run deadline or stop request before submission"
+        },
+        {
+          "index": 3,
+          "job_id": "testset-4706d6b570d446b58fd390b5b2ec8a83-3",
+          "kind": "generate",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "not_run",
+          "geometry": {
+            "width": 576,
+            "height": 768,
+            "frames": 241,
+            "fps": 24,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0,
+            "vae": "LTX23_video_vae_bf16"
+          },
+          "stage_timings": [],
+          "error": "whole-run deadline or stop request before submission"
+        },
+        {
+          "index": 4,
+          "job_id": "testset-4706d6b570d446b58fd390b5b2ec8a83-4",
+          "kind": "generate",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "not_run",
+          "geometry": {
+            "width": 512,
+            "height": 768,
+            "frames": 241,
+            "fps": 24,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0,
+            "vae": "LTX23_video_vae_bf16"
+          },
+          "stage_timings": [],
+          "error": "whole-run deadline or stop request before submission"
+        },
+        {
+          "index": 5,
+          "job_id": "testset-4706d6b570d446b58fd390b5b2ec8a83-5",
+          "kind": "generate",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "not_run",
+          "geometry": {
+            "width": 768,
+            "height": 768,
+            "frames": 241,
+            "fps": 24,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0,
+            "vae": "LTX23_video_vae_bf16"
+          },
+          "stage_timings": [],
+          "error": "whole-run deadline or stop request before submission"
+        }
+      ]
+    },
+    "text_only_ltx_diagnostic": {
+      "id": "047f9b11c15349e59469a1ce39cf9f8a",
+      "summary": {
+        "passed": true,
+        "expected": 4,
+        "counts": {
+          "ok": 4
+        },
+        "valid_log_window": true,
+        "tripwires": 0,
+        "assertion_failures": []
+      },
+      "jobs": [
+        {
+          "index": 0,
+          "case": "prod-32457691",
+          "job_id": "testset-047f9b11c15349e59469a1ce39cf9f8a-0",
+          "kind": "generate",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "ok",
+          "wall_s": 162.72,
+          "input_bytes": 1315662,
+          "input_sha256": "67dfe7b3312e7ab832bf32054c1bce8e18be6a8d1320372c79ec8f58760b4164",
+          "sha256": "723392e4ba7317a5f6e142277eb0c79bbcfa507d2c0b2b709a931990be306985",
+          "decoded_streams": [
+            {
+              "codec_type": "video",
+              "width": 768,
+              "height": 768,
+              "r_frame_rate": "60/1",
+              "nb_read_frames": "601"
+            }
+          ],
+          "geometry": {
+            "width": 768,
+            "height": 768,
+            "frames": 601,
+            "fps": 60,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 3,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_TEXT_ENCODER",
+              "duration_ms": 2289,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 170,
+              "load_ms": 2292,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 2,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_CONNECTOR",
+              "duration_ms": 639,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 2,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_CONNECTOR",
+              "duration_ms": 212,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "CONNECT",
+              "duration_ms": 95,
+              "load_ms": 855,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_DIT",
+              "duration_ms": 14,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_DIT",
+              "duration_ms": 1437,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DIT_SAMPLE",
+              "duration_ms": 41497,
+              "load_ms": 1451,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 1,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE_TILED",
+              "duration_ms": 99123,
+              "load_ms": 1,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 558,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 1,
+          "case": "prod-32457581",
+          "job_id": "testset-047f9b11c15349e59469a1ce39cf9f8a-1",
+          "kind": "generate",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "ok",
+          "wall_s": 26.906,
+          "input_bytes": 114091,
+          "input_sha256": "6d5c1b86f68e6945cb17d39f5ce464b5238e32d606f5e4ab5d70d4f567fcdec3",
+          "sha256": "405c31a2134b60aeaaf4f754d314644f833d2f873cfd658c4e6169b3d83719a3",
+          "decoded_streams": [
+            {
+              "codec_type": "video",
+              "width": 576,
+              "height": 768,
+              "r_frame_rate": "24/1",
+              "nb_read_frames": "241"
+            }
+          ],
+          "geometry": {
+            "width": 576,
+            "height": 768,
+            "frames": 241,
+            "fps": 24,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0,
+            "vae": "LTX23_video_vae_bf16"
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_TEXT_ENCODER",
+              "duration_ms": 3529,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 158,
+              "load_ms": 3529,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_CONNECTOR",
+              "duration_ms": 570,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_CONNECTOR",
+              "duration_ms": 160,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "CONNECT",
+              "duration_ms": 108,
+              "load_ms": 730,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_DIT",
+              "duration_ms": 4404,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DIT_SAMPLE",
+              "duration_ms": 8881,
+              "load_ms": 4404,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 6404,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 169,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "case": "prod-32458350",
+          "job_id": "testset-047f9b11c15349e59469a1ce39cf9f8a-2",
+          "kind": "generate",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "ok",
+          "wall_s": 21.386,
+          "input_bytes": 60014,
+          "input_sha256": "780db1c389f76f17fee96696ee36d02f8eac8e5babe88326d91f4728c011a887",
+          "sha256": "605ff1da18fe6610a5a6b7631b19db216d7648eb8886377fb34afaa1edb7476a",
+          "decoded_streams": [
+            {
+              "codec_type": "video",
+              "width": 512,
+              "height": 768,
+              "r_frame_rate": "24/1",
+              "nb_read_frames": "241"
+            }
+          ],
+          "geometry": {
+            "width": 512,
+            "height": 768,
+            "frames": 241,
+            "fps": 24,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0,
+            "vae": "LTX23_video_vae_bf16"
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_TEXT_ENCODER",
+              "duration_ms": 1161,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 145,
+              "load_ms": 1161,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "CONNECT",
+              "duration_ms": 52,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_DIT",
+              "duration_ms": 4228,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DIT_SAMPLE",
+              "duration_ms": 7722,
+              "load_ms": 4228,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 5665,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 151,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "case": "prod-32459293",
+          "job_id": "testset-047f9b11c15349e59469a1ce39cf9f8a-3",
+          "kind": "generate",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "ok",
+          "wall_s": 29.043,
+          "input_bytes": 164278,
+          "input_sha256": "9e626f3e29cddfa8fa47e86a025f9f04c08306e7eeefe0755fb4a5fc3cd952fa",
+          "sha256": "9bf2edfe9426ce6d3fb150b7cb6f13032726921f7f74ca9d5f715b7de3a1c920",
+          "decoded_streams": [
+            {
+              "codec_type": "video",
+              "width": 768,
+              "height": 768,
+              "r_frame_rate": "24/1",
+              "nb_read_frames": "241"
+            }
+          ],
+          "geometry": {
+            "width": 768,
+            "height": 768,
+            "frames": 241,
+            "fps": 24,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0,
+            "vae": "LTX23_video_vae_bf16"
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_TEXT_ENCODER",
+              "duration_ms": 1078,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 106,
+              "load_ms": 1078,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "CONNECT",
+              "duration_ms": 48,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_DIT",
+              "duration_ms": 3849,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DIT_SAMPLE",
+              "duration_ms": 12685,
+              "load_ms": 3849,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 8725,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 221,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        }
+      ]
+    },
+    "image_conditioned_final": {
+      "id": "0f95f9e0eeff4420b48d7cb4288a1f77",
+      "summary": {
+        "passed": true,
+        "expected": 10,
+        "counts": {
+          "ok": 10
+        },
+        "valid_log_window": true,
+        "tripwires": 0,
+        "assertion_failures": []
+      },
+      "jobs": [
+        {
+          "index": 6,
+          "case": "sdxl-concurrent-control-0",
+          "job_id": "testset-0f95f9e0eeff4420b48d7cb4288a1f77-6",
+          "kind": "generate",
+          "model": "molKeunMix_XL",
+          "status": "ok",
+          "wall_s": 16.313,
+          "input_bytes": 0,
+          "input_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256": "2bdf1ce9e162ef650d0f4d1664050430dcf36163f5d065d840cea655127d31d0",
+          "geometry": {
+            "width": 768,
+            "height": 1024,
+            "steps": 20,
+            "sampler": "euler_a",
+            "scheduler": "",
+            "cfg": 5.0
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 2312,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "LOAD_CLIP_L",
+              "duration_ms": 64,
+              "alloc_ms": 9,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_CLIP_G",
+              "duration_ms": 289,
+              "alloc_ms": 71,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 184,
+              "load_ms": 353,
+              "alloc_ms": 80,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_UNET",
+              "duration_ms": 1154,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "DENOISE_BASE",
+              "duration_ms": 2481,
+              "load_ms": 1154,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "UPSCALE",
+              "duration_ms": 0,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "DENOISE_HIRES",
+              "duration_ms": 2362,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_VAE",
+              "duration_ms": 29,
+              "alloc_ms": 6,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "VAE_DECODE_TILED",
+              "duration_ms": 566,
+              "load_ms": 29,
+              "alloc_ms": 6,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 245,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            }
+          ]
+        },
+        {
+          "index": 8,
+          "case": "sdxl-concurrent-control-2",
+          "job_id": "testset-0f95f9e0eeff4420b48d7cb4288a1f77-8",
+          "kind": "generate",
+          "model": "molKeunMix_XL",
+          "status": "ok",
+          "wall_s": 24.899,
+          "input_bytes": 0,
+          "input_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256": "2bdf1ce9e162ef650d0f4d1664050430dcf36163f5d065d840cea655127d31d0",
+          "geometry": {
+            "width": 768,
+            "height": 1024,
+            "steps": 20,
+            "sampler": "euler_a",
+            "scheduler": "",
+            "cfg": 5.0
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 2312,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 86,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "DENOISE_BASE",
+              "duration_ms": 2230,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "UPSCALE",
+              "duration_ms": 0,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_UNET",
+              "duration_ms": 497,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "DENOISE_HIRES",
+              "duration_ms": 2304,
+              "load_ms": 497,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "VAE_DECODE_TILED",
+              "duration_ms": 469,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 219,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            }
+          ]
+        },
+        {
+          "index": 7,
+          "case": "sdxl-concurrent-control-1",
+          "job_id": "testset-0f95f9e0eeff4420b48d7cb4288a1f77-7",
+          "kind": "generate",
+          "model": "xavier_v10",
+          "status": "ok",
+          "wall_s": 30.791,
+          "input_bytes": 0,
+          "input_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256": "200c17b6063f8caa74a497f4efa8daea9ce6ad17730858c24910d1d7b1830012",
+          "geometry": {
+            "width": 1024,
+            "height": 1024,
+            "steps": 30,
+            "sampler": "dpmpp_2m_sde",
+            "scheduler": "karras",
+            "cfg": 2.5
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 3193,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 1,
+              "alloc_ms": 0,
+              "gpu_name": "CPU",
+              "gpu_uuid": "CPU"
+            },
+            {
+              "stage": "LOAD_CLIP_L",
+              "duration_ms": 62,
+              "alloc_ms": 10,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_CLIP_G",
+              "duration_ms": 332,
+              "alloc_ms": 54,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 44,
+              "load_ms": 394,
+              "alloc_ms": 64,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_UNET",
+              "duration_ms": 798,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "DENOISE_BASE",
+              "duration_ms": 4324,
+              "load_ms": 798,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "UPSCALE",
+              "duration_ms": 0,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_UNET",
+              "duration_ms": 503,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "DENOISE_HIRES",
+              "duration_ms": 3712,
+              "load_ms": 503,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "VAE_DECODE_TILED",
+              "duration_ms": 694,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 388,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            }
+          ]
+        },
+        {
+          "index": 9,
+          "case": "sdxl-concurrent-control-3",
+          "job_id": "testset-0f95f9e0eeff4420b48d7cb4288a1f77-9",
+          "kind": "generate",
+          "model": "xavier_v10",
+          "status": "ok",
+          "wall_s": 23.751,
+          "input_bytes": 0,
+          "input_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256": "910bea55e5a74c116d6fcb9d8c5ecf61e61be0180f54485758056a494965571e",
+          "geometry": {
+            "width": 1024,
+            "height": 1024,
+            "steps": 30,
+            "sampler": "dpmpp_2m_sde",
+            "scheduler": "karras",
+            "cfg": 2.5
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_CLIP_G",
+              "duration_ms": 140,
+              "alloc_ms": 1,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 61,
+              "load_ms": 140,
+              "alloc_ms": 1,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "DENOISE_BASE",
+              "duration_ms": 4287,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "UPSCALE",
+              "duration_ms": 0,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "DENOISE_HIRES",
+              "duration_ms": 3707,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "VAE_DECODE_TILED",
+              "duration_ms": 696,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 376,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            }
+          ]
+        },
+        {
+          "index": 0,
+          "case": "prod-32458429",
+          "job_id": "testset-0f95f9e0eeff4420b48d7cb4288a1f77-0",
+          "kind": "img2img",
+          "model": "minimax_h3_fl2va_pruned_w4a8_mixed",
+          "status": "ok",
+          "wall_s": 91.663,
+          "input_bytes": 4391993,
+          "input_sha256": "a9bdf67c84ed8a6deea987ae49f58a6c84993318ca7141836ee91165e6c4f5b9",
+          "sha256": "2c82d02e2d80eaef5b6da1410bb5f8940b7a1c17ae1902435747131f3cd7f775",
+          "decoded_streams": [
+            {
+              "codec_type": "video",
+              "width": 544,
+              "height": 544,
+              "r_frame_rate": "24/1",
+              "nb_read_frames": "241"
+            },
+            {
+              "codec_type": "audio",
+              "sample_rate": "32000",
+              "channels": 2,
+              "r_frame_rate": "0/0",
+              "nb_read_frames": "316"
+            }
+          ],
+          "geometry": {
+            "width": 544,
+            "height": 544,
+            "frames": 241,
+            "fps": 24,
+            "steps": 40,
+            "sampler": "res_multistep",
+            "scheduler": "",
+            "cfg": 1.0,
+            "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_VAE",
+              "duration_ms": 9,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_VAE",
+              "duration_ms": 464,
+              "alloc_ms": 106,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_ENCODE",
+              "duration_ms": 152,
+              "load_ms": 473,
+              "alloc_ms": 106,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_TEXT_ENCODER",
+              "duration_ms": 3,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_TEXT_ENCODER",
+              "duration_ms": 1891,
+              "alloc_ms": 390,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 1764,
+              "load_ms": 1894,
+              "alloc_ms": 390,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_DIT",
+              "duration_ms": 1,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_DIT",
+              "duration_ms": 1499,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DIT_SAMPLE",
+              "duration_ms": 65282,
+              "load_ms": 1500,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_VAE",
+              "duration_ms": 2,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_VAE",
+              "duration_ms": 60,
+              "alloc_ms": 10,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 424,
+              "load_ms": 62,
+              "alloc_ms": 10,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE_TILED",
+              "duration_ms": 7788,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 262,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 1,
+          "case": "h3-five-second-control",
+          "job_id": "testset-0f95f9e0eeff4420b48d7cb4288a1f77-1",
+          "kind": "img2img",
+          "model": "minimax_h3_fl2va_pruned_w4a8_mixed",
+          "status": "ok",
+          "wall_s": 42.367,
+          "input_bytes": 4391993,
+          "input_sha256": "a9bdf67c84ed8a6deea987ae49f58a6c84993318ca7141836ee91165e6c4f5b9",
+          "sha256": "bd34c002295206086188f49e082c6495699a84290a68f3bbfa81c73e3947d213",
+          "decoded_streams": [
+            {
+              "codec_type": "video",
+              "width": 544,
+              "height": 544,
+              "r_frame_rate": "24/1",
+              "nb_read_frames": "121"
+            },
+            {
+              "codec_type": "audio",
+              "sample_rate": "32000",
+              "channels": 2,
+              "r_frame_rate": "0/0",
+              "nb_read_frames": "160"
+            }
+          ],
+          "geometry": {
+            "width": 544,
+            "height": 544,
+            "frames": 121,
+            "fps": 24,
+            "steps": 40,
+            "sampler": "res_multistep",
+            "scheduler": "",
+            "cfg": 1.0,
+            "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+          },
+          "stage_timings": [
+            {
+              "stage": "VAE_ENCODE",
+              "duration_ms": 18,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 22,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DIT_SAMPLE",
+              "duration_ms": 36379,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 285,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE_TILED",
+              "duration_ms": 3902,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 158,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "case": "prod-32457691",
+          "job_id": "testset-0f95f9e0eeff4420b48d7cb4288a1f77-2",
+          "kind": "img2img",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "ok",
+          "wall_s": 165.42,
+          "input_bytes": 1315662,
+          "input_sha256": "67dfe7b3312e7ab832bf32054c1bce8e18be6a8d1320372c79ec8f58760b4164",
+          "sha256": "6b33c1b0b1e1a3d5869e99ccf9f215d03b023bdd63a40fabd5ce153b29c0bf42",
+          "decoded_streams": [
+            {
+              "codec_type": "video",
+              "width": 768,
+              "height": 768,
+              "r_frame_rate": "60/1",
+              "nb_read_frames": "601"
+            }
+          ],
+          "geometry": {
+            "width": 768,
+            "height": 768,
+            "frames": 601,
+            "fps": 60,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0
+          },
+          "stage_timings": [
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_ENCODE",
+              "duration_ms": 364,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 5,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_TEXT_ENCODER",
+              "duration_ms": 3154,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 133,
+              "load_ms": 3159,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 2,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_CONNECTOR",
+              "duration_ms": 625,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_CHECKPOINT",
+              "duration_ms": 3,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_CONNECTOR",
+              "duration_ms": 193,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "CONNECT",
+              "duration_ms": 103,
+              "load_ms": 823,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_DIT",
+              "duration_ms": 15,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_DIT",
+              "duration_ms": 1397,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DIT_SAMPLE",
+              "duration_ms": 43699,
+              "load_ms": 1412,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE_TILED",
+              "duration_ms": 100214,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 567,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "case": "prod-32457581",
+          "job_id": "testset-0f95f9e0eeff4420b48d7cb4288a1f77-3",
+          "kind": "img2img",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "ok",
+          "wall_s": 25.656,
+          "input_bytes": 114091,
+          "input_sha256": "6d5c1b86f68e6945cb17d39f5ce464b5238e32d606f5e4ab5d70d4f567fcdec3",
+          "sha256": "285639b1f32a123c8968ef89b697a78e1eb4e01cbe35401b2b552aab3bff24d8",
+          "decoded_streams": [
+            {
+              "codec_type": "video",
+              "width": 576,
+              "height": 768,
+              "r_frame_rate": "24/1",
+              "nb_read_frames": "241"
+            }
+          ],
+          "geometry": {
+            "width": 576,
+            "height": 768,
+            "frames": 241,
+            "fps": 24,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0,
+            "vae": "LTX23_video_vae_bf16"
+          },
+          "stage_timings": [
+            {
+              "stage": "VAE_ENCODE",
+              "duration_ms": 57,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_TEXT_ENCODER",
+              "duration_ms": 3140,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 123,
+              "load_ms": 3140,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "CONNECT",
+              "duration_ms": 49,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_DIT",
+              "duration_ms": 4227,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DIT_SAMPLE",
+              "duration_ms": 9285,
+              "load_ms": 4227,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 6432,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 169,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 4,
+          "case": "prod-32458350",
+          "job_id": "testset-0f95f9e0eeff4420b48d7cb4288a1f77-4",
+          "kind": "img2img",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "ok",
+          "wall_s": 21.717,
+          "input_bytes": 60014,
+          "input_sha256": "780db1c389f76f17fee96696ee36d02f8eac8e5babe88326d91f4728c011a887",
+          "sha256": "14bc370c62aa4c7854db7a9879df6dd5b40b2935b9341b5d9b9922219205eff1",
+          "decoded_streams": [
+            {
+              "codec_type": "video",
+              "width": 512,
+              "height": 768,
+              "r_frame_rate": "24/1",
+              "nb_read_frames": "241"
+            }
+          ],
+          "geometry": {
+            "width": 512,
+            "height": 768,
+            "frames": 241,
+            "fps": 24,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0,
+            "vae": "LTX23_video_vae_bf16"
+          },
+          "stage_timings": [
+            {
+              "stage": "VAE_ENCODE",
+              "duration_ms": 53,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_TEXT_ENCODER",
+              "duration_ms": 1230,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 111,
+              "load_ms": 1230,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "CONNECT",
+              "duration_ms": 48,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_DIT",
+              "duration_ms": 4296,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DIT_SAMPLE",
+              "duration_ms": 8071,
+              "load_ms": 4296,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 5686,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 152,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        },
+        {
+          "index": 5,
+          "case": "prod-32459293",
+          "job_id": "testset-0f95f9e0eeff4420b48d7cb4288a1f77-5",
+          "kind": "img2img",
+          "model": "sulphur-2-ltx-2.3-distill-nvfp4",
+          "status": "ok",
+          "wall_s": 29.789,
+          "input_bytes": 164278,
+          "input_sha256": "9e626f3e29cddfa8fa47e86a025f9f04c08306e7eeefe0755fb4a5fc3cd952fa",
+          "sha256": "abd8e5c3cd31879ada179771569a4b29cc76680a8a384aee09ed8cc59377f7b8",
+          "decoded_streams": [
+            {
+              "codec_type": "video",
+              "width": 768,
+              "height": 768,
+              "r_frame_rate": "24/1",
+              "nb_read_frames": "241"
+            }
+          ],
+          "geometry": {
+            "width": 768,
+            "height": 768,
+            "frames": 241,
+            "fps": 24,
+            "steps": 8,
+            "sampler": "euler_ancestral_cfg_pp",
+            "scheduler": "ltxv",
+            "cfg": 1.0,
+            "vae": "LTX23_video_vae_bf16"
+          },
+          "stage_timings": [
+            {
+              "stage": "VAE_ENCODE",
+              "duration_ms": 26,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "LOAD_TEXT_ENCODER",
+              "duration_ms": 1230,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "TEXT_ENCODE",
+              "duration_ms": 148,
+              "load_ms": 1230,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "CONNECT",
+              "duration_ms": 50,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "Creamy (5080-1)",
+              "gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"
+            },
+            {
+              "stage": "LOAD_DIT",
+              "duration_ms": 3842,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "DIT_SAMPLE",
+              "duration_ms": 13258,
+              "load_ms": 3842,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "VAE_DECODE",
+              "duration_ms": 8750,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            },
+            {
+              "stage": "FINALIZE",
+              "duration_ms": 224,
+              "load_ms": 0,
+              "alloc_ms": 0,
+              "gpu_name": "5090-1",
+              "gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"
+            }
+          ]
+        }
+      ]
+    },
+    "forced_stream_diagnostic": {
+      "id": "0f61606de85a475e92639362d77d966e",
+      "summary": {
+        "passed": false,
+        "expected": 1,
+        "counts": {
+          "error": 1
+        },
+        "valid_log_window": true,
+        "tripwires": 3,
+        "assertion_failures": []
+      },
+      "jobs": [
+        {
+          "index": 0,
+          "case": "prod-32458429-streamed-text",
+          "job_id": "testset-0f61606de85a475e92639362d77d966e-0",
+          "kind": "img2img",
+          "model": "minimax_h3_fl2va_pruned_w4a8_mixed",
+          "status": "error",
+          "wall_s": 4.471,
+          "input_bytes": 4391993,
+          "input_sha256": "a9bdf67c84ed8a6deea987ae49f58a6c84993318ca7141836ee91165e6c4f5b9",
+          "geometry": {
+            "width": 544,
+            "height": 544,
+            "frames": 241,
+            "fps": 24,
+            "steps": 40,
+            "sampler": "res_multistep",
+            "scheduler": "",
+            "cfg": 1.0,
+            "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+          },
+          "stage_timings": [],
+          "error": "stage testset-0f61606de85a475e92639362d77d966e-0~1.0#2 failed: stage allocation exceeds its committed resource plan on device 0 (requested 262144000 bytes); execution must be replanned"
+        }
+      ]
+    }
+  }
+}

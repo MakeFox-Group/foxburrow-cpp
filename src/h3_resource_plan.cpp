@@ -108,7 +108,8 @@ void identify(StageResourcePlan& plan, const Stage& stage, const PreparedGenerat
 std::vector<StageResourcePlan> modes(StageResourcePlan resident, const Stage& stage,
     const PreparedGenerateHost& prepared, ModelSubkind component, c10::ScalarType dtype,
     const std::vector<Storage>& blocks, int maximum_depth, bool force_stream,
-    std::size_t loader_entry_bytes = 0) {
+    std::size_t loader_entry_bytes = 0,
+    const StageResourcePlan* streamed_workspace = nullptr) {
     std::size_t streamed_bytes = 0;
     ModuleLayout maximum;
     for (const auto& block : blocks) {
@@ -126,6 +127,11 @@ std::vector<StageResourcePlan> modes(StageResourcePlan resident, const Stage& st
     for (int depth = 1; depth <= std::min<int>(maximum_depth, blocks.size()); ++depth) {
         if (!maximum.bytes || streamed_bytes > resident.resident_weights_bytes) break;
         auto streamed = resident;
+        if (streamed_workspace) {
+            streamed.workspace_reuse_bytes = streamed_workspace->workspace_reuse_bytes;
+            streamed.activation_bytes = streamed_workspace->activation_bytes;
+            streamed.output_bytes = streamed_workspace->output_bytes;
+        }
         streamed.streamed = true; streamed.prefetch_depth = depth;
         streamed.representation += ":stream:" + std::to_string(depth);
         streamed.resident_weights_bytes -= streamed_bytes;
@@ -390,6 +396,17 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 identify(plan, stage, *prepared, ModelSubkind::H3Text, dtype);
                 return std::vector<StageResourcePlan>{std::move(plan)};
             }
+            // Ring loaders never seed the execution workspace with resident
+            // scale-conversion buffers. Trace the forward from an empty pool;
+            // best-fit reuse depends on that initial allocation history.
+            auto streamed_workspace = plan;
+            {
+                MetaOperatorPlanningScope forward_operators(card.cuda_index(), streamed_workspace, workspace);
+                MetaAllocationTraceScope forward_trace(512, true);
+                const auto streamed_output = model->encode(*cpu.text);
+                finish_trace(streamed_workspace, forward_trace,
+                             {streamed_output.states, streamed_output.tags});
+            }
             Qwen3StreamingSource streamed_source;
             streamed_source.host = std::make_shared<Weights>(host);
             streamed_source.device = meta;
@@ -404,7 +421,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                         static_cast<int>(index), streamed_source));
             return modes(plan, stage, *prepared, ModelSubkind::H3Text, dtype, blocks,
                 std::max(1, runtime_tuning().h3_text_prefetch_depth),
-                runtime_tuning().h3_stream_text_encoder, loader_entry_bytes);
+                runtime_tuning().h3_stream_text_encoder, loader_entry_bytes, &streamed_workspace);
         }
         if (stage.op_tag() == "h3_image_encode") {
             const auto& source = prepared->bundle.vae;

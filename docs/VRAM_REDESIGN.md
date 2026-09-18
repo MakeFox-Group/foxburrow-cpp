@@ -2366,6 +2366,14 @@ remains eligible, and MPOL_F_NUMA_BALANCING is deliberately absent. Non-page-
 aligned allocator extents are refused rather than widening the policy onto
 unowned allocator metadata. Build and real H3 replay remain pending.
 
+The first9028433a replay correctly refused policy installation on the25.3GiB
+master because its jemalloc address had only the historical256-byte contract.
+That replay was stopped after two completed jobs and one safely cancelled job;
+it is not acceptance evidence. HostWeightSlab now requests OS-page alignment
+for allocations at least64MiB while retaining the same declared logical bytes,
+allocator/free path and authoritative claim identity. This makes the owned
+range directly eligible for mbind without widening across allocator metadata.
+
 
 ### Anima repeat divergence localized to Qwen attention selection (source fix pending validation)
 

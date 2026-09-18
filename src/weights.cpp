@@ -20,6 +20,7 @@
 #include <future>
 #include <mutex>
 #include <stdexcept>
+#include <unistd.h>
 #include <unordered_set>
 #include <utility>
 
@@ -183,7 +184,16 @@ std::shared_ptr<HostWeightSlab> HostWeightSlab::make(
     auto slab = std::shared_ptr<HostWeightSlab>(new HostWeightSlab());
     slab->lifetime_ = std::move(lifetime);
     if (slab->lifetime_) slab->lifetime_->bind(slab.get());
-    slab->p_ = static_cast<std::uint8_t*>(std::aligned_alloc(kSlabAlign, bytes));
+    constexpr std::size_t numa_policy_threshold = std::size_t{64} << 20;
+    if (bytes >= numa_policy_threshold) {
+        const long page = ::sysconf(_SC_PAGESIZE);
+        void* storage = nullptr;
+        if (page <= 0 || ::posix_memalign(&storage, static_cast<std::size_t>(page), bytes) != 0)
+            storage = nullptr;
+        slab->p_ = static_cast<std::uint8_t*>(storage);
+    } else {
+        slab->p_ = static_cast<std::uint8_t*>(std::aligned_alloc(kSlabAlign, bytes));
+    }
     if (!slab->p_) return {};
     slab->cap_ = bytes;
     return slab;

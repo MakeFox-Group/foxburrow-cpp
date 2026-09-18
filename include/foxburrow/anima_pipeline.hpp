@@ -2,6 +2,8 @@
 
 #include "foxburrow/anima_text.hpp"
 #include "foxburrow/model_base.hpp"
+#include "foxburrow/lora.hpp"
+#include "foxburrow/lora_bake.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
 #include "foxburrow/pipeline.hpp"
@@ -15,8 +17,9 @@ namespace foxburrow {
 class Weights;
 class PreparedLoraFactors;
 
+LoraFactorPlan plan_anima_text_lora(const PreparedGenerateHost& prepared, c10::ScalarType dtype);
 std::shared_ptr<const PreparedLoraFactors> prepare_anima_text_lora(
-    const PreparedGenerateHost& prepared, c10::ScalarType dtype);
+    const PreparedGenerateHost& prepared, c10::ScalarType dtype, const LoraFactorPlan& plan);
 
 class PreparedAnimaWeights final : public HostOnlyModel {
 public:
@@ -36,8 +39,13 @@ private:
     mutable std::mutex mu_;
     std::weak_ptr<PreparedAnimaWeights> value_;
 };
+struct AnimaDitHostPlan {
+    ContentKey key;
+    HostBakeComponentPlan bake;
+};
+AnimaDitHostPlan plan_anima_dit_weights(const PreparedGenerateHost& prepared, c10::ScalarType dtype);
 std::shared_ptr<PreparedAnimaWeights> prepare_anima_dit_weights(
-    const PreparedGenerateHost& prepared, c10::ScalarType dtype);
+    const PreparedGenerateHost& prepared, c10::ScalarType dtype, const AnimaDitHostPlan& plan);
 class Stage;
 
 // Forward declarations (real definitions in their own headers).

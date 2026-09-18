@@ -224,13 +224,56 @@ void BlockPrefetcher::wait_for_next() {
 }
 
 
+namespace {
+std::shared_ptr<HostBlockSource> resident_block_source(const std::shared_ptr<const Weights>& host,
+    const std::vector<StreamedBlockSequence::Block>& blocks) {
+    if (!host) throw std::logic_error("streaming requires prepared host storage");
+    std::vector<HostBlockDescriptor> descriptors;
+    for (const auto& block : blocks) {
+        HostBlockDescriptor descriptor{block.prefix, {}};
+        const auto add = [&](auto entries) {
+            for (const auto& entry : entries) {
+                const auto& value = entry.value();
+                if (!value.defined() || !value.numel()) continue;
+                const auto key = block.prefix + entry.key();
+                descriptor.tensors.push_back({key, key, value.scalar_type()});
+            }
+        };
+        add(block.module->named_parameters(true)); add(block.module->named_buffers(true));
+        descriptors.push_back(std::move(descriptor));
+    }
+    auto manifest = std::make_shared<HostBlockManifest>(host->label(), *host, descriptors);
+    return HostBlockSource::resident(std::move(manifest), host);
+}
+}
+
+void BlockPrefetcher::retain_host_source(std::shared_ptr<const Weights> source) {
+    if (!copy_stream_) throw std::logic_error("host source retained before its copy stream exists");
+    at::cuda::CUDAEvent copied;
+    copied.record(*copy_stream_);
+    host_sources_.push_back({std::move(source), std::move(copied)});
+}
+void BlockPrefetcher::retire_host_sources(bool wait_all) {
+    while (!host_sources_.empty()) {
+        if (wait_all) host_sources_.front().copied.synchronize();
+        else if (!host_sources_.front().copied.query()) break;
+        host_sources_.pop_front();
+    }
+}
+
 StreamedBlockSequence::StreamedBlockSequence(std::shared_ptr<const Weights> host,
     torch::Device device, c10::ScalarType dtype, std::string tenant,
     std::vector<Block> blocks)
-    : host_(std::move(host)), device_(device), blocks_(std::move(blocks)),
+    : StreamedBlockSequence(resident_block_source(host, blocks), device, dtype,
+                            std::move(tenant), blocks) {}
+
+StreamedBlockSequence::StreamedBlockSequence(std::shared_ptr<HostBlockSource> source,
+    torch::Device device, c10::ScalarType dtype, std::string tenant,
+    std::vector<Block> blocks)
+    : source_(std::move(source)), device_(device), blocks_(std::move(blocks)),
       prefetcher_(device, dtype) {
-    if (!host_ || !device_.is_cuda())
-        throw std::logic_error("streamed block sequence requires an owned host source and CUDA device");
+    if (!source_ || !device_.is_cuda() || source_->manifest().blocks().size() != blocks_.size())
+        throw std::logic_error("streamed block sequence requires a matching owned host source and CUDA device");
     for (const auto& block : blocks_) {
         if (!block.module || (block.load && (block.layout_name.empty() || !block.release)))
             throw std::logic_error("streamed block representation is incomplete");
@@ -239,7 +282,7 @@ StreamedBlockSequence::StreamedBlockSequence(std::shared_ptr<const Weights> host
                 throw std::logic_error("buffered streaming block requires an explicit representation loader");
     }
     prefetcher_.set_tenant(tenant);
-    prefetcher_.configure_host(host_.get(), {});
+
     prefetcher_.configure_lookahead(0);
     session_job_ = stage_load_job_id();
     session_stage_ = stage_load_stage_id();
@@ -254,6 +297,8 @@ StreamedBlockSequence::StreamedBlockSequence(std::shared_ptr<const Weights> host
 }
 
 StreamedBlockSequence::~StreamedBlockSequence() {
+    try { prefetcher_.retire_host_sources(true); }
+    catch (...) { source_->retain_after_failed_copy(); }
     // Logical session retirement precedes the prefetcher's fenced ring release.
     // The component guard still protects its mutable shell throughout both.
     spdlog::info("[stream-session] action=end job={} stage={} attempt={} cuda={} lane={} owner={} tenant={}",
@@ -263,8 +308,27 @@ StreamedBlockSequence::~StreamedBlockSequence() {
 
 void StreamedBlockSequence::load(std::size_t index) {
     auto& block = blocks_.at(index);
-    if (block.load) prefetcher_.prefetch_via_loader(block.layout_name, block.load);
-    else prefetcher_.prefetch(*block.module, block.prefix);
+    auto weights = source_->resident_weights();
+    if (!weights) {
+        prefetcher_.retire_host_sources(false);
+        if (prefetcher_.retained_host_sources() >= source_->capacity())
+            prefetcher_.retire_host_sources(true);
+        // The future dies here; only the copy-flight lease retains the slot.
+        weights = source_->request(index).get().weights;
+    }
+    if (!weights) throw std::logic_error("host block source returned no prepared weights");
+    prefetcher_.configure_host(weights.get(), {});
+    try {
+        if (block.load) prefetcher_.prefetch_via_loader(block.layout_name,
+            [&] { block.load(*weights); });
+        else prefetcher_.prefetch(*block.module, block.prefix);
+        if (source_->paged()) prefetcher_.retain_host_source(std::move(weights));
+    } catch (...) {
+        // A partial copy may have been submitted before the loader failed.
+        // No successful completion event means its funded source cannot retire.
+        if (source_->paged()) source_->retain_after_failed_copy();
+        throw;
+    }
 }
 
 void StreamedBlockSequence::release(std::size_t index) {

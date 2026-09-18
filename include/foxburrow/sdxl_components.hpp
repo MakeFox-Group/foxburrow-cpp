@@ -34,6 +34,8 @@
 #include "foxburrow/size_class.hpp"
 
 namespace foxburrow {
+class HostBlockManifest;
+
 
 class Weights;
 
@@ -119,7 +121,8 @@ ContentKey sdxl_clip_streamed_key(ContentKey resident);
 class UnetModel final : public Model<SDXLUNet> {
 public:
     UnetModel(ContentKey key, std::string label, c10::ScalarType dtype, double evict_priority,
-              std::shared_ptr<const Weights> representation, SdxlTuning tuning, bool streamed = false);
+              std::shared_ptr<const Weights> representation, SdxlTuning tuning, bool streamed,
+              std::shared_ptr<const HostBlockManifest> blocks);
     [[nodiscard]] bool streamed() const noexcept override { return streamed_; }
     [[nodiscard]] bool needs_private_copy() const noexcept override { return streamed_; }
 
@@ -141,6 +144,7 @@ private:
     double                                evict_priority_;
     SdxlTuning tuning_;
     bool streamed_ = false;
+    std::shared_ptr<const HostBlockManifest> blocks_;
 };
 
 SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dtype,
@@ -154,7 +158,7 @@ public:
     std::shared_ptr<UnetModel> get_or_produce(
         const ContentKey& key, const std::string& label, c10::ScalarType dtype,
         double evict_priority, const std::shared_ptr<const Weights>& representation, SdxlTuning tuning,
-        bool streamed = false);
+        bool streamed, std::shared_ptr<const HostBlockManifest> blocks);
 
 
     // No map and no mutex -- see ClipStore.

@@ -1630,66 +1630,6 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
 }
 
 namespace {
-std::vector<LoraPreparationTarget> lora_factor_targets(
-    const Weights& clean, const std::string& prefix, bool clip_g) {
-    auto keys = clean.keys();
-    std::sort(keys.begin(), keys.end());
-    std::vector<const void*> allocations;
-    clean.for_each_host_alloc([&](const void* identity, std::size_t, const void*) {
-        allocations.push_back(identity);
-    });
-    std::vector<LoraPreparationTarget> targets;
-    const auto add = [&](const std::string& name, LoraFactorKind kind,
-                         const torch::Tensor& value, int offset = 0, int size = 0) {
-        LoraPreparationTarget target;
-        target.module_name = name;
-        target.kind = kind;
-        target.shape = value.sizes().vec();
-        target.row_offset = offset;
-        target.row_size = size;
-        target.source_allocations = allocations;
-        target.clean_weight = [value](torch::Device device, c10::ScalarType dtype) {
-            return lora_preparation_view_impl(value, device, dtype);
-        };
-        if (clip_g) {
-            const char* parts[] = {"q", "k", "v"};
-            const auto infix = clip_g_te2_infix(name,
-                kind == LoraFactorKind::FusedQkv ? parts[offset / size] : nullptr);
-            if (infix.empty()) return;
-            const auto names = clip_g_te2_cands(infix);
-            target.source_stems.assign(names.begin(), names.end());
-        } else {
-            std::array<std::string, 7> names;
-            int remapped = -1;
-            const auto count = build_module_cands(prefix, name, names, remapped);
-            target.source_stems.assign(names.begin(), names.begin() + count);
-        }
-        targets.push_back(std::move(target));
-    };
-    for (const auto& key : keys) {
-        const auto& value = *clean.get(key);
-        if (!value.defined() || !value.is_floating_point()) continue;
-        if (!value.device().is_cpu() || !value.is_contiguous())
-            throw std::logic_error("LoRA factors require contiguous, prepared CPU clean weights");
-        if (clip_g && suffix_eq(key, ".attn.in_proj_weight")) {
-            if (value.dim() != 2 || value.size(0) != 3 * value.size(1) ||
-                value.size(0) > std::numeric_limits<int>::max())
-                throw std::runtime_error("CLIP-G fused LoRA target has an invalid shape: " + key);
-            const auto name = key.substr(0, key.size() - std::strlen(".in_proj_weight"));
-            const auto width = static_cast<int>(value.size(1));
-            for (int part = 0; part < 3; ++part)
-                add(name, LoraFactorKind::FusedQkv, value.narrow(0, part * width, width), part * width, width);
-            continue;
-        }
-        if (!suffix_eq(key, ".weight")) continue;
-        const auto name = key.substr(0, key.size() - std::strlen(".weight"));
-        if (value.dim() == 2) add(name, LoraFactorKind::Linear, value);
-        else if (value.dim() == 4 && !clip_g) add(name, LoraFactorKind::Conv, value);
-        else if (value.dim() == 1) add(name, LoraFactorKind::Norm, value);
-    }
-    return targets;
-}
-
 std::vector<nn::LinearImpl::LoraRec> reconstruct_host_factors(
     const torch::Tensor& weight, const LoraPreparationTarget& target,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
@@ -1760,6 +1700,7 @@ struct LoraFactorRecordLayout {
 };
 struct LoraFactorRowPlan {
     LoraPreparationTarget target;
+    std::size_t target_index = 0;
     std::vector<LoraFactorRecordLayout> records;
     std::size_t scratch_peak = 0;
 };
@@ -1770,16 +1711,18 @@ void add_factor_bytes(std::size_t& total, std::size_t bytes) {
 }
 }  // namespace
 
-std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
-    const Weights& clean,
-    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
-    const std::string& prefix, bool clip_g, c10::ScalarType dtype, ModelRef role) {
-    return prepare_lora_factors(clean.content_payload(), lora_factor_targets(clean, prefix, clip_g),
-                                stack, dtype, std::move(role));
-}
+struct LoraFactorPlanData {
+    ContentKey key;
+    ComponentPayloadHash clean_identity;
+    c10::ScalarType dtype;
+    std::vector<LoraFactorRowPlan> rows;
+    std::size_t device_bytes = 0;
+    unsigned workers = 1;
+};
 
-std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
-    ComponentPayloadHash clean_identity, std::vector<LoraPreparationTarget> targets,
+namespace {
+ContentKey lora_factor_key(ComponentPayloadHash clean_identity,
+    const std::vector<LoraPreparationTarget>& targets,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
     c10::ScalarType dtype, ModelRef role) {
     if (fb::ExecutionScope::current())
@@ -1804,6 +1747,76 @@ std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
     ContentKey key;
     key.ref = std::move(role);
     key.hash = component_representation_hash(payload_hash_of(identity), dtype, "lora_factors");
+    return key;
+}
+} // namespace
+
+LoraFactorPlan plan_lora_factors(ComponentPayloadHash clean_identity,
+    const std::vector<LoraPreparationTarget>& targets,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
+    c10::ScalarType dtype, ModelRef role) {
+    const auto key = lora_factor_key(clean_identity, targets, stack, dtype, std::move(role));
+    torch::NoGradGuard no_grad;
+    std::vector<LoraFactorRowPlan> rows;
+    std::vector<std::size_t> peaks;
+    std::size_t destination_bytes = 0, device_bytes = 0;
+    for (std::size_t target_index = 0; target_index < targets.size(); ++target_index) {
+        auto target = targets[target_index];
+        auto metadata = torch::empty(target.shape, torch::TensorOptions().dtype(dtype).device(torch::kMeta));
+        LoraFactorRowPlan row{}; row.target = std::move(target); row.target_index = target_index;
+        {
+            MetaTraceScope trace;
+            auto records = reconstruct_host_factors(metadata, row.target, stack, torch::kMeta, dtype);
+            for (const auto& record : records) {
+                LoraFactorRecordLayout layout;
+                layout.scale = record.scale;
+                layout.row_offset = record.row_offset;
+                layout.row_size = record.row_size;
+                const std::array<torch::Tensor, 4> tensors{record.A, record.B, record.D, record.bias_delta};
+                for (std::size_t i = 0; i < tensors.size(); ++i) {
+                    const auto& tensor = tensors[i];
+                    if (!tensor.defined()) continue;
+                    layout.tensors[i] = {true, tensor.sizes().vec(), tensor.scalar_type()};
+                    const auto bytes = static_cast<std::size_t>(tensor.nbytes());
+                    add_factor_bytes(device_bytes, bytes);
+                    add_factor_bytes(destination_bytes, HostWeightSlab::aligned_bytes(bytes));
+                }
+                row.records.push_back(std::move(layout));
+            }
+            row.scratch_peak = trace.trace->peak;
+        }
+        // Rows with no matching LoRA never enter physical reconstruction.
+        if (!row.records.empty()) {
+            peaks.push_back(row.scratch_peak);
+            row.target.clean_weight = {};
+            row.target.source_allocations.clear();
+            rows.push_back(std::move(row));
+        }
+    }
+    const auto workers = std::max(1u, std::min<unsigned>(bake_threads(), rows.size()));
+    std::sort(peaks.begin(), peaks.end(), std::greater<>());
+    std::size_t peak = destination_bytes;
+    for (std::size_t i = 0; i < std::min<std::size_t>(workers, peaks.size()); ++i)
+        add_factor_bytes(peak, peaks[i]);
+    auto data = std::make_shared<LoraFactorPlanData>();
+    data->key = key; data->clean_identity = clean_identity; data->dtype = dtype;
+    data->rows = std::move(rows); data->device_bytes = device_bytes; data->workers = workers;
+    return {key, destination_bytes, peak, std::move(data)};
+}
+
+std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
+    const LoraFactorPlan& plan, const std::vector<LoraPreparationTarget>& targets,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack) {
+    if (!plan.data || plan.key != plan.data->key)
+        throw std::logic_error("LoRA physical preparation has no immutable plan");
+    const auto& key = plan.key;
+    const auto dtype = plan.data->dtype;
+    if (lora_factor_key(plan.data->clean_identity, targets, stack, dtype, key.ref) != key)
+        throw std::logic_error("LoRA physical sources differ from their metadata plan");
+    const auto& rows = plan.data->rows;
+    const auto workers = plan.data->workers;
+    const auto device_bytes = plan.data->device_bytes;
+    const auto destination_bytes = plan.destination_bytes, peak = plan.peak_bytes;
     auto& pool = ModelCache::system().pool_for(key.type());
     auto base = pool.get_or_prepare(key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
         torch::NoGradGuard no_grad;
@@ -1817,44 +1830,6 @@ std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
             source_allocations.insert(source_allocations.end(), target.source_allocations.begin(), target.source_allocations.end());
         for (const auto& [master, scale] : stack) retain(*master);
         preparation.protect(source_allocations);
-        std::vector<LoraFactorRowPlan> rows;
-        std::vector<std::size_t> peaks;
-        std::size_t destination_bytes = 0, device_bytes = 0;
-        for (auto target : targets) {
-            auto metadata = torch::empty(target.shape, torch::TensorOptions().dtype(dtype).device(torch::kMeta));
-            LoraFactorRowPlan row{}; row.target = std::move(target);
-            {
-                MetaTraceScope trace;
-                auto records = reconstruct_host_factors(metadata, row.target, stack, torch::kMeta, dtype);
-                for (const auto& record : records) {
-                    LoraFactorRecordLayout layout;
-                    layout.scale = record.scale;
-                    layout.row_offset = record.row_offset;
-                    layout.row_size = record.row_size;
-                    const std::array<torch::Tensor, 4> tensors{record.A, record.B, record.D, record.bias_delta};
-                    for (std::size_t i = 0; i < tensors.size(); ++i) {
-                        const auto& tensor = tensors[i];
-                        if (!tensor.defined()) continue;
-                        layout.tensors[i] = {true, tensor.sizes().vec(), tensor.scalar_type()};
-                        const auto bytes = static_cast<std::size_t>(tensor.nbytes());
-                        add_factor_bytes(device_bytes, bytes);
-                        add_factor_bytes(destination_bytes, HostWeightSlab::aligned_bytes(bytes));
-                    }
-                    row.records.push_back(std::move(layout));
-                }
-                row.scratch_peak = trace.trace->peak;
-            }
-            // Rows with no matching LoRA never enter physical reconstruction.
-            if (!row.records.empty()) {
-                peaks.push_back(row.scratch_peak);
-                rows.push_back(std::move(row));
-            }
-        }
-        const auto workers = std::max(1u, std::min<unsigned>(bake_threads(), rows.size()));
-        std::sort(peaks.begin(), peaks.end(), std::greater<>());
-        std::size_t peak = destination_bytes;
-        for (std::size_t i = 0; i < std::min<std::size_t>(workers, peaks.size()); ++i)
-            add_factor_bytes(peak, peaks[i]);
         preparation.reserve(peak);
         Weights storage(key.ref.label + ":lora-factors", "", dtype, -1);
         if (destination_bytes) {
@@ -1871,8 +1846,9 @@ std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
                 const auto index = next.fetch_add(1);
                 if (index >= rows.size()) break;
                 const auto& row = rows[index];
+                const auto& target = targets.at(row.target_index);
                 auto metadata = torch::empty(row.target.shape, torch::TensorOptions().dtype(dtype).device(torch::kMeta));
-                auto records = reconstruct_host_factors(metadata, row.target, stack, torch::kCPU, dtype);
+                auto records = reconstruct_host_factors(metadata, target, stack, torch::kCPU, dtype);
                 if (records.size() != row.records.size())
                     throw std::logic_error("LoRA physical reconstruction disagrees with its metadata plan");
                 auto& finished = outputs[index];
@@ -1925,8 +1901,8 @@ std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
 
 Weights bake_loras_into_component(const Weights& clean,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
-    const std::string& prefix, ModelPool::Preparation& preparation) {
-    const auto plan = plan_host_bake_component(clean, prefix, stack, false);
+    const std::string& prefix, ModelPool::Preparation& preparation,
+    const HostBakeComponentPlan& plan) {
     if (plan.destination_bytes > SIZE_MAX - plan.scratch_bytes)
         throw std::overflow_error("component LoRA preparation peak overflow");
     preparation.reserve(plan.destination_bytes + plan.scratch_bytes);

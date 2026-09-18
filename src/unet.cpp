@@ -718,36 +718,48 @@ std::vector<SDXLUNetImpl::StreamBlock> SDXLUNetImpl::stream_blocks() {
     return blocks;
 }
 
-void SDXLUNetImpl::begin_stream_session(torch::Device device, c10::ScalarType dtype) {
-    if (!stream_host || stream_session)
+void SDXLUNetImpl::begin_stream_session(torch::Device device, c10::ScalarType dtype,
+    std::shared_ptr<HostBlockSource> source) {
+    if (!streaming() || stream_session)
         throw std::logic_error("UNet streaming session requires an idle prepared representation");
     std::vector<StreamedBlockSequence::Block> blocks;
     for (auto& [prefix, module] : stream_blocks()) {
-        std::vector<std::pair<torch::Tensor, torch::Tensor>> tensors;
+        std::vector<std::pair<torch::Tensor, std::string>> tensors;
         const auto collect = [&](auto entries) {
             for (const auto& entry : entries) {
                 const auto& target = entry.value();
                 if (!target.defined() || !target.numel()) continue;
-                const auto* source = stream_host->get(prefix + entry.key());
-                if (!source || source->sizes() != target.sizes() || source->scalar_type() != target.scalar_type())
+                const auto* resident = stream_host ? stream_host->get(prefix + entry.key()) : nullptr;
+                if (stream_host && (!resident || resident->sizes() != target.sizes() || resident->scalar_type() != target.scalar_type()))
                     throw std::logic_error("UNet streaming source differs: " + prefix + entry.key());
-                tensors.emplace_back(target, *source);
+                tensors.emplace_back(target, prefix + entry.key());
             }
         };
         collect(module->named_parameters(true));
         collect(module->named_buffers(true));
         blocks.push_back({prefix, module, "sdxl-unet-block",
-            [tensors, device] {
-                for (const auto& [target, source] : tensors)
-                    bind_inference_tensor(target, transfer_prepared_tensor(source, device));
+            [tensors, device](const Weights& weights) {
+                for (const auto& [target, key] : tensors) {
+                    const auto* source = weights.get(key);
+                    if (!source || source->sizes() != target.sizes() || source->scalar_type() != target.scalar_type())
+                        throw std::logic_error("stream block lease differs from its exact representation: " + key);
+                    bind_inference_tensor(target, transfer_prepared_tensor(*source, device));
+                }
             },
             [tensors] {
-                for (const auto& [target, source] : tensors)
-                    bind_inference_tensor(target, at::empty_strided(source.sizes(), source.strides(),
-                        source.options().device(at::kMeta)));
+                for (const auto& [target, key] : tensors) {
+                    (void)key;
+                    bind_inference_tensor(target, at::empty_strided(target.sizes(), target.strides(),
+                        target.options().device(at::kMeta)));
+                }
             }});
     }
-    stream_session = std::make_shared<StreamedBlockSequence>(stream_host, device, dtype,
+    if (stream_blocks_manifest) {
+        if (!source || source->manifest().identity() != stream_blocks_manifest->identity())
+            throw std::logic_error("UNet streaming source belongs to another representation");
+        stream_session = std::make_shared<StreamedBlockSequence>(std::move(source), device, dtype,
+            stream_tenant, std::move(blocks));
+    } else stream_session = std::make_shared<StreamedBlockSequence>(stream_host, device, dtype,
         stream_tenant, std::move(blocks));
 }
 
@@ -771,7 +783,7 @@ torch::Tensor SDXLUNetImpl::forward(
         if (!planned_block_uploads.empty())
             for (auto i = begin; i < end; ++i)
                 planned_upload_bytes = checked_resource_add(planned_upload_bytes, planned_block_uploads.at(i));
-        if (stream_host && !stream_session)
+        if (streaming() && !stream_session)
             throw std::logic_error("streamed UNet forward has no execution session");
         if (stream_session) stream_session->run(begin, end, fn);
         else for (auto i = begin; i < end; ++i) fn(i);

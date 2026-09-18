@@ -1,3 +1,6 @@
+#include "foxburrow/sdxl_host_blocks.hpp"
+#include "foxburrow/pinned_staging.hpp"
+#include <ATen/cuda/CUDAContext.h>
 #include "foxburrow/residency.hpp"
 #include "foxburrow/sdxl_components.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
@@ -234,9 +237,9 @@ ContentKey sdxl_unet_streamed_key(ContentKey resident) {
 
 UnetModel::UnetModel(ContentKey key, std::string label, c10::ScalarType dtype,
                      double evict_priority, std::shared_ptr<const Weights> representation,
-                     SdxlTuning tuning, bool streamed)
+                     SdxlTuning tuning, bool streamed, std::shared_ptr<const HostBlockManifest> blocks)
     : Model<SDXLUNet>(std::move(key)), label_(std::move(label)), dtype_(dtype),
-      evict_priority_(evict_priority), tuning_(tuning), streamed_(streamed) {
+      evict_priority_(evict_priority), tuning_(tuning), streamed_(streamed), blocks_(std::move(blocks)) {
     this->set_master(std::move(representation));
 }
 
@@ -454,9 +457,12 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     // for a baked variant; the frame splits that into model + bake_sig.
     ComponentLoadScope load_scope(StageKind::LOAD_UNET, label_);
 
-    if (!this->master()) throw std::runtime_error("UnetModel::materialise: no host weights bound");
-
-    auto model = std::make_shared<SDXLUNet>(make_sdxl_unet_shape(*this->master(), dtype_, tuning_));
+    if (!this->master() && !blocks_) throw std::runtime_error("UnetModel::materialise: no prepared source bound");
+    const auto source = blocks_ ? SdxlHostBlockScope::current() : nullptr;
+    if (blocks_ && (!source || source->manifest().identity() != blocks_->identity()))
+        throw std::logic_error("UNet block source differs from its current execution attempt");
+    auto model = std::make_shared<SDXLUNet>(blocks_ ? make_sdxl_unet_shape(*blocks_)
+        : make_sdxl_unet_shape(*this->master(), dtype_, tuning_));
     const auto before = allocated_bytes_on(dev);
     const auto& st_ = tuning_;
     const int copy_lane = this->materialising_copy_lane();
@@ -467,6 +473,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     const bool expand_after_load = promoted && !fp8::has_fp8_tensorcores(dev);
     if (streamed_) {
         (*model)->stream_host = this->master();
+        (*model)->stream_blocks_manifest = blocks_;
         (*model)->stream_tenant = arena_tenant;
     } else {
         const auto layout = sdxl_unet_layout(*model);
@@ -482,7 +489,27 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         };
         allocate((*model)->named_parameters(true));
         allocate((*model)->named_buffers(true));
-        this->master()->load_into(**model, dev, dtype_);
+        if (!blocks_) this->master()->load_into(**model, dev, dtype_);
+        else {
+            auto parameters = (*model)->named_parameters(true);
+            auto buffers = (*model)->named_buffers(true);
+            for (std::size_t index = 0; index < blocks_->blocks().size(); ++index) {
+                const auto lease = source->request(index).get();
+                for (const auto& tensor : blocks_->blocks()[index].tensors) {
+                    const auto& key = tensor.identity.weight_key;
+                    const auto* input = lease.weights->get(key);
+                    const auto* output = parameters.find(key);
+                    if (!output) output = buffers.find(key);
+                    if (!input || !output || input->sizes() != output->sizes()
+                        || input->scalar_type() != output->scalar_type())
+                        throw std::logic_error("UNet prepared block differs during resident load: " + key);
+                    PinnedStagingRing::instance().copy_h2d(output->data_ptr(), input->data_ptr(), input->nbytes(),
+                        at::cuda::getCurrentCUDAStream(dev.index()).stream(), dev.index());
+                }
+                try { at::cuda::getCurrentCUDAStream(dev.index()).synchronize(); }
+                catch (...) { source->retain_after_failed_copy(); throw; }
+            }
+        }
     }
     if (promoted && !streamed_) {
         for_each_promotable_linear(**model, st_.fp8_protect_ffn_down,
@@ -553,11 +580,11 @@ DeviceCopy UnetModel::materialise(Gpu& g)
 std::shared_ptr<UnetModel> UnetStore::get_or_produce(
     const ContentKey& key, const std::string& label, c10::ScalarType dtype,
     double evict_priority, const std::shared_ptr<const Weights>& representation, SdxlTuning tuning,
-    bool streamed)
+    bool streamed, std::shared_ptr<const HostBlockManifest> blocks)
 {
     auto& pool = ModelCache::system().pool_for(key.type());
     auto base = pool.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
-        return std::make_shared<UnetModel>(key, label, dtype, evict_priority, representation, tuning, streamed);
+        return std::make_shared<UnetModel>(key, label, dtype, evict_priority, representation, tuning, streamed, blocks);
     });
     auto m = std::dynamic_pointer_cast<UnetModel>(base);
     if (!m) {

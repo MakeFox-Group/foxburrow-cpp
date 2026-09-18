@@ -38,6 +38,8 @@ public:
     HostBlockManifest(std::string identity, std::filesystem::path source,
         std::shared_ptr<const SafetensorsFile> header,
         const std::vector<HostBlockDescriptor>& blocks);
+    HostBlockManifest(std::string identity, const Weights& weights,
+        const std::vector<HostBlockDescriptor>& blocks);
     const std::string& identity() const noexcept { return identity_; }
     const std::filesystem::path& source() const noexcept { return source_; }
     const std::shared_ptr<const SafetensorsFile>& header() const noexcept { return header_; }
@@ -54,6 +56,21 @@ private:
     std::vector<Block> blocks_;
     std::size_t slot_bytes_ = 0, minimum_window_bytes_ = 0, represented_bytes_ = 0;
     bool needs_conversion_ = false;
+};
+
+// Bounded scheduler-owned CPU preparation workers. Queue admission may wait;
+// file reads and conversions only execute on these workers.
+class HostBlockExecutor {
+public:
+    explicit HostBlockExecutor(std::size_t workers);
+    ~HostBlockExecutor();
+    HostBlockExecutor(const HostBlockExecutor&) = delete;
+    HostBlockExecutor& operator=(const HostBlockExecutor&) = delete;
+    void submit(std::function<void()> task);
+    void stop();
+private:
+    struct State;
+    std::unique_ptr<State> state_;
 };
 
 struct HostBlockLease {
@@ -75,7 +92,9 @@ public:
     virtual const HostBlockManifest& manifest() const noexcept = 0;
     virtual std::shared_future<HostBlockLease> request(std::size_t block) = 0;
     virtual void cancel() noexcept = 0;
+    virtual void retain_after_failed_copy() noexcept = 0;
     virtual bool paged() const noexcept = 0;
+    virtual std::shared_ptr<const Weights> resident_weights() const noexcept { return {}; }
     virtual std::size_t capacity() const noexcept = 0;
     virtual void for_each_host_alloc(const HostAllocationVisitor& visit) const = 0;
 

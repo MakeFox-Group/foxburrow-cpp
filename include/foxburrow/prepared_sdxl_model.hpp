@@ -16,6 +16,8 @@ namespace foxburrow {
 class Job;
 class ModelBase;
 class PreparedLoraFactors;
+class HostBlockSource;
+class HostBlockManifest;
 
 struct PreparedSdxlPrompt {
     std::vector<PromptChunk> clip_l, clip_g;
@@ -52,6 +54,8 @@ struct PreparedSdxlWeights {
     std::vector<std::pair<std::shared_ptr<const Weights>, float>> stack;
     std::shared_ptr<ModelBase> unet_representation_owner;
     std::shared_ptr<const Weights> unet_representation;
+    std::shared_ptr<const HostBlockManifest> unet_blocks;
+    std::shared_ptr<HostBlockSource> unet_source;
     ContentKey unet_key;
     SdxlTuning unet_tuning;
 };

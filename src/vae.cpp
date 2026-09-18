@@ -289,7 +289,7 @@ void AutoencoderKLImpl::begin_stream_session(bool encode, torch::Device device) 
         throw std::logic_error("VAE streaming session requires an idle prepared representation");
     std::vector<StreamedBlockSequence::Block> blocks;
     for (auto& [prefix, module] : stream_blocks(encode)) {
-        std::vector<std::pair<torch::Tensor, torch::Tensor>> tensors;
+        std::vector<std::pair<torch::Tensor, std::string>> tensors;
         const auto collect = [&](auto entries) {
             for (const auto& entry : entries) {
                 const auto& target = entry.value();
@@ -297,19 +297,25 @@ void AutoencoderKLImpl::begin_stream_session(bool encode, torch::Device device) 
                 const auto* source = stream_host->get(prefix + entry.key());
                 if (!source || source->sizes() != target.sizes() || source->scalar_type() != target.scalar_type())
                     throw std::logic_error("VAE streaming source differs: " + prefix + entry.key());
-                tensors.emplace_back(target, *source);
+                tensors.emplace_back(target, prefix + entry.key());
             }
         };
         collect(module->named_parameters(true)); collect(module->named_buffers(true));
         blocks.push_back({prefix, module, "sdxl-vae-block",
-            [tensors, device] {
-                for (const auto& [target, source] : tensors)
-                    bind_inference_tensor(target, transfer_prepared_tensor(source, device));
+            [tensors, device](const Weights& weights) {
+                for (const auto& [target, key] : tensors) {
+                    const auto* source = weights.get(key);
+                    if (!source || source->sizes() != target.sizes() || source->scalar_type() != target.scalar_type())
+                        throw std::logic_error("stream block lease differs from its exact representation: " + key);
+                    bind_inference_tensor(target, transfer_prepared_tensor(*source, device));
+                }
             },
             [tensors] {
-                for (const auto& [target, source] : tensors)
-                    bind_inference_tensor(target, at::empty_strided(source.sizes(), source.strides(),
-                        source.options().device(at::kMeta)));
+                for (const auto& [target, key] : tensors) {
+                    (void)key;
+                    bind_inference_tensor(target, at::empty_strided(target.sizes(), target.strides(),
+                        target.options().device(at::kMeta)));
+                }
             }});
     }
     stream_session = std::make_shared<StreamedBlockSequence>(stream_host, device,

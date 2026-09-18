@@ -92,3 +92,25 @@ complete outputs, bounded forward progress, no repeated prerequisite reload
 cycle, stable domain pending accounting after failures/cancellation, warm exact
 output reuse, and real simultaneous preparations. Large-domain success alone
 cannot validate this boundary.
+
+## Anima implementation follow-up
+
+Source implementation after build8; not yet compiled or exercised:
+
+- Generic source recipes accept ordered derived output identity/destination/peak
+  descriptors. Their snapshots hold exact warm outputs and selected source
+  owners, price missing source storage plus sequential derived peaks, and keep
+  one promise active through the synchronous derived continuation.
+- Anima text-factor layout planning is separated from reconstruction. Plans keep
+  immutable identity/row layout and strip clean-weight callbacks/allocation
+  handles; execution supplies and verifies the physical targets. Metadata targets
+  come from the text header, including packed NVFP4 dimensions and FP8 scale
+  layouts. LoRA scalar values remain those of already resolved LoRA masters.
+- Anima DiT baking now plans from the source header before payload acquisition.
+  An exact warm derived DiT satisfies its raw-source prerequisite. The full
+  metadata recipe is re-quoted on deferral; the former post-source Anima
+  additional-byte retry wrapper is removed.
+- Initial LoRA-master acquisition still precedes this stage recipe. SDXL's
+  initial source boundary, LTX post-source derivations, generic raw/converted
+  duplication, and oversized final masters remain unfinished. Runtime proof
+  under finite host pressure is still required.

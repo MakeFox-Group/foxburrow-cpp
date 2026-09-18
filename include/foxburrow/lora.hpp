@@ -90,19 +90,26 @@ private:
     std::weak_ptr<const PreparedLoraFactors> value_;
 };
 
-std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
-    const Weights& clean,
-    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
-    const std::string& prefix, bool clip_g, c10::ScalarType dtype, ModelRef role);
-
-std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
-    ComponentPayloadHash clean_identity, std::vector<LoraPreparationTarget> targets,
+struct LoraFactorPlanData;
+struct LoraFactorPlan {
+    ContentKey key;
+    std::size_t destination_bytes = 0, peak_bytes = 0;
+    std::shared_ptr<const LoraFactorPlanData> data;
+};
+// The plan retains identity/layout only: no physical source tensor or owner.
+LoraFactorPlan plan_lora_factors(
+    ComponentPayloadHash clean_identity, const std::vector<LoraPreparationTarget>& targets,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
     c10::ScalarType dtype, ModelRef role);
+std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
+    const LoraFactorPlan& plan, const std::vector<LoraPreparationTarget>& targets,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack);
 
+struct HostBakeComponentPlan;
 Weights bake_loras_into_component(const Weights& clean,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
-    const std::string& prefix, ModelPool::Preparation& preparation);
+    const std::string& prefix, ModelPool::Preparation& preparation,
+    const HostBakeComponentPlan& plan);
 
 // Attach an immutable CPU-prepared stack to matching live module kinds.
 // The caller holds the component's mutation guard through all subsequent uses.

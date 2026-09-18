@@ -36,8 +36,12 @@ struct HostAdmissionTicket;
 
 class WorkQueue;
 
+class HostBlockExecutor;
+
 class SchedulerDriver {
 public:
+    std::shared_ptr<HostBlockExecutor> host_block_executor() const { return host_block_executor_; }
+
     // Constructs a runner per Gpu. `bus` is the shared StageBus used
     // by every runner. `reap_ttl` is how long a terminal Job's metadata
     // is retained before the loop reaps it from the WorkQueue (0 = never).
@@ -141,6 +145,7 @@ private:
     std::atomic<bool>        stop_{false};
     std::atomic<bool>        healthy_{false};
     std::thread              thread_;
+    std::shared_ptr<HostBlockExecutor> host_block_executor_;
     OwnedTasks               prep_tasks_;   // joined before runners and dependencies are destroyed
     struct HostDeferred {
         ModelPool* pool = nullptr;

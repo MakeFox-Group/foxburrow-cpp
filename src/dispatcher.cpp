@@ -1979,6 +1979,24 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                                        std::string(to_string(component)));
         }
     }
+    std::optional<LoraFactorPlan> text_plan;
+    std::optional<AnimaDitHostPlan> dit_plan;
+    std::vector<ModelSource::PreparationOutput> outputs;
+    if (prepared.family == ModelFamily::Anima) {
+        if (std::find(components.begin(), components.end(), ModelSubkind::AnimaQwen3) != components.end()) {
+            if (!prepared.text_lora_factors)
+                throw std::logic_error("Anima preparation has no text factor publication");
+            text_plan = plan_anima_text_lora(prepared, family_dtype);
+            outputs.push_back({text_plan->key, text_plan->destination_bytes, text_plan->peak_bytes});
+        }
+        if (std::find(components.begin(), components.end(), ModelSubkind::AnimaDit) != components.end()) {
+            if (!prepared.anima_dit_weights)
+                throw std::logic_error("Anima preparation has no DiT publication");
+            dit_plan = plan_anima_dit_weights(prepared, family_dtype);
+            outputs.push_back({dit_plan->key, dit_plan->bake.destination_bytes,
+                checked_resource_add(dit_plan->bake.destination_bytes, dit_plan->bake.scratch_bytes)});
+        }
+    }
     std::vector<ModelSource::PreparationRequest> source_requests;
     for (const auto* source : sources) {
         SafetensorsFile::TensorPreparations conversions;
@@ -2021,29 +2039,25 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                     key == "per_channel_statistics.mean-of-means" ||
                     key == "per_channel_statistics.std-of-means" ? torch::kFloat32 : torch::kBFloat16);
         }
-        source_requests.emplace_back(*source, std::move(conversions));
+        source_requests.push_back({*source, std::move(conversions),
+            dit_plan && source == &prepared.bundle.primary ? std::optional<ContentKey>{dit_plan->key} : std::nullopt});
     }
-    storage->owners = ModelSource::prepare_batch(source_requests,
-        ModelRef{prepared.family, ModelSubkind::Unknown, prepared.label}, &storage->can_admit_additional);
-    try {
-        if (prepared.family == ModelFamily::Anima &&
-            std::find(components.begin(), components.end(), ModelSubkind::AnimaQwen3) != components.end()) {
-            if (!prepared.text_lora_factors)
-                throw std::logic_error("Anima preparation has no text factor publication");
-            auto factors = prepare_anima_text_lora(prepared, family_dtype);
-            storage->prepared_inputs.push_back(factors);
-            prepared.text_lora_factors->publish(factors);
-        }
-        if (prepared.family == ModelFamily::Anima &&
-            std::find(components.begin(), components.end(), ModelSubkind::AnimaDit) != components.end()) {
-            if (!prepared.anima_dit_weights) throw std::logic_error("Anima preparation has no DiT publication");
-            auto weights = prepare_anima_dit_weights(prepared, family_dtype);
-            storage->owners.push_back(weights);
-            prepared.anima_dit_weights->publish(weights);
-        }
-    } catch (const HostCapacityUnavailable& blocked) {
-        rethrow_host_transaction(blocked, storage->can_admit_additional);
-    }
+    auto source_owners = ModelSource::prepare_batch(source_requests,
+        ModelRef{prepared.family, ModelSubkind::Unknown, prepared.label}, &storage->can_admit_additional,
+        outputs, [&] {
+            if (text_plan) {
+                auto factors = prepare_anima_text_lora(prepared, family_dtype, *text_plan);
+                storage->prepared_inputs.push_back(factors);
+                prepared.text_lora_factors->publish(factors);
+            }
+            if (dit_plan) {
+                auto weights = prepare_anima_dit_weights(prepared, family_dtype, *dit_plan);
+                storage->owners.push_back(weights);
+                prepared.anima_dit_weights->publish(weights);
+            }
+        });
+    storage->owners.insert(storage->owners.end(), std::make_move_iterator(source_owners.begin()),
+                           std::make_move_iterator(source_owners.end()));
     return storage;
 }
 

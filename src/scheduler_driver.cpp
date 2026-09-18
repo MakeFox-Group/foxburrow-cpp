@@ -1,3 +1,4 @@
+#include "foxburrow/host_block_source.hpp"
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/scheduler_driver.hpp"
@@ -63,6 +64,7 @@ SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
                 Gpus::instance().lane(static_cast<int>(i)), bus_));
         }
     }
+    host_block_executor_ = std::make_shared<HostBlockExecutor>(load_lane_limit_);
     // Every runner initializes before any accepted job can reach an inbox.
     // An initialization failure aborts startup instead of failing the first job.
     for (auto& runner : runners_) runner->wait_ready();
@@ -173,6 +175,7 @@ void SchedulerDriver::stop() {
             return warm_in_flight_.load(std::memory_order_acquire) == 0;
         });
     }
+    if (host_block_executor_) host_block_executor_->stop();
     runners_.clear();   // joins each runner thread
 }
 

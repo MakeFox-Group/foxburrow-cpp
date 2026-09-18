@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/weights.hpp"
+#include "foxburrow/host_block_source.hpp"
 
 // BlockPrefetcher — multi-slot async stream-ahead for layer-by-layer
 // streaming models (Z-Image S3-DiT, Qwen3 text encoder).
@@ -157,6 +158,9 @@ public:
     // Block until ALL pending prefetches complete. Used at end-of-group
     // cleanup if the caller wants synchronous-looking behavior.
     void synchronize();
+    void retain_host_source(std::shared_ptr<const Weights> source);
+    void retire_host_sources(bool wait_all);
+    std::size_t retained_host_sources() const noexcept { return host_sources_.size(); }
 
 private:
     void allocate_storage_(torch::nn::Module& block);
@@ -165,6 +169,11 @@ private:
     torch::Device      device_;
     c10::ScalarType    dtype_;
     const Weights*        host_ = nullptr;
+    struct HostFlight {
+        std::shared_ptr<const Weights> source;
+        at::cuda::CUDAEvent copied;
+    };
+    std::deque<HostFlight> host_sources_;
     KeyMapper          mapper_;
     int                lookahead_ = 2;
     std::size_t        largest_block_bytes_ = 0;
@@ -232,10 +241,13 @@ public:
         std::string prefix;
         std::shared_ptr<torch::nn::Module> module;
         std::string layout_name;
-        std::function<void()> load;
+        std::function<void(const Weights&)> load;
         std::function<void()> release;
     };
     StreamedBlockSequence(std::shared_ptr<const Weights> host, torch::Device device,
+                         c10::ScalarType dtype, std::string tenant,
+                         std::vector<Block> blocks);
+    StreamedBlockSequence(std::shared_ptr<HostBlockSource> source, torch::Device device,
                          c10::ScalarType dtype, std::string tenant,
                          std::vector<Block> blocks);
     ~StreamedBlockSequence();
@@ -244,7 +256,7 @@ public:
 private:
     void load(std::size_t index);
     void release(std::size_t index);
-    std::shared_ptr<const Weights> host_;
+    std::shared_ptr<HostBlockSource> source_;
     torch::Device device_;
     std::vector<Block> blocks_;
     BlockPrefetcher prefetcher_;

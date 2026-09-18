@@ -32,7 +32,9 @@ TRIPWIRE = re.compile(
     r"NaN (?:decode|latent)|degenerate latent|ILLEGAL GRANULE TRANSITION|"
     r"MemUnmap FAILED|illegal memory access|device-side assert|"
     r"(?:CUBLAS|CUDNN)_STATUS_(?:INTERNAL_ERROR|ALLOC_FAILED)|"
-    r"CUDA error: unknown error|\[fb-ring\].*ENTRY EXHAUSTED", re.IGNORECASE)
+    r"CUDA error: unknown error|\[fb-ring\].*ENTRY EXHAUSTED|"
+    r"\[execution-plan\].*requested=|allocation exceeds its committed resource plan|"
+    r"workspace is absent from committed stage plan", re.IGNORECASE)
 
 def fixture(w, h):
     key = (int(w), int(h))

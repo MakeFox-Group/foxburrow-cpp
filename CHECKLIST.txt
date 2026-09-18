@@ -278,3 +278,9 @@ BUILD DEPENDENCY RELEASE BLOCKER:
 [x] Add always-run dependency guard and clean the four stale object targets.
 [ ] Finish consistent build8 and confirm complete CUDA dependency records.
 [ ] Re-establish workload/performance evidence from the consistent binary.
+
+[x] Implement Anima source-plus-derived host recipes with header-only factor/
+    bake plans and warm DiT prerequisite credit. Source review pending; no
+    consolidated build or real pressure validation of this follow-up yet.
+[ ] Prove the Anima compound recipe with real LoRA work under finite host
+    pressure, including retry/cancellation and exact warm output reuse.

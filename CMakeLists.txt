@@ -453,6 +453,8 @@ add_library(foxburrow_core STATIC
     src/io_meter.cpp
     src/weights.cpp
     src/pinned_staging.cpp
+    src/sdxl_host_blocks.cpp
+    src/host_block_source.cpp
     src/block_prefetcher.cpp
     src/fp8_native.cpp
     src/sampler_resource_plan.cpp

@@ -421,13 +421,42 @@ void AnimaPipeline::unload_qwen() {
 }
 bool AnimaPipeline::qwen_loaded() const { return impl_->qwen_loaded; }
 
-std::shared_ptr<PreparedAnimaWeights> prepare_anima_dit_weights(
-    const PreparedGenerateHost& prepared, c10::ScalarType dtype) {
+namespace {
+ContentKey anima_dit_host_key(const PreparedGenerateHost& prepared, c10::ScalarType dtype) {
     const auto source = prepared.bundle.primary;
     const auto stack_signature = resolved_stack_sig(prepared.loras);
     ContentKey key{ModelRef{ModelFamily::Anima, ModelSubkind::AnimaDit, prepared.label},
         payload_hash_of(source.content_tag() + ":anima-prepared:" + std::to_string(static_cast<int>(dtype)) +
                         ":" + stack_signature)};
+    return key;
+}
+} // namespace
+
+AnimaDitHostPlan plan_anima_dit_weights(const PreparedGenerateHost& prepared, c10::ScalarType dtype) {
+    AnimaDitHostPlan plan;
+    plan.key = anima_dit_host_key(prepared, dtype);
+    if (prepared.loras.empty()) return plan;
+    const auto* file = &prepared.bundle.primary.header();
+    Weights metadata(prepared.label, "", dtype, file->home_node());
+    const std::string prefix = "model.diffusion_model.";
+    for (const auto& name : file->keys()) {
+        if (!name.starts_with(prefix)) continue;
+        const auto entry = file->get(name);
+        const auto stored = safetensors_dtype_to_torch(entry->dtype);
+        const auto representation = c10::isFloatingType(stored) ? dtype : stored;
+        metadata.insert(name.substr(prefix.size()), torch::empty(entry->shape,
+            torch::TensorOptions().device(torch::kMeta).dtype(representation)));
+    }
+    plan.bake = plan_host_bake_component(metadata, "lora_unet_", prepared.loras, false);
+    return plan;
+}
+
+std::shared_ptr<PreparedAnimaWeights> prepare_anima_dit_weights(
+    const PreparedGenerateHost& prepared, c10::ScalarType dtype, const AnimaDitHostPlan& plan) {
+    const auto source = prepared.bundle.primary;
+    const auto& key = plan.key;
+    if (key != anima_dit_host_key(prepared, dtype))
+        throw std::logic_error("Anima physical DiT differs from metadata preparation identity");
     auto& pool = ModelCache::system().pool_for(ModelType::of(key.ref));
     auto result = pool.get_or_prepare(key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
         const auto file = source.read();
@@ -436,7 +465,8 @@ std::shared_ptr<PreparedAnimaWeights> prepare_anima_dit_weights(
         const std::string prefix = "model.diffusion_model.";
         for (const auto& name : file->keys()) {
             if (!name.starts_with(prefix)) continue;
-            auto value = file->materialize_ready(name, dtype);
+            const auto stored = safetensors_dtype_to_torch(file->get(name)->dtype);
+            auto value = file->materialize_ready(name, c10::isFloatingType(stored) ? dtype : stored);
             clean.retain_storage(file->storage_for(value.const_data_ptr()));
             clean.insert(name.substr(prefix.size()), std::move(value));
         }
@@ -450,11 +480,12 @@ std::shared_ptr<PreparedAnimaWeights> prepare_anima_dit_weights(
         for (const auto& [master, scale] : prepared.loras) { (void)scale; protect(*master); }
         preparation.protect(protected_sources);
         if (!prepared.loras.empty())
-            clean = bake_loras_into_component(clean, prepared.loras, "lora_unet_", preparation);
+            clean = bake_loras_into_component(clean, prepared.loras, "lora_unet_", preparation, plan.bake);
         else
             // Clean preparation only aliases the protected source storage;
             // no additional tensor allocation is required for publication.
             preparation.reserve(0);
+        clean.finalize();
         return std::make_shared<PreparedAnimaWeights>(key, std::move(clean));
     });
     auto typed = std::dynamic_pointer_cast<PreparedAnimaWeights>(result);
@@ -719,13 +750,12 @@ AnimaPipeline::SingleCond AnimaPipeline::encode_one(const PreparedAnimaPrompt& p
     return {std::move(hidden), transfer_prepared_tensor(tids, impl_->device), transfer_prepared_tensor(weights, impl_->device)};
 }
 
-std::shared_ptr<const PreparedLoraFactors> prepare_anima_text_lora(
-    const PreparedGenerateHost& prepared, c10::ScalarType dtype) {
-    if (prepared.loras.empty())
-        return prepare_lora_factors(payload_hash_of(prepared.bundle.text_encoder.content_tag()),
-            std::vector<LoraPreparationTarget>{}, prepared.loras, dtype,
-            ModelRef{ModelFamily::Anima, ModelSubkind::Lora, prepared.label + ":text"});
-    const auto file = prepared.bundle.text_encoder.read();
+namespace {
+std::vector<LoraPreparationTarget> anima_text_lora_targets(
+    const PreparedGenerateHost& prepared, c10::ScalarType dtype, bool metadata_only) {
+    if (prepared.loras.empty()) return {};
+    const auto resident = metadata_only ? std::shared_ptr<SafetensorsFile>{} : prepared.bundle.text_encoder.read();
+    const auto* file = metadata_only ? &prepared.bundle.text_encoder.header() : resident.get();
     std::vector<const void*> allocations;
     file->for_each_host_alloc([&](const void* identity, std::size_t, const void*) {
         allocations.push_back(identity);
@@ -737,7 +767,9 @@ std::shared_ptr<const PreparedLoraFactors> prepare_anima_text_lora(
         if (!key.starts_with("model.layers.") || !key.ends_with(".weight")) continue;
         const auto entry = file->get(key);
         if (!entry || entry->shape.size() != 2) continue;
-        auto weight = file->materialize(key);
+        const auto stored = safetensors_dtype_to_torch(entry->dtype);
+        auto weight = metadata_only ? torch::empty(entry->shape, torch::TensorOptions().device(torch::kMeta).dtype(stored))
+                                    : file->materialize(key);
         const auto scale_key = key + "_scale";
         const auto global_key = key + "_scale_2";
         const auto scale_entry = file->get(scale_key);
@@ -761,10 +793,13 @@ std::shared_ptr<const PreparedLoraFactors> prepare_anima_text_lora(
         target.source_stems = {"lora_te_" + stem};
         target.source_allocations = allocations;
         if (nvfp4) {
-            auto scale = file->materialize(scale_key);
-            const auto global = file->materialize_ready(global_key, torch::kFloat32);
+            auto scale = metadata_only ? torch::empty(scale_entry->shape, torch::TensorOptions().device(torch::kMeta)
+                .dtype(safetensors_dtype_to_torch(scale_entry->dtype))) : file->materialize(scale_key);
+            const auto global = metadata_only ? torch::empty(global_entry->shape,
+                torch::TensorOptions().device(torch::kMeta).dtype(torch::kFloat32))
+                : file->materialize_ready(global_key, torch::kFloat32);
             if (global.numel() != 1) throw std::runtime_error("Anima NVFP4 global scale is not scalar");
-            const auto strength = transfer_prepared_scalar<float>(global);
+            const auto strength = metadata_only ? 1.0f : transfer_prepared_scalar<float>(global);
             const auto input = target.shape[1];
             target.clean_weight = [weight, scale, strength, input](torch::Device device, c10::ScalarType dt) {
                 const auto packed = lora_preparation_view(weight, device, torch::kUInt8);
@@ -772,23 +807,36 @@ std::shared_ptr<const PreparedLoraFactors> prepare_anima_text_lora(
                 return dequant_nvfp4_to_bf16(packed, scales, strength, input, true).to(dt);
             };
         } else if (fp8) {
-            const auto scale = file->materialize_ready(scale_key, torch::kFloat32);
+            const auto scale = metadata_only ? torch::empty(scale_entry->shape,
+                torch::TensorOptions().device(torch::kMeta).dtype(torch::kFloat32))
+                : file->materialize_ready(scale_key, torch::kFloat32);
             if (scale.numel() != 1) throw std::runtime_error("Anima FP8 scale is not scalar");
-            const auto strength = transfer_prepared_scalar<float>(scale);
+            const auto strength = metadata_only ? 1.0f : transfer_prepared_scalar<float>(scale);
             target.clean_weight = [weight, strength](torch::Device device, c10::ScalarType dt) {
                 return lora_preparation_view(weight, device, torch::kFloat32).mul_(strength).to(dt);
             };
         } else {
-            weight = file->materialize_ready(key, dtype);
+            weight = metadata_only ? torch::empty(entry->shape,
+                torch::TensorOptions().device(torch::kMeta).dtype(dtype)) : file->materialize_ready(key, dtype);
             target.clean_weight = [weight](torch::Device device, c10::ScalarType dt) {
                 return lora_preparation_view(weight, device, dt);
             };
         }
         targets.push_back(std::move(target));
     }
-    return prepare_lora_factors(payload_hash_of(prepared.bundle.text_encoder.content_tag()),
-        std::move(targets), prepared.loras, dtype,
+    return targets;
+}
+} // namespace
+
+LoraFactorPlan plan_anima_text_lora(const PreparedGenerateHost& prepared, c10::ScalarType dtype) {
+    return plan_lora_factors(payload_hash_of(prepared.bundle.text_encoder.content_tag()),
+        anima_text_lora_targets(prepared, dtype, true), prepared.loras, dtype,
         ModelRef{ModelFamily::Anima, ModelSubkind::Lora, prepared.label + ":text"});
+}
+
+std::shared_ptr<const PreparedLoraFactors> prepare_anima_text_lora(
+    const PreparedGenerateHost& prepared, c10::ScalarType dtype, const LoraFactorPlan& plan) {
+    return prepare_lora_factors(plan, anima_text_lora_targets(prepared, dtype, false), prepared.loras);
 }
 
 AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& req) {

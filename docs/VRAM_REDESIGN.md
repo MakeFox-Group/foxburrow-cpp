@@ -2049,3 +2049,19 @@ latent layout, VAE version, model retention label, workspace/operator policy
 and video output frame cropping. Prompt/sampler/DiT factor changes cannot alter
 these decode graphs. Text, image encode and DiT keep their full exact keys.
 This source change is not part of build8 and has not been runtime validated.
+
+The next source checkpoint integrates HostBlockSource into the shared block
+executor and adds the bounded CPU read queue and plain SDXL descriptor adapter.
+The plain checkpoint omission/selection and resource-plan manifest path remain
+unwired; this does not yet enable a model larger than its host domain. Anima
+source+derived preparation now uses the generic compound transaction, including
+metadata-first LoRA factor reconstruction. These changes are unbuilt/unvalidated.
+
+Build8 parity baseline c2ba5fcf3e904bf6bdfe7691b649a715 passed its first two
+SDXL cases, then failed DeepCache interval3/branch1 at768x1024,20stepsCFG6:
+workspace budget478150656, used473286144, next allocation7864320 exceeded
+remaining4864512. No further parity runs were attempted. Exact metadata versus
+physical pool allocation is under investigation; no arbitrary padding applied.
+The acceptance tripwire now explicitly catches committed-plan overflows/missing
+workspace even if future retry handling masks their terminal outcome.
+Build8 video suite b81a89016fe24ed2b8e8b1490dfbab27 remains in progress.

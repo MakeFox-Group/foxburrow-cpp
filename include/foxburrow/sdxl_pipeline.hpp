@@ -16,6 +16,8 @@
 #include <string>
 
 namespace foxburrow {
+class HostBlockSource;
+
 
 class Weights;
 

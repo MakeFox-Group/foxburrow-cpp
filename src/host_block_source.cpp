@@ -10,8 +10,58 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <deque>
+#include <condition_variable>
 
 namespace foxburrow {
+
+struct HostBlockExecutor::State {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<std::function<void()>> pending;
+    std::vector<std::thread> workers;
+    std::size_t limit = 0;
+    bool stopping = false;
+};
+HostBlockExecutor::HostBlockExecutor(std::size_t workers) : state_(std::make_unique<State>()) {
+    if (!workers) throw std::invalid_argument("host block executor needs CPU workers");
+    state_->limit = workers;
+    try {
+        for (std::size_t i = 0; i < workers; ++i) state_->workers.emplace_back([state = state_.get()] {
+            for (;;) {
+                std::function<void()> task;
+                {
+                    std::unique_lock lock(state->mutex);
+                    state->changed.wait(lock, [&] { return state->stopping || !state->pending.empty(); });
+                    if (state->pending.empty()) return;
+                    task = std::move(state->pending.front());
+                    state->pending.pop_front();
+                    state->changed.notify_all();
+                }
+                // Submitted provider closures own their promise and translate
+                // every preparation exception into that promise's failure.
+                try { task(); } catch (...) {}
+            }
+        });
+    } catch (...) { stop(); throw; }
+}
+HostBlockExecutor::~HostBlockExecutor() { stop(); }
+void HostBlockExecutor::submit(std::function<void()> task) {
+    if (!task) throw std::invalid_argument("empty host block task");
+    std::unique_lock lock(state_->mutex);
+    state_->changed.wait(lock, [&] { return state_->stopping || state_->pending.size() < state_->limit; });
+    if (state_->stopping) throw std::runtime_error("host block executor is stopping");
+    state_->pending.push_back(std::move(task));
+    state_->changed.notify_all();
+}
+void HostBlockExecutor::stop() {
+    {
+        std::lock_guard lock(state_->mutex);
+        state_->stopping = true;
+        state_->changed.notify_all();
+    }
+    for (auto& worker : state_->workers) if (worker.joinable()) worker.join();
+}
 
 HostBlockManifest::HostBlockManifest(std::string identity, std::filesystem::path source,
     std::shared_ptr<const SafetensorsFile> header,
@@ -59,6 +109,33 @@ HostBlockManifest::HostBlockManifest(std::string identity, std::filesystem::path
     if (!slot_bytes_) throw std::invalid_argument("host block manifest has no weight storage");
 }
 
+HostBlockManifest::HostBlockManifest(std::string identity, const Weights& weights,
+    const std::vector<HostBlockDescriptor>& blocks) : identity_(std::move(identity)) {
+    if (identity_.empty() || blocks.empty())
+        throw std::invalid_argument("resident host block manifest is empty");
+    std::set<std::string> represented;
+    for (const auto& descriptor : blocks) {
+        Block block;
+        block.name = descriptor.name;
+        std::set<std::string> names;
+        for (const auto& tensor : descriptor.tensors) {
+            const auto* value = weights.get(tensor.weight_key);
+            if (!value || !value->device().is_cpu() || value->scalar_type() != tensor.dtype
+                || !names.insert(tensor.weight_key).second)
+                throw std::invalid_argument("resident host block metadata mismatch: " + tensor.weight_key);
+            const auto offset = HostWeightSlab::aligned_bytes(block.bytes);
+            const auto bytes = static_cast<std::size_t>(value->nbytes());
+            block.tensors.push_back({tensor, value->sizes().vec(), offset, bytes});
+            block.bytes = checked_resource_add(offset, bytes);
+            if (represented.insert(tensor.weight_key).second)
+                represented_bytes_ = checked_resource_add(represented_bytes_, HostWeightSlab::aligned_bytes(bytes));
+        }
+        block.bytes = HostWeightSlab::aligned_bytes(block.bytes);
+        slot_bytes_ = std::max(slot_bytes_, block.bytes);
+        blocks_.push_back(std::move(block));
+    }
+}
+
 std::size_t HostBlockManifest::funded_bytes(std::size_t slots, std::size_t window_bytes) const {
     if (!slots || (needs_conversion_ && window_bytes < minimum_window_bytes_))
         throw std::invalid_argument("host block window cannot execute its declared conversion");
@@ -87,11 +164,13 @@ public:
     }
     const HostBlockManifest& manifest() const noexcept override { return *manifest_; }
     bool paged() const noexcept override { return false; }
+    std::shared_ptr<const Weights> resident_weights() const noexcept override { return weights_; }
     void for_each_host_alloc(const HostAllocationVisitor& visit) const override {
         weights_->for_each_host_alloc(visit);
     }
     std::size_t capacity() const noexcept override { return manifest_->blocks().size(); }
     void cancel() noexcept override { cancelled_.store(true); }
+    void retain_after_failed_copy() noexcept override {}
     std::shared_future<HostBlockLease> request(std::size_t block) override {
         try {
             if (cancelled_.load()) throw std::runtime_error("host block source cancelled");
@@ -114,6 +193,7 @@ struct PagedState {
     HostBlockSource::AttemptAlive alive;
     std::mutex mutex;
     std::atomic<bool> cancelled{false};
+    std::atomic<std::shared_ptr<PagedState>> retained_after_failed_copy;
     bool current() const { return !cancelled.load() && alive(); }
 };
 struct SlotHold {
@@ -130,7 +210,7 @@ public:
     PagedSource(std::shared_ptr<const HostBlockManifest> manifest, std::size_t slots,
         std::size_t window_bytes, const Allocate& allocate, Submit submit, AttemptAlive alive)
         : state_(std::make_shared<PagedState>()), submit_(std::move(submit)) {
-        if (!manifest || !allocate || !submit_ || !alive)
+        if (!manifest || !manifest->header() || manifest->source().empty() || !allocate || !submit_ || !alive)
             throw std::invalid_argument("bounded host source requires funding and CPU executor");
         (void)manifest->funded_bytes(slots, window_bytes);
         state_->manifest = std::move(manifest);
@@ -162,6 +242,10 @@ public:
         }
     }
     std::size_t capacity() const noexcept override { return state_->slots.size(); }
+    void retain_after_failed_copy() noexcept override {
+        state_->cancelled.store(true);
+        state_->retained_after_failed_copy.store(state_);
+    }
     void cancel() noexcept override {
         std::lock_guard lock(state_->mutex);
         state_->cancelled.store(true);

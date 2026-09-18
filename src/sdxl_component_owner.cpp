@@ -1,3 +1,4 @@
+#include "foxburrow/sdxl_host_blocks.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // emptyStockCache in invalidate_components
@@ -419,10 +420,15 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
   }
 }
 
+std::shared_ptr<HostBlockSource> SDXLPipeline::prepared_unet_source() const {
+    return prepared_unet_ ? prepared_unet_->unet_source : nullptr;
+}
+
 SDXLUNet& SDXLPipeline::get_unet() {
+  SdxlHostBlockScope source_scope(prepared_unet_source());
   const auto plan = StageResourcePlanScope::current();
   const bool streamed = plan && plan->streamed;
-  if (unet_loaded_ && static_cast<bool>(unet_->stream_host) != streamed)
+  if (unet_loaded_ && unet_->streaming() != streamed)
       release_unet_handle();
   // PIN-OR-RETRY (prod 2026-08-16 NaN storm, maltose: 4,508 missed pins /
   // 3,047 NaN decode failures in one day). The miss path here used to WARN
@@ -443,14 +449,14 @@ SDXLUNet& SDXLPipeline::get_unet() {
   // local copy destroyed — weak.lock() then fails and the hook grants.
   for (int attempt = 0; ; ++attempt) {
     if (!unet_loaded_) {
-        if (!prepared_unet_ || !prepared_unet_->unet_representation)
+        if (!prepared_unet_ || (!prepared_unet_->unet_representation && !prepared_unet_->unet_blocks))
             throw std::logic_error("UNet load preceded CPU representation preparation");
         const std::string lbl = prepared_unet_->baked
             ? baked_label(label_, prepared_unet_->stack_sig) : label_;
         const double evp = prepared_unet_->baked ? baked_evict_priority_ : 1.0;
         auto model = unet_store().get_or_produce(
             streamed ? sdxl_unet_streamed_key(prepared_unet_->unet_key) : prepared_unet_->unet_key, lbl,
-            inference_dtype_, evp, prepared_unet_->unet_representation, prepared_unet_->unet_tuning, streamed);
+            inference_dtype_, evp, prepared_unet_->unet_representation, prepared_unet_->unet_tuning, streamed, prepared_unet_->unet_blocks);
         Gpu& card       = Gpus::instance().card(device_.index());
         // ONE owning snapshot, then read all four fields out of it. This used to
         // be four separate lookups (module_on / device_token_on / mutation_mu_on /
@@ -581,7 +587,7 @@ LoraScope SDXLPipeline::access_unet(const std::string& want_sig) {
     // calibrating->frozen, and reading the stale `true` merely takes
     // Exclusive once more than needed (safe direction). Audit M-3 disposed:
     // no lock needed here.
-    bool calibrating = unet_loaded_ && static_cast<bool>(unet_->stream_host);
+    bool calibrating = unet_loaded_ && unet_->streaming();
     if (unet_loaded_ && !unet_.is_empty()) {
         for (const auto& m : unet_->modules(/*include_self=*/false)) {
             const auto* lin = dynamic_cast<const foxburrow::nn::LinearImpl*>(m.get());

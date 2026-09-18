@@ -1294,8 +1294,14 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         }
     } catch (...) {
         release_stage_claim(stage.id());
-        for (const auto& member : claim_members)
-            release_job_reservation(member.job, member.attempt);
+        {
+            std::lock_guard lock(stage_claim_mu_);
+            for (const auto& key : inserted_reservations) {
+                const auto found = job_reservations_.find(key);
+                if (found != job_reservations_.end() && !found->second.established)
+                    job_reservations_.erase(found);
+            }
+        }
         stage.clear_resource_plan();
         throw;
     }

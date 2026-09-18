@@ -3,6 +3,8 @@
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_text.hpp"
 #include "foxburrow/weight_transfer.hpp"
+#include "foxburrow/module_load.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/nvfp4.hpp"
@@ -14,12 +16,29 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <unordered_set>
+#include <optional>
 
 namespace foxburrow {
 
 namespace {
 
 using torch::indexing::Slice;
+
+// Final weights have a separately declared contiguous layout. Exclude those
+// allocations from the metadata load-workspace trace, while retaining every
+// Workspace allocation used to transform packed scales.
+template <typename Allocate>
+torch::Tensor allocate_h3_weight(torch::Device device, Allocate&& allocate) {
+    std::optional<MetaAllocationTracePause> pause;
+    if (device.is_meta() && fb::LifetimeScope::current() == fb::Lifetime::Weights)
+        pause.emplace();
+    return allocate();
+}
+
+torch::Tensor upload_h3_weight(const torch::Tensor& source, torch::Device device) {
+    return allocate_h3_weight(device, [&] { return upload_weight_tensor(source, device); });
+}
 
 torch::Tensor layer_norm_affine(const torch::Tensor& x, const torch::Tensor& w,
                                 const torch::Tensor& b, double eps) {
@@ -295,7 +314,7 @@ void MinimaxH3VisionImpl::load(const WeightSource& f, torch::Device device,
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; spdlog::warn("[h3-vision] missing {}", key); return; }
-        bind_inference_tensor(dst, upload_weight_tensor(f.materialize_ready(key, dt), device));
+        bind_inference_tensor(dst, upload_h3_weight(f.materialize_ready(key, dt), device));
         ++loaded;
     };
     {
@@ -304,7 +323,7 @@ void MinimaxH3VisionImpl::load(const WeightSource& f, torch::Device device,
         // produces, so it flattens straight into a matmul weight.
         auto w = f.materialize("visual.patch_embed.proj.weight");
         bind_inference_tensor(patch_proj->weight,
-            upload_weight_tensor(w.reshape({w.size(0), -1}).to(dtype), device));
+            upload_h3_weight(w.reshape({w.size(0), -1}).to(dtype), device));
         put(patch_proj->bias, "visual.patch_embed.proj.bias", dtype);
         ++loaded;
     }
@@ -484,7 +503,7 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; spdlog::warn("[h3-text] missing {}", key); return; }
-        bind_inference_tensor(dst, upload_weight_tensor(f.materialize_ready(key, dt), device));
+        bind_inference_tensor(dst, upload_h3_weight(f.materialize_ready(key, dt), device));
     };
 
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
@@ -494,13 +513,20 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
         if (we && se && se2 && we->dtype == "U8") {
             const int64_t N = static_cast<int64_t>(we->shape[0]);
             const int64_t K = static_cast<int64_t>(we->shape[1]) * 2;
-            auto wq = upload_weight_tensor(f.materialize(base + ".weight"), device);
+            auto wq = upload_h3_weight(f.materialize(base + ".weight"), device);
             // UNSWIZZLE ONCE. The stored scale is in ComfyUI's cuBLAS tile
             // layout; the kernel wants [N, K/16] so it can index per element.
-            auto sc = foxburrow::nvfp4_unswizzle_scale(
-                          upload_weight_tensor(f.materialize(base + ".weight_scale"), device), N, K / 16)
-                          .contiguous();
-            auto g2 = upload_weight_tensor(f.materialize(base + ".weight_scale_2")
+            torch::Tensor plain_scale;
+            {
+                // Swizzle conversion temporaries are load workspace, not part
+                // of the final weight slot. Only its completed result survives.
+                fb::LifetimeScope scratch(fb::Lifetime::Workspace);
+                plain_scale = foxburrow::nvfp4_unswizzle_scale(
+                    upload_h3_weight(f.materialize(base + ".weight_scale"), device),
+                    N, K / 16).contiguous();
+            }
+            auto sc = allocate_h3_weight(device, [&] { return plain_scale.clone(); });
+            auto g2 = upload_h3_weight(f.materialize(base + ".weight_scale_2")
                           .to(torch::kFloat32), device);
             l->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2),
                 f.materialize(base + ".weight_scale_2").to(torch::kFloat32).item<float>());
@@ -514,8 +540,8 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
             // channel. The stored weight is ALREADY rotated; the matching
             // activation rotation happens in the kernel.
             const int64_t gs = int8_convrot_group_of(f, base);
-            auto wq = upload_weight_tensor(f.materialize(base + ".weight"), device);
-            auto sc = upload_weight_tensor(f.materialize(base + ".weight_scale")
+            auto wq = upload_h3_weight(f.materialize(base + ".weight"), device);
+            auto sc = upload_h3_weight(f.materialize(base + ".weight_scale")
                           .to(torch::kFloat32), device);
             l->use_int8_convrot(std::move(wq), std::move(sc), gs);
             bind_inference_tensor(l->weight, at::empty({0},
@@ -530,8 +556,10 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
         // AWQ moves per-input-channel scale out of the weight and into the
         // activation; the layers that carry one are meaningless without it.
         if (f.get(base + ".pre_quant_scale")) {
-            l->pre_quant_scale =
-                upload_weight_tensor(f.materialize(base + ".pre_quant_scale").to(dtype), device);
+            auto scale = upload_h3_weight(
+                f.materialize(base + ".pre_quant_scale").to(dtype), device);
+            if (l->pre_quant_scale.defined()) bind_inference_tensor(l->pre_quant_scale, scale);
+            else l->pre_quant_scale = l->register_buffer("pre_quant_scale", std::move(scale));
             ++awq;
         }
         if (l->bias.defined() && f.get(base + ".bias"))
@@ -662,17 +690,40 @@ void MinimaxH3TextEncoderImpl::load(const WeightSource& f, const std::filesystem
                                     int prefetch_depth,
                                     std::shared_ptr<const Weights> stream_host) {
     torch::NoGradGuard ng;
+    fb::LifetimeScope weights(fb::Lifetime::Weights);
     device_ = device;
     dtype_  = dtype;
+
+    const ResidentLoadLayoutPlan* declared_layout = nullptr;
+    const auto resource_plan = StageResourcePlanScope::current();
+    if (device.is_cuda() && !stream) {
+        if (!resource_plan)
+            throw std::logic_error("H3 resident text load requires its resource plan");
+        const auto found = std::find_if(resource_plan->resident_load_layouts.begin(),
+            resource_plan->resident_load_layouts.end(), [](const auto& layout) {
+                return layout.name == "h3-text";
+            });
+        if (found == resource_plan->resident_load_layouts.end() || !found->bytes ||
+            found->bytes != resource_plan->resident_weights_bytes)
+            throw std::logic_error("H3 resident text load requires its exact packed layout");
+        declared_layout = &*found;
+    }
+    const auto allocation_start = std::chrono::steady_clock::now();
+    const auto fill = begin_weight_fill(device,
+        declared_layout ? declared_layout->layout_hash : 0,
+        declared_layout ? declared_layout->bytes : 0);
+    if (declared_layout)
+        add_stage_alloc_ms(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - allocation_start).count());
 
     // The int8_convrot checkpoint ships the embedding table at bf16 with no
     // scale; the NVFP4 one ships int8 rows plus a per-row scale. Loading the
     // absent scale would throw, and defaulting it to 1.0 would be worse — it
     // would silently treat bf16 rows as if they had been quantised.
-    bind_inference_tensor(embed_weight_i8, upload_weight_tensor(f.materialize("model.embed_tokens.weight"), device));
+    bind_inference_tensor(embed_weight_i8, upload_h3_weight(f.materialize("model.embed_tokens.weight"), device));
     if (f.get("model.embed_tokens.weight_scale")) {
         bind_inference_tensor(embed_scale,
-            upload_weight_tensor(f.materialize("model.embed_tokens.weight_scale").to(torch::kFloat32), device));
+            upload_h3_weight(f.materialize("model.embed_tokens.weight_scale").to(torch::kFloat32), device));
     } else {
         bind_inference_tensor(embed_scale, at::empty({0},
             at::TensorOptions().device(device).dtype(torch::kFloat32)));
@@ -702,9 +753,33 @@ void MinimaxH3TextEncoderImpl::load(const WeightSource& f, const std::filesystem
     // against dequant-then-cuBLAS's ~36.
     if (stream) load_llm_streaming(f, path, device, dtype, prefetch_depth, std::move(stream_host));
     else        load_llm_resident(f, device, dtype);
+    if (declared_layout) {
+        const auto actual = h3_text_resident_layout(*this);
+        if (actual.hash != declared_layout->layout_hash || actual.bytes != declared_layout->bytes)
+            throw std::logic_error("H3 text storage differs from its committed packed layout");
+    }
     spdlog::info("[h3-text] ready on {} — {} layers, hidden {}, vision {}x{}",
                  device.str(), cfg_.num_layers, cfg_.hidden, cfg_.vis_depth,
                  cfg_.vis_hidden);
+}
+
+ModuleLayout h3_text_resident_layout(const torch::nn::Module& model) {
+    std::vector<SlotTensor> tensors;
+    std::unordered_set<const c10::StorageImpl*> storage;
+    const auto add = [&](const std::string& name, const torch::Tensor& tensor) {
+        if (!tensor.defined() || !tensor.numel() ||
+            !storage.insert(tensor.storage().unsafeGetStorageImpl()).second) return;
+        auto shape = tensor.sizes().vec();
+        if (tensor.storage().nbytes() != tensor.nbytes())
+            shape = {static_cast<int64_t>(tensor.storage().nbytes() / tensor.element_size())};
+        tensors.push_back({name, tensor.scalar_type(), std::move(shape), 0, 0});
+    };
+    for (const auto& tensor : model.named_parameters(true)) add(tensor.key(), tensor.value());
+    for (const auto& tensor : model.named_buffers(true)) add(tensor.key(), tensor.value());
+    for (const auto& child : model.named_modules())
+        if (const auto linear = std::dynamic_pointer_cast<nn::LinearImpl>(child.value()))
+            add(child.key() + ".pre_quant_scale", linear->pre_quant_scale);
+    return tensor_layout(tensors);
 }
 
 std::shared_ptr<const PreparedH3Text> prepare_h3_text(

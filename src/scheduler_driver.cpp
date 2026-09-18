@@ -485,21 +485,21 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // refusal are excluded: an unfinished conversion still needs RAM.
             const bool published = deferred->missing_key &&
                 static_cast<bool>(deferred->pool->get(*deferred->missing_key));
-            if (!published && !deferred->pool->can_admit(deferred->bytes)) continue;
-        }
-        if (deferred) {
-            std::lock_guard lock(mu_);
-            host_deferred_.erase(stage->id());
+            if (!published && !deferred->pool->can_admit(deferred->bytes, {}, deferred->ticket)) continue;
         }
         const bool load = stage->op_tag().find("_load") != std::string::npos;
         auto& count = load ? load_in_flight_ : bake_in_flight_;
         const auto limit = load ? load_lane_limit_ : bake_lane_limit_;
         if (count.load(std::memory_order_acquire) >= limit) continue;
         if (!stage->set_state(StageState::Assigned)) continue;
+        if (deferred) {
+            std::lock_guard lock(mu_);
+            host_deferred_.erase(stage->id());
+        }
         count.fetch_add(1, std::memory_order_acq_rel);
         try {
-            prep_tasks_.start([this, stage, load] {
-                try { run_prep_on_cpu(stage); }
+            prep_tasks_.start([this, stage, load, ticket = deferred ? deferred->ticket : nullptr] {
+                try { run_prep_on_cpu(stage, ticket); }
                 catch (const std::exception& e) {
                     try { WorkQueue::instance().on_stage_failed(stage->id(), e.what()); } catch (...) {}
                 } catch (...) {
@@ -510,6 +510,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             });
         } catch (const std::exception& e) {
             count.fetch_sub(1, std::memory_order_acq_rel);
+            if (deferred) {
+                std::lock_guard lock(mu_);
+                host_deferred_[stage->id()] = *deferred;
+            }
             stage->set_state(StageState::Ready);
             spdlog::error("scheduler: cannot start preparation {}: {}", stage->id(), e.what());
         }
@@ -656,7 +660,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     }
 }
 
-void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s) {
+void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s,
+                                     std::shared_ptr<HostAdmissionTicket> ticket) {
+    HostPreparationScope preparation_scope(std::move(ticket));
     auto& wq = WorkQueue::instance();
     int home = 0;
     std::uint64_t attempt_id = 0;
@@ -699,7 +705,7 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s) {
         clear_stage_load_context();
         {
             std::lock_guard lock(mu_);
-            host_deferred_[s->id()] = HostDeferred{e.pool, e.requested_bytes, s, e.missing_key};
+            host_deferred_[s->id()] = HostDeferred{e.pool, e.requested_bytes, s, e.missing_key, e.ticket};
         }
         if (s->set_state(StageState::Ready))
             spdlog::info("[prep] {} deferred for physical host capacity: {}", s->id(), e.what());

@@ -5,7 +5,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 Current status, September 17: NOT READY. Live production work invalidated the
 earlier fixture result. Transient stage claims allowed two H3 jobs and SDXL to
 overlap on the RTX 5090, every observed H3 video failed, and a massive SDXL job
-took about 40 seconds. The local daemon is stopped. Readiness requires the
+took about 40 seconds. The local test daemon is stopped after the September 17 acceptance batch. Readiness requires the
 restoration and real-protocol performance gates below.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
@@ -151,3 +151,12 @@ SDXL comparison follow-up, September 17:
 [ ] Meet the full-step massive SDXL performance target; current measured throughput
     is 6.04 seconds/image sustained, with individual latencies explicitly recorded in
     docs/performance/SDXL_20260917.md. This remains a release blocker.
+
+Latest acceptance checkpoint, September 17:
+[x] Prove warm production-shaped SDXL hires throughput: 12/12, four workers,
+    3.697 seconds/image; see docs/VRAM_REDESIGN.md for geometry and evidence.
+[ ] Fix cold hires VAE selection: four-job cohort remains 8.052 seconds/image.
+[ ] Fix fresh-prompt H3 load cost: two five-second jobs took 57.869/44.892s.
+[ ] Rebuild and validate shared host capacity, packed H3 text loading, owned
+    embedding snapshots, metadata-safe tagger loading and epoch cancellation.
+[ ] Prove coordinated bot cancellation before production protocol deployment.

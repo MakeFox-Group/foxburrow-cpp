@@ -74,8 +74,16 @@ std::filesystem::path h3_video_vae_path();
 std::filesystem::path h3_audio_vae_path();
 std::filesystem::path h3_tokenizer_path();
 
+struct H3TextEmbeddingSnapshot {
+    torch::Tensor states;
+    torch::Tensor tags;
+};
+
 struct PreparedH3Inputs {
     std::shared_ptr<const PreparedH3Text> text;
+    // An attempt owns the exact cache contents priced by its resource plan.
+    // Removing the LRU entry cannot turn an admitted hit into an encoder load.
+    std::optional<H3TextEmbeddingSnapshot> cached_text;
     std::vector<torch::Tensor> keyframes;
     MinimaxH3Pack pack;
     torch::Tensor video_noise, audio_noise, condition_noise;
@@ -83,8 +91,6 @@ struct PreparedH3Inputs {
 };
 std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     const GenerateParams& req, const Pipeline::Bundle& bundle);
-std::optional<std::pair<std::size_t, std::size_t>> h3_text_embedding_cached_bytes(
-    const GenerateParams& req, const ModelSource& source);
 
 c10::ScalarType h3_prepared_tensor_dtype(std::string_view key, c10::ScalarType stored,
     ModelSubkind component, c10::ScalarType inference);

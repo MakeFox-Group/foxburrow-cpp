@@ -1,21 +1,9 @@
 #pragma once
 
-// ModelPool / ModelCache — named system-RAM master stores, declared in the INI.
-//
-// A pool holds MASTERS (ModelBase), keyed by ContentKey, with its own byte
-// budget and its own LRU. A ModelType masters in exactly one pool, so heavy
-// traffic in one family can never cold-evict another's weights -- measured on a
-// nine-card burrow, image and video weights share one LRU today, so an image
-// flood hands the cold re-read back to every video job.
-//
-// WHAT A POOL COUNTS. Materialised host bytes ONLY. There are two host layers
-// today and the budget is applied to both: dispatcher.cpp builds four
-// Cache<CachedSafetensors> for parsed files AND a Cache<Checkpoint> for
-// materialised bags, with its own comment noting "worst-case host RAM for
-// checkpoints is 2x it" -- which on a burrow configured with checkpoint_gib=350
-// is 700 GiB nominal on a 503 GiB box. The fix is not a second budget: the
-// raw-file layer is not a pool at all, it is transient input to produce(),
-// released when the master publishes. Then size_gib means one thing.
+// One host memory domain funds every pool's physical allocations and pending
+// preparations. INI pool sizes divide retention preference, not physical RAM;
+// their checked sum is the domain's hard capacity. Cache retention always
+// yields to accepted work, including the strongest (forever) preference.
 
 #include "foxburrow/config.hpp"
 #include "foxburrow/content_key.hpp"
@@ -23,6 +11,7 @@
 #include "foxburrow/host_storage_claim.hpp"
 
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <list>
 #include <memory>
@@ -38,19 +27,48 @@ namespace foxburrow {
 using PoolId = std::string;
 class ModelPool;
 
+// A deferred request owns its place in the admission queue. The domain keeps
+// only weak references, so cancellation and failed attempts cannot strand it.
+struct HostAdmissionTicket { bool fulfilled = false; };
+
+class HostPreparationScope {
+public:
+    explicit HostPreparationScope(std::shared_ptr<HostAdmissionTicket> ticket = {},
+        bool forecast = false, std::function<bool(const ContentKey&)> protect = {});
+    ~HostPreparationScope();
+    HostPreparationScope(const HostPreparationScope&) = delete;
+    HostPreparationScope& operator=(const HostPreparationScope&) = delete;
+private:
+    friend class ModelPool;
+    HostPreparationScope* previous_ = nullptr;
+    std::shared_ptr<HostAdmissionTicket> ticket_;
+    bool forecast_ = false;
+    std::function<bool(const ContentKey&)> protect_;
+};
+
+struct HostCapacitySnapshot {
+    std::size_t limit_bytes = 0;
+    std::size_t resident_bytes = 0;
+    std::size_t pending_bytes = 0;
+    std::size_t pool_resident_bytes = 0;
+    std::size_t pool_pending_bytes = 0;
+    std::size_t retention_target_bytes = 0;
+};
+
 // A preparation may become runnable when physical owners retire. This is a
 // scheduler result, not permission to allocate beyond the declared RAM budget.
 class HostCapacityUnavailable : public std::runtime_error {
 public:
     HostCapacityUnavailable(ModelPool& owner, const std::string& pool, std::size_t requested,
                             std::size_t retained, std::size_t limit,
-                            std::optional<ContentKey> missing = std::nullopt)
+                            std::optional<ContentKey> missing = std::nullopt,
+                            std::shared_ptr<HostAdmissionTicket> queued = {})
         : std::runtime_error("host capacity unresolved in pool '" + pool +
               "': requested=" + std::to_string(requested) +
               " retained=" + std::to_string(retained) +
               " limit=" + std::to_string(limit)),
           pool(&owner), requested_bytes(requested), retained_bytes(retained), limit_bytes(limit),
-          missing_key(std::move(missing)) {}
+          missing_key(std::move(missing)), ticket(std::move(queued)) {}
     ModelPool* const pool;
     const std::size_t requested_bytes;
     const std::size_t retained_bytes;
@@ -58,10 +76,12 @@ public:
     // A later publication can satisfy this request without its refused cold
     // allocation. Omitted for missing transforms of an already resident key.
     const std::optional<ContentKey> missing_key;
+    const std::shared_ptr<HostAdmissionTicket> ticket;
 };
 
 class ModelPool {
     struct HostLedger;
+    struct PoolAccount;
 public:
     using Producer = std::function<std::shared_ptr<ModelBase>()>;
     // (victim, incoming): `incoming` is the key whose admission forced this
@@ -71,6 +91,7 @@ public:
     using OnEvict  = std::function<void(const ContentKey&, const ContentKey*)>;
 
     ModelPool(PoolId id, std::size_t size_bytes, bool forever);
+    ~ModelPool();
     ModelPool(const ModelPool&) = delete;
     ModelPool& operator=(const ModelPool&) = delete;
 
@@ -93,15 +114,11 @@ public:
     using PlannedProducer = std::function<std::shared_ptr<ModelBase>(Preparation&)>;
     std::shared_ptr<ModelBase> get_or_prepare(const ContentKey&, const PlannedProducer&);
 
-    // Would admitting `bytes` exceed the budget with nothing evictable? This is
-    // what "a forever pool that fills is a hard error" actually calls -- a pool
-    // that never evicts has no safe behaviour on overflow, so it must fail the
-    // load loudly and by name rather than silently pin past its budget.
-    // Answered by can_admit(bytes, {}) — one implementation, see below.
+    // Physical-domain admission after reclaiming eligible idle storage.
     [[nodiscard]] bool would_overflow(std::size_t bytes) const;
 
     // HOST ADMISSION TERM (deep-audit HP-2, now wired): can `bytes` be admitted
-    // beside everything this pool cannot evict? Unevictable = entries a job
+    // beside every physical owner the domain cannot evict? Unevictable = entries a job
     // holds (use_count()>1), entries `protect` names, entries a running stage
     // is reading on a card (a pinned row or a held module — exactly the states
     // in which evict_to_fit_'s device release declines), and pending_ promises.
@@ -118,7 +135,9 @@ public:
     // forecast read additionally protects the wanted masters, so a prefetch can
     // never evict something the bot values more than the thing it prefetches.
     using Protect = std::function<bool(const ContentKey&)>;
-    [[nodiscard]] bool can_admit(std::size_t bytes, const Protect& protect = {}) const;
+    [[nodiscard]] bool can_admit(std::size_t bytes, const Protect& protect = {},
+        const std::shared_ptr<HostAdmissionTicket>& ticket = {}) const;
+    [[nodiscard]] HostCapacitySnapshot capacity_snapshot() const;
 
     // Non-blocking "is a produce for this key in flight right now" probe. get()
     // cannot tell absent from being-produced, and a claim-time probe must never
@@ -177,10 +196,12 @@ public:
         const void* accounting_owner() const noexcept override { return ledger_.get(); }
     private:
         friend class ModelPool;
-        HostReservation(std::shared_ptr<HostLedger> ledger, std::size_t b)
-            : ledger_(std::move(ledger)), bytes_(b) {}
+        HostReservation(std::shared_ptr<HostLedger> ledger,
+                        std::shared_ptr<PoolAccount> account, std::size_t b)
+            : ledger_(std::move(ledger)), account_(std::move(account)), bytes_(b) {}
         void retire_locked_() noexcept;
         std::shared_ptr<HostLedger> ledger_;
+        std::shared_ptr<PoolAccount> account_;
         std::size_t bytes_ = 0;
         const void* identity_ = nullptr;
     };
@@ -217,19 +238,8 @@ public:
     // Remove only an idle master whose device copies grant retirement.
     // A live holder or declined device release leaves the entry available.
     void erase(const ContentKey&);
-    // Trim to budget NOW, optionally protecting one key.
-    //
-    // RESTORED (it was deleted as "nothing could ever need it"). That was true
-    // only while every master's host_bytes() was known at INSERT. It is not true
-    // for ComponentModel: its master is built inside materialise(), which runs
-    // AFTER get_or_produce has already inserted and charged the entry -- so
-    // evict_to_fit_ sees 0 bytes and does nothing. The pool then discovers the
-    // real size on the NEXT cold produce into that pool, and in steady state
-    // (fixed model set, no new produces) it never discovers it at all and sits
-    // over budget for the life of the process.
-    //
-    // `keep` protects the entry the caller just built, so trimming cannot evict
-    // the very thing that triggered it.
+    // Reconcile discovered physical storage against the domain capacity while
+    // retaining the caller's selected master. Pool targets never strand RAM.
     void trim_to_budget(const ContentKey* keep = nullptr);
     void set_on_evict(OnEvict cb);
 
@@ -264,6 +274,7 @@ public:
     std::size_t reap_dead();
 
     [[nodiscard]] std::size_t resident_bytes() const;
+    // Forecast cache-map budget; physical capacity is capacity_snapshot().
     [[nodiscard]] std::size_t max_bytes() const noexcept { return max_bytes_; }
     [[nodiscard]] std::size_t entry_count() const;
 
@@ -296,6 +307,12 @@ public:
     void set_priority_lookup(std::function<double(ModelType)> f);
 
 private:
+    friend class ModelCache;
+    ModelPool(PoolId id, std::size_t size_bytes, bool forever,
+              std::shared_ptr<HostLedger> domain);
+    [[nodiscard]] std::size_t pool_resident_bytes_locked_() const;
+    [[nodiscard]] bool ticket_eligible_locked_(const std::shared_ptr<HostAdmissionTicket>&) const;
+    [[nodiscard]] std::shared_ptr<HostAdmissionTicket> deferred_ticket_locked_();
     // Keep reservation credit charged while eviction temporarily releases mu_.
     // A prepared model's additional allocations are recomputed after each unlock.
     void evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>&,
@@ -325,14 +342,26 @@ private:
     std::size_t max_bytes_ = 0;
     bool        forever_   = false;
 
-    struct HostLedger {
-        std::mutex mu;
+    struct PoolAccount {
+        PoolId id;
         std::size_t pending = 0;
-        std::unordered_map<const void*, std::size_t> allocations;
     };
-    // Allocation leases can outlive the cache itself during shutdown or failed
-    // release quarantine. Their mutex and ledger must survive with them.
+    struct HostAllocation {
+        std::size_t bytes = 0;
+        std::shared_ptr<PoolAccount> account;
+    };
+    struct HostLedger {
+        explicit HostLedger(std::size_t limit) : limit_bytes(limit) {}
+        std::mutex mu;
+        const std::size_t limit_bytes;
+        std::size_t pending = 0;
+        std::unordered_map<const void*, HostAllocation> allocations;
+        std::vector<ModelPool*> pools; // protected by mu; no owning cycle
+        std::deque<std::weak_ptr<HostAdmissionTicket>> waiters;
+    };
+    // Leases retain the domain and attribution after cache/pool destruction.
     std::shared_ptr<HostLedger> ledger_;
+    std::shared_ptr<PoolAccount> account_;
     std::mutex& mu_;
     struct Entry {
         std::shared_ptr<ModelBase> model;
@@ -360,7 +389,7 @@ private:
     std::size_t& pending_;
     // Physical owners remain charged even when no checkpoint entry survives.
     // Allocation leases own these rows; map entries only reference their bytes.
-    std::unordered_map<const void*, std::size_t>& allocations_;
+    std::unordered_map<const void*, HostAllocation>& allocations_;
     OnEvict     on_evict_;
     OnInsert    on_insert_;
     std::function<double(ModelType)> priority_of_;
@@ -385,9 +414,8 @@ public:
     // Builds the pools from config. Validation already happened at parse time
     // (unknown type, type in two pools, a producible type nobody claims -- all
     // fatal there, naming the section), so this only wires what was accepted.
-    // Passing a config with no pools leaves the cache empty and every
-    // pool_for() lookup throws, which is what keeps the legacy caches in force
-    // until their engines actually move.
+    // The checked sum of nonzero targets is the hard domain capacity. Empty
+    // or overflowing configurations are refused, never treated as unlimited.
     static void init(const CachesConfig&);
     [[nodiscard]] static bool initialised() noexcept;
 
@@ -423,6 +451,7 @@ public:
 
 private:
     ModelCache() = default;
+    std::shared_ptr<ModelPool::HostLedger> ledger_;
     std::vector<std::unique_ptr<ModelPool>> pools_;
     std::unordered_map<std::string, ModelPool*> by_type_;   // ModelType::name()
     std::unordered_map<std::string, TypePolicy> policy_;

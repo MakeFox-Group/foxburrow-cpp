@@ -700,6 +700,11 @@ void HostWarmer::run_warm_(ModelEntry entry, std::string reason, SchedulerDriver
     const auto t0 = std::chrono::steady_clock::now();
     bool ok = false;
     try {
+        const int rank = reason == "map" ? wanted_rank(disp_.warm_sdxl_checkpoint_key(entry)) : 0;
+        HostPreparationScope preparation({}, reason == "map", [this, rank](const ContentKey& key) {
+            const int current = wanted_rank(key);
+            return rank <= 0 || (current > 0 && current <= rank);
+        });
         // No stage load context on this thread, so the producer's
         // ComponentLoadScope is inert: no queue_stages row is billed to any
         // job. The read still feeds the ETA ring (note_cold_checkpoint_read).
@@ -900,8 +905,16 @@ nlohmann::json HostWarmer::snapshot_json() const {
             ModelType{ModelFamily::SDXL, ModelRole::Checkpoint});
         nlohmann::json p;
         p["id"]             = pool.id();
-        p["max_bytes"]      = pool.max_bytes();
-        p["resident_bytes"] = pool.resident_bytes();
+        const auto capacity = pool.capacity_snapshot();
+        // The bot uses max_bytes / median_entry_bytes to size its forecast
+        // cache map. Preserve that retention target, not the entire domain.
+        p["max_bytes"] = capacity.retention_target_bytes;
+        p["retention_target_bytes"] = capacity.retention_target_bytes;
+        p["resident_bytes"] = capacity.pool_resident_bytes;
+        p["pending_bytes"] = capacity.pool_pending_bytes;
+        p["domain_limit_bytes"] = capacity.limit_bytes;
+        p["domain_resident_bytes"] = capacity.resident_bytes;
+        p["domain_pending_bytes"] = capacity.pending_bytes;
         nlohmann::json entries = nlohmann::json::array();
         std::vector<std::size_t> sizes;
         for (const auto& ei : pool.entries()) {

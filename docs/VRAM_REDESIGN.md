@@ -1603,3 +1603,43 @@ September 17 follow-up implementation batch (acceptance pending):
   cached results must not stand in for these cases.
 Build and real-daemon validation of this batch are in progress. No release gate
 has been marked complete from source inspection alone. Original INI untouched.
+
+### September 17 consolidated acceptance and follow-up
+
+The daemon completed the sequential video matrix, then shut down cleanly by
+SIGTERM at 21:17:35 UTC; automatic systemd restarting remains disabled. Original
+INI is unchanged. Local acceptance used a separate loopback-address copy.
+
+Real-protocol evidence under /tmp/foxburrow-acceptance-20260917/runs:
+- 44792ca36625406595f4aba5118b0d78: 12/12 warm SDXL hires requests completed
+  in 44.368 seconds, 3.697 seconds/image. Four workers, 768x1024 base at 20
+  steps, 1536x2048 final output, RealESRGAN x2, 15 hires steps at strength0.33.
+  Individual delivery latency was 10.418–15.580 seconds. Placement, overlapping
+  denoising, status, reservations and output assertions passed; zero tripwires.
+- 6323610cd62e429584ade7f981a1d758: corresponding cold four-job cohort was
+  correct but took 32.206 seconds (8.052/image). Two final VAE stages selected
+  small tiles and took approximately 11 seconds each. This remains a blocker.
+- 4efe349d9a684803a992d87bc31092f6: all 12 H3/LTX outputs completed correctly
+  with zero tripwires. Two fresh-prompt five-second H3 requests took 57.869
+  and 44.892 seconds, failing the 30-second gate. Cached-prompt success does
+  not satisfy fresh-prompt acceptance. Full timings remain in run artifacts.
+- 3748c94f289b4bd9a8812255eaaf3e71: utility batch failed JTP-3 CPU binding
+  from metadata tensors; remaining utility coverage is not established.
+- Native fused-GEGLU parity checks passed on both GPUs. This proves only the
+  operator parity, not whole-system readiness.
+
+Next coherent source batch, not yet built or workload-proven: one shared host
+capacity domain across retention pools; funded preparation fairness; H3 text
+weights in one declared allocation with load scratch traced separately; owned
+text-cache snapshots; conservative VAE cost fitting when observations cannot
+separate arithmetic from repeated operators; metadata-safe tagger binding;
+attempt-scoped cancellation coordinated with the local bot. Strict WebSocket
+cancellation requires an epoch or explicit operator current-attempt scope.
+Remote bot deployment remains unauthorized and unchanged; coordinated bot
+support is a prerequisite before that protocol change can serve production.
+
+Sucrose uses an NVFP4 AWQ H3 text encoder, while the preserved local INI selects
+INT8 ConvRot. These are different representations and must be recorded as such.
+No configuration or precision change is implied by a matched comparison.
+Universal streaming, pressure progression, lifecycle/recovery, bot integration
+and broad performance acceptance remain open; no release claim is made.

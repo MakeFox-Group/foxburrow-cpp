@@ -247,6 +247,10 @@ private:
 };
 TORCH_MODULE(MinimaxH3TextEncoder);
 
+struct ModuleLayout;
+// Final packed storage, including AWQ scales held outside registered buffers.
+ModuleLayout h3_text_resident_layout(const torch::nn::Module& model);
+
 // Interleaved MRoPE tables from [3, T] positions -> {cos, sin}, each [T, 128].
 //
 // "Interleaved" is load-bearing: the T axis owns every 3rd frequency slot, H

@@ -42,6 +42,7 @@ struct Storage {
         for (const auto& item : model.named_buffers(true)) add(prefix + item.key(), item.value());
         for (const auto& item : model.named_modules()) {
             if (const auto linear = std::dynamic_pointer_cast<nn::LinearImpl>(item.value())) {
+                add(prefix + item.key() + ".pre_quant_scale", linear->pre_quant_scale);
                 std::size_t index = 0;
                 for (const auto& factor : linear->loras) {
                     const auto key = prefix + item.key() + ".lora." + std::to_string(index++);
@@ -185,10 +186,10 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     for (const auto& [weights, scale] : prepared->loras)
         key << ":lora:" << weights->content_payload().digest.hex() << '@' << scale;
     if (stage.op_tag() == "h3_text_encode") {
-        const auto cached = h3_text_embedding_cached_bytes(
-            req, prepared->bundle.text_encoder);
+        const auto& cached = cpu.cached_text;
         key << ":embedding-cache=" << cached.has_value();
-        if (cached) key << ':' << cached->first << ':' << cached->second;
+        if (cached) key << ':' << cached->states.nbytes() << ':'
+                        << (cached->tags.defined() ? cached->tags.nbytes() : 0);
     }
     for (const auto& input : inputs) {
         key << ":input:" << static_cast<int>(input.scalar_type()) << ':';
@@ -203,12 +204,14 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
         if (stage.op_tag() == "h3_text_encode") {
             const auto& source = prepared->bundle.text_encoder;
-            if (const auto cached = h3_text_embedding_cached_bytes(req, source)) {
+            if (const auto& cached = cpu.cached_text) {
+                const auto state_bytes = cached->states.nbytes();
+                const auto tag_bytes = cached->tags.defined() ? cached->tags.nbytes() : 0;
                 plan.representation = "h3-text-embedding-cache";
                 plan.output_bytes = checked_resource_add(
-                    aligned_device_tensor_bytes(cached->first),
-                    aligned_device_tensor_bytes(cached->second));
-                plan.initial_h2d_bytes = checked_resource_add(cached->first, cached->second);
+                    aligned_device_tensor_bytes(state_bytes),
+                    aligned_device_tensor_bytes(tag_bytes));
+                plan.initial_h2d_bytes = checked_resource_add(state_bytes, tag_bytes);
                 plan.complete = true;
                 return std::vector<StageResourcePlan>{std::move(plan)};
             }
@@ -216,12 +219,18 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             const WeightSource weights(host);
             MinimaxH3TextEncoder model{nullptr};
             { ShapeModuleConstructionScope shape; model = MinimaxH3TextEncoder(MinimaxH3TextEncoderImpl::config_from_file(weights)); }
+            // Trace load scratch and the forward in the same execution pool.
+            // Final weight allocations are excluded by the loader and declared
+            // separately below; freed conversion buffers may be reused by the
+            // forward exactly as they are during physical execution.
+            MetaAllocationTraceScope trace(512, true);
             model->load(weights, source.path(), meta, dtype, false, 0);
-            Storage resident; resident.module(*model);
-            plan.resident_weights_bytes = resident.bytes();
+            const auto resident_layout = h3_text_resident_layout(*model);
+            plan.resident_weights_bytes = resident_layout.bytes;
+            plan.resident_load_layouts.push_back({"h3-text", resident_layout.hash,
+                                                  resident_layout.bytes});
             std::vector<Storage> blocks;
             for (const auto& layer : *model->llm->layers) { Storage block; block.module(*layer); blocks.push_back(std::move(block)); }
-            MetaAllocationTraceScope trace(512, true);
             const auto output = model->encode(*cpu.text);
             finish_trace(plan, trace, {output.states, output.tags});
             const bool short_video = geometry.output_frames <= geometry.fps * 5 + 1;

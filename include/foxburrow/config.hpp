@@ -119,17 +119,14 @@ struct TokenizersConfig {
     std::filesystem::path t5;      // dir with tokenizer.json (Anima's T5 unigram)
 };
 
-// One [cache-N] section: a named system-RAM master store with its own budget
-// and LRU. A ModelType masters in exactly one pool and can never be evicted by
-// traffic from another, which is what lets a video burrow keep its weights hot
-// through a flood of image jobs.
+// Named host retention targets. Their checked sum is the physical domain
+// capacity; accepted work may borrow and reclaim across targets. Forecasts
+// stay within their target and preserve more valuable retained masters.
 struct PoolConfig {
-    std::string            id;              // section suffix: "1", "2", ...
+    std::string            id;
     std::size_t            size_bytes = 0;
-    // A `forever` pool never evicts. For a small always-wanted set (upscalers,
-    // bgremove) that is the whole point: paid for once at startup, never re-read.
-    // It also means overflow has no safe behaviour, so it is a hard error that
-    // names the pool rather than a silent eviction or an over-budget pin.
+    // Strongest retention preference, evicted last when accepted work needs
+    // space. It cannot strand usable RAM or veto physical admission.
     bool                   forever = false;
     std::vector<ModelType> types;
     // Catch-all for every type no pool named explicitly.

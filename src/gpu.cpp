@@ -1168,6 +1168,19 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             if (inserted_reservation)
                 spdlog::info("[job-reservation] action=acquire job={} attempt={} family={} cuda={}",
                              stage.job_id(), stage.attempt_id(), family, cuda_index_);
+            const auto& committed = selection->plan;
+            spdlog::info("[stage-plan] job={} stage={} op={} cuda={} representation={} "
+                         "tile={}x{}x{} batch={} attention_tile={} streamed={} "
+                         "workspace_mib={:.1f} operators={} compute_ms={:.3f} "
+                         "transfer_ms={:.3f} eviction_ms={:.3f} total_ms={:.3f}",
+                         stage.job_id(), stage.id(), stage.op_tag(), cuda_index_,
+                         committed.representation, committed.tile_width,
+                         committed.tile_height, committed.tile_frames, committed.tile_batch,
+                         committed.attention_query_tile, committed.streamed,
+                         committed.workspace_bytes() / (1024.0 * 1024.0),
+                         committed.operator_invocations, committed.compute_ms,
+                         selection->transfer_cost_ms, selection->eviction_cost_ms,
+                         selection->total_cost_ms);
             return true;
         }
     } catch (...) {

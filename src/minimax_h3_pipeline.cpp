@@ -265,19 +265,6 @@ torch::Tensor h3_randn(at::IntArrayRef shape, std::int64_t seed, torch::Device d
 
 }  // namespace
 
-std::optional<std::pair<std::size_t, std::size_t>> h3_text_embedding_cached_bytes(
-    const GenerateParams& req, const ModelSource& source) {
-    if (runtime_tuning().h3_text_cache_entries <= 0) return std::nullopt;
-    const auto key = h3_text_embedding_key(req, source);
-    std::lock_guard lock(g_h3_text_embeddings_mutex);
-    for (const auto& entry : g_h3_text_embeddings) {
-        if (entry.key != key) continue;
-        return std::pair{entry.states.defined() ? entry.states.nbytes() : 0,
-                         entry.tags.defined() ? entry.tags.nbytes() : 0};
-    }
-    return std::nullopt;
-}
-
 // ---------------------------------------------------------------------------
 void set_h3_dir(const std::filesystem::path& p) { if (!p.empty()) g_h3_dir = p; }
 std::filesystem::path h3_dir() { return g_h3_dir; }
@@ -863,6 +850,9 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
 std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     const GenerateParams& req, const Pipeline::Bundle& bundle) {
     auto result = std::make_shared<PreparedH3Inputs>();
+    const auto source = bundle.text_encoder ? bundle.text_encoder : ModelSource(h3_text_path());
+    if (const auto hit = h3_text_embedding_lookup(h3_text_embedding_key(req, source)))
+        result->cached_text = H3TextEmbeddingSnapshot{hit->states, hit->tags};
     std::vector<torch::Tensor> images;
     const auto geo = MinimaxH3Pipeline::geometry_for(req);
     auto add_image = [&](const std::vector<std::uint8_t>& bytes, bool crop) {
@@ -913,7 +903,7 @@ MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
     const ModelSource source = bundle_.text_encoder ? bundle_.text_encoder
                                                     : ModelSource(h3_text_path());
     const auto cache_key = h3_text_embedding_key(req, source);
-    if (const auto hit = h3_text_embedding_lookup(cache_key)) {
+    if (const auto& hit = req.prepared_host->h3_inputs->cached_text) {
         spdlog::info("[h3-text] embedding cache HIT — skipped encoder load + encode");
         return {transfer_prepared_tensor(hit->states, device_),
                 transfer_prepared_tensor(hit->tags, device_)};

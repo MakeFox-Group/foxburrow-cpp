@@ -51,6 +51,7 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -176,6 +177,35 @@ std::optional<foxburrow::Epoch> highest_claim_epoch_locked(const std::string& jo
         retired != g_retired_claim_fence.end())
         return retired->second.epoch;
     return std::nullopt;
+}
+
+bool cancel_job_attempt(const std::string& id, const std::optional<foxburrow::Epoch>& epoch,
+                        std::string& reason) {
+    std::lock_guard delivery_lock(job_delivery_mutex(id));
+    if (epoch) {
+        std::lock_guard fence_lock(g_claim_fence_mu);
+        const auto accepted = g_claim_fence.find(id);
+        if (accepted == g_claim_fence.end() || accepted->second != *epoch) {
+            reason = "attempt_epoch does not match the active claim";
+            return false;
+        }
+    }
+    const auto job = foxburrow::WorkQueue::instance().get_job(id);
+    if (!job) { reason = "no such job"; return false; }
+    if (!foxburrow::WorkQueue::instance().cancel(*job)) {
+        reason = "job completed or attempt replaced";
+        return false;
+    }
+    return true;
+}
+
+std::optional<foxburrow::Epoch> cancellation_epoch(const nlohmann::json& value) {
+    if (!value.is_object()) return std::nullopt;
+    const auto gen = value.find("gen"), seq = value.find("seq");
+    if (gen == value.end() || seq == value.end() || !gen->is_number_integer()
+        || !seq->is_number_integer() || *gen < foxburrow::GENESIS_EPOCH.gen || *seq < 0
+        || *gen > UINT32_MAX || *seq > UINT32_MAX) return std::nullopt;
+    return foxburrow::Epoch{gen->get<std::uint32_t>(), seq->get<std::uint32_t>()};
 }
 
 // ── Terminal outbox: AT-LEAST-ONCE terminal delivery ─────────────────────────
@@ -507,7 +537,8 @@ std::map<int, foxburrow::Dispatcher::Opening> admission_openings(
 //     {"type":"hello", "client":"<arbitrary>"}
 //     {"type":"subscribe",   "topic":"<topic>"}        // accepts string OR array
 //     {"type":"unsubscribe", "topic":"<topic>"}
-//     {"type":"cancel", "job_id":"<id>"}
+//     {"type":"cancel", "job_id":"<id>", "attempt_epoch":{"gen":1,"seq":1}}
+//     {"type":"cancel", "job_id":"<id>", "scope":"current"}  (operator action)
 //     {"type":"ping"}
 //
 //   Server → Client events:
@@ -4044,29 +4075,21 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         if (rejected) a["rejected"] = rejected;
         session->push_json(a);
     } else if (type == "cancel") {
-        const std::string jid = j.value("job_id", "");
+        const std::string jid = jstr(j, "job_id");
         bool ok = false;
         std::string reason;
+        const auto epoch_it = j.find("attempt_epoch");
+        const auto epoch = epoch_it == j.end() ? std::nullopt : cancellation_epoch(*epoch_it);
+        const auto scope = jstr(j, "scope");
         if (jid.empty()) {
             reason = "missing job_id";
-        } else if (auto jp =
-            foxburrow::WorkQueue::instance().get_job(jid))
-        {
-            const auto s = jp->state();
-            // Cancel anything not already terminal — WorkQueue::cancel supports a
-            // Running job (it cascade-cancels its live stages). Refusing Running left
-            // a user unable to stop an in-flight job.
-            if (s != foxburrow::JobState::Done
-                && s != foxburrow::JobState::Failed
-                && s != foxburrow::JobState::Cancelled)
-            {
-                ok = foxburrow::WorkQueue::instance().cancel(*jp);
-                if (!ok) reason = "job completed or attempt replaced";
-            } else {
-                reason = "already terminal";
-            }
+        } else if (jbad_str(j, "scope") || (scope == "current" && epoch_it != j.end())
+                   || (!scope.empty() && scope != "current")) {
+            reason = "cancel scope must be current without attempt_epoch, or omitted with attempt_epoch";
+        } else if (scope != "current" && !epoch) {
+            reason = "cancel requires a valid attempt_epoch; operators may explicitly use scope=current";
         } else {
-            reason = "no such job";
+            ok = cancel_job_attempt(jid, epoch, reason);
         }
         // LOG THE RECEIPT. This handler used to ack silently, so a cancel that
         // arrived and a cancel that never did looked identical in the log --
@@ -4085,6 +4108,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         a["of"]     = "cancel";
         a["job_id"] = jid;
         a["ok"]     = ok;
+        if (epoch) a["attempt_epoch"] = {{"gen", epoch->gen}, {"seq", epoch->seq}};
         if (!ok) a["reason"] = reason;
         session->push_json(a);
     } else if (type == "ack_terminals") {
@@ -4818,7 +4842,7 @@ void handle_one_request(
                         // bot may gate on buys nothing.
                         {
                             nlohmann::json feats = nlohmann::json::array(
-                                {"cache_map", "host_full", "host_cache", "readiness", "result_rest_v1"});
+                                {"cache_map", "host_full", "host_cache", "readiness", "result_rest_v1", "epoch_cancel_v1"});
                             // hint / cold_model only where a hint read can
                             // actually START: a warm never takes the loader
                             // gate's last permit (accepted work never waits
@@ -5711,13 +5735,37 @@ void handle_one_request(
                         continue;
                     }
 
-                    // DELETE /jobs/<id> → cancel any non-terminal job (Running too:
-                    // WorkQueue::cancel cascade-cancels its live stages).
-                    if (!foxburrow::WorkQueue::instance().cancel(*jp))
+                    // Bare DELETE is the operator's current-job action. Bot
+                    // fallback requests carry both epoch fields, including
+                    // across reconnects, and can affect only that attempt.
+                    const auto cancel_query = parse_query(target);
+                    std::optional<foxburrow::Epoch> cancel_epoch;
+                    if (cancel_query.count("epoch_gen") || cancel_query.count("epoch_seq")) {
+                        const auto parse_epoch_part = [&](const char* name, std::uint32_t& part) {
+                            const auto found = cancel_query.find(name);
+                            if (found == cancel_query.end() || found->second.empty()) return false;
+                            const auto& text = found->second;
+                            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), part);
+                            return error == std::errc{} && end == text.data() + text.size();
+                        };
+                        foxburrow::Epoch parsed;
+                        if (!parse_epoch_part("epoch_gen", parsed.gen)
+                            || !parse_epoch_part("epoch_seq", parsed.seq)
+                            || parsed < foxburrow::GENESIS_EPOCH) {
+                            auto r = make_error_response(req.version(), req.keep_alive(),
+                                http::status::bad_request, "cancel requires valid epoch_gen and epoch_seq", "bad_epoch");
+                            write_http(socket, r, ec);
+                            if (ec || !req.keep_alive()) break;
+                            continue;
+                        }
+                        cancel_epoch = parsed;
+                    }
+                    std::string cancel_reason;
+                    if (!cancel_job_attempt(id, cancel_epoch, cancel_reason))
                     {
                         auto r = make_error_response(req.version(), req.keep_alive(),
                             http::status::conflict,
-                            "cannot cancel (already terminal or attempt replaced)",
+                            cancel_reason,
                             "cancel_too_late");
                         write_http(socket, r, ec);
                         if (ec || !req.keep_alive()) break;
@@ -6213,18 +6261,22 @@ void handle_one_request(
                 // which is itself the answer to "which layer are the bytes in".
                 nlohmann::json caches = nlohmann::json::array();
 
-                // The [cache-N] pools -- now the ONLY host store. Pool isolation -- heavy
-                // traffic in one family leaving another's masters warm -- is
-                // not provable without this, and the plan gates the deploy on
-                // proving it.
+                // Pool retention and physical host capacity are separate facts;
+                // all pools expose the same authoritative domain snapshot fields.
                 nlohmann::json pools = nlohmann::json::array();
                 if (foxburrow::ModelCache::initialised()) {
                     for (auto* p : foxburrow::ModelCache::system().pools()) {
                         nlohmann::json j;
                         j["id"]             = p->id();
                         j["forever"]        = p->forever();
-                        j["resident_bytes"] = p->resident_bytes();
-                        j["max_bytes"]      = p->max_bytes();
+                        const auto capacity = p->capacity_snapshot();
+                        j["resident_bytes"] = capacity.pool_resident_bytes;
+                        j["pending_bytes"] = capacity.pool_pending_bytes;
+                        j["max_bytes"] = capacity.retention_target_bytes;
+                        j["retention_target_bytes"] = capacity.retention_target_bytes;
+                        j["domain_limit_bytes"] = capacity.limit_bytes;
+                        j["domain_resident_bytes"] = capacity.resident_bytes;
+                        j["domain_pending_bytes"] = capacity.pending_bytes;
                         j["entry_count"]    = p->entry_count();
                         nlohmann::json ents = nlohmann::json::array();
                         for (const auto& e : p->entries()) {

@@ -98,11 +98,20 @@ void start_host_monitor() {
                     std::ostringstream cj;
                     cj << '{';
                     bool first = true;
+                    bool first_domain = true;
                     for (ModelPool* p : ModelCache::system().pools()) {
                         if (p == nullptr) continue;
                         if (!first) cj << ',';
                         first = false;
-                        cj << "\"pool:" << p->id() << "\":" << p->resident_bytes();
+                        const auto capacity = p->capacity_snapshot();
+                        cj << "\"pool:" << p->id() << "\":" << capacity.pool_resident_bytes
+                           << ",\"pending:" << p->id() << "\":" << capacity.pool_pending_bytes;
+                        if (first_domain) {
+                            cj << ",\"domain_limit\":" << capacity.limit_bytes
+                               << ",\"domain_resident\":" << capacity.resident_bytes
+                               << ",\"domain_pending\":" << capacity.pending_bytes;
+                            first_domain = false;
+                        }
                     }
                     cj << '}';
                     consumers = cj.str();

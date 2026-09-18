@@ -2,6 +2,7 @@
 
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/pinned_staging.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
@@ -99,7 +100,7 @@ LoadStats bind_prepared_state_dict(torch::nn::Module& module, SafetensorsFile& w
     prepare(module.named_buffers(), stats.buffers_loaded);
     for (const auto& key : weights.keys())
         if (!consumed.contains(key)) stats.unused.push_back(key);
-    for (auto& [target, source] : bindings) target.set_data(source);
+    for (auto& [target, source] : bindings) bind_inference_tensor(target, source);
     return stats;
 }
 

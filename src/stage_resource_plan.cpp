@@ -130,6 +130,15 @@ double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan) {
                 if (arithmetic < 0.0) { arithmetic = 0.0; dispatch = fit.calls_time / fit.calls2; }
                 if (dispatch < 0.0) { dispatch = 0.0; arithmetic = fit.work_time / fit.work2; }
                 estimate = arithmetic * work + dispatch * calls;
+            } else if (fit.work2 > 0.0 && fit.calls2 > 0.0) {
+                // One observed work/call ratio cannot distinguish arithmetic
+                // from per-operator service cost. Treating it as all arithmetic
+                // makes tiny tiles look cheap despite their repeated launches.
+                // These are the two nonnegative endpoint fits; their maximum
+                // bounds the unidentifiable model using only measured costs.
+                // Independent geometries enable the two-term fit above.
+                estimate = std::max(fit.work_time / fit.work2 * work,
+                                    fit.calls_time / fit.calls2 * calls);
             } else if (fit.work2 > 0.0) estimate = fit.work_time / fit.work2 * work;
             else if (fit.calls2 > 0.0) estimate = fit.calls_time / fit.calls2 * calls;
         }

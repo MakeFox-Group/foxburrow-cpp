@@ -32,6 +32,7 @@
 
 namespace foxburrow {
 class ModelPool;
+struct HostAdmissionTicket;
 
 class WorkQueue;
 
@@ -112,7 +113,8 @@ private:
     void loop();
     void reconcile_video_demand(WorkQueue& wq);
     void run_stage_pool_tick(WorkQueue& wq);   // all ready GPU stages use this dispatch path
-    void run_prep_on_cpu(const std::shared_ptr<Stage>& s);  // off-GPU CPU bake (no set_busy/bump_pending)
+    void run_prep_on_cpu(const std::shared_ptr<Stage>& s,
+                         std::shared_ptr<HostAdmissionTicket> ticket = {});  // off-GPU CPU bake (no set_busy/bump_pending)
     void wake();
 
     EventBus&                events_;
@@ -145,6 +147,7 @@ private:
         std::size_t bytes = 0;
         std::weak_ptr<Stage> stage;
         std::optional<ContentKey> missing_key;
+        std::shared_ptr<HostAdmissionTicket> ticket;
     };
     std::unordered_map<StageId, HostDeferred> host_deferred_;
     // Pre-first-stage card ownership for queued video attempts. The durable

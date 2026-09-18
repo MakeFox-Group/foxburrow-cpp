@@ -53,6 +53,25 @@ ONE-TIME INTEGRATION FAILURES
     cold 474 ms resource-template build, so the 10 ms deadline expired against
     stale membership. No rerun occurred. Cohort collection now refreshes the
     atomic ReadyPool snapshot after placement returns.
+[x] Third SDXL cohort attempt 71ddfe03aaa647ef8327075f6c2f4c3f repeated
+    the same width-one dispatch pattern. The run was stopped immediately under
+    the repeated-failure rule. Two jobs completed, four were cancelled during
+    the controlled stop, six were not submitted, and no cohort telemetry was
+    emitted. Refreshing membership after placement did not repair the design:
+    the first ready stage still pays placement/template cost before coalescing,
+    so its batching deadline has already expired when later DAGs become ready.
+    Replace post-placement collection rather than adjusting the window again.
+
+ACTIVE ARCHITECTURAL CORRECTION
+
+[ ] Form an SDXL cohort from one atomic ReadyPool snapshot before any member is
+    placed. Compute the lanes jointly allowed by every member, preserve exact
+    pins and physical OOM exclusions, wait once against the anchor's enqueue
+    deadline, and place the aggregate resource plan as the scheduling unit.
+[ ] Remove the superseded post-placement collector completely. Preserve exact
+    4 -> 3 -> 2 -> 1 claim fallback and all-or-nothing ReadyPool claims.
+[ ] Build the complete correction before another daemon workload. Do not make
+    another batching-window change or rerun the same implementation shape.
 
 ACTIVE SEQUENCE — DO NOT REORDER OR LOOP
 

@@ -652,7 +652,6 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // placement passes. Exclude the whole card for this pass;
                 // Scheduler::place still falls back on a later tick when it is
                 // the only eligible device.
-                if (!cohort_claims.empty()) break;
                 for (const int sibling : card.lane_indices()) excluded.insert(sibling);
                 continue;
             }

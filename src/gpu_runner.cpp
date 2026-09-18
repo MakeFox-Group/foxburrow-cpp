@@ -1538,6 +1538,8 @@ void GpuRunner::loop() {
                         // guards and stream have retired. Otherwise another lane
                         // can enter this same Stage while its old attempt unwinds.
                         (*sp)->note_oom_device(lane_.card().cuda_index());
+                        for (const auto& member : (*sp)->composite_members())
+                            member->note_oom_device(lane_.card().cuda_index());
                         requeued = (*sp)->requeue_count() < Stage::kMaxRequeues;
                         if (requeued) {
                             claim_completion.retry_error = fail_msg;

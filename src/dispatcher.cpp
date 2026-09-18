@@ -8,6 +8,7 @@
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/sdxl_host_blocks.hpp"
+#include "foxburrow/video_encoder.hpp"
 #include "foxburrow/scheduler_driver.hpp"   // §S.6 ReadyPool size -> drain-before-pull backpressure
 
 #include "foxburrow/clip_g.hpp"
@@ -2256,6 +2257,29 @@ void Dispatcher::reload_gpu_policy(const foxburrow::Config& config) {
         if (!by_uuid.contains(worker->gpu.uuid))
             throw std::runtime_error("GPU policy reload cannot disable or remove live card "
                                      + worker->gpu.uuid);
+    }
+
+    // Native sessions are retained and measured at boot. A policy edit may
+    // reduce concurrency or restore it within that capacity; increasing it or
+    // enabling a previously non-video card requires a new boot measurement.
+    if (nvenc_available()) {
+        std::set<int> checked_cards;
+        for (const auto& worker : workers_) {
+            std::shared_lock lock(worker->gpu_mu);
+            const int device = worker->device.index();
+            if (!checked_cards.insert(device).second) continue;
+            const auto& replacement = by_uuid.at(worker->gpu.uuid);
+            const auto& card = Gpus::instance().card(device);
+            int required = gpu_allows_op(replacement, "h3_encode_video")
+                || gpu_allows_op(replacement, "ltx_encode_video")
+                ? static_cast<int>(card.lane_indices().size()) : 0;
+            const auto caps = eff_max_parallel(replacement, config.defaults);
+            if (const auto cap = caps.find("video"); cap != caps.end() && cap->second >= 0)
+                required = std::min(required, cap->second);
+            if (static_cast<std::size_t>(required) > video_encoder_session_capacity(device))
+                throw std::runtime_error("GPU policy reload requires more initialized NVENC sessions on cuda:"
+                    + std::to_string(device) + "; restart to prepare and account for the new video concurrency");
+        }
     }
 
     // Keep claim admission closed from the accepted-job preflight through the

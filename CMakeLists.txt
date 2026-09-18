@@ -463,6 +463,7 @@ add_library(foxburrow_core STATIC
     src/brownian_tree.cpp
     src/siglip2.cpp
     src/image_io.cpp
+    src/host_tensor_allocation.cpp
     src/jtp3.cpp
     src/hydra35.cpp
     src/state_dict_loader.cpp

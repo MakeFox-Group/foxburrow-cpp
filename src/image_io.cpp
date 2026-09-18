@@ -1,13 +1,74 @@
 #include "foxburrow/image_io.hpp"
+#include "foxburrow/weights.hpp"
+#include <unordered_map>
+#include <exception>
+#include <limits>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+struct CodecAllocationScope {
+    foxburrow::ImageStorageAllocator allocate;
+    std::unordered_map<void*, std::shared_ptr<foxburrow::HostWeightSlab>> live;
+    std::exception_ptr failure;
+    std::size_t bytes = 0, limit = 0;
+};
+thread_local CodecAllocationScope* codec_allocations = nullptr;
+void* codec_malloc(std::size_t bytes) noexcept {
+    if (!codec_allocations) return std::malloc(bytes);
+    auto& scope = *codec_allocations;
+    try {
+        const auto aligned = foxburrow::HostWeightSlab::aligned_bytes(bytes);
+        if (aligned > scope.limit - scope.bytes)
+            throw std::logic_error("image decoder exceeded its native allocation plan");
+        auto slab = foxburrow::HostWeightSlab::make(aligned, scope.allocate(aligned));
+        if (!slab) throw std::bad_alloc();
+        void* pointer = slab->data();
+        scope.live.emplace(pointer, std::move(slab));
+        scope.bytes += aligned;
+        return pointer;
+    } catch (...) { if (!scope.failure) scope.failure = std::current_exception(); return nullptr; }
+}
+void codec_free(void* pointer) noexcept {
+    if (!pointer) return;
+    if (!codec_allocations) { std::free(pointer); return; }
+    auto& scope = *codec_allocations;
+    const auto found = scope.live.find(pointer);
+    if (found == scope.live.end()) std::terminate();
+    scope.bytes -= found->second->capacity();
+    scope.live.erase(found);
+}
+void* codec_realloc(void* pointer, std::size_t old_bytes, std::size_t bytes) noexcept {
+    if (!codec_allocations) return std::realloc(pointer, bytes);
+    void* result = codec_malloc(bytes);
+    if (result) { if (pointer) std::memcpy(result, pointer, std::min(old_bytes, bytes)); codec_free(pointer); }
+    return result;
+}
+}
+
+#define STBI_MALLOC(bytes) codec_malloc(bytes)
+#define STBI_FREE(pointer) codec_free(pointer)
+#define STBI_REALLOC_SIZED(pointer,old_bytes,bytes) codec_realloc(pointer,old_bytes,bytes)
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_FAILURE_USERMSG
 #include "stb_image.h"
 
+namespace {
+thread_local std::size_t* resize_allocation_query = nullptr;
+void* resize_malloc(std::size_t bytes) noexcept {
+    if (resize_allocation_query) { *resize_allocation_query = bytes; return nullptr; }
+    return codec_malloc(bytes);
+}
+}
+#define STBIR_MALLOC(bytes,user_data) resize_malloc(bytes)
+#define STBIR_FREE(pointer,user_data) codec_free(pointer)
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 
 #include <atomic>
+#include <array>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -65,11 +126,13 @@ torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
     // the memcpy can't leak the decoded H*W*C image on the exception path.
     std::unique_ptr<unsigned char, void(*)(void*)> pixels(raw, stbi_image_free);
     const int C_out = (desired > 0) ? desired : C_in;
-    auto t = torch::empty({H, W, C_out}, torch::TensorOptions().dtype(torch::kByte));
-    std::memcpy(t.data_ptr<std::uint8_t>(), pixels.get(),
-                static_cast<std::size_t>(H) * W * C_out);
+    auto t = torch::from_blob(raw, {H, W, C_out},
+        [](void* pointer) { std::free(pointer); }, torch::TensorOptions().dtype(torch::kByte));
+    pixels.release();
     return t;
 }
+
+#include "image_codec_plan.inc"
 
 // ---------- Lanczos-3 (PIL-compatible) resize ----------
 
@@ -102,6 +165,25 @@ float lanczos3_support(float /*scale*/, void* /*ud*/) {
 
 }  // namespace
 
+std::size_t plan_lanczos_resize_u8(int height, int width, int channels, int new_h, int new_w) {
+    if (height <= 0 || width <= 0 || new_h <= 0 || new_w <= 0 ||
+        (channels != 1 && channels != 3 && channels != 4))
+        throw std::invalid_argument("invalid Lanczos geometry");
+    if (height == new_h && width == new_w) return 0;
+    STBIR_RESIZE r;
+    stbir_resize_init(&r, nullptr, width, height, 0, nullptr, new_w, new_h, 0,
+        channels == 1 ? STBIR_1CHANNEL : channels == 3 ? STBIR_RGB : STBIR_RGBA, STBIR_TYPE_UINT8);
+    stbir_set_edgemodes(&r, STBIR_EDGE_ZERO, STBIR_EDGE_ZERO);
+    stbir_set_filter_callbacks(&r, lanczos3_kernel, lanczos3_support, lanczos3_kernel, lanczos3_support);
+    std::size_t bytes = 0;
+    if (resize_allocation_query) throw std::logic_error("nested resize allocation query");
+    resize_allocation_query = &bytes;
+    const auto built = stbir_build_samplers(&r);
+    resize_allocation_query = nullptr;
+    if (built || !bytes || r.samplers) throw std::logic_error("resize sampler query did not stop at allocation");
+    return HostWeightSlab::aligned_bytes(bytes);
+}
+
 torch::Tensor lanczos_resize_u8(const torch::Tensor& src, int new_h, int new_w) {
     if (src.dim() != 3 || src.scalar_type() != torch::kUInt8) {
         throw std::invalid_argument("lanczos_resize_u8: expected uint8 [H, W, C]");
@@ -126,8 +208,8 @@ torch::Tensor lanczos_resize_u8(const torch::Tensor& src, int new_h, int new_w) 
     }
 
     auto src_c = src.contiguous();
-    auto dst   = torch::empty({new_h, new_w, C},
-                              torch::TensorOptions().dtype(torch::kByte));
+    auto dst   = torch::empty({new_h, new_w, C}, src.options());
+    if (src.is_meta()) return dst;
 
     STBIR_RESIZE r;
     stbir_resize_init(
@@ -151,6 +233,23 @@ torch::Tensor lanczos_resize_u8(const torch::Tensor& src, int new_h, int new_w) 
         throw std::runtime_error("stbir_resize_extended failed");
     }
     return dst;
+}
+
+torch::Tensor lanczos_resize_u8(const torch::Tensor& src, int new_h, int new_w,
+                                const ImageStorageAllocator& allocate, std::size_t scratch_bytes) {
+    if (src.is_meta()) return lanczos_resize_u8(src, new_h, new_w);
+    if (!allocate || codec_allocations) throw std::logic_error("invalid funded resize scope");
+    CodecAllocationScope scope{allocate, {}, {}, 0, scratch_bytes};
+    struct Active { explicit Active(CodecAllocationScope& s) { codec_allocations = &s; } ~Active() { codec_allocations = nullptr; } } active(scope);
+    try {
+        auto output = lanczos_resize_u8(src, new_h, new_w);
+        if (scope.failure) std::rethrow_exception(scope.failure);
+        if (!scope.live.empty()) throw std::logic_error("resize retained native scratch");
+        return output;
+    } catch (...) {
+        if (scope.failure) std::rethrow_exception(scope.failure);
+        throw;
+    }
 }
 
 }  // namespace foxburrow

@@ -28,6 +28,8 @@ struct VideoEncoderPool;
 // Initializes and primes retained codec/input/output resources before boot
 // capacity is sealed. Runtime sessions borrow these entries without reopening.
 void initialize_video_encoder_pool(int device, int max_width, int max_height, int count);
+// Boot-retained native sessions; quarantine does not create replacement capacity.
+std::size_t video_encoder_session_capacity(int device);
 // Call after all stage owners and deferred returns have retired. False means
 // native resources remain quarantined and library exit handlers cannot run.
 bool shutdown_video_encoder_pool() noexcept;

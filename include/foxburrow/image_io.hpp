@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <functional>
+#include <memory>
 
 namespace foxburrow {
 
@@ -27,6 +29,25 @@ namespace foxburrow {
 // to be repeated at each of them and would miss any new one.
 void set_max_input_edge_limit(int edge);
 int  max_input_edge_limit();
+
+// Exact native allocation plan for the bundled PNG/JPEG decoder. Planning reads
+// encoded metadata and DEFLATE symbols, never allocates a decoded pixel image.
+struct ImageDecodePlan {
+    enum class Codec { Png, Jpeg };
+    Codec codec;
+    int width = 0, height = 0, channels = 0;
+    bool prefer_rgba = false;
+    std::size_t peak_bytes = 0, output_bytes = 0;
+};
+class HostStorageClaim;
+using ImageStorageAllocator = std::function<std::shared_ptr<HostStorageClaim>(std::size_t)>;
+ImageDecodePlan plan_image_decode(const std::uint8_t* data, std::size_t len,
+                                  bool prefer_rgba = false);
+// Caller reserves peak_bytes before entering; each native allocation splits
+// that promise and its tensor-owned output keeps the physical claim alive.
+torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
+                                 const ImageDecodePlan& plan,
+                                 const ImageStorageAllocator& allocate);
 
 // Decode an image from in-memory bytes. Returns [H, W, C] uint8 tensor.
 // `prefer_rgba`: if true, force C=4 even when the source has no alpha.
@@ -80,5 +101,9 @@ inline torch::Tensor to_rgb_hwc(torch::Tensor hwc) {
 // from stb's internal float32 vs PIL's fp64+Q0.22 fixed-point.
 torch::Tensor lanczos_resize_u8(const torch::Tensor& src_hwc,
                                 int new_h, int new_w);
+
+std::size_t plan_lanczos_resize_u8(int height, int width, int channels, int new_h, int new_w);
+torch::Tensor lanczos_resize_u8(const torch::Tensor& src, int new_h, int new_w,
+                                const ImageStorageAllocator& allocate, std::size_t scratch_bytes);
 
 }  // namespace foxburrow

@@ -1379,6 +1379,13 @@ bool VideoEncoderPool::shutdown() noexcept {
 void initialize_video_encoder_pool(int device, int max_width, int max_height, int count) {
     VideoEncoderPool::initialize(device, max_width, max_height, count);
 }
+std::size_t video_encoder_session_capacity(int device) {
+    auto& pool = VideoEncoderPool::instance();
+    std::lock_guard lock(pool.mutex);
+    if (pool.stopping) return 0;
+    return static_cast<std::size_t>(std::count_if(pool.sessions.begin(), pool.sessions.end(),
+        [device](const auto* session) { return session->device_index == device; }));
+}
 bool shutdown_video_encoder_pool() noexcept {
     return VideoEncoderPool::shutdown();
 }

@@ -2150,3 +2150,13 @@ zero tripwires, including configured DeepCache branch, explicit branches0/2,
 long prompts, clean/no-CFG and baked LoRA. This validates the effective-default
 correction against its former failure. Streaming comparison is still pending.
 Video build9 is running with host-copy counters enabled.
+
+Build9 video 22aed370de634b19bc86ee31d4905574 returned14/14 valid outputs with zero
+scoped tripwires, but FAIL fresh five-second H3 at32.507/34.038s.
+Request/result seconds in case order0..13: 41.690,28.126,32.507,34.038,60.692,59.353,58.024,59.914,60.380,63.871,22.556,7.592,7.703,5.940.
+Ten-second H3 and measured LTX cases passed their timing assertions.
+The same binary now runs the full-host baseline for bounded-source parity.
+The next source batch includes shared component demand pricing (f6c3ce73),
+physical video-concurrency-sized NVENC pools, text-only H3 encoder component
+selection, full SDXL host recipe composition, and funded image preparation.
+These source changes have no build or workload proof yet.

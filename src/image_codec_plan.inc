@@ -1,0 +1,266 @@
+// Included after the bundled decoder: its JPEG header parser defines the exact
+// sampling layout. PNG preflight walks IDAT bytes without concatenating payload.
+namespace {
+[[noreturn]] void invalid_codec_plan() { throw std::runtime_error("image_io: corrupt or unsupported PNG/JPEG allocation layout"); }
+std::size_t codec_add(std::size_t a, std::size_t b) {
+    if (b > std::numeric_limits<std::size_t>::max() - a) invalid_codec_plan();
+    return a + b;
+}
+std::size_t codec_mul(std::size_t a, std::size_t b) {
+    if (b && a > std::numeric_limits<std::size_t>::max() / b) invalid_codec_plan();
+    return a * b;
+}
+std::size_t codec_align(std::size_t a) { return HostWeightSlab::aligned_bytes(a); }
+std::uint32_t codec_be32(const std::uint8_t* p) {
+    return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | p[3];
+}
+// Fixed-size parser metadata; even a file with millions of empty chunks does
+// not create an unbounded vector of fragment descriptors.
+struct IdatBits {
+    const std::uint8_t* data;
+    std::size_t length, next_chunk = 8, cursor = 0, end = 0;
+    std::uint64_t value = 0;
+    unsigned available = 0;
+    unsigned byte() {
+        while (cursor == end) {
+            if (next_chunk > length || length - next_chunk < 12) invalid_codec_plan();
+            const auto size = codec_be32(data + next_chunk);
+            const auto type = codec_be32(data + next_chunk + 4);
+            const auto start = next_chunk + 8;
+            if (size > length - start - 4) invalid_codec_plan();
+            next_chunk = start + size + 4;
+            if (type == STBI__PNG_TYPE('I','E','N','D')) invalid_codec_plan();
+            if (type == STBI__PNG_TYPE('I','D','A','T')) { cursor = start; end = start + size; }
+        }
+        return data[cursor++];
+    }
+    unsigned bits(unsigned count) {
+        while (available < count) { value |= std::uint64_t(byte()) << available; available += 8; }
+        const auto result = static_cast<unsigned>(value & ((std::uint64_t(1) << count) - 1));
+        value >>= count; available -= count; return result;
+    }
+    void align() { value = 0; available = 0; }
+};
+struct CountHuffman {
+    std::array<unsigned, 16> counts{};
+    std::array<unsigned, 288> symbols{};
+    void build(const unsigned* lengths, unsigned size) {
+        counts.fill(0);
+        for (unsigned i = 0; i < size; ++i) { if (lengths[i] > 15) invalid_codec_plan(); ++counts[lengths[i]]; }
+        int left = 1;
+        for (unsigned i = 1; i <= 15; ++i) { left = (left << 1) - counts[i]; if (left < 0) invalid_codec_plan(); }
+        std::array<unsigned, 16> offset{};
+        for (unsigned i = 1; i < 15; ++i) offset[i + 1] = offset[i] + counts[i];
+        for (unsigned i = 0; i < size; ++i) if (lengths[i]) symbols[offset[lengths[i]]++] = i;
+    }
+    unsigned decode(IdatBits& input) const {
+        unsigned code = 0, first = 0, index = 0;
+        for (unsigned size = 1; size <= 15; ++size) {
+            code |= input.bits(1);
+            if (code >= first && code - first < counts[size]) return symbols[index + code - first];
+            index += counts[size]; first = (first + counts[size]) << 1; code <<= 1;
+        }
+        invalid_codec_plan();
+    }
+};
+// Return actual inflated buffer capacity and the peak simultaneous old/new
+// capacity of reallocations. Literal and match append sizes mirror stb exactly.
+std::pair<std::size_t, std::size_t> count_png_inflation(IdatBits input, bool header, std::size_t initial) {
+    if (!initial || initial > INT_MAX) invalid_codec_plan();
+    if (header) {
+        const auto cmf = input.byte(), flg = input.byte();
+        if (((cmf << 8) + flg) % 31 || (flg & 32) || (cmf & 15) != 8) invalid_codec_plan();
+    }
+    std::size_t produced = 0, capacity = initial, peak = codec_align(initial);
+    auto append = [&](std::size_t n) {
+        const auto needed = codec_add(produced, n);
+        if (needed > INT_MAX) invalid_codec_plan();
+        if (needed > capacity) {
+            const auto old = capacity;
+            while (capacity < needed) { if (capacity > UINT_MAX / 2) invalid_codec_plan(); capacity *= 2; }
+            peak = std::max(peak, codec_add(codec_align(old), codec_align(capacity)));
+        }
+        produced = needed;
+    };
+    bool final = false;
+    do {
+        final = input.bits(1); const auto type = input.bits(2);
+        if (type == 0) {
+            input.align();
+            const auto lo = input.byte(), hi = input.byte();
+            const auto n = lo | (hi << 8);
+            const auto inv_lo = input.byte(), inv_hi = input.byte();
+            const auto inverted = inv_lo | (inv_hi << 8);
+            if ((n ^ 65535u) != inverted) invalid_codec_plan();
+            append(n);
+            for (unsigned i = 0; i < n; ++i) input.byte();
+            continue;
+        }
+        if (type == 3) invalid_codec_plan();
+        CountHuffman literal, distance;
+        std::array<unsigned, 320> lengths{};
+        if (type == 1) {
+            for (unsigned i = 0; i < 288; ++i) lengths[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+            literal.build(lengths.data(), 288);
+            lengths.fill(5); distance.build(lengths.data(), 32);
+        } else {
+            const auto nl = input.bits(5) + 257, nd = input.bits(5) + 1, nc = input.bits(4) + 4;
+            if (nl > 286) invalid_codec_plan();
+            constexpr unsigned order[] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+            for (unsigned i = 0; i < nc; ++i) lengths[order[i]] = input.bits(3);
+            CountHuffman codes; codes.build(lengths.data(), 19);
+            lengths.fill(0); unsigned i = 0;
+            while (i < nl + nd) {
+                const auto symbol = codes.decode(input);
+                if (symbol < 16) lengths[i++] = symbol;
+                else {
+                    unsigned count, value = 0;
+                    if (symbol == 16) { if (!i) invalid_codec_plan(); value = lengths[i - 1]; count = input.bits(2) + 3; }
+                    else if (symbol == 17) count = input.bits(3) + 3;
+                    else if (symbol == 18) count = input.bits(7) + 11;
+                    else invalid_codec_plan();
+                    if (count > nl + nd - i) invalid_codec_plan();
+                    while (count--) lengths[i++] = value;
+                }
+            }
+            if (!lengths[256]) invalid_codec_plan();
+            literal.build(lengths.data(), nl); distance.build(lengths.data() + nl, nd);
+        }
+        for (;;) {
+            const auto symbol = literal.decode(input);
+            if (symbol < 256) { append(1); continue; }
+            if (symbol == 256) break;
+            if (symbol >= 286) invalid_codec_plan();
+            const auto index = symbol - 257;
+            const auto n = stbi__zlength_base[index] + input.bits(stbi__zlength_extra[index]);
+            const auto d = distance.decode(input);
+            if (d >= 30) invalid_codec_plan();
+            const auto back = stbi__zdist_base[d] + input.bits(stbi__zdist_extra[d]);
+            if (back > produced) invalid_codec_plan();
+            append(n);
+        }
+    } while (!final);
+    return {capacity, peak};
+}
+ImageDecodePlan plan_png(const std::uint8_t* data, std::size_t len, bool rgba) {
+    stbi__context context; stbi__start_mem(&context, data, static_cast<int>(len));
+    int width = 0, height = 0, channels = 0;
+    if (!stbi__png_info(&context, &width, &height, &channels)) invalid_codec_plan();
+    int depth = 0, color = 0, interlace = 0; bool iphone = false, transparency = false, end = false;
+    std::size_t capacity = 0, encoded = 0, peak = 0;
+    for (std::size_t offset = 8; !end;) {
+        if (offset > len || len - offset < 12) invalid_codec_plan();
+        const auto size = codec_be32(data + offset), type = codec_be32(data + offset + 4);
+        const auto begin = offset + 8;
+        if (size > len - begin - 4) invalid_codec_plan();
+        if (type == STBI__PNG_TYPE('I','H','D','R')) {
+            if (size != 13 || depth) invalid_codec_plan();
+            depth = data[begin + 8]; color = data[begin + 9]; interlace = data[begin + 12];
+        } else if (type == STBI__PNG_TYPE('C','g','B','I')) iphone = true;
+        else if (type == STBI__PNG_TYPE('t','R','N','S')) transparency = true;
+        else if (type == STBI__PNG_TYPE('I','D','A','T')) {
+            if (size > (1u << 30)) invalid_codec_plan();
+            encoded = codec_add(encoded, size); if (encoded > INT_MAX) invalid_codec_plan();
+            if (encoded > capacity) {
+                const auto old = capacity;
+                if (!capacity) capacity = std::max<std::size_t>(size, 4096);
+                while (capacity < encoded) { if (capacity > UINT_MAX / 2) invalid_codec_plan(); capacity *= 2; }
+                peak = std::max(peak, codec_add(codec_align(old), codec_align(capacity)));
+            }
+        } else if (type == STBI__PNG_TYPE('I','E','N','D')) end = true;
+        offset = begin + size + 4;
+    }
+    if (!capacity || !depth) invalid_codec_plan();
+    const bool palette = color == 3;
+    const auto native = palette ? 1 : ((color & 2) ? 3 : 1) + ((color & 4) ? 1 : 0);
+    const auto out = (!palette && ((rgba && native == 3) || transparency)) ? native + 1 : native;
+    const auto initial = codec_add(codec_mul(codec_mul((codec_mul(width, depth) + 7) / 8, height), native), height);
+    const auto [expanded, inflation_peak] = count_png_inflation({data, len}, !iphone, initial);
+    peak = std::max(peak, codec_add(codec_align(capacity), inflation_peak));
+    const auto pixel_bytes = depth == 16 ? 2 : 1;
+    const auto pixels = codec_mul(width, height);
+    std::size_t output = codec_mul(codec_mul(pixels, out), pixel_bytes);
+    auto pass_peak = [&](std::size_t w, std::size_t h) {
+        return codec_add(codec_align(codec_mul(codec_mul(w, h), out * pixel_bytes)),
+                         codec_align(2 * ((codec_mul(codec_mul(native, w), depth) + 7) / 8)));
+    };
+    if (!interlace) peak = std::max(peak, codec_add(codec_align(expanded), pass_peak(width, height)));
+    else {
+        constexpr unsigned xorig[] = {0,4,0,2,0,1,0}, yorig[] = {0,0,4,0,2,0,1};
+        constexpr unsigned xstep[] = {8,8,4,4,2,2,1}, ystep[] = {8,8,8,4,4,2,2};
+        for (unsigned i = 0; i < 7; ++i) {
+            const auto w = width > int(xorig[i]) ? (width - xorig[i] + xstep[i] - 1) / xstep[i] : 0;
+            const auto h = height > int(yorig[i]) ? (height - yorig[i] + ystep[i] - 1) / ystep[i] : 0;
+            if (w && h) peak = std::max(peak, codec_add(codec_add(codec_align(expanded), codec_align(output)), pass_peak(w,h)));
+        }
+    }
+    int physical_channels = out;
+    if (palette) {
+        physical_channels = rgba ? 4 : channels;
+        const auto next = codec_mul(pixels, physical_channels);
+        peak = std::max(peak, codec_add(codec_add(codec_align(expanded), codec_align(output)), codec_align(next)));
+        output = next;
+    }
+    if (rgba && physical_channels != 4) {
+        const auto next = codec_mul(pixels, 4 * pixel_bytes);
+        peak = std::max(peak, codec_add(codec_align(output), codec_align(next))); output = next;
+    }
+    if (depth == 16) {
+        const auto next = output / 2;
+        peak = std::max(peak, codec_add(codec_align(output), codec_align(next))); output = next;
+    }
+    return {ImageDecodePlan::Codec::Png, width, height, rgba ? 4 : channels, rgba, peak, codec_align(output)};
+}
+ImageDecodePlan plan_jpeg(const std::uint8_t* data, std::size_t len, bool rgba) {
+    stbi__context context; stbi__start_mem(&context, data, static_cast<int>(len));
+    stbi__jpeg jpeg{}; jpeg.s = &context; stbi__setup_jpeg(&jpeg);
+    if (!stbi__decode_jpeg_header(&jpeg, STBI__SCAN_header)) invalid_codec_plan();
+    unsigned hm = 1, vm = 1;
+    for (int i = 0; i < context.img_n; ++i) { hm = std::max<unsigned>(hm,jpeg.img_comp[i].h); vm = std::max<unsigned>(vm,jpeg.img_comp[i].v); }
+    std::size_t peak = codec_align(sizeof(stbi__jpeg));
+    for (int i = 0; i < context.img_n; ++i) {
+        const auto& c = jpeg.img_comp[i]; if (hm % c.h || vm % c.v) invalid_codec_plan();
+        const auto w = codec_mul((context.img_x + hm * 8 - 1) / (hm * 8), c.h * 8);
+        const auto h = codec_mul((context.img_y + vm * 8 - 1) / (vm * 8), c.v * 8);
+        const auto plane = codec_mul(w,h);
+        peak = codec_add(peak, codec_align(codec_add(plane,15)));
+        if (jpeg.progressive) peak = codec_add(peak, codec_align(codec_add(codec_mul(plane,sizeof(short)),15)));
+        peak = codec_add(peak, codec_align(context.img_x + 3));
+    }
+    const auto channels = rgba ? 4 : context.img_n >= 3 ? 3 : 1;
+    const auto output = codec_align(codec_add(codec_mul(codec_mul(context.img_x,context.img_y),channels),1));
+    return {ImageDecodePlan::Codec::Jpeg, int(context.img_x), int(context.img_y), channels, rgba, codec_add(peak,output), output};
+}
+}
+ImageDecodePlan plan_image_decode(const std::uint8_t* data, std::size_t len, bool rgba) {
+    if (!data || len < 2 || len > INT_MAX) invalid_codec_plan();
+    ImageDecodePlan plan;
+    if (len >= 8 && std::memcmp(data, "\211PNG\r\n\032\n", 8) == 0) plan = plan_png(data,len,rgba);
+    else if (data[0] == 0xff && data[1] == 0xd8) plan = plan_jpeg(data,len,rgba);
+    else throw std::runtime_error("image_io: host preparation planning requires PNG or JPEG");
+    if (const auto limit = max_input_edge_limit(); limit > 0 && (plan.width > limit || plan.height > limit))
+        throw std::runtime_error("image_io: source exceeds configured max_input_edge");
+    return plan;
+}
+torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
+                                const ImageDecodePlan& plan, const ImageStorageAllocator& allocate) {
+    if (!allocate || codec_allocations || !data || len > INT_MAX) throw std::logic_error("image_io: invalid funded decoder scope");
+    CodecAllocationScope scope{allocate, {}, {}, 0, plan.peak_bytes};
+    struct Active { explicit Active(CodecAllocationScope& s) { codec_allocations = &s; } ~Active() { codec_allocations = nullptr; } } active(scope);
+    stbi__context context; stbi__start_mem(&context, data, static_cast<int>(len));
+    int width = 0, height = 0, channels = 0; stbi__result_info info{}; info.bits_per_channel = 8;
+    void* raw = plan.codec == ImageDecodePlan::Codec::Png
+        ? stbi__png_load(&context, &width, &height, &channels, plan.prefer_rgba ? 4 : 0, &info)
+        : stbi__jpeg_load(&context, &width, &height, &channels, plan.prefer_rgba ? 4 : 0, &info);
+    if (raw && info.bits_per_channel == 16)
+        raw = stbi__convert_16_to_8(static_cast<stbi__uint16*>(raw), width, height, plan.prefer_rgba ? 4 : channels);
+    if (scope.failure) std::rethrow_exception(scope.failure);
+    if (!raw) throw std::runtime_error(std::string("image_io: decode failed: ") + stbi_failure_reason());
+    const auto found = scope.live.find(raw);
+    if (width != plan.width || height != plan.height || (plan.prefer_rgba ? 4 : channels) != plan.channels ||
+        found == scope.live.end() || found->second->capacity() != plan.output_bytes || scope.live.size() != 1)
+        throw std::logic_error("image_io: decoder allocation plan/output mismatch");
+    auto owner = found->second;
+    return torch::from_blob(raw, {height,width,plan.channels}, [owner = std::move(owner)](void*) {},
+                            torch::TensorOptions().dtype(torch::kUInt8));
+}

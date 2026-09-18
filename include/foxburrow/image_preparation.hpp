@@ -8,7 +8,7 @@ class ImagePreparationGraph {
 public:
     explicit ImagePreparationGraph(MetaAllocationTraceScope& trace) : trace_(&trace) {}
     explicit ImagePreparationGraph(ImageStorageAllocator allocate) : allocate_(std::move(allocate)) {}
-    torch::Tensor decode(const std::vector<std::uint8_t>& bytes, const ImageDecodePlan& plan);
+    torch::Tensor decode(const EncodedImageBytes& bytes, const ImageDecodePlan& plan);
     torch::Tensor resize(const torch::Tensor& source, int height, int width);
     std::size_t peak_bytes() const;
 private:

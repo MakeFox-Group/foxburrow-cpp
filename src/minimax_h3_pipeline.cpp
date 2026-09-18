@@ -835,7 +835,7 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
         result->cached_text = H3TextEmbeddingSnapshot{hit->states, hit->tags};
     std::vector<torch::Tensor> images;
     const auto geo = MinimaxH3Pipeline::geometry_for(req);
-    auto add_image = [&](const std::vector<std::uint8_t>& bytes, bool crop) {
+    auto add_image = [&](const EncodedImageBytes& bytes, bool crop) {
         if (bytes.empty()) return;
         auto image = to_rgb_hwc(decode_image_bytes(bytes, false));
         images.push_back(image.to(torch::kFloat32).div(255.0f));

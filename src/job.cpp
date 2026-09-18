@@ -276,7 +276,7 @@ bool Job::release_result(std::uint64_t expected_revision) {
 }
 
 TagJob::TagJob(JobId id, ModelRef tagger,
-               std::vector<std::uint8_t> image_bytes,
+               EncodedImageBytes image_bytes,
                double threshold, int top_k)
     : Job(std::move(id), JobKind::Tag, SchedulingClass::Tag),
       tagger_(std::move(tagger)),
@@ -340,7 +340,7 @@ private:
 
 class TagHostPrepStage final : public Stage {
 public:
-    TagHostPrepStage(const std::shared_ptr<TagStage>& target, std::vector<std::uint8_t> image)
+    TagHostPrepStage(const std::shared_ptr<TagStage>& target, EncodedImageBytes image)
         : Stage(target->job_id(), "tag_load", SchedulingClass::Tag, target->model_ref()),
           target_(target), image_(std::move(image)) {
         declare_output({0, 1}); declare_output({1, 1}); declare_output({2, 1});
@@ -355,6 +355,7 @@ public:
         storage->owners.push_back(owner);
         auto image = decode_image_bytes(image_, true);
         auto input = prepare_tagger_image(owner, image);
+        image_.reset();
         target->set_image_geometry(static_cast<int>(image.size(0)), static_cast<int>(image.size(1)),
             input.grid_height, input.grid_width);
         target->set_host_preparation(std::move(storage));
@@ -366,7 +367,7 @@ public:
     }
 private:
     std::weak_ptr<TagStage> target_;
-    std::vector<std::uint8_t> image_;
+    EncodedImageBytes image_;
 };
 
 class VlmStage : public Stage {
@@ -447,7 +448,7 @@ private:
 
 class CaptionHostPrepStage final : public Stage {
 public:
-    CaptionHostPrepStage(const std::shared_ptr<VlmStage>& target, std::vector<std::uint8_t> image)
+    CaptionHostPrepStage(const std::shared_ptr<VlmStage>& target, EncodedImageBytes image)
         : Stage(target->job_id(), "caption_load", SchedulingClass::Caption, target->model_ref()),
           target_(target), image_(std::move(image)) {
         declare_output({0, 1});
@@ -464,11 +465,12 @@ public:
         const auto sequence = target->sequence();
         auto pixels = sequence->qwen ? Qwen25VLCaptioner::prepare_image(image)
                                      : JoyCaption::prepare_image(image);
+        image_.reset();
         bus.publish(id(), 0, std::move(pixels), torch::Device(torch::kCPU));
     }
 private:
     std::weak_ptr<VlmStage> target_;
-    std::vector<std::uint8_t> image_;
+    EncodedImageBytes image_;
 };
 
 class BgremoveStage final : public Stage {
@@ -503,7 +505,7 @@ public:
 
 class BgremoveHostPrepStage final : public Stage {
 public:
-    BgremoveHostPrepStage(const std::shared_ptr<BgremoveStage>& target, std::vector<std::uint8_t> image)
+    BgremoveHostPrepStage(const std::shared_ptr<BgremoveStage>& target, EncodedImageBytes image)
         : Stage(target->job_id(), "bgremove_load", SchedulingClass::Bgremove, target->model_ref()),
           target_(target), image_(std::move(image)) {
         declare_output({0, 1}); declare_output({1, 1});
@@ -517,13 +519,14 @@ public:
         storage->owners.push_back(global_bgremover_cache().prepare(model_ref().label, c10::kHalf));
         auto image = decode_image_bytes(image_, false);
         auto normalized = birefnet_preprocess(image, torch::Device(torch::kCPU), c10::kHalf);
+        image_.reset();
         target->set_host_preparation(std::move(storage));
         bus.publish(id(), 0, std::move(normalized), torch::Device(torch::kCPU));
         bus.publish(id(), 1, std::move(image), torch::Device(torch::kCPU));
     }
 private:
     std::weak_ptr<BgremoveStage> target_;
-    std::vector<std::uint8_t> image_;
+    EncodedImageBytes image_;
 };
 
 class BgremoveFinalizeStage final : public Stage {
@@ -603,7 +606,7 @@ private:
 class UpscaleHostPrepStage final : public Stage {
 public:
     UpscaleHostPrepStage(const std::shared_ptr<UpscaleStage>& target,
-                        std::vector<std::uint8_t> image)
+                        EncodedImageBytes image)
         : Stage(target->job_id(), "upscale_load", SchedulingClass::Upscale, target->model_ref()),
           target_(target), image_(std::move(image)) { declare_output({0, 1}); }
     StageRole role() const override { return StageRole::Prep; }
@@ -620,17 +623,17 @@ public:
             .permute({2, 0, 1}).unsqueeze(0).contiguous();
         target->set_host_preparation(std::move(storage));
         bus.publish(id(), 0, std::move(rgb), torch::Device(torch::kCPU));
-        std::vector<std::uint8_t>{}.swap(image_);
+        image_.reset();
     }
 private:
     std::weak_ptr<UpscaleStage> target_;
-    std::vector<std::uint8_t> image_;
+    EncodedImageBytes image_;
 };
 
 }  // namespace
 
 CaptionJob::CaptionJob(JobId id, ModelRef vlm,
-                       std::vector<std::uint8_t> image_bytes,
+                       EncodedImageBytes image_bytes,
                        std::string system_prompt, std::string user_prompt,
                        int max_new_tokens, double temperature,
                        double top_p, std::uint64_t seed)
@@ -657,7 +660,7 @@ std::vector<std::shared_ptr<Stage>> CaptionJob::decompose(const StageDecomposerC
 }
 
 BgremoveJob::BgremoveJob(JobId id, ModelRef bgrem,
-                         std::vector<std::uint8_t> image_bytes,
+                         EncodedImageBytes image_bytes,
                          std::string output_format)
     : Job(std::move(id), JobKind::Bgremove, SchedulingClass::Bgremove),
       bgrem_(std::move(bgrem)),
@@ -673,7 +676,7 @@ std::vector<std::shared_ptr<Stage>> BgremoveJob::decompose(const StageDecomposer
 }
 
 UpscaleJob::UpscaleJob(JobId id, ModelRef upscaler,
-                       std::vector<std::uint8_t> image_bytes,
+                       EncodedImageBytes image_bytes,
                        int tile_size_override, int tile_pad,
                        int tile_batch_override)
     : Job(std::move(id), JobKind::Upscale, SchedulingClass::Upscale),

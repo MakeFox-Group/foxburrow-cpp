@@ -15,6 +15,7 @@
 #include <vector>
 #include <functional>
 #include <memory>
+#include "foxburrow/encoded_image.hpp"
 
 namespace foxburrow {
 
@@ -59,6 +60,12 @@ torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
 
 // Convenience: decode from a std::vector<uint8_t>.
 inline torch::Tensor decode_image_bytes(const std::vector<std::uint8_t>& bytes,
+                                        bool prefer_rgba = false)
+{
+    return decode_image_bytes(bytes.data(), bytes.size(), prefer_rgba);
+}
+
+inline torch::Tensor decode_image_bytes(const EncodedImageBytes& bytes,
                                         bool prefer_rgba = false)
 {
     return decode_image_bytes(bytes.data(), bytes.size(), prefer_rgba);

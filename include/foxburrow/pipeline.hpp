@@ -6,6 +6,7 @@
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/sdxl_checkpoint.hpp"
+#include "foxburrow/encoded_image.hpp"
 
 #include <torch/torch.h>
 
@@ -188,13 +189,13 @@ struct GenerateParams {
     // denoising_strength = 0.0  → encode/decode roundtrip (near-identity)
     // denoising_strength = 1.0  → equivalent to t2i (full noise)
     // Typical values 0.3–0.75. Default mirrors A1111.
-    std::vector<std::uint8_t> init_image;
+    EncodedImageBytes init_image;
     // LAST-frame keyframe. MiniMax-H3's fl2va accepts a first AND a last frame,
     // and they are not interchangeable: the first anchors the canvas geometry
     // (plain stretch) while the last follows it (aspect-preserving crop). Empty
     // on every other family and on first-frame-only fl2va, which is the common
     // case — the model treats a lone first frame as a complete conditioning.
-    std::vector<std::uint8_t> end_image;
+    EncodedImageBytes end_image;
     float                     denoising_strength = 0.75f;
 
     // ---- Inpainting (SDXL only, requires init_image too) ----
@@ -211,7 +212,7 @@ struct GenerateParams {
     //
     // Convention: WHITE pixels in the mask = REPAINT (matches A1111).
     //   `mask_invert=true` flips this.
-    std::vector<std::uint8_t> init_mask;
+    EncodedImageBytes init_mask;
     // 0=fill (multi-radius blur of surroundings into the masked area),
     // 1=original (keep image pixels as-is in the masked region),
     // 2=latent noise (set masked latent to random noise),

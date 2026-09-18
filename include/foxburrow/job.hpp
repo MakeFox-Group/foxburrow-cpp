@@ -269,7 +269,7 @@ private:
 class TagJob : public Job {
 public:
     TagJob(JobId id, ModelRef tagger,
-           std::vector<std::uint8_t> image_bytes,
+           EncodedImageBytes image_bytes,
            double threshold = 0.2, int top_k = 250);
 
     ModelRef primary_model() const override { return tagger_; }
@@ -278,7 +278,7 @@ public:
 
 private:
     ModelRef tagger_;
-    std::vector<std::uint8_t> image_;
+    EncodedImageBytes image_;
     double threshold_;
     int    top_k_;
 };
@@ -286,7 +286,7 @@ private:
 class CaptionJob : public Job {
 public:
     CaptionJob(JobId id, ModelRef vlm,
-               std::vector<std::uint8_t> image_bytes,
+               EncodedImageBytes image_bytes,
                std::string system_prompt = {},
                std::string user_prompt   = {},
                int max_new_tokens = 256,
@@ -300,7 +300,7 @@ public:
 
 private:
     ModelRef vlm_;
-    std::vector<std::uint8_t> image_;
+    EncodedImageBytes image_;
     std::string system_prompt_, user_prompt_;
     int    max_new_tokens_;
     double temperature_, top_p_;
@@ -310,7 +310,7 @@ private:
 class BgremoveJob : public Job {
 public:
     BgremoveJob(JobId id, ModelRef bgrem,
-                std::vector<std::uint8_t> image_bytes,
+                EncodedImageBytes image_bytes,
                 std::string output_format = "rgba");
 
     ModelRef primary_model() const override { return bgrem_; }
@@ -319,14 +319,14 @@ public:
 
 private:
     ModelRef bgrem_;
-    std::vector<std::uint8_t> image_;
+    EncodedImageBytes image_;
     std::string output_format_;
 };
 
 class UpscaleJob : public Job {
 public:
     UpscaleJob(JobId id, ModelRef upscaler,
-               std::vector<std::uint8_t> image_bytes,
+               EncodedImageBytes image_bytes,
                int tile_size_override = 0,
                int tile_pad = 8,
                int tile_batch_override = 0);
@@ -337,7 +337,7 @@ public:
 
 private:
     ModelRef upscaler_;
-    std::vector<std::uint8_t> image_;
+    EncodedImageBytes image_;
     int tile_size_override_, tile_pad_, tile_batch_override_;
 };
 

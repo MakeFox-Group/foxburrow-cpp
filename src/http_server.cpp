@@ -70,6 +70,7 @@
 #include <fstream>
 #include <regex>
 #include <thread>
+#include <utility>
 #include <unordered_map>
 #include "foxburrow/config.hpp"   // gpu_allows_op (Finding 3: pin must respect deny_ops)
 #include <unordered_set>
@@ -691,14 +692,18 @@ public:
     }
 
 private:
-    struct InFrame { bool binary = false; std::string data; };
+    struct InFrame {
+        bool binary = false;
+        std::string text;
+        foxburrow::EncodedImageBytes payload;
+    };
 
     // ---- read pump (runs on io_strand_) ----
     void do_read() {
         if (read_pending_ || closed_ || !inbound_budget_.can_read()) return;
         { std::lock_guard<std::mutex> lk(mu_); if (closing_) return; }
         read_pending_ = true;
-        ws_.async_read(rb_, asio::bind_executor(io_strand_,
+        ws_.async_read(*rb_, asio::bind_executor(io_strand_,
             [self = shared_from_this()](beast::error_code ec, std::size_t) { self->on_read(ec); }));
     }
     void on_read(beast::error_code ec) {
@@ -706,9 +711,16 @@ private:
         if (ec) { do_close(ec); return; }
         InFrame f;
         f.binary = ws_.got_binary();
-        f.data   = beast::buffers_to_string(rb_.data());
-        rb_.consume(rb_.size());
-        const auto bytes = f.data.size();
+        const auto bytes = rb_->size();
+        if (f.binary) {
+            auto storage = std::exchange(rb_, std::make_shared<beast::flat_buffer>());
+            const auto region = storage->data();
+            f.payload = foxburrow::EncodedImageBytes::adopt(
+                std::move(storage), region.data(), region.size());
+        } else {
+            f.text = beast::buffers_to_string(rb_->data());
+            rb_->consume(rb_->size());
+        }
         inbound_budget_.queued(bytes);
         // FIFO preserves control/binary pairing. Capacity is returned only
         // after the handler completes, and reads pause at the byte/frame bound.
@@ -838,7 +850,7 @@ private:
     asio::any_io_executor io_strand_;   // holds make_strand(io-ctx exec)
     asio::any_io_executor work_strand_; // holds make_strand(handler-pool exec)
     asio::steady_timer write_timer_;
-    beast::flat_buffer rb_;
+    std::shared_ptr<beast::flat_buffer> rb_ = std::make_shared<beast::flat_buffer>();
     mutable std::mutex mu_;
     std::deque<OutboundFrame> outbound_;
     OutboundFrame writing_frame_{};
@@ -1619,7 +1631,7 @@ void ws_handle_submit(WSSession& session,
                       const std::string& req_id,
                       const std::string& kind_str,
                       const nlohmann::json& params,
-                      std::vector<std::uint8_t>&& image_bytes)
+                      foxburrow::EncodedImageBytes image_bytes)
 {
     auto err = [&](const std::string& code, const std::string& msg) {
         // Same reason-logging as the claim path's err(): a submit refusal
@@ -1852,7 +1864,7 @@ void ws_handle_claim(WSSession& session,
                      const std::string& kind_str,
                      const nlohmann::json& params,
                      foxburrow::Epoch attempt_epoch,
-                     std::vector<std::uint8_t>&& image_bytes)
+                     foxburrow::EncodedImageBytes image_bytes)
 {
     auto err = [&](const std::string& code, const std::string& msg,
                    int retry_after_ms = 0, const std::string& state = {}) {
@@ -3909,12 +3921,12 @@ bool handle_lora_upload(Dispatcher& dispatcher,
 // because the io_context has many threads (--io-threads).
 // ---------------------------------------------------------------------------
 // ws_dispatch_frame -- per-frame WS message handler, run on the session work_strand
-// (OFF the io strand). Body is the old sync reader-loop dispatch verbatim: binary/
-// data replace got_binary()/buffers_to_string(rb), frame-skip continues became
-// return (one frame per call), session stays a pointer so session->... is unchanged.
+// (OFF the io strand). Binary frames retain the completed Beast allocation;
+// text frames alone are materialized as strings for JSON parsing.
 // ---------------------------------------------------------------------------
 static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
-                              EventBus& events, bool binary, std::string data) {
+                              EventBus& events, bool binary, std::string data,
+                              foxburrow::EncodedImageBytes payload) {
     // Binary frame: must match a previously-stashed
     // pending submit (the bot announces payload_bytes
     // in the text frame, then sends the binary).
@@ -3930,18 +3942,16 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             session->push_json(err);
             return;
         }
-        std::string bytes = std::move(data);
-        if (bytes.size() != pending->expected_bytes) {
+        if (payload.size() != pending->expected_bytes) {
             nlohmann::json err;
             err["type"]    = "error";
             err["code"]    = "payload_size_mismatch";
             err["req_id"]  = pending->req_id;
             err["expected"]= pending->expected_bytes;
-            err["got"]     = bytes.size();
+            err["got"]     = payload.size();
             session->push_json(err);
             return;
         }
-        std::vector<std::uint8_t> img(bytes.begin(), bytes.end());
         if (pending->is_claim) {
             ws_handle_claim(*session, dispatcher,
                             pending->req_id,
@@ -3949,13 +3959,13 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                             pending->kind_str,
                             pending->params,
                             pending->attempt_epoch,
-                            std::move(img));
+                            std::move(payload));
         } else {
             ws_handle_submit(*session, dispatcher,
                              pending->req_id,
                              pending->kind_str,
                              pending->params,
-                             std::move(img));
+                             std::move(payload));
         }
         return;
     }
@@ -4507,7 +4517,8 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
 }
 
 void WSSession::handle_frame(InFrame f) {
-    ws_dispatch_frame(this, dispatcher_, events_, f.binary, std::move(f.data));
+    ws_dispatch_frame(this, dispatcher_, events_, f.binary,
+                      std::move(f.text), std::move(f.payload));
 }
 
 void WSSession::finish_close() {
@@ -5384,10 +5395,8 @@ void handle_one_request(
                             write_http(socket, r, ec);
                         };
 
-                        std::vector<std::uint8_t> body_bytes(
-                            reinterpret_cast<const std::uint8_t*>(req.body().data()),
-                            reinterpret_cast<const std::uint8_t*>(req.body().data())
-                              + req.body().size());
+                        auto body_bytes = foxburrow::EncodedImageBytes::take_string(
+                            std::move(req.body()));
                         std::shared_ptr<foxburrow::Job> rest_job;
                         if (kind_str == "tag") {
                             rest_job = std::make_shared<foxburrow::TagJob>(
@@ -5427,7 +5436,7 @@ void handle_one_request(
                                     if (ec || !req.keep_alive()) break;
                                     continue;
                                 }
-                                p.init_image = body_bytes;
+                                p.init_image = std::move(body_bytes);
                                 p.denoising_strength =
                                     get_or<float>(q, "denoising_strength", 0.75f);
                             }

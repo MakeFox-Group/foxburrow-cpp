@@ -2,7 +2,7 @@
 #include "foxburrow/stage_resource_plan.hpp"
 #include <algorithm>
 namespace foxburrow {
-torch::Tensor ImagePreparationGraph::decode(const std::vector<std::uint8_t>& bytes,
+torch::Tensor ImagePreparationGraph::decode(const EncodedImageBytes& bytes,
                                             const ImageDecodePlan& plan) {
     if (!trace_) return decode_image_bytes(bytes.data(), bytes.size(), plan, allocate_);
     native_peak_ = std::max(native_peak_, checked_resource_add(trace_->live_bytes(), plan.peak_bytes));

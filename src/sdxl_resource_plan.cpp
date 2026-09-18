@@ -40,8 +40,14 @@ namespace {
 using Shape = std::vector<std::int64_t>;
 using PlannedValue = ResourceLiveness::Value;
 
-AutoencoderKL make_sdxl_vae_shape(const PreparedSdxlWeights& prepared,
-                                 std::size_t& resident, std::size_t& upload) {
+struct SdxlVaeShape {
+    AutoencoderKL model;
+    std::size_t resident = 0;
+    std::size_t upload = 0;
+    std::size_t streamed_forward = 0;
+};
+
+SdxlVaeShape make_sdxl_vae_shape(const PreparedSdxlWeights& prepared, bool encode) {
     std::unordered_map<std::string, Shape> shapes;
     const auto add = [&](std::string key, Shape shape) {
         if (key.starts_with("first_stage_model.")) key.erase(0, 18);
@@ -55,7 +61,7 @@ AutoencoderKL make_sdxl_vae_shape(const PreparedSdxlWeights& prepared,
             if (const auto* tensor = prepared.checkpoint->vae->get(key)) add(key, tensor->sizes().vec());
     } else throw std::logic_error("VAE planning preceded prepared source metadata");
     ShapeModuleConstructionScope construction;
-    AutoencoderKL model(true);
+    SdxlVaeShape result{AutoencoderKL(true)};
     const auto bind = [&](const std::string& name, const torch::Tensor& target) {
         const auto found = shapes.find(name);
         if (found == shapes.end() || found->second != target.sizes().vec())
@@ -63,14 +69,32 @@ AutoencoderKL make_sdxl_vae_shape(const PreparedSdxlWeights& prepared,
         const auto storage = at::empty(found->second,
             at::TensorOptions().device(at::kMeta).dtype(prepared.vae_dtype));
         bind_inference_tensor(target, storage);
-        resident = checked_resource_add(resident, aligned_device_tensor_bytes(storage.nbytes()));
-        upload = checked_resource_add(upload, storage.nbytes());
+        result.resident = checked_resource_add(
+            result.resident, aligned_device_tensor_bytes(storage.nbytes()));
+        result.upload = checked_resource_add(result.upload, storage.nbytes());
     };
-    for (const auto& entry : model->named_parameters()) bind(entry.key(), entry.value());
-    for (const auto& entry : model->named_buffers()) bind(entry.key(), entry.value());
-    model->eval();
-    return model;
+    for (const auto& entry : result.model->named_parameters()) bind(entry.key(), entry.value());
+    for (const auto& entry : result.model->named_buffers()) bind(entry.key(), entry.value());
+    result.model->eval();
+    for (const auto& [prefix, block] : result.model->stream_blocks(encode)) {
+        (void)prefix;
+        for (const auto& parameter : block->parameters())
+            result.streamed_forward = checked_resource_add(
+                result.streamed_forward, parameter.nbytes());
+        for (const auto& buffer : block->buffers())
+            result.streamed_forward = checked_resource_add(
+                result.streamed_forward, buffer.nbytes());
+    }
+    if (!result.upload || !result.streamed_forward)
+        throw std::logic_error("constructed VAE transfer representation has an empty branch");
+    return result;
 }
+}
+
+SdxlVaeTransferBytes sdxl_vae_transfer_bytes(
+    const PreparedSdxlWeights& prepared, bool encode) {
+    const auto shape = make_sdxl_vae_shape(prepared, encode);
+    return {shape.upload, shape.streamed_forward};
 }
 
 std::vector<StageResourcePlan> sdxl_vae_resource_plans(
@@ -120,17 +144,16 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
         tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
     }
     torch::NoGradGuard no_grad;
-    std::size_t resident = 0, upload = 0;
-    auto model = make_sdxl_vae_shape(prepared, resident, upload);
-    std::size_t maximum_block = 0, branch_upload = 0;
+    auto shape = make_sdxl_vae_shape(prepared, encode);
+    auto model = std::move(shape.model);
+    const auto resident = shape.resident;
+    const auto upload = shape.upload;
+    const auto branch_upload = shape.streamed_forward;
+    std::size_t maximum_block = 0;
     for (const auto& [prefix, block] : model->stream_blocks(encode)) {
         (void)prefix;
         const auto layout = module_layout(*block, prepared.vae_dtype);
         maximum_block = std::max(maximum_block, layout.bytes);
-        for (const auto& parameter : block->parameters())
-            branch_upload = checked_resource_add(branch_upload, parameter.nbytes());
-        for (const auto& buffer : block->buffers())
-            branch_upload = checked_resource_add(branch_upload, buffer.nbytes());
     }
     // Bus latents are already physically charged; CPU image sources have no
     // device storage until the exact upload expression below executes.

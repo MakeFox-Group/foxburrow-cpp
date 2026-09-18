@@ -1223,6 +1223,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                     continue;
             }
             stage.commit_resource_plan(cuda_index(), std::move(plan));
+            std::vector<JobReservation> established_reservations;
             {
                 std::lock_guard lock(stage_claim_mu_);
                 auto found = stage_claims_.find(stage.id());
@@ -1256,7 +1257,10 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 for (const auto& reservation_key : reservation_keys) {
                     auto reservation = job_reservations_.find(reservation_key);
                     if (reservation == job_reservations_.end()) continue;
-                    reservation->second.established = true;
+                    if (!reservation->second.established) {
+                        reservation->second.established = true;
+                        established_reservations.push_back(reservation->second);
+                    }
                     // This card is the destination again. A row marked moved
                     // during an earlier A→B handoff must become durable when a
                     // later branch returns B→A, or the next zero-claim gap
@@ -1264,9 +1268,10 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                     reservation->second.moved = false;
                 }
             }
-            for (const auto& member : claim_members)
+            for (const auto& reservation : established_reservations)
                 spdlog::info("[job-reservation] action=acquire job={} attempt={} family={} cuda={}",
-                             member.job, member.attempt, family, cuda_index_);
+                             reservation.job, reservation.attempt,
+                             reservation.family, cuda_index_);
             const auto& committed = selection->plan;
             spdlog::info("[stage-plan] job={} stage={} op={} cuda={} representation={} "
                          "tile={}x{}x{} batch={} attention_tile={} streamed={} "

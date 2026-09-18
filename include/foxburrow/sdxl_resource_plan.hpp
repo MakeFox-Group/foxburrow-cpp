@@ -7,6 +7,15 @@ namespace foxburrow {
 struct PreparedSdxlWeights;
 struct PreparedSdxlPrompts;
 struct GenerateParams;
+struct SdxlVaeTransferBytes {
+    std::size_t resident_upload = 0;
+    std::size_t streamed_forward = 0;
+};
+// Describe transfers from the same normalized module topology used by the
+// executable VAE plan. Source files may carry tensors that the runtime module
+// does not load, so their raw storage size is not an execution declaration.
+SdxlVaeTransferBytes sdxl_vae_transfer_bytes(
+    const PreparedSdxlWeights& prepared, bool encode);
 // Replays the actual VAE and its tiled wrapper on metadata tensors, retaining
 // the selected native algorithms and exact workspace-pool allocation sequence.
 std::vector<StageResourcePlan> sdxl_vae_resource_plans(

@@ -1018,17 +1018,9 @@ std::vector<ComponentTransferDemand> sdxl_vae_transfer_demand(const Stage& stage
         ComponentTransferDemand demand;
         demand.resident_key = keys.front();
         demand.resident_allowed = resident_allowed;
-        for (const auto& key : prepared->vae_representation->keys()) {
-            const auto* tensor = prepared->vae_representation->get(key);
-            if (!tensor) throw std::logic_error("prepared VAE transfer descriptor lost a tensor");
-            const auto bytes = static_cast<std::size_t>(tensor->nbytes());
-            demand.resident_upload_bytes = checked_resource_add(demand.resident_upload_bytes, bytes);
-            const bool branch = encode ? (key.starts_with("encoder.") || key.starts_with("quant_conv."))
-                : (key.starts_with("decoder.") || key.starts_with("post_quant_conv."));
-            if (branch) demand.streamed_forward_bytes = checked_resource_add(demand.streamed_forward_bytes, bytes);
-        }
-        if (!demand.resident_upload_bytes || !demand.streamed_forward_bytes)
-            throw std::logic_error("prepared VAE transfer descriptor has an empty branch");
+        const auto transfer = sdxl_vae_transfer_bytes(*prepared, encode);
+        demand.resident_upload_bytes = transfer.resident_upload;
+        demand.streamed_forward_bytes = transfer.streamed_forward;
         // Until inputs exist, tiling is unknown. One real branch forward is a
         // conservative demand bound, never an executable memory declaration.
         return std::vector<ComponentTransferDemand>{std::move(demand)};

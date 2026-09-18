@@ -5,7 +5,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 Current status, September 17: NOT READY. Live production work invalidated the
 earlier fixture result. Transient stage claims allowed two H3 jobs and SDXL to
 overlap on the RTX 5090, every observed H3 video failed, and a massive SDXL job
-took about 40 seconds. The local test daemon is stopped after the September 17 acceptance batch. Readiness requires the
+took about 40 seconds. The local loopback acceptance daemon is running the September 17 build-4 video batch. Readiness requires the
 restoration and real-protocol performance gates below.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
@@ -170,3 +170,19 @@ September 17 further source milestones (workload proof still pending):
 [ ] Prove resident/streamed SDXL and Anima result parity and stage-lifetime cleanup.
 [ ] Prove cold and warm massive hires at both 20 and 40 requested base steps.
 [ ] Complete actual bot roundtrips against the isolated local database.
+
+SEPTEMBER 17 — NEXT CONSOLIDATED SOURCE BATCH (NOT YET BUILT)
+[x] Replace staging-copy dependency on optional library OpenMP compilation with
+    INI-bounded, persistent NUMA-local copy workers; keep DMA fences and stream
+    ordering. Avoid holding partial waves while waiting for more buffers.
+[x] Add SDXL CLIP transformer-block streaming with actual prompt-chunk transfer
+    accounting and stage-scoped mutation/session protection.
+[x] Share exact eligible SDXL denoise metadata plans; coalesce concurrent builds
+    and measure actual build/reuse cost. Keep live placement/claims independent.
+[ ] Prove the new staging throughput and resident/streamed CLIP parity.
+[ ] Complete SDXL VAE streaming and prepared host binding.
+
+Build-4 video evidence in progress: eight H3 jobs returned valid decoded video
+and audio; cached 5s was 27.963s request-to-result, fresh 5s was 46.166/57.662s.
+The 5s performance gate therefore FAILS. First fresh 10s returned in 72.015s.
+These measurements precede the next staging/allocator source batch.

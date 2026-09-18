@@ -6,6 +6,8 @@
 #include <torch/torch.h>
 
 namespace foxburrow {
+class Weights;
+class StreamedBlockSequence;
 
 // HF-style CLIP-L text encoder (openai/clip-vit-large-patch14).
 // Hidden=768, layers=12, heads=12, FFN=3072, vocab=49408, max_pos=77.
@@ -64,6 +66,9 @@ struct CLIPLEncoderInnerImpl : torch::nn::Module {
 TORCH_MODULE(CLIPLEncoderInner);
 
 struct CLIPLEncoderImpl : torch::nn::Module {
+    std::shared_ptr<const Weights> stream_host;
+    std::string stream_tenant;
+    std::shared_ptr<StreamedBlockSequence> stream_session;
     CLIPLEncoderImpl(int hidden_size = 768,
                      int num_heads  = 12,
                      int ffn_size   = 3072,

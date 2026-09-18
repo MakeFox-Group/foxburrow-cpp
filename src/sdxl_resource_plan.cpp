@@ -24,9 +24,14 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <functional>
+#include <future>
+#include <mutex>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
+#include <spdlog/spdlog.h>
 
 namespace foxburrow {
 namespace {
@@ -142,6 +147,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
 namespace {
 class ClipStorageTrace {
 public:
+    std::size_t block_resident_bytes = 0, block_initial_upload = 0, block_stage_upload = 0;
     ClipStorageTrace(StageResourcePlan& plan, const PreparedSdxlWeights& prepared, const Gpu& card)
         : plan(plan), dtype(prepared.inference_dtype), card(card),
           left(*prepared.checkpoint->clip_l), right(*prepared.checkpoint->clip_g) {
@@ -237,6 +243,8 @@ public:
         PlannedValue sequence;
         const auto layers = g ? right_layers : left_layers - 1;
         for (int layer_index = 0; layer_index < layers; ++layer_index) {
+            block_stage_upload = checked_resource_add(block_stage_upload,
+                layer_uploads[g ? 1 : 0].at(layer_index));
             const auto name = (g ? "transformer.resblocks." : "encoder.layers.") + std::to_string(layer_index);
             h = layer(h, weights, name, g);
             if (g && layer_index + 1 == right_layers - 1) sequence = h;
@@ -323,6 +331,8 @@ private:
             const auto name = (g ? "transformer.resblocks." : "encoder.layers.") + std::to_string(count);
             const auto probe = name + (g ? ".attn.in_proj_weight" : ".self_attn.q_proj.weight");
             if (!weights.get(probe)) break;
+            const auto before_resident = plan.resident_weights_bytes;
+            const auto before_upload = plan.initial_h2d_bytes;
             if (g) {
                 add(weights, probe); add(weights, name + ".attn.in_proj_bias");
                 affine(weights, name + ".attn.out_proj");
@@ -334,6 +344,11 @@ private:
                 affine(weights, name + ".layer_norm1"); affine(weights, name + ".layer_norm2");
                 affine(weights, name + ".mlp.fc1"); affine(weights, name + ".mlp.fc2");
             }
+            block_resident_bytes = checked_resource_add(block_resident_bytes,
+                plan.resident_weights_bytes - before_resident);
+            const auto upload = plan.initial_h2d_bytes - before_upload;
+            block_initial_upload = checked_resource_add(block_initial_upload, upload);
+            layer_uploads[g ? 1 : 0].push_back(upload);
         }
         if (count != (g ? 32 : 12)) throw std::logic_error("CLIP prepared layer count differs from executable architecture");
         if (g) right_layers = count; else left_layers = count;
@@ -344,6 +359,7 @@ private:
     const Weights& left;
     const Weights& right;
     int left_layers = 0, right_layers = 0;
+    std::vector<std::size_t> layer_uploads[2];
 };
 }
 
@@ -359,13 +375,44 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
     plan.activation_bytes = trace.memory.peak_bytes();
     plan.workspace_reuse_bytes = trace.memory.graph_pool_bytes();
     plan.complete = prepared.baked || prepared.stack.empty();
-    return {std::move(plan)};
+    std::vector<StageResourcePlan> alternatives;
+    if (!runtime_tuning().stream_always("sdxl_clip")) alternatives.push_back(plan);
+    ModuleLayout left, right;
+    {
+        ShapeModuleConstructionScope shape;
+        // One representative layer per fixed SDXL encoder architecture; do
+        // not construct both complete encoders on the scheduler's CPU path.
+        CLIPLEncoderLayer l(768, 12, 3072);
+        CLIPGResBlock g(1280, 20, 5120);
+        left = module_layout(*l, prepared.inference_dtype);
+        right = module_layout(*g, prepared.inference_dtype);
+    }
+    const auto* dispatcher = dispatcher_for_generate();
+    const auto forced_depth = runtime_tuning().prefetch_depth_override;
+    const int maximum_depth = forced_depth > 0 ? forced_depth
+        : (dispatcher ? std::max(1, dispatcher->defaults().prefetch_depth) : 1);
+    for (int depth = forced_depth > 0 ? maximum_depth : 1; depth <= maximum_depth; ++depth) {
+        auto streamed = plan;
+        streamed.streamed = true;
+        streamed.prefetch_depth = depth;
+        streamed.representation += ":stream=" + std::to_string(depth);
+        for (auto& key : streamed.retained_components) key = sdxl_clip_streamed_key(key);
+        streamed.resident_weights_bytes -= trace.block_resident_bytes;
+        streamed.initial_h2d_bytes -= trace.block_initial_upload;
+        streamed.h2d_bytes_per_forward = trace.block_stage_upload;
+        streamed.streaming_layouts = {{"clip-l-layer", left.hash, left.bytes},
+                                     {"clip-g-layer", right.hash, right.bytes}};
+        streamed.streaming_ring_bytes = checked_resource_mul(
+            checked_resource_add(left.bytes, right.bytes), static_cast<std::size_t>(depth + 1));
+        alternatives.push_back(std::move(streamed));
+    }
+    return alternatives;
 }
 
 }  // namespace foxburrow
 
 namespace foxburrow {
-std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
+static std::vector<StageResourcePlan> build_sdxl_denoise_resource_plans(
     const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,
     const GenerateParams& request, const Gpu& card, bool hires, int width, int height,
     const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer) {
@@ -470,5 +517,162 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         }
     }
     return alternatives;
+}
+
+namespace {
+// Length-prefixed strings and exact scalar bits avoid delimiter collisions and
+// rounded float keys. This describes a metadata replay, never a live claim.
+struct DenoiseTemplateKey {
+    std::string bytes;
+    template<class T> void scalar(T value) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        bytes.append(reinterpret_cast<const char*>(&value), sizeof(value));
+    }
+    void text(const std::string& value) {
+        scalar(value.size());
+        bytes.append(value);
+    }
+    void tensor(const at::Tensor& value) {
+        scalar(value.defined());
+        if (!value.defined()) return;
+        scalar(value.scalar_type()); scalar(value.layout());
+        scalar(value.device().type()); scalar(value.device().index());
+        scalar(value.storage_offset()); scalar(value.dim());
+        for (const auto extent : value.sizes()) scalar(extent);
+        for (const auto stride : value.strides()) scalar(stride);
+    }
+};
+
+std::string sdxl_denoise_template_key(const PreparedSdxlWeights& prepared,
+    const SDXLPipeline::EncodedPrompts& conditioning, const GenerateParams& request,
+    const Gpu& card, bool hires, int width, int height,
+    const std::vector<torch::Tensor>& inputs) {
+    DenoiseTemplateKey key;
+    key.text("sdxl-denoise-template-v1");
+    key.text(card.uuid()); key.scalar(card.cuda_index());
+    key.scalar(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
+    key.scalar(at::globalContext().deterministicCuDNN());
+    key.scalar(at::globalContext().allowTF32CuDNN());
+    key.scalar(at::globalContext().allowTF32CuBLAS());
+    key.scalar(runtime_tuning().stream_always("sdxl_unet"));
+    key.scalar(runtime_tuning().prefetch_depth_override);
+    const auto* dispatcher = dispatcher_for_generate();
+    key.scalar(dispatcher ? dispatcher->defaults().prefetch_depth : 1);
+    key.text(prepared.unet_key.hash.digest.hex());
+    key.scalar(prepared.inference_dtype);
+    key.scalar(prepared.checkpoint->v_pred); key.scalar(prepared.checkpoint->ztsnr);
+    const auto& tuning = prepared.unet_tuning;
+    key.scalar(tuning.fp8_enabled); key.scalar(tuning.fp8_per_channel);
+    key.scalar(tuning.fp8_protect_ffn_down); key.scalar(tuning.fp8_act_headroom);
+    key.scalar(tuning.fp8_dynamic_act); key.scalar(tuning.fp8_calib_forwards);
+    key.scalar(hires); key.scalar(width); key.scalar(height);
+    key.scalar(request.width); key.scalar(request.height);
+    key.scalar(request.steps); key.scalar(request.cfg_scale);
+    key.text(request.sampler); key.text(request.scheduler);
+    key.scalar(request.prediction); key.scalar(request.zsnr);
+    key.scalar(request.hires_upscale); key.scalar(request.hires_steps);
+    key.scalar(request.hires_denoise); key.text(request.hires_upscaler);
+    key.scalar(request.cache_interval); key.scalar(request.cache_branch_id);
+    key.scalar(request.hires_cache_interval);
+    key.text(request.positive_prompt); key.text(request.negative_prompt);
+    key.text(request.regional_mode); key.scalar(request.regional_base_ratio);
+    key.scalar(request.denoising_strength); key.scalar(request.inpaint_full_res);
+    // Only unmasked/no-variation requests reach this function. Seed changes
+    // tensor contents but cannot change their shapes or this sampler's graph.
+    key.scalar(request.subseed_strength);
+    key.scalar(inputs.size());
+    for (const auto& input : inputs) key.tensor(input);
+    std::vector<std::string> prompts;
+    for (const auto& [text, encoded] : conditioning.by_text) {
+        (void)encoded;
+        prompts.push_back(text);
+    }
+    std::sort(prompts.begin(), prompts.end());
+    key.scalar(prompts.size());
+    for (const auto& text : prompts) {
+        const auto& encoded = conditioning.by_text.at(text);
+        key.text(text); key.scalar(encoded.num_chunks);
+        key.tensor(encoded.sequence); key.tensor(encoded.pooled);
+    }
+    return std::move(key.bytes);
+}
+
+using DenoiseTemplates = std::vector<StageResourcePlan>;
+struct DenoiseTemplateEntry {
+    std::shared_future<std::shared_ptr<const DenoiseTemplates>> ready;
+};
+}
+
+std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
+    const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,
+    const GenerateParams& request, const Gpu& card, bool hires, int width, int height,
+    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer) {
+    if (!prepared.unet_representation || !conditioning.valid()) return {};
+    const auto build = [&] {
+        return build_sdxl_denoise_resource_plans(prepared, conditioning, request,
+            card, hires, width, height, inputs, tokenizer);
+    };
+    // Complex prompt graphs, crop/mask preparation and variation blending keep
+    // per-attempt replay until their exact structural signatures are defined.
+    // Never widen this eligibility using only dimensions or a checkpoint name.
+    const bool plain = request.init_image.empty() && request.init_mask.empty()
+        && request.end_image.empty() && request.resolved_loras.empty()
+        && request.subseed_strength == 0.0f && !generate_needs_advanced_cond(request)
+        && (!request.prepared_inpaint ||
+            (!request.prepared_inpaint->active && !request.prepared_inpaint->full_res));
+    if (!plain) return build();
+    const auto key = sdxl_denoise_template_key(prepared, conditioning, request,
+        card, hires, width, height, inputs);
+    static std::mutex cache_mu;
+    static std::unordered_map<std::string, std::shared_ptr<DenoiseTemplateEntry>> cache;
+    constexpr std::size_t max_templates = 128;
+    std::shared_ptr<DenoiseTemplateEntry> entry;
+    std::shared_ptr<std::promise<std::shared_ptr<const DenoiseTemplates>>> producer;
+    {
+        std::lock_guard lock(cache_mu);
+        if (const auto found = cache.find(key); found != cache.end()) entry = found->second;
+        else {
+            producer = std::make_shared<std::promise<std::shared_ptr<const DenoiseTemplates>>>();
+            entry = std::make_shared<DenoiseTemplateEntry>();
+            entry->ready = producer->get_future().share();
+            if (cache.size() == max_templates) {
+                const auto victim = std::find_if(cache.begin(), cache.end(), [](const auto& candidate) {
+                    return candidate.second->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                });
+                if (victim != cache.end()) cache.erase(victim);
+            }
+            // Do not evict an in-flight publication or let metadata grow
+            // unbounded. At a fully busy ceiling this caller builds uncached.
+            if (cache.size() < max_templates) cache.emplace(key, entry);
+        }
+    }
+    const auto begin = std::chrono::steady_clock::now();
+    if (producer) {
+        try {
+            auto plans = build();
+            for (auto& plan : plans) {
+                if (!plan.prepared_models.empty() || plan.retained_input_bytes || plan.input_copy_bytes)
+                    throw std::logic_error("shared denoise template captured attempt ownership");
+                plan.retained_components.clear();
+            }
+            producer->set_value(std::make_shared<const DenoiseTemplates>(std::move(plans)));
+        } catch (...) {
+            producer->set_exception(std::current_exception());
+            std::lock_guard lock(cache_mu);
+            const auto found = cache.find(key);
+            if (found != cache.end() && found->second == entry) cache.erase(found);
+            throw;
+        }
+    }
+    auto plans = *entry->ready.get();
+    for (auto& plan : plans)
+        plan.retained_components = {plan.streamed ? sdxl_unet_streamed_key(prepared.unet_key) : prepared.unet_key};
+    const double elapsed = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - begin).count();
+    spdlog::info("[resource-template] family=sdxl op={} cuda={} width={} height={} steps={} outcome={} elapsed_ms={:.3f}",
+        hires ? "denoise_hires" : "denoise_base", card.cuda_index(), width, height,
+        hires && request.hires_steps > 0 ? request.hires_steps : request.steps,
+        producer ? "build" : "reuse", elapsed);
+    return plans;
 }
 }

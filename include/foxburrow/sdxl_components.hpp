@@ -44,7 +44,8 @@ template <class Encoder>
 class ClipModel final : public Model<Encoder> {
 public:
     ClipModel(ContentKey key, std::string label, c10::ScalarType dtype, double evict_priority,
-              std::shared_ptr<const SDXLCheckpoint> ckpt_pin, const char* subkind);
+              std::shared_ptr<const SDXLCheckpoint> ckpt_pin, const char* subkind, bool streamed = false);
+    [[nodiscard]] bool streamed() const noexcept override { return streamed_; }
 
     // host_bytes() is Model<>'s amortised default now: this master OWNS its
     // CLIP slice (ModelBase::master_) rather than pinning the whole checkpoint
@@ -72,6 +73,7 @@ private:
     c10::ScalarType                       dtype_;
     double                                evict_priority_;
     const char*                           subkind_;
+    bool                                  streamed_ = false;
 };
 
 using ClipLModel = ClipModel<CLIPLEncoder>;
@@ -85,7 +87,7 @@ public:
     std::shared_ptr<ClipModel<Encoder>> get_or_produce(
         const ContentKey& key, const std::string& label, c10::ScalarType dtype,
         double evict_priority, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
-        const char* subkind);
+        const char* subkind, bool streamed = false);
 
 
     // No map and no mutex: masters live in ModelPool now, under its budget,
@@ -94,6 +96,7 @@ public:
 
 ClipStore<CLIPLEncoder>& clip_l_store();
 ClipStore<CLIPGEncoder>& clip_g_store();
+ContentKey sdxl_clip_streamed_key(ContentKey resident);
 
 // ---------------------------------------------------------------------------
 // UNet, clean or LoRA-baked.

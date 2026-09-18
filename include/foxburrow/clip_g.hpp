@@ -8,6 +8,8 @@
 #include <utility>
 
 namespace foxburrow {
+class Weights;
+class StreamedBlockSequence;
 
 // OpenCLIP-G text encoder (CLIP-bigG-14-laion2B). Used as SDXL's second text encoder.
 // Hidden=1280, layers=32, heads=20, FFN=5120, vocab=49408, max_pos=77.
@@ -69,6 +71,9 @@ struct CLIPGTransformerImpl : torch::nn::Module {
 TORCH_MODULE(CLIPGTransformer);
 
 struct CLIPGEncoderImpl : torch::nn::Module {
+    std::shared_ptr<const Weights> stream_host;
+    std::string stream_tenant;
+    std::shared_ptr<StreamedBlockSequence> stream_session;
     CLIPGEncoderImpl(int hidden_size = 1280,
                      int num_heads  = 20,
                      int ffn_size   = 5120,

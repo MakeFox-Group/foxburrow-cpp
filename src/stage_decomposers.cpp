@@ -645,7 +645,10 @@ public:
         const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
         if (!prepared || !req.prepared_prompts)
             throw std::logic_error("CLIP resource plan preceded CPU preparation");
-        return cached_resource_plans(card.uuid() + ":" + req.prepared_sdxl->commitment(), [&] {
+        return cached_resource_plans(card.uuid() + ":" + req.prepared_sdxl->commitment()
+            + ":clip-stream=" + std::to_string(runtime_tuning().stream_always("sdxl_clip"))
+            + ":prefetch=" + std::to_string(dispatcher_for_generate()->defaults().prefetch_depth)
+            + ":prefetch-override=" + std::to_string(runtime_tuning().prefetch_depth_override), [&] {
             return sdxl_text_resource_plans(*prepared, *req.prepared_prompts, card, keep_set(card));
         });
     }
@@ -858,6 +861,8 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
         const bool share_template = plain_request &&
             (!encode || !source_prepared_pixels || req.prepared_inpaint->encode_image.device().is_cpu());
         const auto template_key = card.uuid() + input_key + ":vae=" + prepared->vae_commitment
+            + ":encode=" + std::to_string(encode)
+            + ":prepared-pixels=" + std::to_string(source_prepared_pixels)
             + ":dtype=" + std::to_string(static_cast<int>(prepared->vae_dtype))
             + ":infer=" + std::to_string(static_cast<int>(prepared->inference_dtype))
             + ":w=" + std::to_string(width) + ":h=" + std::to_string(height)

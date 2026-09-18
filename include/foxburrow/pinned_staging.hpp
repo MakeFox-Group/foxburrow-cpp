@@ -83,6 +83,7 @@ public:
 
 private:
     PinnedStagingRing() = default;
+    class CopyPool;
 
     struct Buf {
         void*       ptr = nullptr;
@@ -93,6 +94,9 @@ private:
     // Per-device sub-ring: its own pinned buffers, device-bound events, and a
     // free list guarded by `mu`.
     struct DeviceRing {
+        DeviceRing();
+        ~DeviceRing();
+        std::unique_ptr<CopyPool> copy_pool;
         std::mutex                mu;
         std::condition_variable   cv;
         std::vector<Buf>          bufs;

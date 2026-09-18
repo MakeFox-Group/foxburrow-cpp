@@ -216,6 +216,10 @@ void await_retire(int dev, TenantId t) {
 }  // namespace
 
 CLIPLEncoder& SDXLPipeline::get_clip_l() {
+  const auto plan = StageResourcePlanScope::current();
+  const bool streamed = plan && plan->streamed;
+  if (clip_l_loaded_ && static_cast<bool>(clip_l_->stream_host) != streamed)
+      release_clip_l_handle();
   // PIN-OR-RETRY (prod 2026-08-16 NaN storm). This pin used to be taken
   // blind: when the row retired between copy_on and here, the encoder ran
   // UNPINNED, a concurrent same-layout load could refill its slot mid-encode,
@@ -250,8 +254,8 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
         // the same text encoder share one master and one residency entry.
         const ContentKey key{ModelRef{ModelFamily::SDXL, ModelSubkind::SdxlClipL, lbl},
                              component_representation_hash(sdxl_ckpt_->clip_l_payload, inference_dtype_, "clip_l")};
-        auto model = clip_l_store().get_or_produce(key, lbl, inference_dtype_, evp,
-                                                   sdxl_ckpt_, "clip_l");
+        auto model = clip_l_store().get_or_produce(streamed ? sdxl_clip_streamed_key(key) : key,
+            lbl, inference_dtype_, evp, sdxl_ckpt_, "clip_l", streamed);
         Gpu& card      = Gpus::instance().card(device_.index());
         // ONE owning snapshot — see get_unet for why four separate lookups was a
         // race rather than four reads of the same thing.
@@ -330,6 +334,10 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
 }
 
 CLIPGEncoder& SDXLPipeline::get_clip_g() {
+  const auto plan = StageResourcePlanScope::current();
+  const bool streamed = plan && plan->streamed;
+  if (clip_g_loaded_ && static_cast<bool>(clip_g_->stream_host) != streamed)
+      release_clip_g_handle();
   // PIN-OR-RETRY — see get_clip_l. A displaced CLIP-G is the WORST of the
   // four: wrong conditioning at a valid-looking output, no tripwire.
   // A confirmed weight TEAR drops the copy (drop_from) but that alone leaves
@@ -352,8 +360,8 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
         }
         const ContentKey key{ModelRef{ModelFamily::SDXL, ModelSubkind::SdxlClipG, lbl},
                              component_representation_hash(sdxl_ckpt_->clip_g_payload, inference_dtype_, "clip_g")};
-        auto model = clip_g_store().get_or_produce(key, lbl, inference_dtype_, evp,
-                                                   sdxl_ckpt_, "clip_g");
+        auto model = clip_g_store().get_or_produce(streamed ? sdxl_clip_streamed_key(key) : key,
+            lbl, inference_dtype_, evp, sdxl_ckpt_, "clip_g", streamed);
         Gpu& card      = Gpus::instance().card(device_.index());
         // ONE owning snapshot — see get_unet.
         const DeviceCopy copy = model->copy_on(card);
@@ -587,11 +595,13 @@ LoraScope SDXLPipeline::access_unet(const std::string& want_sig) {
 }
 
 LoraScope SDXLPipeline::access_clip_l(const std::string& want_sig) {
-    return LoraScope(clip_l_mu_, clip_l_sig_, want_sig);
+    return LoraScope(clip_l_mu_, clip_l_sig_, want_sig,
+        clip_l_loaded_ && static_cast<bool>(clip_l_->stream_host));
 }
 
 LoraScope SDXLPipeline::access_clip_g(const std::string& want_sig) {
-    return LoraScope(clip_g_mu_, clip_g_sig_, want_sig);
+    return LoraScope(clip_g_mu_, clip_g_sig_, want_sig,
+        clip_g_loaded_ && static_cast<bool>(clip_g_->stream_host));
 }
 
 AutoencoderKL SDXLPipeline::get_vae() {

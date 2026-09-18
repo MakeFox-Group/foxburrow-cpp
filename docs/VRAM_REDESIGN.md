@@ -1667,3 +1667,32 @@ Build3 acceptance follow-up (daemon source24740997 plus H3 load telemetry):
   and H2D submission time, and capture bounded context-query caller stacks.
   Resident/streamed Anima and SDXL integration is proceeding as a coherent
   implementation batch; source completion does not establish acceptance.
+
+### September 17: build-4 acceptance and next source batch
+
+Build-4 (d348bc66) linked successfully and is serving only the existing loopback
+acceptance overlay; the original INI remains unchanged. Run
+`7ab766355abf455c8549aec95538b80d` has completed the first nine H3 cases without
+execution/output failures. Cached 5s returned in 27.963s; fresh 5s returned in
+46.166/57.662s and fail the <=30s gate. Cached 10s returned in 60.251–66.685s;
+first fresh 10s returned in 72.015s. The full report is pending.
+
+Staging counters at 151.77 GiB showed 63.719s CPU-copy wall versus 0.263s CUDA
+submission and 0.038s event wait. The compiled staging translation unit lacks
+-fopenmp, and the installed ATen parallel_for header consequently executes its
+serial fallback. Replaced that helper with persistent bounded NUMA-local workers
+using the existing INI worker count, including partitioning large individual
+chunks. Buffer acquisition no longer holds partial waves while waiting for
+additional buffers. DMA completion ownership and submission order are preserved.
+This source is not yet built or performance-validated.
+
+The same unbuilt batch adds shared CLIP block streaming, prompt-chunk upload
+accounting, protected sessions and parity fixtures; bounded/coalesced exact SDXL
+denoise plan reuse and timing; corrected VAE operation flags in template keys.
+SDXL VAE streaming implementation is ongoing, not complete. Startup driver-201
+backtraces identified the runner CUDAGuard querying before cudaSetDevice; source
+now establishes the context first. Other driver diagnostics remain under review.
+
+The actual local C# bot integration executable builds cleanly and has an isolated
+loopback MariaDB schema prepared; its real submission/cancellation/persistence
+roundtrip remains to run after video timing finishes. No remote modifications.

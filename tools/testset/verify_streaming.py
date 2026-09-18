@@ -9,7 +9,7 @@ import re
 from PIL import Image
 
 
-def read_run(directory, representation, family):
+def read_run(directory, representation, family, component):
     summary = json.loads((directory / "summary.json").read_text())
     if summary.get("passed") is not True:
         raise ValueError(f"{representation} workload did not pass all daemon assertions")
@@ -26,7 +26,8 @@ def read_run(directory, representation, family):
         row = by_index[index]
         if row.get("status") != "ok" or row.get("case") != request.get("_case"):
             raise ValueError(f"{representation} case {index} did not return its expected result")
-        operation = r"anima_dit_sample" if family == "anima" else r"sdxl_denoise_(?:base|hires)"
+        operation = (r"sdxl_text_encode" if component == "text" else
+                     (r"anima_dit_sample" if family == "anima" else r"sdxl_denoise_(?:base|hires)"))
         pattern = re.compile(r"\[stage-plan\] job=" + re.escape(row["job_id"]) +
                              r" stage=\S+ op=" + operation +
                              r" cuda=\d+ representation=\S+ .*? streamed=(true|false)\b")
@@ -48,9 +49,12 @@ def main():
     parser.add_argument("resident", type=Path)
     parser.add_argument("streamed", type=Path)
     parser.add_argument("--family", choices=("anima", "sdxl"), required=True)
+    parser.add_argument("--component", choices=("denoise", "text"), default="denoise")
     args = parser.parse_args()
-    resident_jobs, resident = read_run(args.resident, "resident", args.family)
-    streamed_jobs, streamed = read_run(args.streamed, "streamed", args.family)
+    if args.component == "text" and args.family != "sdxl":
+        parser.error("text-component comparison currently covers SDXL CLIP only")
+    resident_jobs, resident = read_run(args.resident, "resident", args.family, args.component)
+    streamed_jobs, streamed = read_run(args.streamed, "streamed", args.family, args.component)
     if resident_jobs != streamed_jobs:
         raise ValueError("resident and streamed runs submitted different requests")
     mismatches = [index for index, pair in enumerate(zip(resident, streamed)) if pair[0] != pair[1]]

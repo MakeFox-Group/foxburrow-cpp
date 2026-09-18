@@ -35,13 +35,18 @@
 
 namespace foxburrow {
 
+ContentKey sdxl_clip_streamed_key(ContentKey resident) {
+    resident.hash = payload_hash_of(resident.hash.digest.hex() + ":streamed-clip");
+    return resident;
+}
+
 template <class Encoder>
 ClipModel<Encoder>::ClipModel(ContentKey key, std::string label, c10::ScalarType dtype,
                               double evict_priority,
                               std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
-                              const char* subkind)
+                              const char* subkind, bool streamed)
     : Model<Encoder>(std::move(key)), label_(std::move(label)), dtype_(dtype),
-      evict_priority_(evict_priority), subkind_(subkind)
+      evict_priority_(evict_priority), subkind_(subkind), streamed_(streamed)
 {
     // TAKE OWNERSHIP OF THIS COMPONENT'S SLICE, not a pin on the whole bag.
     // The bag may now be evicted from the pool independently; this master keeps
@@ -56,6 +61,7 @@ ClipModel<Encoder>::ClipModel(ContentKey key, std::string label, c10::ScalarType
 template <class Encoder>
 DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
 {
+    torch::NoGradGuard no_grad;
     fb::AllocOwnerScope _own(this->alloc_owner_ref());
     constexpr bool kIsL = std::is_same_v<Encoder, CLIPLEncoder>;
     constexpr const char* kName  = kIsL ? "CLIP-L" : "CLIP-G";
@@ -73,19 +79,43 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
     }
     const Weights& weights = *this->master();
 
-    auto model = std::make_shared<Encoder>();
+    std::shared_ptr<Encoder> model;
+    { ShapeModuleConstructionScope shape; model = std::make_shared<Encoder>(); }
     const auto before = allocated_bytes_on(dev);
     // A baked checkpoint's CLIP is a VARIANT of the clean master's bytes: fill
     // under this variant's own tenant (component_tenant(label_, subkind_), the
     // name the residency row and alloc_owner_name() use), or the slot carries
     // the clean name while the bytes are baked -- the mismatch UnetModel's
     // fill_tenant closes.
-    load_module_from_weights(*model, weights, dev, dtype_, kName, component_tenant(label_, subkind_));
+    const auto tenant = component_tenant(label_, subkind_)
+        + (streamed_ ? ":streamed:" + this->key().hash.digest.hex() : "");
+    if (streamed_) {
+        const std::string prefix = kIsL ? "encoder.layers." : "transformer.resblocks.";
+        fb::LifetimeScope lifetime(fb::Lifetime::Weights);
+        fb::WeightTenantScope owner(tenant);
+        const auto bind = [&](auto entries) {
+            for (const auto& entry : entries) {
+                auto target = entry.value();
+                if (!target.defined() || !target.numel()) continue;
+                const auto* source = weights.get(entry.key());
+                if (!source || source->sizes() != target.sizes() || source->scalar_type() != dtype_)
+                    throw std::logic_error("CLIP prepared streaming tensor differs: " + entry.key());
+                bind_inference_tensor(target, entry.key().starts_with(prefix)
+                    ? at::empty(source->sizes(), source->options().device(at::kMeta))
+                    : transfer_prepared_tensor(*source, dev));
+            }
+        };
+        bind((*model)->named_parameters(true)); bind((*model)->named_buffers(true));
+        (*model)->stream_host = this->master();
+        (*model)->stream_tenant = tenant;
+    } else {
+        load_module_from_weights(*model, weights, dev, dtype_, kName, tenant);
+    }
     const auto after = allocated_bytes_on(dev);
 
     const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
     const std::size_t module_bytes = resident_module_bytes(**model, dev);
-    const std::size_t measured     = std::max(delta_bytes, module_bytes);
+    const std::size_t measured     = streamed_ ? module_bytes : std::max(delta_bytes, module_bytes);
 
     // 7.6.4 bandwidth-ledger feed -- the text encoders' H2D load is a real
     // upstream PCIe sample, exactly as it was through ComponentModuleCache.
@@ -107,7 +137,8 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
     // `measured`, not the bare module footprint — module_bytes.hpp's floor
     // contract is "callers take max(...) so the registry never under-counts",
     // which UnetModel and ComponentModel already follow.
-    DeviceCopy copy(model, measured);
+    DeviceCopy copy(model, measured, streamed_ ? DeviceCopy::Form::Streamed : DeviceCopy::Form::Full,
+                    streamed_ ? weights.bytes() : measured);
     // Writer fence recorded here, BEFORE register_model (round-6 + re-audit):
     // see the block comment in ComponentModel::materialise. A throw after
     // registration would strand a live, undroppable residency row.
@@ -116,6 +147,7 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
         ComponentTenancy re;
         re.family         = "sdxl";
         re.subkind        = subkind_;
+        re.tenant         = tenant;
         re.label          = label_;
         re.bytes          = measured;   // the floor contract, as above
         re.payload        = this->key().hash;
@@ -145,12 +177,12 @@ template <class Encoder>
 std::shared_ptr<ClipModel<Encoder>> ClipStore<Encoder>::get_or_produce(
     const ContentKey& key, const std::string& label, c10::ScalarType dtype,
     double evict_priority, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
-    const char* subkind)
+    const char* subkind, bool streamed)
 {
     auto& pool = ModelCache::system().pool_for(key.type());
     auto base = pool.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
         return std::make_shared<ClipModel<Encoder>>(key, label, dtype, evict_priority,
-                                                    ckpt, subkind);
+                                                    ckpt, subkind, streamed);
     });
     auto m = std::dynamic_pointer_cast<ClipModel<Encoder>>(base);
     if (!m) {

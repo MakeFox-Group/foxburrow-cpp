@@ -12,7 +12,6 @@
 #include "foxburrow/gpus.hpp"      // local sticky-fault exclusion
 
 #include <c10/cuda/CUDAGuard.h>
-#include <ATen/Parallel.h>
 #include <ATen/ops/empty.h>
 #include <spdlog/spdlog.h>
 
@@ -22,6 +21,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace foxburrow {
 
@@ -75,6 +75,85 @@ void note_staging_cuda_error(int device_index, const char* what, cudaError_t e) 
 }
 
 }  // namespace
+
+// Copies must not depend on the inference library's optional OpenMP build or
+// process-wide intraop pool. Keep a bounded set of NUMA-local workers per card;
+// concurrent uploaders share it without multiplying their CPU parallelism.
+class PinnedStagingRing::CopyPool {
+public:
+    struct Slice { void* destination; const void* source; std::size_t bytes; };
+    struct Batch {
+        std::vector<Slice> slices;
+        std::size_t next = 0;
+        std::mutex mutex;
+        std::condition_variable done;
+        std::size_t remaining = 0;
+    };
+
+    CopyPool(std::size_t count, int node) {
+        try {
+            for (std::size_t i = 0; i < count; ++i)
+                workers_.emplace_back([this, node] {
+                    if (node >= 0) numa::bind_thread_to_node(node);
+                    for (;;) {
+                        std::shared_ptr<Batch> batch;
+                        Slice slice;
+                        {
+                            std::unique_lock lock(mutex_);
+                            ready_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+                            if (queue_.empty()) return;
+                            batch = queue_.front();
+                            slice = batch->slices[batch->next++];
+                            if (batch->next == batch->slices.size()) queue_.pop_front();
+                        }
+                        std::memcpy(slice.destination, slice.source, slice.bytes);
+                        {
+                            std::lock_guard lock(batch->mutex);
+                            if (--batch->remaining == 0) batch->done.notify_one();
+                        }
+                    }
+                });
+        } catch (...) {
+            stop();
+            throw;
+        }
+    }
+    ~CopyPool() { stop(); }
+
+    void copy(std::shared_ptr<Batch> batch) {
+        if (batch->slices.empty()) return;
+        if (batch->slices.size() == 1) {
+            const auto& slice = batch->slices.front();
+            std::memcpy(slice.destination, slice.source, slice.bytes);
+            return;
+        }
+        batch->remaining = batch->slices.size();
+        {
+            std::lock_guard lock(mutex_);
+            queue_.push_back(batch);
+        }
+        ready_.notify_all();
+        std::unique_lock lock(batch->mutex);
+        batch->done.wait(lock, [&] { return batch->remaining == 0; });
+    }
+private:
+    void stop() noexcept {
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
+        }
+        ready_.notify_all();
+        for (auto& worker : workers_) if (worker.joinable()) worker.join();
+    }
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::deque<std::shared_ptr<Batch>> queue_;
+    std::vector<std::thread> workers_;
+    bool stopping_ = false;
+};
+
+PinnedStagingRing::DeviceRing::DeviceRing() = default;
+PinnedStagingRing::DeviceRing::~DeviceRing() = default;
 
 PinnedStagingRing& PinnedStagingRing::instance() {
     static PinnedStagingRing ring;
@@ -142,6 +221,7 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
         if (bound) numa::unbind_thread();
         if (allocation_error != cudaSuccess)
             throw_staging_cuda_error(static_cast<int>(dev), "boot staging allocation", allocation_error);
+        dr->copy_pool = std::make_unique<CopyPool>(copy_threads_, node);
         spdlog::info("PinnedStagingRing[dev {}]: {} × {:.0f} MiB pinned staging buffers "
                      "ready on NUMA node {} ({:.2f} GiB)",
                      dev, count_per_device_, buf_bytes_ / (1024.0 * 1024.0), node,
@@ -248,6 +328,10 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
             std::size_t idx;
             {
                 std::unique_lock<std::mutex> lk(dr.mu);
+                // Never hold a partial wave while waiting for another buffer:
+                // concurrent callers could otherwise each retain part of the
+                // pool and wait forever for the remaining part.
+                if (dr.free.empty() && !wave.empty()) break;
                 if (dr.free.empty()) dr.freelist_waits.fetch_add(1, std::memory_order_relaxed);
                 dr.cv.wait(lk, [&] {
                     return dr.transfer_failed.load(std::memory_order_acquire) || !dr.free.empty();
@@ -275,14 +359,23 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         }
 
         const auto copy_started = std::chrono::steady_clock::now();
-        at::parallel_for(0, static_cast<std::int64_t>(wave.size()), 1,
-            [&](std::int64_t begin, std::int64_t end) {
-                for (auto i = begin; i < end; ++i) {
-                    const auto& chunk = wave[static_cast<std::size_t>(i)];
-                    std::memcpy(dr.bufs[chunk.index].ptr,
-                                s + chunk.offset, chunk.bytes);
-                }
-            });
+        if (wave.size() == 1 && (wave.front().bytes < (std::size_t{1} << 20) || copy_threads_ == 1)) {
+            const auto& chunk = wave.front();
+            std::memcpy(dr.bufs[chunk.index].ptr, s + chunk.offset, chunk.bytes);
+        } else {
+            auto batch = std::make_shared<CopyPool::Batch>();
+            batch->slices.reserve(wave.size() * copy_threads_);
+            for (const auto& chunk : wave) {
+                // Model tensors smaller than one DMA chunk still benefit from
+                // CPU parallelism. Align partition boundaries to cache lines.
+                const auto part = ((chunk.bytes + copy_threads_ - 1) / copy_threads_ + 63) & ~std::size_t{63};
+                for (std::size_t at = 0; at < chunk.bytes; at += part)
+                    batch->slices.push_back({
+                        static_cast<std::byte*>(dr.bufs[chunk.index].ptr) + at,
+                        s + chunk.offset + at, std::min(part, chunk.bytes - at)});
+            }
+            dr.copy_pool->copy(std::move(batch));
+        }
 
         const auto submit_started = std::chrono::steady_clock::now();
         dr.h2d_cpu_copy_ns.fetch_add(static_cast<std::uint64_t>(

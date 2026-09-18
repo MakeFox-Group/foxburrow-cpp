@@ -1,5 +1,6 @@
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/clip_g.hpp"
+#include "foxburrow/block_prefetcher.hpp"
 
 #include "foxburrow/state_dict_loader.hpp"
 
@@ -133,12 +134,16 @@ CLIPGEncoderImpl::forward(const torch::Tensor& input_ids, int return_layer) {
 
     torch::Tensor h = x;
     torch::Tensor seq_out;  // captured at `target`-th layer
-    for (int i = 0; i < n; ++i) {
+    const auto layer = [&](std::size_t i) {
         h = transformer->resblocks[i]->as<CLIPGResBlockImpl>()->forward(h);
-        if (i + 1 == target) {
+        if (i + 1 == static_cast<std::size_t>(target)) {
             seq_out = h;  // hidden state after `target`-th layer (no ln_final)
         }
-    }
+    };
+    if (stream_host && !stream_session)
+        throw std::logic_error("streamed CLIP-G has no execution session");
+    if (stream_session) stream_session->run(0, n, layer);
+    else for (int i = 0; i < n; ++i) layer(i);
 
     // Pooled output: from FINAL layer + ln_final + select EOS row + @ text_projection.
     auto last = ln_final->forward(h);

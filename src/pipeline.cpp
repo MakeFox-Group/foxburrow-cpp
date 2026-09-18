@@ -7,6 +7,7 @@
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/weights.hpp"
+#include "foxburrow/block_prefetcher.hpp"
 #include <c10/util/ScopeExit.h>
 
 #include <limits>
@@ -1859,6 +1860,24 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     LoraScope clip_l_access = access_clip_l({});
     LoraScope clip_g_access = access_clip_g({});
     torch::NoGradGuard no_grad;
+    const auto release_streams = c10::make_scope_exit(
+        [l = clip_l->stream_host ? clip_l : CLIPLEncoder{nullptr},
+         g = clip_g->stream_host ? clip_g : CLIPGEncoder{nullptr}]() mutable {
+        if (l) l->stream_session.reset();
+        if (g) g->stream_session.reset();
+    });
+    const auto begin_stream = [&](auto& encoder, torch::nn::ModuleList& layers, const std::string& prefix) {
+        if (!encoder->stream_host) return;
+        if (encoder->stream_session)
+            throw std::logic_error("CLIP streaming session outlived its execution");
+        std::vector<StreamedBlockSequence::Block> blocks;
+        for (std::size_t i = 0; i < layers->size(); ++i)
+            blocks.push_back({prefix + std::to_string(i) + ".", layers[i], {}, {}, {}});
+        encoder->stream_session = std::make_shared<StreamedBlockSequence>(encoder->stream_host,
+            device(), inference_dtype_, encoder->stream_tenant, std::move(blocks));
+    };
+    begin_stream(clip_l, clip_l->encoder->layers, "encoder.layers.");
+    begin_stream(clip_g, clip_g->transformer->resblocks, "transformer.resblocks.");
     for (const auto& [text, chunks] : req.prepared_prompts->by_text) {
         const auto side = encode_prepared_prompt(clip_l, clip_g, chunks, device());
         auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),

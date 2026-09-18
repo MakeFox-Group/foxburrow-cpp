@@ -1,5 +1,6 @@
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/clip_l.hpp"
+#include "foxburrow/block_prefetcher.hpp"
 
 #include "foxburrow/state_dict_loader.hpp"
 
@@ -114,9 +115,13 @@ torch::Tensor CLIPLEncoderImpl::forward(const torch::Tensor& input_ids, int retu
         throw std::out_of_range("CLIP-L return_layer out of range");
     }
 
-    for (int i = 0; i < target; ++i) {
+    const auto layer = [&](std::size_t i) {
         h = encoder->layers[i]->as<CLIPLEncoderLayerImpl>()->forward(h);
-    }
+    };
+    if (stream_host && !stream_session)
+        throw std::logic_error("streamed CLIP-L has no execution session");
+    if (stream_session) stream_session->run(0, target, layer);
+    else for (int i = 0; i < target; ++i) layer(i);
     if (target == n && return_layer == -1) {
         h = final_layer_norm->forward(h);
     }

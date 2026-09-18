@@ -229,3 +229,15 @@ September 17/18 next source batch (unbuilt):
 [x] Include FPS and runtime H3 policy in resource-template identity.
 [x] Pack H3 video/audio VAE weights into declared mixed-precision slots.
 [ ] Validate this batch and meet fresh5s H3/40-step massive SDXL targets.
+
+Host transaction follow-up source (unbuilt; universal gates remain unchecked):
+[x] Add one-domain transaction credit and physical claim splitting for complete
+    generic-generation source batches, with metadata-only whole-batch deferral.
+[x] Preserve prerequisite feasibility through Anima/LTX derived deferrals;
+    exact warm derived publication cannot bypass the complete source quote.
+[x] Replace SDXL whole raw-file duplication with funded reusable CPU read windows
+    and verified descriptor/range reads into final component storage.
+[ ] Compose every derived peak into initial admission, including complete SDXL
+    LoRA/FP8/VAE preparation; prove constrained-domain forward progress.
+[ ] Subdivide oversized individual source tensors and support final masters
+    larger than the domain through shared windowed consumption.

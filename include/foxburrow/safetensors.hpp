@@ -31,6 +31,7 @@ struct TensorEntry {
     std::vector<int64_t> shape;
     const std::byte* data;         // start of tensor bytes (in resident buffer)
     std::size_t bytes;             // length in bytes
+    std::size_t data_offset = 0;   // immutable offset within the file data section
 };
 
 // A safetensors file's data section, read IN FULL into host RAM this object
@@ -97,6 +98,7 @@ public:
     static std::shared_ptr<SafetensorsFile> open_header_selected(
         const std::filesystem::path& path, const std::vector<std::string>& prefixes,
         std::optional<FileVersion> expected_version);
+    [[nodiscard]] std::size_t selected_storage_bytes(const std::vector<std::string>& prefixes) const;
     [[nodiscard]] std::size_t planned_storage_bytes() const noexcept {
         return planned_storage_bytes_;
     }
@@ -216,6 +218,27 @@ private:
     const std::byte* data_section_ = nullptr;
     std::unordered_map<std::string, TensorEntry> index_;
     std::unordered_map<std::string, std::string> metadata_;
+};
+
+
+// A CPU-preparation reader owns one verified descriptor only for the bounded
+// read/conversion pass. Each caller supplies its already-funded reusable window.
+class SafetensorsReadSession {
+public:
+    SafetensorsReadSession(std::filesystem::path path,
+        std::shared_ptr<const SafetensorsFile> header);
+    ~SafetensorsReadSession();
+    SafetensorsReadSession(const SafetensorsReadSession&) = delete;
+    SafetensorsReadSession& operator=(const SafetensorsReadSession&) = delete;
+    torch::Tensor materialize_into(std::string_view key,
+        const std::shared_ptr<HostWeightSlab>& window) const;
+    void verify_complete() const;
+    std::size_t bytes_read() const noexcept { return bytes_read_.load(std::memory_order_relaxed); }
+private:
+    std::filesystem::path path_;
+    std::shared_ptr<const SafetensorsFile> header_;
+    int fd_ = -1;
+    mutable std::atomic<std::size_t> bytes_read_{0};
 };
 
 

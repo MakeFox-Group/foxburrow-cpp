@@ -214,6 +214,132 @@ std::shared_ptr<ModelBase> ModelSource::prepare(const ModelRef& role,
     return owner;
 }
 
+std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
+    const std::vector<PreparationRequest>& requests, const ModelRef& role, AdmissionCheck* admission) {
+    struct Request {
+        ModelSource source;
+        SafetensorsFile::TensorPreparations tensors;
+        std::shared_ptr<const SafetensorsFile> header;
+        std::size_t raw_bytes;
+        std::string storage_key, whole_key;
+        ContentKey pool_key;
+    };
+    std::vector<Request> planned;
+    for (const auto& [source, tensors] : requests) {
+        const auto content = source.content_tag();
+        const auto storage_key = content + ":" + source.selection_tag_;
+        auto found = std::find_if(planned.begin(), planned.end(), [&](const auto& request) {
+            return request.storage_key == storage_key;
+        });
+        if (found != planned.end()) {
+            found->tensors.insert(found->tensors.end(), tensors.begin(), tensors.end());
+            continue;
+        }
+        auto header = source.hdr();
+        const auto raw_bytes = header->selected_storage_bytes(source.prefixes_);
+        ContentKey key{role, payload_hash_of(storage_key + ":host-source-v2")};
+        key.ref.label = source.path_.filename().string();
+        planned.push_back({source, tensors, std::move(header), raw_bytes, storage_key, content + ":0:", std::move(key)});
+    }
+    if (planned.empty()) return {};
+    // Stable source order also prevents two overlapping batches waiting on
+    // source producers in opposite orders.
+    std::sort(planned.begin(), planned.end(), [](const auto& a, const auto& b) {
+        return a.storage_key < b.storage_key;
+    });
+    auto& pool = ModelCache::system().pool_for(ModelType::of(role));
+    struct Snapshot {
+        std::size_t bytes = 0;
+        std::vector<std::shared_ptr<SafetensorsFile>> files;
+        std::vector<std::shared_ptr<ModelBase>> owners;
+        std::vector<const void*> allocations;
+    };
+    const auto snapshot = [planned, pool_ptr = &pool] {
+        Snapshot result;
+        const auto add = [&](std::size_t bytes) {
+            if (bytes > SIZE_MAX - result.bytes) throw std::overflow_error("host source transaction peak overflow");
+            result.bytes += bytes;
+        };
+        std::unordered_map<SafetensorsFile*, SafetensorsFile::TensorPreparations> conversions;
+        for (const auto& request : planned) {
+            if (auto owner = pool_ptr->get(request.pool_key)) result.owners.push_back(std::move(owner));
+            std::shared_ptr<SafetensorsFile> file;
+            {
+                std::lock_guard lock(prepared_sources_mu);
+                for (const auto* key : {&request.storage_key, &request.whole_key}) {
+                    const auto found = prepared_sources.find(*key);
+                    if (found != prepared_sources.end()) file = found->second.lock();
+                    if (file) break;
+                }
+            }
+            if (file) {
+                auto& requested = conversions[file.get()];
+                requested.insert(requested.end(), request.tensors.begin(), request.tensors.end());
+                file->for_each_host_alloc([&](const void* identity, std::size_t, const void*) {
+                    if (identity) result.allocations.push_back(identity);
+                });
+                result.files.push_back(std::move(file));
+            } else {
+                add(request.raw_bytes);
+                add(request.header->planned_conversion_bytes(request.tensors));
+            }
+        }
+        for (const auto& [file, tensors] : conversions) add(file->planned_conversion_bytes(tensors));
+        return result;
+    };
+    const AdmissionCheck feasible = [snapshot, pool_ptr = &pool](std::size_t additional,
+        const std::shared_ptr<HostAdmissionTicket>& ticket) {
+        const auto retained = snapshot();
+        if (additional > SIZE_MAX - retained.bytes) throw std::overflow_error("compound host peak overflow");
+        return pool_ptr->can_admit(retained.bytes + additional, {}, ticket, retained.allocations);
+    };
+    if (admission) *admission = feasible;
+    try {
+        // These holds survive reservation and publication. An eviction cannot
+        // remove the source bytes on which the exact missing-peak quote relies.
+        const auto retained = snapshot();
+        ModelPool::Transaction transaction(pool, retained.bytes);
+        std::vector<std::shared_ptr<ModelBase>> owners;
+        owners.reserve(planned.size());
+        for (const auto& request : planned) owners.push_back(request.source.prepare(role, request.tensors));
+        return owners;
+    } catch (const HostCapacityUnavailable& blocked) {
+        // This predicate retains only metadata. A fresh snapshot protects actual
+        // prerequisites while quoting the entire batch, then drops those holds.
+        const auto ready = [feasible, ticket = blocked.ticket] { return feasible(0, ticket); };
+        throw HostCapacityUnavailable(pool, pool.id(), blocked.requested_bytes,
+            blocked.retained_bytes, blocked.limit_bytes, std::nullopt, blocked.ticket, {}, ready);
+    }
+}
+
+std::size_t SafetensorsFile::selected_storage_bytes(const std::vector<std::string>& prefixes) const {
+    std::vector<const TensorEntry*> entries;
+    for (const auto& [name, entry] : index_)
+        if (entry.bytes && std::any_of(prefixes.begin(), prefixes.end(),
+                [&](const auto& prefix) { return name.starts_with(prefix); }))
+            entries.push_back(&entry);
+    std::sort(entries.begin(), entries.end(), [](const auto* a, const auto* b) {
+        return a->data_offset < b->data_offset;
+    });
+    std::size_t bytes = 0, end = 0;
+    bool first = true;
+    for (const auto* entry : entries) {
+        if (first || entry->data_offset > end) {
+            if (bytes > SIZE_MAX - 63) throw std::overflow_error("selected tensor alignment overflow");
+            bytes = (bytes + 63) & ~std::size_t(63);
+            end = entry->data_offset;
+            first = false;
+        }
+        if (entry->bytes > SIZE_MAX - entry->data_offset)
+            throw std::overflow_error("selected tensor extent overflow");
+        const auto next = std::max(end, entry->data_offset + entry->bytes);
+        if (next - end > SIZE_MAX - bytes) throw std::overflow_error("selected tensor storage overflow");
+        bytes += next - end;
+        end = next;
+    }
+    return HostWeightSlab::aligned_bytes(bytes);
+}
+
 std::size_t SafetensorsFile::host_bytes() const noexcept {
     std::lock_guard lock(ready_mu_);
     std::size_t bytes = resident_owner_ ? resident_owner_->capacity() : 0;
@@ -312,6 +438,52 @@ std::shared_ptr<HostWeightSlab> SafetensorsFile::storage_for(const void* pointer
     for (const auto& storage : ready_storage_)
         if (storage->contains(pointer)) return storage;
     return {};
+}
+
+SafetensorsReadSession::SafetensorsReadSession(std::filesystem::path path,
+    std::shared_ptr<const SafetensorsFile> header)
+    : path_(std::move(path)), header_(std::move(header)) {
+    if (!header_) throw std::invalid_argument("bounded source reader requires verified metadata");
+    fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd_ < 0) throw_errno("open(" + path_.string() + ")");
+    const auto version = FileVersion::read_descriptor(fd_);
+    if (!version || *version != header_->source_version()) {
+        ::close(fd_); fd_ = -1;
+        throw std::runtime_error("bounded source reader version changed: " + path_.string());
+    }
+}
+SafetensorsReadSession::~SafetensorsReadSession() { if (fd_ >= 0) ::close(fd_); }
+
+void SafetensorsReadSession::verify_complete() const {
+    const auto descriptor = FileVersion::read_descriptor(fd_);
+    const auto path = FileVersion::read(path_);
+    if (!descriptor || !path || *descriptor != header_->source_version() || *path != *descriptor)
+        throw std::runtime_error("source changed during bounded preparation: " + path_.string());
+}
+
+torch::Tensor SafetensorsReadSession::materialize_into(std::string_view key,
+    const std::shared_ptr<HostWeightSlab>& window) const {
+    const auto entry = header_->get(key);
+    if (!entry) throw std::out_of_range("bounded source tensor is missing: " + std::string(key));
+    const auto options = torch::TensorOptions().device(torch::kCPU)
+        .dtype(safetensors_dtype_to_torch(entry->dtype));
+    if (!entry->bytes) return torch::empty(entry->shape, options);
+    if (!window || window->capacity() < entry->bytes)
+        throw std::logic_error("bounded source tensor exceeds its funded read window");
+    const auto offset = header_->header_bytes() + 8 + entry->data_offset;
+    const auto chunk = static_cast<std::size_t>(std::clamp(runtime_tuning().safetensors_read_chunk_mib, 1, 256)) << 20;
+    IoScope meter(IoPhase::Disk, entry->bytes);
+    std::size_t read = 0;
+    while (read < entry->bytes) {
+        const auto count = ::pread(fd_, window->data() + read,
+            std::min(chunk, entry->bytes - read), static_cast<off_t>(offset + read));
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) throw_errno("pread(" + path_.string() + ")");
+        if (!count) throw std::runtime_error("short bounded source read: " + path_.string());
+        read += static_cast<std::size_t>(count);
+    }
+    bytes_read_.fetch_add(read, std::memory_order_relaxed);
+    return torch::from_blob(window->data(), entry->shape, [window](void*) {}, options);
 }
 
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path,
@@ -633,6 +805,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         // misuse faults immediately instead of reading garbage.
         e.data = nullptr;
         e.bytes = static_cast<std::size_t>(end - start);
+        e.data_offset = static_cast<std::size_t>(start);
 
         // Cross-check: expected size from dtype × shape == declared range.
         const std::size_t elem_size = safetensors_dtype_size(e.dtype);

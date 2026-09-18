@@ -1887,3 +1887,40 @@ overlay selects sdxl_unet,sdxl_clip,sdxl_vae,anima_dit,anima_vae. Resident basel
 is ordinary policy, not a force-resident switch: verifier must reject it if the
 planner actually streams. Corrected VAE fixture includes actual ESRGAN hires
 encode, expected output geometry and latent-unit tile64 for tiled encode.
+
+Host transaction implementation follow-up (source only; unbuilt/unproven):
+
+- `ModelPool::Transaction` now reserves one physical-domain promise and lets
+  nested source producers split it into ordinary allocation claims. Global
+  pending bytes are not charged twice; per-pool attribution follows each claim.
+- Generic generation source preparation admits its complete selected file and
+  conversion set before reading payloads. Quotes deduplicate shared live files
+  and their physical allocations. Deferred predicates retain metadata only and
+  re-evaluate the complete set; selected-range sizing uses retained headers.
+- Anima derived preparation and LTX post-source work preserve whole-source
+  feasibility when deferring. An exact already-published derived output receives
+  warm credit while its owner remains held through that quote. The scheduler
+  does not bypass this predicate merely because one sub-result appeared.
+- SDXL checkpoint loading replaces its whole raw selected-file copy with reusable
+  funded per-worker read windows. The actual reservation is final component
+  layouts plus each worker's largest assigned raw tensor. Reads use one verified
+  descriptor, preserve original integer/float representation, account disk IO,
+  and validate the source version before component publication.
+
+These changes do not finish host admission. Derived outputs still need their
+peak composed into the first reservation, especially the full SDXL LoRA/FP8/VAE
+transaction. Generic ModelSource still stores raw+converted representations.
+SDXL read windows presently hold individual tensors, so oversized individual
+raw tensors still require subdivision. A final host master exceeding the domain
+still requires windowed consumption rather than a complete `Weights` bag.
+No host guarantee is marked passed from these source changes.
+
+Build5 video completed14/14 outputs, scoped tripwires0, FAIL for fresh5s only.
+Full timing table is recorded in docs/performance/H3_20260917.md. The idle local
+daemon received polite SIGTERM before the next consolidated build.
+
+Independent metadata review additionally found equal total token counts do not
+guarantee equal H3 image patch grids or embedding-piece shapes. The next source
+key includes exact prepared text/image/pack structure without retaining storage.
+H3 geometry currently fixesFPS24; explicit FPS keying preserves the resident
+policy dependency rather than relying on that implementation constant.

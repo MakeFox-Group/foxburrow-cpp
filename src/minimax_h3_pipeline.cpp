@@ -402,15 +402,11 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
         unload_text();
     }
     if (!text_) {
-        // Only the RESIDENT encoder needs the card cleared for it. Streamed, it
-        // never holds more than the prefetch window, so evicting the DiT and
-        // video VAE here would just force both to be reloaded a few seconds
-        // later -- which is the ~4.7 s per job this mode exists to remove.
+        // The committed plan retired every previous H3 DiT before admission,
+        // for resident and streamed encoders alike. Cached embeddings bypass
+        // this load and may retain the warm DiT for the following stage.
         const bool stream_te = plan->streamed;
-        const int  te_depth  = plan->prefetch_depth;
-        // A streamed DiT is a prefetch window, not 11.9 GiB, so there is nothing
-        // to make room FROM -- evicting it here would only force it to be
-        // re-materialised for the next stage.
+        const int te_depth = plan->prefetch_depth;
         auto loaded = h3_text_cache().get(
             payload, device_, dtype_, "h3_text", "H3-Qwen3VL",
             /*evict_priority=*/0.4, ts.path(),
@@ -465,17 +461,8 @@ void MinimaxH3Pipeline::unload_text() {
     //
     // Handle first, then the store — drop() rechecks the refcount under the
     // registry lock and DECLINES while any holder remains.
-    // ...unless nothing is going to need that 16 GiB back, in which case the
-    // hard release is pure waste and the encoder should stay warm exactly as
-    // load()'s own comment intends ("the weights land once and every later job
-    // reuses them"). Two ways that happens:
-    //
-    //   - the encoder STREAMS, so the warm copy is the embedding table and
-    //     vision tower rather than the whole file; or
-    //   - the DiT streams, so the 11.9 GiB this was making room for never has
-    //     to land at once. Streaming the DiT is much the better trade of the
-    //     two: its transfer hides behind ~32 s of denoise, while the encoder's
-    //     has only ~0.6 s of encode to hide behind.
+    // Both resident and streamed encoders retire here. The next DiT plan
+    // independently verifies that no encoder from any lane remains resident.
     const bool had = static_cast<bool>(text_);
     text_token_ = kNoTenant;
     text_ = MinimaxH3TextEncoder{nullptr};

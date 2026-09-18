@@ -6,6 +6,8 @@
 #include "foxburrow/content_digest.hpp"
 
 #include <filesystem>
+#include <functional>
+#include <utility>
 #include <algorithm>
 #include <memory>
 #include <mutex>
@@ -20,6 +22,7 @@
 namespace foxburrow {
 
 class ModelBase;
+struct HostAdmissionTicket;
 struct ModelRef;
 
 // A weight file's immutable identity and header, with a weak reference to its
@@ -131,6 +134,15 @@ public:
     // GPU stage can run. The returned pool owner belongs to the job attempt.
     std::shared_ptr<ModelBase> prepare(const ModelRef& role,
         const SafetensorsFile::TensorPreparations& tensors = {}) const;
+
+    // Admit every selected source/conversion in one CPU preparation unit before
+    // the first payload read. Returned owners retain the complete source set.
+    using PreparationRequest = std::pair<ModelSource, SafetensorsFile::TensorPreparations>;
+    using AdmissionCheck = std::function<bool(std::size_t, const std::shared_ptr<HostAdmissionTicket>&)>;
+    static std::vector<std::shared_ptr<ModelBase>> prepare_batch(
+        const std::vector<PreparationRequest>& requests, const ModelRef& role,
+        AdmissionCheck* admission = nullptr);
+
 
 
 private:

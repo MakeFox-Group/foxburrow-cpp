@@ -493,7 +493,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             const bool published = (deferred->missing_key &&
                 static_cast<bool>(deferred->pool->get(*deferred->missing_key))) ||
                 (deferred->ready_after_publication && deferred->ready_after_publication());
-            if (!published && !deferred->pool->can_admit(deferred->bytes, {}, deferred->ticket)) continue;
+            if (deferred->transaction_can_admit) {
+                if (!deferred->transaction_can_admit()) continue;
+            } else if (!published && !deferred->pool->can_admit(deferred->bytes, {}, deferred->ticket)) continue;
         }
         const bool load = stage->op_tag().find("_load") != std::string::npos;
         auto& count = load ? load_in_flight_ : bake_in_flight_;
@@ -714,7 +716,7 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s,
         {
             std::lock_guard lock(mu_);
             host_deferred_[s->id()] = HostDeferred{e.pool, e.requested_bytes, s, e.missing_key, e.ticket,
-                                                  e.ready_after_publication};
+                                                  e.ready_after_publication, e.transaction_can_admit};
         }
         if (s->set_state(StageState::Ready))
             spdlog::info("[prep] {} deferred for physical host capacity: {}", s->id(), e.what());

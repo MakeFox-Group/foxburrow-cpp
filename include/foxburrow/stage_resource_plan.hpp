@@ -53,6 +53,9 @@ struct StageResourcePlan {
     // Exact components compatible with this representation. In particular a
     // streamed alternative cannot retain a full resident module by label.
     std::vector<ContentKey> retained_components;
+    // Mandatory phase exclusions, priced before admission and verified before
+    // any execution allocation. Pinned residents cannot be retired.
+    std::vector<std::string> required_absent_subkinds;
     // Final storage for one contiguous component load, excluding factors or
     // auxiliary branches attached after that load has closed its slot.
     std::vector<ResidentLoadLayoutPlan> resident_load_layouts;

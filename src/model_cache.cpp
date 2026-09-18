@@ -19,12 +19,29 @@ namespace foxburrow {
 
 namespace {
 thread_local HostPreparationScope* host_preparation_scope = nullptr;
+thread_local ModelPool::Transaction* host_transaction = nullptr;
 std::size_t checked_host_sum(std::size_t a, std::size_t b) {
     if (b > std::numeric_limits<std::size_t>::max() - a)
         throw std::overflow_error("host allocation byte total overflow");
     return a + b;
 }
 }  // namespace
+
+[[noreturn]] void rethrow_host_transaction(const HostCapacityUnavailable& blocked,
+    std::function<bool(std::size_t, const std::shared_ptr<HostAdmissionTicket>&)> feasible) {
+    const auto ready = [feasible = std::move(feasible), pool = blocked.pool,
+                        missing = blocked.missing_key, publication = blocked.ready_after_publication,
+                        bytes = blocked.requested_bytes, ticket = blocked.ticket] {
+        // Keep a published derived representation alive through the source
+        // quote, so its storage cannot be counted as reclaimable capacity.
+        const auto derived = missing ? pool->get(*missing) : nullptr;
+        const auto additional = derived || (publication && publication()) ? 0 : bytes;
+        return feasible(additional, ticket);
+    };
+    throw HostCapacityUnavailable(*blocked.pool, blocked.pool->id(), blocked.requested_bytes,
+        blocked.retained_bytes, blocked.limit_bytes, blocked.missing_key, blocked.ticket,
+        blocked.ready_after_publication, ready);
+}
 
 // ---------------------------------------------------------------------------
 // ModelPool
@@ -213,7 +230,8 @@ bool ModelPool::would_overflow(std::size_t bytes) const {
 }
 
 bool ModelPool::can_admit(std::size_t bytes, const Protect& protect,
-    const std::shared_ptr<HostAdmissionTicket>& ticket) const {
+    const std::shared_ptr<HostAdmissionTicket>& ticket,
+    const std::vector<const void*>& required_allocations) const {
     std::lock_guard lock(mu_);
     if (!ticket_eligible_locked_(ticket)) return false;
     const bool forecast = static_cast<bool>(protect);
@@ -227,7 +245,7 @@ bool ModelPool::can_admit(std::size_t bytes, const Protect& protect,
     if (fits(resident, pending, limit) && fits(global_resident, pending_, ledger_->limit_bytes)) return true;
     std::vector<Gpu*> cards;
     if (Gpus::initialised()) cards = Gpus::instance().all();
-    std::unordered_set<const void*> pinned;
+    std::unordered_set<const void*> pinned(required_allocations.begin(), required_allocations.end());
     std::vector<const ModelBase*> evictable_entries;
     for (const auto* pool : ledger_->pools)
         for (const auto& [key, entry] : pool->map_) {
@@ -451,10 +469,33 @@ std::size_t ModelCache::emergency_release(std::size_t want_bytes) {
     return freed;
 }
 
+ModelPool::Transaction::Transaction(ModelPool& pool, std::size_t peak_bytes)
+    : previous_(host_transaction), remaining_(pool.reserve_host(peak_bytes)) {
+    host_transaction = this;
+}
+ModelPool::Transaction::~Transaction() { host_transaction = previous_; }
+
 ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes,
                                                    const ContentKey* incoming) {
     if (bytes == 0) return {};
     std::unique_lock lock(mu_);
+    if (host_transaction) {
+        auto& credit = host_transaction->remaining_;
+        if (credit.ledger_ != ledger_)
+            throw std::logic_error("host transaction crossed physical domains");
+        if (bytes > credit.bytes_)
+            throw std::logic_error("host transaction exceeded its declared physical peak");
+        // Global pending capacity is unchanged; only the attribution and owner
+        // of this already funded portion change before its physical binding.
+        if (credit.account_ != account_) {
+            const auto attributed = checked_host_sum(account_->pending, bytes);
+            assert(credit.account_->pending >= bytes);
+            credit.account_->pending -= bytes;
+            account_->pending = attributed;
+        }
+        credit.bytes_ -= bytes;
+        return HostReservation{ledger_, account_, bytes};
+    }
     if (bytes > ledger_->limit_bytes)
         throw std::length_error("host preparation peak exceeds total configured capacity: pool=" + id_ +
             " requested=" + std::to_string(bytes) + " limit=" + std::to_string(ledger_->limit_bytes) +

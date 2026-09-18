@@ -1960,6 +1960,7 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                                        std::string(to_string(component)));
         }
     }
+    std::vector<ModelSource::PreparationRequest> source_requests;
     for (const auto* source : sources) {
         SafetensorsFile::TensorPreparations conversions;
         for (const auto& key : source->keys()) {
@@ -2001,22 +2002,28 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                     key == "per_channel_statistics.mean-of-means" ||
                     key == "per_channel_statistics.std-of-means" ? torch::kFloat32 : torch::kBFloat16);
         }
-        storage->owners.push_back(source->prepare(ModelRef{prepared.family, ModelSubkind::Unknown, prepared.label}, conversions));
+        source_requests.emplace_back(*source, std::move(conversions));
     }
-    if (prepared.family == ModelFamily::Anima &&
-        std::find(components.begin(), components.end(), ModelSubkind::AnimaQwen3) != components.end()) {
-        if (!prepared.text_lora_factors)
-            throw std::logic_error("Anima preparation has no text factor publication");
-        auto factors = prepare_anima_text_lora(prepared, family_dtype);
-        storage->prepared_inputs.push_back(factors);
-        prepared.text_lora_factors->publish(factors);
-    }
-    if (prepared.family == ModelFamily::Anima &&
-        std::find(components.begin(), components.end(), ModelSubkind::AnimaDit) != components.end()) {
-        if (!prepared.anima_dit_weights) throw std::logic_error("Anima preparation has no DiT publication");
-        auto weights = prepare_anima_dit_weights(prepared, family_dtype);
-        storage->owners.push_back(weights);
-        prepared.anima_dit_weights->publish(weights);
+    storage->owners = ModelSource::prepare_batch(source_requests,
+        ModelRef{prepared.family, ModelSubkind::Unknown, prepared.label}, &storage->can_admit_additional);
+    try {
+        if (prepared.family == ModelFamily::Anima &&
+            std::find(components.begin(), components.end(), ModelSubkind::AnimaQwen3) != components.end()) {
+            if (!prepared.text_lora_factors)
+                throw std::logic_error("Anima preparation has no text factor publication");
+            auto factors = prepare_anima_text_lora(prepared, family_dtype);
+            storage->prepared_inputs.push_back(factors);
+            prepared.text_lora_factors->publish(factors);
+        }
+        if (prepared.family == ModelFamily::Anima &&
+            std::find(components.begin(), components.end(), ModelSubkind::AnimaDit) != components.end()) {
+            if (!prepared.anima_dit_weights) throw std::logic_error("Anima preparation has no DiT publication");
+            auto weights = prepare_anima_dit_weights(prepared, family_dtype);
+            storage->owners.push_back(weights);
+            prepared.anima_dit_weights->publish(weights);
+        }
+    } catch (const HostCapacityUnavailable& blocked) {
+        rethrow_host_transaction(blocked, storage->can_admit_additional);
     }
     return storage;
 }

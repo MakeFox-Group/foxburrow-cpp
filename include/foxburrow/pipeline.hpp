@@ -444,6 +444,8 @@ private:
 // Source ownership belongs to an admitted stage and is released only after
 // its asynchronous consumers complete; diagnostic stage records keep no pin.
 struct PreparedHostStorage {
+    // Metadata-only whole-source feasibility for later derived preparation.
+    ModelSource::AdmissionCheck can_admit_additional;
     std::vector<std::shared_ptr<ModelBase>> owners;
     std::vector<std::shared_ptr<const void>> prepared_inputs;
     static void quarantine(std::shared_ptr<PreparedHostStorage> owner) noexcept {

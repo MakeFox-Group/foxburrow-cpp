@@ -617,7 +617,7 @@ QwenImageVAE& AnimaPipeline::load_vae() {
                 prepared.insert(name, std::move(tensor));
             }
             return prepared;
-        });
+        }, lane_slot());
     impl_->vae = loaded.model;
     impl_->vae_token = loaded.token;
     impl_->vae_mu = loaded.mu;

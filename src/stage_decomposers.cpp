@@ -219,23 +219,30 @@ public:
         auto* dispatcher = dispatcher_for_generate();
         if (!dispatcher) throw std::logic_error("stage host preparation has no dispatcher");
         auto storage = dispatcher->prepare_generate_stage_host(*prepared, components);
-        if (target->op_tag().find("esrgan") != std::string::npos) {
-            const auto& requested = job->params().hires_upscaler;
-            const auto name = requested.empty() || requested == "latent"
-                ? std::string("RealESRGAN_x2plus") : requested;
-            storage->owners.push_back(global_upscaler_cache().prepare(name));
-        }
-        if (target->op_tag() == "ltx_text_encode") {
-            const auto& req = job->params();
-            const auto negative = req.cfg_scale > 1.0 && !req.negative_prompt.empty()
-                ? std::optional<std::string>(req.negative_prompt) : std::nullopt;
-            storage->prepared_inputs.push_back(prepare_ltx_text(prepared->bundle.text_encoder,
-                                                               req.positive_prompt, negative));
-        }
-        if (target->op_tag() == "ltx_image_encode") {
-            const auto image = LtxPipeline::prepare_image(job->params(),
-                LtxPipeline::geometry_for(job->params()), torch::kBFloat16);
-            bus.publish(id(), 0, image, torch::Device(torch::kCPU));
+        try {
+            if (target->op_tag().find("esrgan") != std::string::npos) {
+                const auto& requested = job->params().hires_upscaler;
+                const auto name = requested.empty() || requested == "latent"
+                    ? std::string("RealESRGAN_x2plus") : requested;
+                storage->owners.push_back(global_upscaler_cache().prepare(name));
+            }
+            if (target->op_tag() == "ltx_text_encode") {
+                const auto& req = job->params();
+                const auto negative = req.cfg_scale > 1.0 && !req.negative_prompt.empty()
+                    ? std::optional<std::string>(req.negative_prompt) : std::nullopt;
+                storage->prepared_inputs.push_back(prepare_ltx_text(prepared->bundle.text_encoder,
+                                                                   req.positive_prompt, negative));
+            }
+            if (target->op_tag() == "ltx_image_encode") {
+                const auto image = LtxPipeline::prepare_image(job->params(),
+                    LtxPipeline::geometry_for(job->params()), torch::kBFloat16);
+                bus.publish(id(), 0, image, torch::Device(torch::kCPU));
+            }
+        } catch (const HostCapacityUnavailable& blocked) {
+            if (!storage->can_admit_additional) throw;
+            // The shared predicate retains metadata only between retries and
+            // rechecks both source prerequisites and any published derivation.
+            rethrow_host_transaction(blocked, storage->can_admit_additional);
         }
         target->set_host_preparation(std::move(storage));
     }

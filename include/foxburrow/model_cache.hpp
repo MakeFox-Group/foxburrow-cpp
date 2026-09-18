@@ -63,14 +63,16 @@ public:
                             std::size_t retained, std::size_t limit,
                             std::optional<ContentKey> missing = std::nullopt,
                             std::shared_ptr<HostAdmissionTicket> queued = {},
-                            std::function<bool()> publication_ready = {})
+                            std::function<bool()> publication_ready = {},
+                            std::function<bool()> transaction_ready = {})
         : std::runtime_error("host capacity unresolved in pool '" + pool +
               "': requested=" + std::to_string(requested) +
               " retained=" + std::to_string(retained) +
               " limit=" + std::to_string(limit)),
           pool(&owner), requested_bytes(requested), retained_bytes(retained), limit_bytes(limit),
           missing_key(std::move(missing)), ticket(std::move(queued)),
-          ready_after_publication(std::move(publication_ready)) {}
+          ready_after_publication(std::move(publication_ready)),
+          transaction_can_admit(std::move(transaction_ready)) {}
     ModelPool* const pool;
     const std::size_t requested_bytes;
     const std::size_t retained_bytes;
@@ -82,7 +84,14 @@ public:
     // Exact missing conversion publication; the predicate must retain only
     // weak source ownership so deferral itself cannot pin required capacity.
     const std::function<bool()> ready_after_publication;
+    // Re-evaluate a complete preparation unit; replaces a suballocation quote.
+    const std::function<bool()> transaction_can_admit;
 };
+
+// Preserve complete prerequisite feasibility when a later derived producer
+// defers; exact already-published output receives its warm allocation credit.
+[[noreturn]] void rethrow_host_transaction(const HostCapacityUnavailable& blocked,
+    std::function<bool(std::size_t, const std::shared_ptr<HostAdmissionTicket>&)> feasible);
 
 class ModelPool {
     struct HostLedger;
@@ -141,7 +150,8 @@ public:
     // never evict something the bot values more than the thing it prefetches.
     using Protect = std::function<bool(const ContentKey&)>;
     [[nodiscard]] bool can_admit(std::size_t bytes, const Protect& protect = {},
-        const std::shared_ptr<HostAdmissionTicket>& ticket = {}) const;
+        const std::shared_ptr<HostAdmissionTicket>& ticket = {},
+        const std::vector<const void*>& required_allocations = {}) const;
     [[nodiscard]] HostCapacitySnapshot capacity_snapshot() const;
 
     // Non-blocking "is a produce for this key in flight right now" probe. get()
@@ -210,6 +220,20 @@ public:
         std::size_t bytes_ = 0;
         const void* identity_ = nullptr;
     };
+    // A complete declared preparation batch owns one physical-domain promise.
+    // Nested source producers split it into their ordinary allocation claims.
+    class Transaction {
+    public:
+        Transaction(ModelPool& pool, std::size_t peak_bytes);
+        ~Transaction();
+        Transaction(const Transaction&) = delete;
+        Transaction& operator=(const Transaction&) = delete;
+    private:
+        friend class ModelPool;
+        Transaction* previous_ = nullptr;
+        HostReservation remaining_;
+    };
+
     // `incoming` = the key the reservation is making room FOR, forwarded to
     // the evict callback so a victim can be attributed to its displacer.
     [[nodiscard]] HostReservation reserve_host(std::size_t bytes,

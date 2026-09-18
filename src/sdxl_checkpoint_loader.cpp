@@ -6,10 +6,13 @@
 #include "foxburrow/residency.hpp"   // component_tenant — the ONE composer
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/stage_bus.hpp"
+#include "foxburrow/runtime_tuning.hpp"
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <array>
+#include <optional>
 #include <atomic>
 #include <unordered_set>
 #include <chrono>
@@ -139,41 +142,60 @@ SDXLCheckpoint load_sdxl_checkpoint(
     preparation.protect(reused_allocations);
     std::array<std::size_t, 4> component_storage{};
     std::size_t master_bytes = 0;
+    auto file = SafetensorsFile::open_header_selected(path, selected, identity.version);
+    std::vector<std::pair<std::size_t, std::string>> source_order;
+    std::vector<std::string> keys_snapshot;
+    for (const auto& key : file->keys()) {
+        for (std::size_t i = 0; i < component_count; ++i) {
+            if (!preparations[i]->producer() || !starts_with(key, prefixes[i])) continue;
+            const auto entry = file->get(key);
+            source_order.emplace_back(entry->data_offset, key);
+            const auto stored = safetensors_dtype_to_torch(entry->dtype);
+            const auto target = at::isFloatingType(stored) ? target_dtype : stored;
+            const auto elements = entry->bytes / static_cast<std::size_t>(c10::elementSize(stored));
+            const auto element_bytes = static_cast<std::size_t>(c10::elementSize(target));
+            if (elements > SIZE_MAX / element_bytes)
+                throw std::overflow_error("SDXL destination tensor size overflow");
+            const auto bytes = HostWeightSlab::aligned_bytes(elements * element_bytes);
+            if (bytes > SIZE_MAX - component_storage[i] || bytes > SIZE_MAX - master_bytes)
+                throw std::overflow_error("SDXL destination layout size overflow");
+            component_storage[i] += bytes;
+            master_bytes += bytes;
+            break;
+        }
+    }
+    std::sort(source_order.begin(), source_order.end());
+    keys_snapshot.reserve(source_order.size());
+    for (auto& [offset, key] : source_order) keys_snapshot.push_back(std::move(key));
+    const std::size_t n_keys = keys_snapshot.size();
+    const auto configured = materialise_threads();
+    auto n_threads = configured > 0 ? static_cast<unsigned>(configured)
+        : std::max(1u, std::min(std::thread::hardware_concurrency(), 8u));
+    n_threads = std::min(n_threads, static_cast<unsigned>(std::clamp(runtime_tuning().safetensors_read_threads, 1, 64)));
+    n_threads = static_cast<unsigned>(std::max<std::size_t>(1, std::min<std::size_t>(n_threads, n_keys)));
+    std::vector<std::size_t> window_bytes(n_threads);
+    for (std::size_t i = 0; i < n_keys; ++i)
+        window_bytes[i % n_threads] = std::max(window_bytes[i % n_threads],
+            HostWeightSlab::aligned_bytes(file->get(keys_snapshot[i])->bytes));
+    auto peak = master_bytes;
+    for (const auto bytes : window_bytes) {
+        if (bytes > SIZE_MAX - peak) throw std::overflow_error("SDXL bounded-read peak overflow");
+        peak += bytes;
+    }
+    preparation.reserve(peak);
+    std::vector<std::shared_ptr<HostWeightSlab>> windows(n_threads);
+    for (std::size_t i = 0; i < windows.size(); ++i) if (window_bytes[i]) {
+        windows[i] = HostWeightSlab::make(window_bytes[i], preparation.storage(window_bytes[i]));
+        if (!windows[i]) throw std::runtime_error("SDXL funded read-window allocation failed");
+    }
     ModelLoaderGate::Token disk_token;
-    auto file = SafetensorsFile::open_selected(path, selected, identity.version,
-        [&](const SafetensorsFile& header, std::size_t source_bytes) -> std::shared_ptr<HostStorageClaim> {
-            // Each tensor owns a padded slot. Summing aligned sizes bounds
-            // every worker ordering with the same declared contiguous storage.
-            for (const auto& key : header.keys()) {
-                for (std::size_t i = 0; i < component_count; ++i) {
-                    if (!preparations[i]->producer() || !starts_with(key, prefixes[i])) continue;
-                    const auto entry = header.get(key);
-                    if (!entry) throw std::logic_error("selected SDXL tensor is absent");
-                    const auto stored = safetensors_dtype_to_torch(entry->dtype);
-                    const auto source_element = static_cast<std::size_t>(c10::elementSize(stored));
-                    const auto target = at::isFloatingType(stored) ? target_dtype : stored;
-                    const auto target_element = static_cast<std::size_t>(c10::elementSize(target));
-                    const auto elements = entry->bytes / source_element;
-                    if (elements > SIZE_MAX / target_element)
-                        throw std::overflow_error("SDXL destination tensor size overflow");
-                    const auto bytes = HostWeightSlab::aligned_bytes(elements * target_element);
-                    if (bytes > SIZE_MAX - component_storage[i] || bytes > SIZE_MAX - master_bytes)
-                        throw std::overflow_error("SDXL destination layout size overflow");
-                    component_storage[i] += bytes;
-                    master_bytes += bytes;
-                    break;
-                }
-            }
-            if (master_bytes > SIZE_MAX - source_bytes)
-                throw std::overflow_error("SDXL source/conversion peak size overflow");
-            preparation.reserve(source_bytes + master_bytes);
-            // Shared components were claimed before reservation and eviction.
-            // No disk permit is held during eviction or component waits.
-            if (source_bytes == 0) return {};
-            auto source_claim = preparation.storage(source_bytes);
-            disk_token = model_loader_gate().acquire();
-            return source_claim;
-        });
+    std::optional<SafetensorsReadSession> reader;
+    if (!keys_snapshot.empty()) {
+        disk_token = model_loader_gate().acquire();
+        reader.emplace(path, file);
+    }
+    spdlog::info("sdxl_checkpoint[{}]: bounded preparation final={:.1f} MiB read_windows={:.1f} MiB workers={}",
+        stem, master_bytes / (1024.0 * 1024.0), (peak - master_bytes) / (1024.0 * 1024.0), n_threads);
     const auto t_open_end = clk::now();
     spdlog::info("sdxl_checkpoint[{}]:   stage1 open+parse  = {} ms ({} keys, {} MiB on disk)",
                  stem,
@@ -198,7 +220,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
     out.source_path = path;
     out.source_version = file->source_version();
     out.source_sha256 = identity.sha256;
-    out.source_read_bytes = file->data_bytes_read();
+    out.source_read_bytes = 0;
     if (want_embedded_vae) {
         out.vae = std::make_shared<Weights>(component_tenant(stem, "vae"),
                                             kPrefixVae, target_dtype, home);
@@ -225,14 +247,8 @@ SDXLCheckpoint load_sdxl_checkpoint(
                  stem,
                  std::chrono::duration_cast<std::chrono::milliseconds>(t_bags_end - t_bags_begin).count());
 
-    // Selected disk ranges are resident. Release disk serialization before
-    // conversion or waiting for a peer's component publication.
-    disk_token.release();
-
-    // STAGE 4 — PHASE 2 (gate released, parallel CPU): walk every tensor,
-    // route by prefix, materialise at target_dtype. Pure CPU work now that
-    // the bytes are in RAM. Per-component timings + byte tallies captured
-    // so the log shows where the time goes (typically UNet dominates).
+    // CPU readers reuse their exact funded source windows and convert directly
+    // into final component slabs. No whole selected-file payload is retained.
     auto component_t0 = clk::now();
     std::atomic<std::size_t> routed{0};
     std::atomic<std::size_t> skipped_no_prefix{0};
@@ -245,25 +261,8 @@ SDXLCheckpoint load_sdxl_checkpoint(
     PerComp pc_unet, pc_clip_l, pc_clip_g, pc_vae;
     const auto t_materialise_begin = clk::now();
 
-    // Snapshot keys ONCE. file->keys() is O(n) and we need a stable index.
-    const auto keys_snapshot = producing.empty() ? std::vector<std::string>{} : file->keys();
-    const std::size_t n_keys = keys_snapshot.size();
-
-    // Per-thread output: avoids any contention on the Weights bags during
-    // the parallel phase. Merged serially at the end (microseconds — the
-    // tensor MOVE into params_ is essentially three-pointer copies).
+    // Each worker owns a reusable source window and writes disjoint final slots.
     struct Out { Weights* bucket; std::string stripped; torch::Tensor tensor; };
-    // Thread count is INI-tunable via [caches] materialise_threads.
-    // 0 = auto = min(8, hw_threads).
-    int cfg_threads = materialise_threads();
-    unsigned n_threads;
-    if (cfg_threads > 0) {
-        n_threads = static_cast<unsigned>(cfg_threads);
-    } else {
-        const unsigned hw = std::thread::hardware_concurrency();
-        n_threads = std::max(1u, std::min(hw, 8u));
-    }
-    n_threads = static_cast<unsigned>(std::max<std::size_t>(1, std::min<std::size_t>(n_threads, n_keys)));
     std::vector<std::vector<Out>> per_thread(n_threads);
 
     auto worker = [&](unsigned tid) {
@@ -290,7 +289,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
             // Copy and convert once, directly into the final master slab.
             // The source view is temporary; no file reference escapes the copy.
             torch::Tensor ready =
-                bucket->stage_host(file->materialize(key), target_dtype);
+                bucket->stage_host(reader->materialize_into(key, windows[tid]), target_dtype);
             const auto t1 = clk::now();
             const auto dms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
             const std::size_t nb = static_cast<std::size_t>(ready.nbytes());
@@ -306,55 +305,13 @@ SDXLCheckpoint load_sdxl_checkpoint(
         }
     };
 
-    // TWO terminate hazards here, both silent:
-    //   1. workers 1..N-1 ran as bare std::threads, so a throw inside one escaped
-    //      the thread entry — std::terminate, and the caller's catch (on the
-    //      thread blocked in join) could never see it;
-    //   2. worker(0) runs INLINE, so a throw there unwound through a live vector
-    //      of still-joinable std::threads, and ~std::thread on a joinable thread
-    //      also calls std::terminate. The second failure would destroy any report
-    //      the first was producing.
-    // Collect instead, always join, then rethrow on this thread where the
-    // caller's handler is.
-    // STEER THE SURVIVORS, ONCE, ON THE PARENT.
-    //
-    // SafetensorsFile::open already runs an AllocSteer around the file's data
-    // section — and on THIS path that buffer is a pure TRANSIENT: worker()
-    // pin_memory()s every routed tensor into fresh page-locked memory the bags
-    // own, and the file dies with this function. Steering only the transient
-    // INVERTS the intent. Measured on glucose 2026-08-30:
-    //   02:07:30.961 numa: steering a 6616 MiB host allocation from node 2
-    //                (1301 MiB free) to node 0 (90755 MiB free)
-    //   02:07:45.409 load done — TOTAL 14472 ms, 6456.7 MiB resident
-    // The 6616 MiB transient moved to the roomy node; the 6456.7 MiB SURVIVOR
-    // was then allocated unsteered, back onto the node with 1301 MiB free.
-    //
-    // ON THE PARENT, BEFORE THE SPAWN, because a pthread inherits a copy of the
-    // creating thread's affinity mask: one AllocSteer covers every worker.
-    // Per-worker steers would race the same node_free_bytes() reading and
-    // multiply the ctor cost by n_threads. It must outlive the join below.
-    //
-    // NOT per tensor: an AllocSteer ctor is ~16-35 sysfs reads (~100 us
-    // declining, ~220 us steering). 2,267 of those is 227 ms of pure syscall on
-    // a path that is otherwise memcpy.
-    //
+    // Every worker is joined before publishing or destroying its source window.
     // Use the same component layouts declared before reading the source.
     for (std::size_t i = 0; i < component_count; ++i) {
         if (preparations[i]->producer() &&
             !(*components[i])->reserve_storage(component_storage[i]))
             throw std::runtime_error("cannot allocate declared SDXL component storage: " + std::string(prefixes[i]));
     }
-    // materialise_threads is INI-tunable and used verbatim when > 0. A steer
-    // binds every worker to ONE node's CPUs for the materialise, so an operator
-    // setting it above that node's CPU count would oversubscribe it. Cap the
-    // STEER, not the threads: decline rather than pack.
-    //
-    // The cap is passed IN and checked inside, against the node AllocSteer
-    // actually picks. An earlier version tested node_cpu_count(current_node())
-    // here — the caller's HOME node — which is the wrong node: the target is
-    // chosen by free FRACTION and has no relationship to home's CPU count, so
-    // on any host where the roomiest-memory node is not also the widest node
-    // that guard passed while still packing n_threads onto a narrower one.
     const numa::AllocSteer steer(master_bytes, static_cast<int>(n_threads));
 
     std::mutex err_mu;
@@ -374,6 +331,14 @@ SDXLCheckpoint load_sdxl_checkpoint(
     guarded(0);
     for (auto& th : threads) th.join();
     if (first_err) std::rethrow_exception(first_err);
+    if (reader) {
+        reader->verify_complete();
+        out.source_read_bytes = reader->bytes_read();
+        reader.reset();
+    }
+    disk_token.release();
+    windows.clear();
+
 
     // Merge phase: serial, microseconds. Weights::insert moves a tensor
     // into params_; map insertion is the only real cost.
@@ -382,28 +347,27 @@ SDXLCheckpoint load_sdxl_checkpoint(
             o.bucket->insert(std::move(o.stripped), std::move(o.tensor));
         }
     }
-    // No worker retains a source view after conversion. Release the read
-    // allocation before publication or waiting for peer components.
+    // Drop header metadata before publication or waiting for peer components.
     file.reset();
     const auto t_materialise_end = clk::now();
     (void)component_t0;
 
-    spdlog::info("sdxl_checkpoint[{}]:   stage4 materialise = {} ms total ({} threads, routed={}, skipped_vae={}, other_top_level={})",
+    spdlog::info("sdxl_checkpoint[{}]:   stage4 read+materialise = {} ms total ({} threads, routed={}, skipped_vae={}, other_top_level={})",
                  stem,
                  std::chrono::duration_cast<std::chrono::milliseconds>(t_materialise_end - t_materialise_begin).count(),
                  n_threads,
                  routed.load(), skipped_vae.load(), skipped_no_prefix.load());
-    spdlog::info("sdxl_checkpoint[{}]:     unet   {} params, {:.1f} MiB, {} ms aggregate CPU",
+    spdlog::info("sdxl_checkpoint[{}]:     unet   {} params, {:.1f} MiB, {} ms aggregate read+convert",
                  stem, pc_unet.params.load(),
                  pc_unet.bytes.load() / (1024.0 * 1024.0), pc_unet.ms.load());
-    spdlog::info("sdxl_checkpoint[{}]:     clip_l {} params, {:.1f} MiB, {} ms aggregate CPU",
+    spdlog::info("sdxl_checkpoint[{}]:     clip_l {} params, {:.1f} MiB, {} ms aggregate read+convert",
                  stem, pc_clip_l.params.load(),
                  pc_clip_l.bytes.load() / (1024.0 * 1024.0), pc_clip_l.ms.load());
-    spdlog::info("sdxl_checkpoint[{}]:     clip_g {} params, {:.1f} MiB, {} ms aggregate CPU",
+    spdlog::info("sdxl_checkpoint[{}]:     clip_g {} params, {:.1f} MiB, {} ms aggregate read+convert",
                  stem, pc_clip_g.params.load(),
                  pc_clip_g.bytes.load() / (1024.0 * 1024.0), pc_clip_g.ms.load());
     if (want_embedded_vae) {
-        spdlog::info("sdxl_checkpoint[{}]:     vae    {} params, {:.1f} MiB, {} ms aggregate CPU",
+        spdlog::info("sdxl_checkpoint[{}]:     vae    {} params, {:.1f} MiB, {} ms aggregate read+convert",
                      stem, pc_vae.params.load(),
                      pc_vae.bytes.load() / (1024.0 * 1024.0), pc_vae.ms.load());
     } else {

@@ -1123,6 +1123,31 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             alternatives.erase(alternatives.begin() + selection->alternative_index);
             const fb::VmmSpace::ExecutionBudget budget{{plan.durable_bytes(),
                 plan.workspace_bytes(), plan.external_bytes}};
+            // Collect the selected phase's mandatory retirements before any
+            // execution pool or model load can coexist with the old phase.
+            bool phase_ready = true;
+            bool retired_phase = false;
+            const auto excluded = [&](const auto& row) {
+                return std::find(plan.required_absent_subkinds.begin(),
+                    plan.required_absent_subkinds.end(), row.subkind)
+                    != plan.required_absent_subkinds.end();
+            };
+            for (const auto& row : residency_snapshot()) {
+                if (!excluded(row)) continue;
+                if (row.pinned || row.policy_pinned) { phase_ready = false; break; }
+                bool forgotten = false;
+                (void)unload_model(row.token, &forgotten);
+                if (!forgotten) { phase_ready = false; break; }
+                retired_phase = true;
+            }
+            if (!phase_ready) continue;
+            for (const auto& row : residency_snapshot())
+                if (excluded(row)) { phase_ready = false; break; }
+            if (!phase_ready) continue;
+            if (retired_phase) {
+                (void)arena()->reap_free_slots();
+                (void)arena()->settle_wait_all();
+            }
             const auto& keys = plan.retained_components;
             std::vector<TenantId> tokens;
             std::unordered_set<TenantId> selected;

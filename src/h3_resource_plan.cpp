@@ -213,6 +213,39 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     key << ':' << req.scheduler << ':' << req.fbcache_override
         << ':' << !req.init_image.empty() << ':' << !req.end_image.empty()
         << ':' << prepared->bundle.h3_auxiliary_identity;
+    const auto tensor_key = [&](const torch::Tensor& tensor) {
+        key << ":tensor:" << tensor.defined();
+        if (!tensor.defined()) return;
+        key << ':' << static_cast<int>(tensor.scalar_type()) << ':' << tensor.device().str()
+            << ':' << tensor.storage_offset() << ':' << tensor.dim();
+        for (const auto value : tensor.sizes()) key << ':' << value;
+        key << ":strides";
+        for (const auto value : tensor.strides()) key << ':' << value;
+    };
+    // Equal total token counts do not imply equal vision or embedding graphs.
+    // Key the actual prepared structure without retaining its host storage.
+    key << ":images:" << cpu.text->images.size();
+    for (const auto& image : cpu.text->images) {
+        key << ':' << image.grid_h << ':' << image.grid_w;
+        tensor_key(image.patches);
+    }
+    key << ":pieces:" << cpu.text->pieces.size();
+    for (const auto& piece : cpu.text->pieces) {
+        key << ':' << piece.image;
+        tensor_key(piece.ids);
+    }
+    tensor_key(cpu.text->positions); tensor_key(cpu.text->tags); tensor_key(cpu.text->visual_mask);
+    tensor_key(cpu.pack.position_ids); tensor_key(cpu.pack.mod_tag); tensor_key(cpu.pack.t_class);
+    key << ":segments:" << cpu.pack.segments.size();
+    for (const auto& segment : cpu.pack.segments)
+        for (const auto value : segment) key << ':' << value;
+    key << ":pack:" << cpu.pack.text_len << ':' << cpu.pack.cond_rows << ':' << cpu.pack.audio_rows
+        << ':' << cpu.pack.video_rows << ':' << cpu.pack.audio_start << ':' << cpu.pack.video_start
+        << ':' << cpu.pack.total << ':' << cpu.pack.lat_t << ':' << cpu.pack.lat_h
+        << ':' << cpu.pack.lat_w << ':' << cpu.pack.audio_t << ':' << cpu.pack.has_visual_cond
+        << ':' << cpu.pack.has_audio_cond << ":keyframes:" << cpu.keyframes.size();
+    for (const auto& frame : cpu.keyframes) tensor_key(frame);
+    tensor_key(cpu.condition_noise); tensor_key(cpu.video_noise); tensor_key(cpu.audio_noise);
     // FPS controls the mandatory resident-only <=5s alternatives. Runtime
     // settings change operators, cache storage and streaming representations;
     // a template from the previous policy must never survive those changes.
@@ -224,6 +257,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         << ':' << tuning.h3_fbcache << ':' << tuning.h3_fbcache_threshold
         << ':' << tuning.h3_fbcache_warmup << ':' << tuning.h3_fbcache_max_consec_skips
         << ':' << tuning.h3_fbcache_taylor_order << ':' << tuning.h3_stream_text_encoder
+        << ':' << tuning.h3_attn_profile << ':' << tuning.h3_attn_profile_block
         << ':' << tuning.h3_text_prefetch_depth << ':' << tuning.prefetch_depth_override
         << ':' << tuning.stream_always("h3_dit") << ':' << req.flow_shift
         << ':' << at::globalContext().deterministicCuDNN()
@@ -240,12 +274,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         if (cached) key << ':' << cached->states.nbytes() << ':'
                         << (cached->tags.defined() ? cached->tags.nbytes() : 0);
     }
-    for (const auto& input : inputs) {
-        key << ":input:" << static_cast<int>(input.scalar_type()) << ':';
-        for (const auto size : input.sizes()) key << size << ',';
-        key << ':';
-        for (const auto stride : input.strides()) key << stride << ',';
-    }
+    key << ":inputs:" << inputs.size();
+    for (const auto& input : inputs) tensor_key(input);
     return cached_h3_metadata(key.str(), [&] {
         torch::NoGradGuard no_grad;
         StageResourcePlan plan;
@@ -264,6 +294,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 plan.complete = true;
                 return std::vector<StageResourcePlan>{std::move(plan)};
             }
+            plan.required_absent_subkinds = {"h3_dit"};
             auto host = h3_prepared_host_weights(source, ModelSubkind::H3Text, dtype);
             const WeightSource weights(host);
             MinimaxH3TextEncoder model{nullptr};
@@ -347,6 +378,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             return std::vector<StageResourcePlan>{std::move(plan)};
         }
         if (stage.op_tag() == "h3_dit_sample") {
+            plan.required_absent_subkinds = {"h3_text"};
             const auto& source = prepared->bundle.primary;
             auto host = h3_prepared_host_weights(source, ModelSubkind::H3Dit, dtype);
             const WeightSource weights(host);

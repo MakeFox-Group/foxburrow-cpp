@@ -263,6 +263,29 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
                 break;
             }
         }
+        // Phase exclusions are mandatory even when the card has spare space.
+        // Price them once and remove them from the optional eviction market.
+        std::size_t mandatory_bytes = 0;
+        double mandatory_cost = 0.0;
+        bool phase_blocked = false;
+        const double now_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        for (const auto& row : residency) {
+            if (std::find(plan.required_absent_subkinds.begin(),
+                          plan.required_absent_subkinds.end(), row.subkind)
+                == plan.required_absent_subkinds.end()) continue;
+            if (row.pinned || row.policy_pinned || protected_here.count(row.token)) {
+                phase_blocked = true;
+                break;
+            }
+            mandatory_bytes = checked_resource_add(mandatory_bytes, row.bytes);
+            mandatory_cost += stage_transfer_cost_ms(card, row.bytes)
+                + std::max(0.0, broker_instance().heat_bias_ms(row.label, now_ms, false));
+            protected_here.insert(row.token);
+        }
+        // A completion quote cannot promise release of a conflicting cache
+        // owner. Retry from actual residency after that owner has finished.
+        if (phase_blocked) continue;
         const fb::VmmSpace::ExecutionBudget budget{{plan.durable_bytes(), plan.workspace_bytes(), plan.external_bytes}};
         const double compute_cost = stage_compute_cost_ms(card, plan);
         const auto transferred = plan.h2d_bytes();
@@ -273,7 +296,8 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
             const auto projected = arena->project_execution(budget, allocations, completed);
             if (!projected.valid) continue;
             const auto shared = std::min(projected.shared_bytes, plan.resident_weights_bytes);
-            const auto deficit = projected.deficit_bytes;
+            const auto deficit = projected.deficit_bytes > mandatory_bytes
+                ? projected.deficit_bytes - mandatory_bytes : 0;
             auto evict_cost = stage_eviction_cost_ms(card, deficit, protected_here);
             // A released execution can remain physically charged until its CUDA
             // fence retires. Those bytes are reclaimable by the claim path's one
@@ -294,6 +318,7 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
                 if (deficit - immediate <= unsettled)
                     evict_cost = stage_eviction_cost_ms(card, immediate, protected_here);
             }
+            evict_cost += mandatory_cost;
             const auto warm_credit = std::min(shared, plan.initial_h2d_bytes);
             const double transfer = stage_transfer_cost_ms(card, transferred - warm_credit);
             const double cost = wait + compute_cost + transfer + evict_cost;
@@ -311,7 +336,8 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
             const bool better = priced_operators ? cost < best.total_cost_ms : cold_order < best_cold_order;
             const bool equal = priced_operators ? cost == best.total_cost_ms : cold_order == best_cold_order;
             if (!found || better || (equal && equal_simpler)) {
-                best = {plan, cost, deficit, index, shared, transfer, evict_cost, wait};
+                best = {plan, cost, checked_resource_add(deficit, mandatory_bytes),
+                        index, shared, transfer, evict_cost, wait};
                 best.plan.compute_ms = compute_cost;
                 found = true;
             }

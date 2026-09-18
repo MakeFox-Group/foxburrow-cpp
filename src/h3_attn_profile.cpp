@@ -67,8 +67,15 @@ void h3_profile_attention(const torch::Tensor& q, const torch::Tensor& k,
 
     // TEMPORAL: keys at the same spatial position, any frame.
     auto temporal = keep_always | (kpos.unsqueeze(0) == qpos);
-    auto mt = mass(temporal).to(torch::kCPU);
-    const double dens_t = temporal.to(torch::kFloat32).mean().item<double>();
+    const bool metadata = q.is_meta();
+    // Replay every device allocation/operator, but never read Meta data or
+    // attempt a Meta-to-host copy for the diagnostic report.
+    auto temporal_mass = mass(temporal);
+    auto mt = metadata ? torch::Tensor{} : temporal_mass.to(torch::kCPU);
+    temporal_mass = torch::Tensor{};
+    auto temporal_density = temporal.to(torch::kFloat32).mean();
+    const double dens_t = metadata ? 0.0 : temporal_density.item<double>();
+    temporal_density = torch::Tensor{};
 
     // SPATIAL, SWEPT. One window size answers "does SVG's cs work"; the CURVE
     // answers "does any window work", which is the actual decision. The softmax
@@ -82,8 +89,13 @@ void h3_profile_attention(const torch::Tensor& q, const torch::Tensor& k,
     int best_good = 0;
     for (const auto cs : wins) {
         auto m = keep_always | ((kframe.unsqueeze(0) - qframe).abs() <= cs);
-        auto mv = mass(m).to(torch::kCPU);
-        const double dens = m.to(torch::kFloat32).mean().item<double>();
+        auto spatial_mass = mass(m);
+        auto mv = metadata ? torch::Tensor{} : spatial_mass.to(torch::kCPU);
+        spatial_mass = torch::Tensor{};
+        auto spatial_density = m.to(torch::kFloat32).mean();
+        const double dens = metadata ? 0.0 : spatial_density.item<double>();
+        spatial_density = torch::Tensor{};
+        if (metadata) continue;
         int good = 0;
         double sum = 0.0;
         for (int64_t h = 0; h < H; ++h) {
@@ -99,6 +111,7 @@ void h3_profile_attention(const torch::Tensor& q, const torch::Tensor& k,
         curve += buf;
     }
 
+    if (metadata) return;
     int temporal_pref = 0;
     for (int64_t h = 0; h < H; ++h)
         if (mt[h].item<double>() > 0.5) ++temporal_pref;

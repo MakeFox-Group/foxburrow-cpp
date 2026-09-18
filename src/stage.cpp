@@ -116,6 +116,10 @@ std::string stage_load_job_id() {
     return t_load_active ? t_load_job_id : std::string{};
 }
 
+std::string stage_load_stage_id() {
+    return t_load_active ? t_load_stage_id : std::string{};
+}
+
 std::uint64_t stage_load_attempt_id() {
     return t_load_active ? t_load_attempt_id : 0;
 }

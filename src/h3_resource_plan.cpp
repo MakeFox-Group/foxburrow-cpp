@@ -1,3 +1,4 @@
+#include "foxburrow/h3_attn_profile.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/h3_resource_plan.hpp"
@@ -425,6 +426,14 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             cache.taylor_order = runtime_tuning().h3_fbcache_taylor_order;
             cache.total_steps = static_cast<int>(cpu.sigmas.size()) - 1;
             FBCacheScope cache_scope(&cache);
+            H3AttnProfileCtx profile;
+            profile.active = runtime_tuning().h3_attn_profile;
+            profile.report_block = runtime_tuning().h3_attn_profile_block;
+            profile.video_start = pack.video_start;
+            profile.video_rows = pack.video_rows;
+            profile.frame_rows = geometry.lat_h * geometry.lat_w / (config.patch_h * config.patch_w);
+            profile.sim_window = runtime_tuning().h3_attn_window;
+            H3AttnProfileScope profile_scope(&profile);
             H3VdnCtx vdn;
             vdn.enabled = runtime_tuning().h3_vdn && model->has_vdn() && geometry.lat_t >= runtime_tuning().h3_vdn_min_frames;
             vdn.text_len = pack.text_len; vdn.video_start = pack.video_start; vdn.num_frames = geometry.lat_t;
@@ -443,6 +452,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             auto output = h3_integrate_latents(video, audio, cpu.sigmas, req.sampler, 4.0,
                 [&](const torch::Tensor& v, const torch::Tensor& a, double sigma, int step) {
                     cache.step = step;
+                    profile.step = step;
                     return model->forward(v, a, condition, text, pack, rope, sigma, shift_v, shift_v / 4.0);
                 });
             finish_trace(plan, trace, {output.first, output.second});

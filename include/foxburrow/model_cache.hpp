@@ -96,6 +96,7 @@ public:
 class ModelPool {
     struct HostLedger;
     struct PoolAccount;
+    struct TransactionState;
 public:
     using Producer = std::function<std::shared_ptr<ModelBase>()>;
     // (victim, incoming): `incoming` is the key whose admission forced this
@@ -219,6 +220,7 @@ public:
         std::shared_ptr<PoolAccount> account_;
         std::size_t bytes_ = 0;
         const void* identity_ = nullptr;
+        std::shared_ptr<TransactionState> transaction_;
     };
     // A complete declared preparation batch owns one physical-domain promise.
     // Nested source producers split it into their ordinary allocation claims.
@@ -231,7 +233,7 @@ public:
     private:
         friend class ModelPool;
         Transaction* previous_ = nullptr;
-        HostReservation remaining_;
+        std::shared_ptr<TransactionState> state_;
     };
 
     // `incoming` = the key the reservation is making room FOR, forwarded to
@@ -248,6 +250,7 @@ public:
     public:
         // One peak claim, after component selection and before storage allocation.
         void reserve(std::size_t bytes);
+        [[nodiscard]] std::size_t capacity_limit() const;
         // Split storage from the peak claim without refunding capacity. The
         // allocation owns its part independently of checkpoint publication.
         [[nodiscard]] std::shared_ptr<HostStorageClaim> storage(std::size_t bytes);
@@ -351,6 +354,13 @@ private:
     [[nodiscard]] std::size_t additional_bytes_locked_(const ModelBase&) const;
     [[nodiscard]] bool fits_locked_(std::size_t incoming,
                                     std::size_t reservation_credit = 0) const;
+    struct TransactionState {
+        explicit TransactionState(HostReservation credit)
+            : parent(credit.transaction_), remaining(std::move(credit)) {}
+        std::shared_ptr<TransactionState> parent;
+        HostReservation remaining;
+        bool active = true; // all access under the physical-domain mutex
+    };
     struct Produced {
         // Reverse destruction order keeps storage charged through failed cleanup.
         std::shared_ptr<HostReservation> reservation;

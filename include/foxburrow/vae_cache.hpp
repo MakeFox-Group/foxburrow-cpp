@@ -63,7 +63,7 @@ public:
                   torch::Device device,
                   std::string label,
                   std::optional<c10::ScalarType> dtype_override,
-                  std::shared_ptr<const Weights> prepared, bool streamed);
+                  std::shared_ptr<const Weights> prepared, bool streamed, int lane_slot);
 
     // Embedded identity comes from the checkpoint payload. `prepared` may
     // alias its VAE bag or own the funded inference-dtype conversion.
@@ -71,21 +71,10 @@ public:
                            torch::Device device,
                            std::string label,
                            std::optional<c10::ScalarType> dtype_override,
-                  std::shared_ptr<const Weights> prepared, bool streamed);
+                  std::shared_ptr<const Weights> prepared, bool streamed, int lane_slot);
 
-    // Force-drop a specific entry (used by the registry's unload hook when
-    // it evicts). The opaque-identity overload covers both the
-    // SafetensorsFile (qualifier == prefix) and SDXLCheckpoint embedded
-    // (qualifier == "embedded") flavors.
-    void drop(const std::string& identity, const std::string& qualifier,
-              torch::Device device);
-    void drop(const ModelSource& file, const std::string& prefix,
-              torch::Device device) {
-        drop(identity_of(file), prefix, device);
-    }
-    // Embedded flavour: identity is the checkpoint's VAE bag address, spelled
-    // as a string so both flavours share one key type. Stable for the life of
-    // the cached SDXLCheckpoint, which the entry pins.
+    // Embedded lookup uses the prepared checkpoint's VAE bag address. The
+    // content key, not this lookup index, determines sharing and ownership.
     static std::string identity_of(const void* embedded_bag) {
         return "embedded@" + std::to_string(reinterpret_cast<std::uintptr_t>(embedded_bag));
     }
@@ -140,10 +129,7 @@ private:
         }
     };
 
-    // (The Cached value type went with the DeviceModuleCache. The module now
-    // lives in a DeviceCopy under Model<AutoencoderKL>, and the upstream pins
-    // that kept the source alive -- sft_pin / ckpt_pin -- are members of
-    // VaeModel, which outlives every device copy hanging off it.)
+    // ModelPool owns the prepared VAE storage and its device copies.
 
 public:
     LoadedVAE load_or_get_internal(
@@ -156,14 +142,14 @@ public:
         // Empty for embedded. Nothing is pinned by this.
         const ModelSource& source,
         std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
-        std::shared_ptr<const Weights> prepared, bool streamed);
+        std::shared_ptr<const Weights> prepared, bool streamed, int lane_slot);
 
     c10::ScalarType standalone_dtype_ = c10::kFloat;
     c10::ScalarType embedded_dtype_   = c10::kFloat;
 
     // Residency and single-flight belong to ModelPool + Model<AutoencoderKL>.
-    // What remains here is an INDEX, not a second store: has_entry() and drop()
-    // are addressed by the caller's pointer identity (the SafetensorsFile it
+    // What remains here is an INDEX, not a second store: has_entry()
+    // is addressed by the caller's pointer identity (the SafetensorsFile it
     // holds, or the checkpoint's Weights bag) and a ContentKey cannot be derived
     // from a bare pointer -- only from the pin that owns it, which those callers
     // do not pass. This maps one to the other. It holds keys, never modules.

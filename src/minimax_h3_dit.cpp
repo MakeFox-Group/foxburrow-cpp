@@ -1357,6 +1357,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             // and the whole tensor is discarded on unwind anyway.
             foxburrow::throw_if_cancelled();
             prefetch_->wait_for_next();
+            if (auto* profile = foxburrow::current_h3_attn_profile()) profile->block = i;
             if (fb_on && i == 0) {
                 auto in0 = h;
                 h = blocks_[0]->forward(h, t_emb, segs, rope, row_map, silu_temb);

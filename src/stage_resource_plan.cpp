@@ -171,7 +171,27 @@ double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan) {
     }
     // Service observations already include arithmetic and host dispatch, so
     // max avoids counting that work twice while refusing free repeated calls.
-    return operator_ms ? std::max(estimate, calls * *operator_ms) : estimate;
+    double result = operator_ms ? std::max(estimate, calls * *operator_ms) : estimate;
+    if (!plan.compute_reference.empty() && plan.compute_reference != plan.representation) {
+        bool measured_reference = false;
+        {
+            std::lock_guard lock(compute_fit_mu);
+            measured_reference = compute_fits.count(std::to_string(card.cuda_index())
+                + ":" + plan.compute_reference) != 0;
+        }
+        if (measured_reference) {
+            StageResourcePlan reference;
+            reference.representation = plan.compute_reference;
+            reference.compute_operations = plan.compute_operations;
+            reference.operator_invocations = plan.operator_invocations;
+            reference.compute_ms = plan.compute_ms;
+            // Operators, geometry, precision, and invocation count are copied
+            // unchanged. Only the storage/load strategy differs. Do not add
+            // this prediction to the streamed fit: both describe the same math.
+            result = std::max(result, stage_compute_cost_ms(card, reference));
+        }
+    }
+    return result;
 }
 
 double stage_transfer_cost_ms(const Gpu& card, std::size_t bytes) {

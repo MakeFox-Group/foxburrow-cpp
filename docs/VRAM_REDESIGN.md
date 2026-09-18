@@ -1947,3 +1947,65 @@ Preparation can reduce reader concurrency and then window size through finite
 admission attempts before payload reads. Whole final masters still need to fit;
 this does not implement masters exceeding the host domain. Independent source
 review passed. No workload or compilation of these new changes yet.
+
+Derived host promise follow-up (source only; not yet compiled or exercised):
+
+- Transaction claims now return retired temporary storage to the nearest active
+  enclosing promise. Persistent slabs stay physically charged after the promise
+  ends; unused pending credit is refunded at scope exit. Domain totals remain
+  authoritative while per-pool attribution follows each split claim.
+- SDXL metadata planning exposes the exact sequential LoRA destination/scratch
+  peak and FP8 conversion plan. A single promise spans LoRA baking, embedded VAE
+  conversion, and FP8 publication. Already cached VAE/FP8 owners receive credit
+  and remain held through admission. External VAE is prepared as a source
+  prerequisite before this derived promise; no partial job hold is published.
+- Initial clean checkpoint, LoRA, and external VAE source acquisition is still
+  outside this promise. Metadata-only deferred feasibility must compose those
+  prerequisites with derived outputs to eliminate all retry churn. Anima still
+  needs derived planning before its source-batch reservation. Final host masters
+  larger than the physical domain require a bounded source provider. These are
+  explicit unfinished requirements, not waived by large configured host pools.
+
+### Continuation: final host representation larger than the host domain
+
+INCOMPLETE, NOT ACCEPTANCE EVIDENCE. Bounded source conversion reduces scratch;
+current execution still retains whole final `Weights` masters. A representation
+larger than its configured physical host domain therefore remains unsupported.
+
+The next shared mechanism is an immutable `HostBlockSource` descriptor and an
+owned `HostBlockLease`. A resident provider references existing funded weights;
+a bounded provider reads only an exact block's source ranges on the existing CPU
+preparation executor, converts directly into funded rolling slots, and publishes
+an immutable lease. Both feed the same GPU block executor. GPU lanes may await a
+prepared lease but must never reopen, stat, hash, read or convert source files.
+The immutable manifest includes source file version, tensor names/shapes/dtypes,
+representation identity, exact block offsets and conversion-window peak.
+Replacement between block reads must fail explicitly rather than mix versions.
+
+Reserve the complete rolling window before payload reads. Every destination and
+conversion allocation retains its actual host-ledger claim; fixed slots cannot
+be reused until all lease/tensor users and their H2D completion obligations have
+retired. Cancellation stops publication and drains background ownership safely.
+Do not admit each block independently while holding an unfunded predecessor:
+that can deadlock or exceed the domain. Prefer full host residency when it fits.
+CPU paging and GPU block streaming are independent: an incrementally prepared
+source can also fill a resident GPU model when its complete device layout fits.
+
+Initial integration targets plain SDXL with unchanged precision. Descriptor-based
+shape construction must replace eager whole-UNet preparation; streamed loader
+closures must not capture every source tensor. Packed formats, baked factors,
+Anima, H3, LTX and utility engines need exact block recipes before this is called
+universal support. A minimum executable block plus scratch larger than the host
+domain must fail explicit admission; it cannot bypass accounting.
+
+Required real-daemon proof: use a local acceptance INI whose host domain is below
+the real SDXL final UNet size but above the exact rolling-window peak (roughly
+3 GiB for the current 4.8 GiB plain model, subject to manifest calculation).
+Generate actual 20-step 256-square images, then overlapping work and cancellation
+mid-preparation. Require correct artifacts, domain high-water at/below the INI
+limit, block lease/read/release telemetry, zero GPU-lane source reads and drained
+attempt claims. Replace only a local source copy between reads and require an
+explicit version failure or continued use of the captured immutable version.
+No operating-system OOM is needed to demonstrate this requirement. No such
+workload has passed yet; the provider is initially being implemented in separate
+files while the preceding performance batch is built and measured.

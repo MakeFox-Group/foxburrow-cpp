@@ -259,7 +259,7 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
         Gpu& card      = Gpus::instance().card(device_.index());
         // ONE owning snapshot — see get_unet for why four separate lookups was a
         // race rather than four reads of the same thing.
-        const DeviceCopy copy = model->copy_on(card);
+        const DeviceCopy copy = model->copy_on(card, lane_slot());
         // PIN BEFORE VERIFY/PUBLISH — the UNet's load-handoff fix (get_unet's
         // 'PIN BEFORE PUBLISH' block), applied to the encoder it was still
         // missing from. The pin used to land only at the tail of this
@@ -364,7 +364,7 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
             lbl, inference_dtype_, evp, sdxl_ckpt_, "clip_g", streamed);
         Gpu& card      = Gpus::instance().card(device_.index());
         // ONE owning snapshot — see get_unet.
-        const DeviceCopy copy = model->copy_on(card);
+        const DeviceCopy copy = model->copy_on(card, lane_slot());
         // PIN BEFORE VERIFY/PUBLISH — see get_clip_l: the load pin lands at
         // the copy_on return, not after the checksum + publish, closing the
         // pins=0 span the backstop's hot-eviction incident rode.
@@ -458,7 +458,7 @@ SDXLUNet& SDXLPipeline::get_unet() {
         // landing between them could leave the manager holding a module from one
         // copy and a token or guard from another -- or from none. copy_on() takes
         // the handle once, under that lock, and keeps the weights alive.
-        const DeviceCopy copy = model->copy_on(card);
+        const DeviceCopy copy = model->copy_on(card, lane_slot());
         // PIN BEFORE PUBLISH (the handoff's real window, measured): the tail
         // pin sat after this life_->m scope, and that lock can stall tens of
         // ms behind a foreign evictor's hook — long enough for a concurrent
@@ -630,11 +630,11 @@ AutoencoderKL SDXLPipeline::get_vae() {
         set_stage_vae_model(vae_override_->path().stem().string());
         handle = global_vae_cache().get(
             vae_override_, "", device_, label_, vae_dtype_override_,
-            prepared_unet_->vae_representation, streamed);
+            prepared_unet_->vae_representation, streamed, lane_slot());
     } else if (sdxl_ckpt_ && sdxl_ckpt_->vae) {
         handle = global_vae_cache().get_embedded(
             sdxl_ckpt_, device_, label_, vae_dtype_override_,
-            prepared_unet_->vae_representation, streamed);
+            prepared_unet_->vae_representation, streamed, lane_slot());
     } else {
         throw std::runtime_error(
             "SDXLPipeline::get_vae: no override VAE and no embedded VAE "
@@ -757,16 +757,9 @@ void SDXLPipeline::unload_unet() {
 }
 void SDXLPipeline::unload_vae() {
     load_pin_vae_ = TenancyPins{};   // pin handoff hold retires with the entry
-    // The CM's VAE is owned by the global VAECache. Ask it to drop the
-    // entry — that releases the cache's ref so the module destructs,
-    // freeing GPU memory. Identity matches the get/get_embedded keying:
-    //   override → SafetensorsFile* + qualifier=""
-    //   embedded → &SDXLCheckpoint::vae (Weights*) + qualifier="embedded"
-    if (vae_override_) {
-        global_vae_cache().drop(vae_override_, "", device_);
-    } else if (sdxl_ckpt_ && sdxl_ckpt_->vae) {
-        global_vae_cache().drop(VAECache::identity_of(sdxl_ckpt_->vae.get()), "embedded", device_);
-    }
+    // Retire this exact copy; a streamed sibling lane owns a different shell.
+    const auto token = tok_vae_;
+    if (token) card().unload_model(token);
     tok_vae_ = kNoTenant;
 }
 

@@ -45,6 +45,7 @@ void clear_stage_load_context();
 // job-lifetime hold to the master it just resolved without threading the id through
 // every signature between the stage and the pool.
 std::string stage_load_job_id();
+std::string stage_load_stage_id();
 // Immutable owner of this execution context; zero outside a stage/job run.
 std::uint64_t stage_load_attempt_id();
 

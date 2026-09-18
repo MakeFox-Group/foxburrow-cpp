@@ -1357,7 +1357,8 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
         lora_request_identity(generate->params().loras) != lora_request_identity(req.loras))
         throw std::logic_error("SDXL preparation parameters differ from their owning attempt");
     auto result = req.prepared_sdxl->prepare(owner, cached_only, require_bake,
-        [&](const std::shared_ptr<const PreparedSdxlWeights>& old) {
+        [&](const std::shared_ptr<const PreparedSdxlWeights>& old,
+            const PreparedSdxlModel::ReserveDerived& reserve_derived) {
         auto next = old ? std::make_shared<PreparedSdxlWeights>(*old)
                         : std::make_shared<PreparedSdxlWeights>();
         const auto pool_key = [&](const FileContentIdentity& source, const std::string& sig) {
@@ -1458,6 +1459,36 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             if (!next->checkpoint || next->checkpoint->source_sha256 != next->base.sha256)
                 throw std::runtime_error("SDXL source changed during preparation: " + next->base.path.string());
         }
+        std::optional<SdxlHostBakePlan> bake_plan;
+        if (!cached_only && (require_bake || next->baked || next->stack.empty())) {
+            // External VAE conversion belongs to the same ownership transaction
+            // as the checkpoint and its final UNet representation. Publish no
+            // job hold until every potentially deferred allocation has finished.
+            if (!next->embedded_vae) {
+                SafetensorsFile::TensorPreparations conversions;
+                for (const auto& key : next->verified_vae_source.keys()) {
+                    const auto entry = next->verified_vae_source.get(key);
+                    if (entry && c10::isFloatingType(safetensors_dtype_to_torch(entry->dtype)))
+                        conversions.emplace_back(key, next->vae_dtype);
+                }
+                next->external_vae_master = next->verified_vae_source.prepare(
+                    ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, next->vae_label}, conversions);
+            }
+            if (require_bake && !next->baked && !next->stack.empty()) {
+                // A peer may have published the exact bake after source lookup.
+                // Hold that result before quoting any destination or scratch.
+                const auto key = pool_key(next->base, next->stack_sig);
+                if (auto warm = ModelCache::system().pool_for(key.type()).get(key)) {
+                    const auto typed = std::dynamic_pointer_cast<SdxlCheckpointModel>(warm);
+                    if (!typed) throw std::logic_error("prepared SDXL bake type mismatch");
+                    next->checkpoint = std::dynamic_pointer_cast<const SDXLCheckpoint>(typed->checkpoint());
+                    next->checkpoint_master = std::move(warm);
+                    next->baked = true;
+                } else bake_plan = plan_sdxl_host_bake(*next->checkpoint, next->stack);
+            }
+            reserve_derived(*next, bake_plan ? bake_plan->destination_bytes : 0,
+                            bake_plan ? bake_plan->peak_bytes : 0);
+        }
         if (require_bake && !next->baked && !next->stack.empty()) {
             const auto key = pool_key(next->base, next->stack_sig);
             auto& pool = ModelCache::system().pool_for(key.type());
@@ -1467,11 +1498,12 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             std::vector<std::pair<std::string, std::size_t>> rows;
             for (std::size_t i = 0; i < req.loras.size(); ++i)
                 rows.emplace_back(req.loras[i].name, stack[i].first->bytes());
+            if (!bake_plan) throw std::logic_error("SDXL bake has no funded plan");
             auto master = pool.get_or_prepare(key,
-                [key, clean, stack, display, rows](ModelPool::Preparation& preparation) {
+                [key, clean, stack, display, rows, bake_plan](ModelPool::Preparation& preparation) {
                     LoraBakeScope scope(rows);
                     auto baked = std::make_shared<const SDXLCheckpoint>(
-                        bake_loras_into_weights(*clean, stack, display, preparation));
+                        bake_loras_into_weights(*clean, stack, display, preparation, *bake_plan));
                     return std::make_shared<SdxlCheckpointModel>(key, std::move(baked));
                 });
             next->checkpoint_master = master;
@@ -1506,19 +1538,6 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             }
             for (const auto bytes : next->component_bytes)
                 if (!bytes) throw std::runtime_error("SDXL component contains no tensor storage");
-            // External VAE conversion belongs to the same ownership transaction
-            // as the checkpoint and its final UNet representation. Publish no
-            // job hold until every potentially deferred allocation has finished.
-            if (!next->embedded_vae && (next->baked || next->stack.empty())) {
-                SafetensorsFile::TensorPreparations conversions;
-                for (const auto& key : next->verified_vae_source.keys()) {
-                    const auto entry = next->verified_vae_source.get(key);
-                    if (entry && c10::isFloatingType(safetensors_dtype_to_torch(entry->dtype)))
-                        conversions.emplace_back(key, next->vae_dtype);
-                }
-                next->external_vae_master = next->verified_vae_source.prepare(
-                    ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, next->vae_label}, conversions);
-            }
             next->metadata_ready = true;
         }
         return next;

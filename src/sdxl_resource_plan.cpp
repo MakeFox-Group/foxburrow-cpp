@@ -187,6 +187,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 {static_cast<std::int64_t>(maximum_block)}}});
             for (int depth = forced_depth > 0 ? maximum_depth : 1; depth <= maximum_depth; ++depth) {
                 auto streamed = plan;
+                streamed.compute_reference = plan.representation;
                 streamed.streamed = true;
                 streamed.prefetch_depth = depth;
                 streamed.representation += ":stream=" + std::to_string(depth);
@@ -557,6 +558,7 @@ static std::vector<StageResourcePlan> build_sdxl_denoise_resource_plans(
             for (int depth = runtime_tuning().prefetch_depth_override > 0 ? maximum_depth : 1;
                  depth <= maximum_depth; ++depth) {
                 auto streamed = plan;
+                streamed.compute_reference = plan.representation;
                 streamed.streamed = true;
                 streamed.prefetch_depth = depth;
                 streamed.representation += ":stream=" + std::to_string(depth);

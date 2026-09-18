@@ -87,8 +87,10 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
     // name the residency row and alloc_owner_name() use), or the slot carries
     // the clean name while the bytes are baked -- the mismatch UnetModel's
     // fill_tenant closes.
+    const int copy_lane = this->materialising_copy_lane();
     const auto tenant = component_tenant(label_, subkind_)
-        + (streamed_ ? ":streamed:" + this->key().hash.digest.hex() : "");
+        + (streamed_ ? ":streamed:" + this->key().hash.digest.hex() : "")
+        + (copy_lane < 0 ? std::string{} : ":lane=" + std::to_string(copy_lane));
     if (streamed_) {
         const std::string prefix = kIsL ? "encoder.layers." : "transformer.resblocks.";
         fb::LifetimeScope lifetime(fb::Lifetime::Weights);
@@ -146,6 +148,7 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
     if (g.has_residency()) {
         ComponentTenancy re;
         re.family         = "sdxl";
+        re.copy_lane      = copy_lane;
         re.subkind        = subkind_;
         re.tenant         = tenant;
         re.label          = label_;
@@ -159,9 +162,9 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
         // weak_from_this(), not `this` — the pool can now reap a master, so a raw
         // capture would leave this hook calling into freed memory.
         std::weak_ptr<ModelBase> wself = this->weak_from_this();
-        re.unload = [wself, idx = g.cuda_index()]() -> bool {
+        re.unload = [wself, idx = g.cuda_index(), copy_lane]() -> bool {
                 const auto self = wself.lock();
-                return !self || self->drop_copy_idx(idx);
+                return !self || self->drop_copy_slot_idx(idx, copy_lane);
         };
         copy.set_token(g.register_model(std::move(re)));
     }
@@ -319,60 +322,77 @@ bool master_holds_fp8(const std::shared_ptr<const Weights>& w) {
 
 }  // namespace
 
+namespace {
+bool sdxl_fp8_selected(const std::string& name, const torch::Tensor& value, const SdxlTuning& tuning) {
+    return value.dim() == 2 && name.ends_with(".weight")
+        && name.find(".transformer_blocks.") != std::string::npos
+        && !(tuning.fp8_protect_ffn_down && name.ends_with(".ff.net.2.weight"));
+}
+std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor& source, const SdxlTuning& tuning) {
+    const auto fp32 = source.to(torch::kFloat32);
+    const bool rowwise = tuning.fp8_per_channel && source.size(0) > 1;
+    torch::Tensor rows;
+    double scale = 1;
+    if (rowwise) {
+        rows = fp32.abs().amax(1, true).div_(fp8::kE4M3Max).clamp_min(1e-12);
+        const auto maximum = rows.max();
+        if (!source.is_meta()) scale = maximum.item<double>();
+    } else if (!source.is_meta()) {
+        const auto maximum = fp32.abs().max().item<double>();
+        scale = maximum > 0 ? maximum / fp8::kE4M3Max : 1;
+    } else { const auto maximum = fp32.abs().max(); (void)maximum; }
+    if (!(scale > 0)) scale = 1;
+    auto matrix = (rowwise ? fp32 / rows : fp32 / scale)
+        .clamp(-fp8::kE4M3Max, fp8::kE4M3Max).to(torch::kFloat8_e4m3fn).contiguous();
+    auto scalar = torch::full({1}, scale, source.options().dtype(torch::kFloat32));
+    auto residual = rowwise ? (rows / scale).reshape({-1}).to(torch::kBFloat16).contiguous()
+                            : torch::Tensor{};
+    return std::array<torch::Tensor,3>{matrix, scalar, residual};
+
+}
+} // namespace
+
+SdxlFp8HostPlan plan_sdxl_fp8_host(const Weights& clean, const SdxlTuning& tuning) {
+    SdxlFp8HostPlan plan;
+    if (!tuning.fp8_enabled) return plan;
+    for (const auto& name : clean.keys()) {
+        const auto& source = *clean.get(name);
+        if (sdxl_fp8_selected(name, source, tuning)) {
+            MetaAllocationTraceScope trace;
+            const auto metadata = torch::empty(source.sizes(), source.options().device(torch::kMeta));
+            const auto tensors = quantize_sdxl_host_tensor(metadata, tuning);
+            plan.scratch_bytes = std::max(plan.scratch_bytes, trace.peak_bytes());
+            for (const auto& tensor : tensors)
+                if (tensor.defined()) plan.destination_bytes = checked_resource_add(plan.destination_bytes,
+                    HostWeightSlab::aligned_bytes(tensor.nbytes()));
+        } else plan.destination_bytes = checked_resource_add(plan.destination_bytes,
+            HostWeightSlab::aligned_bytes(source.nbytes()));
+    }
+    return plan;
+}
+
+std::shared_ptr<ModelBase> find_sdxl_fp8_host(const ContentKey& base, const SdxlTuning& tuning) {
+    if (!tuning.fp8_enabled) return {};
+    const auto key = unet_fp8_key(base, tuning);
+    return ModelCache::system().pool_for(key.type()).get(key);
+}
+
 std::shared_ptr<ModelBase> prepare_sdxl_fp8_host(
     const ContentKey& base, const std::string& label, c10::ScalarType dtype,
-    const Weights& clean, const SdxlTuning& tuning) {
+    const Weights& clean, const SdxlTuning& tuning, const SdxlFp8HostPlan& plan) {
     if (!tuning.fp8_enabled) return {};
     const auto key = unet_fp8_key(base, tuning);
     auto& pool = ModelCache::system().pool_for(key.type());
     return pool.get_or_prepare(key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
         torch::NoGradGuard no_grad;
-        const auto selected = [&](const std::string& name, const torch::Tensor& value) {
-            return value.dim() == 2 && name.ends_with(".weight")
-                && name.find(".transformer_blocks.") != std::string::npos
-                && !(tuning.fp8_protect_ffn_down && name.ends_with(".ff.net.2.weight"));
-        };
-        const auto quantize = [&](const torch::Tensor& source) {
-            const auto fp32 = source.to(torch::kFloat32);
-            const bool rowwise = tuning.fp8_per_channel && source.size(0) > 1;
-            torch::Tensor rows;
-            double scale = 1;
-            if (rowwise) {
-                rows = fp32.abs().amax(1, true).div_(fp8::kE4M3Max).clamp_min(1e-12);
-                const auto maximum = rows.max();
-                if (!source.is_meta()) scale = maximum.item<double>();
-            } else if (!source.is_meta()) {
-                const auto maximum = fp32.abs().max().item<double>();
-                scale = maximum > 0 ? maximum / fp8::kE4M3Max : 1;
-            } else { const auto maximum = fp32.abs().max(); (void)maximum; }
-            if (!(scale > 0)) scale = 1;
-            auto matrix = (rowwise ? fp32 / rows : fp32 / scale)
-                .clamp(-fp8::kE4M3Max, fp8::kE4M3Max).to(torch::kFloat8_e4m3fn).contiguous();
-            auto scalar = torch::full({1}, scale, source.options().dtype(torch::kFloat32));
-            auto residual = rowwise ? (rows / scale).reshape({-1}).to(torch::kBFloat16).contiguous()
-                                    : torch::Tensor{};
-            return std::array<torch::Tensor,3>{matrix, scalar, residual};
-        };
-        std::size_t destination = 0, scratch = 0;
-        for (const auto& name : clean.keys()) {
-            const auto& source = *clean.get(name);
-            if (selected(name, source)) {
-                MetaAllocationTraceScope trace;
-                const auto metadata = torch::empty(source.sizes(), source.options().device(torch::kMeta));
-                const auto tensors = quantize(metadata);
-                scratch = std::max(scratch, trace.peak_bytes());
-                for (const auto& tensor : tensors)
-                    if (tensor.defined()) destination = checked_resource_add(destination, HostWeightSlab::aligned_bytes(tensor.nbytes()));
-            } else destination = checked_resource_add(destination, HostWeightSlab::aligned_bytes(source.nbytes()));
-        }
-        preparation.reserve(checked_resource_add(destination, scratch));
+        preparation.reserve(checked_resource_add(plan.destination_bytes, plan.scratch_bytes));
         Weights storage(unet_fp8_tenant(label), clean.prefix(), dtype, clean.home_node());
-        storage.retain_preparation(preparation.storage(destination));
-        if (!storage.reserve_storage(destination)) throw std::runtime_error("SDXL FP8 source allocation refused");
+        storage.retain_preparation(preparation.storage(plan.destination_bytes));
+        if (!storage.reserve_storage(plan.destination_bytes)) throw std::runtime_error("SDXL FP8 source allocation refused");
         for (const auto& name : clean.keys()) {
             const auto& source = *clean.get(name);
-            if (!selected(name, source)) { storage.insert_host(name, source); continue; }
-            const auto values = quantize(source);
+            if (!sdxl_fp8_selected(name, source, tuning)) { storage.insert_host(name, source); continue; }
+            const auto values = quantize_sdxl_host_tensor(source, tuning);
             const auto stem = name.substr(0, name.size() - std::string("weight").size());
             storage.insert_host(stem + "weight_fp8", values[0]);
             storage.insert_host(stem + "weight_scale", values[1]);
@@ -439,8 +459,10 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     auto model = std::make_shared<SDXLUNet>(make_sdxl_unet_shape(*this->master(), dtype_, tuning_));
     const auto before = allocated_bytes_on(dev);
     const auto& st_ = tuning_;
+    const int copy_lane = this->materialising_copy_lane();
     const std::string arena_tenant = component_tenant(label_, "unet")
-        + (streamed_ ? ":streamed:" + this->key().hash.digest.hex() : "");
+        + (streamed_ ? ":streamed:" + this->key().hash.digest.hex() : "")
+        + (copy_lane < 0 ? std::string{} : ":lane=" + std::to_string(copy_lane));
     const bool promoted = master_holds_fp8(this->master());
     const bool expand_after_load = promoted && !fp8::has_fp8_tensorcores(dev);
     if (streamed_) {
@@ -501,6 +523,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     if (g.has_residency()) {
         ComponentTenancy re;
         re.family         = "sdxl";
+        re.copy_lane      = copy_lane;
         re.subkind        = "unet";
         // ONE NAME FOR ONE SET OF BYTES. Empty here would re-derive
         // "<checkpoint>.unet" and diverge from the slot again; see arena_tenant
@@ -517,9 +540,9 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         // weak_from_this(), not `this` — the pool can now reap a master, so a raw
         // capture would leave this hook calling into freed memory.
         std::weak_ptr<ModelBase> wself = this->weak_from_this();
-        re.unload = [wself, idx = g.cuda_index()]() -> bool {
+        re.unload = [wself, idx = g.cuda_index(), copy_lane]() -> bool {
                 const auto self = wself.lock();
-                return !self || self->drop_copy_idx(idx);
+                return !self || self->drop_copy_slot_idx(idx, copy_lane);
         };
         copy.set_token(g.register_model(std::move(re)));
     }

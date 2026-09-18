@@ -257,3 +257,17 @@ Build6 acceptance follow-up:
 [x] Implement bounded sub-tensor reads/conversion into funded SDXL host masters;
     independent source review passed, build/workload proof pending.
 [ ] Prove reduced-reader/window fallback under constrained host capacity.
+
+September17/18 next coherent batch (source reviewed, unbuilt):
+[x] Preserve measured identical compute cost when considering streamed storage.
+[x] Reuse mapped vacancies after a stale same-layout slot fails reclamation.
+[x] Give streamed SDXL CLIP/UNet/VAE and Anima DiT/VAE private lane shells
+    with exact copy tenancy and retirement; shared host data remains immutable.
+[x] Record stream-session owner/stage/lane lifetimes and require real overlap
+    in parity acceptance; strengthen throughput denoise-concurrency assertions.
+[x] Reuse retired scratch credit in host preparation transactions and fund
+    SDXL LoRA/VAE/FP8 derived phases once, including exact warm-owner credit.
+[x] Replay H3 window/profiling allocations and settle excluded phase ownership
+    even when the prior residency row was already removed.
+[ ] Build and prove this batch; host source composition and bounded whole-model
+    providers remain separate unfinished implementation requirements.

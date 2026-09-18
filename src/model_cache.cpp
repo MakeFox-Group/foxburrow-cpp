@@ -470,17 +470,25 @@ std::size_t ModelCache::emergency_release(std::size_t want_bytes) {
 }
 
 ModelPool::Transaction::Transaction(ModelPool& pool, std::size_t peak_bytes)
-    : previous_(host_transaction), remaining_(pool.reserve_host(peak_bytes)) {
+    : previous_(host_transaction), state_(std::make_shared<TransactionState>(pool.reserve_host(peak_bytes))) {
     host_transaction = this;
 }
-ModelPool::Transaction::~Transaction() { host_transaction = previous_; }
+ModelPool::Transaction::~Transaction() {
+    host_transaction = previous_;
+    const auto ledger = state_->remaining.ledger_;
+    if (ledger) {
+        std::lock_guard lock(ledger->mu);
+        state_->active = false;
+        state_->remaining.retire_locked_();
+    } else state_->active = false;
+}
 
 ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes,
                                                    const ContentKey* incoming) {
     if (bytes == 0) return {};
     std::unique_lock lock(mu_);
     if (host_transaction) {
-        auto& credit = host_transaction->remaining_;
+        auto& credit = host_transaction->state_->remaining;
         if (credit.ledger_ != ledger_)
             throw std::logic_error("host transaction crossed physical domains");
         if (bytes > credit.bytes_)
@@ -494,7 +502,9 @@ ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes,
             account_->pending = attributed;
         }
         credit.bytes_ -= bytes;
-        return HostReservation{ledger_, account_, bytes};
+        auto child = HostReservation{ledger_, account_, bytes};
+        child.transaction_ = host_transaction->state_;
+        return child;
     }
     if (bytes > ledger_->limit_bytes)
         throw std::length_error("host preparation peak exceeds total configured capacity: pool=" + id_ +
@@ -553,6 +563,19 @@ void ModelPool::HostReservation::retire_locked_() noexcept {
         assert(account_ && account_->pending >= bytes_);
         account_->pending -= bytes_;
     }
+    auto transaction = transaction_;
+    while (transaction && !transaction->active) transaction = transaction->parent;
+    if (transaction && bytes_) {
+        auto& credit = transaction->remaining;
+        assert(credit.ledger_ == ledger_ && credit.account_);
+        // Retired scratch becomes reusable pending credit in the same promise.
+        // Persistent allocations released after the transaction ends instead
+        // refund the domain (or the nearest still-active enclosing promise).
+        ledger_->pending += bytes_;
+        credit.account_->pending += bytes_;
+        credit.bytes_ += bytes_;
+    }
+    transaction_.reset();
     account_.reset();
     ledger_.reset();
     bytes_ = 0;
@@ -560,7 +583,7 @@ void ModelPool::HostReservation::retire_locked_() noexcept {
 }
 
 ModelPool::HostReservation::HostReservation(HostReservation&& o) noexcept
-    : ledger_(o.ledger_), account_(std::move(o.account_)), bytes_(o.bytes_), identity_(o.identity_) {
+    : ledger_(o.ledger_), account_(std::move(o.account_)), bytes_(o.bytes_), identity_(o.identity_), transaction_(std::move(o.transaction_)) {
     o.ledger_.reset();
     o.bytes_ = 0;
     o.identity_ = nullptr;
@@ -580,6 +603,7 @@ ModelPool::HostReservation::operator=(HostReservation&& o) noexcept {
         account_   = std::move(o.account_);
         bytes_   = o.bytes_;
         identity_ = o.identity_;
+        transaction_ = std::move(o.transaction_);
         o.ledger_.reset();
         o.bytes_ = 0;
         o.identity_ = nullptr;
@@ -733,6 +757,10 @@ std::vector<ModelPool::EntryInfo> ModelPool::entries() const {
     return out;
 }
 
+std::size_t ModelPool::Preparation::capacity_limit() const {
+    return pool_.capacity_snapshot().limit_bytes;
+}
+
 void ModelPool::Preparation::reserve(std::size_t bytes) {
     if (reserved_) throw std::logic_error("host preparation storage was already declared");
     reservation_ = std::make_shared<HostReservation>(pool_.reserve_host(bytes, &key_));
@@ -748,6 +776,7 @@ std::shared_ptr<HostStorageClaim> ModelPool::Preparation::storage(std::size_t by
     child->ledger_ = reservation_->ledger_;
     child->account_ = reservation_->account_;
     child->bytes_ = bytes;
+    child->transaction_ = reservation_->transaction_;
     reservation_->bytes_ -= bytes;
     return child;
 }

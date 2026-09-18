@@ -61,8 +61,9 @@ struct PreparedSdxlWeights {
 class PreparedSdxlModel final : public StageModelIdentity {
 public:
     PreparedSdxlModel(std::uint64_t attempt, std::string label);
+    using ReserveDerived = std::function<void(PreparedSdxlWeights&, std::size_t, std::size_t)>;
     using Builder = std::function<std::shared_ptr<PreparedSdxlWeights>(
-        const std::shared_ptr<const PreparedSdxlWeights>&)>;
+        const std::shared_ptr<const PreparedSdxlWeights>&, const ReserveDerived&)>;
     std::shared_ptr<const PreparedSdxlWeights> prepare(
         Job& owner, bool cached_only, bool require_bake, const Builder& build);
     std::shared_ptr<const PreparedSdxlWeights> snapshot() const;

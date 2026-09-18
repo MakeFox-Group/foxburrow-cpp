@@ -44,7 +44,7 @@ LoadedVAE VAECache::get(const ModelSource& weights,
                         torch::Device device,
                         std::string label,
                         std::optional<c10::ScalarType> dtype_override,
-                        std::shared_ptr<const Weights> prepared, bool streamed)
+                        std::shared_ptr<const Weights> prepared, bool streamed, int lane_slot)
 {
     // Resolve the compute dtype: per-request override wins, else the
     // configured default for this prefix (standalone vs embedded).
@@ -58,14 +58,14 @@ LoadedVAE VAECache::get(const ModelSource& weights,
         vae_dtype,
         /*source=*/ weights,
         /*ckpt_pin=*/ nullptr,
-        std::move(prepared), streamed);
+        std::move(prepared), streamed, lane_slot);
 }
 
 LoadedVAE VAECache::get_embedded(const std::shared_ptr<const SDXLCheckpoint>& ckpt,
                                   torch::Device device,
                                   std::string label,
                                   std::optional<c10::ScalarType> dtype_override,
-                        std::shared_ptr<const Weights> prepared, bool streamed)
+                        std::shared_ptr<const Weights> prepared, bool streamed, int lane_slot)
 {
     // Embedded VAE always carries the SDXLCheckpoint's "embedded" qualifier
     // and uses the embedded_dtype_ default (standalone_dtype_ is for
@@ -85,7 +85,7 @@ LoadedVAE VAECache::get_embedded(const std::shared_ptr<const SDXLCheckpoint>& ck
         vae_dtype,
         /*source=*/ {},
         /*ckpt_pin=*/ ckpt,
-        std::move(prepared), streamed);
+        std::move(prepared), streamed, lane_slot);
 }
 
 // The VAE master. One per (identity, qualifier, dtype); the per-card
@@ -111,6 +111,7 @@ public:
     }
 
     [[nodiscard]] bool streamed() const noexcept override { return streamed_; }
+    [[nodiscard]] bool needs_private_copy() const noexcept override { return streamed_; }
     std::size_t host_bytes() const noexcept override {
         const auto m = this->master();
         return m ? m->bytes() : 0;
@@ -149,8 +150,10 @@ protected:
         { ShapeModuleConstructionScope shape; model = std::make_shared<AutoencoderKL>(true); }
         const auto t0_load = std::chrono::steady_clock::now();
         const auto host = this->master();
+        const int copy_lane = materialising_copy_lane();
         const auto tenant = component_tenant(label_, subkind_) +
-            (streamed_ ? ":streamed:" + key().hash.digest.hex() : "");
+            (streamed_ ? ":streamed:" + key().hash.digest.hex() : "") +
+            (copy_lane < 0 ? std::string{} : ":lane=" + std::to_string(copy_lane));
         if (streamed_) {
             const auto bind = [&](auto entries) {
                 for (const auto& entry : entries) {
@@ -195,6 +198,7 @@ protected:
             re.bytes   = measured;
             re.payload = key().hash;
             re.tenant = tenant;
+            re.copy_lane = copy_lane;
             // KEEP-BIAS for the standalone override VAE, from [type-sdxl-vae].
             //
             // It is a FLEET CONSTANT: one ~161 MiB sdxl-vae-fp16-fix that [vae]
@@ -221,9 +225,9 @@ protected:
             // weak_from_this(), not `this` — the pool can now reap a master, so a
             // raw capture would leave this hook calling into freed memory.
             std::weak_ptr<ModelBase> wself = this->weak_from_this();
-            re.unload = [wself, idx = g.cuda_index()]() -> bool {
+            re.unload = [wself, idx = g.cuda_index(), copy_lane]() -> bool {
                 const auto self = wself.lock();
-                return !self || self->drop_copy_idx(idx);
+                return !self || self->drop_copy_slot_idx(idx, copy_lane);
             };
             copy.set_token(g.register_model(std::move(re)));
         }
@@ -245,7 +249,7 @@ LoadedVAE VAECache::load_or_get_internal(
     c10::ScalarType vae_dtype,
     const ModelSource& source,
     std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
-    std::shared_ptr<const Weights> prepared, bool streamed)
+    std::shared_ptr<const Weights> prepared, bool streamed, int lane_slot)
 {
     Key k{identity, qualifier, device.str(), streamed, static_cast<int>(vae_dtype)};
 
@@ -279,8 +283,8 @@ LoadedVAE VAECache::load_or_get_internal(
                                               subkind, prepared, streamed);
         });
 
-    // Index the pointer-identity the cross-GPU picker and the CM drop path still
-    // address by, so has_entry()/drop() can resolve without a second store.
+    // Index the pointer-identity the cross-GPU picker still
+    // address by, so has_entry() can resolve without a second store.
     {
         std::unique_lock wl(meta_mu_);
         key_index_[k] = ckey;
@@ -294,7 +298,7 @@ LoadedVAE VAECache::load_or_get_internal(
     // refcount, and this caller has not adopted the holder yet. Taking the copy
     // under the master's lock both removes the dangle and makes the refcount test
     // honest for the rest of this function.
-    const DeviceCopy copy = master->copy_on(gpu);
+    const DeviceCopy copy = master->copy_on(gpu, lane_slot);
 
     // TOUCH ON USE. Without this the VAE was the ONE component used by every
     // job that never updated last_used, so recency_factor decayed forever and
@@ -330,42 +334,6 @@ bool VAECache::has_entry(const std::string& identity, const std::string& qualifi
         if (m && m->resident_on(Gpus::instance().card(device.index()))) return true;
     }
     return false;
-}
-
-void VAECache::drop(const std::string& identity, const std::string& qualifier,
-                    torch::Device device)
-{
-    // Drop every dtype variant of (identity, qualifier) on this device. Route
-    // through the registry's unload hook rather than erasing directly: the hook
-    // re-checks the inner module's refcount under the registry lock, which is
-    // what closes the TOCTOU against a concurrent get() that adopted the module
-    // after we picked it.
-    const std::string dev = device.str();
-    std::vector<ContentKey> hits;
-    {
-        std::shared_lock rl(meta_mu_);
-        for (const auto& [k, ckey] : key_index_) {
-            if (k.identity == identity && k.qualifier == qualifier && k.device_str == dev)
-                hits.push_back(ckey);
-        }
-    }
-    bool dropped = false;
-    for (const auto& ckey : hits) {
-        auto m = ModelCache::system().pool_for(ckey.type()).get(ckey);
-        if (!m) continue;
-        auto& gpu = Gpus::instance().card(device.index());
-        if (!m->resident_on(gpu)) continue;
-        const std::uint64_t tok = m->device_token_on(gpu);
-        if (tok != 0) gpu.unload_model(tok);
-        else          m->drop_from(gpu);
-        dropped = true;
-    }
-    if (dropped && device.is_cuda()) {
-        c10::cuda::CUDAGuard g(device);
-        // STOCK only — the fleet-wide arena sweep here was a banded-era
-        // no-op turned steady-state churn (see lora.cpp bake flush).
-        fb::FbCudaAllocator::instance().emptyStockCache();
-    }
 }
 
 VAECache& global_vae_cache() {

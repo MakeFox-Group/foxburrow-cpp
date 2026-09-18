@@ -1126,7 +1126,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             // Collect the selected phase's mandatory retirements before any
             // execution pool or model load can coexist with the old phase.
             bool phase_ready = true;
-            bool retired_phase = false;
+            std::size_t phase_retired_count = 0;
+            std::size_t phase_retired_bytes = 0;
             const auto excluded = [&](const auto& row) {
                 return std::find(plan.required_absent_subkinds.begin(),
                     plan.required_absent_subkinds.end(), row.subkind)
@@ -1138,16 +1139,25 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 bool forgotten = false;
                 (void)unload_model(row.token, &forgotten);
                 if (!forgotten) { phase_ready = false; break; }
-                retired_phase = true;
+                ++phase_retired_count;
+                phase_retired_bytes = checked_resource_add(phase_retired_bytes, row.bytes);
             }
             if (!phase_ready) continue;
             for (const auto& row : residency_snapshot())
                 if (excluded(row)) { phase_ready = false; break; }
             if (!phase_ready) continue;
-            if (retired_phase) {
+            if (!plan.required_absent_subkinds.empty()) {
+                // A preceding stage may already have erased the row while
+                // its released storage still carries a completion fence.
                 (void)arena()->reap_free_slots();
                 (void)arena()->settle_wait_all();
             }
+            for (const auto& subkind : plan.required_absent_subkinds)
+                spdlog::info("[stage-phase] job={} stage={} cuda={} required_absent={} "
+                             "absent=true retired_count={} retired_mib={:.3f} settled={}",
+                             stage.job_id(), stage.id(), cuda_index_, subkind,
+                             phase_retired_count, phase_retired_bytes / (1024.0 * 1024.0),
+                             !plan.required_absent_subkinds.empty());
             const auto& keys = plan.retained_components;
             std::vector<TenantId> tokens;
             std::unordered_set<TenantId> selected;
@@ -1220,7 +1230,9 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             spdlog::info("[stage-plan] job={} stage={} op={} cuda={} representation={} "
                          "tile={}x{}x{} batch={} attention_tile={} streamed={} "
                          "workspace_mib={:.1f} operators={} compute_ms={:.3f} "
-                         "transfer_ms={:.3f} eviction_ms={:.3f} total_ms={:.3f}",
+                         "transfer_ms={:.3f} eviction_ms={:.3f} total_ms={:.3f} "
+                         "shared_weight_mib={:.3f} initial_h2d_mib={:.3f} "
+                         "forward_h2d_mib={:.3f} forwards={} compute_reference={}",
                          stage.job_id(), stage.id(), stage.op_tag(), cuda_index_,
                          committed.representation, committed.tile_width,
                          committed.tile_height, committed.tile_frames, committed.tile_batch,
@@ -1228,7 +1240,11 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                          committed.workspace_bytes() / (1024.0 * 1024.0),
                          committed.operator_invocations, committed.compute_ms,
                          selection->transfer_cost_ms, selection->eviction_cost_ms,
-                         selection->total_cost_ms);
+                         selection->total_cost_ms,
+                         selection->shared_weight_bytes / (1024.0 * 1024.0),
+                         committed.initial_h2d_bytes / (1024.0 * 1024.0),
+                         committed.h2d_bytes_per_forward / (1024.0 * 1024.0),
+                         committed.forward_count, committed.compute_reference);
             return true;
         }
     } catch (...) {

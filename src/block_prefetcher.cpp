@@ -3,6 +3,7 @@
 #include "foxburrow/block_prefetcher.hpp"
 
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/stage_bus.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // the arena that owns the ring
 #include "foxburrow/module_load.hpp"   // THE shared allocate_storage_on
 #include "foxburrow/size_class.hpp"       // module_layout — the ring's key
@@ -237,9 +238,27 @@ StreamedBlockSequence::StreamedBlockSequence(std::shared_ptr<const Weights> host
             if (entry.value().defined() && entry.value().numel())
                 throw std::logic_error("buffered streaming block requires an explicit representation loader");
     }
-    prefetcher_.set_tenant(std::move(tenant));
+    prefetcher_.set_tenant(tenant);
     prefetcher_.configure_host(host_.get(), {});
     prefetcher_.configure_lookahead(0);
+    session_job_ = stage_load_job_id();
+    session_stage_ = stage_load_stage_id();
+    session_attempt_ = stage_load_attempt_id();
+    session_tenant_ = std::move(tenant);
+    const auto lane = session_tenant_.rfind(":lane=");
+    session_lane_ = lane == std::string::npos ? "shared" : session_tenant_.substr(lane + 6);
+    spdlog::info("[stream-session] action=begin job={} stage={} attempt={} cuda={} lane={} owner={} tenant={}",
+        session_job_, session_stage_, session_attempt_, device_.index(), session_lane_,
+        prefetcher_.ring_owner(), session_tenant_);
+
+}
+
+StreamedBlockSequence::~StreamedBlockSequence() {
+    // Logical session retirement precedes the prefetcher's fenced ring release.
+    // The component guard still protects its mutable shell throughout both.
+    spdlog::info("[stream-session] action=end job={} stage={} attempt={} cuda={} lane={} owner={} tenant={}",
+        session_job_, session_stage_, session_attempt_, device_.index(), session_lane_,
+        prefetcher_.ring_owner(), session_tenant_);
 }
 
 void StreamedBlockSequence::load(std::size_t index) {

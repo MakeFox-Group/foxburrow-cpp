@@ -50,6 +50,10 @@ struct ResidentLoadLayoutPlan {
 // resolves immutable allocation generations when it commits this declaration.
 struct StageResourcePlan {
     std::string representation;
+    // Storage-only alternatives execute the same operators as this reference.
+    // A cold alternative cannot claim faster math by losing the reference's
+    // measured compute history. Transfer remains separately priced.
+    std::string compute_reference;
     // Exact components compatible with this representation. In particular a
     // streamed alternative cannot retain a full resident module by label.
     std::vector<ContentKey> retained_components;

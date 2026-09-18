@@ -908,6 +908,32 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         // the band has nothing left to give.
     }
 
+    // A VACANT slot (reap survival) must be re-claimed before use. Success
+    // is the zero-driver-call fast path: same VA, same mapping, begin_fill
+    // resets the cursor, the H2D copy was owed anyway. Failure means a
+    // harvester took part of the backing while it sat vacant — genuine
+    // cross-layout pressure — so give the VA back and re-carve, paying the
+    // cost only when memory truly moved.
+    if (idx >= 0 && slots_[static_cast<std::size_t>(idx)].vacant()) {
+        WeightSlot& vsl = slots_[static_cast<std::size_t>(idx)];
+        const Span vsp = vsl.span();
+        if (space_.reclaim_span(vsp)) {
+            space_.pin(vsp, VmmSpace::kPinSpan);
+            vsl.set_vacant(false);
+            if (vacant_bytes_ >= vsp.bytes) vacant_bytes_ -= vsp.bytes;
+            spdlog::info("[fb-slot] dev={} key=0x{:x} vacant slot reclaimed "
+                         "({} MiB, 0 driver calls)", device_, key,
+                         vsp.bytes >> 20);
+        } else {
+            if (space_.span_fenced(vsp)) return std::nullopt;
+            (void)space_.release_span(vsp);
+            if (vacant_bytes_ >= vsp.bytes) vacant_bytes_ -= vsp.bytes;
+            slots_.erase(slots_.begin() + idx);
+            recompute_slot_bounds_locked_();
+            idx = -1;   // try other mapped vacancies before creating a new span
+        }
+    }
+
     // A layout change must not move bytes merely because its old layout key
     // differs. Join/split retired vacancies in place before asking VMM for new
     // VA; only the exact incoming prefix is funded and pinned. Surplus remains
@@ -963,32 +989,6 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
                          "{} MiB remain vacant, 0 driver calls", device_, key, want >> 20,
                          run.spans.size(), (run.bytes - want) >> 20);
             break;
-        }
-    }
-
-    // A VACANT slot (reap survival) must be re-claimed before use. Success
-    // is the zero-driver-call fast path: same VA, same mapping, begin_fill
-    // resets the cursor, the H2D copy was owed anyway. Failure means a
-    // harvester took part of the backing while it sat vacant — genuine
-    // cross-layout pressure — so give the VA back and re-carve, paying the
-    // cost only when memory truly moved.
-    if (idx >= 0 && slots_[static_cast<std::size_t>(idx)].vacant()) {
-        WeightSlot& vsl = slots_[static_cast<std::size_t>(idx)];
-        const Span vsp = vsl.span();
-        if (space_.reclaim_span(vsp)) {
-            space_.pin(vsp, VmmSpace::kPinSpan);
-            vsl.set_vacant(false);
-            if (vacant_bytes_ >= vsp.bytes) vacant_bytes_ -= vsp.bytes;
-            spdlog::info("[fb-slot] dev={} key=0x{:x} vacant slot reclaimed "
-                         "({} MiB, 0 driver calls)", device_, key,
-                         vsp.bytes >> 20);
-        } else {
-            if (space_.span_fenced(vsp)) return std::nullopt;
-            (void)space_.release_span(vsp);
-            if (vacant_bytes_ >= vsp.bytes) vacant_bytes_ -= vsp.bytes;
-            slots_.erase(slots_.begin() + idx);
-            recompute_slot_bounds_locked_();
-            idx = -1;   // fall through to the ordinary carve, by span-base rules
         }
     }
 

@@ -194,15 +194,23 @@ SDXLCheckpoint load_sdxl_checkpoint(
             if (bytes > SIZE_MAX - peak) throw std::overflow_error("SDXL bounded-read peak overflow");
             peak += bytes;
         }
+        const auto reduce = [&] {
+            if (peak == master_bytes) return false;
+            if (n_threads > 1) n_threads = std::max(1u, n_threads / 2);
+            else if (window_limit > HostWeightSlab::aligned_bytes(1))
+                window_limit = std::max(HostWeightSlab::aligned_bytes(1), window_limit / 2);
+            else return false;
+            return true;
+        };
+        // The initial CPU fan-out may exceed the whole domain although a
+        // smaller window fits. Reduce it before reserve's permanent-size check.
+        const auto limit = preparation.capacity_limit();
+        if (master_bytes < limit && peak > limit && reduce()) continue;
         try {
             preparation.reserve(peak);
             break;
         } catch (const HostCapacityUnavailable&) {
-            if (peak == master_bytes) throw;
-            if (n_threads > 1) n_threads = std::max(1u, n_threads / 2);
-            else if (window_limit > HostWeightSlab::aligned_bytes(1))
-                window_limit = std::max(HostWeightSlab::aligned_bytes(1), window_limit / 2);
-            else throw;
+            if (!reduce()) throw;
         }
     }
     std::vector<std::shared_ptr<HostWeightSlab>> windows(n_threads);

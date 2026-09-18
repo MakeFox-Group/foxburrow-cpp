@@ -104,6 +104,7 @@ public:
     // behaviour and costs only accuracy in what an eviction is worth.
     void set_tenant(std::string t) { tenant_ = std::move(t); }
 
+    std::uint64_t ring_owner() const noexcept { return ring_owner_; }
     int  lookahead() const { return lookahead_; }
     void set_lookahead(int n);   // manual override (mostly for benching)
 
@@ -237,6 +238,7 @@ public:
     StreamedBlockSequence(std::shared_ptr<const Weights> host, torch::Device device,
                          c10::ScalarType dtype, std::string tenant,
                          std::vector<Block> blocks);
+    ~StreamedBlockSequence();
     void run(std::size_t begin, std::size_t end,
              const std::function<void(std::size_t)>& forward);
 private:
@@ -246,6 +248,8 @@ private:
     torch::Device device_;
     std::vector<Block> blocks_;
     BlockPrefetcher prefetcher_;
+    std::string session_job_, session_stage_, session_tenant_, session_lane_;
+    std::uint64_t session_attempt_ = 0;
 };
 
 }  // namespace foxburrow

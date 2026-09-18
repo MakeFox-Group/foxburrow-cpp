@@ -29,6 +29,14 @@ std::string lora_request_identity(const std::vector<LoraRequest>& requests) {
 
 namespace {
 
+ContentKey sdxl_vae_host_key(const PreparedSdxlWeights& prepared) {
+    ContentKey key;
+    key.ref = ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, prepared.vae_label};
+    key.hash = payload_hash_of(vae_residency_payload(prepared.checkpoint->vae_payload,
+        "embedded", prepared.vae_dtype).digest.hex() + ":host-storage");
+    return key;
+}
+
 void prepare_sdxl_vae_host(PreparedSdxlWeights& prepared) {
     if (!prepared.embedded_vae) {
         if (!prepared.external_vae_master)
@@ -67,10 +75,7 @@ void prepare_sdxl_vae_host(PreparedSdxlWeights& prepared) {
         prepared.vae_representation = source;
         return;
     }
-    ContentKey key;
-    key.ref = ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, prepared.vae_label};
-    key.hash = payload_hash_of(vae_residency_payload(prepared.checkpoint->vae_payload,
-        "embedded", prepared.vae_dtype).digest.hex() + ":host-storage");
+    const auto key = sdxl_vae_host_key(prepared);
     auto& pool = ModelCache::system().pool_for(key.type());
     prepared.vae_representation_owner = pool.get_or_prepare(key,
         [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
@@ -152,7 +157,47 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     }
     auto old = snapshot();
     if (old && (cached_only || old->metadata_ready) && (!require_bake || old->baked || old->stack.empty())) return old;
-    auto next = build(old);
+    // The promise outlives every derived producer, and unwinds after temporary
+    // output owners. Freed scratch remains available to subsequent producers.
+    std::optional<ModelPool::Transaction> transaction;
+    SdxlFp8HostPlan fp8_plan;
+    const ReserveDerived reserve_derived = [&](PreparedSdxlWeights& prepared,
+                                               std::size_t bake_destination,
+                                               std::size_t bake_peak) {
+        if (transaction) throw std::logic_error("SDXL derived preparation reserved twice");
+        prepared.unet_tuning = runtime_tuning().sdxl;
+        if (!bake_destination) {
+            const auto base = unet_content_key(prepared.checkpoint->unet_payload, {},
+                prepared.inference_dtype, prepared.label);
+            prepared.unet_representation_owner = find_sdxl_fp8_host(base, prepared.unet_tuning);
+        }
+        if (!prepared.unet_representation_owner)
+            fp8_plan = plan_sdxl_fp8_host(*prepared.checkpoint->unet, prepared.unet_tuning);
+        std::size_t vae_destination = 0;
+        if (prepared.embedded_vae && prepared.checkpoint->vae) {
+            bool conversion = false;
+            for (const auto& name : prepared.checkpoint->vae->keys()) {
+                const auto& tensor = *prepared.checkpoint->vae->get(name);
+                const auto dtype = at::isFloatingType(tensor.scalar_type())
+                    ? prepared.vae_dtype : tensor.scalar_type();
+                conversion |= dtype != tensor.scalar_type();
+                vae_destination = checked_resource_add(vae_destination, HostWeightSlab::aligned_bytes(
+                    checked_resource_mul(static_cast<std::size_t>(tensor.numel()), c10::elementSize(dtype))));
+            }
+            if (!conversion) vae_destination = 0;
+            else {
+                const auto key = sdxl_vae_host_key(prepared);
+                prepared.vae_representation_owner = ModelCache::system().pool_for(key.type()).get(key);
+                if (prepared.vae_representation_owner) vae_destination = 0;
+            }
+        }
+        const auto peak = std::max(bake_peak, checked_resource_add(bake_destination,
+            checked_resource_add(vae_destination,
+                checked_resource_add(fp8_plan.destination_bytes, fp8_plan.scratch_bytes))));
+        const auto key = prepared.checkpoint_master->key();
+        transaction.emplace(ModelCache::system().pool_for(key.type()), peak);
+    };
+    auto next = build(old, reserve_derived);
     if (!next) return old;
     // Probes and the clean-load prerequisite may warm cache entries, but must
     // not retain an unfinished representation on the job. Otherwise several
@@ -170,10 +215,10 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
         throw std::logic_error("prepared SDXL attempt changed content");
     if (!cached_only && next->metadata_ready && (next->baked || next->stack.empty())) {
         prepare_sdxl_vae_host(*next);
-        next->unet_tuning = runtime_tuning().sdxl;
         const auto base = unet_content_key(next->checkpoint->unet_payload, {}, next->inference_dtype, next->label);
         next->unet_representation_owner = prepare_sdxl_fp8_host(base, next->label,
-            next->inference_dtype, *next->checkpoint->unet, next->unet_tuning);
+            next->inference_dtype, *next->checkpoint->unet, next->unet_tuning,
+            fp8_plan);
         if (auto promoted = std::dynamic_pointer_cast<LoraMasterModel>(next->unet_representation_owner))
             next->unet_representation = promoted->bag();
         else next->unet_representation = next->checkpoint->unet;

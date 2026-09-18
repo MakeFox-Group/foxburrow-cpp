@@ -881,7 +881,7 @@ int attach_prepared_lora(torch::nn::Module& module,
         const auto stream = c10::cuda::getCurrentCUDAStream(device.index());
         const auto upload = [&](const torch::Tensor& source) {
             if (!source.defined()) return torch::Tensor{};
-            if (!source.device().is_cpu() || !source.is_contiguous())
+            if ((!source.device().is_cpu() && !source.is_meta()) || !source.is_contiguous())
                 throw std::logic_error("LoRA factor source was not prepared on CPU");
             fb::LifetimeScope durable(fb::Lifetime::Weights);
             auto destination = torch::empty(source.sizes(), source.options().device(device));
@@ -1530,18 +1530,7 @@ static torch::Tensor bake_host_row(const torch::Tensor& t0, const std::string& k
     return running;
 }
 
-struct HostBakeRowPlan {
-    std::string key;
-    bool touched = false;
-    std::size_t scratch_peak = 0;
-};
-struct HostBakeComponentPlan {
-    std::vector<HostBakeRowPlan> rows;
-    std::size_t destination_bytes = 0, scratch_bytes = 0;
-    unsigned workers = 1;
-};
-
-static HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::string& prefix,
+HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::string& prefix,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack, bool clip_g) {
     HostBakeComponentPlan plan;
     plan.workers = bake_threads();
@@ -1550,8 +1539,8 @@ static HostBakeComponentPlan plan_host_bake_component(const Weights& clean, cons
     std::vector<std::size_t> peaks;
     for (const auto& key : keys) {
         const auto& source = *clean.get(key);
-        if (!source.device().is_cpu() || !source.is_contiguous())
-            throw std::logic_error("LoRA host preparation requires contiguous CPU weights");
+        if ((!source.device().is_cpu() && !source.is_meta()) || !source.is_contiguous())
+            throw std::logic_error("LoRA host planning requires contiguous CPU or metadata weights");
         auto metadata = torch::empty_strided(source.sizes(), source.strides(), source.options().device(torch::kMeta));
         HostBakeRowPlan row{key};
         {
@@ -1575,6 +1564,23 @@ static HostBakeComponentPlan plan_host_bake_component(const Weights& clean, cons
         if (peaks[i] > SIZE_MAX - plan.scratch_bytes)
             throw std::overflow_error("LoRA worker storage overflow");
         plan.scratch_bytes += peaks[i];
+    }
+    return plan;
+}
+
+SdxlHostBakePlan plan_sdxl_host_bake(const SDXLCheckpoint& clean,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack) {
+    SdxlHostBakePlan plan;
+    plan.components = {plan_host_bake_component(*clean.unet, "lora_unet_", stack, false),
+        plan_host_bake_component(*clean.clip_l, "lora_te1_text_model_", stack, false),
+        plan_host_bake_component(*clean.clip_g, "", stack, true)};
+    for (const auto& component : plan.components) {
+        if (component.destination_bytes > SIZE_MAX - plan.destination_bytes)
+            throw std::overflow_error("SDXL bake destination overflow");
+        plan.destination_bytes += component.destination_bytes;
+        if (component.scratch_bytes > SIZE_MAX - plan.destination_bytes)
+            throw std::overflow_error("SDXL bake peak overflow");
+        plan.peak_bytes = std::max(plan.peak_bytes, plan.destination_bytes + component.scratch_bytes);
     }
     return plan;
 }
@@ -1932,7 +1938,7 @@ SDXLCheckpoint bake_loras_into_weights(
     const SDXLCheckpoint& clean,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
     const std::string& stack_signature,
-    ModelPool::Preparation& preparation)
+    ModelPool::Preparation& preparation, const SdxlHostBakePlan& plan)
 {
     torch::NoGradGuard nograd;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1943,16 +1949,10 @@ SDXLCheckpoint bake_loras_into_weights(
     // -- the read was logged where it happened. prefetch_ms is kept at 0 so
     // the breakdown below still adds up.
     double prefetch_ms = 0.0;
-    // Each physical bake worker limits its own nested intra-op parallelism.
-    const auto unet_plan = plan_host_bake_component(*clean.unet, "lora_unet_", stack, false);
-    const auto clip_l_plan = plan_host_bake_component(*clean.clip_l, "lora_te1_text_model_", stack, false);
-    const auto clip_g_plan = plan_host_bake_component(*clean.clip_g, "", stack, true);
-    std::size_t peak = std::max({unet_plan.scratch_bytes, clip_l_plan.scratch_bytes, clip_g_plan.scratch_bytes});
-    for (const auto bytes : {unet_plan.destination_bytes, clip_l_plan.destination_bytes, clip_g_plan.destination_bytes}) {
-        if (bytes > SIZE_MAX - peak) throw std::overflow_error("LoRA preparation peak overflow");
-        peak += bytes;
-    }
-    preparation.reserve(peak);
+    const auto& unet_plan = plan.components[0];
+    const auto& clip_l_plan = plan.components[1];
+    const auto& clip_g_plan = plan.components[2];
+    preparation.reserve(plan.peak_bytes);
     BakeStats bake_stats;   // phase-timer buckets for THIS bake (folded by the component workers)
     // Copies metadata/flags and SHARES the slice pointers. The three baked
     // components are replaced outright below, so only the VAE stays shared --

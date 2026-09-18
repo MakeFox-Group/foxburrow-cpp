@@ -527,7 +527,7 @@ AnimaDiT& AnimaPipeline::load_dit(
             const auto current = owner.lock();
             if (!current) throw std::logic_error("Anima prepared master expired before loading");
             return current->weights;
-        }, lane_slot());
+        }, lane_slot(), streamed);
     impl_->dit = loaded.model;
     impl_->dit_token = loaded.token;
     impl_->dit_mu = loaded.mu;
@@ -617,7 +617,7 @@ QwenImageVAE& AnimaPipeline::load_vae() {
                 prepared.insert(name, std::move(tensor));
             }
             return prepared;
-        }, lane_slot());
+        }, lane_slot(), streamed);
     impl_->vae = loaded.model;
     impl_->vae_token = loaded.token;
     impl_->vae_mu = loaded.mu;

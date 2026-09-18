@@ -46,6 +46,7 @@ public:
     ClipModel(ContentKey key, std::string label, c10::ScalarType dtype, double evict_priority,
               std::shared_ptr<const SDXLCheckpoint> ckpt_pin, const char* subkind, bool streamed = false);
     [[nodiscard]] bool streamed() const noexcept override { return streamed_; }
+    [[nodiscard]] bool needs_private_copy() const noexcept override { return streamed_; }
 
     // host_bytes() is Model<>'s amortised default now: this master OWNS its
     // CLIP slice (ModelBase::master_) rather than pinning the whole checkpoint
@@ -120,6 +121,7 @@ public:
     UnetModel(ContentKey key, std::string label, c10::ScalarType dtype, double evict_priority,
               std::shared_ptr<const Weights> representation, SdxlTuning tuning, bool streamed = false);
     [[nodiscard]] bool streamed() const noexcept override { return streamed_; }
+    [[nodiscard]] bool needs_private_copy() const noexcept override { return streamed_; }
 
     // host_bytes() is Model<>'s amortised default — see ClipModel.
     const std::string& label() const noexcept { return label_; }
@@ -166,9 +168,15 @@ ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,
                             c10::ScalarType dtype,
                             const std::string& label);
 
+struct SdxlFp8HostPlan {
+    std::size_t destination_bytes = 0, scratch_bytes = 0;
+};
+SdxlFp8HostPlan plan_sdxl_fp8_host(const Weights& clean, const SdxlTuning& tuning);
+std::shared_ptr<ModelBase> find_sdxl_fp8_host(const ContentKey& base, const SdxlTuning& tuning);
+
 std::shared_ptr<ModelBase> prepare_sdxl_fp8_host(
     const ContentKey& base, const std::string& label, c10::ScalarType dtype, const Weights& clean,
-    const SdxlTuning& tuning);
+    const SdxlTuning& tuning, const SdxlFp8HostPlan& plan);
 
 inline std::string unet_fp8_tenant(const std::string& label) {
     return "unet-fp8:" + label;

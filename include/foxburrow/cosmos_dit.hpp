@@ -259,7 +259,12 @@ struct AnimaDiTImpl : torch::nn::Module {
 
     void set_streaming_source(std::shared_ptr<const Weights> host, torch::Device device,
                               c10::ScalarType dtype, std::string tenant);
-    bool streamed() const noexcept { return static_cast<bool>(streamed_blocks_); }
+    bool streamed() const noexcept { return static_cast<bool>(stream_host_); }
+    void begin_stream_session();
+    std::shared_ptr<const Weights> stream_host_;
+    torch::Device stream_device_{torch::kCPU};
+    c10::ScalarType stream_dtype_ = c10::kBFloat16;
+    std::string stream_tenant_;
     // Metadata execution counts the actual sampler/CFG/composable forward calls.
     std::uint64_t metadata_forward_count = 0;
     std::unique_ptr<StreamedBlockSequence> streamed_blocks_;

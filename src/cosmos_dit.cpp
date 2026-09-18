@@ -511,17 +511,28 @@ torch::Tensor AnimaDiTImpl::forward(const torch::Tensor& x,
 
 void AnimaDiTImpl::set_streaming_source(std::shared_ptr<const Weights> host,
     torch::Device device, c10::ScalarType dtype, std::string tenant) {
+    stream_host_ = std::move(host);
+    stream_device_ = device;
+    stream_dtype_ = dtype;
+    stream_tenant_ = std::move(tenant);
+}
+
+void AnimaDiTImpl::begin_stream_session() {
+    if (!stream_host_ || streamed_blocks_)
+        throw std::logic_error("Anima streaming session requires an idle prepared representation");
     std::vector<StreamedBlockSequence::Block> sequence;
     for (std::size_t index = 0; index < blocks->size(); ++index)
         sequence.push_back({"blocks." + std::to_string(index) + ".", blocks->ptr(index), {}, {}, {}});
-    streamed_blocks_ = std::make_unique<StreamedBlockSequence>(std::move(host), device,
-        dtype, std::move(tenant), std::move(sequence));
+    streamed_blocks_ = std::make_unique<StreamedBlockSequence>(stream_host_, stream_device_,
+        stream_dtype_, stream_tenant_, std::move(sequence));
 }
 
 torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
                                                  const torch::Tensor& sigma,
                                                  const torch::Tensor& context) {
     const auto device = x.device();
+    if (stream_host_ && !streamed_blocks_)
+        throw std::logic_error("streamed Anima forward has no execution session");
     if (device.is_meta()) ++metadata_forward_count;
     const int64_t B = x.size(0), H = x.size(2), W = x.size(3);
     const auto cdt = final_layer->linear->weight.scalar_type();

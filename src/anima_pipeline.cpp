@@ -39,6 +39,7 @@
 #include "foxburrow/component_model.hpp"       // ComponentStore / ComponentModel masters
 #include "foxburrow/sdxl_components.hpp"       // pooled checkpoint host tier (baked DiT bags)
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/ScopeExit.h>
 #include "foxburrow/cost_model.hpp"             // vram_coeff::kAnimaDitGateBpp
 #include "foxburrow/cosmos_dit.hpp"
 #include "foxburrow/image_io.hpp"                // decode_image_bytes / lanczos_resize_u8 (img2img)
@@ -988,6 +989,10 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     SharedModuleGuard dit_lk(impl_->dit_mu, impl_->device,
         dit->streamed() ? SharedModuleGuard::Mode::Exclusive : SharedModuleGuard::Mode::Shared);
     record_module_stream(*dit, impl_->device);
+    // Retire stage-funded rings on every exit while the mutable module guard
+    // still excludes another stage; cached models retain only their source.
+    const auto stream_release = c10::make_scope_exit([&dit] { dit->streamed_blocks_.reset(); });
+    if (dit->streamed()) dit->begin_stream_session();
 
     if (!req.prepared_host || !req.prepared_host->anima_text)
         throw std::logic_error("Anima denoise requires prepared text conditioning");

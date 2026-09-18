@@ -2225,3 +2225,12 @@ changes; it establishes input compatibility and output artifacts for the
 next build. Each result records input byte count and SHA256.
 Idle daemon shut down cleanly at23:58:48.513; same build9 now starting with
 existing forced-streaming overlay for paired output/session proofs.
+
+Build9 SDXL streamed7474e15bc4194bc7b6c359c599dc4ab6 PASS14/14,
+zero tripwires. Independent verify_streaming.py text and denoise checks
+both PASS exact decoded-pixel parity against resident70e7ea286a0e4725b98f2f8d8d7411fa.
+Both prove peak2 private concurrent stream sessions with correct lane
+ownership/lifetime. Cases cover clean/no-CFG, default and explicit
+DeepCache branches, long prompts and baked LoRA. SDXL VAE and Anima
+streaming pairs remain in progress; these checks do not close universal
+streaming, bounded-host GPU-streamed paging or performance gates.

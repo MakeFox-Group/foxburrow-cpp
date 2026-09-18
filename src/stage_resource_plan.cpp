@@ -335,6 +335,20 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
         priced_operators = operator_priors.count(card.cuda_index()) != 0;
     }
     const auto residency = card.residency_snapshot();
+    // Resolve each row's physical references at most once for this decision.
+    // Tiling and streaming alternatives often name the same component dozens
+    // of times. Keep this snapshot local: actual claim admission still checks
+    // allocation identity/generation against the current arena state.
+    using AllocationRefs = std::vector<fb::VmmSpace::SharedAllocation>;
+    std::vector<std::optional<AllocationRefs>> physical_refs(residency.size());
+    const auto refs_for_row = [&](std::size_t index) -> const AllocationRefs& {
+        auto& refs = physical_refs[index];
+        if (!refs) {
+            const auto& row = residency[index];
+            refs = residency_of(card.cuda_index()).allocation_refs(row.token, row.payload);
+        }
+        return *refs;
+    };
     struct PendingDemand {
         std::size_t stream_bytes = 0, consumers = 0;
         bool minimum_bound = false;
@@ -386,11 +400,16 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     std::unordered_map<ContentKey, bool, ContentKeyHash> resident_components;
     for (const auto& alternative : alternatives) for (const auto& component : alternative.component_transfers) {
         if (resident_components.count(component.resident_key)) continue;
-        const bool present = std::any_of(residency.begin(), residency.end(), [&](const auto& row) {
-            return row.payload == component.resident_key.hash && row.bytes > 0
+        bool present = false;
+        for (std::size_t row_index = 0; row_index < residency.size(); ++row_index) {
+            const auto& row = residency[row_index];
+            if (row.payload == component.resident_key.hash && row.bytes > 0
                 && (row.copy_lane < 0 || row.copy_lane == copy_lane)
-                && !residency_of(card.cuda_index()).allocation_refs(row.token, row.payload).empty();
-        });
+                && !refs_for_row(row_index).empty()) {
+                present = true;
+                break;
+            }
+        }
         resident_components.emplace(component.resident_key, present);
     }
     const auto peers = consider_peer_completion && priced_operators
@@ -402,10 +421,11 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
         auto protected_here = protected_tokens;
         for (const auto& key : plan.retained_components) {
             if (!key.valid()) continue;
-            for (const auto& row : residency) {
+            for (std::size_t row_index = 0; row_index < residency.size(); ++row_index) {
+                const auto& row = residency[row_index];
                 if (!row.payload.valid() || row.payload != key.hash) continue;
                 if (row.copy_lane >= 0 && row.copy_lane != copy_lane) continue;
-                const auto refs = residency_of(card.cuda_index()).allocation_refs(row.token, row.payload);
+                const auto& refs = refs_for_row(row_index);
                 if (refs.empty()) continue;
                 allocations.insert(allocations.end(), refs.begin(), refs.end());
                 protected_here.insert(row.token);

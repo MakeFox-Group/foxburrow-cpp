@@ -311,3 +311,7 @@ BUILD DEPENDENCY RELEASE BLOCKER:
     migrate remaining family image/mask decoding out of GPU execution stages.
 [ ] Fund upload/tokenizer metadata and oversized image/master working windows;
     PNG/JPEG/LTX source changes do not establish universal admission.
+
+[x] Prove SDXL text encoder and UNet resident/streamed exact output parity
+    including DeepCache/LoRA/long prompts; build9 passed14 paired outputs
+    and two overlapping private sessions for each component.

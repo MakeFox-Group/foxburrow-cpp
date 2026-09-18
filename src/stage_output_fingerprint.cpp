@@ -60,18 +60,25 @@ void initialize_stage_output_fingerprints(bool enabled, std::size_t lanes) {
     spdlog::warn("[stage-fingerprint] enabled: exact logical-byte SHA256; synchronized D2H changes stage timings; staging={} bytes", lanes * chunk_bytes);
 }
 StageOutputFingerprintScope::StageOutputFingerprintScope(const Stage& stage, const Lane& lane)
-    : previous_(active), stage_(stage), lane_(lane) {
+    : previous_(active), stage_(stage), lane_(lane), members_(stage.composite_members()) {
     if (!buffers.empty()) active = this;
 }
 StageOutputFingerprintScope::~StageOutputFingerprintScope() { active = previous_; }
 void fingerprint_stage_output(const std::string& stage, int slot, const at::Tensor& tensor) {
     if (!active || !tensor.defined()) return;
     const auto& scope = *active;
-    if (stage != scope.stage_.id()) throw std::logic_error("fingerprint publication stage mismatch");
+    const Stage* published = &scope.stage_;
+    if (stage != scope.stage_.id()) {
+        const auto found = std::find_if(scope.members_.begin(), scope.members_.end(),
+            [&](const auto& member) { return member && member->id() == stage; });
+        if (found == scope.members_.end())
+            throw std::logic_error("fingerprint publication stage mismatch");
+        published = found->get();
+    }
     if (tensor.layout() != at::kStrided || tensor.is_quantized() || tensor.is_conj() || tensor.is_neg() ||
         (!tensor.is_cpu() && !tensor.is_cuda())) {
         spdlog::warn("[stage-fingerprint] job={} attempt={} stage={} slot={} status=unsupported-layout-or-view",
-                     scope.stage_.job_id(), scope.stage_.attempt_id(), stage, slot);
+                     published->job_id(), published->attempt_id(), stage, slot);
         return;
     }
     auto& buffer = *buffers.at(static_cast<std::size_t>(scope.lane_.index()));
@@ -87,7 +94,7 @@ void fingerprint_stage_output(const std::string& stage, int slot, const at::Tens
     // outputs use nonnegative strides. No guessed hashes for unsupported views.
     for (const auto stride : strides) if (stride < 0) {
         spdlog::warn("[stage-fingerprint] job={} attempt={} stage={} slot={} status=negative-stride",
-                     scope.stage_.job_id(), scope.stage_.attempt_id(), stage, slot);
+                     published->job_id(), published->attempt_id(), stage, slot);
         return;
     }
     auto offset = [&](std::size_t logical) {
@@ -179,7 +186,7 @@ void fingerprint_stage_output(const std::string& stage, int slot, const at::Tens
         hex[i * 2] = digits[digest[i] >> 4]; hex[i * 2 + 1] = digits[digest[i] & 15];
     }
     spdlog::info("[stage-fingerprint] job={} attempt={} stage={} op={} slot={} lane={} device={} dtype={} shape={} strides={} bytes={} sha256={}",
-                 scope.stage_.job_id(), scope.stage_.attempt_id(), stage, scope.stage_.op_tag(), slot,
+                 published->job_id(), published->attempt_id(), stage, published->op_tag(), slot,
                  scope.lane_.index(), tensor.device().str(), c10::toString(tensor.scalar_type()),
                  dimensions(sizes), dimensions(strides), count * element, hex.data());
 }

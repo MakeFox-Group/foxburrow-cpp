@@ -1,7 +1,9 @@
 #pragma once
 #include <ATen/core/Tensor.h>
 #include <cstddef>
+#include <memory>
 #include <string>
+#include <vector>
 namespace foxburrow {
 class Stage;
 class Lane;
@@ -17,6 +19,7 @@ private:
     const StageOutputFingerprintScope* previous_;
     const Stage& stage_;
     const Lane& lane_;
+    std::vector<std::shared_ptr<Stage>> members_;
     friend void fingerprint_stage_output(const std::string&, int, const at::Tensor&);
 };
 // Called outside the bus mutex, on the publishing thread, before publication.

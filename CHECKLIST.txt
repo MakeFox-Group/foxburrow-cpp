@@ -353,4 +353,12 @@ BUILD DEPENDENCY RELEASE BLOCKER:
 [x] Prevent automatic NUMA migration on page-aligned immutable masters; partial
     replay reduced repeat faults6.38M→38 and fresh H3 case37.397→33.391s.
 [ ] Build and prove double-buffered pageable-copy/PCIe overlap; five-second H3
-    remains above its30s gate until the real workload says otherwise.
+    remains above its30s gate until the real workload says otherwise. Build
+    99272ef9 passed14/14 with zero tripwires and only34 minor faults across the
+    measured110.66GiB staging pass, but fresh5s remained32.27/33.68s.
+[x] Replace the H3 VAE's hidden fixed spatial tiling with separately measured
+    untiled and tiled stage alternatives and execute the committed geometry.
+    Source checkpoint2571d456 is pushed; build/workload proof remains pending.
+[ ] Restore compatible SDXL denoise-stage fusion with exact per-request random
+    streams, attempt ownership, cancellation, accounting and split publication.
+    Four independent CFG streams are the measured launch-bound throughput loss.

@@ -2383,6 +2383,32 @@ one pinned buffer bank for CPU filling while the other bank performs ordered
 PCIe DMA. GPU-node worker affinity is restored because the immutable source
 policy now prevents automatic migration. Build and full timing proof pending.
 
+Build `99272ef9` completed the real sequential video workload as run
+`d041e69ebe034242a6ed0b8e94148680`: 14/14 valid results, zero scoped
+tripwires, and no readiness refusals. All H3 stages used the required RTX 5090.
+The ten-second H3 cases completed in 57.6--63.4 seconds and passed the
+100-second gate. LTX completed all four cases. The five-second H3 gate remains
+open: the cached case completed in 28.3 seconds, while fresh cases completed in
+32.27 and 33.68 seconds. The immutable-master policy reduced the observed
+110.66GiB staging pass to 34 minor faults and no major faults; the remaining
+fresh-case excess is in the video VAE's unconditional 256-pixel spatial tile
+grid (2.6--3.9 seconds in these geometries).
+
+Commit `2571d456` removes that hidden fixed spatial choice. H3 video decode now
+publishes separately traced untiled and 256-pixel blended alternatives, and
+execution consumes the exact committed tile geometry. Temporal chunking is
+unchanged. This source checkpoint is pushed but not yet built or exercised.
+
+The same acceptance review localized the remaining SDXL throughput regression
+to removed denoise fusion. Current staged execution launches a separate CFG
+batch-2 UNet forward for each request. In the measured four-job 40-step cohort,
+the overlapping base and hires denoise unions alone total 5.20 seconds per
+image before VAE and scheduling overhead. The former batching INI fields have
+no active fusion consumer. Restoration must batch compatible ready denoise
+stages while retaining per-attempt claims, per-request random streams,
+cancellation fencing, resource accounting and one latent publication per
+original stage.
+
 
 ### Anima repeat divergence localized to Qwen attention selection (source fix pending validation)
 

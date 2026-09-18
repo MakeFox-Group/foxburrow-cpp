@@ -1856,7 +1856,6 @@ SDXLPipeline::generate_base_batch_no_decode(
             : parse_scheduler(item.request->scheduler);
         if (!sampler || !scheduler || *sampler != *first_sampler
             || *scheduler != *first_scheduler || *sampler != Sampler::EulerA
-            || item.request->hires_upscale > 1.001f
             || !item.request->init_image.empty() || !item.request->init_mask.empty()
             || item.request->subseed_strength != 0.0f
             || item.request->cache_interval > 1

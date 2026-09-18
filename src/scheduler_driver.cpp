@@ -22,6 +22,7 @@
 #include "foxburrow/lora_bake.hpp"       // set_bake_thread_budget (bounded CPU bake lane)
 #include "foxburrow/cpu_meter.hpp"
 #include "foxburrow/stage_bus.hpp"       // stage load-context + publish_stage_timing (run_prep_on_cpu)
+#include "foxburrow/sdxl_stage_fusion.hpp"
 #include "foxburrow/broker.hpp"          // §7.10 speculation pre-warm decision
 #include "foxburrow/ready_pool.hpp"      // §7.2.1 shared-pool vs local stage policy
 
@@ -557,6 +558,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         }
         try {
         const auto inputs = stage->retained_inputs(bus_);
+        std::vector<std::pair<StageId, std::uint64_t>> cohort_claims;
         std::set<int> oom_excluded;
         for (const int cuda : stage->oom_devices()) {
             if (cuda < 0 || cuda >= static_cast<int>(Gpus::instance().card_count())) continue;
@@ -599,6 +601,33 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             if (lane < 0 || lane >= static_cast<int>(runners_.size()))
                 throw std::logic_error("scheduler selected an invalid runner");
             auto& card = Gpus::instance().lane(lane).card();
+            if (cohort_claims.empty() && sdxl_denoise_fusion_candidate(stage)) {
+                auto* dispatcher = dispatcher_for_generate();
+                if (!dispatcher) throw std::logic_error("SDXL fusion requires dispatcher");
+                const auto gpu_cfg = dispatcher->gpu_config(lane);
+                const int width = eff_batch_max(gpu_cfg, dispatcher->defaults());
+                const int window = eff_batch_window_ms(gpu_cfg, dispatcher->defaults());
+                if (width > 1 && window > 0) {
+                    std::vector<std::shared_ptr<Stage>> members{stage};
+                    std::vector<std::uint64_t> epochs{item.enqueued_epoch};
+                    for (const auto& candidate : pending) {
+                        if (static_cast<int>(members.size()) >= width) break;
+                        if (candidate.stage->id() == stage->id()
+                            || candidate.stage->state() != StageState::Ready
+                            || !sdxl_denoise_fusion_compatible(stage, candidate.stage)
+                            || !gpu_stage_allowed(lane, *candidate.stage)) continue;
+                        const auto candidate_owner = wq.get_job_for_stage(candidate.stage->id());
+                        if (terminal_job(candidate_owner)) continue;
+                        members.push_back(candidate.stage);
+                        epochs.push_back(candidate.enqueued_epoch);
+                    }
+                    if (members.size() > 1) {
+                        for (std::size_t i = 0; i < members.size(); ++i)
+                            cohort_claims.emplace_back(members[i]->id(), epochs[i]);
+                        stage = make_sdxl_denoise_composite(std::move(members), std::move(epochs));
+                    }
+                }
+            }
             std::string reason;
             set_stage_load_context(stage->job_id(), stage->id(), lane, stage->attempt_id());
             try {
@@ -648,16 +677,22 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     }
                 }
             } rollback{card, *stage, owner};
-            if (!ready_pool_.try_claim(stage->id(), item.enqueued_epoch, lane)) break;
-            ready_pool_.withdraw(stage->id());
+            const bool pooled = cohort_claims.empty()
+                ? ready_pool_.try_claim(stage->id(), item.enqueued_epoch, lane)
+                : ready_pool_.try_claim_cohort(cohort_claims, lane);
+            if (!pooled) break;
             if (!runners_[lane]->try_push(stage, item.enqueued_epoch)) {
-                if (!terminal_job(owner)) {
+                if (!cohort_claims.empty()) {
+                    ready_pool_.restore_cohort(cohort_claims, lane);
+                } else if (!terminal_job(owner)) {
                     ready_pool_.admit(stage, stage->job_id(),
                                       component_group(stage->model_ref().label));
                     wake();
                 }
                 break;
             }
+            if (cohort_claims.empty()) ready_pool_.withdraw(stage->id());
+            else ready_pool_.withdraw_cohort(cohort_claims);
             rollback.transferred = true;
             break;
         }

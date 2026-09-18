@@ -1605,11 +1605,9 @@ bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
     const auto an = actx->encoded.by_text.find(ar.negative_prompt);
     const auto bp = bctx->encoded.by_text.find(br.positive_prompt);
     const auto bn = bctx->encoded.by_text.find(br.negative_prompt);
-    if (ap == actx->encoded.by_text.end() || an == actx->encoded.by_text.end()
-        || bp == bctx->encoded.by_text.end() || bn == bctx->encoded.by_text.end()) return false;
-    const int chunks = ap->second.num_chunks;
-    return an->second.num_chunks == chunks && bp->second.num_chunks == chunks
-        && bn->second.num_chunks == chunks;
+    return ap != actx->encoded.by_text.end() && an != actx->encoded.by_text.end()
+        && bp != bctx->encoded.by_text.end() && bn != bctx->encoded.by_text.end()
+        && actx->encoded.by_text.contains("") && bctx->encoded.by_text.contains("");
 }
 
 std::shared_ptr<Stage> make_sdxl_denoise_composite(

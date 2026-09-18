@@ -70,6 +70,12 @@ ONE-TIME INTEGRATION FAILURES
     Replace the time-only decision with an admitted-DAG barrier: a ready member
     waits for structurally compatible Pending denoise peers already present in
     live job DAGs, then full encoded compatibility is revalidated at Ready.
+[x] The admitted-DAG diagnostic then found the exact compatibility rejection:
+    the fixture has two positive CLIP chunks and one negative chunk. Ordinary
+    SDXL pads the shorter side with encoded empty conditioning, while both
+    fused executors required equal raw chunk counts and discarded every peer.
+    Base and hires fusion now apply the ordinary padding rule across all cohort
+    members before concatenation; final tensor shapes remain fail-closed.
 
 ACTIVE ARCHITECTURAL CORRECTION
 

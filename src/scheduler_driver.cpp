@@ -584,7 +584,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // short cohort deadline was consequently expired before the snapshot
         // was taken. Build one exact ReadyPool scheduling unit first, then ask
         // placement to score its aggregate resource plan.
-        if (sdxl_denoise_fusion_candidate(original_stage)) {
+        const bool fusion_candidate = sdxl_denoise_fusion_candidate(original_stage);
+        if (!fusion_candidate && original_stage->op_tag().starts_with("sdxl_denoise"))
+            spdlog::info("[sdxl-cohort-plan] stage={} eligible=false", original_stage->id());
+        if (fusion_candidate) {
             auto* dispatcher = dispatcher_for_generate();
             if (!dispatcher) throw std::logic_error("SDXL fusion requires dispatcher");
             const auto cohort_pending = ready_pool_.all_claimable();
@@ -671,6 +674,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 if (better(candidate, best)) best = std::move(candidate);
             }
             if (best.lane >= 0) {
+                spdlog::info("[sdxl-cohort-plan] stage={} lane={} ready={} potential={} target={}",
+                             original_stage->id(), best.lane, best.members.size(),
+                             best.potential, best.width);
                 const auto deadline = item.enqueued_at
                     + std::chrono::milliseconds(best.window_ms);
                 const bool admitted_barrier = best.potential >=

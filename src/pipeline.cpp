@@ -1908,19 +1908,30 @@ SDXLPipeline::generate_base_batch_no_decode(
     neg_seq.reserve(items.size()); pos_seq.reserve(items.size());
     neg_added.reserve(items.size()); pos_added.reserve(items.size());
     cfg_values.reserve(items.size());
-    int chunks = -1;
+    int chunks = 1;
     for (const auto& item : items) {
         const auto& req = *item.request;
         const auto pos_it = item.prompts->by_text.find(req.positive_prompt);
         const auto neg_it = item.prompts->by_text.find(req.negative_prompt);
-        if (pos_it == item.prompts->by_text.end() || neg_it == item.prompts->by_text.end())
+        if (pos_it == item.prompts->by_text.end() || neg_it == item.prompts->by_text.end()
+            || !item.prompts->by_text.contains(""))
             throw std::logic_error("fused SDXL conditioning text was not prepared");
-        if (pos_it->second.num_chunks != neg_it->second.num_chunks
-            || (chunks >= 0 && chunks != pos_it->second.num_chunks))
-            throw std::invalid_argument("fused SDXL conditioning widths differ");
-        chunks = pos_it->second.num_chunks;
-        auto ps = transfer_prepared_tensor(pos_it->second.sequence.to(dtype), device);
-        auto ns = transfer_prepared_tensor(neg_it->second.sequence.to(dtype), device);
+        chunks = std::max({chunks, pos_it->second.num_chunks, neg_it->second.num_chunks});
+    }
+    const auto padded_sequence = [chunks](const auto& side, const auto& empty) {
+        if (side.num_chunks >= chunks) return side.sequence;
+        return torch::cat({side.sequence,
+            empty.sequence.repeat({1, chunks - side.num_chunks, 1})}, 1);
+    };
+    for (const auto& item : items) {
+        const auto& req = *item.request;
+        const auto pos_it = item.prompts->by_text.find(req.positive_prompt);
+        const auto neg_it = item.prompts->by_text.find(req.negative_prompt);
+        const auto& empty = item.prompts->by_text.at("");
+        auto ps = transfer_prepared_tensor(
+            padded_sequence(pos_it->second, empty).to(dtype), device);
+        auto ns = transfer_prepared_tensor(
+            padded_sequence(neg_it->second, empty).to(dtype), device);
         auto pp = transfer_prepared_tensor(pos_it->second.pooled.to(dtype), device);
         auto np = transfer_prepared_tensor(neg_it->second.pooled.to(dtype), device);
         pos_seq.push_back(std::move(ps)); neg_seq.push_back(std::move(ns));
@@ -2122,31 +2133,41 @@ SDXLPipeline::generate_hires_batch_no_decode(
     neg_seq.reserve(items.size()); pos_seq.reserve(items.size());
     neg_added.reserve(items.size()); pos_added.reserve(items.size());
     cfg_values.reserve(items.size());
-    int chunks = -1;
+    int chunks = 1;
+    for (const auto& item : items) {
+        const auto& req = *item.request;
+        const auto pos_it = item.prompts->by_text.find(req.positive_prompt);
+        const auto neg_it = item.prompts->by_text.find(req.negative_prompt);
+        if (pos_it == item.prompts->by_text.end() || neg_it == item.prompts->by_text.end()
+            || !item.prompts->by_text.contains(""))
+            throw std::logic_error("fused SDXL hires conditioning text was not prepared");
+        chunks = std::max({chunks, pos_it->second.num_chunks, neg_it->second.num_chunks});
+    }
+    const auto padded_sequence = [chunks](const auto& side, const auto& empty) {
+        if (side.num_chunks >= chunks) return side.sequence;
+        return torch::cat({side.sequence,
+            empty.sequence.repeat({1, chunks - side.num_chunks, 1})}, 1);
+    };
     std::vector<int64_t> sequence_shape, pooled_shape;
     for (const auto& item : items) {
         const auto& req = *item.request;
         const auto pos_it = item.prompts->by_text.find(req.positive_prompt);
         const auto neg_it = item.prompts->by_text.find(req.negative_prompt);
-        if (pos_it == item.prompts->by_text.end() || neg_it == item.prompts->by_text.end())
-            throw std::logic_error("fused SDXL hires conditioning text was not prepared");
-        if (pos_it->second.num_chunks != neg_it->second.num_chunks
-            || (chunks >= 0 && chunks != pos_it->second.num_chunks))
-            throw std::invalid_argument("fused SDXL hires conditioning widths differ");
-        chunks = pos_it->second.num_chunks;
+        const auto& empty = item.prompts->by_text.at("");
+        const auto pos_sequence = padded_sequence(pos_it->second, empty);
+        const auto neg_sequence = padded_sequence(neg_it->second, empty);
         if (sequence_shape.empty()) {
-            sequence_shape.assign(pos_it->second.sequence.sizes().begin(),
-                                  pos_it->second.sequence.sizes().end());
+            sequence_shape.assign(pos_sequence.sizes().begin(), pos_sequence.sizes().end());
             pooled_shape.assign(pos_it->second.pooled.sizes().begin(),
-                                pos_it->second.pooled.sizes().end());
+                                 pos_it->second.pooled.sizes().end());
         }
-        if (!pos_it->second.sequence.sizes().equals(sequence_shape)
-            || !neg_it->second.sequence.sizes().equals(sequence_shape)
+        if (!pos_sequence.sizes().equals(sequence_shape)
+            || !neg_sequence.sizes().equals(sequence_shape)
             || !pos_it->second.pooled.sizes().equals(pooled_shape)
             || !neg_it->second.pooled.sizes().equals(pooled_shape))
             throw std::invalid_argument("fused SDXL hires conditioning shapes differ");
-        auto ps = transfer_prepared_tensor(pos_it->second.sequence.to(dtype), device);
-        auto ns = transfer_prepared_tensor(neg_it->second.sequence.to(dtype), device);
+        auto ps = transfer_prepared_tensor(pos_sequence.to(dtype), device);
+        auto ns = transfer_prepared_tensor(neg_sequence.to(dtype), device);
         auto pp = transfer_prepared_tensor(pos_it->second.pooled.to(dtype), device);
         auto np = transfer_prepared_tensor(neg_it->second.pooled.to(dtype), device);
         pos_seq.push_back(std::move(ps)); neg_seq.push_back(std::move(ns));

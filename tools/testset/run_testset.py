@@ -127,6 +127,7 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                 if remaining <= 0:
                     raise TimeoutError("job deadline exceeded")
                 frame = await asyncio.wait_for(ws.recv(), remaining)
+                received_ns = time.monotonic_ns()
                 if isinstance(frame, bytes):
                     if metadata is None or metadata.get("ok") is not True:
                         raise ValueError("binary result without successful metadata")
@@ -140,7 +141,7 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                             image.load()
                             if image.width == 0 or image.height == 0:
                                 raise ValueError("empty decoded image")
-                            if job["kind"] == "generate":
+                            if job["kind"] in ("generate", "img2img"):
                                 if image.size != (job["width"], job["height"]):
                                     raise ValueError("generated image dimensions differ from the request")
                                 if all(low == high for low, high in image.convert("RGB").getextrema()):
@@ -154,7 +155,8 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                         "type": "result_ack", "job_id": job_id,
                         "result_token": metadata["result_token"]}))
                     return {"status": "ok", "bytes": len(frame), "stages": stages,
-                            "events": events, "stage_timings": stage_timings, **artifact}
+                            "events": events, "stage_timings": stage_timings,
+                            "result_received_ns": received_ns, **artifact}
                 event = json.loads(frame)
                 kind = event.get("type")
                 if kind in ("claim_error", "error"):
@@ -193,7 +195,8 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                             "type": "result_ack", "job_id": job_id,
                             "result_token": event["result_token"]}))
                         return {"status": "ok", "stages": stages, "events": events,
-                                "stage_timings": stage_timings, **artifact}
+                                "stage_timings": stage_timings,
+                                "result_received_ns": received_ns, **artifact}
                     if event.get("transport") == "rest":
                         raise ValueError("unexpected REST handoff without negotiation")
                     metadata = event
@@ -209,12 +212,14 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
 
 
 async def run_job(job, url, job_id, deadline_s):
-    start = time.monotonic()
-    deadline = start + deadline_s
     payload = b""
     if job["kind"] in ("upscale", "bgremove", "img2img", "tag", "caption"):
         path = fixture(job.get("width", 1024), job.get("height", 1024))
         payload = Path(path).read_bytes()
+    # Synthetic input construction is client setup, not burrow execution.
+    started_ns = time.monotonic_ns()
+    start = started_ns / 1e9
+    deadline = start + deadline_s
     refused = 0
     while True:
         req_id = uuid.uuid4().hex
@@ -227,6 +232,7 @@ async def run_job(job, url, job_id, deadline_s):
             "cold_model", "cold_infeasible", "capacity", "wont_fit", "draining")
         if result["status"] == "ok" or result.get("accepted") or not retryable:
             return {**result, "wall_s": round(time.monotonic() - start, 3),
+                    "request_started_ns": started_ns,
                     "readiness_refusals": refused}
         refused += 1
         remaining = deadline - time.monotonic()
@@ -395,6 +401,8 @@ def main():
     run_id = uuid.uuid4().hex
     directory = root / cfg["output_dir"] / run_id
     directory.mkdir(parents=True)
+    (directory / "selected_jobs.jsonl").write_text(
+        "".join(json.dumps(job, sort_keys=True) + "\n" for job in jobs))
     RESULT_DIR = directory / "results"
     RESULT_DIR.mkdir()
     log_path = (root / cfg["daemon_log"]).resolve()
@@ -619,22 +627,29 @@ def main():
             assertion_failures.append(
                 f"peak simultaneous SDXL stage execution {peak} is below {minimum_stage}")
     max_sdxl_spi = cfg.getfloat("max_sdxl_seconds_per_image", fallback=0.0)
+    performance = {}
     if max_sdxl_spi > 0:
         batch = []
         for job, result in zip(jobs, results):
             if (job.get("model") != "novaFurryXL_V160" or job.get("_warmup")
                     or result.get("status") != "ok"):
                 continue
-            stamps = [event.get("recv_monotonic_ns") for event in result.get("events", [])
-                      if isinstance(event.get("recv_monotonic_ns"), int)]
-            if stamps:
-                batch.append((min(stamps), max(stamps)))
+            start = result.get("request_started_ns")
+            end = result.get("result_received_ns")
+            if isinstance(start, int) and isinstance(end, int) and end >= start:
+                batch.append((start, end))
+            else:
+                assertion_failures.append(
+                    f"{result.get('case')}: missing client request/result timing")
         if not batch:
             assertion_failures.append(
                 "SDXL aggregate performance requested but no successful timed jobs were observed")
         else:
             elapsed_s = (max(end for _, end in batch) - min(start for start, _ in batch)) / 1e9
             seconds_per_image = elapsed_s / len(batch)
+            performance = {"sdxl_images": len(batch), "sdxl_batch_elapsed_s": elapsed_s,
+                           "sdxl_seconds_per_image": seconds_per_image,
+                           "sdxl_result_latency_s": [(end - start) / 1e9 for start, end in batch]}
             if seconds_per_image > max_sdxl_spi:
                 assertion_failures.append(
                     f"SDXL aggregate {seconds_per_image:.3f}s/image exceeds {max_sdxl_spi}s/image "
@@ -644,7 +659,7 @@ def main():
                and not assertion_failures)
     summary = {"passed": success, "expected": len(jobs), "counts": dict(counts),
                "valid_log_window": valid_log, "tripwires": len(tripwires),
-               "assertion_failures": assertion_failures}
+               "assertion_failures": assertion_failures, **performance}
     (directory / "summary.json").write_text(json.dumps(summary, indent=2))
     (directory / "tripwires.log").write_text("\n".join(tripwires))
     print(f"[testset] RESULT {json.dumps(summary)}; evidence={directory}", flush=True)

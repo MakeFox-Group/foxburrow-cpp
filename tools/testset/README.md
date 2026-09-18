@@ -63,3 +63,10 @@ landscape and portrait input shapes on the same real protocol. It validates
 model identity, label/count structure, finite ordered confidence values and
 the requested threshold/top-k limits. Successful outputs from both workloads
 are retained in each run's `results` directory with their content digest.
+
+SDXL aggregate throughput uses the client monotonic interval from the first
+request start through the last complete result payload. It includes readiness
+waiting and result delivery; it does not infer completion from stage telemetry
+or include post-result image validation/WebSocket close handshakes. Summary
+JSON records batch elapsed time, seconds per image, and individual result
+latencies separately. Aggregate seconds per image is not individual job latency.

@@ -53,6 +53,7 @@
 #include "foxburrow/qwen3_encoder.hpp"          // Qwen3Model + qwen_module_cache()
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/qwenimage_vae.hpp"
+#include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/weight_manifest.hpp"
 #include "foxburrow/weight_transfer.hpp"
@@ -571,17 +572,41 @@ QwenImageVAE& AnimaPipeline::load_vae() {
     if (impl_->vae_loaded) return impl_->vae;
     if (!impl_->bundle.vae) throw std::logic_error("Anima has no VAE source");
     const auto source = impl_->bundle.vae;
-    const auto payload = payload_hash_of(source.content_tag() + ":vae");
+    const auto plan = StageResourcePlanScope::current();
+    const bool streamed = plan && plan->streamed;
+    const auto source_payload = payload_hash_of(source.content_tag() + ":vae");
+    const auto payload = streamed ? payload_hash_of(source_payload.digest.hex() + ":streamed") : source_payload;
+    std::size_t total = 0;
+    if (streamed) for (const auto& name : source.keys()) {
+        const auto entry = source.get(name);
+        if (!entry) throw std::logic_error("Anima VAE source metadata disappeared");
+        std::size_t bytes = sizeof(float);
+        for (const auto dim : entry->shape) bytes = checked_resource_mul(bytes, static_cast<std::size_t>(dim));
+        total = checked_resource_add(total, bytes);
+    }
     ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("Anima-VAE"));
     auto loaded = anima_vae_cache().get(payload, impl_->device, torch::kFloat32, "anima_vae",
         stage_model_or("Anima-VAE"), 1.0, source.path(),
-        [](QwenImageVAE& model, torch::Device dev, c10::ScalarType dtype, const std::shared_ptr<const Weights>& weights) {
+        [streamed](QwenImageVAE& model, torch::Device dev, c10::ScalarType dtype, const std::shared_ptr<const Weights>& weights) {
             if (!weights) throw std::logic_error("Anima VAE has no prepared host master");
             ShapeModuleConstructionScope shape;
             model = QwenImageVAE();
-            const auto loaded = restore_module_from_host(*model, *weights, dev, dtype);
-            if (!loaded.missing.empty() || !loaded.shape_mismatches.empty()) throw std::logic_error("Anima VAE prepared master is incomplete");
-        }, "anima", nullptr, {}, {}, 0,
+            model->execution_device = dev;
+            if (streamed) {
+                model->to(torch::kMeta, dtype);
+                for (const auto& parameter : model->named_parameters()) {
+                    const auto* source = weights->get(parameter.key());
+                    if (!source || source->sizes() != parameter.value().sizes() || source->scalar_type() != dtype)
+                        throw std::logic_error("Anima VAE prepared representation differs: " + parameter.key());
+                }
+                model->stream_host = weights;
+                model->stream_tenant = fb::WeightTenantScope::current();
+            } else {
+                const auto loaded = restore_module_from_host(*model, *weights, dev, dtype);
+                if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
+                    throw std::logic_error("Anima VAE prepared master is incomplete");
+            }
+        }, "anima", nullptr, {}, {}, total,
         [source](torch::Device, c10::ScalarType dtype) {
             const auto file = source.read();
             Weights prepared("Anima-VAE", "", dtype, file->home_node());
@@ -1447,11 +1472,13 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
         ~VaeHandleGuard() { try { p->release_vae_handle(); } catch (...) {} }
     } _vg{this};
     auto vae = load_vae();
-    // SHARED: the encode only reads the weights, so lanes may still run it at
-    // once — the guard is here for the stream ordering against a peer's load.
-    SharedModuleGuard vae_lk(impl_->vae_mu, impl_->device,
-                             SharedModuleGuard::Mode::Shared);
-    record_module_stream(*vae, impl_->device);
+    SharedModuleGuard vae_lk(impl_->vae_mu, impl_->device, vae->stream_host
+        ? SharedModuleGuard::Mode::Exclusive : SharedModuleGuard::Mode::Shared);
+    const auto cleanup = c10::make_scope_exit([vae]() mutable {
+        if (vae->stream_host) vae->stream_session.reset();
+    });
+    if (vae->stream_host) vae->begin_stream_session(true, impl_->device);
+    else record_module_stream(*vae, impl_->device);
     const auto selected = selected_vae_tiles();
     const int tile = selected.tile_size;
     const int enc_tile_batch = selected.tile_batch;
@@ -1474,9 +1501,13 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         ~VaeHandleGuard() { try { p->release_vae_handle(); } catch (...) {} }
     } _vg{this};
     auto vae = load_vae();
-    SharedModuleGuard vae_lk(impl_->vae_mu, impl_->device,
-                             SharedModuleGuard::Mode::Shared);
-    record_module_stream(*vae, impl_->device);
+    SharedModuleGuard vae_lk(impl_->vae_mu, impl_->device, vae->stream_host
+        ? SharedModuleGuard::Mode::Exclusive : SharedModuleGuard::Mode::Shared);
+    const auto cleanup = c10::make_scope_exit([vae]() mutable {
+        if (vae->stream_host) vae->stream_session.reset();
+    });
+    if (vae->stream_host) vae->begin_stream_session(false, impl_->device);
+    else record_module_stream(*vae, impl_->device);
     const int Hlat = static_cast<int>(x_final.size(2));
     const int Wlat = static_cast<int>(x_final.size(3));
     const auto selected = selected_vae_tiles();
@@ -1567,15 +1598,27 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
     const auto latent_width = std::max(1, (width > 0 ? width : request.width) / 8);
     const auto latent_height = std::max(1, (height > 0 ? height : request.height) / 8);
     std::vector<int> tiles{0};
-    if (vae_needed) for (int tile = std::max(latent_width, latent_height) / 2; tile > 16; tile /= 2) tiles.push_back(tile);
+    if (vae_needed && request.vae_tile_size > 0) tiles = {request.vae_tile_size};
+    else if (vae_needed) {
+        const int extent = std::max(latent_width, latent_height);
+        for (int tile = extent / 2; tile >= (encode ? 8 : 1); tile /= 2) tiles.push_back(tile);
+    }
+    const auto* dispatcher = dispatcher_for_generate();
+    int maximum_batch = request.vae_tile_batch > 0 ? request.vae_tile_batch
+        : (dispatcher ? std::max(1, dispatcher->defaults().vae_tile_batch) : 1);
+    if (encode && request.vae_enc_tile_batch > 0) maximum_batch = request.vae_enc_tile_batch;
     std::vector<StageResourcePlan> alternatives;
     for (const auto tile : tiles) {
+      for (int batch = tile ? maximum_batch : 1;; batch = std::max(1, batch / 2)) {
         auto plan = std::make_shared<StageResourcePlan>();
         plan->representation = "anima:" + op + ":" + std::to_string(tile);
         plan->tile_width = plan->tile_height = tile;
+        plan->tile_batch = batch;
+        if (vae_needed) plan->forward_count = 0;
         plan->complete = true;
         std::vector<StreamingLayoutPlan> block_layouts;
         std::size_t block_storage = 0, block_upload = 0;
+        std::size_t vae_maximum_block = 0, vae_branch_upload = 0;
         AnimaPipeline pipeline(torch::Device(torch::kMeta), compute_dtype);
         pipeline.set_bundle(prepared.bundle);
         {
@@ -1618,6 +1661,14 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
                     plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes,
                         aligned_device_tensor_bytes(parameter.value().nbytes()));
                     plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, parameter.value().nbytes());
+                }
+                for (const auto& [prefix, module] : pipeline.impl_->vae->stream_blocks(encode)) {
+                    (void)prefix;
+                    vae_maximum_block = std::max(vae_maximum_block, module_layout(*module, torch::kFloat32).bytes);
+                    for (const auto& parameter : module->parameters())
+                        vae_branch_upload = checked_resource_add(vae_branch_upload, parameter.nbytes());
+                    for (const auto& buffer : module->buffers())
+                        vae_branch_upload = checked_resource_add(vae_branch_upload, buffer.nbytes());
                 }
                 auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaVae;
                 plan->retained_components.push_back({reference, component_representation_hash(
@@ -1670,7 +1721,34 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
             if (!plan->forward_count) throw std::logic_error("Anima metadata sampling executed no forwards");
             if (runtime_tuning().anima.fp8_enabled) plan->complete = false;
         }
-        if (!denoise || !runtime_tuning().stream_always("anima_dit")) alternatives.push_back(*plan);
+        const bool force_streamed = (denoise && runtime_tuning().stream_always("anima_dit")) ||
+            (vae_needed && runtime_tuning().stream_always("anima_vae"));
+        if (!force_streamed) alternatives.push_back(*plan);
+        if (vae_needed) {
+            if (!plan->forward_count) throw std::logic_error("Anima VAE metadata executed no tile forwards");
+            const int forced_depth = runtime_tuning().prefetch_depth_override;
+            const int maximum_depth = forced_depth > 0 ? forced_depth
+                : (dispatcher ? std::max(1, dispatcher->defaults().prefetch_depth) : 1);
+            const auto layout = tensor_layout({{"anima-vae-block", c10::kByte,
+                {static_cast<std::int64_t>(vae_maximum_block)}}});
+            for (int depth = forced_depth > 0 ? maximum_depth : 1; depth <= maximum_depth; ++depth) {
+                auto streamed = *plan;
+                streamed.representation += ":vae-streamed:" + std::to_string(depth);
+                streamed.streamed = true;
+                streamed.prefetch_depth = depth;
+                streamed.resident_weights_bytes = 0;
+                streamed.initial_h2d_bytes = 0;
+                streamed.h2d_bytes_per_forward = vae_branch_upload;
+                streamed.streaming_layouts = {{"anima-vae-block", layout.hash, vae_maximum_block}};
+                streamed.streaming_ring_bytes = checked_resource_mul(vae_maximum_block,
+                    static_cast<std::size_t>(depth + 1));
+                auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaVae;
+                const auto payload = payload_hash_of(prepared.bundle.vae.content_tag() + ":vae");
+                streamed.retained_components = {{reference, component_representation_hash(
+                    payload_hash_of(payload.digest.hex() + ":streamed"), torch::kFloat32, "anima_vae")}};
+                alternatives.push_back(std::move(streamed));
+            }
+        }
         if (denoise && plan->complete) {
             const auto* dispatcher = dispatcher_for_generate();
             if (!dispatcher) throw std::logic_error("Anima streaming planning has no dispatcher");
@@ -1699,6 +1777,8 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
                 alternatives.push_back(std::move(streamed));
             }
         }
+        if (batch == 1) break;
+      }
     }
     return alternatives;
 }

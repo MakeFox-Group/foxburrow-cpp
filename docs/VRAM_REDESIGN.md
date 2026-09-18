@@ -1873,3 +1873,17 @@ now include FPS (required by the <=5s resident-only rule), exact scalar precisio
 model label and runtime operator/streaming/cache settings. Independent H3 plans
 coalesce by key without holding a process-wide mutex through metadata replay.
 These changes have not been built or tested yet.
+
+Anima QwenImageVAE source now uses shared branch-specific block streaming from
+its funded prepared FP32 weights, with exclusive stage sessions and exact tiled
+forward accounting. Existing image-only T=1 behavior is preserved. Generic
+ComponentModel no longer attributes unrelated card-wide allocation deltas to
+registered fully-Meta streamed shells; opaque allocation accounting remains
+unchanged. Added Anima VAE parity fixtures; all parity still pending.
+
+Parity overlays under `/tmp/foxburrow-acceptance-20260917/parity` preserve the
+local loopback listener and original INI remains untouched. Combined-streamed
+overlay selects sdxl_unet,sdxl_clip,sdxl_vae,anima_dit,anima_vae. Resident baseline
+is ordinary policy, not a force-resident switch: verifier must reject it if the
+planner actually streams. Corrected VAE fixture includes actual ESRGAN hires
+encode, expected output geometry and latent-unit tile64 for tiled encode.

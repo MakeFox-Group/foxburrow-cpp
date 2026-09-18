@@ -27,9 +27,14 @@ def read_run(directory, representation, family, component):
         row = by_index[index]
         if row.get("status") != "ok" or row.get("case") != request.get("_case"):
             raise ValueError(f"{representation} case {index} did not return its expected result")
-        operation = (r"sdxl_vae_(?:encode|decode)(?:_\w+)?" if component == "vae" else
-                     r"sdxl_text_encode" if component == "text" else
-                     (r"anima_dit_sample" if family == "anima" else r"sdxl_denoise_(?:base|hires)"))
+        if component == "vae":
+            operation = (r"sdxl_vae_(?:encode|decode)(?:_\w+)?" if family == "sdxl" else
+                         r"anima_(?:vae_decode|hires_encode|enhance_encode|inpaint_encode" +
+                         (r"|init_latent)" if request.get("kind") == "img2img" else r")"))
+        elif component == "text":
+            operation = r"sdxl_text_encode"
+        else:
+            operation = r"anima_dit_sample" if family == "anima" else r"sdxl_denoise_(?:base|hires)"
         pattern = re.compile(r"\[stage-plan\] job=" + re.escape(row["job_id"]) +
                              r" stage=\S+ op=" + operation +
                              r" cuda=\d+ representation=\S+ .*? streamed=(true|false)\b")
@@ -39,13 +44,13 @@ def read_run(directory, representation, family, component):
             raise ValueError(f"{representation} case {index} has no matching execution representation proof")
         if component == "vae":
             detail = re.compile(r"\[stage-plan\] job=" + re.escape(row["job_id"]) +
-                r" stage=\S+ op=(sdxl_vae_(?:encode|decode)(?:_\w+)?) cuda=\d+ "
+                r" stage=\S+ op=(" + operation + r") cuda=\d+ "
                 r"representation=\S+ tile=(\d+)x(\d+)x(\d+) batch=(\d+)")
             plans = detail.findall(log)
-            needs_encode = bool(request.get("init_image")) or (
+            needs_encode = request.get("kind") == "img2img" or bool(request.get("init_image")) or (
                 float(request.get("hires_upscale", 1)) > 1.001 and
                 request.get("hires_upscaler", "") not in ("", "latent"))
-            if needs_encode and not any("encode" in plan[0] for plan in plans):
+            if needs_encode and not any("encode" in plan[0] or plan[0] == "anima_init_latent" for plan in plans):
                 raise ValueError(f"{representation} case {index} has no required VAE encode proof")
             if not any("decode" in plan[0] for plan in plans):
                 raise ValueError(f"{representation} case {index} has no VAE decode proof")
@@ -72,8 +77,8 @@ def main():
     parser.add_argument("--family", choices=("anima", "sdxl"), required=True)
     parser.add_argument("--component", choices=("denoise", "text", "vae"), default="denoise")
     args = parser.parse_args()
-    if args.component in ("text", "vae") and args.family != "sdxl":
-        parser.error("text/VAE component comparison currently covers SDXL only")
+    if args.component == "text" and args.family != "sdxl":
+        parser.error("text component comparison currently covers SDXL only")
     resident_jobs, resident, resident_geometry = read_run(args.resident, "resident", args.family, args.component)
     streamed_jobs, streamed, streamed_geometry = read_run(args.streamed, "streamed", args.family, args.component)
     if resident_jobs != streamed_jobs:

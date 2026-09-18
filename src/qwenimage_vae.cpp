@@ -3,6 +3,9 @@
 // Reference: comfy/ldm/wan/vae.py. See qwenimage_vae.hpp for the overview.
 
 #include "foxburrow/qwenimage_vae.hpp"
+#include "foxburrow/block_prefetcher.hpp"
+#include "foxburrow/weights.hpp"
+#include "foxburrow/module_load.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/reduction_plan.hpp"
 
@@ -30,21 +33,6 @@ torch::Tensor run_seq(const torch::nn::ModuleList& ml, torch::Tensor x) {
             x = torch::silu(x);
         }
         // Dropout / Identity → no-op at inference.
-    }
-    return x;
-}
-
-// Run a block ModuleList of {WanResidualBlock, WanAttentionBlock, WanResample}
-// (used by downsamples / upsamples / middle).
-torch::Tensor run_blocks(const torch::nn::ModuleList& ml, torch::Tensor x) {
-    for (const auto& m : *ml) {
-        if (auto rb = std::dynamic_pointer_cast<WanResidualBlockImpl>(m)) {
-            x = rb->forward(x);
-        } else if (auto at = std::dynamic_pointer_cast<WanAttentionBlockImpl>(m)) {
-            x = at->forward(x);
-        } else if (auto rs = std::dynamic_pointer_cast<WanResampleImpl>(m)) {
-            x = rs->forward(x);
-        }
     }
     return x;
 }
@@ -255,14 +243,6 @@ void WanEncoderImpl::reset() {
     head->push_back(cconv(out_dim, z_dim_, {3, 3, 3}, {1, 1, 1}, {1, 1, 1}));
 }
 
-torch::Tensor WanEncoderImpl::forward(const torch::Tensor& x) {
-    auto y = conv1->forward(x);
-    y = run_blocks(downsamples, y);
-    y = run_blocks(middle, y);
-    y = run_seq(head, y);
-    return y;
-}
-
 // ---------------------------------------------------------------------------
 // WanDecoder
 // ---------------------------------------------------------------------------
@@ -301,15 +281,6 @@ void WanDecoderImpl::reset() {
     head->push_back(cconv(out_dim, out_channels_, {3, 3, 3}, {1, 1, 1}, {1, 1, 1}));
 }
 
-torch::Tensor WanDecoderImpl::forward(const torch::Tensor& x) {
-    // T=1 image path: run_up() collapses to sequential (no upsample3d T>2 split).
-    auto y = conv1->forward(x);
-    y = run_blocks(middle, y);
-    y = run_blocks(upsamples, y);
-    y = run_seq(head, y);
-    return y;
-}
-
 // ---------------------------------------------------------------------------
 // QwenImageVAE (top-level WanVAE)
 // ---------------------------------------------------------------------------
@@ -325,6 +296,68 @@ QwenImageVAEImpl::QwenImageVAEImpl(int64_t dim, int64_t z_dim,
     conv2 = register_module("conv2", cconv(z_dim, z_dim, {1, 1, 1}, {1, 1, 1}, {0, 0, 0}));
     decoder = register_module("decoder",
         WanDecoder(dim, z_dim, image_channels, dim_mult, num_res_blocks, temperal_upsample));
+    const auto append = [](std::vector<StreamBlock>& blocks, const std::string& prefix,
+                           const torch::nn::ModuleList& modules) {
+        for (std::size_t i = 0; i < modules->size(); ++i)
+            blocks.emplace_back(prefix + std::to_string(i) + ".", modules[i]);
+    };
+    encode_blocks_ = {{"encoder.conv1.", encoder->conv1.ptr()}};
+    append(encode_blocks_, "encoder.downsamples.", encoder->downsamples);
+    append(encode_blocks_, "encoder.middle.", encoder->middle);
+    encode_blocks_.emplace_back("encoder.head.", encoder->head.ptr());
+    encode_blocks_.emplace_back("conv1.", conv1.ptr());
+    decode_blocks_ = {{"conv2.", conv2.ptr()}, {"decoder.conv1.", decoder->conv1.ptr()}};
+    append(decode_blocks_, "decoder.middle.", decoder->middle);
+    append(decode_blocks_, "decoder.upsamples.", decoder->upsamples);
+    decode_blocks_.emplace_back("decoder.head.", decoder->head.ptr());
+}
+
+const std::vector<QwenImageVAEImpl::StreamBlock>& QwenImageVAEImpl::stream_blocks(bool encode) const {
+    return encode ? encode_blocks_ : decode_blocks_;
+}
+
+void QwenImageVAEImpl::begin_stream_session(bool encode, torch::Device device) {
+    if (!stream_host || stream_session)
+        throw std::logic_error("Qwen VAE streaming requires an idle prepared representation");
+    std::vector<StreamedBlockSequence::Block> blocks;
+    for (const auto& [prefix, module] : stream_blocks(encode)) {
+        std::vector<std::pair<torch::Tensor, torch::Tensor>> tensors;
+        const auto collect = [&](auto entries) {
+            for (const auto& entry : entries) {
+                const auto& target = entry.value();
+                if (!target.defined() || !target.numel()) continue;
+                const auto* source = stream_host->get(prefix + entry.key());
+                if (!source || source->sizes() != target.sizes() || source->scalar_type() != target.scalar_type())
+                    throw std::logic_error("Qwen VAE prepared source differs: " + prefix + entry.key());
+                tensors.emplace_back(target, *source);
+            }
+        };
+        collect(module->named_parameters(true)); collect(module->named_buffers(true));
+        blocks.push_back({prefix, module, "anima-vae-block",
+            [tensors, device] {
+                for (const auto& [target, source] : tensors)
+                    bind_inference_tensor(target, transfer_prepared_tensor(source, device));
+            },
+            [tensors] {
+                for (const auto& [target, source] : tensors)
+                    bind_inference_tensor(target, at::empty_strided(source.sizes(), source.strides(),
+                        source.options().device(at::kMeta)));
+            }});
+    }
+    stream_session = std::make_shared<StreamedBlockSequence>(stream_host, device,
+        stream_host->dtype(), stream_tenant, std::move(blocks));
+}
+
+namespace {
+torch::Tensor run_vae_block(const std::shared_ptr<torch::nn::Module>& block, const torch::Tensor& x) {
+    if (const auto conv = std::dynamic_pointer_cast<CausalConv3dImpl>(block)) return conv->forward(x);
+    if (const auto residual = std::dynamic_pointer_cast<WanResidualBlockImpl>(block)) return residual->forward(x);
+    if (const auto attention = std::dynamic_pointer_cast<WanAttentionBlockImpl>(block)) return attention->forward(x);
+    if (const auto resample = std::dynamic_pointer_cast<WanResampleImpl>(block)) return resample->forward(x);
+    if (const auto head = std::dynamic_pointer_cast<torch::nn::ModuleListImpl>(block))
+        return run_seq(torch::nn::ModuleList(head), x);
+    throw std::logic_error("Qwen VAE execution encountered an undeclared block");
+}
 }
 
 torch::Tensor QwenImageVAEImpl::decode(const torch::Tensor& z) {
@@ -343,8 +376,12 @@ torch::Tensor QwenImageVAEImpl::decode(const torch::Tensor& z) {
     } else {
         TORCH_CHECK(false, "QwenImageVAE::decode expects a 4D or 5D latent; got dim=", z.dim());
     }
-    auto x = conv2->forward(z5);
-    x = decoder->forward(x);            // [B,3,T_px,8h,8w]
+    if (stream_host && !stream_session) throw std::logic_error("Qwen VAE decode has no streaming session");
+    auto x = z5;
+    const auto& blocks = stream_blocks(false);
+    const auto step = [&](std::size_t i) { x = run_vae_block(blocks[i].second, x); };
+    if (stream_session) stream_session->run(0, blocks.size(), step);
+    else for (std::size_t i = 0; i < blocks.size(); ++i) step(i);
     // Preserve the still-image contract (4D in -> 4D out) and hand video back 5D.
     return (z.dim() == 4 || x.size(2) == 1) ? x.squeeze(2) : x;
 }
@@ -361,8 +398,12 @@ torch::Tensor QwenImageVAEImpl::encode(const torch::Tensor& x) {
     } else {
         TORCH_CHECK(false, "QwenImageVAE::encode expects a 4D or 5D image; got dim=", x.dim());
     }
-    auto h = encoder->forward(x5);      // [B,32,1,H/8,W/8]
-    h = conv1->forward(h);              // [B,32,1,...]  (moments)
+    if (stream_host && !stream_session) throw std::logic_error("Qwen VAE encode has no streaming session");
+    auto h = x5;
+    const auto& blocks = stream_blocks(true);
+    const auto step = [&](std::size_t i) { h = run_vae_block(blocks[i].second, h); };
+    if (stream_session) stream_session->run(0, blocks.size(), step);
+    else for (std::size_t i = 0; i < blocks.size(); ++i) step(i);
     auto mu = h.chunk(2, /*dim=*/1)[0]; // first 16 channels = mean (deterministic)
     // Still image in -> 4D out (Anima's contract); video in -> keep the time axis.
     return (x.dim() == 4 || mu.size(2) == 1) ? mu.squeeze(2) : mu;

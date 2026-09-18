@@ -31,6 +31,9 @@
 
 namespace foxburrow {
 
+class Weights;
+class StreamedBlockSequence;
+
 // ---------------------------------------------------------------------------
 // CausalConv3d — Conv3d with causal temporal padding.
 // The reference sets the conv's own temporal padding to 0 and front-pads the
@@ -141,7 +144,6 @@ struct WanEncoderImpl : torch::nn::Cloneable<WanEncoderImpl> {
           temperal_downsample_(std::move(temperal_downsample))
     { WanEncoderImpl::reset(); }
     void reset() override;
-    torch::Tensor forward(const torch::Tensor& x);
 
     CausalConv3d          conv1{nullptr};
     torch::nn::ModuleList downsamples{nullptr};
@@ -163,7 +165,6 @@ struct WanDecoderImpl : torch::nn::Cloneable<WanDecoderImpl> {
           temperal_upsample_(std::move(temperal_upsample))
     { WanDecoderImpl::reset(); }
     void reset() override;
-    torch::Tensor forward(const torch::Tensor& x);
 
     CausalConv3d          conv1{nullptr};
     torch::nn::ModuleList middle{nullptr};
@@ -197,6 +198,15 @@ struct QwenImageVAEImpl : torch::nn::Cloneable<QwenImageVAEImpl> {
     // Load bare-key weights; VAE runs fp32 in foxburrow.
     LoadStats load(SafetensorsFile& weights, torch::Device device,
                    c10::ScalarType dtype = torch::kFloat32);
+
+    using StreamBlock = std::pair<std::string, std::shared_ptr<torch::nn::Module>>;
+    const std::vector<StreamBlock>& stream_blocks(bool encode) const;
+    void begin_stream_session(bool encode, torch::Device device);
+    std::shared_ptr<const Weights> stream_host;
+    std::shared_ptr<StreamedBlockSequence> stream_session;
+    std::string stream_tenant;
+    torch::Device execution_device{torch::kCPU};
+    std::vector<StreamBlock> encode_blocks_, decode_blocks_;
 
     WanEncoder   encoder{nullptr};
     CausalConv3d conv1{nullptr};   // z_dim*2 → z_dim*2, 1×1×1 (on moments)

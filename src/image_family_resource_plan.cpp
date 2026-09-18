@@ -209,6 +209,9 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         << ':' << width << ':' << height << ':' << stage.op_tag()
         << ':' << prepared->request_signature
         << ":anima-stream=" << runtime_tuning().stream_always("anima_dit")
+        << ":anima-vae-stream=" << runtime_tuning().stream_always("anima_vae")
+        << ":prefetch-override=" << runtime_tuning().prefetch_depth_override
+        << ":vae-batch=" << dispatcher->defaults().vae_tile_batch
         << ":anima-fp8=" << runtime_tuning().anima.fp8_enabled;
     for (const auto& source : {prepared->bundle.primary, prepared->bundle.text_encoder, prepared->bundle.vae})
         if (source) key << ':' << source.content_tag();

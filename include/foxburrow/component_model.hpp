@@ -435,7 +435,28 @@ protected:
         // when the walk sees nothing (an unconverted component whose bytes live
         // somewhere named_parameters() cannot reach) — where a polluted number is
         // still better than zero, and where min_bytes below is the real answer.
-        std::size_t measured = module_bytes > 0 ? module_bytes : delta_bytes;
+        bool registered_meta_weights = false;
+        bool registered_device_storage = false;
+        if (stream_total_bytes_ > 0 && module_bytes == 0) {
+            const auto inspect = [&](const auto& entries) {
+                for (const auto& entry : entries) {
+                    const auto& tensor = entry.value();
+                    if (!tensor.defined() || !tensor.numel()) continue;
+                    registered_meta_weights |= tensor.is_meta();
+                    registered_device_storage |= tensor.is_cuda();
+                }
+            };
+            inspect((*model)->named_parameters(true));
+            inspect((*model)->named_buffers(true));
+        }
+        // A declared streamed module whose registered weights are all Meta
+        // intentionally owns no resident tensor storage. A sibling's device
+        // allocations cannot turn that exact zero into a resident working set.
+        // This changes only the component's tensor measurement: opaque driver
+        // allocations remain funded in the authoritative external/execution
+        // ledger, and an explicit caller-owned footprint floor still applies.
+        const bool exact_streamed_zero = registered_meta_weights && !registered_device_storage;
+        std::size_t measured = module_bytes > 0 || exact_streamed_zero ? module_bytes : delta_bytes;
         if (module_bytes > 0 && delta_bytes > module_bytes) {
             // Not an error — activations, workspaces and sibling lanes all land
             // in the delta. Logged because a persistent large gap on an IDLE card

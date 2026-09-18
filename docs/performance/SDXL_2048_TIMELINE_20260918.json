@@ -1,0 +1,61 @@
+{
+  "run_id": "df315982326841d8881d38a30bbf6569",
+  "kernel_union_intervals": 113128,
+  "stages": {
+    "DENOISE_BASE": [
+      {
+        "start_ns": 1789744177776000000,
+        "end_ns": 1789744190608000000,
+        "wall_s": 12.832,
+        "kernel_busy_s": 12.476315372,
+        "gap_s": 0.355684628,
+        "kernel_busy_pct": 97.2281434850374
+      },
+      {
+        "start_ns": 1789744207814000000,
+        "end_ns": 1789744221319000000,
+        "wall_s": 13.505,
+        "kernel_busy_s": 13.388719749,
+        "gap_s": 0.116280251,
+        "kernel_busy_pct": 99.13898370233247
+      },
+      {
+        "start_ns": 1789744233116000000,
+        "end_ns": 1789744246811000000,
+        "wall_s": 13.695,
+        "kernel_busy_s": 13.681556378,
+        "gap_s": 0.013443622,
+        "kernel_busy_pct": 99.90183554581964
+      }
+    ],
+    "DENOISE_HIRES": [
+      {
+        "start_ns": 1789744196803000000,
+        "end_ns": 1789744204749000000,
+        "wall_s": 7.946,
+        "kernel_busy_s": 7.878008262,
+        "gap_s": 0.067991738,
+        "kernel_busy_pct": 99.14432748552731
+      },
+      {
+        "start_ns": 1789744222978000000,
+        "end_ns": 1789744230932000000,
+        "wall_s": 7.954,
+        "kernel_busy_s": 7.940198548,
+        "gap_s": 0.013801452,
+        "kernel_busy_pct": 99.82648413376917
+      },
+      {
+        "start_ns": 1789744247782000000,
+        "end_ns": 1789744255781000000,
+        "wall_s": 7.999,
+        "kernel_busy_s": 7.990123367,
+        "gap_s": 0.008876633,
+        "kernel_busy_pct": 99.889028216027
+      }
+    ]
+  },
+  "kernel_profile_integrity": "# records=663520 dropped=0 omitted=0 incomplete=0 refused_buffers=0 parse_errors=0 flush_calls=228 flush_errors=0",
+  "interval_source": "/tmp/foxburrow-massive-timeline.tsv.intervals.tsv",
+  "method": "Union cuda:0 kernel intervals across streams, then intersect with union of reported per-stage wall intervals; timestamps in ns. Includes other concurrent kernels; does not measure SM utilization."
+}

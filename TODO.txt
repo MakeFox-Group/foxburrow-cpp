@@ -313,3 +313,20 @@ FILTER ACCOUNTING VALIDATION / NEXT PERFORMANCE DECISION
 [ ] Build this diagnostic change, collect one scoped massive-workload trace,
     and merge interval unions against the real stage timings. Do not infer
     CPU launch limitation merely from a large kernel count or summed durations.
+
+GPU TIMELINE DECISION — SOURCE OF NEXT OPTIMIZATION
+
+[x] Diagnostic build passed. Run df315982326841d8881d38a30bbf6569 returned
+    12/12 with zero tripwires; only throughput failed at 7.154 sec/image.
+[x] Merge kernel intervals by device and intersect with denoise-stage windows.
+    Warm base windows contain kernel execution for 99.14% and 99.90% of time;
+    warm hires 99.83% and 99.89%. Even cold base is 97.23%. Large host launch
+    gaps are NOT the primary explanation. Do not implement CUDA graphs merely
+    to reduce these already tiny gaps; investigate actual computation/data work.
+[x] Record exact stage windows and collection integrity in
+    docs/performance/SDXL_2048_TIMELINE_20260918.json. Raw trace remains at
+    /tmp/foxburrow-massive-timeline.tsv.intervals.tsv. The daemon exited normally.
+[ ] Investigate stage-owned reuse of invariant cross-attention K/V projections,
+    remaining activation-layout movement, and exact-precision attention kernels.
+    Preserve requested numerics and ownership; no implicit FP8/FP4 changes.
+    Kernel activity is not SM utilization; the trace does not prove saturation.

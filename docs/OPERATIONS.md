@@ -163,3 +163,10 @@ sum is not job wall time. Profiling adds overhead, so use a subsequent run
 with the setting empty for acceptance measurements. Buffer pools are bounded
 and initialized before the GPU budget seal. The installed Nsight2026.1 client
 cannot share this subscriber even when the burrow permits multiple subscribers.
+
+
+September 18 return-to-service check: local service PID 2158426 remains healthy
+with zero restarts. Production host 10.0.2.30 reaches Glucose status with HTTP
+200, but production workers row 43 (Glucose) has enabled=0 and online=0. This
+explains absent production traffic. Read-only observation only; enabling the
+remote worker requires specific owner authorization under the remote boundary.

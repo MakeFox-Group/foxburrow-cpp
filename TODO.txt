@@ -16,7 +16,11 @@ CURRENT OPERATING DECISION — 2026-09-18 11:17 CDT
     using unchanged original conf/foxburrow.ini. HTTP status responds through
     10.0.2.216:15888; four healthy 5090 lanes and one healthy 5080 lane.
     Removed only temporary 90-local-maintenance.conf; Restart=on-failure.
-[ ] Production bot reconnection/live job completion not yet observed.
+[x] Diagnose absent production connection: production workers row 43 (Glucose)
+    has enabled=0, online=0. Production host can reach the local status endpoint
+    with HTTP 200. No remote state changed; remote writes require owner permission.
+[ ] Re-enable production worker 43 only with specific owner permission, then
+    verify production bot reconnection and real job completion.
     This operational return does not establish Sucrose parity or close the
     original numerical performance gates below.
 

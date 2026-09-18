@@ -2322,3 +2322,49 @@ The corrected consolidated build is running; all C++ writers remain frozen.
 New compare_stage_fingerprints.py compares completed run outputs and
 identical repeats, reporting the first exact stage/slot divergence.
 Dedicated Anima2 fingerprint overlays are prepared; original INI unchanged.
+
+Build10 completed at3ed2e10a with CUDA dependency guard and no-direct-bus-take
+check passing. Final fingerprint signedness warning corrected before link;
+SHA stored in /tmp/foxburrow-acceptance-20260917/daemon-build10.sha256.
+All C++ writers thawed after binary capture. Daemon starting resident
+Anima2 fingerprint overlay on127.0.0.1; diagnostic timings are excluded
+from acceptance performance. Next source work: pagedFP8/shared metadata
+reuse; remaining native image formats; Anima numerical divergence after
+first-differing-stage evidence. No remote modifications.
+
+Build10 Anima fingerprint run956d9e54181c43e289782fc4e8e4f622 completed8/8
+with zero scoped tripwires, but every identical repeat differs first at
+anima_text_encode slot0 (Qwen hidden). Initial latents and T5 IDs/weights
+match. Exact traced query-tile alternatives changed the attention backend
+between repeats even when tiled math needed more workspace than fused full
+attention. Source correction excludes those memory-dominated alternatives;
+true lower-memory fallback remains. This correction is not built/proven yet.
+Build10 NVENCpool on5090 now uses1 session instead of4, consistent with
+video:1. Boot total-excluded fell4452→2735MiB; usable budget27658→29374MiB.
+This is capacity evidence, not a timing pass. Fingerprint daemon stopped
+cleanly after active_jobs[]; normal loopback overlay started without
+fingerprints for consolidated video performance acceptance.
+
+
+### Anima repeat divergence localized to Qwen attention selection (source fix pending validation)
+
+Build10 resident run `956d9e54181c43e289782fc4e8e4f622` completed all eight
+requests with valid outputs and no allocation tripwires. Exact stage hashes
+localize the first difference in every repeated pair to text-encode slot 0
+(Qwen hidden states). Initial latents, T5 IDs and prompt weights are identical.
+The selected Qwen query tiles changed for pairs 0/4, 1/5, 2/6 and 3/7:
+respectively 0/3, 0/4, 0/5 and 6/1. Query slicing selects explicit FP32 math
+attention instead of the full fused backend and changes reduction order.
+These small-prompt tiled plans used more workspace than the full alternative;
+learned timing noise was selecting a different numerical path without any
+memory benefit.
+
+`image_family_resource_plan.cpp` now keeps a query-tiled alternative only
+when its exact traced workspace is smaller than the untiled trace. Retained
+weights, streaming rings, output ownership and load scratch are identical
+at each compared residency depth. Actual memory-saving fallback plans remain
+available. This change has not yet been rebuilt or exercised. Repeat and
+resident/streamed acceptance still require exact output comparisons; no
+comparison tolerance was changed. Genuine low-memory math fallback needs
+separate numerical validation because different reduction order does not
+promise bitwise identity with fused attention.

@@ -168,8 +168,9 @@ continues its existing planned convolution. Bounding-box extraction scans the
 contiguous CPU mask directly, avoiding value-sized nonzero/index buffers.
 
 No consolidated build or actual Anima image/mask job has validated this follow-up.
-GIF/PSD/HDR planning, uploads/metadata ownership and oversized final working
-sets remain explicit blockers. This implementation does not close the complete
+At that checkpoint, GIF/PSD/HDR planning was still pending; the source extension
+below now covers those formats. Uploads/metadata ownership and oversized final
+working sets remain explicit blockers. This implementation does not close the complete
 host admission requirement.
 
 
@@ -186,5 +187,34 @@ unwritten output. PNG/JPEG planners and all funded cleanup hooks are retained.
 
 The LTX codec fixture now includes BMP RGB/palette/RGBA, TGA raw/RLE/palette,
 PPM, PGM and 16-bit PGM. These fixtures submit real image-conditioned video work;
-none of these new paths has yet been compiled or executed. GIF, PSD, HDR and
-PIC still require funded planners; no uncharged fallback is installed.
+that source checkpoint preceded their consolidated build and execution. The
+following extension supplies GIF, PSD, HDR and PIC planners; no uncharged
+fallback is installed.
+
+### GIF, PSD, Radiance HDR and Softimage PIC funded plans (next source batch)
+
+All remaining bundled decoder families now have explicit physical plans. GIF
+first-frame loading quotes three concurrent allocations: RGBA output, RGBA
+background and one-byte history. Its metadata inspection uses stack state,
+avoiding the allocating public info helper. PSD follows the original eight-bit
+load API: even sixteen-bit source data decodes into one RGBA output allocation.
+PIC quotes its RGBA intermediate and, when needed, the overlapping RGB result.
+HDR quotes the floating-point output plus the larger of its actual RLE scanline
+or final byte conversion output; a first-scanline header determines whether
+native scanline allocation occurs. Flat HDR truncation is rejected before the
+native unchecked read can expose uninitialized RGBE stack bytes.
+
+The existing bundled decoders and HDR conversion execute under the same funded
+allocation hooks. There is no replacement codec, uncharged fallback or change
+to the normal byte-output API. Arithmetic and input-edge checks precede payload
+allocation. Source implementation alone does not prove codec output parity or
+peak adequacy; consolidated compilation and actual image-conditioned jobs are
+still required. Upload/metadata ownership and oversized final working sets
+remain open host-admission requirements.
+
+Malformed PSD section lengths and truncated raw planes are rejected before the
+native signed skip operations. PIC requires its full identifying header, and
+the bundled PIC decoder returns immediately on payload failure instead of
+passing a null RGBA source into RGB conversion. Nine appended LTX cases cover
+GIF and transparent GIF, PSD8/16/RLE, HDR flat/RLE and PIC RGB/RGBA; earlier
+eighteen codec rows remain unchanged. These additions have not been executed.

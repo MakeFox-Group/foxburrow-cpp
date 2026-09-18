@@ -1,7 +1,7 @@
 // Included after the bundled decoder: its JPEG header parser defines the exact
 // sampling layout. PNG preflight walks IDAT bytes without concatenating payload.
 namespace {
-[[noreturn]] void invalid_codec_plan() { throw std::runtime_error("image_io: corrupt or unsupported PNG/JPEG allocation layout"); }
+[[noreturn]] void invalid_codec_plan() { throw std::runtime_error("image_io: corrupt or unsupported image allocation layout"); }
 std::size_t codec_add(std::size_t a, std::size_t b) {
     if (b > std::numeric_limits<std::size_t>::max() - a) invalid_codec_plan();
     return a + b;
@@ -288,12 +288,94 @@ ImageDecodePlan plan_simple_codec(const std::uint8_t* data, std::size_t len,
     }
     return {codec, width, height, rgba ? 4 : channels, rgba, peak, output};
 }
+ImageDecodePlan plan_remaining_codec(const std::uint8_t* data, std::size_t len,
+                                     bool rgba, ImageDecodePlan::Codec codec) {
+    stbi__context context; stbi__start_mem(&context, data, static_cast<int>(len));
+    int width = 0, height = 0, channels = 0;
+    if (codec == ImageDecodePlan::Codec::Gif) {
+        // The public info helper allocates this state; the decoder itself uses
+        // stack state. Metadata inspection must not mint unreserved payload.
+        stbi__gif header{};
+        if (!stbi__gif_header(&context, &header, &channels, 1)) invalid_codec_plan();
+        width = header.w; height = header.h;
+    } else if (codec == ImageDecodePlan::Codec::Psd) {
+        if (len < 26) invalid_codec_plan();
+        // Native skip accepts signed lengths; validate all variable metadata
+        // sections before its loader can turn a corrupt uint32 into a rewind.
+        std::size_t cursor = 26;
+        for (int section = 0; section < 3; ++section) {
+            if (cursor > len || len - cursor < 4) invalid_codec_plan();
+            const auto bytes = codec_be32(data + cursor); cursor += 4;
+            if (bytes > len - cursor) invalid_codec_plan();
+            cursor += bytes;
+        }
+        if (len - cursor < 2) invalid_codec_plan();
+        const auto compression = unsigned(data[cursor]) * 256 + data[cursor + 1];
+        cursor += 2;
+        if (compression > 1) invalid_codec_plan();
+        const auto source_channels = unsigned(data[12]) * 256 + data[13];
+        const auto source_depth = unsigned(data[22]) * 256 + data[23];
+        const auto source_height = codec_be32(data + 14), source_width = codec_be32(data + 18);
+        const auto minimum = compression
+            ? codec_mul(codec_mul(source_height, source_channels), 2)
+            : codec_mul(codec_mul(codec_mul(source_height, source_width), std::min(source_channels, 4u)), source_depth / 8);
+        if (minimum > len - cursor) invalid_codec_plan();
+        if (!stbi__psd_info(&context, &width, &height, &channels)) invalid_codec_plan();
+    } else if (codec == ImageDecodePlan::Codec::Pic) {
+        if (len < 108 || std::memcmp(data + 88, "PICT", 4) != 0) invalid_codec_plan();
+        if (!stbi__pic_info(&context, &width, &height, &channels)) invalid_codec_plan();
+    } else {
+        if (!stbi__hdr_info(&context, &width, &height, &channels)) invalid_codec_plan();
+    }
+    if (width <= 0 || height <= 0 || width > STBI_MAX_DIMENSIONS || height > STBI_MAX_DIMENSIONS)
+        invalid_codec_plan();
+    if (const auto limit = max_input_edge_limit(); limit > 0 && (width > limit || height > limit))
+        throw std::runtime_error("image_io: source exceeds configured max_input_edge");
+    const auto pixels = codec_mul(width, height);
+    const auto target_channels = rgba ? 4 : channels;
+    const auto output = codec_align(codec_mul(pixels, target_channels));
+    std::size_t peak = output;
+    if (codec == ImageDecodePlan::Codec::Gif) {
+        // First-frame API retains RGBA output, RGBA background and one-byte
+        // history concurrently. No animation-frame concatenation is involved.
+        peak = codec_add(codec_mul(codec_align(codec_mul(pixels, 4)), 2), codec_align(pixels));
+    } else if (codec == ImageDecodePlan::Codec::Pic) {
+        const auto intermediate = codec_align(codec_mul(pixels, 4));
+        peak = target_channels == 4 ? intermediate : codec_add(intermediate, output);
+    } else if (codec == ImageDecodePlan::Codec::Hdr) {
+        const auto floats = codec_align(codec_mul(codec_mul(pixels, target_channels), sizeof(float)));
+        std::size_t scanline = 0;
+        const auto remaining = static_cast<std::size_t>(context.img_buffer_end - context.img_buffer);
+        const auto* first = context.img_buffer;
+        // Only the RLE branch allocates the scanline. A later flat fallback
+        // frees that scanline before decoding the rest of the image.
+        if (width >= 8 && width < 32768 && remaining >= 4 && first[0] == 2 &&
+            first[1] == 2 && !(first[2] & 128)) {
+            if ((unsigned(first[2]) << 8 | unsigned(first[3])) != unsigned(width)) invalid_codec_plan();
+            scanline = codec_align(codec_mul(width, 4));
+        } else if (remaining < codec_mul(pixels, 4)) {
+            // Native flat HDR getn ignores truncation; never publish unwritten
+            // stack RGBE bytes as a successfully funded image.
+            invalid_codec_plan();
+        }
+        peak = codec_add(floats, std::max(output, scanline));
+    }
+    // Native stb allocation arithmetic is signed-int bounded too.
+    if (codec_mul(pixels, codec == ImageDecodePlan::Codec::Hdr ? target_channels * sizeof(float) : 4) > INT_MAX)
+        invalid_codec_plan();
+    return {codec, width, height, target_channels, rgba, peak, output};
+}
 }
 ImageDecodePlan plan_image_decode(const std::uint8_t* data, std::size_t len, bool rgba) {
     if (!data || len < 2 || len > INT_MAX) invalid_codec_plan();
     ImageDecodePlan plan;
     if (len >= 8 && std::memcmp(data, "\211PNG\r\n\032\n", 8) == 0) plan = plan_png(data,len,rgba);
     else if (data[0] == 0xff && data[1] == 0xd8) plan = plan_jpeg(data,len,rgba);
+    else if (len >= 6 && (std::memcmp(data, "GIF87a", 6) == 0 || std::memcmp(data, "GIF89a", 6) == 0)) plan = plan_remaining_codec(data,len,rgba,ImageDecodePlan::Codec::Gif);
+    else if (len >= 4 && std::memcmp(data, "8BPS", 4) == 0) plan = plan_remaining_codec(data,len,rgba,ImageDecodePlan::Codec::Psd);
+    else if (len >= 4 && std::memcmp(data, "\x53\x80\xf6\x34", 4) == 0) plan = plan_remaining_codec(data,len,rgba,ImageDecodePlan::Codec::Pic);
+    else if ((len >= 10 && std::memcmp(data, "#?RADIANCE", 10) == 0) ||
+             (len >= 6 && std::memcmp(data, "#?RGBE", 6) == 0)) plan = plan_remaining_codec(data,len,rgba,ImageDecodePlan::Codec::Hdr);
     else if (data[0] == 'B' && data[1] == 'M') plan = plan_simple_codec(data,len,rgba,ImageDecodePlan::Codec::Bmp);
     else if (data[0] == 'P' && (data[1] == '5' || data[1] == '6')) plan = plan_simple_codec(data,len,rgba,ImageDecodePlan::Codec::Pnm);
     else {
@@ -320,6 +402,14 @@ torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
         case ImageDecodePlan::Codec::Bmp: raw = stbi__bmp_load(&context,&width,&height,&channels,desired,&info); break;
         case ImageDecodePlan::Codec::Tga: raw = stbi__tga_load(&context,&width,&height,&channels,desired,&info); break;
         case ImageDecodePlan::Codec::Pnm: raw = stbi__pnm_load(&context,&width,&height,&channels,desired,&info); break;
+        case ImageDecodePlan::Codec::Gif: raw = stbi__gif_load(&context,&width,&height,&channels,desired,&info); break;
+        case ImageDecodePlan::Codec::Psd: raw = stbi__psd_load(&context,&width,&height,&channels,desired,&info,8); break;
+        case ImageDecodePlan::Codec::Pic: raw = stbi__pic_load(&context,&width,&height,&channels,desired,&info); break;
+        case ImageDecodePlan::Codec::Hdr: {
+            auto* floats = stbi__hdr_load(&context,&width,&height,&channels,desired,&info);
+            raw = stbi__hdr_to_ldr(floats, width, height, desired ? desired : channels);
+            break;
+        }
     }
     if (raw && info.bits_per_channel == 16)
         raw = stbi__convert_16_to_8(static_cast<stbi__uint16*>(raw), width, height, plan.prefer_rgba ? 4 : channels);

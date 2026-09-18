@@ -1,8 +1,8 @@
 #pragma once
 
-// Lightweight image decoding wrapper around stb_image. Handles PNG/JPEG/WebP
-// from raw bytes; always returns a contiguous [H, W, C] uint8 tensor on CPU.
-// C is 4 (RGBA) when the source has an alpha channel, otherwise 3 (RGB).
+// Image decoding wrapper around the bundled stb_image formats. Returns a
+// contiguous [H, W, C] uint8 tensor on CPU with native channel count, or RGBA
+// when explicitly requested.
 //
 // The implementation lives in `image_io.cpp` (which includes stb_image with
 // STB_IMAGE_IMPLEMENTATION). Avoid double-inclusion by NOT including stb in
@@ -33,7 +33,7 @@ int  max_input_edge_limit();
 // Exact native allocation plan for the bundled supported decoders. Planning reads
 // encoded metadata and DEFLATE symbols, never allocates a decoded pixel image.
 struct ImageDecodePlan {
-    enum class Codec { Png, Jpeg, Bmp, Tga, Pnm };
+    enum class Codec { Png, Jpeg, Bmp, Tga, Pnm, Gif, Psd, Hdr, Pic };
     Codec codec;
     int width = 0, height = 0, channels = 0;
     bool prefer_rgba = false;

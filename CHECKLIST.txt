@@ -337,3 +337,12 @@ BUILD DEPENDENCY RELEASE BLOCKER:
     parity to full-host resident baseline, with valid private session.
 [ ] Resolve Anima identical-repeat and resident/streamed pixel divergence;
     first-divergence fingerprints and corrected Anima2 test overlays ready.
+
+[x] Complete consistent build10 and identify Anima repeat divergence at Qwen
+    text output using bounded stage fingerprints (8/8 outputs, parity fails).
+[ ] Prove correction of memory-dominated attention alternatives and restore
+    exact Anima repeat/resident-streamed parity with private-session overlap.
+[x] Implement funded native GIF/PSD/HDR/PIC decode plans; source reviewed,
+    nine real LTX input fixtures appended without altering existing18 cases.
+[ ] Build and exercise all27 native input codec fixtures; implementation
+    coverage does not establish output or constrained-domain acceptance.

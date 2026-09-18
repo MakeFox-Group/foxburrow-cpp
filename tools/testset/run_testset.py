@@ -60,7 +60,11 @@ def fixture(w, h, image_format="png"):
     suffix = ("jpg" if image_format.startswith("jpeg") else
               "bmp" if image_format.startswith("bmp") else
               "tga" if image_format.startswith("tga") else
-              "pnm" if image_format in ("ppm", "pgm", "pgm16") else "png")
+              "pnm" if image_format in ("ppm", "pgm", "pgm16") else
+              "gif" if image_format.startswith("gif") else
+              "psd" if image_format.startswith("psd") else
+              "hdr" if image_format.startswith("hdr") else
+              "pic" if image_format.startswith("pic") else "png")
     path = os.path.join(FIXTURE_DIR, f"fb_testset_fixture_{w}x{h}_{image_format}.{suffix}")
     if image_format == "png-adam7":
         def chunk(kind, data):
@@ -97,6 +101,54 @@ def fixture(w, h, image_format="png"):
     elif image_format == "pgm16":
         samples = (pixels[..., 0].astype(np.uint16) * 257).astype(">u2")
         Path(path).write_bytes(f"P5\n{w} {h}\n65535\n".encode("ascii") + samples.tobytes())
+    elif image_format in ("gif", "gif-transparent"):
+        picture = picture.quantize(colors=64)
+        picture.save(path, format="GIF", **({"transparency": 0} if image_format == "gif-transparent" else {}))
+    elif image_format in ("psd", "psd16", "psd-rle"):
+        depth = 16 if image_format == "psd16" else 8
+        header = b"8BPS" + struct.pack(">H6sHIIHH", 1, bytes(6), 3, h, w, depth, 3) + bytes(12)
+        if image_format == "psd-rle":
+            rows = []
+            for channel in range(3):
+                for row in pixels[..., channel]:
+                    encoded = bytearray()
+                    for start in range(0, w, 128):
+                        block = row[start:start + 128].tobytes()
+                        encoded.extend(bytes([len(block) - 1]) + block)
+                    rows.append(bytes(encoded))
+            payload = struct.pack(">H", 1) + b"".join(struct.pack(">H", len(row)) for row in rows) + b"".join(rows)
+        else:
+            samples = (pixels.astype(np.uint16) * 257).astype(">u2") if depth == 16 else pixels
+            payload = bytes(2) + b"".join(samples[..., channel].tobytes() for channel in range(3))
+        Path(path).write_bytes(header + payload)
+    elif image_format in ("hdr-flat", "hdr-rle"):
+        # RGBE with a shared exponent encodes deterministic nonnegative input.
+        # Byte mantissas represent values below 1; native HDR gamma is exercised.
+        rgbe = np.concatenate((pixels, np.full((h, w, 1), 128, dtype=np.uint8)), axis=2)
+        # First flat pixel must not resemble the native RLE marker.
+        rgbe[0, 0, :3] = (128, 64, 32)
+        header = f"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n".encode("ascii")
+        if image_format == "hdr-rle":
+            if not 8 <= w < 32768: raise ValueError("HDR RLE fixture width outside native range")
+            payload = bytearray()
+            for row in rgbe:
+                payload.extend(bytes((2, 2, w >> 8, w & 255)))
+                for channel in range(4):
+                    for start in range(0, w, 128):
+                        block = row[start:start + 128, channel].tobytes()
+                        payload.extend(bytes([len(block)]) + block)
+        else:
+            payload = rgbe.tobytes()
+        Path(path).write_bytes(header + payload)
+    elif image_format in ("pic", "pic-rgba"):
+        header = bytearray(104)
+        header[:4] = b"\x53\x80\xf6\x34"
+        header[88:92] = b"PICT"
+        header[92:96] = struct.pack(">HH", w, h)
+        rgba = image_format == "pic-rgba"
+        samples = np.concatenate((pixels, np.full((h, w, 1), 255, dtype=np.uint8)), axis=2) if rgba else pixels
+        packet = bytes((0, 8, 0, 0xf0 if rgba else 0xe0))
+        Path(path).write_bytes(header + packet + samples.tobytes())
     else:
         raise ValueError("unsupported input fixture format: " + image_format)
     with _fixture_lock:

@@ -125,6 +125,7 @@ std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
     for (auto tile = longest / 2; tile > 0; tile /= 2)
         query_tiles.push_back(tile);
     std::vector<StageResourcePlan> alternatives;
+    std::size_t untiled_workspace = 0;
     for (const auto query_tile : query_tiles) {
         StageResourcePlan operators;
         operators.attention_query_tile = query_tile;
@@ -152,6 +153,16 @@ std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
         }
         operators.activation_bytes = memory.peak_bytes() - operators.output_bytes;
         operators.workspace_reuse_bytes = memory.graph_pool_bytes();
+        if (!query_tile) {
+            untiled_workspace = operators.workspace_bytes();
+        } else if (operators.workspace_bytes() >= untiled_workspace) {
+            // Query slicing replaces fused attention with explicit math. It is
+            // a memory fallback, not an interchangeable faster kernel: the
+            // reduction order differs. Do not let timing noise select it when
+            // its exact trace saves no memory. Weight/ring ownership and load
+            // scratch are identical for the same residency depth below.
+            continue;
+        }
         // At-output factors add both retained storage and forward operators;
         // their CPU preparation is integrated separately from base weights.
         operators.complete = !anima || factors;

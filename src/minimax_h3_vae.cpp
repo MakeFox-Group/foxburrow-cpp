@@ -530,10 +530,11 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in,
     torch::NoGradGuard ng;
     TORCH_CHECK(spatial_tile_pixels >= 0,
                 "minimax-h3 vae spatial tile must be non-negative");
-    TORCH_CHECK(spatial_tile_pixels == 0 ||
-                (spatial_tile_pixels >= cfg_.vae_ratio &&
-                 spatial_tile_pixels % cfg_.vae_ratio == 0),
-                "minimax-h3 vae spatial tile must align to the latent grid");
+    const bool needs_windows = z_in.size(3) * cfg_.vae_ratio > cfg_.tile_size
+                            || z_in.size(4) * cfg_.vae_ratio > cfg_.tile_size;
+    TORCH_CHECK(spatial_tile_pixels == cfg_.tile_size
+                || (!needs_windows && spatial_tile_pixels == 0),
+                "minimax-h3 vae requires its trained spatial window geometry");
     // Undo the sampler's normalisation before the decoder sees the latents.
     auto lm = latents_mean.view({1, -1, 1, 1, 1}).to(z_in.options());
     auto ls = latents_std.view({1, -1, 1, 1, 1}).to(z_in.options());

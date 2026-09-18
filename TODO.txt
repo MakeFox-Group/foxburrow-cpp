@@ -9,8 +9,13 @@ H3 CORRUPTION / SUCROSE PARITY — 2026-09-18
     timestep grid and tokenizer. All six identical; no model replacement needed.
 [x] Production job already overrode TE=NVFP4 and FBCache=true. Therefore changing
     the local default cannot by itself explain or fix the reported corruption.
-[ ] Restart to activate Sucrose-matching H3 defaults.
-[ ] Isolate implementation corruption without altering Sucrose settings/models.
+[x] Restarted to activate Sucrose-matching H3 defaults.
+[x] Identify invalid untiled H3 VAE alternative: reference decoder requires
+    256px spatial windows because its positional coordinates are normalized
+    within each window. Corrupted production job selected full-frame decode.
+[x] Remove invalid full-frame alternative above trained window size and reject
+    incompatible runtime decode plans. Preserve reference window size/overlap.
+[ ] Build and replay exact production request; visually inspect decoded frames.
     Earlier H3 validation video also shows artifacts on visual inspection.
 
 5090 FAMILY EXCLUSION / 5080 HIRES — 2026-09-18

@@ -77,7 +77,7 @@ struct MinimaxH3VaeConfig {
     int64_t clip_length = 17;
     int64_t token_drop  = 3;
     int64_t vae_ratio_t = 4;
-    // Spatial tile geometry for the tiled decode alternative.
+    // Spatial windows are part of the trained decoder, not a memory option.
     //
     // The ViT's positions are LENGTH-NORMALISED: create_token_ids spans [-1, 1]
     // across whatever grid it is handed. Tiled, the decoder always sees a
@@ -87,8 +87,8 @@ struct MinimaxH3VaeConfig {
     // cells, which shows up as a fine hatch at the latent-cell pitch on an
     // otherwise correct image.
     //
-    // This remains the canonical tiled geometry. The scheduler also measures
-    // an untiled alternative and commits one exact mode for execution.
+    // Match the reference decoder's window geometry. Only a frame that fits
+    // within one window can be decoded directly without spatial splitting.
     int64_t vae_ratio        = 16;   // spatial compression
     int64_t tile_size        = 256;  // PIXEL units
     int64_t tile_overlap_min = 64;   // PIXEL units

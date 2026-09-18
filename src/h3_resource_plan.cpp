@@ -334,11 +334,13 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 identify(candidate, stage, *prepared, ModelSubkind::H3VideoVae, dtype);
                 return candidate;
             };
-            std::vector<StageResourcePlan> alternatives;
-            alternatives.push_back(build(0));
-            if (config.tile_size < geometry.width || config.tile_size < geometry.height)
-                alternatives.push_back(build(config.tile_size));
-            return alternatives;
+            // This decoder normalizes positions within each spatial window.
+            // Its trained 256px window is part of the model, not an optional
+            // memory optimization. Full-frame attention changes the output.
+            const bool needs_windows = config.tile_size < geometry.width
+                                    || config.tile_size < geometry.height;
+            return std::vector<StageResourcePlan>{
+                build(needs_windows ? config.tile_size : 0)};
         }
         StageResourcePlan plan;
         plan.representation = stage.op_tag() + ":prepared";

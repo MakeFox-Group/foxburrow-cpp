@@ -8,7 +8,12 @@ LIVE SLOT REPORT FIX — 2026-09-18
 [x] Project family/group remaining limits into both scalar and grouped slots.
 [x] Edit existing local INI per owner: 5090 sdxl:3, anima:1, video:1 shared H3/LTX;
     5080 SDXL/LTX only, deny standalone upscale/bgremove. No INI recreation.
-[ ] Build, restore local service and verify live slots plus production bot view.
+[x] Build passed; service restored PID 2168865 with zero restarts. Idle live
+    snapshot reports main_lane=5, SDXL=4 (5090 three + 5080 one), Anima=1,
+    H3=1, LTX=2 across two physical cards. Grouped slots share H3/LTX one seat
+    on the 5090. Production bot reconnected 11:26:41 and logged the same counts.
+    INI denying standalone upscale also removes 5080 hires advertisement under
+    existing derived-capability rules; 5090 retains SDXL hires (three).
 
 FOXBURROW CURRENT WORK — 2026-09-18
 

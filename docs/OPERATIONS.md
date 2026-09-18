@@ -170,3 +170,11 @@ with zero restarts. Production host 10.0.2.30 reaches Glucose status with HTTP
 200, but production workers row 43 (Glucose) has enabled=0 and online=0. This
 explains absent production traffic. Read-only observation only; enabling the
 remote worker requires specific owner authorization under the remote boundary.
+
+September 18 11:26 CDT: slot-report correction deployed, PID 2168865. Production
+bot reconnected and recorded main_lane=5/5, SDXL=4/4, Anima=1/1, H3=1/1,
+LTX=2/2. Existing local INI edited under explicit owner direction: 5090 SDXL
+cap three, Anima one, shared video one; 5080 standalone upscale/bgremove denied
+so it serves SDXL/LTX. Under current capability derivation, denying ESRGAN also
+removes 5080 SDXL-hires advertisement; the 5090 still advertises three hires
+slots. INI SHA256 now 71ce9cc0d5853f61a3fee0694efecffa7a1cdd5dcebaae494128c343f3cc8398.

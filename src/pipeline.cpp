@@ -7,6 +7,7 @@
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/weights.hpp"
+#include <c10/util/ScopeExit.h>
 
 #include <limits>
 
@@ -1203,6 +1204,12 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // releasing after the apply would let another lane rewrite them mid-sample.
         unet_access = mgr.access_unet(unet_at_output_sig);
     }
+    const auto stream_session_release = c10::make_scope_exit(
+        [streamed_unet = unet->stream_host ? unet : SDXLUNet{nullptr}] {
+        if (streamed_unet) streamed_unet->stream_session.reset();
+    });
+    if (!metadata_unet && unet->stream_host)
+        unet->begin_stream_session(device, dtype);
 
     const bool v_pred = (req.prediction == PredictionType::VPrediction);
 

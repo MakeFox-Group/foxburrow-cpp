@@ -17,7 +17,7 @@ The resident run must actually select resident execution, which the verifier
 checks per job rather than assuming it from the available capacity.
 
     python3 tools/testset/run_testset.py --config tools/testset/release_anima_streaming.ini
-    python3 tools/testset/verify_anima_streaming.py RESIDENT_EVIDENCE STREAMED_EVIDENCE
+    python3 tools/testset/verify_streaming.py --family anima RESIDENT_EVIDENCE STREAMED_EVIDENCE
 
 The verifier requires both workload summaries to pass all ordinary daemon
 assertions, identical submitted requests, successful results, per-job

@@ -1,5 +1,6 @@
 #include "foxburrow/h3_resource_plan.hpp"
 #include "foxburrow/stage_decomposers.hpp"
+#include "foxburrow/runtime_tuning.hpp"
 
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/gpus.hpp"
@@ -747,6 +748,9 @@ public:
         const auto context = SdxlBaseContextRegistry::instance().get(job->attempt_id());
         if (!prepared || !context || !context->encoded.valid()) return {};
         const auto key = card.uuid() + ":" + request.prepared_sdxl->commitment()
+            + ":stream=" + std::to_string(runtime_tuning().stream_always("sdxl_unet"))
+            + ":prefetch=" + std::to_string(dispatcher_for_generate()->defaults().prefetch_depth)
+            + ":prefetch-override=" + std::to_string(runtime_tuning().prefetch_depth_override)
             + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
             + ":" + std::to_string(at::globalContext().deterministicCuDNN())
             + ":" + std::to_string(at::globalContext().allowTF32CuDNN());

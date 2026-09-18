@@ -1,6 +1,9 @@
 #include "foxburrow/attention_plan.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/unet.hpp"
+#include "foxburrow/block_prefetcher.hpp"
+#include "foxburrow/shape_module_construction.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 #include <atomic>
 
 #include "foxburrow/fp8_quant.hpp"   // nan_flag_first — upstream NaN bisect
@@ -701,6 +704,53 @@ SDXLUNetImpl::SDXLUNetImpl() {
     ));
 }
 
+std::vector<SDXLUNetImpl::StreamBlock> SDXLUNetImpl::stream_blocks() {
+    std::vector<StreamBlock> blocks{{"time_embed.", time_embed.ptr()},
+                                  {"label_emb.", label_emb.ptr()}};
+    const auto add = [&](const char* prefix, torch::nn::ModuleList& list) {
+        for (std::size_t i = 0; i < list->size(); ++i)
+            blocks.emplace_back(std::string(prefix) + std::to_string(i) + ".", list[i]);
+    };
+    add("input_blocks.", input_blocks);
+    add("middle_block.", middle_block);
+    add("output_blocks.", output_blocks);
+    blocks.emplace_back("out.", out.ptr());
+    return blocks;
+}
+
+void SDXLUNetImpl::begin_stream_session(torch::Device device, c10::ScalarType dtype) {
+    if (!stream_host || stream_session)
+        throw std::logic_error("UNet streaming session requires an idle prepared representation");
+    std::vector<StreamedBlockSequence::Block> blocks;
+    for (auto& [prefix, module] : stream_blocks()) {
+        std::vector<std::pair<torch::Tensor, torch::Tensor>> tensors;
+        const auto collect = [&](auto entries) {
+            for (const auto& entry : entries) {
+                const auto& target = entry.value();
+                if (!target.defined() || !target.numel()) continue;
+                const auto* source = stream_host->get(prefix + entry.key());
+                if (!source || source->sizes() != target.sizes() || source->scalar_type() != target.scalar_type())
+                    throw std::logic_error("UNet streaming source differs: " + prefix + entry.key());
+                tensors.emplace_back(target, *source);
+            }
+        };
+        collect(module->named_parameters(true));
+        collect(module->named_buffers(true));
+        blocks.push_back({prefix, module, "sdxl-unet-block",
+            [tensors, device] {
+                for (const auto& [target, source] : tensors)
+                    bind_inference_tensor(target, transfer_prepared_tensor(source, device));
+            },
+            [tensors] {
+                for (const auto& [target, source] : tensors)
+                    bind_inference_tensor(target, at::empty_strided(source.sizes(), source.strides(),
+                        source.options().device(at::kMeta)));
+            }});
+    }
+    stream_session = std::make_shared<StreamedBlockSequence>(stream_host, device, dtype,
+        stream_tenant, std::move(blocks));
+}
+
 torch::Tensor SDXLUNetImpl::forward(
     const torch::Tensor& x,
     const torch::Tensor& timesteps,
@@ -717,11 +767,23 @@ torch::Tensor SDXLUNetImpl::forward(
     const torch::Tensor& y,
     UNetCache* cache)
 {
+    const auto run = [&](std::size_t begin, std::size_t end, const auto& fn) {
+        if (!planned_block_uploads.empty())
+            for (auto i = begin; i < end; ++i)
+                planned_upload_bytes = checked_resource_add(planned_upload_bytes, planned_block_uploads.at(i));
+        if (stream_host && !stream_session)
+            throw std::logic_error("streamed UNet forward has no execution session");
+        if (stream_session) stream_session->run(begin, end, fn);
+        else for (auto i = begin; i < end; ++i) fn(i);
+    };
     // ---- Embedding (always runs) ----
     auto t_emb = sinusoidal_timestep_embedding(timesteps, kModelChannels);   // [B, 320]
     t_emb = t_emb.to(x.dtype());
-    auto emb = time_embed->forward(t_emb);                         // [B, 1280]
-    auto y_emb = label_emb->forward(y.to(x.dtype()));              // [B, 1280]
+    torch::Tensor emb, y_emb;
+    run(0, 2, [&](std::size_t i) {
+        if (i == 0) emb = time_embed->forward(t_emb);
+        else y_emb = label_emb->forward(y.to(x.dtype()));
+    });
     emb = emb + y_emb;
 
     // ---- DeepCache plan ----
@@ -774,46 +836,49 @@ torch::Tensor SDXLUNetImpl::forward(
 
     if (full_step) {
         // ---- Normal full forward (also stashes cache on the way out) ----
-        for (std::size_t i = 0; i < N; ++i) {
-            run_input_block(i);
+        run(2, 2 + N, [&](std::size_t i) {
+            run_input_block(i - 2);
             skips.push_back(h);
-        }
+        });
 
-        h = middle_block[0]->as<ResBlockImpl>()->forward(h, emb);
-        h = middle_block[1]->as<SpatialTransformerImpl>()->forward(h, context);
-        h = middle_block[2]->as<ResBlockImpl>()->forward(h, emb);
+        run(2 + N, 5 + N, [&](std::size_t i) {
+            const auto mid = i - 2 - N;
+            if (mid == 1) h = middle_block[mid]->as<SpatialTransformerImpl>()->forward(h, context);
+            else h = middle_block[mid]->as<ResBlockImpl>()->forward(h, emb);
+        });
 
-        for (std::size_t i = 0; i < N; ++i) {
+        run(5 + N, 5 + 2 * N, [&](std::size_t index) {
+            const auto i = index - 5 - N;
             run_output_block(i);
             if (cache_on && static_cast<int>(i) == save_after_output) {
                 // Detach + clone so the cache outlives the autograd graph
                 // (we run under NoGradGuard upstream anyway, but be explicit).
                 cache->cached_feature = h.detach().clone();
             }
-        }
+        });
     } else {
         // ---- Cached step ----
         // Run only the outer K input_blocks (their outputs feed the outer
         // K output_blocks that survive). Skip deeper input_blocks + the
         // entire middle_block. Replace h with the cached deep feature, then
         // run the outer K output_blocks.
-        for (int i = 0; i < K; ++i) {
-            run_input_block(static_cast<std::size_t>(i));
+        run(2, 2 + K, [&](std::size_t i) {
+            run_input_block(i - 2);
             skips.push_back(h);
-        }
+        });
 
         h = cache->cached_feature;
 
-        for (int i = static_cast<int>(N) - K; i < static_cast<int>(N); ++i) {
-            run_output_block(static_cast<std::size_t>(i));
-        }
+        run(5 + 2 * N - K, 5 + 2 * N, [&](std::size_t i) { run_output_block(i - 5 - N); });
     }
 
     if (cache != nullptr) {
         cache->step_idx += 1;
     }
 
-    return out->forward(h);
+    torch::Tensor result;
+    run(5 + 2 * N, 6 + 2 * N, [&](std::size_t) { result = out->forward(h); });
+    return result;
 }
 
 SDXLUNet build_unet_from_safetensors(SafetensorsFile& weights, torch::Device device, c10::ScalarType dtype) {

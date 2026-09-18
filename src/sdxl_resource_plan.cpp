@@ -16,6 +16,9 @@
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/sdxl_vae_execution.hpp"
+#include "foxburrow/dispatcher.hpp"
+#include "foxburrow/job.hpp"
+#include "foxburrow/runtime_tuning.hpp"
 
 #include <ATen/Context.h>
 
@@ -378,6 +381,25 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         plan.attention_query_tile = query_tile;
         plan.retained_components = {prepared.unet_key};
         plan.resident_weights_bytes = sdxl_unet_layout(model).bytes;
+        std::size_t maximum_block = 0;
+        bool unsupported_stream_representation = false;
+        for (const auto& [prefix, block] : model->stream_blocks()) {
+            std::vector<SlotTensor> descriptors;
+            std::size_t upload = 0;
+            const auto add = [&](auto entries) {
+                for (const auto& entry : entries) {
+                    const auto& tensor = entry.value();
+                    if (!tensor.defined() || !tensor.numel()) continue;
+                    descriptors.push_back({entry.key(), tensor.scalar_type(), tensor.sizes().vec()});
+                    upload = checked_resource_add(upload, tensor.nbytes());
+                    if (tensor.scalar_type() == c10::kFloat8_e4m3fn && !fp8::has_fp8_tensorcores(card.device()))
+                        unsupported_stream_representation = true;
+                }
+            };
+            add(block->named_parameters(true)); add(block->named_buffers(true));
+            maximum_block = std::max(maximum_block, tensor_layout(descriptors).bytes);
+            model->planned_block_uploads.push_back(upload);
+        }
         for (const auto& entry : prepared.unet_representation->keys())
             plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes,
                 prepared.unet_representation->get(entry)->nbytes());
@@ -406,11 +428,38 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
         plan.workspace_reuse_bytes = trace.graph_pool_bytes();
         plan.complete = true;
-        alternatives.push_back(std::move(plan));
+        const bool force_streamed = runtime_tuning().stream_always("sdxl_unet");
+        if (force_streamed && unsupported_stream_representation)
+            throw std::runtime_error("SDXL FP8 streaming requires native FP8 support on the selected device");
+        if (!force_streamed) alternatives.push_back(plan);
+        if (!unsupported_stream_representation && maximum_block) {
+            const auto* dispatcher = dispatcher_for_generate();
+            const int maximum_depth = runtime_tuning().prefetch_depth_override > 0
+                ? runtime_tuning().prefetch_depth_override
+                : (dispatcher ? std::max(1, dispatcher->defaults().prefetch_depth) : 1);
+            const auto layout = tensor_layout({{"sdxl-unet-block", c10::kByte,
+                {static_cast<std::int64_t>(maximum_block)}}});
+            for (int depth = runtime_tuning().prefetch_depth_override > 0 ? maximum_depth : 1;
+                 depth <= maximum_depth; ++depth) {
+                auto streamed = plan;
+                streamed.streamed = true;
+                streamed.prefetch_depth = depth;
+                streamed.representation += ":stream=" + std::to_string(depth);
+                streamed.retained_components = {sdxl_unet_streamed_key(prepared.unet_key)};
+                streamed.resident_weights_bytes = 0;
+                streamed.initial_h2d_bytes = 0;
+                streamed.h2d_bytes_per_forward = model->planned_upload_bytes;
+                streamed.forward_count = 1;
+                streamed.streaming_layouts = {{"sdxl-unet-block", layout.hash, maximum_block}};
+                streamed.streaming_ring_bytes = checked_resource_mul(maximum_block,
+                    static_cast<std::size_t>(depth + 1));
+                alternatives.push_back(std::move(streamed));
+            }
+        }
         if (!query_tile) {
             MetaAllocationTracePause descriptors;
             bool dominated = true;
-            for (const auto& native : alternatives.back().attention_plans) {
+            for (const auto& native : plan.attention_plans) {
                 const auto tiled = prepare_attention(card.cuda_index(), native->geometry(), 128);
                 if (tiled->workspace_bytes() < native->workspace_bytes()) {
                     dominated = false;

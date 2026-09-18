@@ -192,11 +192,16 @@ ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,
     return k;
 }
 
+ContentKey sdxl_unet_streamed_key(ContentKey resident) {
+    resident.hash = payload_hash_of(resident.hash.digest.hex() + ":streamed-unet");
+    return resident;
+}
+
 UnetModel::UnetModel(ContentKey key, std::string label, c10::ScalarType dtype,
                      double evict_priority, std::shared_ptr<const Weights> representation,
-                     SdxlTuning tuning)
+                     SdxlTuning tuning, bool streamed)
     : Model<SDXLUNet>(std::move(key)), label_(std::move(label)), dtype_(dtype),
-      evict_priority_(evict_priority), tuning_(tuning) {
+      evict_priority_(evict_priority), tuning_(tuning), streamed_(streamed) {
     this->set_master(std::move(representation));
 }
 
@@ -402,10 +407,14 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     auto model = std::make_shared<SDXLUNet>(make_sdxl_unet_shape(*this->master(), dtype_, tuning_));
     const auto before = allocated_bytes_on(dev);
     const auto& st_ = tuning_;
-    const std::string arena_tenant = component_tenant(label_, "unet");
+    const std::string arena_tenant = component_tenant(label_, "unet")
+        + (streamed_ ? ":streamed:" + this->key().hash.digest.hex() : "");
     const bool promoted = master_holds_fp8(this->master());
     const bool expand_after_load = promoted && !fp8::has_fp8_tensorcores(dev);
-    {
+    if (streamed_) {
+        (*model)->stream_host = this->master();
+        (*model)->stream_tenant = arena_tenant;
+    } else {
         const auto layout = sdxl_unet_layout(*model);
         fb::WeightTenantScope tenant(arena_tenant);
         fb::LifetimeScope lifetime(fb::Lifetime::Weights);
@@ -421,7 +430,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         allocate((*model)->named_buffers(true));
         this->master()->load_into(**model, dev, dtype_);
     }
-    if (promoted) {
+    if (promoted && !streamed_) {
         for_each_promotable_linear(**model, st_.fp8_protect_ffn_down,
             [&](foxburrow::nn::LinearImpl& layer) {
                 layer.set_fp8_act_headroom(st_.fp8_act_headroom);
@@ -434,7 +443,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     const auto after = allocated_bytes_on(dev);
     const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
     const std::size_t module_bytes = resident_module_bytes(**model, dev);
-    const std::size_t measured     = std::max(delta_bytes, module_bytes);
+    const std::size_t measured     = streamed_ ? module_bytes : std::max(delta_bytes, module_bytes);
 
     if (dev.is_cuda() && measured > 0) {
         const double load_ms = std::chrono::duration<double, std::milli>(
@@ -451,7 +460,8 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     spdlog::info("[{}] loaded UNet ({}) in {} ms ({:.1f} MiB)",
                  dev.str(), label_, ms, measured / (1024.0 * 1024.0));
 
-    DeviceCopy copy(model, measured);
+    DeviceCopy copy(model, measured, streamed_ ? DeviceCopy::Form::Streamed : DeviceCopy::Form::Full,
+                    streamed_ ? sdxl_unet_layout(*model).bytes : measured);
     // Writer fence recorded here, BEFORE register_model (round-6 + re-audit):
     // see the block comment in ComponentModel::materialise. A throw after
     // registration would strand a live, undroppable residency row.
@@ -487,11 +497,12 @@ DeviceCopy UnetModel::materialise(Gpu& g)
 // See ClipStore::get_or_produce -- same move into ModelPool, same reasoning.
 std::shared_ptr<UnetModel> UnetStore::get_or_produce(
     const ContentKey& key, const std::string& label, c10::ScalarType dtype,
-    double evict_priority, const std::shared_ptr<const Weights>& representation, SdxlTuning tuning)
+    double evict_priority, const std::shared_ptr<const Weights>& representation, SdxlTuning tuning,
+    bool streamed)
 {
     auto& pool = ModelCache::system().pool_for(key.type());
     auto base = pool.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
-        return std::make_shared<UnetModel>(key, label, dtype, evict_priority, representation, tuning);
+        return std::make_shared<UnetModel>(key, label, dtype, evict_priority, representation, tuning, streamed);
     });
     auto m = std::dynamic_pointer_cast<UnetModel>(base);
     if (!m) {

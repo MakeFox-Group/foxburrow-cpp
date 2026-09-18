@@ -9,6 +9,8 @@
 #include <vector>
 
 namespace foxburrow {
+class Weights;
+class StreamedBlockSequence;
 
 // SDXL UNet (SGM "model.diffusion_model.*"). Single-resolution forward pass:
 //   x:       [B, 4, h, w]   (noisy latents)
@@ -54,6 +56,17 @@ struct UNetCache {
 
 struct SDXLUNetImpl : torch::nn::Module {
     SDXLUNetImpl();
+
+    using StreamBlock = std::pair<std::string, std::shared_ptr<torch::nn::Module>>;
+    std::vector<StreamBlock> stream_blocks();
+    std::shared_ptr<const Weights> stream_host;
+    std::string stream_tenant;
+    std::shared_ptr<StreamedBlockSequence> stream_session;
+    void begin_stream_session(torch::Device device, c10::ScalarType dtype);
+    // Populated only by metadata planning; counts the exact executed ranges,
+    // including sampler repetitions and skipped DeepCache blocks.
+    std::vector<std::size_t> planned_block_uploads;
+    std::size_t planned_upload_bytes = 0;
 
     // Plain forward — runs the full network, no caching.
     torch::Tensor forward(const torch::Tensor& x,

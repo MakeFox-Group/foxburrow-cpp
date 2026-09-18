@@ -115,7 +115,8 @@ ClipStore<CLIPGEncoder>& clip_g_store();
 class UnetModel final : public Model<SDXLUNet> {
 public:
     UnetModel(ContentKey key, std::string label, c10::ScalarType dtype, double evict_priority,
-              std::shared_ptr<const Weights> representation, SdxlTuning tuning);
+              std::shared_ptr<const Weights> representation, SdxlTuning tuning, bool streamed = false);
+    [[nodiscard]] bool streamed() const noexcept override { return streamed_; }
 
     // host_bytes() is Model<>'s amortised default — see ClipModel.
     const std::string& label() const noexcept { return label_; }
@@ -134,18 +135,21 @@ private:
     c10::ScalarType                       dtype_;
     double                                evict_priority_;
     SdxlTuning tuning_;
+    bool streamed_ = false;
 };
 
 SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dtype,
                              const SdxlTuning& tuning);
 ModuleLayout sdxl_unet_layout(SDXLUNet& model);
+ContentKey sdxl_unet_streamed_key(ContentKey resident);
 
 class UnetStore {
 public:
     // `bake_sig` empty => the clean UNet.
     std::shared_ptr<UnetModel> get_or_produce(
         const ContentKey& key, const std::string& label, c10::ScalarType dtype,
-        double evict_priority, const std::shared_ptr<const Weights>& representation, SdxlTuning tuning);
+        double evict_priority, const std::shared_ptr<const Weights>& representation, SdxlTuning tuning,
+        bool streamed = false);
 
 
     // No map and no mutex -- see ClipStore.

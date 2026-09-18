@@ -1326,7 +1326,7 @@ std::shared_ptr<const std::string> Gpu::stage_execution_owner(const std::string&
 
 void Gpu::release_stage_claim(const std::string& stage) {
     decltype(stage_claims_)::node_type retired;
-    std::optional<JobReservation> released_reservation;
+    std::vector<JobReservation> released_reservations;
     {
         std::lock_guard lk(stage_claim_mu_);
         retired = stage_claims_.extract(stage);
@@ -1344,18 +1344,18 @@ void Gpu::release_stage_claim(const std::string& stage) {
                 auto reservation = job_reservations_.find(key);
                 if (!another_claim && reservation != job_reservations_.end()
                     && (reservation->second.terminal || reservation->second.moved)) {
-                    released_reservation = reservation->second;
+                    released_reservations.push_back(reservation->second);
                     job_reservations_.erase(reservation);
                 }
             }
         }
     }
     if (!retired.empty() && arena()) arena()->release_execution(stage);
-    if (released_reservation)
+    for (const auto& released_reservation : released_reservations)
         spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason={}",
-                     released_reservation->job, released_reservation->attempt,
-                     released_reservation->family, cuda_index_,
-                     released_reservation->terminal ? "terminal" : "moved");
+                     released_reservation.job, released_reservation.attempt,
+                     released_reservation.family, cuda_index_,
+                     released_reservation.terminal ? "terminal" : "moved");
     // Releasing resident ownership may synchronize captured streams. Never
     // hold the card's admission lock while a driver operation can block.
 }

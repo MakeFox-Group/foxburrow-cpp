@@ -29,6 +29,11 @@ struct CpuPreparationThreadScope {
         previous_omp = api.omp_get();
         previous_mkl = api.mkl_local(1);
         api.omp_set(1);
+        if (at::get_num_threads() != 1) {
+            api.omp_set(previous_omp);
+            api.mkl_local(previous_mkl);
+            throw std::runtime_error("CPU preparation thread limit did not reach the active ATen runtime");
+        }
     }
     ~CpuPreparationThreadScope() {
         api.omp_set(previous_omp);

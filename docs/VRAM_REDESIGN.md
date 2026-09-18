@@ -2209,3 +2209,19 @@ bytes with zero pending. All restarts followed empty active_jobs and clean
 SIGTERM exit; original INI unchanged. This closes only plain untransformed
 SDXL source proof, not FP8/LoRA paging, other families, GPU-streamed paging,
 source replacement or cancellation while block reads are in flight.
+
+Build9 resident parity baselines passed with zero scoped tripwires:
+SDXL VAE7136fcee97554c899dded8927c54c661 (8/8),
+Anima VAE2c84434465794ca595022aca3dfe0de8 (10/10),
+Anima DiTabfe8307e7fa4000b05750c85b1c7754 (8/8).
+The VAE verifier confirmed actual resident execution and fixed requested
+tile geometry in both VAE baselines. CLIP baseline70e7ea... also confirms
+resident SDXL denoising for all14 cases, so its streamed counterpart can
+prove both text and UNet without another duplicate workload.
+LTX image-codec baselineb9e7753793d04cadb355602544f9740d passed9/9
+actual image-conditioned videos using PNG/RGB, grayscale,RGBA,palette,16bit,
+Adam7 and JPEG baseline/progressive/CMYK. This is BEFORE funded decoder
+changes; it establishes input compatibility and output artifacts for the
+next build. Each result records input byte count and SHA256.
+Idle daemon shut down cleanly at23:58:48.513; same build9 now starting with
+existing forced-streaming overlay for paired output/session proofs.

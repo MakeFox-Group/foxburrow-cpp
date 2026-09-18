@@ -490,7 +490,8 @@ static std::vector<StageResourcePlan> build_sdxl_denoise_resource_plans(
     torch::NoGradGuard no_grad;
     std::vector<StageResourcePlan> alternatives;
     for (const std::int64_t query_tile : {std::int64_t{0}, std::int64_t{128}}) {
-        auto model = prepared.unet_blocks ? make_sdxl_unet_shape(*prepared.unet_blocks)
+        auto model = prepared.unet_blocks ? make_sdxl_unet_shape(*prepared.unet_blocks,
+                prepared.inference_dtype, prepared.unet_tuning)
             : make_sdxl_unet_shape(*prepared.unet_representation,
                 prepared.inference_dtype, prepared.unet_tuning);
         StageResourcePlan plan;

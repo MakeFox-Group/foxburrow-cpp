@@ -14,6 +14,7 @@
 // whole -- plan defect D2.
 
 #include <memory>
+#include <array>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -175,6 +176,9 @@ ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,
 struct SdxlFp8HostPlan {
     std::size_t destination_bytes = 0, scratch_bytes = 0;
 };
+bool sdxl_fp8_selected(const std::string& name, const torch::Tensor&, const SdxlTuning&);
+std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor&, const SdxlTuning&);
+SdxlFp8HostPlan plan_sdxl_fp8_tensor(const torch::Tensor&, const SdxlTuning&);
 SdxlFp8HostPlan plan_sdxl_fp8_host(const Weights& clean, const SdxlTuning& tuning);
 std::shared_ptr<ModelBase> find_sdxl_fp8_host(const ContentKey& base, const SdxlTuning& tuning);
 

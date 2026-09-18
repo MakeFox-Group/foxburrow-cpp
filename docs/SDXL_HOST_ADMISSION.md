@@ -6,8 +6,8 @@ expression, including CPU scalar wrappers; the maximum becomes reusable scratch
 inside the compound promise. Outputs are copied into final immutable storage
 before a new expression can reuse that backing. Live tensor owners or an active
 scope prevent reuse. This removes the previous numerical-only scratch claim.
-This source change still requires consolidated build and workload validation.
-It does not yet enable bounded FP8 or LoRA transformation providers.
+The fixed expression scope compiled in build10; real FP8 workload validation
+remains pending. The subsequent paged FP8 source batch below is not yet built.
 
 Status: implemented and independently source-reviewed; awaiting the consolidated
 build and real daemon acceptance workloads. This document does not claim a
@@ -47,6 +47,29 @@ Previously only the UNet alone triggered that choice. Provider slots can reduce
 from two to one and then to the minimum conversion window under pressure.
 Precision, payload semantics, and device representations remain unchanged.
 
+The same provider now declares optional single-source transformations. Each
+rolling slot reserves its complete output layout, largest converted input,
+largest fixed expression scratch, and source-conversion window before reading.
+Input and scratch are reused only after a tensor transformation ends; output
+aliases keep the whole slot owned through the existing H2D fence. Cancellation
+checks precede source reads, transformations, and publication. Failed-copy
+quarantine retains every funded backing allocation.
+
+No-LoRA SDXL FP8 can use this provider when the complete full working set exceeds
+the host domain. It calls the identical FP8 quantization helper as full-master
+preparation. Matrix, scalar scale, and optional per-row residual scale shapes,
+dtypes and names are declared from immutable source metadata. Source content,
+inference dtype and weight quantization settings identify the representation;
+activation calibration settings remain part of the device identity. GPU plans
+and execution construct the same promoted shell. Older cards keep their existing
+resident FP8-to-dense expansion behavior and streaming eligibility checks.
+
+No-LoRA compound metadata plans have bounded single-flight cross-job reuse keyed
+by source path, verified version/content, VAE choice/dtype and FP8 weight settings.
+Only header metadata and size declarations are cached. Every attempt still
+obtains fresh physical reuse quotes. LoRA plans remain per-preparation because
+their cross-job identity must also cover bake-worker geometry.
+
 LoRA jobs now have one root bake-preparation stage. The separate preliminary
 clean-load stage was removed from their DAG. Disk reads still acquire the shared
 loader gate, while CPU bake concurrency remains controlled by the bake queue.
@@ -55,6 +78,10 @@ after final prepared ownership and identity are published.
 
 Outstanding proof: cold/warm LoRA recipes with external and embedded VAE,
 FP8 on/off, cancellation and deferred admission, and bounded plain workloads
-where the full UNet alone fits but the combined prerequisites do not. Paged
-LoRA/FP8 transformations remain outside this batch; configurations whose minimum
-full transformed masters cannot fit still need that separate representation work.
+where the full UNet alone fits but the combined prerequisites do not. The new
+paged FP8 path additionally needs exact parity for both scale modes, resident
+and streamed GPU execution, one-slot pressure, and cancellation proof. Paged
+LoRA transformations remain unimplemented. A domain smaller than one complete
+source tensor plus its expression scratch/output slot still needs a future
+sub-tensor transformation representation; this batch does not claim universal
+admission below that bound.

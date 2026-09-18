@@ -100,8 +100,15 @@ void note_staging_cuda_error(int device_index, const char* what, cudaError_t e) 
 }  // namespace
 
 // Copies must not depend on the inference library's optional OpenMP build or
-// process-wide intraop pool. Keep a bounded set of NUMA-local workers per card;
-// concurrent uploaders share it without multiplying their CPU parallelism.
+// process-wide intraop pool. Keep a bounded set of workers per card; concurrent
+// uploaders share it without multiplying their CPU parallelism. The pinned
+// destination buffers stay on the GPU's NUMA node, but the workers themselves
+// must remain schedulable across the host: immutable masters are deliberately
+// placed wherever RAM has room. Pinning these readers to the GPU node made
+// automatic NUMA balancing migrate an entire 25 GiB H3 master toward each
+// upload. A repeated restore then incurred millions of hint faults and halved
+// effective H2D bandwidth. Let the scheduler move the small worker set to the
+// source pages instead of moving the long-lived source pages to the workers.
 class PinnedStagingRing::CopyPool {
 public:
     struct Slice { void* destination; const void* source; std::size_t bytes; };
@@ -116,18 +123,10 @@ public:
         std::uint64_t queue_ns = 0;
     };
 
-    CopyPool(std::size_t count, int node) {
+    explicit CopyPool(std::size_t count) {
         try {
             for (std::size_t i = 0; i < count; ++i)
-                workers_.emplace_back([this, node] {
-                    // Affinity is best-effort, like bind_thread_to_node's
-                    // ordinary false result. Filesystem/logging exceptions
-                    // must not escape a worker's thread entry and terminate.
-                    try { if (node >= 0) numa::bind_thread_to_node(node); }
-                    catch (...) {
-                        try { spdlog::warn("PinnedStagingRing: copy worker NUMA binding failed for node {}", node); }
-                        catch (...) {}
-                    }
+                workers_.emplace_back([this] {
                     for (;;) {
                         std::shared_ptr<Batch> batch;
                         Slice slice;
@@ -279,7 +278,7 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
         }
         if (allocation_error != cudaSuccess)
             throw_staging_cuda_error(static_cast<int>(dev), "boot staging allocation", allocation_error);
-        dr->copy_pool = std::make_unique<CopyPool>(copy_threads_, node);
+        dr->copy_pool = std::make_unique<CopyPool>(copy_threads_);
         spdlog::info("PinnedStagingRing[dev {}]: {} × {:.0f} MiB pinned staging buffers "
                      "ready on NUMA node {} ({:.2f} GiB)",
                      dev, count_per_device_, buf_bytes_ / (1024.0 * 1024.0), node,

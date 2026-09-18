@@ -2,6 +2,7 @@
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/module_load.hpp"
+#include "foxburrow/sdxl_components.hpp"
 
 #include <unordered_map>
 
@@ -11,7 +12,7 @@ thread_local std::shared_ptr<HostBlockSource> current_source;
 }
 
 std::shared_ptr<const HostBlockManifest> describe_sdxl_unet_host_blocks(
-    const FileContentIdentity& source, c10::ScalarType dtype) {
+    const FileContentIdentity& source, c10::ScalarType dtype, const SdxlTuning& tuning) {
     source.require_current();
     auto header = SafetensorsFile::open_header_selected(source.path,
         {"model.diffusion_model."}, source.version);
@@ -30,35 +31,55 @@ std::shared_ptr<const HostBlockManifest> describe_sdxl_unet_host_blocks(
                 if (!input || input->shape != target.sizes().vec())
                     throw std::logic_error("SDXL block metadata shape mismatch: " + key);
                 const auto stored = safetensors_dtype_to_torch(input->dtype);
-                block.tensors.push_back({key, name, c10::isFloatingType(stored) ? dtype : stored});
+                const auto target_dtype = c10::isFloatingType(stored) ? dtype : stored;
+                if (tuning.fp8_enabled && sdxl_fp8_selected(name, target, tuning)) {
+                    const auto metadata = at::empty(input->shape, target.options().device(at::kMeta).dtype(target_dtype));
+                    const auto plan = plan_sdxl_fp8_tensor(metadata, tuning);
+                    auto transform = std::make_shared<HostBlockTransform>();
+                    transform->identity = "sdxl-fp8:pc=" + std::to_string(tuning.fp8_per_channel)
+                        + ":protect=" + std::to_string(tuning.fp8_protect_ffn_down);
+                    transform->source_key = key;
+                    transform->input_dtype = target_dtype;
+                    transform->scratch_bytes = plan.scratch_bytes;
+                    const auto stem = name.substr(0, name.size() - std::string("weight").size());
+                    transform->outputs.push_back({stem + "weight_fp8", c10::kFloat8_e4m3fn, input->shape});
+                    transform->outputs.push_back({stem + "weight_scale", c10::kFloat, {1}});
+                    if (tuning.fp8_per_channel && input->shape.at(0) > 1)
+                        transform->outputs.push_back({stem + "weight_scale_res", c10::kBFloat16, {input->shape.at(0)}});
+                    transform->apply = [tuning](const torch::Tensor& value, const std::vector<torch::Tensor>& outputs) {
+                        const auto transformed = quantize_sdxl_host_tensor(value, tuning);
+                        std::size_t index = 0;
+                        for (const auto& tensor : transformed) {
+                            if (!tensor.defined()) continue;
+                            const auto& destination = outputs.at(index++);
+                            if (destination.sizes() != tensor.sizes() || destination.scalar_type() != tensor.scalar_type())
+                                throw std::logic_error("FP8 host transform differs from its immutable declaration");
+                            destination.copy_(tensor);
+                        }
+                        if (index != outputs.size()) throw std::logic_error("FP8 host transform output count mismatch");
+                    };
+                    block.transforms.push_back(std::move(transform));
+                } else block.tensors.push_back({key, name, target_dtype});
             }
         };
         add(module->named_parameters(true)); add(module->named_buffers(true));
         blocks.push_back(std::move(block));
     }
     return std::make_shared<HostBlockManifest>(source.sha256 + ":sdxl-unet:"
-        + std::to_string(static_cast<int>(dtype)), source.path, std::move(header), blocks);
+        + std::to_string(static_cast<int>(dtype)) + ":fp8=" + std::to_string(tuning.fp8_enabled)
+        + ":pc=" + std::to_string(tuning.fp8_per_channel) + ":protect="
+        + std::to_string(tuning.fp8_protect_ffn_down), source.path, std::move(header), blocks);
 }
 
-SDXLUNet make_sdxl_unet_shape(const HostBlockManifest& manifest) {
-    ShapeModuleConstructionScope construction;
-    SDXLUNet model;
-    std::unordered_map<std::string, const HostBlockManifest::Tensor*> tensors;
-    for (const auto& block : manifest.blocks()) for (const auto& tensor : block.tensors)
-        tensors.emplace(tensor.identity.weight_key, &tensor);
-    const auto bind = [&](auto entries) {
-        for (const auto& entry : entries) {
-            const auto& target = entry.value();
-            if (!target.defined() || !target.numel()) continue;
-            const auto found = tensors.find(entry.key());
-            if (found == tensors.end() || found->second->shape != target.sizes().vec())
-                throw std::logic_error("SDXL host descriptor differs from UNet shape: " + entry.key());
-            bind_inference_tensor(target, at::empty(target.sizes(),
-                target.options().device(at::kMeta).dtype(found->second->identity.dtype)));
-        }
-    };
-    bind(model->named_parameters(true)); bind(model->named_buffers(true));
-    return model;
+SDXLUNet make_sdxl_unet_shape(const HostBlockManifest& manifest, c10::ScalarType dtype,
+                            const SdxlTuning& tuning) {
+    Weights representation(manifest.identity(), "", dtype, -1);
+    for (const auto& block : manifest.blocks()) for (const auto& tensor : block.tensors) {
+        if (!representation.get(tensor.identity.weight_key))
+            representation.insert(tensor.identity.weight_key, at::empty(tensor.shape,
+                at::TensorOptions().device(at::kMeta).dtype(tensor.identity.dtype)));
+    }
+    return make_sdxl_unet_shape(representation, dtype, tuning);
 }
 
 SdxlHostBlockScope::SdxlHostBlockScope(std::shared_ptr<HostBlockSource> source)

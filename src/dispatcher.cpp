@@ -1399,6 +1399,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
         next->base = *source;
         next->label = entry->name;
         next->inference_dtype = config_.inference_dtype;
+        next->unet_tuning = runtime_tuning().sdxl;
         next->request_sig = lora_request_identity(req.loras);
         const std::string chosen = req.vae_override == "embedded" ? std::string{}
             : !req.vae_override.empty() ? req.vae_override : config_.vae_sdxl_default;
@@ -1456,11 +1457,11 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             read_cached_payloads(*registry_, seed->base.path, seed->inference_dtype, seed->base.sha256));
         const auto key = sdxl_checkpoint_pool_key(seed->base, seed->inference_dtype, seed->embedded_vae, {});
         const auto limit = ModelCache::system().pool_for(key.type()).capacity_snapshot().limit_bytes;
-        if (resolved_loras.empty() && !runtime_tuning().sdxl.fp8_enabled
+        if (resolved_loras.empty()
             && recipe->minimum_full_peak() > limit) {
             // The complete source/derived working set, rather than the UNet
             // alone, decides whether fixed funded block windows are required.
-            seed->unet_blocks = describe_sdxl_unet_host_blocks(seed->base, seed->inference_dtype);
+            seed->unet_blocks = describe_sdxl_unet_host_blocks(seed->base, seed->inference_dtype, seed->unet_tuning);
             seed->unet_source_slots = 2;
             seed->unet_source_window_bytes = static_cast<std::size_t>(std::clamp(
                 runtime_tuning().safetensors_read_chunk_mib, 1, 256)) << 20;

@@ -346,3 +346,7 @@ BUILD DEPENDENCY RELEASE BLOCKER:
     nine real LTX input fixtures appended without altering existing18 cases.
 [ ] Build and exercise all27 native input codec fixtures; implementation
     coverage does not establish output or constrained-domain acceptance.
+[x] Isolate build10 repeated-H3 upload regression to automatic NUMA migration:
+    4.44M minor faults and15.36 worker CPU-seconds on one24.17GiB TE restore.
+[ ] Build and prove schedulable staging readers restore stable H3 upload
+    bandwidth, then rerun five/ten-second and LTX performance gates.

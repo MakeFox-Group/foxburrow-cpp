@@ -2345,6 +2345,18 @@ This is capacity evidence, not a timing pass. Fingerprint daemon stopped
 cleanly after active_jobs[]; normal loopback overlay started without
 fingerprints for consolidated video performance acceptance.
 
+Build10 video run24d3576244ec44e288f8f3f0c684e93c returned14/14 valid
+outputs with zero scoped tripwires. LTX completed in22.401s cold and
+9.638/8.489/8.384s thereafter. H3 five-second fresh cases still failed at
+37.491s and34.837s (30s gate); DiT compute remained about24s. The slowest
+text restore staged24.168GiB with4,442,575 minor faults and15.358 CPU-seconds
+across the copy workers, falling to3.81GB/s versus7.91GB/s before the page
+faults. Those workers were permanently bound to the GPU NUMA node while the
+authoritative masters are deliberately allocated wherever host RAM has room.
+The next source batch leaves the bounded workers schedulable while retaining
+GPU-local pinned destination buffers. This measured correction is not yet built
+or timed.
+
 
 ### Anima repeat divergence localized to Qwen attention selection (source fix pending validation)
 

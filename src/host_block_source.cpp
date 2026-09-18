@@ -2,6 +2,8 @@
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/model_loader_gate.hpp"
+#include "foxburrow/host_tensor_allocation.hpp"
+#include "foxburrow/cpu_preparation_scope.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -72,6 +74,7 @@ HostBlockManifest::HostBlockManifest(std::string identity, std::filesystem::path
     if (header_->host_bytes())
         throw std::invalid_argument("host block manifest must not retain source payload storage");
     std::map<std::string, std::pair<std::string, c10::ScalarType>> representation;
+    std::map<std::string, std::vector<std::int64_t>> represented_shapes;
     for (const auto& descriptor : blocks) {
         Block block;
         block.name = descriptor.name;
@@ -92,6 +95,9 @@ HostBlockManifest::HostBlockManifest(std::string identity, std::filesystem::path
                 std::pair{tensor.source_key, tensor.dtype});
             if (!inserted && found->second != std::pair{tensor.source_key, tensor.dtype})
                 throw std::invalid_argument("host block weight identity changes between blocks");
+            if (!inserted && represented_shapes.at(tensor.weight_key) != entry->shape)
+                throw std::invalid_argument("host block weight shape changes between blocks");
+            if (inserted) represented_shapes.emplace(tensor.weight_key, entry->shape);
             if (inserted) represented_bytes_ = checked_resource_add(represented_bytes_,
                 HostWeightSlab::aligned_bytes(bytes));
             const auto offset = HostWeightSlab::aligned_bytes(block.bytes);
@@ -101,6 +107,48 @@ HostBlockManifest::HostBlockManifest(std::string identity, std::filesystem::path
                 needs_conversion_ = true;
                 minimum_window_bytes_ = std::max(minimum_window_bytes_, source_element);
             }
+        }
+        for (const auto& operation : descriptor.transforms) {
+            if (!operation || operation->identity.empty() || !operation->apply || operation->outputs.empty()
+                || !operation->scratch_bytes)
+                throw std::invalid_argument("host block transform has no exact execution declaration");
+            const auto entry = header_->get(operation->source_key);
+            if (!entry) throw std::invalid_argument("host transform source missing: " + operation->source_key);
+            const auto stored = safetensors_dtype_to_torch(entry->dtype);
+            const auto width = static_cast<std::size_t>(c10::elementSize(stored));
+            if (!width || entry->bytes % width) throw std::invalid_argument("invalid host transform input extent");
+            input_bytes_ = std::max(input_bytes_, HostWeightSlab::aligned_bytes(checked_resource_mul(
+                entry->bytes / width, c10::elementSize(operation->input_dtype))));
+            scratch_bytes_ = std::max(scratch_bytes_, HostWeightSlab::aligned_bytes(operation->scratch_bytes));
+            if (stored != operation->input_dtype) {
+                needs_conversion_ = true;
+                minimum_window_bytes_ = std::max(minimum_window_bytes_, width);
+            }
+            Transform transform{operation, entry->shape, {}};
+            for (const auto& output : operation->outputs) {
+                if (output.weight_key.empty() || !names.insert(output.weight_key).second)
+                    throw std::invalid_argument("duplicate host transform output");
+                std::size_t elements = 1;
+                for (const auto size : output.shape) {
+                    if (size < 0) throw std::invalid_argument("negative host transform output extent");
+                    elements = checked_resource_mul(elements, static_cast<std::size_t>(size));
+                }
+                const auto bytes = checked_resource_mul(elements, c10::elementSize(output.dtype));
+                const auto identity = operation->source_key + ":transform=" + operation->identity;
+                const auto [found, inserted] = representation.emplace(output.weight_key, std::pair{identity, output.dtype});
+                if (!inserted && found->second != std::pair{identity, output.dtype})
+                    throw std::invalid_argument("host transformed representation changes between blocks");
+                if (!inserted && represented_shapes.at(output.weight_key) != output.shape)
+                    throw std::invalid_argument("host transformed shape changes between blocks");
+                if (inserted) represented_shapes.emplace(output.weight_key, output.shape);
+                if (inserted) represented_bytes_ = checked_resource_add(represented_bytes_, HostWeightSlab::aligned_bytes(bytes));
+                const auto offset = HostWeightSlab::aligned_bytes(block.bytes);
+                transform.output_indices.push_back(block.tensors.size());
+                block.tensors.push_back({{operation->source_key, output.weight_key, output.dtype},
+                    output.shape, offset, bytes, true});
+                block.bytes = checked_resource_add(offset, bytes);
+            }
+            block.transforms.push_back(std::move(transform));
         }
         block.bytes = HostWeightSlab::aligned_bytes(block.bytes);
         slot_bytes_ = std::max(slot_bytes_, block.bytes);
@@ -115,6 +163,8 @@ HostBlockManifest::HostBlockManifest(std::string identity, const Weights& weight
         throw std::invalid_argument("resident host block manifest is empty");
     std::set<std::string> represented;
     for (const auto& descriptor : blocks) {
+        if (!descriptor.transforms.empty())
+            throw std::invalid_argument("resident host manifest requires already transformed tensor descriptors");
         Block block;
         block.name = descriptor.name;
         std::set<std::string> names;
@@ -139,8 +189,9 @@ HostBlockManifest::HostBlockManifest(std::string identity, const Weights& weight
 std::size_t HostBlockManifest::funded_bytes(std::size_t slots, std::size_t window_bytes) const {
     if (!slots || (needs_conversion_ && window_bytes < minimum_window_bytes_))
         throw std::invalid_argument("host block window cannot execute its declared conversion");
-    return checked_resource_mul(slots, checked_resource_add(slot_bytes_,
-        needs_conversion_ ? HostWeightSlab::aligned_bytes(window_bytes) : 0));
+    return checked_resource_mul(slots, checked_resource_add(checked_resource_add(slot_bytes_,
+        needs_conversion_ ? HostWeightSlab::aligned_bytes(window_bytes) : 0),
+        checked_resource_add(input_bytes_, scratch_bytes_)));
 }
 
 namespace {
@@ -187,7 +238,11 @@ private:
 };
 
 struct PagedState {
-    struct Slot { std::shared_ptr<HostWeightSlab> weights, window; bool busy = false; };
+    struct Slot {
+        std::shared_ptr<HostWeightSlab> weights, window, input, scratch_backing;
+        std::unique_ptr<HostTensorScratch> scratch;
+        bool busy = false;
+    };
     std::shared_ptr<const HostBlockManifest> manifest;
     std::vector<Slot> slots;
     HostBlockSource::AttemptAlive alive;
@@ -226,7 +281,11 @@ public:
         for (std::size_t i = 0; i < slots; ++i) {
             auto weights = storage(state_->manifest->slot_bytes());
             auto window = state_->manifest->needs_conversion() ? storage(window_bytes) : nullptr;
-            state_->slots.push_back({std::move(weights), std::move(window), false});
+            auto input = state_->manifest->input_bytes() ? storage(state_->manifest->input_bytes()) : nullptr;
+            auto scratch_backing = state_->manifest->scratch_bytes() ? storage(state_->manifest->scratch_bytes()) : nullptr;
+            auto scratch = scratch_backing ? std::make_unique<HostTensorScratch>(scratch_backing) : nullptr;
+            state_->slots.push_back({std::move(weights), std::move(window), std::move(input),
+                std::move(scratch_backing), std::move(scratch), false});
         }
     }
     ~PagedSource() override { cancel(); }
@@ -239,6 +298,8 @@ public:
             visit(slot.weights.get(), slot.weights->capacity(), slot.weights->accounting_owner());
             if (slot.window)
                 visit(slot.window.get(), slot.window->capacity(), slot.window->accounting_owner());
+            for (const auto& backing : {slot.input, slot.scratch_backing})
+                if (backing) visit(backing.get(), backing->capacity(), backing->accounting_owner());
         }
     }
     std::size_t capacity() const noexcept override { return state_->slots.size(); }
@@ -275,6 +336,7 @@ public:
                     if (std::this_thread::get_id() == requesting_thread)
                         throw std::logic_error("host block preparation cannot execute inline on the requesting lane");
                     torch::NoGradGuard no_grad;
+                    CpuPreparationThreadScope local_tensor_work;
                     const auto state_owner = hold->state;
                     auto& state = *state_owner;
                     if (!state.current()) throw std::runtime_error("host block attempt retired");
@@ -288,11 +350,32 @@ public:
                         state.manifest->header()->home_node());
                     weights->retain_storage(slot.weights);
                     for (const auto& tensor : descriptor.tensors) {
+                        if (tensor.derived) continue;
                         if (!state.current()) throw std::runtime_error("host block attempt retired");
                         auto value = torch::from_blob(slot.weights->data() + tensor.offset, tensor.shape,
                             [hold](void*) {}, torch::TensorOptions().device(torch::kCPU).dtype(tensor.identity.dtype));
                         reader.read_into(tensor.identity.source_key, value, slot.window);
                         weights->insert(tensor.identity.weight_key, std::move(value));
+                    }
+                    for (const auto& transform : descriptor.transforms) {
+                        if (!state.current()) throw std::runtime_error("host transform attempt retired");
+                        if (!slot.input || !slot.scratch)
+                            throw std::logic_error("host transform has no funded input/scratch backing");
+                        const auto& operation = *transform.operation;
+                        auto input = torch::from_blob(slot.input->data(), transform.input_shape,
+                            [hold](void*) {}, torch::TensorOptions().device(torch::kCPU).dtype(operation.input_dtype));
+                        reader.read_into(operation.source_key, input, slot.window);
+                        std::vector<torch::Tensor> outputs;
+                        outputs.reserve(transform.output_indices.size());
+                        for (const auto index : transform.output_indices) {
+                            const auto& tensor = descriptor.tensors.at(index);
+                            auto output = torch::from_blob(slot.weights->data() + tensor.offset, tensor.shape,
+                                [hold](void*) {}, torch::TensorOptions().device(torch::kCPU).dtype(tensor.identity.dtype));
+                            weights->insert(tensor.identity.weight_key, output);
+                            outputs.push_back(std::move(output));
+                        }
+                        HostTensorAllocationScope expression(*slot.scratch);
+                        operation.apply(input, outputs);
                     }
                     reader.verify_complete();
                     weights->finalize();

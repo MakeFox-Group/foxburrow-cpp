@@ -168,7 +168,6 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
                                                std::size_t bake_peak,
                                                const SdxlFp8HostPlan& planned_fp8) {
         if (transaction) throw std::logic_error("SDXL derived preparation reserved twice");
-        prepared.unet_tuning = runtime_tuning().sdxl;
         if (!bake_destination && !prepared.unet_blocks) {
             const auto base = unet_content_key(prepared.checkpoint->unet_payload, {},
                 prepared.inference_dtype, prepared.label);
@@ -250,10 +249,12 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
             if (auto promoted = std::dynamic_pointer_cast<LoraMasterModel>(next->unet_representation_owner))
                 next->unet_representation = promoted->bag();
             else next->unet_representation = next->checkpoint->unet;
-        } else if (!next->unet_source || next->unet_tuning.fp8_enabled || !next->stack.empty()) {
+        } else if (!next->unet_source || !next->stack.empty()) {
             throw std::logic_error("bounded SDXL source changed its declared representation");
         }
         next->unet_key = base;
+        if (next->unet_blocks)
+            next->unet_key.hash = payload_hash_of(next->unet_blocks->identity());
         if (next->unet_representation_owner)
             next->unet_key.hash = payload_hash_of(next->unet_representation_owner->key().hash.digest.hex() + ":device:" + std::to_string(static_cast<int>(next->inference_dtype)));
         ContentDigest device_identity;

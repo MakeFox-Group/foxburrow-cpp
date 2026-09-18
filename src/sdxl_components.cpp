@@ -327,7 +327,6 @@ bool master_holds_fp8(const std::shared_ptr<const Weights>& w) {
 
 }  // namespace
 
-namespace {
 bool sdxl_fp8_selected(const std::string& name, const torch::Tensor& value, const SdxlTuning& tuning) {
     return value.dim() == 2 && name.ends_with(".weight")
         && name.find(".transformer_blocks.") != std::string::npos
@@ -355,7 +354,20 @@ std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor& sour
     return std::array<torch::Tensor,3>{matrix, scalar, residual};
 
 }
-} // namespace
+
+SdxlFp8HostPlan plan_sdxl_fp8_tensor(const torch::Tensor& source, const SdxlTuning& tuning) {
+    CpuPreparationThreadScope local_tensor_work;
+    const auto metadata = torch::empty(source.sizes(), source.options().device(torch::kMeta));
+    MetaAllocationTraceScope trace(HostWeightSlab::aligned_bytes(1));
+    HostTensorAllocationTraceScope host_trace;
+    const auto tensors = quantize_sdxl_host_tensor(metadata, tuning);
+    SdxlFp8HostPlan plan;
+    plan.scratch_bytes = checked_resource_add(trace.allocated_bytes(), host_trace.allocated_bytes());
+    for (const auto& tensor : tensors)
+        if (tensor.defined()) plan.destination_bytes = checked_resource_add(plan.destination_bytes,
+            HostWeightSlab::aligned_bytes(tensor.nbytes()));
+    return plan;
+}
 
 SdxlFp8HostPlan plan_sdxl_fp8_host(const Weights& clean, const SdxlTuning& tuning) {
     SdxlFp8HostPlan plan;
@@ -364,17 +376,9 @@ SdxlFp8HostPlan plan_sdxl_fp8_host(const Weights& clean, const SdxlTuning& tunin
     for (const auto& name : clean.keys()) {
         const auto& source = *clean.get(name);
         if (sdxl_fp8_selected(name, source, tuning)) {
-            const auto metadata = torch::empty(source.sizes(), source.options().device(torch::kMeta));
-            MetaAllocationTraceScope trace(HostWeightSlab::aligned_bytes(1));
-            HostTensorAllocationTraceScope host_trace;
-            const auto tensors = quantize_sdxl_host_tensor(metadata, tuning);
-            // One expression uses a bump region: every intermediate is funded,
-            // including CPU scalar wrappers created by the tensor operators.
-            plan.scratch_bytes = std::max(plan.scratch_bytes, checked_resource_add(
-                trace.allocated_bytes(), host_trace.allocated_bytes()));
-            for (const auto& tensor : tensors)
-                if (tensor.defined()) plan.destination_bytes = checked_resource_add(plan.destination_bytes,
-                    HostWeightSlab::aligned_bytes(tensor.nbytes()));
+            const auto tensor_plan = plan_sdxl_fp8_tensor(source, tuning);
+            plan.scratch_bytes = std::max(plan.scratch_bytes, tensor_plan.scratch_bytes);
+            plan.destination_bytes = checked_resource_add(plan.destination_bytes, tensor_plan.destination_bytes);
         } else plan.destination_bytes = checked_resource_add(plan.destination_bytes,
             HostWeightSlab::aligned_bytes(source.nbytes()));
     }
@@ -477,7 +481,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     const auto source = blocks_ ? SdxlHostBlockScope::current() : nullptr;
     if (blocks_ && (!source || source->manifest().identity() != blocks_->identity()))
         throw std::logic_error("UNet block source differs from its current execution attempt");
-    auto model = std::make_shared<SDXLUNet>(blocks_ ? make_sdxl_unet_shape(*blocks_)
+    auto model = std::make_shared<SDXLUNet>(blocks_ ? make_sdxl_unet_shape(*blocks_, dtype_, tuning_)
         : make_sdxl_unet_shape(*this->master(), dtype_, tuning_));
     const auto before = allocated_bytes_on(dev);
     const auto& st_ = tuning_;
@@ -485,7 +489,9 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     const std::string arena_tenant = component_tenant(label_, "unet")
         + (streamed_ ? ":streamed:" + this->key().hash.digest.hex() : "")
         + (copy_lane < 0 ? std::string{} : ":lane=" + std::to_string(copy_lane));
-    const bool promoted = master_holds_fp8(this->master());
+    bool promoted = master_holds_fp8(this->master());
+    if (blocks_) for (const auto& block : blocks_->blocks()) for (const auto& tensor : block.tensors)
+        promoted |= tensor.identity.weight_key.ends_with("weight_fp8");
     const bool expand_after_load = promoted && !fp8::has_fp8_tensorcores(dev);
     if (streamed_) {
         (*model)->stream_host = this->master();

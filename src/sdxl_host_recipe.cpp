@@ -12,6 +12,10 @@
 #include <bit>
 #include <thread>
 #include <unordered_set>
+#include <unordered_map>
+#include <mutex>
+#include <future>
+#include <chrono>
 
 namespace foxburrow {
 namespace {
@@ -89,6 +93,7 @@ SdxlHostRecipe SdxlHostRecipe::describe(PreparedSdxlWeights seed,
     result.seed = std::move(seed);
     result.loras = std::move(loras);
     result.cached_payloads = cached_payloads;
+    const auto build = [&] {
     result.header = SafetensorsFile::open_header_selected(result.seed.base.path, {""}, result.seed.base.version);
     SDXLCheckpoint metadata(Weights(result.seed.label, prefixes[0], result.seed.inference_dtype, -1),
         Weights(result.seed.label, prefixes[1], result.seed.inference_dtype, -1),
@@ -120,12 +125,83 @@ SdxlHostRecipe SdxlHostRecipe::describe(PreparedSdxlWeights seed,
         for (const auto& lora : result.loras) stack.emplace_back(lora_metadata(lora), lora.scale);
         result.bake = plan_sdxl_host_bake(metadata, stack);
     }
-    result.fp8 = plan_sdxl_fp8_host(*metadata.unet, runtime_tuning().sdxl);
+    result.fp8 = plan_sdxl_fp8_host(*metadata.unet, result.seed.unet_tuning);
     if (!result.seed.embedded_vae) {
         const auto requests = result.external_sources();
         result.external_bytes = checked_resource_add(result.seed.verified_vae_source.header().selected_storage_bytes({""}),
             result.seed.verified_vae_source.header().planned_conversion_bytes(requests.front().tensors));
     }
+    };
+    // The no-LoRA metadata replay is identical across jobs. Cache only its
+    // immutable declarations, never an attempt, physical owner or warm quote.
+    // LoRA plans include bake-worker geometry and are kept per preparation
+    // until their full cross-job key is separately defined.
+    if (!result.loras.empty()) { build(); return result; }
+    ContentDigest digest;
+    digest.field("sdxl-host-metadata-v1");
+    digest.field(result.seed.base.path.string());
+    digest.field(result.seed.base.version.token());
+    digest.field(result.seed.base.sha256);
+    digest.integer(static_cast<int>(result.seed.inference_dtype));
+    digest.integer(static_cast<int>(result.seed.vae_dtype));
+    digest.integer(result.seed.embedded_vae);
+    digest.integer(result.seed.unet_tuning.fp8_enabled);
+    digest.integer(result.seed.unet_tuning.fp8_per_channel);
+    digest.integer(result.seed.unet_tuning.fp8_protect_ffn_down);
+    if (!result.seed.embedded_vae) {
+        digest.field(result.seed.verified_vae_source.path().string());
+        digest.field(result.seed.verified_vae_source.header().source_version().token());
+        digest.field(result.seed.vae_commitment);
+    }
+    const auto key = digest.finish();
+    struct Metadata {
+        std::shared_ptr<const SafetensorsFile> header;
+        std::array<std::size_t, 4> component_bytes;
+        SdxlFp8HostPlan fp8;
+        std::size_t vae_conversion_bytes, external_bytes;
+    };
+    using Shared = std::shared_ptr<const Metadata>;
+    struct Entry { std::shared_future<Shared> ready; };
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::shared_ptr<Entry>> cache;
+    constexpr std::size_t max_templates = 128;
+    std::shared_ptr<Entry> entry;
+    std::shared_ptr<std::promise<Shared>> producer;
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = cache.find(key); found != cache.end()) entry = found->second;
+        else {
+            producer = std::make_shared<std::promise<Shared>>();
+            entry = std::make_shared<Entry>();
+            entry->ready = producer->get_future().share();
+            if (cache.size() == max_templates) {
+                const auto victim = std::find_if(cache.begin(), cache.end(), [](const auto& value) {
+                    return value.second->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                });
+                if (victim != cache.end()) cache.erase(victim);
+            }
+            if (cache.size() < max_templates) cache.emplace(key, entry);
+        }
+    }
+    if (producer) {
+        try {
+            build();
+            if (result.header->host_bytes()) throw std::logic_error("SDXL metadata template retained tensor payload");
+            producer->set_value(std::make_shared<const Metadata>(Metadata{result.header,
+                result.component_bytes, result.fp8, result.vae_conversion_bytes, result.external_bytes}));
+        } catch (...) {
+            producer->set_exception(std::current_exception());
+            std::lock_guard lock(mutex);
+            const auto found = cache.find(key);
+            if (found != cache.end() && found->second == entry) cache.erase(found);
+        }
+    }
+    const auto metadata = entry->ready.get();
+    result.header = metadata->header;
+    result.component_bytes = metadata->component_bytes;
+    result.fp8 = metadata->fp8;
+    result.vae_conversion_bytes = metadata->vae_conversion_bytes;
+    result.external_bytes = metadata->external_bytes;
     return result;
 }
 
@@ -252,9 +328,9 @@ ModelSource::PreparationOutput SdxlHostRecipe::output(SdxlHostReadOptions option
             else add(recipe.vae_conversion_bytes);
         }
         std::shared_ptr<ModelBase> fp8;
-        if ((!recipe.bake.destination_bytes || baked) && payloads[0].valid())
+        if (!recipe.seed.unet_blocks && (!recipe.bake.destination_bytes || baked) && payloads[0].valid())
             fp8 = find_sdxl_fp8_host(unet_content_key(payloads[0], {}, recipe.seed.inference_dtype, recipe.seed.label),
-                runtime_tuning().sdxl);
+                recipe.seed.unet_tuning);
         if (fp8) hold_model(quote, fp8);
         else if (!recipe.seed.unet_blocks) add(recipe.fp8.destination_bytes, recipe.fp8.scratch_bytes);
         if (recipe.seed.unet_blocks)

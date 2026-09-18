@@ -20,6 +20,7 @@
 // Inference dtype: bf16 (matches the weight file); the returned velocity is fp32.
 
 #include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/qwen3_encoder.hpp"   // RMSNorm
 #include "foxburrow/safetensors.hpp"
 
@@ -255,6 +256,13 @@ struct AnimaDiTImpl : torch::nn::Module {
     // Freeze + persist the calibration after the first gen's sampling loop. No-op otherwise.
     void finalize_fp8_calibration();
     bool fp8_active() const { return fp8_active_; }
+
+    void set_streaming_source(std::shared_ptr<const Weights> host, torch::Device device,
+                              c10::ScalarType dtype, std::string tenant);
+    bool streamed() const noexcept { return static_cast<bool>(streamed_blocks_); }
+    // Metadata execution counts the actual sampler/CFG/composable forward calls.
+    std::uint64_t metadata_forward_count = 0;
+    std::unique_ptr<StreamedBlockSequence> streamed_blocks_;
 
     CosmosPatchEmbed x_embedder{nullptr};
     CosmosTEmbed t_embedder{nullptr};             // registers child "1" = CosmosTimeEmbed

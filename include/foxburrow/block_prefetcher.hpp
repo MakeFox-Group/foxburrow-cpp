@@ -220,4 +220,32 @@ private:
     std::optional<at::cuda::CUDAEvent> last_compute_ev_;
 };
 
+
+// Executes an admitted range of blocks with the shared ring allocator. The
+// immutable source remains owned until every queued upload has retired. A
+// custom representation can supply its exact loader/release pair; dense
+// parameter-only modules use the ordinary prefix-based loader.
+class StreamedBlockSequence {
+public:
+    struct Block {
+        std::string prefix;
+        std::shared_ptr<torch::nn::Module> module;
+        std::string layout_name;
+        std::function<void()> load;
+        std::function<void()> release;
+    };
+    StreamedBlockSequence(std::shared_ptr<const Weights> host, torch::Device device,
+                         c10::ScalarType dtype, std::string tenant,
+                         std::vector<Block> blocks);
+    void run(std::size_t begin, std::size_t end,
+             const std::function<void(std::size_t)>& forward);
+private:
+    void load(std::size_t index);
+    void release(std::size_t index);
+    std::shared_ptr<const Weights> host_;
+    torch::Device device_;
+    std::vector<Block> blocks_;
+    BlockPrefetcher prefetcher_;
+};
+
 }  // namespace foxburrow

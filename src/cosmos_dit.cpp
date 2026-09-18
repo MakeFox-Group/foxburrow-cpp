@@ -509,10 +509,20 @@ torch::Tensor AnimaDiTImpl::forward(const torch::Tensor& x,
                                 compute_context(qwen_hidden, t5_ids, t5_weights));
 }
 
+void AnimaDiTImpl::set_streaming_source(std::shared_ptr<const Weights> host,
+    torch::Device device, c10::ScalarType dtype, std::string tenant) {
+    std::vector<StreamedBlockSequence::Block> sequence;
+    for (std::size_t index = 0; index < blocks->size(); ++index)
+        sequence.push_back({"blocks." + std::to_string(index) + ".", blocks->ptr(index), {}, {}, {}});
+    streamed_blocks_ = std::make_unique<StreamedBlockSequence>(std::move(host), device,
+        dtype, std::move(tenant), std::move(sequence));
+}
+
 torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
                                                  const torch::Tensor& sigma,
                                                  const torch::Tensor& context) {
     const auto device = x.device();
+    if (device.is_meta()) ++metadata_forward_count;
     const int64_t B = x.size(0), H = x.size(2), W = x.size(3);
     const auto cdt = final_layer->linear->weight.scalar_type();
 
@@ -539,16 +549,20 @@ torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
     build_rope(Hp, Wp, device, rc, rs);                            // [L, head_dim] fp32
 
     const int64_t n_blocks = static_cast<int64_t>(blocks->size());
+    const auto forward_blocks = [&](std::size_t begin, std::size_t end) {
+        const auto forward = [&](std::size_t index) {
+            tokens = blocks->ptr<CosmosBlockImpl>(index)->forward(tokens, emb, adaln_lora, context, rc, rs);
+        };
+        if (streamed_blocks_) streamed_blocks_->run(begin, end, forward);
+        else for (std::size_t index = begin; index < end; ++index) forward(index);
+    };
     auto* fb = foxburrow::current_fbcache();
     if (fb && fb->active && n_blocks > 1) {
         // First-Block-Cache: run block 0, then decide from its residual whether the rest of the
         // stack will change enough to be worth recomputing. On a skip, reuse the cached blocks-1..N
         // contribution; the block-0 output still evolves every step, so the reused image keeps moving.
         auto in0 = tokens;
-        {
-            auto blk0 = blocks->ptr<CosmosBlockImpl>(0);
-            tokens = blk0->forward(tokens, emb, adaln_lora, context, rc, rs);
-        }
+        forward_blocks(0, 1);
         auto first_residual = tokens - in0;         // block-0 residual (change indicator)
         auto after0 = tokens;
         const bool skip = fb->decide_skip(first_residual);
@@ -557,17 +571,11 @@ torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
             // steps (order 0 = freeze = plain FBCache). Tracks the trajectory instead of holding.
             tokens = after0 + fb->cur().forecast(fb->step, fb->taylor_order);
         } else {
-            for (int64_t i = 1; i < n_blocks; ++i) {
-                auto blk = blocks->ptr<CosmosBlockImpl>(i);
-                tokens = blk->forward(tokens, emb, adaln_lora, context, rc, rs);
-            }
+            forward_blocks(1, n_blocks);
             fb->cur().push_computed(tokens - after0, fb->step);   // record blocks-1..N-1 contribution
         }
     } else {
-        for (int64_t i = 0; i < n_blocks; ++i) {
-            auto blk = blocks->ptr<CosmosBlockImpl>(i);
-            tokens = blk->forward(tokens, emb, adaln_lora, context, rc, rs);
-        }
+        forward_blocks(0, n_blocks);
     }
 
     auto out = final_layer->forward(tokens, emb, adaln_lora);       // [B, L, 64]

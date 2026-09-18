@@ -9,6 +9,7 @@
 #include "foxburrow/prepared_generate_model.hpp"
 #include "foxburrow/qwen3_resource_plan.hpp"
 #include "foxburrow/size_class.hpp"
+#include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/lora.hpp"
@@ -206,7 +207,9 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     std::ostringstream key;
     key << card.cuda_index() << ':' << static_cast<int>(dtype) << ':' << max_depth
         << ':' << width << ':' << height << ':' << stage.op_tag()
-        << ':' << prepared->request_signature;
+        << ':' << prepared->request_signature
+        << ":anima-stream=" << runtime_tuning().stream_always("anima_dit")
+        << ":anima-fp8=" << runtime_tuning().anima.fp8_enabled;
     for (const auto& source : {prepared->bundle.primary, prepared->bundle.text_encoder, prepared->bundle.vae})
         if (source) key << ':' << source.content_tag();
     key << ':' << prepared->text_tokens.size();

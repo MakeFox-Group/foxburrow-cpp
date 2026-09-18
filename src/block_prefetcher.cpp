@@ -1,4 +1,5 @@
 #include "foxburrow/residency.hpp"
+#include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/block_prefetcher.hpp"
 
 #include "foxburrow/stage_resource_plan.hpp"
@@ -219,6 +220,72 @@ void BlockPrefetcher::wait_for_next() {
     at::cuda::CUDAEvent cev;
     cev.record(compute);
     last_compute_ev_ = std::move(cev);
+}
+
+
+StreamedBlockSequence::StreamedBlockSequence(std::shared_ptr<const Weights> host,
+    torch::Device device, c10::ScalarType dtype, std::string tenant,
+    std::vector<Block> blocks)
+    : host_(std::move(host)), device_(device), blocks_(std::move(blocks)),
+      prefetcher_(device, dtype) {
+    if (!host_ || !device_.is_cuda())
+        throw std::logic_error("streamed block sequence requires an owned host source and CUDA device");
+    for (const auto& block : blocks_) {
+        if (!block.module || (block.load && (block.layout_name.empty() || !block.release)))
+            throw std::logic_error("streamed block representation is incomplete");
+        if (!block.load) for (const auto& entry : block.module->named_buffers())
+            if (entry.value().defined() && entry.value().numel())
+                throw std::logic_error("buffered streaming block requires an explicit representation loader");
+    }
+    prefetcher_.set_tenant(std::move(tenant));
+    prefetcher_.configure_host(host_.get(), {});
+    prefetcher_.configure_lookahead(0);
+}
+
+void StreamedBlockSequence::load(std::size_t index) {
+    auto& block = blocks_.at(index);
+    if (block.load) prefetcher_.prefetch_via_loader(block.layout_name, block.load);
+    else prefetcher_.prefetch(*block.module, block.prefix);
+}
+
+void StreamedBlockSequence::release(std::size_t index) {
+    auto& block = blocks_.at(index);
+    record_module_stream(*block.module, device_);
+    if (block.release) { block.release(); return; }
+    for (auto& entry : block.module->named_parameters()) {
+        auto tensor = entry.value();
+        if (!tensor.defined() || !tensor.numel() || tensor.is_meta()) continue;
+        bind_inference_tensor(tensor, at::empty_strided(tensor.sizes(), tensor.strides(),
+            tensor.options().device(at::kMeta)));
+    }
+}
+
+void StreamedBlockSequence::run(std::size_t begin, std::size_t end,
+    const std::function<void(std::size_t)>& forward) {
+    if (begin > end || end > blocks_.size() || !forward)
+        throw std::logic_error("invalid streamed block range");
+    if (begin == end) return;
+    torch::NoGradGuard no_grad;
+    prefetcher_.reset();
+    const auto depth = std::min(static_cast<std::size_t>(prefetcher_.lookahead()), end - begin);
+    std::size_t submitted = begin;
+    try {
+        for (; submitted < begin + depth; ++submitted) load(submitted);
+        for (std::size_t index = begin; index < end; ++index) {
+            prefetcher_.wait_for_next();
+            forward(index);
+            release(index);
+            if (submitted < end) { load(submitted); ++submitted; }
+        }
+    } catch (...) {
+        // An interrupted forward can leave prefetched, unconsumed blocks.
+        // Retire their copies before dropping bindings; ring destruction also
+        // retains the actual compute and copy completion obligations.
+        prefetcher_.synchronize();
+        for (std::size_t index = begin; index < std::min(end, submitted + 1); ++index)
+            release(index);
+        throw;
+    }
 }
 
 }  // namespace foxburrow

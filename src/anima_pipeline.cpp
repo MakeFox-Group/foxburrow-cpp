@@ -1,11 +1,12 @@
 #include "foxburrow/weights.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
+#include "foxburrow/dispatcher.hpp"
+#include "foxburrow/pinned_staging.hpp"
 // anima_pipeline.cpp — production pipeline for the Anima (Cosmos-Predict2-2B) family.
 //
 // Mirrors ZImagePipeline's stage structure, but:
-//   * RESIDENT load (no GpuLedger / BlockPrefetcher / SdxlComponentOwner) — the
-//     whole stack is ~5.5 GB (DiT 3.9 + Qwen 1.1 + VAE 0.25), so all three
-//     components stay resident on the pipeline's device.
+//   * Per-stage resident/streamed alternatives use the shared model cache and
+//     block prefetcher; the committed resource plan owns the representation.
 //   * Classifier-free guidance: the text-encode stage carries BOTH pos and neg
 //     conditioning (Qwen3 hidden + T5 ids) forward to dit-sample.
 //
@@ -459,39 +460,79 @@ std::shared_ptr<PreparedAnimaWeights> prepare_anima_dit_weights(
     return typed;
 }
 
+namespace {
+ComponentPayloadHash anima_dit_payload(const ComponentPayloadHash& source, bool streamed, int depth) {
+    return streamed ? payload_hash_of(source.digest.hex() + ":streamed:" + std::to_string(depth)) : source;
+}
+}
+
 AnimaDiT& AnimaPipeline::load_dit(
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& loras,
     const std::vector<LoraRequest>& /*lora_reqs*/) {
-    const auto signature = resolved_stack_sig(loras);
+    const auto plan = StageResourcePlanScope::current();
+    const bool streamed = plan && plan->streamed;
+    const int depth = streamed ? plan->prefetch_depth : 0;
+    const auto signature = resolved_stack_sig(loras) +
+        (streamed ? ":streamed:" + std::to_string(depth) : std::string{});
     if (impl_->dit_loaded && impl_->dit_lora_sig == signature) return impl_->dit;
     impl_->dit = AnimaDiT{nullptr};
     impl_->dit_loaded = false;
-    const auto plan = StageResourcePlanScope::current();
     std::shared_ptr<PreparedAnimaWeights> prepared;
     if (plan) for (const auto& owner : plan->prepared_models)
         if (auto candidate = std::dynamic_pointer_cast<PreparedAnimaWeights>(owner)) prepared = std::move(candidate);
     if (!prepared) throw std::logic_error("Anima DiT loading has no prepared weights");
-    const auto payload = prepared->key().hash;
+    const auto payload = anima_dit_payload(prepared->key().hash, streamed, depth);
+    std::size_t total_blocks = 0;
+    if (streamed) {
+        if (!plan->complete || depth < 1 || plan->streaming_layouts.empty())
+            throw std::logic_error("Anima streamed DiT requires a complete block layout");
+        for (const auto& key : prepared->weights.keys())
+            if (key.starts_with("blocks."))
+                total_blocks = checked_resource_add(total_blocks, prepared->weights.get(key)->nbytes());
+    }
     ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Anima-DiT"));
     auto loaded = anima_dit_cache().get(payload, impl_->device, impl_->dtype, "anima_dit",
         stage_model_or("Anima-DiT"), loras.empty() ? 1.0 : 0.1, impl_->bundle.primary.path(),
-        [](AnimaDiT& model, torch::Device dev, c10::ScalarType dtype, const std::shared_ptr<const Weights>& weights) {
+        [streamed](AnimaDiT& model, torch::Device dev, c10::ScalarType dtype, const std::shared_ptr<const Weights>& weights) {
             if (!weights) throw std::logic_error("Anima DiT lost its prepared master");
             ShapeModuleConstructionScope shape;
             model = AnimaDiT();
-            const auto loaded = restore_module_from_host(*model, *weights, dev, dtype);
-            if (!loaded.missing.empty() || !loaded.shape_mismatches.empty()) throw std::logic_error("Anima DiT prepared master is incomplete");
-        }, "anima", nullptr, {}, {}, 0,
+            if (!streamed) {
+                const auto loaded = restore_module_from_host(*model, *weights, dev, dtype);
+                if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
+                    throw std::logic_error("Anima DiT prepared master is incomplete");
+                return;
+            }
+            model->to(torch::kMeta, dtype);
+            const auto upload = [&](const auto& named) {
+                for (const auto& parameter : named) {
+                    const auto* source = weights->get(parameter.key());
+                    auto target = parameter.value();
+                    if (!source || source->sizes() != target.sizes() || source->scalar_type() != dtype ||
+                        !source->is_contiguous() || !source->device().is_cpu())
+                        throw std::logic_error("Anima streamed source differs from representation: " + parameter.key());
+                    if (parameter.key().starts_with("blocks.")) continue;
+                    bind_inference_tensor(target, at::empty(source->sizes(), source->options().device(dev)));
+                    PinnedStagingRing::instance().copy_h2d(target.data_ptr(), source->const_data_ptr(),
+                        source->nbytes(), at::cuda::getCurrentCUDAStream(dev.index()).stream(), dev.index());
+                }
+            };
+            upload(model->named_parameters());
+            upload(model->named_buffers());
+            model->set_streaming_source(weights, dev, dtype, fb::WeightTenantScope::current());
+        }, "anima", nullptr, {}, {}, total_blocks,
         [owner = std::weak_ptr<PreparedAnimaWeights>(prepared)](torch::Device, c10::ScalarType) {
             const auto current = owner.lock();
             if (!current) throw std::logic_error("Anima prepared master expired before loading");
             return current->weights;
-        });
+        }, lane_slot());
     impl_->dit = loaded.model;
     impl_->dit_token = loaded.token;
     impl_->dit_mu = loaded.mu;
     impl_->dit_lora_sig = signature;
     impl_->dit_loaded = true;
+    spdlog::info("[anima-dit-plan] job={} representation={} depth={} cuda={}",
+        stage_load_job_id(), streamed ? "streamed" : "resident", depth, impl_->device.index());
     return impl_->dit;
 }
 void AnimaPipeline::release_qwen_handle() {
@@ -500,6 +541,8 @@ void AnimaPipeline::release_qwen_handle() {
 }
 
 void AnimaPipeline::release_dit_handle() {
+    // Keep the shape-only module available for the completed operator trace.
+    if (impl_->device.is_meta()) return;
     // Module + loaded flag only; token and lora_sig stay. Clearing the sig
     // would be harmless but pointless -- load_dit re-derives it, and keeping it
     // lets the warm-reuse check at the top of load_dit still short-circuit when
@@ -940,10 +983,10 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // atomic increment and pins the module for the whole stage.
     auto dit = load_dit(req.resolved_loras, req.loras);
 
-    // Shared: lanes denoise concurrently out of one copy. The guard is here for
-    // the CUDA stream ordering against a peer's load, not for exclusion.
+    // Resident weights are immutable and shareable. Streamed copies are
+    // lane-private and mutate their block bindings on each forward.
     SharedModuleGuard dit_lk(impl_->dit_mu, impl_->device,
-                             SharedModuleGuard::Mode::Shared);
+        dit->streamed() ? SharedModuleGuard::Mode::Exclusive : SharedModuleGuard::Mode::Shared);
     record_module_stream(*dit, impl_->device);
 
     if (!req.prepared_host || !req.prepared_host->anima_text)
@@ -1526,6 +1569,8 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
         plan->representation = "anima:" + op + ":" + std::to_string(tile);
         plan->tile_width = plan->tile_height = tile;
         plan->complete = true;
+        std::vector<StreamingLayoutPlan> block_layouts;
+        std::size_t block_storage = 0, block_upload = 0;
         AnimaPipeline pipeline(torch::Device(torch::kMeta), compute_dtype);
         pipeline.set_bundle(prepared.bundle);
         {
@@ -1537,11 +1582,22 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
                 pipeline.impl_->dit_lora_sig = resolved_stack_sig(request.resolved_loras);
                 for (const auto& parameter : pipeline.impl_->dit->named_parameters()) {
                     const auto* source = weights->weights.get(parameter.key());
-                    if (!source || source->sizes() != parameter.value().sizes() || source->scalar_type() != compute_dtype)
+                    if (!source || source->sizes() != parameter.value().sizes() || source->scalar_type() != compute_dtype ||
+                        !source->is_contiguous() || !source->device().is_cpu())
                         throw std::logic_error("Anima prepared DiT differs from module: " + parameter.key());
+                    if (parameter.key().starts_with("blocks."))
+                        block_upload = checked_resource_add(block_upload, source->nbytes());
                     plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes,
                         aligned_device_tensor_bytes(source->nbytes()));
                     plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, source->nbytes());
+                }
+                for (std::size_t index = 0; index < pipeline.impl_->dit->blocks->size(); ++index) {
+                    auto& block = *pipeline.impl_->dit->blocks[index];
+                    const auto layout = module_layout(block, compute_dtype);
+                    block_storage = checked_resource_add(block_storage, layout.bytes);
+                    if (std::none_of(block_layouts.begin(), block_layouts.end(),
+                        [&](const auto& existing) { return existing.layout_hash == layout.hash; }))
+                        block_layouts.push_back({"anima-block-" + std::to_string(index), layout.hash, layout.bytes});
                 }
                 auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaDit;
                 plan->retained_components = {{reference, component_representation_hash(weights->key().hash, compute_dtype, "anima_dit")}};
@@ -1604,8 +1660,40 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
         const auto described = checked_resource_add(plan->output_bytes, plan->library_workspace_bytes);
         plan->activation_bytes = peak > described ? peak - described : 0;
         plan->workspace_reuse_bytes = trace.graph_pool_bytes();
-        if (denoise && runtime_tuning().anima.fp8_enabled) plan->complete = false;
-        alternatives.push_back(*plan);
+        if (denoise) {
+            plan->forward_count = pipeline.impl_->dit->metadata_forward_count;
+            if (!plan->forward_count) throw std::logic_error("Anima metadata sampling executed no forwards");
+            if (runtime_tuning().anima.fp8_enabled) plan->complete = false;
+        }
+        if (!denoise || !runtime_tuning().stream_always("anima_dit")) alternatives.push_back(*plan);
+        if (denoise && plan->complete) {
+            const auto* dispatcher = dispatcher_for_generate();
+            if (!dispatcher) throw std::logic_error("Anima streaming planning has no dispatcher");
+            const int max_depth = std::min(static_cast<int>(pipeline.impl_->dit->blocks->size()),
+                std::max(1, dispatcher->defaults().prefetch_depth));
+            if (block_storage > plan->resident_weights_bytes || block_upload > plan->initial_h2d_bytes)
+                throw std::logic_error("Anima streaming blocks exceed full representation");
+            for (int depth = 1; depth <= max_depth; ++depth) {
+                auto streamed = *plan;
+                streamed.representation += ":streamed:" + std::to_string(depth);
+                streamed.streamed = true;
+                streamed.prefetch_depth = depth;
+                streamed.streaming_layouts = block_layouts;
+                streamed.resident_weights_bytes -= block_storage;
+                streamed.initial_h2d_bytes -= block_upload;
+                // A data-dependent FBCache skip may save uploads; admission and
+                // transfer pricing include every block for every actual CFG or
+                // composable sampler invocation before that result is known.
+                streamed.h2d_bytes_per_forward = block_upload;
+                for (const auto& layout : block_layouts)
+                    streamed.streaming_ring_bytes = checked_resource_add(streamed.streaming_ring_bytes,
+                        checked_resource_mul(static_cast<std::size_t>(depth + 1), layout.entry_bytes));
+                auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaDit;
+                streamed.retained_components = {{reference, component_representation_hash(
+                    anima_dit_payload(weights->key().hash, true, depth), compute_dtype, "anima_dit")}};
+                alternatives.push_back(std::move(streamed));
+            }
+        }
     }
     return alternatives;
 }

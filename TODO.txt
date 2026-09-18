@@ -242,3 +242,22 @@ Convolution review follow-up f4bac64e:
   to the final header revision before starting a daemon. This is compilation,
   not an extra workload run. Build session 94675 was verified live; its remaining
   CUDA translation unit is src/ltx_pixel_norm.cu.
+
+CONVOLUTION ACCEPTANCE CHECKPOINT — 2026-09-18
+
+[x] Final consistent 24-worker rebuild passed; log is
+    /tmp/foxburrow-convolution-final-build.log. Both build sessions are terminal.
+[x] Execute the unchanged massive fixture once: run 2ac6a79a5eef40f9b7472c78c2c040e0
+    returned 12/12 valid outputs, zero tripwires and no placement failures.
+[ ] Meet throughput: measured 7.317 sec/image; required <=5. The previous
+    profiled run was 8.433. The new run uses only the 5090; earlier run allowed
+    a small amount of 5080 work and failed that placement assertion.
+[x] Verify convolution kernel replacement: precomputed SGEMM groups disappeared.
+[ ] Remove repeated layout conversion overhead. Two direct-copy groups total
+    10.561 kernel-seconds. Inspect prepared filter ownership/loading and
+    activation normalization; no unaccounted GPU caches or shared mutations.
+[ ] Complete broader family/output parity coverage for changed Conv2d layout.
+
+No daemon or build remains active after this checkpoint. Manual daemon exited
+normally after SIGTERM; trace and result artifacts are recorded above. Systemd
+remains inactive. Do not rerun the same source to chase timing noise.

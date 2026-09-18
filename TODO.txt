@@ -218,3 +218,17 @@ CURRENT CONVOLUTION BATCH — SOURCE COMPLETE, BUILD/PROOF PENDING
 [ ] Establish output quality/parity and core-family coverage for the layout
     change. Tensor Core reduction ordering can differ; do not claim bitwise
     equality or acceptance without measured evidence.
+
+Build continuation for 04f52638:
+- Active build command: cmake --build build -j 4.
+- Build log: /tmp/foxburrow-convolution-build.log. Recheck the live process;
+  do not start a second build while it is active.
+- Next daemon config: /tmp/foxburrow-massive-5090.ini, loopback listener,
+  native kernel profile /tmp/foxburrow-massive-nhwc-kernels.tsv. Only the 5090
+  is enabled in this temporary diagnostic config, so the unchanged fixture's
+  physical-card assertions can be satisfied. Original INI is untouched.
+- Redirect daemon stdout/stderr to logs/massive-nhwc-profile.log.
+- Workload: python3 tools/testset/run_testset.py --config
+  /tmp/foxburrow-massive-nhwc-workload.ini. This keeps the exact 12 massive
+  fixtures and their five-second throughput threshold. Do not run until build
+  succeeds. Drain/stop daemon after the run to flush the kernel aggregates.

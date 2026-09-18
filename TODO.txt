@@ -4,6 +4,22 @@ Purpose: keep the remaining production-restoration path finite. CHECKLIST.txt
 holds the full release gates. This file records the active sequence and prevents
 repeating failed approaches.
 
+PERFORMANCE COMPLETION AUDIT — STILL OPEN
+
+[ ] Close the 1024-square to 2048-square 40-step throughput gap (last recorded
+    8.445 seconds/image). The narrower Nova reference does not close this gate.
+[ ] Compare like-for-like Sucrose latency and throughput. The saved Sucrose TSV
+    contains individual stage spans; the local 3.694 figure is aggregate
+    throughput and cannot establish equal individual latency. Local measured
+    result latencies were 8.872--17.763 seconds in that run.
+[ ] Audit fusion evidence independently of concurrent lanes. Run fd09a94 has
+    eligible=false for denoise because DPM++ 2M SDE is outside the EulerA-only
+    fusion contract in stage_decomposers.cpp. Its passing result proves lane
+    concurrency, not four-wide fused base/hires execution. Preserve sampler
+    semantics; never change a production fixture sampler to make fusion pass.
+[ ] Locate the retained massive-image run and identify its dominant stage costs
+    before implementing the next coherent optimization batch.
+
 RULE FOR REPEATED FAILURES
 
 If the same failure class occurs twice, stop the run. Do not add another local

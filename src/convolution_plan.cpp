@@ -6,11 +6,13 @@
 #include "foxburrow/shared_module_guard.hpp"
 
 #include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <ATen/cudnn/Handle.h>
 #include <ATen/native/ConvUtils.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/library.h>
 #include <cudnn.h>
+#include <cublas_api.h>
 
 #include <algorithm>
 #include <array>
@@ -86,7 +88,7 @@ ConvolutionGeometry canonical(ConvolutionGeometry geometry) {
     const auto item = static_cast<std::int64_t>(c10::elementSize(geometry.dtype));
     for (auto* alignment : {&geometry.input_alignment, &geometry.weight_alignment}) {
         if (*alignment == 0) *alignment = item;
-        if (*alignment < item || *alignment > 16 || (*alignment & (*alignment - 1)))
+        if (*alignment < item || *alignment > 32 || (*alignment & (*alignment - 1)))
             throw std::invalid_argument("invalid convolution tensor alignment");
     }
     if (rank < 3 || rank > 5 || geometry.weight_shape.size() != rank || geometry.groups <= 0)
@@ -217,19 +219,44 @@ Descriptor device_properties(int device) {
     return descriptor;
 }
 
-bool allowed_engine(const Descriptor& config, const ConvolutionGeometry& geometry) {
+bool sm120_convolution_errata(int device) {
+    // Match the sm_120 engine 58/63 exclusion in ATen/native/cudnn/Conv_v8.cpp.
+    // Those tactics can issue illegal accesses with cuBLAS before 13.6.1.
+    // Query loaded libraries: headers alone cannot establish runtime safety.
+    static const bool affected_libraries = [] {
+        if (cudnnGetVersion() < 92300) return false;
+        int major = 0, minor = 0, patch = 0;
+        if (cublasGetProperty(MAJOR_VERSION, &major) != CUBLAS_STATUS_SUCCESS ||
+            cublasGetProperty(MINOR_VERSION, &minor) != CUBLAS_STATUS_SUCCESS ||
+            cublasGetProperty(PATCH_LEVEL, &patch) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cannot query cuBLAS convolution errata version");
+        return major < 13 || (major == 13 && (minor < 6 || (minor == 6 && patch < 1)));
+    }();
+    if (!affected_libraries) return false;
+    const auto* properties = at::cuda::getDeviceProperties(device);
+    return properties->major == 12 && properties->minor == 0;
+}
+
+bool allowed_engine(const Descriptor& config, const ConvolutionGeometry& geometry,
+                    bool exclude_sm120_engines) {
     Descriptor engine(CUDNN_BACKEND_ENGINE_DESCRIPTOR);
     auto engine_raw = engine.get();
     std::int64_t count = 0;
     checked(cudnnBackendGetAttribute(config.get(), CUDNN_ATTR_ENGINECFG_ENGINE,
         CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &count, &engine_raw), "engine query");
+    if (exclude_sm120_engines) {
+        std::int64_t index = -1;
+        checked(cudnnBackendGetAttribute(engine.get(), CUDNN_ATTR_ENGINE_GLOBAL_INDEX,
+            CUDNN_TYPE_INT64, 1, &count, &index), "engine index");
+        if (count != 1) throw std::runtime_error("invalid cuDNN engine index");
+        if (index == (geometry.transposed ? 63 : 58)) return false;
+    }
     std::array<cudnnBackendNumericalNote_t, CUDNN_NUMERICAL_NOTE_TYPE_COUNT> notes{};
     checked(cudnnBackendGetAttribute(engine.get(), CUDNN_ATTR_ENGINE_NUMERICAL_NOTE,
         CUDNN_TYPE_NUMERICAL_NOTE, static_cast<std::int64_t>(notes.size()), &count, notes.data()), "numerical notes");
     for (std::int64_t index = 0; index < count; ++index) {
         const auto note = notes.at(static_cast<std::size_t>(index));
         if (note == CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS ||
-            note == CUDNN_NUMERICAL_NOTE_REDUCED_PRECISION_REDUCTION ||
             (geometry.deterministic && note == CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC) ||
             (!geometry.allow_tf32 && geometry.dtype == c10::ScalarType::Float &&
              note == CUDNN_NUMERICAL_NOTE_TENSOR_CORE)) return false;
@@ -389,7 +416,7 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
         const auto output = output_dimensions(geometry);
         auto input = tensor_descriptor(geometry.input_shape, geometry.input_strides, geometry.dtype, 1, geometry.input_alignment);
         auto weight = tensor_descriptor(geometry.weight_shape, geometry.weight_strides, geometry.dtype, 2, geometry.weight_alignment);
-        auto result = tensor_descriptor(output, convolution_output_strides(geometry.input_strides, output), geometry.dtype, 3, 16);
+        auto result = tensor_descriptor(output, convolution_output_strides(geometry.input_strides, output), geometry.dtype, 3, 32);
         Descriptor convolution(CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR);
         const auto compute = geometry.dtype == c10::ScalarType::Double ? CUDNN_DATA_DOUBLE : CUDNN_DATA_FLOAT;
         const auto mode = CUDNN_CROSS_CORRELATION;
@@ -433,7 +460,10 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
         graph.finalize();
         auto properties = device_properties(device);
         std::shared_ptr<const ConvolutionPlan> answer;
-        for (const auto heuristic_mode : {CUDNN_HEUR_MODE_B, CUDNN_HEUR_MODE_FALLBACK}) {
+        const bool exclude_sm120_engines = sm120_convolution_errata(device);
+        // Preserve ordinary non-benchmark ATen convolution selection: instant
+        // heuristics, then fallback, with the same numerical eligibility.
+        for (const auto heuristic_mode : {CUDNN_HEUR_MODE_INSTANT, CUDNN_HEUR_MODE_FALLBACK}) {
             Descriptor heuristic(CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR);
             heuristic.descriptor(CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH, graph);
             heuristic.descriptor(CUDNN_ATTR_ENGINEHEUR_DEVICEPROP, properties);
@@ -454,7 +484,7 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
                 CUDNN_TYPE_BACKEND_DESCRIPTOR, count, &count, handles.data()), "heuristic plans");
             for (std::int64_t index = 0; index < count; ++index) {
                 const auto& config = configs.at(static_cast<std::size_t>(index));
-                if (!allowed_engine(config, geometry)) continue;
+                if (!allowed_engine(config, geometry, exclude_sm120_engines)) continue;
                 Descriptor selected(CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
                 selected.descriptor(CUDNN_ATTR_EXECUTION_PLAN_DEVICEPROP, properties);
                 selected.descriptor(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, config);

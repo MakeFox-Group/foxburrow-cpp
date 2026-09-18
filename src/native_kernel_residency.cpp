@@ -560,7 +560,12 @@ void install_native_module_inventory() {
         spdlog::info("[native-allocation] installed bounded failed-allocation diagnostics: {} records, {} bytes; "
                      "successful allocation calls stay off the diagnostic hot path",
                      kAllocationRecords, kAllocationRecords * sizeof(NativeAllocationRecord));
-        checked(cuptiSubscribe(&state.subscriber, module_event, &state), "subscription");
+        CUpti_SubscriberParams subscription{};
+        subscription.structSize = CUpti_SubscriberParams_STRUCT_SIZE;
+        subscription.subscriberName = "foxburrow native residency";
+        subscription.allowMultipleSubscribers = 1;
+        checked(cuptiSubscribe_v2(&state.subscriber, module_event, &state,
+                                 &subscription), "subscription");
         for (const auto id : {CUPTI_DRIVER_TRACE_CBID_cuModuleLoad,
              CUPTI_DRIVER_TRACE_CBID_cuModuleLoadData, CUPTI_DRIVER_TRACE_CBID_cuModuleLoadDataEx,
              CUPTI_DRIVER_TRACE_CBID_cuModuleLoadFatBinary, CUPTI_DRIVER_TRACE_CBID_cuModuleUnload,

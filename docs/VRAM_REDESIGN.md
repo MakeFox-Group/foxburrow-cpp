@@ -1531,3 +1531,32 @@ pin. Demand likewise reserves only the number of compatible slots represented
 by current depth, preferring less-general cards, rather than narrowing every
 capable card to one demanded family. These calculations feed both `slots_v2`
 and the legacy live concurrency fields.
+
+### September 17 SDXL throughput investigation
+
+The matched local warm baseline remains four simultaneous full 20-step
+1536x2048 TXT2IMG requests, novaFurryXL_V160, CFG6, euler_a/karras, all on
+5090. Run `97e69242a11641beb5d7f48697b419b2` completed 4/4 in25.288 seconds
+(6.322 seconds/image). Alignment and allocation-free convolution plan matching
+in3a205b50 produced24.735 seconds (6.184/image), run
+`aa38560f2ae848ce87701e23a40b7cb6`. Both have valid log windows and zero
+tripwires. This small difference does not establish a resolved performance
+regression; the5-second aggregate acceptance ceiling still fails.
+
+The earlier production comparison was not matched. Read-only Sucrose logs
+and database establish that #32422449/#32422450 were IMG2IMG strength0.75,
+16 actual denoising steps (sigma start4/20), normal scheduler, two positive
+and negative conditioning chunks, and included image encoding in DENOISE_BASE.
+Their stages also overlapped other requests. The fast2048-square #32426749
+was IMG2IMG strength0.33 with only7 actual steps (start13/20), CFG3.5 and a
+baked LoRA. Requested step count and final dimensions alone cannot establish
+equivalent work. Sucrose's observed600W limit matches the local card.
+
+Native convolution selection is being restored to the ordinary library's
+INSTANT/fallback heuristics, numerical eligibility and32-byte alignment.
+The sm120 engine58/63 exclusion for cuDNN>=9.23 with cuBLAS<13.6.1 was also
+missing; loaded library versions now control that exclusion. These changes
+are not yet validated. The initial Nsight capture contained no CUDA events
+because the native residency inventory used an exclusive CUPTI subscription;
+its subscription now permits concurrent profiler subscribers without disabling
+inventory or allocator safety. Build and real workload evidence are pending.

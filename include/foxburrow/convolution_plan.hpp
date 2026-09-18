@@ -32,11 +32,11 @@ struct ConvolutionGeometry {
     bool allow_tf32 = false;
 };
 
-// Managed allocations have at least 16-byte base alignment. A view may
+// Managed allocations have at least 32-byte base alignment. A view may
 // reduce it; metadata can prove the same bound without touching GPU storage.
 inline std::int64_t convolution_tensor_alignment(const at::Tensor& tensor) {
-    return std::gcd(std::int64_t{16},
-        (tensor.storage_offset() % 16) * static_cast<std::int64_t>(tensor.element_size()));
+    return std::gcd(std::int64_t{32},
+        (tensor.storage_offset() % 32) * static_cast<std::int64_t>(tensor.element_size()));
 }
 
 class ConvolutionPlan final : public std::enable_shared_from_this<ConvolutionPlan> {

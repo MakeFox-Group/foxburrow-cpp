@@ -343,6 +343,10 @@ public:
     // remains the storage interface for ordinary DAG stages.
     virtual std::vector<std::shared_ptr<PreparedHostStorage>>
     retain_host_preparations() const;
+    // Admission may bind the exact retained inputs used for a physical
+    // composite's claim. Ordinary stages consume through their authored bus
+    // edges and ignore this hook.
+    virtual void bind_execution_inputs(std::vector<torch::Tensor>) {}
     void clear_host_preparation();
 
 protected:

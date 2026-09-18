@@ -285,6 +285,8 @@ void SchedulerDriver::loop() {
                 wake_at = std::min(wake_at, *deadline);
         {
             std::unique_lock lk(mu_);
+            if (next_cohort_deadline_)
+                wake_at = std::min(wake_at, *next_cohort_deadline_);
             cv_.wait_until(lk, wake_at, [this] {
                 return wake_pending_.exchange(false, std::memory_order_acq_rel)
                     || stop_.load(std::memory_order_acquire);
@@ -464,6 +466,7 @@ std::string stage_policy_family(const Job& job, const Stage& stage) {
 void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     {
         std::lock_guard lock(mu_);
+        next_cohort_deadline_.reset();
         std::erase_if(host_deferred_, [](const auto& entry) {
             const auto stage = entry.second.stage.lock();
             return !stage || stage->state() == StageState::Done ||
@@ -557,7 +560,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             continue;
         }
         try {
-        const auto inputs = stage->retained_inputs(bus_);
+        const auto original_stage = stage;
+        const auto original_inputs = stage->retained_inputs(bus_);
+        auto inputs = original_inputs;
         std::vector<std::pair<StageId, std::uint64_t>> cohort_claims;
         bool defer_for_batch = false;
         std::set<int> oom_excluded;
@@ -569,6 +574,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         std::set<int> excluded = oom_excluded;
         bool may_retry_oom_card = !oom_excluded.empty();
         while (true) {
+            stage = original_stage;
+            inputs = original_inputs;
+            cohort_claims.clear();
+            defer_for_batch = false;
             // A single-capable-card family can have every runner excluded by
             // its previous physical OOM. Enter once to clear that advisory set
             // instead of leaving the Ready stage parked forever.
@@ -602,7 +611,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             if (lane < 0 || lane >= static_cast<int>(runners_.size()))
                 throw std::logic_error("scheduler selected an invalid runner");
             auto& card = Gpus::instance().lane(lane).card();
-            if (cohort_claims.empty() && sdxl_denoise_fusion_candidate(stage)) {
+            if (sdxl_denoise_fusion_candidate(stage)) {
                 auto* dispatcher = dispatcher_for_generate();
                 if (!dispatcher) throw std::logic_error("SDXL fusion requires dispatcher");
                 const auto gpu_cfg = dispatcher->gpu_config(lane);
@@ -619,16 +628,35 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                             || !gpu_stage_allowed(lane, *candidate.stage)) continue;
                         const auto candidate_owner = wq.get_job_for_stage(candidate.stage->id());
                         if (terminal_job(candidate_owner)) continue;
+                        if (const auto pin = candidate_owner->pinned_gpu()) {
+                            if (*pin < 0 || *pin >= static_cast<int>(Gpus::instance().lane_count())
+                                || Gpus::instance().lane(*pin).card().cuda_index()
+                                    != card.cuda_index()) continue;
+                        }
                         members.push_back(candidate.stage);
                         epochs.push_back(candidate.enqueued_epoch);
                     }
-                    if (members.size() > 1) {
-                        for (std::size_t i = 0; i < members.size(); ++i)
-                            cohort_claims.emplace_back(members[i]->id(), epochs[i]);
-                        stage = make_sdxl_denoise_composite(std::move(members), std::move(epochs));
-                    } else if (std::chrono::duration_cast<std::chrono::milliseconds>(
-                                   now - item.enqueued_at).count() < window) {
+                    const auto deadline = item.enqueued_at + std::chrono::milliseconds(window);
+                    if (static_cast<int>(members.size()) < width && now < deadline) {
                         defer_for_batch = true;
+                        std::lock_guard lock(mu_);
+                        if (!next_cohort_deadline_ || deadline < *next_cohort_deadline_)
+                            next_cohort_deadline_ = deadline;
+                    } else if (members.size() > 1) {
+                        try {
+                            for (std::size_t i = 0; i < members.size(); ++i)
+                                cohort_claims.emplace_back(members[i]->id(), epochs[i]);
+                            stage = make_sdxl_denoise_composite(
+                                std::move(members), std::move(epochs));
+                            inputs = stage->retained_inputs(bus_);
+                        } catch (...) {
+                            // Fusion is optional. A peer can cancel and retire
+                            // its context while this snapshot is being built;
+                            // run the innocent primary as ordinary width one.
+                            stage = original_stage;
+                            inputs = original_inputs;
+                            cohort_claims.clear();
+                        }
                     }
                 }
             }
@@ -640,12 +668,44 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 clear_stage_load_context();
             } catch (...) {
                 clear_stage_load_context();
-                throw;
+                if (cohort_claims.empty()) throw;
+                // Aggregate replay/preparation is an optimization too.  A
+                // width-specific plan failure must not fail the first member.
+                stage->clear_resource_plan();
+                stage = original_stage;
+                inputs = original_inputs;
+                cohort_claims.clear();
+                stage->prepare_for_claim(Gpus::instance().lane(lane));
             }
             // Revalidate and commit on the physical card before the runner can
             // observe this item. Every sibling lane sees this same claim.
-            if (!card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs,
-                                      Gpus::instance().lane(lane).split_slot(), reason)) {
+            bool claimed = false;
+            try {
+                claimed = card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs,
+                                               Gpus::instance().lane(lane).split_slot(), reason);
+            } catch (...) {
+                if (cohort_claims.empty()) throw;
+                stage->clear_resource_plan();
+                stage = original_stage;
+                inputs = original_inputs;
+                cohort_claims.clear();
+                stage->prepare_for_claim(Gpus::instance().lane(lane));
+                claimed = card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs,
+                                               Gpus::instance().lane(lane).split_slot(), reason);
+            }
+            if (!claimed && !cohort_claims.empty()) {
+                // A wider execution is only an optimization. If its aggregate
+                // exact plan does not fit, immediately preserve admissibility
+                // by claiming the original width-one stage on this card.
+                stage->clear_resource_plan();
+                stage = original_stage;
+                inputs = original_inputs;
+                cohort_claims.clear();
+                stage->prepare_for_claim(Gpus::instance().lane(lane));
+                claimed = card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs,
+                                               Gpus::instance().lane(lane).split_slot(), reason);
+            }
+            if (!claimed) {
                 // Admission and exact memory commitments are physical-card
                 // decisions. Retrying sibling lanes repeats the same refusal
                 // and can starve a different card behind several useless
@@ -655,6 +715,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 for (const int sibling : card.lane_indices()) excluded.insert(sibling);
                 continue;
             }
+            stage->bind_execution_inputs(inputs);
             for (const auto& member : stage->execution_members())
                 Gpus::instance().move_job_reservation(
                     member.job, member.attempt, card.cuda_index());

@@ -1958,9 +1958,14 @@ SDXLPipeline::generate_base_batch_no_decode(
     const int64_t steps = sigmas.size(0) - 1;
     std::map<double, float> timestep_cache;
     for (int64_t step = 0; step < steps; ++step) {
-        for (const auto& item : items)
-            if (item.progress && !(item.cancelled && item.cancelled()))
+        bool any_live = false;
+        for (const auto& item : items) {
+            const bool cancelled = item.cancelled && item.cancelled();
+            any_live |= !cancelled;
+            if (item.progress && !cancelled)
                 item.progress(static_cast<int>(step), static_cast<int>(steps));
+        }
+        if (!any_live) throw CancelledSignal{};
         const double sigma = sigma_cpu[step].item<double>();
         const double sigma_next = sigma_cpu[step + 1].item<double>();
         auto found = timestep_cache.find(sigma);

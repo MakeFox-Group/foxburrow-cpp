@@ -757,6 +757,10 @@ class SdxlDenoiseStage : public Stage {
 public:
     bool fusion_plain() const { return !initial_latent_; }
     bool fusion_hires() const { return hires_; }
+    torch::Tensor consume_fusion_input(StageBus& bus, torch::Device device) {
+        if (!hires_ || inputs().empty()) return {};
+        return take_or_cached(bus, 0, device);
+    }
     int fusion_width() const { return width_; }
     int fusion_height() const { return height_; }
     // UNet only. The CLIPs are deliberately NOT kept: text_encode has already
@@ -888,6 +892,9 @@ public:
                     result.push_back(std::move(storage));
         return result;
     }
+    void bind_execution_inputs(std::vector<torch::Tensor> inputs) override {
+        execution_inputs_ = std::move(inputs);
+    }
     std::vector<ContentKey> keep_set(const Gpu& card) const override {
         return members_.front()->keep_set(card);
     }
@@ -933,9 +940,22 @@ public:
         }
         std::vector<torch::Tensor> latents;
         if (members_.front()->fusion_hires()) {
-            latents.reserve(members_.size());
-            for (const auto& member : members_)
-                latents.push_back(member->take_or_cached(bus, 0, lane.card().device()));
+            if (execution_inputs_.size() != members_.size())
+                throw std::logic_error("SDXL hires cohort lost its claimed inputs");
+            latents.resize(members_.size());
+            // Retire every live member's authored bus edge.  Computation uses
+            // the tensors retained by the physical claim, so a concurrent
+            // cancellation can clear its own slot without invalidating peers.
+            for (std::size_t i = 0; i < members_.size(); ++i) {
+                const auto& member = members_[i];
+                try { latents[i] = member->consume_fusion_input(bus, lane.card().device()); }
+                catch (...) {
+                    const auto state = member->state();
+                    if (state != StageState::Cancelled && state != StageState::Failed)
+                        throw;
+                    latents[i] = execution_inputs_[i];
+                }
+            }
         }
         auto results = members_.front()->fusion_hires()
             ? pipe->generate_hires_batch_no_decode(items, latents)
@@ -955,6 +975,7 @@ private:
     std::vector<std::uint64_t> epochs_;
     std::vector<GenerateParams> requests_;
     std::vector<std::shared_ptr<SdxlBaseContext>> contexts_;
+    std::vector<torch::Tensor> execution_inputs_;
 };
 
 // ONE final-decode stage for both the base decode (non-hires final, or the base->ESRGAN feed inside a

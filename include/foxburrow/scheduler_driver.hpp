@@ -134,6 +134,9 @@ private:
     mutable std::mutex       mu_;
     std::condition_variable  cv_;
     std::atomic<bool>        wake_pending_{false};
+    // Earliest outstanding SDXL coalescing deadline. Guarded by mu_; the
+    // event loop includes it in its condition-variable wake time.
+    std::optional<std::chrono::steady_clock::time_point> next_cohort_deadline_;
     // Owned CPU tasks release their lane permits before waking placement.
     std::atomic<std::size_t> bake_in_flight_{0};
     std::size_t              bake_lane_limit_{2};

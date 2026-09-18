@@ -4,7 +4,23 @@ Purpose: keep the remaining production-restoration path finite. CHECKLIST.txt
 holds the full release gates. This file records the active sequence and prevents
 repeating failed approaches.
 
-PERFORMANCE COMPLETION AUDIT — STILL OPEN
+CURRENT OPERATING DECISION — 2026-09-18 11:17 CDT
+
+[x] Owner directed wrapping up and accepting useful operation rather than
+    continuing marginal performance work. No further optimization cycle started.
+[x] Current binary completed 28/28 SDXL images and 14/14 video jobs with zero
+    detected tripwires. Video run 29231e187980446886cb49691b69b4e3 is complete.
+    Five-second H3 measured execution ~27-31.2s (two cases miss 30s); ten-second
+    request walls 56-60.4s; warm LTX 9.1-9.7s. Cold warmups are additional cost.
+[x] Gracefully stopped isolated daemon and restored local foxburrow.service
+    using unchanged original conf/foxburrow.ini. HTTP status responds through
+    10.0.2.216:15888; four healthy 5090 lanes and one healthy 5080 lane.
+    Removed only temporary 90-local-maintenance.conf; Restart=on-failure.
+[ ] Production bot reconnection/live job completion not yet observed.
+    This operational return does not establish Sucrose parity or close the
+    original numerical performance gates below.
+
+PERFORMANCE COMPLETION AUDIT — FOLLOW-UP
 
 [ ] Close the 1024-square to 2048-square 40-step throughput gap (last recorded
     6.386 seconds/image without profiling). The narrower Nova reference does
@@ -454,6 +470,6 @@ NHWC REAL WORKLOAD EVIDENCE
 [x] First-cohort image comparison records 3.40-4.61/255 mean pixel difference
     versus the preceding native-SDPA build. Same recognizable portrait on visual
     review; not bitwise parity or a comprehensive numerical quality proof.
-[ ] Shared-family regression 29231e187980446886cb49691b69b4e3 is running
-    on the same daemon; three video cases completed so far. Preserve its final
-    result and timings before changing code or beginning another workload.
+[x] Video-only regression 29231e187980446886cb49691b69b4e3 finished: 14/14
+    successful outputs, zero tripwires. Two measured five-second H3 cases miss
+    the strict 30s gate at ~31.2s execution. This did not rerun image utilities.

@@ -7,9 +7,13 @@ Current local testing, September 17: the original `conf/foxburrow.ini` keeps
 its owner-requested `0.0.0.0` listener. Isolated validation uses a separate
 temporary INI with a loopback listener. Do not change or recreate the original
 INI to isolate a test. The loopback instructions in the dated September 13
-observations below describe that historical maintenance window. Production
-readiness remains blocked by the performance checklist; systemd restart is
-still disabled during local validation.
+observations below describe that historical maintenance window. On September 18 at 11:17 CDT, the owner directed ending marginal performance
+work and wrapping up for useful operation. The local system service was restored
+with this unchanged original INI; the temporary maintenance Restart=no override
+was removed, restoring Restart=on-failure. HTTP status was reachable through
+10.0.2.216:15888 with all five logical lanes healthy. This does not certify the
+remaining performance checklist or establish a production bot connection.
+Dated maintenance instructions below are historical, not current listener policy.
 
 ## Authorization
 

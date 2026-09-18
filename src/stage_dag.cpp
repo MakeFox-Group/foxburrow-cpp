@@ -149,6 +149,13 @@ std::shared_ptr<PreparedHostStorage> Stage::retain_host_preparation() const {
     return host_preparation_;
 }
 
+std::vector<std::shared_ptr<PreparedHostStorage>>
+Stage::retain_host_preparations() const {
+    auto storage = retain_host_preparation();
+    if (!storage) return {};
+    return {std::move(storage)};
+}
+
 void Stage::clear_host_preparation() {
     std::shared_ptr<PreparedHostStorage> retired;
     {

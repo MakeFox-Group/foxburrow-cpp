@@ -335,9 +335,14 @@ public:
     void clear_input_cache();   // release cached inputs — runner calls this on success
     // Snapshot actual bus/cache storage without consuming it. Retains storage
     // across the admission transaction; retry cache entries override bus inputs.
-    std::vector<torch::Tensor> retained_inputs(const StageBus& bus) const;
+    virtual std::vector<torch::Tensor> retained_inputs(const StageBus& bus) const;
     void set_host_preparation(std::shared_ptr<PreparedHostStorage> storage);
     std::shared_ptr<PreparedHostStorage> retain_host_preparation() const;
+    // A physical composite retains every original stage's immutable host
+    // preparation through the shared completion barrier.  The scalar helper
+    // remains the storage interface for ordinary DAG stages.
+    virtual std::vector<std::shared_ptr<PreparedHostStorage>>
+    retain_host_preparations() const;
     void clear_host_preparation();
 
 protected:

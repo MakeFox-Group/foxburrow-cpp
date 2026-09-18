@@ -64,7 +64,15 @@ void fail_execution_members(const std::shared_ptr<Stage>& stage,
         return;
     }
     for (const auto& member : members)
-        WorkQueue::instance().on_stage_failed(member->id(), reason);
+        if (member && member->state() != StageState::Done
+            && member->state() != StageState::Failed
+            && member->state() != StageState::Cancelled) {
+            const auto owner = WorkQueue::instance().get_job_for_stage(member->id());
+            if (owner && owner->state() != JobState::Done
+                && owner->state() != JobState::Failed
+                && owner->state() != JobState::Cancelled)
+                WorkQueue::instance().on_stage_failed(member->id(), reason);
+        }
 }
 
 // is_expendable_peer / clear_card_for_video (VIDEO PREEMPTION steps 2-4) are
@@ -305,7 +313,7 @@ void GpuRunner::loop() {
         struct ClaimCompletion {
             Lane& lane;
             const Work& stage;
-            std::shared_ptr<PreparedHostStorage> host_preparation{};
+            std::vector<std::shared_ptr<PreparedHostStorage>> host_preparations{};
             bool success = false;
             bool retry = false;
             std::string retry_error{};
@@ -331,7 +339,9 @@ void GpuRunner::loop() {
                     lane.card().release_stage_claim(stage->id());
                     stage->clear_resource_plan();
                 } catch (...) {
-                    if (host_preparation) host_preparation->quarantine(host_preparation);
+                    for (auto& host_preparation : host_preparations)
+                        if (host_preparation)
+                            host_preparation->quarantine(host_preparation);
                     if (auto* arena = lane.card().arena()) arena->mark_completion_failed();
                     foxburrow::poison_device(lane.card().cuda_index());
                     try { lane.card().go_offline("stage claim completion failed", false); } catch (...) {}
@@ -378,7 +388,7 @@ void GpuRunner::loop() {
                     }
                 }
             }
-        } claim_completion{lane_, w, w->retain_host_preparation()};
+        } claim_completion{lane_, w, w->retain_host_preparations()};
         fb::ExecutionScope execution_scope(lane_.card().stage_execution_owner(w->id()));
         StageResourcePlanScope resource_plan_scope(
             w->committed_resource_plan(lane_.card().cuda_index()));
@@ -776,7 +786,9 @@ void GpuRunner::loop() {
                     // evicting them here would turn a cancel into a multi-second
                     // reload penalty for an unrelated job. Cancelling frees the
                     // WORK, not the MODEL.
-                    stage.clear_input_cache();
+                    const auto members = stage.composite_members();
+                    if (members.empty()) stage.clear_input_cache();
+                    else for (const auto& member : members) member->clear_input_cache();
                     throw;
                 }
                 // This stage's own reservation is released by the time run()
@@ -791,7 +803,9 @@ void GpuRunner::loop() {
                 // input tensors are freed (an OOM BEFORE this point leaves the cache
                 // intact so the in-place retry can reuse it). No-op for stages that
                 // never cached (non-retriable stages take the bus directly).
-                stage.clear_input_cache();
+                const auto members = stage.composite_members();
+                if (members.empty()) stage.clear_input_cache();
+                else for (const auto& member : members) member->clear_input_cache();
                 const auto t1 = std::chrono::steady_clock::now();
                 const std::int64_t t1_wall = foxburrow::now_utc_ms();
                 const double dur_ms =

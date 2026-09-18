@@ -2587,7 +2587,7 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
         (void)device;
         if (std::find(opening.caps.begin(), opening.caps.end(), cap)
             != opening.caps.end())
-            n += opening.lanes_free;
+            n += std::min(opening.lanes_free, opening.cap_free.at(cap));
     }
     return n;
 }
@@ -2882,7 +2882,17 @@ Dispatcher::aggregate_slot_groups(const std::map<int, Opening>& openings) {
     std::map<std::vector<std::string>, std::size_t> agg;   // caps-set → count
     for (const auto& [dev, op] : openings) {
         if (op.caps.empty() || op.lanes_free == 0) continue;
-        agg[op.caps] += op.lanes_free;
+        // Cap families share physical openings; they are not additive pools.
+        // Put single-seat alternatives (including H3/LTX) on the same seat.
+        for (std::size_t seat = 0; seat < op.lanes_free; ++seat) {
+            std::vector<std::string> caps;
+            for (const auto& cap : op.caps) {
+                const auto limit = op.cap_free.find(cap);
+                if (limit != op.cap_free.end() && seat < limit->second)
+                    caps.push_back(cap);
+            }
+            if (!caps.empty()) ++agg[caps];
+        }
     }
     std::vector<SlotGroup> out;
     out.reserve(agg.size());
@@ -2940,52 +2950,27 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
             // A capability opening is not a guessed whole-job byte promise.
             // Exact stage geometry and components are committed at dispatch.
             opening.caps.push_back(capability);
+            auto free = opening.lanes_free;
+            if (limit >= 0)
+                free = std::min(free, static_cast<std::size_t>(limit)
+                    - std::min(static_cast<std::size_t>(limit), card.family_active_jobs(family)));
+            if (family_is_video(family_kind)) {
+                const auto group_limit = card.max_parallel_for("video");
+                std::size_t active = 0;
+                for (auto member : kVideoFamilies)
+                    active += card.family_active_jobs(std::string(family_to_string(member)));
+                if (group_limit >= 0)
+                    free = std::min(free, static_cast<std::size_t>(group_limit)
+                        - std::min(static_cast<std::size_t>(group_limit), active));
+            }
+            opening.cap_free[capability] = free;
         }
     }
 
-    // Demand reserves only enough compatible openings to cover the live
-    // depth. Filtering every capable card whenever one family had demand let a
-    // single cold request suppress the whole fleet. Assign demanded slots to
-    // the least-general compatible cards, then leave all other cards available
-    // for useful work. Exact geometry remains a dispatch-time decision.
-    std::set<std::string> all_caps;
-    for (const auto& [device, opening] : out) {
-        (void)device;
-        all_caps.insert(opening.caps.begin(), opening.caps.end());
-    }
-    std::map<int, std::set<std::string>> demand_caps;
-    std::map<int, std::size_t> demand_slots;
-    for (const auto& capability : all_caps) {
-        std::string family = capability;
-        if (const auto* traits = FamilyRegistry::instance().find_by_capability(capability))
-            family = std::string(family_to_string(traits->family));
-        std::size_t need = static_cast<std::size_t>(
-            std::max(demand_for(capability), demand_for(family)));
-        while (need > 0) {
-            int best = -1;
-            std::size_t best_generality = std::numeric_limits<std::size_t>::max();
-            for (const auto& [device, opening] : out) {
-                if (demand_slots[device] >= opening.lanes_free) continue;
-                if (std::find(opening.caps.begin(), opening.caps.end(), capability)
-                    == opening.caps.end()) continue;
-                if (opening.caps.size() < best_generality) {
-                    best = device;
-                    best_generality = opening.caps.size();
-                }
-            }
-            if (best < 0) break;
-            demand_caps[best].insert(capability);
-            ++demand_slots[best];
-            --need;
-        }
-    }
-    for (auto& [device, opening] : out) {
-        const auto reserved = demand_caps.find(device);
-        if (reserved == demand_caps.end()) continue;
-        std::erase_if(opening.caps, [&](const std::string& capability) {
-            return !reserved->second.count(capability);
-        });
-    }
+    // Queue demand ranks execution; it does not revoke idle capabilities.
+    // Actual queued-video drains and durable job reservations are enforced by
+    // accepts_job_family above. Filtering this snapshot by fleet demand hid
+    // ready cards from the bot and could prevent the requested job arriving.
 
     // Reserve openings for accepted jobs that have not reached their first GPU
     // claim yet. Match each job to a card that can actually serve its family,
@@ -3065,10 +3050,9 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
     // runner health, durable reservations, concurrent sibling claims,
     // family/group caps, drain demand and accepted-unplaced backpressure.
     std::size_t n = 0;
-    for (const auto& [device, opening] : slot_openings()) {
-        (void)device;
-        const std::set<std::string> caps(opening.caps.begin(), opening.caps.end());
-        if (has_main_lane_capability(caps)) n += opening.lanes_free;
+    for (const auto& group : slot_groups()) {
+        const std::set<std::string> caps(group.caps.begin(), group.caps.end());
+        if (has_main_lane_capability(caps)) n += group.count;
     }
     return n;
 }

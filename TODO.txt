@@ -1,3 +1,15 @@
+LIVE SLOT REPORT FIX — 2026-09-18
+
+[x] Diagnose Glucose reporting one free slot despite five idle runners: fleet
+    demand removed all 5090 capabilities except sdxl_hires, and the main-lane
+    helper did not recognize hires-only capability sets.
+[x] Remove demand-only capability suppression; retain actual video drains,
+    family limits, durable reservations and accepted-unplaced backpressure.
+[x] Project family/group remaining limits into both scalar and grouped slots.
+[x] Edit existing local INI per owner: 5090 sdxl:3, anima:1, video:1 shared H3/LTX;
+    5080 SDXL/LTX only, deny standalone upscale/bgremove. No INI recreation.
+[ ] Build, restore local service and verify live slots plus production bot view.
+
 FOXBURROW CURRENT WORK — 2026-09-18
 
 Purpose: keep the remaining production-restoration path finite. CHECKLIST.txt

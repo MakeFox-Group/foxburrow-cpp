@@ -605,6 +605,7 @@ public:
     // the model, and the caps say whether that lane may run the job's family.
     // Cards with no opening are absent. Keyed by CUDA ordinal.
     struct Opening {
+        std::map<std::string, std::size_t> cap_free; // remaining per-family/group seats
         std::vector<std::string> caps;        // empty = card full for every family (or drained)
         std::size_t              headroom_bytes = 0;
         std::size_t              lanes = 0;

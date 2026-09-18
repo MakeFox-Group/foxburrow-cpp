@@ -371,7 +371,7 @@ const std::set<std::string>& main_lane_other_capabilities() {
 
 bool has_main_lane_generate_family(const std::set<std::string>& caps) {
     for (const auto& f : main_lane_generate_families())
-        if (caps.count(f)) return true;
+        if (caps.count(f) || caps.count(f + "_hires")) return true;
     return false;
 }
 

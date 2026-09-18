@@ -38,6 +38,14 @@ The release gate should therefore keep these invariants explicit:
   streams/events, and the reclaim reason at the unmap boundary. That evidence
   discriminates stale-pointer faults from a repeat same-card hardware fault.
 
+Current audit target: `VmmSpace::unmap_or_restore_()` issues `cuMemUnmap`
+without installing `VmmSpace::device_` as the current CUDA device, while
+`DriverClaim` protects lifetime/capture admission but does not change the CUDA
+context. `FbCudaAllocator::emptyCache()` also walks all carved devices without
+a per-device guard. Reclaim paths must prove that a surrounding guard always
+covers each VMM driver transaction or install the owning-device guard at the
+transaction boundary.
+
 This matches PyTorch's allocator contract: allocations and frees are themselves
 stream uses, and `recordStream()` prevents reuse until all registered streams
 finish. A current upstream defect report also demonstrates the exact class of

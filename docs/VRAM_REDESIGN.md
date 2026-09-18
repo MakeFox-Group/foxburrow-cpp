@@ -2134,3 +2134,13 @@ producer state; the producer releases its direct slot hold before publication
 to avoid a false slot-exhaustion race. Independent source review passed these
 funding/lifetime corrections; build and real bounded-domain proof remain open.
 All C++ writers are frozen for the consolidated build.
+
+Build9 completed successfully at7586d654 after fixing Anima physical
+materialization through the mutable resident handle (header metadata remains
+const). Shared copy telemetry reports worker CPU time, minor/major faults and
+queue delay. Daemon started on existing loopback overlay; original INI remains
+unchanged. Parity fixtures now alternate lanes0/1 rather than pinning all work
+to lane0, so the required two-session overlap can actually be exercised.
+All source writers thawed after binary/SHA capture; no live rebuilds during
+GPU acceptance. First workload is the12-case CLIP baseline with DeepCache
+default/explicit branch variants, then video/paired streaming/host-domain gates.

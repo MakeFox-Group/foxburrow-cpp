@@ -4,7 +4,15 @@
 [x] Add INI max_parallel image_families:1 to prohibit mixed image families on
     the 5090. Both readiness and atomic stage admission inspect durable job
     reservations; same-family SDXL concurrency still permits three jobs.
-[ ] Build, restart, verify advertised hires and exercise family exclusion.
+[x] Build passed and local service restarted. Live 5080 readiness advertises
+    SDXL, SDXL-hires, upscale and LTX. Mixed real workload completed 5/5 outputs.
+    Full service-boot reservation audit (including concurrent production work)
+    found zero mixed-image/video overlap and no retained test reservations.
+    Harness summary still flags outdated readiness/group equality and live-prod
+    log-window boundaries; preserved as failed, not relabeled passing. Evidence:
+    docs/performance/FAMILY_EXCLUSION_20260918.json.
+[ ] Update harness readiness projection and production log-boundary accounting
+    before using that summary as a release gate again.
 
 LIVE SLOT REPORT FIX — 2026-09-18
 

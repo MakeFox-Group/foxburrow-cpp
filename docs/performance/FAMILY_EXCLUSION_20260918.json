@@ -1,0 +1,41 @@
+{
+  "run_id": "testset-130bc3686c38472db22623342d3caf5a",
+  "jobs": [
+    {
+      "case": "5080-hires",
+      "status": "ok",
+      "wall_s": 34.103
+    },
+    {
+      "case": "h3-serial-a",
+      "status": "ok",
+      "wall_s": 42.298
+    },
+    {
+      "case": "anima-clean-cfg",
+      "status": "ok",
+      "wall_s": 49.494
+    },
+    {
+      "case": "sdxl-cross-b",
+      "status": "ok",
+      "wall_s": 61.338
+    },
+    {
+      "case": "sdxl-cross-a",
+      "status": "ok",
+      "wall_s": 69.053
+    }
+  ],
+  "complete_service_log_exclusion_errors": [],
+  "peak_sdxl_by_cuda": {
+    "0": 2,
+    "1": 1
+  },
+  "test_reservations_remaining": [],
+  "harness_summary_passed": false,
+  "harness_limitations": [
+    "readiness union differs from newly family-limited slot groups",
+    "production reservations cross bounded test window"
+  ]
+}

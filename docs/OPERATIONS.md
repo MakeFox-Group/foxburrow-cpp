@@ -178,3 +178,11 @@ cap three, Anima one, shared video one; 5080 standalone upscale/bgremove denied
 so it serves SDXL/LTX. Under current capability derivation, denying ESRGAN also
 removes 5080 SDXL-hires advertisement; the 5090 still advertises three hires
 slots. INI SHA256 now 71ce9cc0d5853f61a3fee0694efecffa7a1cdd5dcebaae494128c343f3cc8398.
+
+September 18 family-policy follow-up: owner restored upscaling on the 5080;
+its live readiness again includes SDXL-hires. The 5090 now explicitly configures
+max_parallel = sdxl:3, ltx:1, h3:1, anima:1, video:1, image_families:1.
+Image-family mixing is checked at readiness and under the admission lock using
+whole-job reservations. Mixed workload 130bc3686c38472db22623342d3caf5a produced
+all five outputs; complete service-log audit found no generation-family overlap.
+The older INI hashes above are historical after these owner-directed edits.

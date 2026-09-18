@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 from urllib.parse import urlparse
+from urllib.request import urlopen
 
 import websockets
 
@@ -271,7 +272,7 @@ async def run_job(job, url, job_id, deadline_s, on_accepted=None):
             0.01, float(result.get("retry_after_ms", 1000)) / 1000)))
 
 
-async def run(jobs, cfg, output, run_id, status_records=None):
+async def run(jobs, cfg, output, run_id, status_records=None, host_records=None):
     results = [None] * len(jobs)
     error_limit = cfg.getint("max_errors", fallback=0)
     model_error_limit = cfg.getint("max_errors_per_model", fallback=0)
@@ -363,6 +364,27 @@ async def run(jobs, cfg, output, run_id, status_records=None):
         except asyncio.CancelledError:
             raise
 
+    async def capture_host_capacity():
+        endpoint = urlparse(cfg["url"])
+        host_url = "http://" + endpoint.netloc + "/api/v1/host_cache"
+        def snapshot():
+            with urlopen(host_url, timeout=5) as response:
+                return json.load(response)
+        while not stopped.is_set():
+            try:
+                value = await asyncio.to_thread(snapshot)
+                host_records.append({"recv_monotonic_ns": time.monotonic_ns(), **value})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                host_records.append({"error": str(exc)})
+            try:
+                await asyncio.wait_for(stopped.wait(), cfg.getfloat("host_sample_interval_s", 1.0))
+            except asyncio.TimeoutError:
+                pass
+
+    host_task = (asyncio.create_task(capture_host_capacity())
+                 if host_records is not None and cfg.getboolean("assert_host_capacity", False) else None)
     status_task = (asyncio.create_task(capture_status())
                    if status_records is not None else None)
     loop = asyncio.get_running_loop()
@@ -382,9 +404,10 @@ async def run(jobs, cfg, output, run_id, status_records=None):
         stopped.set()
         stop_wait.cancel()
         await asyncio.gather(stop_wait, return_exceptions=True)
-        if status_task is not None:
-            status_task.cancel()
-            await asyncio.gather(status_task, return_exceptions=True)
+        for observer in (status_task, host_task):
+            if observer is not None:
+                observer.cancel()
+                await asyncio.gather(observer, return_exceptions=True)
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(sig)
     # Never call unsubmitted fixtures failed executions or silently omit them.
@@ -446,9 +469,11 @@ def main():
         (directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
         with tempfile.TemporaryDirectory(prefix="fb-testset-") as fixtures:
             FIXTURE_DIR = fixtures
-            status_records = []
+            status_records, host_records = [], []
             results = asyncio.run(run(jobs, cfg, directory / "jobs.jsonl", run_id,
-                                      status_records))
+                                      status_records, host_records))
+            (directory / "host_capacity.jsonl").write_text(
+                "".join(json.dumps(record) + "\n" for record in host_records))
             with (directory / "status.jsonl").open("w") as stream:
                 for record in status_records:
                     stream.write(json.dumps(record) + "\n")
@@ -469,6 +494,32 @@ def main():
             "daemon log did not append after the captured offset; telemetry window is invalid")
     if cfg.getboolean("assert_status", fallback=False) and not status_records:
         assertion_failures.append("status assertions requested but no status_update was captured")
+    if cfg.getboolean("assert_host_capacity", False):
+        if not host_records:
+            assertion_failures.append("host capacity requested but no snapshots captured")
+        borrowed = set()
+        expected_limit = cfg.getint("host_domain_limit_bytes", 0)
+        for position, record in enumerate(host_records):
+            pools = record.get("pools")
+            if record.get("error") or not isinstance(pools, list) or not pools:
+                assertion_failures.append(f"host snapshot {position}: invalid or failed response")
+                continue
+            for pool in pools:
+                keys = ("domain_limit_bytes", "domain_resident_bytes", "domain_pending_bytes",
+                        "resident_bytes", "pending_bytes", "retention_target_bytes")
+                if any(not isinstance(pool.get(key), int) or pool[key] < 0 for key in keys):
+                    assertion_failures.append(f"host snapshot {position}: missing capacity fields")
+                    continue
+                limit = pool["domain_limit_bytes"]
+                if not limit or pool["domain_resident_bytes"] + pool["domain_pending_bytes"] > limit:
+                    assertion_failures.append(f"host snapshot {position}: physical host capacity exceeded")
+                if expected_limit and limit != expected_limit:
+                    assertion_failures.append(f"host snapshot {position}: unexpected domain limit {limit}")
+                if pool["resident_bytes"] + pool["pending_bytes"] > pool["retention_target_bytes"]:
+                    borrowed.add(str(pool.get("id")))
+        required = {value.strip() for value in cfg.get("host_borrow_pools", "").split(",") if value.strip()}
+        if not required.issubset(borrowed):
+            assertion_failures.append(f"host retention borrowing not observed for {sorted(required - borrowed)}")
     for position, status in enumerate(status_records):
         advertised = collections.Counter()
         for group in status.get("slots_v2", []) or []:

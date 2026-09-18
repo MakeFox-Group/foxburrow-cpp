@@ -1,0 +1,36 @@
+{"kind":"generate","model":"novaFurryXL_V160","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork ","_case":"host-pressure-0-0-clean","_max_wall_s":240}
+{"kind":"generate","model":"novaFurryXL_V160","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork <lora:papercut_sdxl:0.6>","_case":"host-pressure-0-0-paper","_max_wall_s":240}
+{"kind":"generate","model":"novaFurryXL_V160","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork <lora:sd_xl_offset:0.25>","_case":"host-pressure-0-0-offset","_max_wall_s":240}
+{"kind":"tag","_case":"host-pressure-0-0-tag","model":"JTP-3","width":512,"height":512,"threshold":0,"top_k":50,"_max_wall_s":180}
+{"kind":"bgremove","_case":"host-pressure-0-0-bg","model":"RMBG-2.0","width":768,"height":512,"_max_wall_s":180}
+{"kind":"upscale","_case":"host-pressure-0-0-upscale","model":"RealESRGAN_x2plus","upscaler":"RealESRGAN_x2plus","width":512,"height":768,"_max_wall_s":180}
+{"kind":"generate","model":"yiffymix_v52XL","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork ","_case":"host-pressure-0-1-clean","_max_wall_s":240}
+{"kind":"generate","model":"yiffymix_v52XL","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork <lora:papercut_sdxl:0.6>","_case":"host-pressure-0-1-paper","_max_wall_s":240}
+{"kind":"generate","model":"yiffymix_v52XL","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork <lora:sd_xl_offset:0.25>","_case":"host-pressure-0-1-offset","_max_wall_s":240}
+{"kind":"tag","_case":"host-pressure-0-1-tag","model":"JTP-3","width":512,"height":512,"threshold":0,"top_k":50,"_max_wall_s":180}
+{"kind":"bgremove","_case":"host-pressure-0-1-bg","model":"RMBG-2.0","width":768,"height":512,"_max_wall_s":180}
+{"kind":"upscale","_case":"host-pressure-0-1-upscale","model":"RealESRGAN_x2plus","upscaler":"RealESRGAN_x2plus","width":512,"height":768,"_max_wall_s":180}
+{"kind":"generate","model":"novaFurryXL_V120","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork ","_case":"host-pressure-0-2-clean","_max_wall_s":240}
+{"kind":"generate","model":"novaFurryXL_V120","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork <lora:papercut_sdxl:0.6>","_case":"host-pressure-0-2-paper","_max_wall_s":240}
+{"kind":"generate","model":"novaFurryXL_V120","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork <lora:sd_xl_offset:0.25>","_case":"host-pressure-0-2-offset","_max_wall_s":240}
+{"kind":"tag","_case":"host-pressure-0-2-tag","model":"JTP-3","width":512,"height":512,"threshold":0,"top_k":50,"_max_wall_s":180}
+{"kind":"bgremove","_case":"host-pressure-0-2-bg","model":"RMBG-2.0","width":768,"height":512,"_max_wall_s":180}
+{"kind":"upscale","_case":"host-pressure-0-2-upscale","model":"RealESRGAN_x2plus","upscaler":"RealESRGAN_x2plus","width":512,"height":768,"_max_wall_s":180}
+{"kind":"generate","model":"novaFurryXL_V160","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork ","_case":"host-pressure-1-0-clean","_max_wall_s":240}
+{"kind":"generate","model":"novaFurryXL_V160","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork <lora:papercut_sdxl:0.6>","_case":"host-pressure-1-0-paper","_max_wall_s":240}
+{"kind":"generate","model":"novaFurryXL_V160","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork <lora:sd_xl_offset:0.25>","_case":"host-pressure-1-0-offset","_max_wall_s":240}
+{"kind":"tag","_case":"host-pressure-1-0-tag","model":"JTP-3","width":512,"height":512,"threshold":0,"top_k":50,"_max_wall_s":180}
+{"kind":"bgremove","_case":"host-pressure-1-0-bg","model":"RMBG-2.0","width":768,"height":512,"_max_wall_s":180}
+{"kind":"upscale","_case":"host-pressure-1-0-upscale","model":"RealESRGAN_x2plus","upscaler":"RealESRGAN_x2plus","width":512,"height":768,"_max_wall_s":180}
+{"kind":"generate","model":"yiffymix_v52XL","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork ","_case":"host-pressure-1-1-clean","_max_wall_s":240}
+{"kind":"generate","model":"yiffymix_v52XL","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork <lora:papercut_sdxl:0.6>","_case":"host-pressure-1-1-paper","_max_wall_s":240}
+{"kind":"generate","model":"yiffymix_v52XL","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork <lora:sd_xl_offset:0.25>","_case":"host-pressure-1-1-offset","_max_wall_s":240}
+{"kind":"tag","_case":"host-pressure-1-1-tag","model":"JTP-3","width":512,"height":512,"threshold":0,"top_k":50,"_max_wall_s":180}
+{"kind":"bgremove","_case":"host-pressure-1-1-bg","model":"RMBG-2.0","width":768,"height":512,"_max_wall_s":180}
+{"kind":"upscale","_case":"host-pressure-1-1-upscale","model":"RealESRGAN_x2plus","upscaler":"RealESRGAN_x2plus","width":512,"height":768,"_max_wall_s":180}
+{"kind":"generate","model":"novaFurryXL_V120","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork ","_case":"host-pressure-1-2-clean","_max_wall_s":240}
+{"kind":"generate","model":"novaFurryXL_V120","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork <lora:papercut_sdxl:0.6>","_case":"host-pressure-1-2-paper","_max_wall_s":240}
+{"kind":"generate","model":"novaFurryXL_V120","width":1024,"height":1024,"steps":20,"cfg":6,"sampler":"euler_a","seed":946001,"prompt":"a paper sculpture of a fox in a forest, intricate layered artwork <lora:sd_xl_offset:0.25>","_case":"host-pressure-1-2-offset","_max_wall_s":240}
+{"kind":"tag","_case":"host-pressure-1-2-tag","model":"JTP-3","width":512,"height":512,"threshold":0,"top_k":50,"_max_wall_s":180}
+{"kind":"bgremove","_case":"host-pressure-1-2-bg","model":"RMBG-2.0","width":768,"height":512,"_max_wall_s":180}
+{"kind":"upscale","_case":"host-pressure-1-2-upscale","model":"RealESRGAN_x2plus","upscaler":"RealESRGAN_x2plus","width":512,"height":768,"_max_wall_s":180}

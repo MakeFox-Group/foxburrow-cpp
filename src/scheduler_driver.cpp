@@ -344,9 +344,45 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             // Drain toward the next GPU operation. Requiring every operation
             // to fit one card defeats independently placed stages with distinct
             // device restrictions, and cannot drain their next destination.
-            for (const int lane : card.lane_indices())
-                if ((!pin || *pin == lane) && gpu_stage_allowed(lane, *stage)) return true;
-            return false;
+            bool policy_allowed = false;
+            for (const int lane : card.lane_indices()) {
+                if ((!pin || *pin == lane) && gpu_stage_allowed(lane, *stage)) {
+                    policy_allowed = true;
+                    break;
+                }
+            }
+            if (!policy_allowed) return false;
+
+            // Policy eligibility alone is insufficient once the next stage is
+            // ready. A video may denoise on a smaller card and then require a
+            // larger card for its exact VAE plan. Keeping the drain attached
+            // to the old reservation lets image work continually refill the
+            // only card that can execute the tail, leaving the video between
+            // stages until the stall watchdog fires. Use the same exact stage
+            // alternatives as placement and reject cards whose carved arena
+            // cannot ever hold even the smallest complete representation. This
+            // is a structural test only: current occupants are precisely what
+            // the drain is intended to stop replenishing.
+            if (state == StageState::Ready) {
+                try {
+                    const auto inputs = stage->retained_inputs(bus_);
+                    const auto alternatives = stage->resource_plans_for_inputs(card, inputs);
+                    const auto capacity = card.arena_total_vram();
+                    const bool structurally_fits = std::ranges::any_of(
+                        alternatives, [&](const StageResourcePlan& plan) {
+                            return plan.complete && (capacity == 0 || plan.total_bytes() <= capacity);
+                        });
+                    if (!structurally_fits) return false;
+                } catch (const std::exception& error) {
+                    // Placement owns terminal resource-plan errors. A drain
+                    // probe must not fail a job, but it also must not preserve
+                    // a stale card choice after exact planning has rejected it.
+                    spdlog::debug("[video-drain] exact fit probe deferred job={} stage={} cuda={}: {}",
+                                  job.id(), stage->id(), card.cuda_index(), error.what());
+                    return false;
+                }
+            }
+            return true;
         }
         const auto* traits = FamilyRegistry::instance().find(job.family());
         if (!traits || !traits->defining_stage) return false;

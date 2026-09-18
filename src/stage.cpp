@@ -645,6 +645,18 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
     torch::Tensor result;
     const auto transfer_start = std::chrono::steady_clock::now();
     try {
+        // CPU preparation runs on an ordinary host pool whose threads may not
+        // have entered CUDA yet. CUDAGuard first queries the current runtime
+        // device, which is invalid until such a thread owns a primary context.
+        // Attach the first device this transfer will touch; existing CUDA
+        // threads keep normal guard restoration semantics.
+        CUcontext context = nullptr;
+        if (cuCtxGetCurrent(&context) == CUDA_SUCCESS && !context) {
+            const int device = source.defined() && source.is_cuda()
+                ? source.device().index()
+                : (want_device.is_cuda() ? want_device.index() : -1);
+            if (device >= 0) C10_CUDA_CHECK(cudaSetDevice(device));
+        }
         if (ready && source.defined()) {
             auto& event = *static_cast<c10::cuda::CUDAEvent*>(ready.get());
             if (!source.is_cuda()) {

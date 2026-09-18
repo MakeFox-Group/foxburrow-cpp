@@ -139,8 +139,10 @@ struct StageResourcePlan {
     }
     [[nodiscard]] std::size_t workspace_bytes() const {
         if (workspace_reuse_bytes)
-            return checked_resource_add(checked_resource_add(input_copy_bytes,
-                transient_load_bytes), workspace_reuse_bytes);
+            return checked_resource_add(
+                checked_resource_add(checked_resource_add(input_copy_bytes,
+                    transient_load_bytes), workspace_reuse_bytes),
+                library_workspace_bytes);
         std::size_t n = input_copy_bytes;
         for (const auto value : {output_bytes, activation_bytes,
                                  library_workspace_bytes, transient_load_bytes})

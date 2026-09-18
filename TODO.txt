@@ -415,3 +415,17 @@ NATIVE SDPA IMPLEMENTATION — SOURCE REVIEW / BUILD PENDING
     Flash implementation; full attention must not break LSE consumers.
 [ ] Review/build then real daemon acceptance. Native support, pixel quality,
     memory accounting, performance and concurrency are not yet proven.
+
+NATIVE SDPA REAL WORKLOAD RESULT
+
+[x] 4d80f5e2 build passed. e45e53c179e74798acb55dbeb8885331 completed
+    12/12 massive images with zero tripwires and all placement/cohort checks.
+    Native cuDNN width-64 plans were selected with zero declared workspace.
+    Throughput still FAILED: 7.293s/image versus 7.393 prior unprofiled run.
+    The small observed difference is not proof of a material speedup.
+[x] Visually inspect one actual 2048 output: recognizable requested fox portrait,
+    no obvious black/NaN/tile corruption. This is limited visual evidence only.
+[x] Daemon stopped normally; no live workload or restart loop remains.
+[ ] Remove GN layout round trips coherently: direct NHWC half/BF16 normalization
+    with exact scratch tracing, preserve intermediate rounding for fused SiLU,
+    and carry NHWC through spatial-transformer output. Do not lower precision.

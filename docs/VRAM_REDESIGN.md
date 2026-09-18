@@ -2409,6 +2409,17 @@ stages while retaining per-attempt claims, per-request random streams,
 cancellation fencing, resource accounting and one latent publication per
 original stage.
 
+Commit `6311fb13` replaces copied request-image byte vectors with immutable
+shared `EncodedImageBytes` ownership. HTTP moves the Beast `string_body`
+allocation into the request owner, and WebSocket binary handling moves the
+completed `flat_buffer` allocation rather than materializing a string and then
+a vector. Atomic tagger, upscaler and background-removal preparation release
+their encoded source after publishing the prepared tensors. Generate-family
+requests share the same owner across copied parameter snapshots. This source
+checkpoint is pushed but not yet built or exercised. Binding those transport
+allocations to authoritative host accounting and releasing generation inputs
+after all preparation consumers publish remain open.
+
 
 ### Anima repeat divergence localized to Qwen attention selection (source fix pending validation)
 

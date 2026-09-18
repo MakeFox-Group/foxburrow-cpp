@@ -362,3 +362,9 @@ BUILD DEPENDENCY RELEASE BLOCKER:
 [ ] Restore compatible SDXL denoise-stage fusion with exact per-request random
     streams, attempt ownership, cancellation, accounting and split publication.
     Four independent CFG streams are the measured launch-bound throughput loss.
+[x] Remove HTTP and WebSocket full-payload copy chains with immutable shared
+    encoded-image ownership; atomic preparation releases its source bytes.
+    Source checkpoint6311fb13 is pushed; build/workload proof remains pending.
+[ ] Fund transport-owned encoded inputs in the authoritative host ledger and
+    release generation-family source bytes when all CPU preparation consumers
+    have published their derived inputs.

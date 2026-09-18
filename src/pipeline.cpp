@@ -1854,8 +1854,20 @@ SDXLPipeline::generate_base_batch_no_decode(
         const auto scheduler = item.request->scheduler.empty()
             ? std::optional<SigmaScheduler>{SigmaScheduler::Karras}
             : parse_scheduler(item.request->scheduler);
+        const auto resolved_prediction = item.request->prediction == PredictionType::Epsilon
+            && detected_v_prediction() ? PredictionType::VPrediction : item.request->prediction;
+        const auto first_prediction = first_request->prediction == PredictionType::Epsilon
+            && detected_v_prediction() ? PredictionType::VPrediction : first_request->prediction;
+        const int resolved_zsnr = item.request->zsnr < 0
+            ? (detected_ztsnr() ? 1 : 0) : item.request->zsnr;
+        const int first_zsnr = first_request->zsnr < 0
+            ? (detected_ztsnr() ? 1 : 0) : first_request->zsnr;
         if (!sampler || !scheduler || *sampler != *first_sampler
             || *scheduler != *first_scheduler || *sampler != Sampler::EulerA
+            || item.request->width != first_request->width
+            || item.request->height != first_request->height
+            || item.request->steps != first_request->steps
+            || resolved_prediction != first_prediction || resolved_zsnr != first_zsnr
             || !item.request->init_image.empty() || !item.request->init_mask.empty()
             || item.request->subseed_strength != 0.0f
             || item.request->cache_interval > 1

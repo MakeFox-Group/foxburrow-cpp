@@ -1514,6 +1514,18 @@ bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
     const auto bs = br.sampler.empty() ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(br.sampler);
     const auto ac = ar.scheduler.empty() ? std::optional<SigmaScheduler>{SigmaScheduler::Karras} : parse_scheduler(ar.scheduler);
     const auto bc = br.scheduler.empty() ? std::optional<SigmaScheduler>{SigmaScheduler::Karras} : parse_scheduler(br.scheduler);
+    const auto actx = SdxlBaseContextRegistry::instance().get(aj->attempt_id());
+    const auto bctx = SdxlBaseContextRegistry::instance().get(bj->attempt_id());
+    if (!actx || !bctx) return false;
+    const auto ap = actx->encoded.by_text.find(ar.positive_prompt);
+    const auto an = actx->encoded.by_text.find(ar.negative_prompt);
+    const auto bp = bctx->encoded.by_text.find(br.positive_prompt);
+    const auto bn = bctx->encoded.by_text.find(br.negative_prompt);
+    if (ap == actx->encoded.by_text.end() || an == actx->encoded.by_text.end()
+        || bp == bctx->encoded.by_text.end() || bn == bctx->encoded.by_text.end()) return false;
+    const int chunks = ap->second.num_chunks;
+    if (an->second.num_chunks != chunks || bp->second.num_chunks != chunks
+        || bn->second.num_chunks != chunks) return false;
     return as && bs && ac && bc && *as == *bs && *ac == *bc
         && ar.width == br.width && ar.height == br.height && ar.steps == br.steps
         && ar.prediction == br.prediction && ar.zsnr == br.zsnr

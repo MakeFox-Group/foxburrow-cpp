@@ -21,9 +21,13 @@ PERFORMANCE COMPLETION AUDIT — STILL OPEN
     Run 1c9b073592784f4aa2cc599b4b22e461 has 74.020 seconds of base/hires
     denoise union versus 0.699 seconds of UNet loading. Stage breakdown is in
     docs/performance/SDXL_2048_STAGE_COSTS_20260918.tsv.
-[ ] Capture a scoped native CUPTI trace of this massive workload, then optimize
-    its dominant denoise execution costs. Existing Nsight SQLite captures have
-    no CUDA data; do not repeat that failed profiling method.
+[x] Capture a native CUPTI trace of this massive workload. Run 6b6ffd0b
+    completed 12 outputs and captured 750464 records without drops/errors.
+    Full kernel aggregates are committed in docs/performance.
+[ ] Resolve costly convolution engine/layout selection: FP16 and BF16 SGEMM
+    groups account for 13.675 and 12.461 kernel-seconds. Correlate geometry
+    before changing plans; preserve precision, accounting and sm120 exclusions.
+    Finish the coherent implementation batch before another workload run.
 
 RULE FOR REPEATED FAILURES
 

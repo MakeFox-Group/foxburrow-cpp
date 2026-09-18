@@ -20,7 +20,6 @@
 #pragma once
 
 #include "foxburrow/residency.hpp"
-#include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/vmm_space.hpp"
 #include "foxburrow/cpu_meter.hpp"
 #include "foxburrow/model_family.hpp"   // card_accepts_family
@@ -215,7 +214,8 @@ public:
     [[nodiscard]] std::size_t stage_claim_headroom() const;
     struct ComponentProducerQuote {
         std::string stage;
-        ComponentTransferDemand component;
+        ComponentPayloadHash payload;
+        int copy_lane = -1;
         double remaining_upload_ms = 0.0;
     };
     std::vector<ComponentProducerQuote> component_producer_quotes() const;
@@ -641,7 +641,7 @@ private:
         fb::VmmSpace::ExecutionBudget budget{};
         std::chrono::steady_clock::time_point predicted_completion{};
         std::chrono::steady_clock::time_point predicted_upload_ready{};
-        std::vector<ComponentTransferDemand> transfer_producers;
+        std::vector<std::pair<ComponentPayloadHash, int>> transfer_producers;
         // Only exact resident payloads earn sharing credit. Unresolved and
         // differently represented copies remain charged independently.
         std::vector<fb::VmmSpace::SharedAllocation> shared;

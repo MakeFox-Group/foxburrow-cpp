@@ -389,11 +389,11 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
             sum.minimum_bound |= component.minimum_forward_bound;
         }
     }
-    std::unordered_map<ContentKey, double, ContentKeyHash> producer_waits;
+    std::unordered_map<ComponentPayloadHash, double> producer_waits;
     for (const auto& producer : card.component_producer_quotes()) {
-        if (producer.stage == stage_id || !producer.component.resident_key.valid()
-            || (producer.component.copy_lane >= 0 && producer.component.copy_lane != copy_lane)) continue;
-        auto [position, inserted] = producer_waits.emplace(producer.component.resident_key,
+        if (producer.stage == stage_id || !producer.payload.valid()
+            || (producer.copy_lane >= 0 && producer.copy_lane != copy_lane)) continue;
+        auto [position, inserted] = producer_waits.emplace(producer.payload,
                                                           producer.remaining_upload_ms);
         if (!inserted) position->second = std::min(position->second, producer.remaining_upload_ms);
     }
@@ -495,7 +495,7 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
             bool minimum_bound = false;
             for (const auto& component : plan.component_transfers) {
                 const bool resident_present = resident_components.at(component.resident_key);
-                const auto producer = producer_waits.find(component.resident_key);
+                const auto producer = producer_waits.find(component.resident_key.hash);
                 if (!plan.streamed && !resident_present && producer != producer_waits.end()) {
                     // This is only single-flight transfer pricing. The full
                     // cold execution budget remains charged until publication.

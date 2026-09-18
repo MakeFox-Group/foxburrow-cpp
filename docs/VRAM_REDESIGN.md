@@ -2307,3 +2307,18 @@ and absent overlap. Separate local anima:2 overlays are prepared; original
 INI remains unchanged. Bounded INI-controlled stage output fingerprints
 will locate first numerical divergence before any tolerance change.
 Same build9 is now starting bounded4GiB host + GPU-streaming acceptance.
+
+Build9 bounded host plus GPU streaming8469cd721c27435d87a700ac7765d28b
+PASS4/4, zero scoped tripwires,4GiB host domain. verify_host_blocks.py
+--bounded-representation streamed PASS exact decoded pixels against
+full-host resident2d80c19780aa4a9d8ebe0cac5bd31967 and private session
+proof. This constrained-domain run is serialized by its host promises;
+peak1 is reported honestly and is not a two-session proof. Daemon stopped
+cleanly after active_jobs emptied.
+Build10 at12267b62 initially exposed a new header dependency cycle through
+ContentKey/model/Gpu. Producer quotes now carry exact payload digest plus
+copy lane directly, removing that cycle without changing sharing credit.
+The corrected consolidated build is running; all C++ writers remain frozen.
+New compare_stage_fingerprints.py compares completed run outputs and
+identical repeats, reporting the first exact stage/slot divergence.
+Dedicated Anima2 fingerprint overlays are prepared; original INI unchanged.

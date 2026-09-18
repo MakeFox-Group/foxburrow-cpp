@@ -1218,7 +1218,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 if (!selection->plan.streamed && selection->transfer_cost_ms > 0.0
                     && std::isfinite(selection->transfer_cost_ms)
                     && selection->transfer_cost_ms < representable_ms) {
-                    found->second.transfer_producers = selection->plan.component_transfers;
+                    for (const auto& component : selection->plan.component_transfers)
+                        found->second.transfer_producers.emplace_back(component.resident_key.hash, component.copy_lane);
                     found->second.predicted_upload_ready = claim_time +
                         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                             std::chrono::duration<double, std::milli>(selection->transfer_cost_ms));
@@ -1337,8 +1338,8 @@ std::vector<Gpu::ComponentProducerQuote> Gpu::component_producer_quotes() const 
     for (const auto& [id, claim] : stage_claims_) {
         if (!claim.budget.total() || claim.predicted_upload_ready <= now) continue;
         const auto remaining = std::chrono::duration<double, std::milli>(claim.predicted_upload_ready - now).count();
-        for (const auto& component : claim.transfer_producers)
-            quotes.push_back({id, component, remaining});
+        for (const auto& [payload, lane] : claim.transfer_producers)
+            quotes.push_back({id, payload, lane, remaining});
     }
     return quotes;
 }

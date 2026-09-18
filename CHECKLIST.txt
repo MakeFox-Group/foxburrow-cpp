@@ -331,3 +331,9 @@ BUILD DEPENDENCY RELEASE BLOCKER:
     hires conditioning and paste-back with real work and finite host pressure.
 [ ] Confirm CPU mask-feather/crop parity against prior real outputs; source
     review alone does not prove equivalent floating accumulation.
+
+[x] Prove plain bounded host source together with GPU streaming: build9
+    4GiB run8469cd721c27435d87a700ac7765d28b passed4/4, exact pixel
+    parity to full-host resident baseline, with valid private session.
+[ ] Resolve Anima identical-repeat and resident/streamed pixel divergence;
+    first-divergence fingerprints and corrected Anima2 test overlays ready.

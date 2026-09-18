@@ -1,0 +1,1 @@
+{"cfg": 6, "height": 1024, "kind": "generate", "model": "novaFurryXL_V160", "prompt": "a fox sitting beside a stone wall", "sampler": "euler_a", "seed": 978210, "steps": 20, "width": 1024, "gpu": 0}

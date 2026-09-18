@@ -37,6 +37,59 @@ class Session:
                 return event
 
 
+def verify_placement(job, events, require_gpu=True):
+    devices = {event.get('gpu_uuid') for event in events
+               if event.get('gpu_uuid') not in (None, '', 'CPU')}
+    forbidden = job.get('_forbidden_gpu_uuid')
+    required = job.get('_required_gpu_uuid')
+    if forbidden and forbidden in devices:
+        raise ValueError('lifecycle work executed on forbidden GPU: ' + forbidden)
+    if required and (devices - {required} or (require_gpu and required not in devices)):
+        raise ValueError('lifecycle work has unexpected GPU placement: ' + str(sorted(devices)))
+
+
+async def cancellation_boundary(session, job_id, target, cfg):
+    if target == 'accepted':
+        return {'stage': target, 'observed_ns': time.monotonic_ns()}
+    event = await session.until(lambda e: str(e.get('job_id', '')) == job_id and
+        ((e.get('type') == 'job_event' and target == str(e.get('stage_kind', e.get('stage', ''))))
+         or e.get('type') == 'result_ready'))
+    if event.get('type') == 'result_ready':
+        raise ValueError('requested cancellation stage was never observed: ' + target)
+    delay = cfg.getfloat('cancel_delay_ms_' + target.lower(), cfg.getfloat('cancel_delay_ms', 0)) / 1000
+    delta = cfg.getfloat('cancel_progress_delta_' + target.lower(), cfg.getfloat('cancel_progress_delta', 0))
+    if delay < 0 or delta < 0:
+        raise ValueError('cancellation delay and progress delta must be nonnegative')
+    start = time.monotonic()
+    initial = float(event.get('progress_pct', 0))
+    progress = initial
+    deadline = start + cfg.getfloat('deadline_s', 180)
+    while time.monotonic() < start + delay or progress < initial + delta:
+        now = time.monotonic()
+        if now >= deadline:
+            raise TimeoutError('cancellation progress condition never observed: ' + target)
+        wait = min(deadline - now, max(.001, start + delay - now)) if progress >= initial + delta else deadline - now
+        try:
+            event = await asyncio.wait_for(session.until(lambda e: str(e.get('job_id', '')) == job_id), wait)
+        except asyncio.TimeoutError:
+            continue
+        if event.get('type') == 'result_ready' or (event.get('type') == 'stage_timing' and event.get('stage') == target):
+            raise ValueError('target stage finished before cancellation condition: ' + target)
+        if event.get('type') == 'job_event':
+            state = event.get('new_state')
+            if state in ('done', 'failed', 'cancelled'):
+                raise ValueError('job became terminal before cancellation condition: ' + str(event))
+            stage = str(event.get('stage_kind', event.get('stage', '')))
+            if stage and stage != target and not stage.startswith('LOAD_'):
+                raise ValueError('job advanced beyond cancellation target: ' + stage)
+            if stage == target:
+                progress = max(progress, float(event.get('progress_pct', progress)))
+    return {'stage': target, 'observed_ns': time.monotonic_ns(),
+            'elapsed_ms': (time.monotonic() - start) * 1000,
+            'initial_progress': initial, 'cancel_progress': progress,
+            'required_delay_ms': delay * 1000, 'required_progress_delta': delta}
+
+
 async def exercise(cfg, out, evidence, results):
     url = cfg['url']
     if urlparse(url).hostname not in ('localhost', '127.0.0.1', '::1'):
@@ -48,13 +101,17 @@ async def exercise(cfg, out, evidence, results):
     workload.RESULT_DIR.mkdir()
     run_id = uuid.uuid4().hex
     connect = lambda: websockets.connect(url, max_size=512*1024*1024, close_timeout=2)
-    for target in [s.strip() for s in cfg['cancel_stages'].split(',') if s.strip()]:
+    targets = [s.strip() for s in cfg['cancel_stages'].split(',') if s.strip()]
+    if not targets:
+        raise ValueError('cancel_stages must contain at least one boundary')
+    for target in targets:
         jid = 'lifecycle-' + run_id + '-' + target
         claim = {'type': 'claim', 'req_id': jid + '-1', 'job_id': jid,
                  'kind': job['kind'], 'params': params,
                  'attempt_epoch': {'gen': 1, 'seq': 1}, 'payload_bytes': 0}
-        async with connect() as ws:
+        async with connect() as ws, connect() as cancel_ws:
             s = Session(ws, evidence, timeout)
+            cancel_session = Session(cancel_ws, evidence, timeout)
             try:
                 # Readiness refusals can precede acceptance; an accepted failure
                 # is never resubmitted into a passing result.
@@ -65,33 +122,47 @@ async def exercise(cfg, out, evidence, results):
                                           e.get('type') in ('claim_ok', 'claim_error'))
                     if event['type'] == 'claim_ok':
                         break
-                    if event.get('code') not in ('cold_model', 'model_not_ready', 'busy', 'wont_fit'):
+                    if event.get('code') not in ('cold_model', 'cold_infeasible', 'capacity', 'draining', 'wont_fit'):
                         raise ValueError('claim rejected: ' + str(event))
                     if time.monotonic() >= deadline:
                         raise TimeoutError('claim never became ready')
                     await asyncio.sleep(min(2, max(.05, event.get('retry_after_ms', 1000)/1000)))
-                if target != 'accepted':
-                    event = await s.until(lambda e: str(e.get('job_id', '')) == jid and
-                        ((e.get('type') == 'job_event' and target in str(e.get('stage_kind', e.get('stage', ''))))
-                         or e.get('type') == 'result_ready'))
-                    if event.get('type') == 'result_ready':
-                        raise ValueError('requested cancellation stage was never observed: ' + target)
-                # Cancellation follows the attempt rather than a socket, so a
-                # reconnected bot can still stop the exact work it submitted.
-                async with connect() as cancel_ws:
-                    cancel_session = Session(cancel_ws, evidence, timeout)
-                    await cancel_session.send({'type': 'cancel', 'job_id': jid,
-                                               'attempt_epoch': {'gen': 1, 'seq': 1}})
-                    ack = await cancel_session.until(lambda e: e.get('type') == 'ack' and
-                        e.get('of') == 'cancel' and e.get('job_id') == jid)
-                    if not ack.get('ok'):
-                        raise ValueError('reconnected epoch cancel was not accepted: ' + str(ack))
+                boundary = await cancellation_boundary(s, jid, target, cfg)
+                boundary_end = len(evidence)
+                # The independent cancellation connection is established before
+                # claiming work, so no handshake delays the observed trigger.
+                boundary['cancel_sent_ns'] = time.monotonic_ns()
+                boundary['cancel_sent_wall_ms'] = time.time_ns() / 1000000
+                await cancel_session.send({'type': 'cancel', 'job_id': jid,
+                                           'attempt_epoch': {'gen': 1, 'seq': 1}})
+                ack = await cancel_session.until(lambda e: e.get('type') == 'ack' and
+                    e.get('of') == 'cancel' and e.get('job_id') == jid)
+                boundary['cancel_ack_ns'] = time.monotonic_ns()
+                boundary['cancel_ack_wall_ms'] = time.time_ns() / 1000000
+                if not ack.get('ok'):
+                    raise ValueError('reconnected epoch cancel was not accepted: ' + str(ack))
+                terminal_event = await s.until(lambda e: e.get('job_id') == jid and
+                    e.get('type') == 'job_event' and e.get('new_state') in ('cancelled', 'failed', 'done'))
+                if terminal_event.get('new_state') != 'cancelled':
+                    raise ValueError('target finished before cancellation: ' + str(terminal_event))
+                for row in evidence[boundary_end:]:
+                    frame = row.get('frame', {})
+                    if frame.get('job_id') != jid or target == 'accepted':
+                        continue
+                    if frame.get('type') == 'stage_timing' and frame.get('stage') == target:
+                        if float(frame.get('ended_at_ms', 0)) < boundary['cancel_ack_wall_ms']:
+                            raise ValueError('target completed before cancellation acknowledgement: ' + target)
+                    if frame.get('type') == 'job_event' and frame.get('new_state') not in ('cancelled', 'failed', 'done'):
+                        stage = str(frame.get('stage_kind', frame.get('stage', '')))
+                        if stage and stage != target and not stage.startswith('LOAD_'):
+                            raise ValueError('cancellation reached a later stage: ' + stage)
+                boundary['proof'] = 'observed-stage trigger and cancellation acknowledgement; not individual kernel interruption'
                 # Verify retained terminal state through a new production connection.
                 async with connect() as recovered:
                     r = Session(recovered, evidence, timeout)
                     snapshot = await r.until(lambda e: any(t.get('id') == jid for t in e.get('terminal_jobs', [])))
                     terminal = next(t for t in snapshot['terminal_jobs'] if t['id'] == jid)
-                    if terminal.get('state') != 'cancelled' or terminal.get('epoch_seq') != 1:
+                    if terminal.get('state') != 'cancelled' or terminal.get('epoch_gen') != 1 or terminal.get('epoch_seq') != 1:
                         raise ValueError('reconnect terminal differs from cancelled attempt: ' + str(terminal))
                     # A replay must not run the cancelled generation again.
                     await r.send(claim)
@@ -135,7 +206,9 @@ async def exercise(cfg, out, evidence, results):
                                                     on_accepted=prove_stale_cancellation_fenced)
                 if completed['status'] != 'ok':
                     raise ValueError('replacement failed: ' + str(completed))
-                results.append({'job_id': jid, 'stage': target, 'cancelled': True,
+                verify_placement(job, completed.get('events', []))
+                verify_placement(job, [row['frame'] for row in evidence if row.get('frame', {}).get('job_id') == jid], False)
+                results.append({'job_id': jid, 'stage': target, 'boundary': boundary, 'cancelled': True,
                                 'reconnect': True, 'replay_fenced': True,
                                 'stale_cancel_fenced': True, 'bare_cancel_rejected': True,
                                 'reconnected_cancel': True, 'stale_rest_cancel_fenced': True,
@@ -150,6 +223,7 @@ async def exercise(cfg, out, evidence, results):
     completed = await workload.run_job(job, url, 'lifecycle-' + run_id + '-completion', timeout)
     if completed['status'] != 'ok':
         raise ValueError('post-cancellation real work failed: ' + str(completed))
+    verify_placement(job, completed.get('events', []))
     return results, completed, evidence
 
 
@@ -184,10 +258,12 @@ def main():
         (out / 'events.json').write_text(json.dumps(evidence, indent=2))
         summary['tripwires'] = [line for line in window.splitlines() if workload.TRIPWIRE.search(line)]
         held = set()
+        seen_attempts = set()
         reservation_errors = []
         for match in re.finditer(r'\[job-reservation\] action=(acquire|release) job=(lifecycle-\S+) attempt=(\d+) family=(\S+) cuda=(\d+)', window):
             action, jid, attempt_id, family, device = match.groups()
             key = (jid, attempt_id, family, device)
+            seen_attempts.add((jid, attempt_id))
             if action == 'acquire':
                 if key in held:
                     reservation_errors.append('duplicate reservation: ' + str(key))
@@ -197,6 +273,21 @@ def main():
             else:
                 held.remove(key)
         reservation_errors.extend('unreleased reservation: ' + str(key) for key in sorted(held))
+        completed_runs = [row['replacement'] for row in results]
+        if summary.get('completion'):
+            completed_runs.append(summary['completion'])
+        for completed in completed_runs:
+            attempts = set()
+            for timing in completed.get('stage_timings', []):
+                match = re.match(r'(.+)~(\d+)\.', timing.get('stage_id', ''))
+                if match and timing.get('gpu_index', -1) >= 0:
+                    attempts.add(match.groups())
+            if not attempts:
+                reservation_errors.append('missing completed-attempt stage identity')
+            reservation_errors.extend('missing completed-attempt reservation telemetry: ' + str(key)
+                for key in sorted(attempts - seen_attempts))
+        if not results:
+            reservation_errors.append('no completed cancellation cases')
         summary['reservation_errors'] = reservation_errors
         if summary['tripwires'] or after.st_ino != before.st_ino or after.st_size < before.st_size:
             summary['ok'] = False

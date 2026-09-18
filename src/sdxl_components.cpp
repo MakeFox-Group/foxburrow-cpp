@@ -86,7 +86,6 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
 
     std::shared_ptr<Encoder> model;
     { ShapeModuleConstructionScope shape; model = std::make_shared<Encoder>(); }
-    const auto before = allocated_bytes_on(dev);
     // A baked checkpoint's CLIP is a VARIANT of the clean master's bytes: fill
     // under this variant's own tenant (component_tenant(label_, subkind_), the
     // name the residency row and alloc_owner_name() use), or the slot carries
@@ -466,16 +465,16 @@ ModuleLayout sdxl_unet_layout(SDXLUNet& model) {
 }
 
 std::size_t sdxl_unet_convolution_repack_bytes(SDXLUNet& model) {
-    std::size_t peak = 0;
+    std::size_t pending = 0;
     for (const auto& entry : model->named_modules()) {
         const auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
         if (!convolution) continue;
         const auto& weight = convolution->weight;
         if ((weight.scalar_type() == at::kHalf || weight.scalar_type() == at::kBFloat16)
             && !weight.is_contiguous(at::MemoryFormat::ChannelsLast))
-            peak = std::max(peak, aligned_device_tensor_bytes(weight.nbytes()));
+            pending = checked_resource_add(pending, aligned_device_tensor_bytes(weight.nbytes()));
     }
-    return peak;
+    return pending;
 }
 
 DeviceCopy UnetModel::materialise(Gpu& g)
@@ -496,7 +495,6 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         throw std::logic_error("UNet block source differs from its current execution attempt");
     auto model = std::make_shared<SDXLUNet>(blocks_ ? make_sdxl_unet_shape(*blocks_, dtype_, tuning_)
         : make_sdxl_unet_shape(*this->master(), dtype_, tuning_));
-    const auto before = allocated_bytes_on(dev);
     const auto& st_ = tuning_;
     const int copy_lane = this->materialising_copy_lane();
     const std::string arena_tenant = component_tenant(label_, "unet")
@@ -550,8 +548,9 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     }
     if (!streamed_) {
         // This module has not been published to residency or another lane.
-        // Reuse each parameter's owned allocation, with one funded temporary
-        // filter at a time, instead of repacking it on every UNet forward.
+        // Reuse each parameter's owned allocation instead of repacking it on
+        // every UNet forward. All queued temporaries remain funded until
+        // their completion fences retire, even after tensor handles go away.
         // Upload and both copies use the stage stream; allocator retirement
         // fences keep the temporary alive until its final copy completes.
         fb::LifetimeScope temporary(fb::Lifetime::Transient);
@@ -578,10 +577,9 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             });
     }
 
-    const auto after = allocated_bytes_on(dev);
-    const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
-    const std::size_t module_bytes = resident_module_bytes(**model, dev);
-    const std::size_t measured     = streamed_ ? module_bytes : std::max(delta_bytes, module_bytes);
+    // Only this module owns these resident bytes. Device-wide allocation
+    // deltas also include sibling work and pending conversion temporaries.
+    const std::size_t measured = resident_module_bytes(**model, dev);
 
     if (dev.is_cuda() && measured > 0) {
         const double load_ms = std::chrono::duration<double, std::milli>(

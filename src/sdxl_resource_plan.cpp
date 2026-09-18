@@ -584,7 +584,7 @@ static std::vector<StageResourcePlan> build_sdxl_denoise_resource_plans(
             throw std::runtime_error("SDXL FP8 streaming requires native FP8 support on the selected device");
         if (!force_streamed) {
             auto resident = plan;
-            resident.transient_load_bytes = std::max(resident.transient_load_bytes,
+            resident.transient_load_bytes = checked_resource_add(resident.transient_load_bytes,
                 convolution_repack_bytes);
             alternatives.push_back(std::move(resident));
         }

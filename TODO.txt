@@ -275,3 +275,21 @@ RESIDENT UNET FILTER PREPARATION — SOURCE BATCH
     declare the exact largest filter temporary used during materialization.
 [ ] Measure whether this removes the observed direct-copy cost; those kernel
     groups also include activation conversion, so no speedup is claimed yet.
+
+Filter preparation first workload 489f54a9de574f5ea97166c4e4fd60f1 FAILED:
+3 errors, 1 interrupted, 8 not run; client stopped automatically. Daemon exited
+normally after SIGTERM. No retry or successful-throughput claim.
+
+The first denoise exceeded its workspace claim. Source review found the new
+load plan counted only the largest repack temporary although queued copies
+retain every temporary behind completion fences. It also found resident
+SDXL/CLIP accounting still used max(device-wide allocation delta, module bytes),
+which falsely counted conversion temporaries and sibling allocations as model
+residency (UNet logged 5007.9 MiB instead of its actual roughly 4897 MiB).
+
+[x] Fund the sum of exact filter temporaries through queued-copy completion;
+    add it to existing load scratch rather than taking the largest buffer.
+[x] Remove device-wide allocation delta from SDXL/CLIP resident byte accounting;
+    walk the actual module's distinct parameter/buffer storage only.
+[ ] Review the complete load/forward trace contract before rebuild or another
+    workload. The correction is source-only; no passing run yet.

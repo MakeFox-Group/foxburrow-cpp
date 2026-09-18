@@ -50,9 +50,15 @@ Temporary loopback test configurations do not replace that file. Production
 H3 settings and model files remain matched to Sucrose.
 
 The final image-conditioned H3 replays measured about 91 seconds for ten seconds
-of video and 42 seconds for five seconds. The five-second result does not meet
-the 30-second performance requirement. This batch addresses observed failures
-and stalls; it does not establish all historical performance gates.
+of video and 42 seconds for five seconds. The owner accepted the five-second result on September 18. This batch
+does not establish all other historical performance gates.
+
+A forced streamed H3 diagnostic subsequently passed the corrected ring sizing
+but failed its execution workspace budget. Resident load scratch had seeded a
+different best-fit workspace history. The follow-up traces streamed forward
+workspace separately. LTX follow-up removes redundant padding, residual and
+output allocations and avoids decoding the same anchored boundary window
+repeatedly. These follow-up changes are awaiting workload validation.
 
 NVIDIA documents the separation between virtual-address reservations and
 physical backing in its [VMM guide](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/virtual-memory-management.html).

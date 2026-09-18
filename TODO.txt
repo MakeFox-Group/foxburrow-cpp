@@ -3,6 +3,8 @@ CURRENT FOLLOW-UP — 2026-09-18
 [x] Owner accepts approximately 42s for five-second H3; durable requirement updated.
 [x] Separate streamed H3 forward workspace tracing from resident load scratch.
 [x] Reduce LTX padding/residual/output copies and duplicate boundary windows.
+[x] Real-checkpoint temporal parity after allocation changes: cores 38/25,
+    76 latent frames, both max/mean pixel difference zero.
 [ ] Build and validate forced H3 streaming, 601-frame LTX, ordinary LTX and
     numerical temporal parity; preserve actual results, including failures.
 [ ] Restore original production service only after allocation failures are fixed.

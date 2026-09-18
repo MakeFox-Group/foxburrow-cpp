@@ -70,3 +70,16 @@ waiting and result delivery; it does not infer completion from stage telemetry
 or include post-result image validation/WebSocket close handshakes. Summary
 JSON records batch elapsed time, seconds per image, and individual result
 latencies separately. Aggregate seconds per image is not individual job latency.
+
+`release_sdxl_hires.ini` adds the production TXT2IMG stage structure: 20 base
+steps at 768x1024, RealESRGAN x2, and a separate 15-step hires schedule at
+strength0.33, with explicit 1536x2048 output assertions. This complements the
+unchanged full-resolution fixture; it does not lower its performance target.
+Hires fixtures declare `_output_width` and `_output_height` explicitly.
+
+`run_lifecycle.py --config tools/testset/lifecycle.ini` drives the actual local
+daemon, cancels at selected stage notifications, reconnects to verify retained
+terminal identity, rejects replay of the cancelled epoch, and completes a new
+attempt with the same job ID. It then completes an independent job to check
+continued progress. This covers the selected boundaries only; it does not
+simulate GPU faults or prove all transfer/encoder interruption points.

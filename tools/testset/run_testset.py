@@ -107,17 +107,53 @@ def validate_video_result(path, job, timeout):
     return {"decoded_streams": streams}
 
 
+def validate_binary_result(job, job_id, frame, content_type, deadline):
+    # Decoding and artifact writes must not block other clients receiving
+    # results or issuing work on the shared event loop.
+    artifact = save_result(job_id, frame, content_type)
+    if content_type.startswith("image/"):
+        from PIL import Image
+        with Image.open(io.BytesIO(frame)) as image:
+            image.load()
+            if image.width == 0 or image.height == 0:
+                raise ValueError("empty decoded image")
+            if job["kind"] in ("generate", "img2img"):
+                expected_size = (job.get("_output_width", job["width"]),
+                                 job.get("_output_height", job["height"]))
+                if float(job.get("hires_upscale", 1)) > 1.001 and (
+                        "_output_width" not in job or "_output_height" not in job):
+                    raise ValueError("hires fixture must declare expected output dimensions")
+                if image.size != expected_size:
+                    raise ValueError("generated image dimensions differ from the request")
+                if all(low == high for low, high in image.convert("RGB").getextrema()):
+                    raise ValueError("generated image is uniform; output correctness failed")
+    if job["kind"] == "tag":
+        validate_tag_result(json.loads(frame), job)
+    if content_type == "video/mp4":
+        artifact.update(validate_video_result(artifact["artifact"], job,
+                                              max(0.1, deadline - time.monotonic())))
+    return artifact
+
+
+def validate_inline_result(job, job_id, result):
+    if job["kind"] == "tag":
+        validate_tag_result(result, job)
+    return save_result(job_id, json.dumps(result).encode(), "application/json")
+
+
 async def attempt(job, url, job_id, req_id, deadline, payload):
     params = {k: v for k, v in job.items() if k != "kind" and not k.startswith("_")}
+    epoch_gen, epoch_seq = int(job.get("_attempt_gen", 1)), int(job.get("_attempt_seq", 1))
     stages, events, stage_timings, accepted, metadata = [], [], [], False, None
     async with websockets.connect(url, max_size=512 * 1024 * 1024,
                                   open_timeout=max(0.1, deadline - time.monotonic()),
                                   close_timeout=2) as ws:
-        await ws.send(json.dumps({"type": "subscribe", "topics": ["job:" + job_id]}))
+        await ws.send(json.dumps({"type": "subscribe", "topic": ["job:" + job_id]}))
+        await ws.send(json.dumps({"type": "unsubscribe", "topic": "all"}))
         await ws.send(json.dumps({
             "type": "claim", "req_id": req_id, "job_id": job_id,
             "kind": job["kind"], "params": params,
-            "attempt_epoch": {"gen": 1, "seq": 1},
+            "attempt_epoch": {"gen": epoch_gen, "seq": epoch_seq},
             "payload_bytes": len(payload)}))
         if payload:
             await ws.send(payload)
@@ -134,23 +170,8 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                     if len(frame) == 0 or len(frame) != metadata.get("bytes"):
                         raise ValueError("binary result size mismatch")
                     content_type = metadata.get("content_type", "")
-                    artifact = save_result(job_id, frame, content_type)
-                    if metadata.get("content_type", "").startswith("image/"):
-                        from PIL import Image
-                        with Image.open(io.BytesIO(frame)) as image:
-                            image.load()
-                            if image.width == 0 or image.height == 0:
-                                raise ValueError("empty decoded image")
-                            if job["kind"] in ("generate", "img2img"):
-                                if image.size != (job["width"], job["height"]):
-                                    raise ValueError("generated image dimensions differ from the request")
-                                if all(low == high for low, high in image.convert("RGB").getextrema()):
-                                    raise ValueError("generated image is uniform; output correctness failed")
-                    if job["kind"] == "tag":
-                        validate_tag_result(json.loads(frame), job)
-                    if content_type == "video/mp4":
-                        artifact.update(await asyncio.to_thread(validate_video_result, artifact["artifact"], job,
-                                                                max(0.1, deadline - time.monotonic())))
+                    artifact = await asyncio.to_thread(
+                        validate_binary_result, job, job_id, frame, content_type, deadline)
                     await ws.send(json.dumps({
                         "type": "result_ack", "job_id": job_id,
                         "result_token": metadata["result_token"]}))
@@ -181,16 +202,15 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                 elif kind == "result_ready":
                     if event.get("req_id") != req_id:
                         raise ValueError("result belongs to another request")
-                    if event.get("epoch_gen") != 1 or event.get("epoch_seq") != 1:
+                    if event.get("epoch_gen") != epoch_gen or event.get("epoch_seq") != epoch_seq:
                         raise ValueError("result belongs to another attempt")
                     if event.get("ok") is not True:
                         return {"status": "error", "accepted": True,
                                 "error": event.get("error", event.get("reason", "job failed")),
                                 "error_class": event.get("error_class"), "stages": stages}
                     if event.get("result") is not None:
-                        if job["kind"] == "tag":
-                            validate_tag_result(event["result"], job)
-                        artifact = save_result(job_id, json.dumps(event["result"]).encode(), "application/json")
+                        artifact = await asyncio.to_thread(
+                            validate_inline_result, job, job_id, event["result"])
                         await ws.send(json.dumps({
                             "type": "result_ack", "job_id": job_id,
                             "result_token": event["result_token"]}))
@@ -318,7 +338,8 @@ async def run(jobs, cfg, output, run_id, status_records=None):
         try:
             async with websockets.connect(cfg["url"], max_size=64 * 1024 * 1024,
                                           close_timeout=2) as ws:
-                await ws.send(json.dumps({"type": "subscribe", "topics": ["status"]}))
+                await ws.send(json.dumps({"type": "subscribe", "topic": ["status"]}))
+                await ws.send(json.dumps({"type": "unsubscribe", "topic": "all"}))
                 while not stopped.is_set():
                     try:
                         frame = await asyncio.wait_for(ws.recv(), 1.0)
@@ -485,10 +506,16 @@ def main():
                     f"{case}: terminal timing is absent, non-finite, or negative")
         # Warmups must still prove correctness, placement, reservations and
         # streaming policy. They are exempt only from performance ceilings.
-        if (not job.get("_warmup") and "_max_wall_s" in job
-                and result.get("wall_s", float("inf")) > float(job["_max_wall_s"])):
-            assertion_failures.append(
-                f"{case}: wall {result.get('wall_s')}s exceeds {job['_max_wall_s']}s")
+        if not job.get("_warmup") and "_max_wall_s" in job:
+            started_ns, received_ns = result.get("request_started_ns"), result.get("result_received_ns")
+            if (not isinstance(started_ns, int) or not isinstance(received_ns, int)
+                    or received_ns < started_ns):
+                assertion_failures.append(f"{case}: missing client request/result timing for wall ceiling")
+            else:
+                elapsed_s = (received_ns - started_ns) / 1e9
+                if elapsed_s > float(job["_max_wall_s"]):
+                    assertion_failures.append(
+                        f"{case}: request/result wall {elapsed_s:.3f}s exceeds {job['_max_wall_s']}s")
         if not job.get("_warmup") and "_max_exec_s" in job:
             exec_s = terminal_event.get("exec_ms", float("inf")) / 1000.0
             if exec_s > float(job["_max_exec_s"]):
@@ -601,14 +628,21 @@ def main():
         if minimum and max(peak_sdxl.values(), default=0) < minimum:
             assertion_failures.append(
                 f"peak SDXL reservation concurrency {max(peak_sdxl.values(), default=0)} is below {minimum}")
-    minimum_stage = cfg.getint("min_sdxl_stage_concurrency", fallback=0)
-    if minimum_stage:
+    for setting, denoise_only in (("min_sdxl_stage_concurrency", False),
+                                  ("min_sdxl_denoise_concurrency", True)):
+        minimum_stage = cfg.getint(setting, fallback=0)
+        if not minimum_stage:
+            continue
         edges = []
         for job, result in zip(jobs, results):
             if job.get("model") != "novaFurryXL_V160":
                 continue
+            if denoise_only and (job.get("_warmup") or result.get("status") != "ok"):
+                continue
             for timing in result.get("stage_timings", []):
                 if timing.get("gpu_name") != "5090-1":
+                    continue
+                if denoise_only and timing.get("stage") not in ("DENOISE_BASE", "DENOISE_HIRES"):
                     continue
                 start, end = timing.get("started_at_ms"), timing.get("ended_at_ms")
                 if isinstance(start, int) and isinstance(end, int) and end > start:
@@ -624,8 +658,9 @@ def main():
                     active_jobs.pop(job_id, None)
             peak = max(peak, len(active_jobs))
         if peak < minimum_stage:
+            cohort = "measured denoise" if denoise_only else "stage"
             assertion_failures.append(
-                f"peak simultaneous SDXL stage execution {peak} is below {minimum_stage}")
+                f"peak simultaneous SDXL {cohort} execution {peak} is below {minimum_stage}")
     max_sdxl_spi = cfg.getfloat("max_sdxl_seconds_per_image", fallback=0.0)
     performance = {}
     if max_sdxl_spi > 0:

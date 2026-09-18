@@ -220,7 +220,8 @@ CURRENT CONVOLUTION BATCH — SOURCE COMPLETE, BUILD/PROOF PENDING
     equality or acceptance without measured evidence.
 
 Build continuation for 04f52638:
-- Active build command: cmake --build build -j 4.
+- Active build command: cmake --build build -j 24. The original four-worker
+  build was stopped deliberately after checking CPU/RAM headroom.
 - Build log: /tmp/foxburrow-convolution-build.log. Recheck the live process;
   do not start a second build while it is active.
 - Next daemon config: /tmp/foxburrow-massive-5090.ini, loopback listener,
@@ -232,3 +233,12 @@ Build continuation for 04f52638:
   /tmp/foxburrow-massive-nhwc-workload.ini. This keeps the exact 12 massive
   fixtures and their five-second throughput threshold. Do not run until build
   succeeds. Drain/stop daemon after the run to flush the kernel aggregates.
+
+Convolution review follow-up f4bac64e:
+- Explicitly normalize CUDA GroupNorm inputs to the contiguous layout used by
+  its metadata scratch/output contract, including the LoRA branch.
+- This header correction landed during the first rebuild. After that process
+  exits, run cmake --build build -j 24 again to bring every dependent object
+  to the final header revision before starting a daemon. This is compilation,
+  not an extra workload run. Build session 94675 was verified live; its remaining
+  CUDA translation unit is src/ltx_pixel_norm.cu.

@@ -1861,8 +1861,13 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
             return output;
         }
 
+        // The metadata branch above declares the contiguous native group-norm
+        // kernel and its scratch. A preceding convolution may now publish
+        // NHWC storage; do not let backend layout selection silently switch
+        // to a different scratch/output contract during execution.
+        const auto normalized = input.is_cuda() ? input.contiguous() : input;
         if (loras.empty())
-            return at::group_norm(input, num_groups_, weight, bias, eps_,
+            return at::group_norm(normalized, num_groups_, weight, bias, eps_,
                                   /*cudnn_enabled=*/true);
         // At-output Norm LoRA (w_norm/b_norm → Forge "diff" on the affine params).
         auto w = weight, b = bias;
@@ -1876,7 +1881,7 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
                 b = b.defined() ? b + bd.to(b.scalar_type()) : bd;
             }
         }
-        return at::group_norm(input, num_groups_, w, b, eps_,
+        return at::group_norm(normalized, num_groups_, w, b, eps_,
                               /*cudnn_enabled=*/true);
     }
 

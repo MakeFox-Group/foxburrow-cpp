@@ -4,7 +4,9 @@ CURRENT FOLLOW-UP — 2026-09-18
 [x] Separate streamed H3 forward workspace tracing from resident load scratch.
     Forced streaming replay a8dd197cd1bf4716b12cf85e09282019 completed H3
     241-frame original-image case in 88.928s, with 2854.6 MiB workspace
-    (was 2849.5 MiB), no ring/budget error. Remaining mixed run in progress.
+    (was 2849.5 MiB), no ring/budget error. Full mixed replay PASS: 10/10, zero tripwires/assertion failures.
+    First LTX follow-up: 601 frames 130.890s total, 66.291s decode
+    versus 165.420s/100.214s before; normalization fusion pending.
 [x] Reduce LTX padding/residual/output copies and duplicate boundary windows.
 [x] Real-checkpoint temporal parity after allocation changes: cores 38/25,
     76 latent frames, both max/mean pixel difference zero.

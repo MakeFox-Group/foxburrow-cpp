@@ -76,7 +76,11 @@ LtxVaeResBlockImpl::LtxVaeResBlockImpl(int64_t ch, bool causal) : causal_(causal
 
 torch::Tensor LtxVaeResBlockImpl::forward(const torch::Tensor& x) {
     auto h = conv1->forward(ltx_pixel_norm_silu(x, causal_ ? 2 : 1, causal_ ? 0 : 1));
-    h = conv2->forward(ltx_pixel_norm_silu(h, causal_ ? 2 : 1, causal_ ? 0 : 1));
+    auto normalized = ltx_pixel_norm_silu(h, causal_ ? 2 : 1, causal_ ? 0 : 1);
+    // Normalization has consumed h on this stream. Release its handle before
+    // convolution so the execution pool can reuse that storage for the result.
+    h = torch::Tensor{};
+    h = conv2->forward(normalized);
     // norm3 is Identity and there is no conv_shortcut (in == out), so the
     // residual is the raw input.
     return h.add_(x);

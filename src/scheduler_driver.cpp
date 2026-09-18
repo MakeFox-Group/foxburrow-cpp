@@ -624,7 +624,6 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     std::vector<std::uint64_t> epochs{item.enqueued_epoch};
                     auto oldest_enqueued = item.enqueued_at;
                     for (const auto& candidate : pending) {
-                        if (static_cast<int>(members.size()) >= width) break;
                         if (candidate.stage->id() == stage->id()
                             || candidate.stage->state() != StageState::Ready
                             || !sdxl_denoise_fusion_compatible(stage, candidate.stage)
@@ -634,9 +633,11 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                         if (const auto pin = candidate_owner->pinned_gpu()) {
                             if (*pin != lane) continue;
                         }
-                        members.push_back(candidate.stage);
-                        epochs.push_back(candidate.enqueued_epoch);
                         oldest_enqueued = std::min(oldest_enqueued, candidate.enqueued_at);
+                        if (static_cast<int>(members.size()) < width) {
+                            members.push_back(candidate.stage);
+                            epochs.push_back(candidate.enqueued_epoch);
+                        }
                     }
                     const auto deadline = oldest_enqueued + std::chrono::milliseconds(window);
                     if (static_cast<int>(members.size()) < width && now < deadline) {

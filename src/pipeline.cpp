@@ -2070,6 +2070,7 @@ SDXLPipeline::generate_hires_batch_no_decode(
             || item.request->width != first_request->width
             || item.request->height != first_request->height
             || item.request->hires_upscale != first_request->hires_upscale
+            || item.request->denoising_strength != first_request->denoising_strength
             || resolved_prediction(*item.request) != resolved_prediction(*first_request)
             || resolved_zsnr(*item.request) != resolved_zsnr(*first_request)
             || item.request->subseed_strength != 0.0f

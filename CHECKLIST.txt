@@ -239,8 +239,12 @@ Host transaction follow-up source (unbuilt; universal gates remain unchecked):
     exact warm derived publication cannot bypass the complete source quote.
 [x] Replace SDXL whole raw-file duplication with funded reusable CPU read windows
     and verified descriptor/range reads into final component storage.
-[ ] Compose every derived peak into initial admission, including complete SDXL
-    LoRA/FP8/VAE preparation; prove constrained-domain forward progress.
+[x] Implement complete SDXL source-plus-derived host recipes, including LoRA,
+    VAE and FP8 phases, fresh physical reuse quotes, bounded read choices and
+    combined-prerequisite selection of the shared plain UNet provider.
+    Source-reviewed only; see docs/SDXL_HOST_ADMISSION.md.
+[ ] Prove complete SDXL host recipes under constrained-domain LoRA/FP8/VAE
+    workloads, cancellation and deferred admission; extend remaining families.
 [ ] Subdivide oversized individual source tensors and support final masters
     larger than the domain through shared windowed consumption.
 
@@ -315,3 +319,7 @@ BUILD DEPENDENCY RELEASE BLOCKER:
 [x] Prove SDXL text encoder and UNet resident/streamed exact output parity
     including DeepCache/LoRA/long prompts; build9 passed14 paired outputs
     and two overlapping private sessions for each component.
+
+[x] Prove SDXL VAE resident/streamed parity for explicit tiled/untiled
+    decode and hires encode: build9 passed8 paired outputs and two private
+    overlapping stream sessions, with identical requested tile geometry.

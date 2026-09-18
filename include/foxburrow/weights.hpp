@@ -382,6 +382,10 @@ public:
     struct Result { std::shared_ptr<Weights> weights; ComponentPayloadHash payload; };
     static WeightPreparation claim(std::string domain, std::string source_identity,
                                    ComponentPayloadHash known_payload = {});
+    // Read-only physical reuse snapshot. Never becomes a producer or waits for
+    // one; callers must retain the returned weights while spending the quote.
+    static std::optional<Result> lookup(const std::string& domain, const std::string& source_identity,
+                                        ComponentPayloadHash known_payload = {});
     ~WeightPreparation();
     WeightPreparation(WeightPreparation&&) noexcept = default;
     WeightPreparation& operator=(WeightPreparation&&) = delete;

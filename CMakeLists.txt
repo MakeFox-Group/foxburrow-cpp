@@ -449,6 +449,7 @@ add_library(foxburrow_core STATIC
     src/safetensors.cpp
     src/safetensors_writer.cpp
     src/fp8_weight_cache.cpp
+    src/sdxl_host_recipe.cpp
     src/sdxl_checkpoint_loader.cpp
     src/io_meter.cpp
     src/weights.cpp
@@ -463,6 +464,7 @@ add_library(foxburrow_core STATIC
     src/brownian_tree.cpp
     src/siglip2.cpp
     src/image_io.cpp
+    src/image_preparation.cpp
     src/host_tensor_allocation.cpp
     src/jtp3.cpp
     src/hydra35.cpp

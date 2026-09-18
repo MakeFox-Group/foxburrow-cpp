@@ -46,7 +46,6 @@ struct LtxImagePreparationPlan {
     ImageDecodePlan decode;
     int height = 0, width = 0, final_height = 0, final_width = 0;
     c10::ScalarType dtype = c10::kBFloat16;
-    std::size_t tensor_peak_bytes = 0, resize_scratch_bytes = 0;
     std::size_t peak_bytes = 0, destination_bytes = 0;
 };
 struct PreparedLtxImage {

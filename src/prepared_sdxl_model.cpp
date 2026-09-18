@@ -165,7 +165,8 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     SdxlFp8HostPlan fp8_plan;
     const ReserveDerived reserve_derived = [&](PreparedSdxlWeights& prepared,
                                                std::size_t bake_destination,
-                                               std::size_t bake_peak) {
+                                               std::size_t bake_peak,
+                                               const SdxlFp8HostPlan& planned_fp8) {
         if (transaction) throw std::logic_error("SDXL derived preparation reserved twice");
         prepared.unet_tuning = runtime_tuning().sdxl;
         if (!bake_destination && !prepared.unet_blocks) {
@@ -174,7 +175,7 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
             prepared.unet_representation_owner = find_sdxl_fp8_host(base, prepared.unet_tuning);
         }
         if (!prepared.unet_representation_owner && !prepared.unet_blocks)
-            fp8_plan = plan_sdxl_fp8_host(*prepared.checkpoint->unet, prepared.unet_tuning);
+            fp8_plan = planned_fp8;
         std::size_t vae_destination = 0;
         if (prepared.embedded_vae && prepared.checkpoint->vae) {
             bool conversion = false;

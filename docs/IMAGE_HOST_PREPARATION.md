@@ -113,3 +113,39 @@ selected operators remain unfinished. Raw CPU allocation within a funded scope
 is rejected by ATen's non-simple-context check; ordinary raw callers retain
 the original allocator/deleter path. Supporting funded raw consumers requires
 an explicit ownership mechanism before adding such operators to this scope.
+
+## Next batch: Anima image and mask inputs
+
+Read-only design, not implementation. All nine raw decode call sites in
+anima_pipeline.cpp must disappear from GPU methods and Meta GPU replay together:
+init_latent, inpaint_encode, enhance source/encode and VAE paste-back currently
+repeat image/mask decoding and reconstruct the crop box independently.
+
+The existing CPU storage stage will publish an immutable, geometry-keyed
+PreparedAnimaImage owned by PreparedHostStorage. The per-stage request copy will
+carry its typed pointer; GPU methods will only transfer its declared RGB/mask
+inputs and use its stored crop box. Plain image encoding needs cropped/resized
+RGB; enhance-source needs native-size RGB; full-res paste-back needs resized
+original RGB plus uncropped repaint mask. GPU mask feathering/fill/latent
+interpolation can continue as GPU work already represented in operator replay;
+only CPU decode/resize/normalization and crop-box derivation move.
+
+The data-dependent crop box requires two bounded CPU phases. First, a mask
+metadata preparation computes the box under a declared decoder/resize/feather
+promise and publishes only immutable coordinates keyed by source bytes and mask
+settings. Its payload temporaries are released before the whole source-plus-
+image recipe may defer. The second recipe can then quote exact crop dimensions,
+all selected source masters, decoder peaks, native resize storage and final
+prepared tensors. Deferred predicates retain coordinates and layouts, never
+unlisted decoded images or partial source masters. The second phase may reuse a
+resident decoded mask with ordinary physical-owner credit; absence must remain
+admissible from its complete cold recipe.
+
+Do not blindly put current mask_feather under a Meta trace: CPU conv2d can own
+native oneDNN/MKL workspace absent from that trace, and crop_region uses
+value-dependent nonzero/item. Provide an explicitly planned shared CPU mask
+feather implementation (same Gaussian/radius/downsample/reflection rules), or
+query and bind exact CPU library workspace before executing it. A bounded CPU
+scan can obtain the bounding box without nonzero's variable-size allocations.
+These are implementation prerequisites, not proof that current Anima image
+preparation already meets the law.

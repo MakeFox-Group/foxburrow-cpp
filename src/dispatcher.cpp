@@ -8,6 +8,8 @@
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/sdxl_host_blocks.hpp"
+#include "foxburrow/sdxl_host_recipe.hpp"
+#include "foxburrow/progress.hpp"
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/scheduler_driver.hpp"   // §S.6 ReadyPool size -> drain-before-pull backpressure
 
@@ -947,10 +949,11 @@ Pipeline* ensure_pipeline(WorkerT* w,
 
 // CPU loader shared by admitted preparation and host-cache warming.
 SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
-    std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae, bool include_unet)
+    std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae, bool include_unet,
+    SdxlHostReadOptions read_options, std::optional<FileContentIdentity> verified_source)
 {
-    const auto identity = file_content_identity(base_path);
-    return [this, base_path, target_dtype, want_embedded_vae, identity, include_unet](
+    const auto identity = verified_source ? *verified_source : file_content_identity(base_path);
+    return [this, base_path, target_dtype, want_embedded_vae, identity, include_unet, read_options](
                ModelPool::Preparation& preparation) {
         identity.require_current();
         // §7.6.2 read persisted per-component payloads from the .fpcache so a cold reload / restart skips
@@ -961,7 +964,7 @@ SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
         auto ck = std::make_shared<const SDXLCheckpoint>(
             load_sdxl_checkpoint(base_path, target_dtype, want_embedded_vae,
                                  preparation,
-                                 &cached, identity, include_unet));
+                                 &cached, identity, include_unet, read_options));
         // Persist on a miss OR when this load materialised an embedded VAE the cache lacked — else the VAE
         // payload would recompute on every load forever (#14/#15). persist is idempotent.
         if (include_unet && (!had || (ck->vae_payload.valid() && !cached.vae.valid())))
@@ -1358,7 +1361,114 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
         generate->params().vae_dtype != req.vae_dtype ||
         lora_request_identity(generate->params().loras) != lora_request_identity(req.loras))
         throw std::logic_error("SDXL preparation parameters differ from their owning attempt");
-    auto result = req.prepared_sdxl->prepare(owner, cached_only, require_bake,
+    const auto require_live = [&] {
+        const auto state = owner.state();
+        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled)
+            throw CancelledSignal{};
+    };
+    if (!cached_only) require_live();
+    const auto prior = req.prepared_sdxl->snapshot();
+    const bool already_ready = prior && (cached_only || prior->metadata_ready)
+        && (!require_bake || prior->baked || prior->stack.empty());
+    std::vector<SdxlRecipeLora> resolved_loras;
+    const auto resolve_seed = [&]() -> std::shared_ptr<PreparedSdxlWeights> {
+        auto next = std::make_shared<PreparedSdxlWeights>();
+        std::string name = req.model;
+        if (name.empty()) {
+            const auto names = registry_->checkpoint_names();
+            if (names.empty()) return std::shared_ptr<PreparedSdxlWeights>{};
+            name = names.front();
+        }
+        auto entry = registry_->find_checkpoint(name);
+        if (!entry) {
+            if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
+            throw std::runtime_error("unknown checkpoint: " + name);
+        }
+        if (entry->status == HashStatus::Pending || entry->status == HashStatus::Hashing) {
+            if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
+            registry_->prioritize(entry->path);
+            entry = registry_->await_ready(entry->path, std::chrono::minutes(5));
+        }
+        if (!entry || entry->status != HashStatus::Ready || family_of(entry->kind) != ModelFamily::SDXL) {
+            if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
+            throw std::runtime_error("SDXL checkpoint is not ready: " + name);
+        }
+        const auto source = cached_only ? known_file_content_identity(entry->path)
+            : std::optional<FileContentIdentity>{file_content_identity(entry->path)};
+        if (!source) return std::shared_ptr<PreparedSdxlWeights>{};
+        next->base = *source;
+        next->label = entry->name;
+        next->inference_dtype = config_.inference_dtype;
+        next->request_sig = lora_request_identity(req.loras);
+        const std::string chosen = req.vae_override == "embedded" ? std::string{}
+            : !req.vae_override.empty() ? req.vae_override : config_.vae_sdxl_default;
+        next->embedded_vae = chosen.empty();
+        next->vae_label = chosen.empty() ? entry->name : chosen;
+        next->vae_commitment = "embedded";
+        std::optional<c10::ScalarType> requested_vae_dtype;
+        if (!req.vae_dtype.empty())
+            requested_vae_dtype = compute_dtype_from_string(req.vae_dtype, c10::kFloat);
+        next->vae_dtype = global_vae_cache().effective_dtype(!chosen.empty(), requested_vae_dtype);
+        if (!chosen.empty()) {
+            const auto path = resolve_vae_path(chosen, config_.vaes_dir);
+            ModelSource vae_source(path);
+            next->verified_vae_source = vae_source;
+            if (const auto known = vae_source.known_content_tag()) {
+                next->vae_commitment = *known;
+                next->verified_vae_source = std::move(vae_source);
+            } else {
+                next->vae_commitment = "unresolved-vae:" + std::to_string(owner.attempt_id());
+            }
+        }
+        for (const auto& request : req.loras) {
+            auto lora = registry_->find_lora(request.name);
+            if (!lora) {
+                if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
+                throw std::runtime_error("unknown lora: " + request.name);
+            }
+            if (lora->status == HashStatus::Pending || lora->status == HashStatus::Hashing) {
+                if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
+                registry_->prioritize(lora->path);
+                lora = registry_->await_ready(lora->path, std::chrono::minutes(2));
+            }
+            if (!lora || lora->status != HashStatus::Ready ||
+                (!lora->lora_arch.empty() && lora->lora_arch != "sdxl")) {
+                if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
+                throw std::runtime_error("SDXL lora is not ready or compatible: " + request.name);
+            }
+            const auto identity = cached_only ? known_file_content_identity(lora->path)
+                : std::optional<FileContentIdentity>{file_content_identity(lora->path)};
+            if (!identity) return std::shared_ptr<PreparedSdxlWeights>{};
+            resolved_loras.push_back({*identity, request.name, request.scale});
+        }
+        return next;
+    };
+    auto seed = already_ready ? std::shared_ptr<PreparedSdxlWeights>{} : resolve_seed();
+    if (!already_ready && !seed) {
+        if (cached_only) return nullptr;
+        throw std::runtime_error("SDXL model could not be resolved: " + req.model);
+    }
+    std::optional<SdxlHostRecipe> recipe;
+    SdxlHostReadOptions read_options;
+    if (!cached_only && !already_ready) {
+        if (!seed->embedded_vae) seed->vae_commitment = seed->verified_vae_source.content_tag();
+        recipe = SdxlHostRecipe::describe(*seed, resolved_loras,
+            read_cached_payloads(*registry_, seed->base.path, seed->inference_dtype, seed->base.sha256));
+        const auto key = sdxl_checkpoint_pool_key(seed->base, seed->inference_dtype, seed->embedded_vae, {});
+        const auto limit = ModelCache::system().pool_for(key.type()).capacity_snapshot().limit_bytes;
+        if (resolved_loras.empty() && !runtime_tuning().sdxl.fp8_enabled
+            && recipe->minimum_full_peak() > limit) {
+            // The complete source/derived working set, rather than the UNet
+            // alone, decides whether fixed funded block windows are required.
+            seed->unet_blocks = describe_sdxl_unet_host_blocks(seed->base, seed->inference_dtype);
+            seed->unet_source_slots = 2;
+            seed->unet_source_window_bytes = static_cast<std::size_t>(std::clamp(
+                runtime_tuning().safetensors_read_chunk_mib, 1, 256)) << 20;
+            recipe->seed = *seed;
+        }
+    }
+    const auto prepare = [&]() {
+    return req.prepared_sdxl->prepare(owner, cached_only, require_bake,
         [&](const std::shared_ptr<const PreparedSdxlWeights>& old,
             const PreparedSdxlModel::ReserveDerived& reserve_derived) {
         auto next = old ? std::make_shared<PreparedSdxlWeights>(*old)
@@ -1368,72 +1478,13 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                                             next->embedded_vae, sig, !next->unet_blocks);
         };
         if (!old) {
-            std::string name = req.model;
-            if (name.empty()) {
-                const auto names = registry_->checkpoint_names();
-                if (names.empty()) return std::shared_ptr<PreparedSdxlWeights>{};
-                name = names.front();
-            }
-            auto entry = registry_->find_checkpoint(name);
-            if (!entry) {
-                if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-                throw std::runtime_error("unknown checkpoint: " + name);
-            }
-            if (entry->status == HashStatus::Pending || entry->status == HashStatus::Hashing) {
-                if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-                registry_->prioritize(entry->path);
-                entry = registry_->await_ready(entry->path, std::chrono::minutes(5));
-            }
-            if (!entry || entry->status != HashStatus::Ready || family_of(entry->kind) != ModelFamily::SDXL) {
-                if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-                throw std::runtime_error("SDXL checkpoint is not ready: " + name);
-            }
-            const auto source = cached_only ? known_file_content_identity(entry->path)
-                : std::optional<FileContentIdentity>{file_content_identity(entry->path)};
-            if (!source) return std::shared_ptr<PreparedSdxlWeights>{};
-            next->base = *source;
-            next->label = entry->name;
-            next->inference_dtype = config_.inference_dtype;
-            next->request_sig = lora_request_identity(req.loras);
-            const std::string chosen = req.vae_override == "embedded" ? std::string{}
-                : !req.vae_override.empty() ? req.vae_override : config_.vae_sdxl_default;
-            next->embedded_vae = chosen.empty();
-            next->vae_label = chosen.empty() ? entry->name : chosen;
-            next->vae_commitment = "embedded";
-            std::optional<c10::ScalarType> requested_vae_dtype;
-            if (!req.vae_dtype.empty())
-                requested_vae_dtype = compute_dtype_from_string(req.vae_dtype, c10::kFloat);
-            next->vae_dtype = global_vae_cache().effective_dtype(!chosen.empty(), requested_vae_dtype);
-            if (!chosen.empty()) {
-                const auto path = resolve_vae_path(chosen, config_.vaes_dir);
-                ModelSource vae_source(path);
-                next->verified_vae_source = vae_source;
-                if (const auto known = vae_source.known_content_tag()) {
-                    next->vae_commitment = *known;
-                    next->verified_vae_source = std::move(vae_source);
-                } else {
-                    next->vae_commitment = "unresolved-vae:" + std::to_string(owner.attempt_id());
-                }
-            }
-            for (const auto& request : req.loras) {
-                auto lora = registry_->find_lora(request.name);
-                if (!lora) {
-                    if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-                    throw std::runtime_error("unknown lora: " + request.name);
-                }
-                if (lora->status == HashStatus::Pending || lora->status == HashStatus::Hashing) {
-                    if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-                    registry_->prioritize(lora->path);
-                    lora = registry_->await_ready(lora->path, std::chrono::minutes(2));
-                }
-                if (!lora || lora->status != HashStatus::Ready ||
-                    (!lora->lora_arch.empty() && lora->lora_arch != "sdxl")) {
-                    if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-                    throw std::runtime_error("SDXL lora is not ready or compatible: " + request.name);
-                }
-                auto master = lora_master_handle(lora->path, "sdxl", request.name, cached_only);
+            if (!seed) throw std::logic_error("SDXL preparation lost resolved metadata");
+            *next = *seed;
+            for (const auto& lora : resolved_loras) {
+                auto master = lora_master_handle(lora.source.path, "sdxl", lora.name, cached_only,
+                    cached_only ? std::nullopt : std::optional<FileContentIdentity>{lora.source});
                 if (!master) return std::shared_ptr<PreparedSdxlWeights>{};
-                next->stack.emplace_back(master->bag(), request.scale);
+                next->stack.emplace_back(master->bag(), lora.scale);
                 next->lora_masters.push_back(std::move(master));
             }
             next->stack_sig = resolved_stack_sig(next->stack);
@@ -1444,35 +1495,12 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                 next->checkpoint_master = ModelCache::system().pool_for(key.type()).get(key);
                 next->baked = static_cast<bool>(next->checkpoint_master);
             }
-            if (!cached_only && next->stack.empty() && !runtime_tuning().sdxl.fp8_enabled) {
-                // A full UNet that cannot fit the physical host domain is read
-                // through fixed funded block windows. Preserve source precision.
-                const auto full_key = sdxl_checkpoint_pool_key(next->base, next->inference_dtype,
-                    next->embedded_vae, {});
-                const auto limit = ModelCache::system().pool_for(full_key.type()).capacity_snapshot().limit_bytes;
-                const auto header = SafetensorsFile::open_header_selected(next->base.path,
-                    {"model.diffusion_model."}, next->base.version);
-                std::size_t unet_bytes = 0;
-                for (const auto& name : header->keys()) {
-                    const auto entry = header->get(name);
-                    const auto stored = safetensors_dtype_to_torch(entry->dtype);
-                    const auto target = c10::isFloatingType(stored) ? next->inference_dtype : stored;
-                    unet_bytes = checked_resource_add(unet_bytes, HostWeightSlab::aligned_bytes(
-                        checked_resource_mul(entry->bytes / c10::elementSize(stored), c10::elementSize(target))));
-                }
-                if (unet_bytes > limit) {
-                    next->unet_blocks = describe_sdxl_unet_host_blocks(next->base, next->inference_dtype);
-                    next->unet_source_slots = 2;
-                    next->unet_source_window_bytes = static_cast<std::size_t>(std::clamp(
-                        runtime_tuning().safetensors_read_chunk_mib, 1, 256)) << 20;
-                }
-            }
             if (!next->checkpoint_master) {
                 const auto key = pool_key(next->base, "");
                 next->checkpoint_master = ModelCache::system().pool_for(key.type()).get(key);
                 if (!next->checkpoint_master && !cached_only) {
                     auto loader = make_clean_sdxl_loader(next->base.path, config_.inference_dtype,
-                                                        next->embedded_vae, !next->unet_blocks);
+                                                        next->embedded_vae, !next->unet_blocks, read_options, next->base);
                     next->checkpoint_master = load_sdxl_checkpoint_master(
                         next->base, next->inference_dtype, next->embedded_vae, loader, !next->unet_blocks);
                 }
@@ -1509,10 +1537,14 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                     next->checkpoint = std::dynamic_pointer_cast<const SDXLCheckpoint>(typed->checkpoint());
                     next->checkpoint_master = std::move(warm);
                     next->baked = true;
-                } else bake_plan = plan_sdxl_host_bake(*next->checkpoint, next->stack);
+                } else {
+                    if (!recipe) throw std::logic_error("SDXL bake has no compound metadata plan");
+                    bake_plan = recipe->bake;
+                }
             }
+            if (!recipe) throw std::logic_error("SDXL derived preparation has no compound metadata plan");
             reserve_derived(*next, bake_plan ? bake_plan->destination_bytes : 0,
-                            bake_plan ? bake_plan->peak_bytes : 0);
+                            bake_plan ? bake_plan->peak_bytes : 0, recipe->fp8);
             if (next->unet_blocks && !next->unet_source) {
                 auto* scheduler = scheduler_driver_instance();
                 const auto executor = scheduler ? scheduler->host_block_executor() : nullptr;
@@ -1591,6 +1623,42 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
         }
         return next;
     });
+    };
+    std::shared_ptr<const PreparedSdxlWeights> result;
+    if (!recipe) result = prepare();
+    else {
+        const auto configured = materialise_threads();
+        const auto workers = configured > 0 ? static_cast<unsigned>(configured)
+            : std::max(1u, std::min(std::thread::hardware_concurrency(), 8u));
+        const auto threads = std::min(workers, static_cast<unsigned>(std::clamp(runtime_tuning().safetensors_read_threads, 1, 64)));
+        const auto window = static_cast<std::size_t>(std::clamp(runtime_tuning().safetensors_read_chunk_mib, 1, 256)) << 20;
+        const std::array<SdxlHostReadOptions, 3> reads{{{threads, window}, {1, window}, {1, HostWeightSlab::aligned_bytes(1)}}};
+        for (std::size_t choice = 0; choice < reads.size(); ++choice) {
+            require_live();
+            read_options = reads[choice];
+            if (seed->unet_blocks) {
+                if (choice > 0) seed->unet_source_slots = 1;
+                if (choice == 2) seed->unet_source_window_bytes = seed->unet_blocks->minimum_window_bytes();
+                recipe->seed = *seed;
+            }
+            bool executing = false;
+            try {
+                const auto sources = recipe->external_sources();
+                const auto outputs = std::vector<ModelSource::PreparationOutput>{recipe->output(read_options)};
+                (void)ModelSource::prepare_batch(sources,
+                    ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, seed->vae_label}, nullptr, outputs, [&] {
+                        executing = true;
+                        require_live();
+                        result = prepare();
+                    });
+                break;
+            } catch (const HostCapacityUnavailable&) {
+                if (executing || choice + 1 == reads.size()) throw;
+            } catch (const std::length_error&) {
+                if (executing || choice + 1 == reads.size()) throw;
+            }
+        }
+    }
     if (!cached_only && !result)
         throw std::runtime_error("SDXL model could not be prepared: " + req.model);
     return result;

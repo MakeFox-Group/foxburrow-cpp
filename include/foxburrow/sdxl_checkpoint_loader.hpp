@@ -11,6 +11,11 @@
 
 namespace foxburrow {
 
+struct SdxlHostReadOptions {
+    unsigned threads = 0;
+    std::size_t chunk_bytes = 0;
+};
+
 // Prepare immutable SDXL component masters from a verified source. Compatible
 // components share preparation and surviving storage across checkpoint names
 // and embedded-VAE selections. Only missing tensor ranges are read; conversion
@@ -41,7 +46,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
     ModelPool::Preparation& preparation,
     const SDXLCheckpointPayloads* cached_payloads = nullptr,
     std::optional<FileContentIdentity> source_identity = std::nullopt,
-    bool include_unet = true);
+    bool include_unet = true, SdxlHostReadOptions read_options = {});
 
 // Set the worker-thread count load_sdxl_checkpoint's phase-2 fans out
 // to. Read once per load_sdxl_checkpoint call. 0 = auto (min(8,

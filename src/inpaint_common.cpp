@@ -1,5 +1,6 @@
 #include "foxburrow/inpaint_common.hpp"
 #include "foxburrow/reduction_plan.hpp"
+#include <ATen/native/UpSample.h>
 
 #include <algorithm>
 #include <cmath>
@@ -8,10 +9,76 @@
 
 namespace foxburrow {
 
+namespace {
+torch::Tensor cpu_mask_bilinear(const torch::Tensor& input, int64_t height, int64_t width) {
+    auto source = input.contiguous();
+    auto output = torch::empty({source.size(0), source.size(1), height, width}, source.options());
+    if (source.is_meta()) return output;
+    TORCH_CHECK(source.device().is_cpu() && source.scalar_type() == torch::kFloat32,
+                "CPU mask resize requires float32 storage");
+    const auto old_h = source.size(2), old_w = source.size(3);
+    const auto hs = at::native::area_pixel_compute_scale<float>(old_h, height, false, std::nullopt);
+    const auto ws = at::native::area_pixel_compute_scale<float>(old_w, width, false, std::nullopt);
+    const auto* src = source.const_data_ptr<float>();
+    auto* dst = output.data_ptr<float>();
+    for (int64_t plane = 0; plane < source.size(0) * source.size(1); ++plane)
+        for (int64_t y = 0; y < height; ++y) {
+            int64_t y0, y1; float hy0, hy1;
+            at::native::compute_source_index_and_lambda<float,float>(y0,y1,hy0,hy1,hs,y,old_h,height,false);
+            const auto* row0 = src + (plane * old_h + y0) * old_w;
+            const auto* row1 = src + (plane * old_h + y1) * old_w;
+            for (int64_t x = 0; x < width; ++x) {
+                int64_t x0, x1; float wx0, wx1;
+                at::native::compute_source_index_and_lambda<float,float>(x0,x1,wx0,wx1,ws,x,old_w,width,false);
+                dst[(plane * height + y) * width + x] =
+                    (row0[x0] * wx0 + row0[x1] * wx1) * hy0 +
+                    (row1[x0] * wx0 + row1[x1] * wx1) * hy1;
+            }
+        }
+    return output;
+}
+}
+
+torch::Tensor mask_feather_cpu(const torch::Tensor& m, double sigma) {
+    TORCH_CHECK(m.device().is_cpu() || m.is_meta(), "CPU mask feather received a device tensor");
+    if (sigma <= 0.0) return m;
+    namespace F = torch::nn::functional;
+    const auto height = m.size(2), width = m.size(3);
+    int downsample = 1;
+    double local_sigma = sigma;
+    while (local_sigma > 16.0 && height / (downsample * 2) >= 8 && width / (downsample * 2) >= 8) {
+        downsample *= 2; local_sigma /= 2.0;
+    }
+    auto source = m.to(torch::kFloat32);
+    if (downsample > 1)
+        source = F::interpolate(source, F::InterpolateFuncOptions()
+            .size(std::vector<int64_t>{height / downsample, width / downsample}).mode(torch::kArea));
+    const auto h = source.size(2), w = source.size(3);
+    const auto radius = std::min<int64_t>(static_cast<int64_t>(2.5 * local_sigma + 0.5), std::min(h,w) - 1);
+    if (radius < 1)
+        return (downsample > 1 ? cpu_mask_bilinear(source,height,width) : source).to(m.dtype());
+    auto coordinates = torch::arange(-radius, radius + 1, source.options());
+    auto coefficients = coordinates.square().neg_();
+    const auto denominator = torch::full({}, 2.0 * local_sigma * local_sigma, source.options());
+    coefficients.div_(denominator).exp_();
+    coefficients.div_(coefficients.sum());
+    auto horizontal_pad = F::pad(source, F::PadFuncOptions({radius,radius,0,0}).mode(torch::kReflect));
+    auto horizontal = torch::zeros_like(source);
+    for (int64_t i = 0; i < radius * 2 + 1; ++i)
+        horizontal.addcmul_(horizontal_pad.narrow(3,i,w), coefficients.select(0,i));
+    auto vertical_pad = F::pad(horizontal, F::PadFuncOptions({0,0,radius,radius}).mode(torch::kReflect));
+    auto output = torch::zeros_like(source);
+    for (int64_t i = 0; i < radius * 2 + 1; ++i)
+        output.addcmul_(vertical_pad.narrow(2,i,h), coefficients.select(0,i));
+    if (downsample > 1) output = cpu_mask_bilinear(output,height,width);
+    return output.to(m.dtype());
+}
+
 // Body moved VERBATIM from pipeline.cpp's anonymous-namespace inpaint_gauss_blur so
 // SDXL stays bit-identical; only the name changed. See the header for why Anima's
 // divergent copy was the wrong one.
 torch::Tensor mask_feather(const torch::Tensor& m, double sigma) {
+    if (m.device().is_cpu()) return mask_feather_cpu(m, sigma);
     if (sigma <= 0.0) return m;
     namespace F = torch::nn::functional;
     const int64_t H = m.size(2), W = m.size(3), C = m.size(1);
@@ -65,14 +132,18 @@ torch::Tensor mask_feather(const torch::Tensor& m, double sigma) {
 // Bodies moved VERBATIM from pipeline.cpp so SDXL stays bit-identical.
 bool crop_region(const torch::Tensor& mask, int pad, int W, int H,
                          int& x1, int& y1, int& x2, int& y2) {
-    auto nz = (mask.squeeze().to(torch::kCPU) > (0.5f / 255.0f));   // [H,W]
-    auto rows = nz.any(/*dim=*/1);
-    auto cols = nz.any(/*dim=*/0);
-    auto rnz = torch::nonzero(rows);
-    auto cnz = torch::nonzero(cols);
-    if (rnz.size(0) == 0 || cnz.size(0) == 0) return false;
-    y1 = rnz[0].item<int>();  y2 = rnz[rnz.size(0) - 1].item<int>() + 1;
-    x1 = cnz[0].item<int>();  x2 = cnz[cnz.size(0) - 1].item<int>() + 1;
+    TORCH_CHECK(W > 0 && H > 0 && mask.numel() == static_cast<int64_t>(W) * H,
+                "crop region mask does not match its declared geometry");
+    const auto values = mask.to(torch::Device(torch::kCPU), torch::kFloat32).contiguous();
+    const auto* pixels = values.const_data_ptr<float>();
+    x1 = W; y1 = H; x2 = y2 = 0;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            if (pixels[static_cast<int64_t>(y) * W + x] > (0.5f / 255.0f)) {
+                x1 = std::min(x1,x); y1 = std::min(y1,y);
+                x2 = std::max(x2,x + 1); y2 = y + 1;
+            }
+    if (x2 == 0) return false;
     if (pad > 0) {
         // WIDEN before adding. `x2 + pad` in int is signed overflow -- UB -- for
         // a large pad, and in practice it wraps NEGATIVE, which std::min then

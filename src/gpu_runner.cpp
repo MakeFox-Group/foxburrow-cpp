@@ -3,7 +3,7 @@
 
 #include "foxburrow/progress.hpp"   // ThreadStageHooks: per-stage progress + cancel
 
-#include "foxburrow/runtime_tuning.hpp"   // INI test_fault_inject (was FOXBURROW_TEST_INJECT)
+#include "foxburrow/runtime_tuning.hpp"   // INI test_fault_inject
 #include "foxburrow/numa.hpp"
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/stage_bus.hpp"      // set/clear_stage_load_context (loading <component> events)
@@ -430,7 +430,7 @@ void GpuRunner::loop() {
         auto run_and_finish = [&]() {
 #ifdef FOX_DEBUG
             // ===== TEST INJECTION (FOX_DEBUG) — opt-in one-shot fault injector =====
-            // FOXBURROW_TEST_INJECT: 1=sticky-context fault, 2=hardware fault, 3=stage failure, 4=OOM.
+            // INI test_fault_inject: 1=sticky-context fault, 2=hardware fault, 3=stage failure, 4=OOM.
             // Fires on the FIRST stage/job after start (exchange→0), then clears. Compiled out unless the
             // build defines FOX_DEBUG (cmake -DFOX_DEBUG=ON). Proves the round-3 fault paths at runtime
             // (B3 sticky-local-offline, E#66 hardware-offline+probe, B2 re-decompose, OOM backstop).

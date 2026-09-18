@@ -556,15 +556,8 @@ public:
     // resident component. Declared empty rather than defaulted, so a later edit
     // that gives this stage GPU work has to state what it needs.
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    SdxlBakePrepStage(JobId jid, SchedulingClass sc, ModelRef m, int /*consumers*/,
-                      std::optional<OutputRef> load_ref = std::nullopt)
-        : Stage(jid, "sdxl_bake", sc, std::move(m))
-    {
-        // Order AFTER the clean-checkpoint load prep (when present) so the cold disk read runs on the
-        // cpu_load lane FIRST and this bake's get_or_load(clean) then hits warm — keeping the disk read
-        // off the cpu_bake lane. Control-only edge: the warm cache is the handoff, nothing rides the bus.
-        if (load_ref) declare_after(*load_ref);
-    }
+    SdxlBakePrepStage(JobId jid, SchedulingClass sc, ModelRef m, int /*consumers*/)
+        : Stage(jid, "sdxl_bake", sc, std::move(m)) {}
     StageRole role() const override { return StageRole::Prep; }   // off-GPU cpu_bake lane
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override {
@@ -585,11 +578,8 @@ public:
     }
 };
 
-// CPU-only clean-checkpoint disk LOAD, run as a DAG-ROOT prep stage AHEAD of the bake (or text_encode)
-// for EVERY SDXL job. Like the bake prep it NEVER touches the GPU: it warms the clean SDXLCheckpoint in
-// the host cache so the downstream get_or_load(clean) — in the bake prep, then in text_encode's prepare
-// — hits warm. A WARM checkpoint makes this a ~instant cache hit (barely holds the permit); only a COLD
-// disk read holds a cpu_load slot. classify_stage routes it to StageRole::Prep, the bounded cpu_load lane.
+// Plain SDXL source and final representations are admitted together on the
+// bounded CPU-load lane. LoRA jobs use one compound bake preparation instead.
 class SdxlLoadPrepStage : public Stage {
 public:
     // This stage IS the load. Nothing is resident to keep yet, and declaring
@@ -617,9 +607,7 @@ public:
         auto req = params_copy_for(*gj, this);
         if (auto* disp = dispatcher_for_generate())
             disp->load_checkpoint_for(req, job_id());
-        // LoRA prerequisites stay reclaimable until the bake finishes. Its
-        // successor prepares image inputs after publishing the final weights.
-        if (req.loras.empty() && req.prepared_sdxl)
+        if (req.prepared_sdxl)
             req.prepared_sdxl->prepare_image_inputs(*gj, req, dispatcher_for_generate()->clip_tokenizer());
     }
 };
@@ -1377,14 +1365,9 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     auto mk = [&](ModelSubkind sk) {
         return ModelRef{ModelFamily::SDXL, sk, label};
     };
-    // Every SDXL job gets a DAG-root off-GPU LOAD prep (the cold clean-checkpoint disk read on the
-    // cpu_load lane). Baked-LoRA jobs additionally get a BAKE prep that depends on the load prep (so its
-    // clean read is warm) on the cpu_bake lane. text_encode declares_input on whichever prep is last in
-    // the chain → the GPU chain waits for the CPU prep(s), the card stays Idle, the scheduler fills it.
-    // Output is byte-identical (the preps only warm the same cache keys the GPU chain looks up).
-    // Stages collect into one ordered vector; push() returns each stage's INDEX — its positional identity.
-    // Edges reference producer INDICES (admit mints job_id + "#" + index and resolves them). Push order must
-    // be topological — every producer before its consumers — which admit lints.
+    // One CPU preparation owns the complete source-plus-derived transaction.
+    // LoRA work uses bake concurrency; payload reads still take disk permits.
+    // Consumers reference positional stage indices resolved at DAG admission.
     std::vector<std::shared_ptr<Stage>> stages;
     auto push = [&](std::shared_ptr<Stage> s) {
         if (s->model_ref().family == ModelFamily::SDXL)
@@ -1398,18 +1381,15 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         return static_cast<int>(stages.size()) - 1;
     };
     const bool baked = !g.params().loras.empty();
-    const int load_prep = push(std::make_shared<SdxlLoadPrepStage>(
-        jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1));
-    const OutputRef load_ref{load_prep, kSlotSdxlLoadReady};
-    OutputRef prep_ref = load_ref;   // non-LoRA: text_encode orders after the load prep directly
-    // The off-GPU CPU bake prep is emitted ONLY when this host CPU-bakes. On a GPU-bake host the merge
-    // runs INLINE on the job's own busy card (prepare_pipeline_for_generate on w->device) — a fast burst
-    // that needs no pre-warm ahead of text_encode — so the cpu_bake lane stays entirely free and
-    // text_encode orders after the load prep directly.
+    OutputRef prep_ref;
     if (baked) {
         const int prep = push(std::make_shared<SdxlBakePrepStage>(
-            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1, load_ref));
+            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1));
         prep_ref = OutputRef{prep, kSlotSdxlBakeReady};
+    } else {
+        const int prep = push(std::make_shared<SdxlLoadPrepStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1));
+        prep_ref = OutputRef{prep, kSlotSdxlLoadReady};
     }
     const bool hires = g.params().hires_upscale > 1.001;
     // Enhance = hires applied to a SUPPLIED image: the input IS the base, so

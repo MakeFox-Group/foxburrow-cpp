@@ -18,6 +18,7 @@ class ModelBase;
 class PreparedLoraFactors;
 class HostBlockSource;
 class HostBlockManifest;
+struct SdxlFp8HostPlan;
 
 struct PreparedSdxlPrompt {
     std::vector<PromptChunk> clip_l, clip_g;
@@ -67,7 +68,7 @@ struct PreparedSdxlWeights {
 class PreparedSdxlModel final : public StageModelIdentity {
 public:
     PreparedSdxlModel(std::uint64_t attempt, std::string label);
-    using ReserveDerived = std::function<void(PreparedSdxlWeights&, std::size_t, std::size_t)>;
+    using ReserveDerived = std::function<void(PreparedSdxlWeights&, std::size_t, std::size_t, const SdxlFp8HostPlan&)>;
     using Builder = std::function<std::shared_ptr<PreparedSdxlWeights>(
         const std::shared_ptr<const PreparedSdxlWeights>&, const ReserveDerived&)>;
     std::shared_ptr<const PreparedSdxlWeights> prepare(

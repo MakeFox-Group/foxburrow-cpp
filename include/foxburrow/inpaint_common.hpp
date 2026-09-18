@@ -32,6 +32,9 @@ namespace foxburrow {
 // default mask_blur=10 that is sigma 5 vs 10: a visibly weaker feather than SDXL gave
 // for the identical user parameter. This (SDXL/A1111) convention is the correct one.
 torch::Tensor mask_feather(const torch::Tensor& m, double sigma);
+// CPU/Meta implementation with explicit tensor storage and no opaque native
+// convolution workspace; use directly when tracing CPU preparation.
+torch::Tensor mask_feather_cpu(const torch::Tensor& m, double sigma);
 
 // PIL Image.getbbox() + pad clamp on a [1,1,H,W] float mask (1=repaint). thr matches
 // uint8 non-zero (round(v*255) >= 1). x2/y2 EXCLUSIVE (PIL). false on an all-black mask.

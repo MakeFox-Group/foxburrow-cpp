@@ -13,10 +13,12 @@
 namespace foxburrow {
 
 std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path& path,
-    const std::string& family_str, const std::string& name, bool cached_only) {
+    const std::string& family_str, const std::string& name, bool cached_only,
+    std::optional<FileContentIdentity> verified_source) {
     // The full digest is cached by file version; the same verified bytes
     // share a master regardless of path or display name.
-    const auto known = cached_only ? known_file_content_identity(path)
+    if (verified_source && !cached_only) verified_source->require_current();
+    const auto known = verified_source ? verified_source : cached_only ? known_file_content_identity(path)
                                   : std::optional<FileContentIdentity>{file_content_identity(path)};
     if (!known) return nullptr;
     const auto& identity = *known;

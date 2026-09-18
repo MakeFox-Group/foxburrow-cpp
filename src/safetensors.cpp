@@ -269,6 +269,7 @@ std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
         std::size_t bytes = 0, final_bytes = 0;
         std::vector<bool> needed;
         std::vector<std::shared_ptr<ModelBase>> derived;
+        std::vector<PreparationOutput::Quote> output_quotes;
         std::vector<std::shared_ptr<SafetensorsFile>> files;
         std::vector<std::shared_ptr<ModelBase>> owners;
         std::vector<const void*> allocations;
@@ -284,6 +285,15 @@ std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
             if (owner) owner->for_each_host_alloc([&](const void* identity, std::size_t, const void*) {
                 if (identity) result.allocations.push_back(identity);
             });
+            PreparationOutput::Quote quote;
+            if (!owner) {
+                quote = output.quote ? output.quote()
+                    : PreparationOutput::Quote{output.destination_bytes, output.peak_bytes, {}, {}};
+                if (quote.peak_bytes < quote.destination_bytes)
+                    throw std::logic_error("host derived dynamic peak is below its destination");
+                result.allocations.insert(result.allocations.end(), quote.allocation_ids.begin(), quote.allocation_ids.end());
+            }
+            result.output_quotes.push_back(std::move(quote));
             result.derived.push_back(std::move(owner));
         }
         const auto warm = [&](const ContentKey& key) {
@@ -323,10 +333,11 @@ std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
         result.final_bytes = result.bytes;
         for (std::size_t i = 0; i < outputs.size(); ++i) {
             if (result.derived[i]) continue;
-            if (outputs[i].peak_bytes > SIZE_MAX - result.final_bytes)
+            const auto& quote = result.output_quotes[i];
+            if (quote.peak_bytes > SIZE_MAX - result.final_bytes)
                 throw std::overflow_error("host derived recipe peak overflow");
-            result.bytes = std::max(result.bytes, result.final_bytes + outputs[i].peak_bytes);
-            result.final_bytes += outputs[i].destination_bytes;
+            result.bytes = std::max(result.bytes, result.final_bytes + quote.peak_bytes);
+            result.final_bytes += quote.destination_bytes;
         }
         return result;
     };

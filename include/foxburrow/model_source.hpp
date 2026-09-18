@@ -140,9 +140,17 @@ public:
     // the first payload read. Returned owners retain the complete source set.
     struct PreparationRequest;
     struct PreparationOutput {
+        struct Quote {
+            std::size_t destination_bytes = 0, peak_bytes = 0;
+            // Only the active snapshot owns these physical prerequisites.
+            // The callback itself must capture metadata, never these holds.
+            std::vector<std::shared_ptr<const void>> holds;
+            std::vector<const void*> allocation_ids;
+        };
         ContentKey key;
         std::size_t destination_bytes = 0;
         std::size_t peak_bytes = 0;
+        std::function<Quote()> quote{};
     };
     using AdmissionCheck = std::function<bool(std::size_t, const std::shared_ptr<HostAdmissionTicket>&)>;
     static std::vector<std::shared_ptr<ModelBase>> prepare_batch(

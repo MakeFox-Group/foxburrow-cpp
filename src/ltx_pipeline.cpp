@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include "foxburrow/component_model.hpp"
 #include "foxburrow/image_io.hpp"
+#include "foxburrow/image_preparation.hpp"
 #include "foxburrow/host_tensor_allocation.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
@@ -810,16 +811,11 @@ ContentKey ltx_image_key(const GenerateParams& req, const LtxImagePreparationPla
     return {ModelRef{ModelFamily::LTX, ModelSubkind::LtxTae, "LTX prepared image"}, payload_hash_of(digest.finish())};
 }
 torch::Tensor ltx_prepare_pixels(torch::Tensor decoded, const LtxImagePreparationPlan& plan,
-    const ImageStorageAllocator& allocate, MetaAllocationTraceScope* trace = nullptr,
-    std::size_t* native_overlap = nullptr) {
+    ImagePreparationGraph& graph) {
     auto image = to_rgb_hwc(std::move(decoded));
     image = ltx_center_crop_resize(image, plan.height, plan.width);
     if (image.size(0) != plan.final_height || image.size(1) != plan.final_width) {
-        auto resized = lanczos_resize_u8(image, plan.final_height, plan.final_width,
-                                        allocate, plan.resize_scratch_bytes);
-        if (trace && native_overlap)
-            *native_overlap = checked_resource_add(trace->live_bytes(), plan.resize_scratch_bytes);
-        image = std::move(resized);
+        image = graph.resize(image, plan.final_height, plan.final_width);
     }
     auto normalized = image.permute({2, 0, 1}).to(torch::kFloat32);
     // Explicit same-device scalar storage participates in both the Meta trace
@@ -851,19 +847,12 @@ LtxImagePreparationPlan LtxPipeline::plan_image(const GenerateParams& req, const
     plan.final_height = geo.blh * LtxVideoVAEImpl::kSpatialScale;
     plan.final_width = geo.blw * LtxVideoVAEImpl::kSpatialScale;
     plan.dtype = dtype; plan.key = ltx_image_key(req, plan);
-    plan.resize_scratch_bytes = plan_lanczos_resize_u8(plan.height, plan.width, 3,
-                                                      plan.final_height, plan.final_width);
-    // The decoded tensor remains owned throughout the transform. It is priced
-    // separately from ATen's real expression trace and the native resize arena.
-    auto decoded = torch::empty({plan.decode.height, plan.decode.width, plan.decode.channels},
-                                torch::TensorOptions().dtype(torch::kUInt8).device(torch::kMeta));
     MetaAllocationTraceScope trace(256);
-    std::size_t native_overlap = 0;
-    auto output = ltx_prepare_pixels(decoded, plan, {}, &trace, &native_overlap);
-    plan.tensor_peak_bytes = trace.peak_bytes();
+    ImagePreparationGraph graph(trace);
+    const auto decoded = graph.decode(req.init_image, plan.decode);
+    auto output = ltx_prepare_pixels(decoded, plan, graph);
     plan.destination_bytes = HostWeightSlab::aligned_bytes(output.nbytes());
-    plan.peak_bytes = std::max(plan.decode.peak_bytes,
-        checked_resource_add(plan.decode.output_bytes, std::max(plan.tensor_peak_bytes, native_overlap)));
+    plan.peak_bytes = graph.peak_bytes();
     return plan;
 }
 std::shared_ptr<const PreparedLtxImage> LtxPipeline::prepare_image(
@@ -882,10 +871,11 @@ std::shared_ptr<const PreparedLtxImage> LtxPipeline::prepare_image(
         ModelPool::Transaction transaction(pool, plan.peak_bytes);
         preparation.reserve(0);
         const auto allocate = pool.storage_allocator(plan.key);
-        const auto decoded = decode_image_bytes(req.init_image.data(), req.init_image.size(), plan.decode, allocate);
-        HostTensorAllocationScope tensors(allocate, plan.tensor_peak_bytes);
+        HostTensorAllocationScope tensors(allocate, plan.peak_bytes);
+        ImagePreparationGraph graph(allocate);
+        const auto decoded = graph.decode(req.init_image, plan.decode);
         auto image = std::make_shared<PreparedLtxImage>();
-        image->pixels = ltx_prepare_pixels(decoded, plan, allocate);
+        image->pixels = ltx_prepare_pixels(decoded, plan, graph);
         image->storage = host_tensor_storage(image->pixels);
         if (!image->storage || image->storage->capacity() != plan.destination_bytes)
             throw std::logic_error("LTX image output lost its funded tensor storage");

@@ -2234,3 +2234,30 @@ ownership/lifetime. Cases cover clean/no-CFG, default and explicit
 DeepCache branches, long prompts and baked LoRA. SDXL VAE and Anima
 streaming pairs remain in progress; these checks do not close universal
 streaming, bounded-host GPU-streamed paging or performance gates.
+
+### Complete SDXL host recipe source
+
+Complete source-plus-derived SDXL admission is implemented and independently
+source-reviewed, not yet built or runtime-validated. The generic recipe owns
+external VAE source/conversion, LoRA masters, selected checkpoint component
+slabs/read windows, bake peak, embedded VAE conversion, FP8 and optional shared
+UNet block windows. Dynamic quotes retain real warm owners only during an
+active snapshot and recompute missing bytes on deferred retries. Admission-only
+metadata keys never stand in for physical baked identities. Cold scalar LoRA
+controls are funded temporarily and released before full reservation. Metadata
+bake/FP8 plans are reused during execution.
+
+LoRA DAGs now begin with the single compound CPU-bake preparation; the redundant
+clean-load predecessor is removed. Plain UNet paging is selected from the full
+minimum prerequisite-plus-derived peak, so a UNet that fits alone cannot strand
+its conditioning/VAE requirements. Existing provider execution remains shared.
+Detailed implementation and outstanding proof are in docs/SDXL_HOST_ADMISSION.md.
+Prior build9 normal/4GiB/3GiB plain proofs predate this source change. LoRA/FP8
+paged transformation support remains unfinished when their full masters cannot
+fit; this batch does not claim that separate representation work is complete.
+
+Build9 SDXL VAE streamed07029fcd31e34cea87cfb541c4413adb PASS8/8,
+zero tripwires. Paired verifier against7136fcee97554c899dded8927c54c661
+PASS exact decoded pixels, matching explicit tiled/untiled decode and
+hires encode geometry, peak2 private concurrent sessions. Anima pairs
+remain running; no performance or universal-host claim follows from parity.

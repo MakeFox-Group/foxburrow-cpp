@@ -92,7 +92,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
     ModelPool::Preparation& preparation,
     const SDXLCheckpointPayloads* cached_payloads,
     std::optional<FileContentIdentity> source_identity,
-    bool include_unet)
+    bool include_unet, SdxlHostReadOptions read_options)
 {
     using clk = std::chrono::steady_clock;
     auto ms_since = [](clk::time_point a) {
@@ -174,9 +174,11 @@ SDXLCheckpoint load_sdxl_checkpoint(
     auto n_threads = configured > 0 ? static_cast<unsigned>(configured)
         : std::max(1u, std::min(std::thread::hardware_concurrency(), 8u));
     n_threads = std::min(n_threads, static_cast<unsigned>(std::clamp(runtime_tuning().safetensors_read_threads, 1, 64)));
+    if (read_options.threads) n_threads = std::min(n_threads, read_options.threads);
     n_threads = static_cast<unsigned>(std::max<std::size_t>(1, std::min<std::size_t>(n_threads, n_keys)));
     auto window_limit = static_cast<std::size_t>(std::clamp(
         runtime_tuning().safetensors_read_chunk_mib, 1, 256)) << 20;
+    if (read_options.chunk_bytes) window_limit = std::min(window_limit, read_options.chunk_bytes);
     std::vector<std::size_t> window_bytes;
     std::size_t peak = 0;
     // Fund only conversion windows: matching representations read directly into

@@ -568,6 +568,26 @@ struct WeightPreparation::State {
     static Index& index() { static Index value; return value; }
 };
 
+std::optional<WeightPreparation::Result> WeightPreparation::lookup(const std::string& domain,
+    const std::string& source_identity, ComponentPayloadHash known_payload) {
+    if (domain.empty() || source_identity.empty())
+        throw std::invalid_argument("shared weight lookup requires an exact source identity");
+    auto& index = State::index();
+    std::lock_guard lock(index.mutex);
+    const auto find = [&](const std::string& key) -> std::optional<Result> {
+        const auto found = index.entries.find(key);
+        if (found == index.entries.end()) return std::nullopt;
+        auto weights = found->second.ready.lock();
+        if (!weights) return std::nullopt;
+        if (known_payload.valid() && found->second.payload != known_payload)
+            throw std::runtime_error("resolved source and component payload disagree");
+        return Result{std::move(weights), found->second.payload};
+    };
+    if (known_payload.valid())
+        if (auto ready = find(domain + "/payload/" + known_payload.digest.hex())) return ready;
+    return find(domain + "/source/" + source_identity);
+}
+
 WeightPreparation WeightPreparation::claim(std::string domain, std::string source_identity,
                                             ComponentPayloadHash known_payload) {
     if (domain.empty() || source_identity.empty())

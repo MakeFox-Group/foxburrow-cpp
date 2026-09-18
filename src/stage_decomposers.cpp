@@ -16,6 +16,7 @@
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
+#include "foxburrow/sampler.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/job.hpp"

@@ -87,15 +87,21 @@ constexpr std::size_t kProfileBufferBytes = 256 * 1024;
 constexpr std::size_t kProfileKernelNames = 4096;
 constexpr std::uint64_t kProfileRecords = 10000000;
 struct KernelProfile {
+    struct Interval {
+        std::uint64_t start_ns, end_ns;
+        std::uint32_t device, stream;
+    };
     struct Totals {
         std::uint64_t count = 0, total_ns = 0, max_ns = 0;
         std::uint64_t first_ns = 0, last_ns = 0;
     };
     std::mutex mutex;
     std::unique_ptr<std::uint8_t[]> buffers;
+    std::unique_ptr<Interval[]> intervals;
     std::array<bool, kProfileBuffers> busy{};
     std::map<std::pair<std::uint32_t, std::string>, Totals> kernels;
     std::ofstream output;
+    std::ofstream interval_output;
     std::uint64_t records = 0, omitted = 0, incomplete = 0, refused_buffers = 0, parse_errors = 0;
     // Flush uses a separate lock: completion callbacks acquire mutex above.
     std::mutex flush_mutex;
@@ -156,6 +162,8 @@ void CUPTIAPI complete_kernel_buffer(std::uint8_t* buffer, std::size_t,
             total.max_ns = std::max(total.max_ns, elapsed);
             total.first_ns = total.first_ns ? std::min(total.first_ns, kernel.start) : kernel.start;
             total.last_ns = std::max(total.last_ns, kernel.end);
+            state.intervals[state.records] = {kernel.start, kernel.end,
+                kernel.deviceId, kernel.streamId};
             ++state.records;
         }
         if (result != CUPTI_ERROR_MAX_LIMIT_REACHED) ++state.parse_errors;
@@ -686,6 +694,13 @@ void start_native_kernel_profile(const std::string& path) {
     if (state.active) throw std::runtime_error("native kernel profile already enabled");
     state.output.open(path, std::ios::out | std::ios::trunc);
     if (!state.output) throw std::runtime_error("cannot open native kernel profile: " + path);
+    state.interval_output.open(path + ".intervals.tsv", std::ios::out | std::ios::trunc);
+    if (!state.interval_output) throw std::runtime_error("cannot open native kernel intervals: " + path);
+    // Allocate the bounded timeline before boot accounting. Callback collection
+    // never grows it; the same record ceiling governs aggregates and intervals.
+    // Preserve stream identity so offline analysis can merge overlapping kernel
+    // intervals instead of mistaking summed device time for wall-clock work.
+    state.intervals = std::make_unique<KernelProfile::Interval[]>(kProfileRecords);
     state.buffers = std::make_unique<std::uint8_t[]>(kProfileBuffers * kProfileBufferBytes);
     auto subscriber = registry().subscriber;
     // Preallocate the entire bounded device pool before the boot budget seal.
@@ -750,6 +765,14 @@ void finish_native_kernel_profile() noexcept {
         }
         state.output.flush();
         if (!state.output) throw std::runtime_error("native kernel profile write failed");
+        state.interval_output << "device\tstream\tstart_ns\tend_ns\n";
+        for (std::uint64_t i = 0; i < state.records; ++i) {
+            const auto& interval = state.intervals[i];
+            state.interval_output << interval.device << '\t' << interval.stream << '\t'
+                << interval.start_ns << '\t' << interval.end_ns << '\n';
+        }
+        state.interval_output.flush();
+        if (!state.interval_output) throw std::runtime_error("native kernel interval write failed");
         spdlog::info("[kernel-profile] wrote {} kernel records in {} groups; dropped={} omitted={} incomplete={} refused-buffers={} parse-errors={} periodic-flushes={} flush-errors={}",
                      state.records, state.kernels.size(), dropped, state.omitted, state.incomplete, state.refused_buffers, state.parse_errors,
                      state.flush_calls, state.flush_errors);

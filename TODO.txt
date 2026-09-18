@@ -293,3 +293,23 @@ residency (UNet logged 5007.9 MiB instead of its actual roughly 4897 MiB).
     walk the actual module's distinct parameter/buffer storage only.
 [ ] Review the complete load/forward trace contract before rebuild or another
     workload. The correction is source-only; no passing run yet.
+
+FILTER ACCOUNTING VALIDATION / NEXT PERFORMANCE DECISION
+
+[x] Finish CLIP accounting conversion (1a26bc12); rebuild passed.
+    First client run 4a9e66419ade423892307519367bf9ea hit connection refusal
+    before listener startup; no jobs were submitted. Wait for listener evidence.
+[x] Corrected real workload 36eb812946f945b4b8a6fbcc2190ebe2 returned 12/12,
+    zero tripwires, all required placement/cohort assertions passed. Only timing
+    failed: 7.277 seconds/image. UNet residency now reports 4897.0 MiB.
+    Daemon exited normally after SIGTERM; no live workload remains.
+[ ] Do not pursue more filter repacking tweaks: 7.277 versus 7.317 is too small
+    to establish a useful improvement. Determine GPU busy-time union versus
+    denoise wall time before choosing the next implementation mechanism.
+[x] Add a bounded native kernel interval sidecar (device, stream, start/end ns)
+    under the existing INI kernel_profile_path. Ten million fixed records are
+    allocated before boot accounting; overflow uses the existing omitted-record
+    counter. Aggregates alone cannot distinguish overlapping kernels or gaps.
+[ ] Build this diagnostic change, collect one scoped massive-workload trace,
+    and merge interval unions against the real stage timings. Do not infer
+    CPU launch limitation merely from a large kernel count or summed durations.

@@ -614,6 +614,18 @@ def main():
                       if event.get("gpu_index", -1) >= 0]
         if gpu_events and any(not event.get("gpu_uuid") for event in gpu_events):
             assertion_failures.append(f"{case}: GPU stage event omitted stable GPU UUID")
+        if cfg.getboolean("assert_host_block_sources", False):
+            source_rows = re.findall(r"\[host-block-source\] job=" + re.escape(result["job_id"])
+                + r" attempt=(\d+) family=sdxl represented_bytes=(\d+) funded_bytes=(\d+) slots=(\d+) host_limit_bytes=(\d+)", log)
+            if not source_rows:
+                assertion_failures.append(f"{case}: no bounded host source publication")
+            for attempt, represented, funded, slots, limit in source_rows:
+                represented, funded, slots, limit = map(int, (represented, funded, slots, limit))
+                if represented <= limit or not 0 < funded <= limit or slots < 1:
+                    assertion_failures.append(f"{case}: invalid bounded source funding or model fits whole domain")
+                expected_slots = cfg.getint("host_block_slots", 0)
+                if expected_slots and slots != expected_slots:
+                    assertion_failures.append(f"{case}: expected {expected_slots} host slots, observed {slots}")
         if job.get("_forbid_log_regex"):
             pattern = re.compile(str(job["_forbid_log_regex"]), re.IGNORECASE)
             matching = [line for line in log.splitlines()

@@ -769,7 +769,7 @@ std::vector<LoraPreparationTarget> anima_text_lora_targets(
         if (!entry || entry->shape.size() != 2) continue;
         const auto stored = safetensors_dtype_to_torch(entry->dtype);
         auto weight = metadata_only ? torch::empty(entry->shape, torch::TensorOptions().device(torch::kMeta).dtype(stored))
-                                    : file->materialize(key);
+                                    : resident->materialize(key);
         const auto scale_key = key + "_scale";
         const auto global_key = key + "_scale_2";
         const auto scale_entry = file->get(scale_key);
@@ -794,10 +794,10 @@ std::vector<LoraPreparationTarget> anima_text_lora_targets(
         target.source_allocations = allocations;
         if (nvfp4) {
             auto scale = metadata_only ? torch::empty(scale_entry->shape, torch::TensorOptions().device(torch::kMeta)
-                .dtype(safetensors_dtype_to_torch(scale_entry->dtype))) : file->materialize(scale_key);
+                .dtype(safetensors_dtype_to_torch(scale_entry->dtype))) : resident->materialize(scale_key);
             const auto global = metadata_only ? torch::empty(global_entry->shape,
                 torch::TensorOptions().device(torch::kMeta).dtype(torch::kFloat32))
-                : file->materialize_ready(global_key, torch::kFloat32);
+                : resident->materialize_ready(global_key, torch::kFloat32);
             if (global.numel() != 1) throw std::runtime_error("Anima NVFP4 global scale is not scalar");
             const auto strength = metadata_only ? 1.0f : transfer_prepared_scalar<float>(global);
             const auto input = target.shape[1];
@@ -809,7 +809,7 @@ std::vector<LoraPreparationTarget> anima_text_lora_targets(
         } else if (fp8) {
             const auto scale = metadata_only ? torch::empty(scale_entry->shape,
                 torch::TensorOptions().device(torch::kMeta).dtype(torch::kFloat32))
-                : file->materialize_ready(scale_key, torch::kFloat32);
+                : resident->materialize_ready(scale_key, torch::kFloat32);
             if (scale.numel() != 1) throw std::runtime_error("Anima FP8 scale is not scalar");
             const auto strength = metadata_only ? 1.0f : transfer_prepared_scalar<float>(scale);
             target.clean_weight = [weight, strength](torch::Device device, c10::ScalarType dt) {
@@ -817,7 +817,7 @@ std::vector<LoraPreparationTarget> anima_text_lora_targets(
             };
         } else {
             weight = metadata_only ? torch::empty(entry->shape,
-                torch::TensorOptions().device(torch::kMeta).dtype(dtype)) : file->materialize_ready(key, dtype);
+                torch::TensorOptions().device(torch::kMeta).dtype(dtype)) : resident->materialize_ready(key, dtype);
             target.clean_weight = [weight](torch::Device device, c10::ScalarType dt) {
                 return lora_preparation_view(weight, device, dt);
             };

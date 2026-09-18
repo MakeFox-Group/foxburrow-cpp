@@ -5,6 +5,7 @@
 #include "foxburrow/cuda_arena.hpp"
 
 #include <chrono>
+#include <sys/resource.h>
 
 #include "foxburrow/numa.hpp"
 #include "foxburrow/events.hpp"    // is_sticky_gpu_fault
@@ -27,6 +28,27 @@
 namespace foxburrow {
 
 namespace {
+
+struct CopyUsage {
+    std::uint64_t cpu_us = 0, minor_faults = 0, major_faults = 0, failures = 0;
+};
+
+// Two thread-local snapshots per executed slice, with no shared sampling lock.
+// Summed CPU time distinguishes memory work/page faults from worker descheduling.
+CopyUsage measured_copy(void* destination, const void* source, std::size_t bytes) {
+    rusage before{}, after{};
+    const bool begin_ok = getrusage(RUSAGE_THREAD, &before) == 0;
+    std::memcpy(destination, source, bytes);
+    const bool end_ok = getrusage(RUSAGE_THREAD, &after) == 0;
+    if (!begin_ok || !end_ok) return {0, 0, 0, 1};
+    const auto cpu = [](const rusage& value) {
+        return static_cast<std::uint64_t>(value.ru_utime.tv_sec + value.ru_stime.tv_sec) * 1000000ull
+            + value.ru_utime.tv_usec + value.ru_stime.tv_usec;
+    };
+    return {cpu(after) - cpu(before),
+        static_cast<std::uint64_t>(std::max(0L, after.ru_minflt - before.ru_minflt)),
+        static_cast<std::uint64_t>(std::max(0L, after.ru_majflt - before.ru_majflt)), 0};
+}
 
 // Completion failures quarantine staging storage. Sticky device faults also
 // remove the card from local placement; unrelated cards remain available.
@@ -89,6 +111,9 @@ public:
         std::mutex mutex;
         std::condition_variable done;
         std::size_t remaining = 0;
+        CopyUsage usage;
+        std::chrono::steady_clock::time_point queued_at;
+        std::uint64_t queue_ns = 0;
     };
 
     CopyPool(std::size_t count, int node) {
@@ -111,12 +136,19 @@ public:
                             ready_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
                             if (queue_.empty()) return;
                             batch = queue_.front();
+                            if (batch->next == 0)
+                                batch->queue_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - batch->queued_at).count();
                             slice = batch->slices[batch->next++];
                             if (batch->next == batch->slices.size()) queue_.pop_front();
                         }
-                        std::memcpy(slice.destination, slice.source, slice.bytes);
+                        const auto usage = measured_copy(slice.destination, slice.source, slice.bytes);
                         {
                             std::lock_guard lock(batch->mutex);
+                            batch->usage.cpu_us += usage.cpu_us;
+                            batch->usage.minor_faults += usage.minor_faults;
+                            batch->usage.major_faults += usage.major_faults;
+                            batch->usage.failures += usage.failures;
                             if (--batch->remaining == 0) batch->done.notify_one();
                         }
                     }
@@ -132,12 +164,13 @@ public:
         if (batch->slices.empty()) return;
         if (batch->slices.size() == 1) {
             const auto& slice = batch->slices.front();
-            std::memcpy(slice.destination, slice.source, slice.bytes);
+            batch->usage = measured_copy(slice.destination, slice.source, slice.bytes);
             return;
         }
         batch->remaining = batch->slices.size();
         {
             std::lock_guard lock(mutex_);
+            batch->queued_at = std::chrono::steady_clock::now();
             queue_.push_back(batch);
         }
         ready_.notify_all();
@@ -384,9 +417,11 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         }
 
         const auto copy_started = std::chrono::steady_clock::now();
+        CopyUsage usage;
+        std::uint64_t queue_ns = 0;
         if (wave.size() == 1 && (wave.front().bytes < (std::size_t{1} << 20) || copy_threads_ == 1)) {
             const auto& chunk = wave.front();
-            std::memcpy(dr.bufs[chunk.index].ptr, s + chunk.offset, chunk.bytes);
+            usage = measured_copy(dr.bufs[chunk.index].ptr, s + chunk.offset, chunk.bytes);
         } else {
             auto batch = std::make_shared<CopyPool::Batch>();
             batch->slices.reserve(wave.size() * copy_threads_);
@@ -399,8 +434,15 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                         static_cast<std::byte*>(dr.bufs[chunk.index].ptr) + at,
                         s + chunk.offset + at, std::min(part, chunk.bytes - at)});
             }
-            dr.copy_pool->copy(std::move(batch));
+            dr.copy_pool->copy(batch);
+            usage = batch->usage;
+            queue_ns = batch->queue_ns;
         }
+        dr.h2d_worker_cpu_us.fetch_add(usage.cpu_us, std::memory_order_relaxed);
+        dr.h2d_worker_minor_faults.fetch_add(usage.minor_faults, std::memory_order_relaxed);
+        dr.h2d_worker_major_faults.fetch_add(usage.major_faults, std::memory_order_relaxed);
+        dr.h2d_copy_queue_ns.fetch_add(queue_ns, std::memory_order_relaxed);
+        dr.h2d_rusage_failures.fetch_add(usage.failures, std::memory_order_relaxed);
 
         const auto submit_started = std::chrono::steady_clock::now();
         dr.h2d_cpu_copy_ns.fetch_add(static_cast<std::uint64_t>(
@@ -524,6 +566,11 @@ std::vector<PinnedStagingRing::RingStats> PinnedStagingRing::stats() const {
         s.ev_block_ms    = dr->ev_block_ns.load(std::memory_order_relaxed) / 1000000ull;
         s.freelist_waits = dr->freelist_waits.load(std::memory_order_relaxed);
         s.h2d_cpu_copy_ms = dr->h2d_cpu_copy_ns.load(std::memory_order_relaxed) / 1000000ull;
+        s.h2d_worker_cpu_us = dr->h2d_worker_cpu_us.load(std::memory_order_relaxed);
+        s.h2d_worker_minor_faults = dr->h2d_worker_minor_faults.load(std::memory_order_relaxed);
+        s.h2d_worker_major_faults = dr->h2d_worker_major_faults.load(std::memory_order_relaxed);
+        s.h2d_copy_queue_us = dr->h2d_copy_queue_ns.load(std::memory_order_relaxed) / 1000ull;
+        s.h2d_rusage_failures = dr->h2d_rusage_failures.load(std::memory_order_relaxed);
         s.h2d_submit_ms = dr->h2d_submit_ns.load(std::memory_order_relaxed) / 1000000ull;
         out.push_back(s);
     }

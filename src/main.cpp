@@ -1,3 +1,4 @@
+#include "foxburrow/gpu_recovery.hpp"
 #include "foxburrow/stage_output_fingerprint.hpp"
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/host_tensor_allocation.hpp"
@@ -123,7 +124,29 @@ public:
         ::close(descriptor_);
     }
     void watch(foxburrow::HttpServer& server, std::stop_token stop) const {
+        bool rebuilding = false;
+        std::chrono::steady_clock::time_point deadline;
         while (!stop.stop_requested()) {
+            foxburrow::GpuRecovery::check_probes();
+            if (foxburrow::GpuRecovery::requested()) {
+                if (!rebuilding) {
+                    rebuilding = true;
+                    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(
+                        foxburrow::GpuRecovery::shutdown_seconds.load());
+                    spdlog::error("[gpu-recovery] cuda:{} cannot recover; closing admission and "
+                                  "rebuilding process-owned GPU contexts through supervisor restart",
+                                  foxburrow::GpuRecovery::requested_device.load());
+                    foxburrow::WorkQueue::instance().set_accepting(false);
+                    server.request_stop();
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    // No library exit handlers: they may be waiting on the dead device.
+                    // Write directly so a wedged logger cannot defeat the deadline.
+                    constexpr char message[] = "[gpu-recovery] teardown deadline exceeded; exiting 75\n";
+                    (void)::write(STDERR_FILENO, message, sizeof(message) - 1);
+                    std::_Exit(foxburrow::GpuRecovery::exit_status);
+                }
+            }
             struct pollfd event{descriptor_, POLLIN, 0};
             const auto ready = ::poll(&event, 1, 250);
             if (ready < 0 && errno == EINTR) continue;
@@ -133,6 +156,12 @@ public:
                 return;
             }
             if (!(event.revents & POLLIN)) continue;
+            // Keep the recovery deadline alive through both server and GPU teardown.
+            if (rebuilding) {
+                std::uint64_t count;
+                (void)::read(descriptor_, &count, sizeof(count));
+                continue;
+            }
             const int signal = requested_signal.load(std::memory_order_acquire);
             spdlog::info("shutdown requested by {} from pid {} uid {}; closing admission and draining work",
                 foxburrow::crash::signame(signal), sender_pid.load(std::memory_order_relaxed),
@@ -523,6 +552,7 @@ int main(int argc, char** argv) {
                     // routed at a poisoned card. Guarded on power so the
                     // 250 ms cadence cannot spam error_count with cascades.
                     if (a->failed_completion()) {
+                        foxburrow::GpuRecovery::request(d);
                         auto& card = foxburrow::Gpus::instance().card(d);
                         if (card.power_status() == foxburrow::Gpu::Power::Online) {
                             // Tell the shared-module guard FIRST: its event
@@ -833,6 +863,9 @@ int main(int argc, char** argv) {
             spdlog::error("config: {}", e.what());
             return 2;
         }
+        foxburrow::GpuRecovery::shutdown_seconds.store(ini.defaults.gpu_recovery_shutdown_seconds);
+        foxburrow::GpuRecovery::probe_attempts.store(ini.defaults.gpu_recovery_probe_attempts);
+        foxburrow::GpuRecovery::execution_failures.store(ini.defaults.gpu_recovery_execution_failures);
         spdlog::set_level(spdlog::level::from_str(ini.server.log_level));
         foxburrow::start_native_kernel_profile(ini.server.kernel_profile_path);
         // Retain the log sink for the process lifetime: CUDA may report errors
@@ -2673,10 +2706,15 @@ int main(int argc, char** argv) {
 
     std::jthread shutdown_watcher([&](std::stop_token stop) { shutdown_signals.watch(server, stop); });
     server.run();
+    teardown();   // Keep the recovery watchdog alive while CUDA owners unwind.
     shutdown_watcher.request_stop();
     shutdown_watcher.join();
-    teardown();   // see the lambda above the HttpServer construction
     spdlog::info("shutdown complete");
+    if (foxburrow::GpuRecovery::requested()) {
+        spdlog::error("[gpu-recovery] teardown complete; exiting 75 for fresh GPU contexts");
+        spdlog::shutdown();
+        std::_Exit(foxburrow::GpuRecovery::exit_status);
+    }
     if (!native_exit_safe) {
         spdlog::error("shutdown retains quarantined native resources; skipping library exit handlers");
         spdlog::shutdown();

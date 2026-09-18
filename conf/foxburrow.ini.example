@@ -205,6 +205,12 @@ materialise_threads = 0
 # Per-card defaults. Each [GPU-...] section may override any key listed below.
 # -----------------------------------------------------------------------------
 [defaults]
+# Fatal GPU contexts are recreated through Restart=on-failure supervision.
+# These bounds apply at startup; ordinary OOM recovery remains card-local.
+gpu_recovery_shutdown_seconds = 120
+gpu_recovery_probe_attempts = 3
+gpu_recovery_execution_failures = 3
+
 # Fleet-wide request/scheduling defaults. Each of these is also accepted per
 # card in a [GPU-<uuid>] section, which overrides the value here.
 #

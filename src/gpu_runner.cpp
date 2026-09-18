@@ -920,6 +920,7 @@ void GpuRunner::loop() {
                 // CUDA completion is established, the physical claim is released,
                 // and this lane is eligible for the dependent stage.
                 claim_completion.success = true;
+                lane_.card().record_execution_success();
             }
         };
 
@@ -1640,28 +1641,11 @@ void GpuRunner::loop() {
                                  "will displace whatever is left unpinned",
                                  lane_.index());
                 }
-                // #66 + B3: take THIS card offline when the fault means the card itself is bad. Two cases:
-                //   • a genuine HARDWARE fault (device-lost / ECC / Xid / driver / PCIe → classify_error
-                //     == GpuFault): the bot also MarkBurrowDowns the whole burrow on the GpuFault result.
-                //   • a STICKY context-corrupting CUDA fault (illegal memory access / device-side assert /
-                //     misaligned / unspecified launch failure / launch timeout → is_sticky_gpu_fault):
-                //     classify_error reports these as ParamInvalid on the WIRE, so the bot fails just the
-                //     one job and leaves the burrow UP (no MarkBurrowDown, no cap-exempt re-queue that
-                //     would WALK a deterministically-faulting input across the fleet, offlining card after
-                //     card). But the card's primary context is now poisoned, so if we DON'T offline it here
-                //     it stays Online, idle-preferred, and terminally eats every subsequent job (the
-                //     blackhole, audit B3).
-                // HARDWARE → go_offline ANNOUNCED (publishes GpuOffline → the bot MarkBurrowDowns the whole
-                // burrow; also redundantly triggered by the GpuFault result) + a recovery probe (a transient
-                // hardware glitch can re-online via a passing 16 MiB alloc test). STICKY context fault →
-                // go_offline LOCAL-ONLY (announce=false): the bot already fails just the one job via the
-                // ParamInvalid result, so we must NOT down/flap the whole burrow or cap-exempt-re-queue
-                // (which would WALK a deterministically-faulting input across the fleet) — only exclude the
-                // bricked card from the local scheduler so it stops eating jobs (the blackhole). No probe
-                // for sticky: a poisoned primary context can't recover in-process (a cudaDeviceReset /
-                // worker-recycle is the noted follow-on), so probing is futile; a rare false-positive sticky
-                // offline simply recovers on the next daemon restart. Never on OOM (its own evict-retry path
-                // above) or an unclassified error.
+                // Escalate repeated non-sticky library/launch failures after normal
+                // recovery. Invalid parameters and ordinary OOMs do not restart.
+                lane_.card().record_execution_failure(cls_msg);
+                // Context faults immediately exclude the card and request supervised
+                // process recreation; hardware faults first receive bounded probes.
                 // ON THE LAST FAILURE (cls_msg), never the first `e`: a first
                 // OOM whose hard-evict retry died with an illegal-address
                 // fault left the card Online and idle-preferred, because this
@@ -1687,20 +1671,8 @@ void GpuRunner::loop() {
                     if (hardware) {
                         lane_.card().start_recovery_probe(/*probe_interval_s=*/30);
                     } else {
-                        // E#66 (operator clarity): a sticky context fault poisons the device's primary CUDA
-                        // context, which CANNOT be cleared in-process (cudaDeviceReset would corrupt
-                        // libtorch's caching allocator). The card therefore stays OFFLINE until foxburrowd is
-                        // restarted, which fully recovers it; the burrow keeps serving on its other GPUs.
-                        spdlog::error("[gpu-{}] OPERATOR ACTION: this GPU is offline until foxburrowd is "
-                                      "restarted (a sticky CUDA context fault can't be cleared in-process).",
+                        spdlog::error("[gpu-{}] GPU context rebuild requested through supervised restart",
                                       lane_.index());
-                        // NO last-card _Exit here (r-dc audit N1/N5): on a
-                        // one-card host that made ANY sticky offline an
-                        // immediate whole-burrow exit, and _Exit skips the
-                        // SIGTERM job-requeue path — the bot's
-                        // WORKER_UNAVAILABLE loop is unbounded (no retry
-                        // charge, no armed breaker). A wedged one-card
-                        // burrow is the operator's call, loudly logged.
                     }
                 }
             }

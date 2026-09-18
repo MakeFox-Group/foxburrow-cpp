@@ -628,6 +628,10 @@ public:
 
     // Bump the per-GPU error counter without changing power state.
     void                record_error();
+    // Shared across lanes: successful GPU execution breaks a failure streak.
+    void record_execution_success() noexcept { execution_failures_.store(0); }
+    bool record_execution_failure(const std::string& reason);
+
 
 private:
     // THE RETIREMENT INVARIANT (D3): row retirement implies span vacation.
@@ -636,6 +640,7 @@ private:
     // retirement from a decline for callers that need the tri-state.
     std::size_t retire_row_and_vacate_(TenantId t, bool* forgot = nullptr);
 
+    std::atomic<int> execution_failures_{0};
     int                 cuda_index_;                // physical CUDA device ordinal
     std::vector<int>    lane_indices_;              // scheduler slots on this card
     std::atomic<bool> video_demanded_{false};

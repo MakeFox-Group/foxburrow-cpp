@@ -1,3 +1,14 @@
+AUTOMATIC GPU RECOVERY — 2026-09-18
+
+[x] Replace permanent offline dead ends with a supervised context rebuild request.
+[x] Escalate poisoned arena, lost runner, sticky CUDA/library driver errors,
+    exhausted hardware probes and repeated execution failures. Keep normal
+    OOM recovery and parameter failures out of the restart path.
+[x] Close admission and use normal shutdown with a bounded watchdog; never
+    reset a live primary context underneath libtorch or reuse stale handles.
+[ ] Build, exercise failure/restart locally, then prove real GPU work succeeds.
+[ ] Deploy and record production reconnection. Existing service restarts on failure.
+
 NATIVE ATTENTION DRIVER EXHAUSTION — 2026-09-18
 
 [x] Stop local daemon to halt repeated production failures. First failure was

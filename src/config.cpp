@@ -610,6 +610,12 @@ std::map<std::string, int> parse_max_parallel(const Section& s,
 }
 
 void validate_numeric_ranges(const Config& c) {
+    for (const auto& [key, value] : std::initializer_list<std::pair<const char*, int>>{
+            {"gpu_recovery_shutdown_seconds", c.defaults.gpu_recovery_shutdown_seconds},
+            {"gpu_recovery_probe_attempts", c.defaults.gpu_recovery_probe_attempts},
+            {"gpu_recovery_execution_failures", c.defaults.gpu_recovery_execution_failures}})
+        if (value < 1 || value > 3600)
+            invalid_scalar(std::string("[defaults] ") + key, std::to_string(value), "1..3600");
     if (c.defaults.test_fault_inject < 0 || c.defaults.test_fault_inject > 4)
         invalid_scalar("[defaults] test_fault_inject", std::to_string(c.defaults.test_fault_inject),
                        "0 (off), 1 (sticky), 2 (hardware), 3 (stage failure), or 4 (OOM)");
@@ -1011,6 +1017,9 @@ Config load_config_from_ini(const std::filesystem::path& path) {
                          "admission/recovery replace it; ignored");
         c.defaults.video_model_sticky_jobs = get_or<int>(*s, "video_model_sticky_jobs", c.defaults.video_model_sticky_jobs);
         c.defaults.video_model_sticky_ms   = get_or<int>(*s, "video_model_sticky_ms",   c.defaults.video_model_sticky_ms);
+        c.defaults.gpu_recovery_shutdown_seconds = get_or<int>(*s, "gpu_recovery_shutdown_seconds", c.defaults.gpu_recovery_shutdown_seconds);
+        c.defaults.gpu_recovery_probe_attempts = get_or<int>(*s, "gpu_recovery_probe_attempts", c.defaults.gpu_recovery_probe_attempts);
+        c.defaults.gpu_recovery_execution_failures = get_or<int>(*s, "gpu_recovery_execution_failures", c.defaults.gpu_recovery_execution_failures);
         c.defaults.test_fault_inject     = get_or<int>(*s, "test_fault_inject",     c.defaults.test_fault_inject);
         c.defaults.nvenc_max_sessions    = get_or<int>(*s, "nvenc_max_sessions",    c.defaults.nvenc_max_sessions);
         c.defaults.nvenc_max_width = get_or<int>(*s, "nvenc_max_width", c.defaults.nvenc_max_width);

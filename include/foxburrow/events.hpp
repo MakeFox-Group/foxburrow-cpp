@@ -92,8 +92,8 @@ inline const char* to_string(ErrorClass ec) {
 // would, and a deterministically-faulting input would then WALK the fleet, offlining card after card).
 // But the daemon runner uses THIS predicate to ALSO take the bricked card offline locally — otherwise
 // the still-Online card stays idle-preferred and terminally eats every subsequent job (a blackhole).
-// The recovery probe re-onlines it if a later alloc test passes (a false-positive / transient assert);
-// a genuinely context-corrupted card keeps failing the probe and stays offline until a daemon recycle.
+// Context corruption triggers supervised process recreation. Hardware faults
+// receive bounded probes first; an allocation-only probe cannot clear this class.
 inline bool is_sticky_gpu_fault(const std::string& s) {
     // "CUDA error: unknown error" is DELIBERATELY NOT here (r-dc F1 +
     // deep-audit H2, 2026-09-02): on this fleet it is a transient KERNEL

@@ -1,3 +1,4 @@
+#include "foxburrow/gpu_recovery.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // the arena IS residency now
 #include "foxburrow/gpu.hpp"
@@ -1856,6 +1857,7 @@ std::size_t Gpu::resident_model_bytes() const {
 }
 
 void Gpu::go_offline(std::string reason, bool announce) {
+    if (is_sticky_gpu_fault(reason)) GpuRecovery::request(cuda_index_);
     // Quiet exclusions can originate in storage destructors under other
     // ownership locks. They only remove capacity and must not wait behind an
     // announced transition which is taking a queue snapshot.
@@ -1895,6 +1897,7 @@ void Gpu::go_offline(std::string reason, bool announce) {
 }
 
 void Gpu::mark_runner_unavailable(std::string reason) {
+    GpuRecovery::request(cuda_index_);
     {
         std::lock_guard lock(state_mu_);
         runner_unavailable_ = true;
@@ -1941,6 +1944,15 @@ void Gpu::go_online() {
     if (prev != Power::Online && bus_) {
         for (int lane : lane_indices_) bus_->publish(GpuOnline{lane});
     }
+}
+
+bool Gpu::record_execution_failure(const std::string& reason) {
+    if (!GpuRecovery::execution_error(reason)) return false;
+    if (execution_failures_.fetch_add(1) + 1 < GpuRecovery::execution_failures.load())
+        return false;
+    go_offline("repeated GPU execution failure: " + reason, false);
+    GpuRecovery::request(cuda_index_);
+    return true;
 }
 
 void Gpu::record_error() {
@@ -2034,10 +2046,16 @@ void Gpu::start_recovery_probe(int probe_interval_s) {
 
     const int idx = cuda_index_;   // recovery probe targets the PHYSICAL device
     const int interval = std::max(1, probe_interval_s);
+    GpuRecovery::arm_probe(idx, interval);
     recovery_probe_thread_ = std::thread([this, idx, interval]{
+      struct ProbeDeadline {
+          int device;
+          ~ProbeDeadline() { GpuRecovery::disarm_probe(device); }
+      } deadline{idx};
       try {
         spdlog::info("[cuda:{}] recovery probe: started (interval={}s)",
                      idx, interval);
+        int failures = 0;
         while (!recovery_probe_stop_.load(std::memory_order_acquire)) {
             // Sleep first so we don't probe the moment the OOM fired.
             for (int s = 0; s < interval && !recovery_probe_stop_.load(); ++s) {
@@ -2055,6 +2073,7 @@ void Gpu::start_recovery_probe(int probe_interval_s) {
             // refuse anyway) and each tick pays a process-wide emptyCache;
             // exit and leave the card Offline until restart (round-9 audit).
             if (const auto* a = arena(); a != nullptr && (a->abandoned() || a->failed_completion())) {
+                GpuRecovery::request(idx);
                 recovery_probe_running_.store(false, std::memory_order_release);
                 spdlog::error("[cuda:{}] recovery probe: arena {} — exiting; card "
                               "stays Offline until restart",
@@ -2076,8 +2095,13 @@ void Gpu::start_recovery_probe(int probe_interval_s) {
                              "bringing GPU back ONLINE",
                              idx);
                 go_online();
+                if (power_status() != Power::Online) GpuRecovery::request(idx);
                 recovery_probe_running_.store(false, std::memory_order_release);
                 return;
+            }
+            if (++failures >= GpuRecovery::probe_attempts.load()) {
+                GpuRecovery::request(idx);
+                break;
             }
             spdlog::info("[cuda:{}] recovery probe: 16 MiB alloc/free failed ({}); "
                          "retrying in {}s",
@@ -2091,10 +2115,12 @@ void Gpu::start_recovery_probe(int probe_interval_s) {
         // exception here would call std::terminate and abort the whole
         // daemon. Log and swallow so the card just stays offline.
         recovery_probe_running_.store(false, std::memory_order_release);
+        GpuRecovery::request(idx);
         spdlog::error("[cuda:{}] recovery probe: aborted by exception ({}); "
                       "probe stopped", idx, e.what());
       } catch (...) {
         recovery_probe_running_.store(false, std::memory_order_release);
+        GpuRecovery::request(idx);
         spdlog::error("[cuda:{}] recovery probe: aborted by unknown exception; "
                       "probe stopped", idx);
       }

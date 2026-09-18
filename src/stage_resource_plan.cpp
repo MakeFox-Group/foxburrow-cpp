@@ -9,6 +9,7 @@
 #include "foxburrow/size_class.hpp"
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
+#include <cuda.h>
 
 #include <algorithm>
 #include <cmath>
@@ -61,10 +62,14 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     TORCH_CHECK(arena, "stage resource planning requires a managed physical device");
     auto device_claim = arena->device_claim();
     TORCH_CHECK(device_claim, "stage resource planning device is unavailable");
+    // A fresh planning thread has no current context. Query that state through
+    // the driver (which permits null) before CUDAGuard's runtime device query.
+    // Preserve the normal guard's restoration when a context already exists.
+    CUcontext context = nullptr;
+    TORCH_CHECK(cuCtxGetCurrent(&context) == CUDA_SUCCESS,
+                "could not query stage planning CUDA context");
+    if (!context) C10_CUDA_CHECK(cudaSetDevice(card.cuda_index()));
     const c10::cuda::CUDAGuard device(card.device());
-    // The scheduler's planning thread has no runner bootstrap. A device guard
-    // can leave the default device's primary context unestablished; initialize
-    // it before any Meta replay or capability query enters a native library.
     C10_CUDA_CHECK(cudaSetDevice(card.cuda_index()));
     auto plans = resource_plans(card, inputs);
     std::unordered_set<const void*> retained;

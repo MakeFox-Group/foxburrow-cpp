@@ -1708,3 +1708,24 @@ Every donor must be unfunded, unpinned, unfenced and mapped for the new prefix;
 new allocation/slot generations prevent false old sharing. This targets expensive
 H3 TE/DiT remapping without special casing either component. Neither mechanism
 has been built or exercised yet.
+
+Build-4 video batch completed 14/14 correct outputs, zero scoped tripwires,
+overall FAIL solely for two fresh five-second timing limits. Full table is in
+docs/performance/H3_20260917.md.
+
+Actual C# bot integration passed in isolated local run
+`/tmp/foxburrow-bot-acceptance-20260917/runs/20260918-030229-7073412`: job
+178970055009600 saved a 768x1024 20-step SDXL image and four nonzero GPU timing
+rows; an old epoch cancellation did not stop it. Job178970055009601 received a
+real daemon cancellation after the actual worker sent its current epoch. Worker
+cleanup completed. Earlier harness attempts lacked normal FoxContext setup and
+current date partitions; the harness now invokes normal context/partition setup.
+This proves the actual worker/protocol/persistence paths, not all scheduler or
+external delivery behavior. Remote bot remains unchanged.
+
+Additional next-batch source: offline events retain the affected attempt owners
+from the transition rather than sampling after asynchronous delivery/recovery;
+assignment rechecks card power under the queue lock. H3 adaLN casts now occur
+only for consumed modulation components, preserving arithmetic and precision.
+Planner bootstrap now establishes a missing CUDA context before device-guard
+queries, resolving the second identified driver-201 backtrace source.

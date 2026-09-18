@@ -476,18 +476,15 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
     auto m = adaln_proj->forward(t_emb, silu_temb);   // 6 x [M*3, hidden], fp32
     const auto dt = x_in.scalar_type();
 
-    // Cast only the ROWS this pack actually uses — 3 or 4 of them, [hidden]
-    // each. The per-token gather this replaces built six [S, hidden] fp32
-    // tensors per block instead; see MinimaxH3Pack::segments.
+    // Cast only the components actually consumed. The fused CUDA norms read
+    // fp32 scale/shift directly, so only gates 2 and 5 need these rounded rows.
+    // Eagerly casting all six launched four unused conversions per row/block.
+    // The CPU reference still requests scale and shift through the same cache.
     std::vector<std::array<torch::Tensor, 6>> row_cache(
         static_cast<std::size_t>(m[0].size(0)));
-    std::vector<char> have(static_cast<std::size_t>(m[0].size(0)), 0);
-    auto rows_for = [&](int64_t r) -> const std::array<torch::Tensor, 6>& {
-        auto& slot = row_cache[static_cast<std::size_t>(r)];
-        if (!have[static_cast<std::size_t>(r)]) {
-            for (int i = 0; i < 6; ++i) slot[static_cast<std::size_t>(i)] = m[i][r].to(dt);
-            have[static_cast<std::size_t>(r)] = 1;
-        }
+    auto row_for = [&](int64_t r, std::size_t component) -> const torch::Tensor& {
+        auto& slot = row_cache[static_cast<std::size_t>(r)][component];
+        if (!slot.defined()) slot = m[component][r].to(dt);
         return slot;
     };
 
@@ -502,15 +499,14 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
                                                m[1], m[0], row_map)
         : [&]{ auto t = rms_norm_w(x_in, norm1_w, cfg_.norm_eps);
                for (const auto& s : segs) {
-                   const auto& R = rows_for(s[2]);
-                   t.narrow(0, s[0], s[1] - s[0]).mul_(1.0 + R[1]).add_(R[0]);
+                   t.narrow(0, s[0], s[1] - s[0])
+                    .mul_(1.0 + row_for(s[2], 1)).add_(row_for(s[2], 0));
                } return t; }();
     auto attn_out = attn->forward(h, rope);
     auto x = x_in.clone();
     for (const auto& s : segs) {
-        const auto& R = rows_for(s[2]);
         x.narrow(0, s[0], s[1] - s[0])
-         .addcmul_(attn_out.narrow(0, s[0], s[1] - s[0]), R[2]);      // gate
+         .addcmul_(attn_out.narrow(0, s[0], s[1] - s[0]), row_for(s[2], 2));
     }
 
     h = (x.is_cuda() || x.is_meta())
@@ -518,14 +514,13 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
                                                m[4], m[3], row_map)
         : [&]{ auto t = rms_norm_w(x, norm2_w, cfg_.norm_eps);
                for (const auto& s : segs) {
-                   const auto& R = rows_for(s[2]);
-                   t.narrow(0, s[0], s[1] - s[0]).mul_(1.0 + R[4]).add_(R[3]);
+                   t.narrow(0, s[0], s[1] - s[0])
+                    .mul_(1.0 + row_for(s[2], 4)).add_(row_for(s[2], 3));
                } return t; }();
     auto ff = mlp->forward(h);
     for (const auto& s : segs) {
-        const auto& R = rows_for(s[2]);
         x.narrow(0, s[0], s[1] - s[0])
-         .addcmul_(ff.narrow(0, s[0], s[1] - s[0]), R[5]);
+         .addcmul_(ff.narrow(0, s[0], s[1] - s[0]), row_for(s[2], 5));
     }
     return x;
 }

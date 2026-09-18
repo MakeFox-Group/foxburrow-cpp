@@ -159,7 +159,8 @@ Latest acceptance checkpoint, September 17:
 [ ] Fix fresh-prompt H3 load cost: two five-second jobs took 57.869/44.892s.
 [ ] Rebuild and validate shared host capacity, packed H3 text loading, owned
     embedding snapshots, metadata-safe tagger loading and epoch cancellation.
-[ ] Prove coordinated bot cancellation before production protocol deployment.
+[x] Prove local coordinated bot cancellation with stale/current attempt epochs.
+[ ] Deploy coordinated remote bot update only with specific permission.
 
 September 17 further source milestones (workload proof still pending):
 [x] Unify physical host capacity across retention pools and preserve pending leases.
@@ -169,7 +170,8 @@ September 17 further source milestones (workload proof still pending):
 [x] Reap explicitly retired empty weight slots through existing CUDA fences.
 [ ] Prove resident/streamed SDXL and Anima result parity and stage-lifetime cleanup.
 [ ] Prove cold and warm massive hires at both 20 and 40 requested base steps.
-[ ] Complete actual bot roundtrips against the isolated local database.
+[x] Complete actual bot generation, timing persistence and epoch-cancellation
+    roundtrips against the isolated local database (20260918-030229-7073412).
 
 SEPTEMBER 17 — NEXT CONSOLIDATED SOURCE BATCH (NOT YET BUILT)
 [x] Replace staging-copy dependency on optional library OpenMP compilation with
@@ -186,3 +188,12 @@ Build-4 video evidence in progress: eight H3 jobs returned valid decoded video
 and audio; cached 5s was 27.963s request-to-result, fresh 5s was 46.166/57.662s.
 The 5s performance gate therefore FAILS. First fresh 10s returned in 72.015s.
 These measurements precede the next staging/allocator source batch.
+
+September 17/18 build-4 completed evidence:
+[x] Video batch returned 14/14 valid outputs with zero scoped log tripwires.
+[x] Fresh ten-second H3 returned in 72.015/71.415s on the 5090.
+[x] LTX measured jobs returned in 11.727/7.784/13.787s on the 5090.
+[ ] Fresh five-second H3 still fails: 46.166/57.662s; source fixes await build.
+[x] Actual C# bot persisted a 768x1024 20-step SDXL image and four nonzero
+    GPU queue_stages rows; stale cancellation survived and current cancellation
+    received daemon acknowledgement. Full scheduler/recovery proof remains open.

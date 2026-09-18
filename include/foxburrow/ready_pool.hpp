@@ -81,6 +81,61 @@ public:
         return true;
     }
 
+    // All-or-nothing cohort claim. No member becomes invisible unless every
+    // stage is still the exact pooled epoch the scheduler inspected.
+    bool try_claim_cohort(
+        const std::vector<std::pair<StageId, std::uint64_t>>& members,
+        int gpu_index) {
+        if (members.empty()) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [sid, epoch] : members) {
+            const auto it = by_stage_.find(sid);
+            if (it == by_stage_.end() || it->second.status != ClaimStatus::Pooled
+                || it->second.enqueued_epoch != epoch) return false;
+        }
+        for (const auto& [sid, epoch] : members) {
+            auto& ps = by_stage_.at(sid);
+            ps.status = ClaimStatus::Claimed;
+            ps.claimed_gpu = gpu_index;
+            ps.claim_epoch = epoch;
+        }
+        return true;
+    }
+
+    // Undo an unpublished cohort claim without changing FIFO epochs/times.
+    void restore_cohort(
+        const std::vector<std::pair<StageId, std::uint64_t>>& members,
+        int gpu_index) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [sid, epoch] : members) {
+            auto it = by_stage_.find(sid);
+            if (it == by_stage_.end()) continue;
+            auto& ps = it->second;
+            if (ps.status == ClaimStatus::Claimed && ps.claimed_gpu == gpu_index
+                && ps.claim_epoch == epoch) {
+                ps.status = ClaimStatus::Pooled;
+                ps.claimed_gpu = -1;
+                ps.claim_epoch = 0;
+            }
+        }
+    }
+
+    void withdraw_cohort(
+        const std::vector<std::pair<StageId, std::uint64_t>>& members) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [sid, epoch] : members) {
+            auto it = by_stage_.find(sid);
+            if (it == by_stage_.end() || it->second.enqueued_epoch != epoch) continue;
+            auto gi = by_group_.find(it->second.cg);
+            if (gi != by_group_.end()) {
+                auto& ids = gi->second;
+                ids.erase(std::remove(ids.begin(), ids.end(), sid), ids.end());
+                if (ids.empty()) by_group_.erase(gi);
+            }
+            by_stage_.erase(it);
+        }
+    }
+
     // Placement evaluates every permitted GPU independently.
     std::vector<PooledStage> all_claimable() const {
         std::lock_guard<std::mutex> lk(mu_);

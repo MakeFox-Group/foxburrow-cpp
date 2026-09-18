@@ -429,3 +429,15 @@ NATIVE SDPA REAL WORKLOAD RESULT
 [ ] Remove GN layout round trips coherently: direct NHWC half/BF16 normalization
     with exact scratch tracing, preserve intermediate rounding for fused SiLU,
     and carry NHWC through spatial-transformer output. Do not lower precision.
+
+NHWC NORMALIZATION COHERENT BATCH — SOURCE ONLY
+
+[x] Implement three-pass FP32 Welford moments and affine normalization directly
+    over NHWC FP16/BF16 storage, with optional fused SiLU. Partial moments,
+    final statistics and output allocate identically in metadata and CUDA.
+[x] Preserve normalization's FP16/BF16 rounding before fused SiLU. Keep supported
+    CPU/other-layout/affine-LoRA execution; no new precision or setting override.
+[x] Route SDXL and VAE residual/output norms through fused normalization/SiLU;
+    preserve checkpoint module names. Keep spatial-transformer output NHWC.
+[ ] Build and real-daemon validation pending. Numerical stability, output quality,
+    exact allocation commitments and throughput are not yet proven.

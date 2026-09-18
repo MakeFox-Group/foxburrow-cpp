@@ -115,10 +115,13 @@ ResBlockImpl::ResBlockImpl(int in_ch, int out_ch, int emb_ch) : has_skip_(in_ch 
 }
 
 torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor& emb) {
-    auto h = in_layers->forward(x);
+    auto h = in_layers->at<nn::Conv2dImpl>(2).forward(
+        in_layers->at<nn::GroupNormImpl>(0).forward_silu(x));
     auto e = emb_layers->forward(emb);                 // [B, out_ch]
     h = h + e.unsqueeze(-1).unsqueeze(-1);             // broadcast over spatial
-    h = out_layers->forward(h);
+    // The registered dropout has probability zero during inference.
+    h = out_layers->at<nn::Conv2dImpl>(3).forward(
+        out_layers->at<nn::GroupNormImpl>(0).forward_silu(h));
     if (has_skip_) return skip_connection->forward(x) + h;
     return x + h;
 }
@@ -449,7 +452,9 @@ torch::Tensor SpatialTransformerImpl::forward(const torch::Tensor& x, const torc
         h = tb->as<BasicTransformerBlockImpl>()->forward(h, context);
     }
     h = proj_out->forward(h);
-    h = h.view({B, H, W, C}).permute({0, 3, 1, 2}).contiguous();
+    // The linear output already has NHWC storage. Keep that layout through
+    // the residual addition and the next normalization/convolution.
+    h = h.view({B, H, W, C}).permute({0, 3, 1, 2});
     return x_in + h;
 }
 
@@ -889,7 +894,10 @@ torch::Tensor SDXLUNetImpl::forward(
     }
 
     torch::Tensor result;
-    run(5 + 2 * N, 6 + 2 * N, [&](std::size_t) { result = out->forward(h); });
+    run(5 + 2 * N, 6 + 2 * N, [&](std::size_t) {
+        result = out->at<nn::Conv2dImpl>(2).forward(
+            out->at<nn::GroupNormImpl>(0).forward_silu(h));
+    });
     return result;
 }
 

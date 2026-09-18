@@ -82,8 +82,8 @@ VAEResnetBlockImpl::VAEResnetBlockImpl(int in_ch, int out_ch) : has_shortcut_(in
 }
 
 torch::Tensor VAEResnetBlockImpl::forward(const torch::Tensor& x) {
-    auto h = conv1->forward(torch::silu(norm1->forward(x)));
-    h = conv2->forward(torch::silu(norm2->forward(h)));
+    auto h = conv1->forward(norm1->forward_silu(x));
+    h = conv2->forward(norm2->forward_silu(h));
     if (has_shortcut_) {
         return nin_shortcut->forward(x) + h;
     }
@@ -331,7 +331,7 @@ torch::Tensor AutoencoderKLImpl::decode(const torch::Tensor& z) {
         else if (index == 1) h = decoder->conv_in->forward(h);
         else if (index == 2) h = decoder->mid->forward(h);
         else if (index < 3 + count) h = decoder->up[count - 1 - (index - 3)]->as<VAEUpStageImpl>()->forward(h);
-        else if (index == 3 + count) h = torch::silu(decoder->norm_out->forward(h));
+        else if (index == 3 + count) h = decoder->norm_out->forward_silu(h);
         else h = decoder->conv_out->forward(h);
     };
     if (stream_session) stream_session->run(0, count + 5, step);
@@ -348,7 +348,7 @@ torch::Tensor AutoencoderKLImpl::encode_mean(const torch::Tensor& x) {
         if (index == 0) h = encoder->conv_in->forward(h);
         else if (index <= count) h = encoder->down[index - 1]->as<VAEDownStageImpl>()->forward(h);
         else if (index == count + 1) h = encoder->mid->forward(h);
-        else if (index == count + 2) h = torch::silu(encoder->norm_out->forward(h));
+        else if (index == count + 2) h = encoder->norm_out->forward_silu(h);
         else if (index == count + 3) h = encoder->conv_out->forward(h);
         else h = quant_conv->forward(h);
     };

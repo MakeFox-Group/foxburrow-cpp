@@ -1,5 +1,6 @@
 #pragma once
 #include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/group_norm_nhwc.hpp"
 
 // foxburrow::nn::{Linear, Conv2d, LayerNorm, GroupNorm, Embedding}
 //
@@ -1841,7 +1842,26 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
         }
     }
 
+    bool uses_nhwc(const torch::Tensor& input) const {
+        if (!(input.is_cuda() || input.is_meta()) || input.dim() != 4 ||
+            !input.numel() || !input.is_contiguous(at::MemoryFormat::ChannelsLast) ||
+            (input.scalar_type() != at::kHalf && input.scalar_type() != at::kBFloat16) ||
+            !loras.empty()) return false;
+        for (const auto& parameter : {weight, bias})
+            if (parameter.defined() && (parameter.scalar_type() != input.scalar_type() ||
+                !parameter.is_contiguous())) return false;
+        return true;
+    }
+
+    torch::Tensor forward_silu(const torch::Tensor& input) {
+        if (uses_nhwc(input))
+            return fused::group_norm_nhwc(input, weight, bias, num_groups_, eps_, true);
+        return at::silu(forward(input));
+    }
+
     torch::Tensor forward(const torch::Tensor& input) {
+        if (uses_nhwc(input))
+            return fused::group_norm_nhwc(input, weight, bias, num_groups_, eps_, false);
         if (input.is_meta()) {
             const auto contiguous = input.contiguous();
             const auto output = at::empty(contiguous.sizes(), contiguous.options());

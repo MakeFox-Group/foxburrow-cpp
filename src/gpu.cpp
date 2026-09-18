@@ -1660,8 +1660,8 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
         bool survivor = false;
         for (const auto& e : r.snapshot())
             if (e.tenant == tenant) { survivor = true; break; }
-        if (!survivor)
-            if (auto* a = arena(); a != nullptr)
+        if (!survivor) {
+            if (auto* a = arena(); a != nullptr) {
                 if (a->evict_tenant_exact(tenant, *ident)) {
                     // Retirement empties the slot but does not vacate its
                     // physical span. Reap now, while its owner is known gone:
@@ -1679,6 +1679,8 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
                                  "release skipped (mid-fill veto or the slot "
                                  "was re-stamped) — slot outlives the row",
                                  device().index(), tenant);
+            }
+        }
     }
     return erased_bytes;
 }

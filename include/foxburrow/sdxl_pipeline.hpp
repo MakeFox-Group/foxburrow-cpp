@@ -448,9 +448,18 @@ public:
         bool valid() const { return !by_text.empty(); }
     };
 
+    struct BaseDenoiseBatchItem {
+        const GenerateParams* request = nullptr;
+        const EncodedPrompts* prompts = nullptr;
+    };
+
     PreDecodeResult generate_base_no_decode(const GenerateParams& req,
                                             const EncodedPrompts* pre,
                                             const torch::Tensor& initial_latent = {});
+    // Exact multi-request Euler-Ancestral base denoise. Every row owns its
+    // request generator; only the immutable UNet forward is widened.
+    std::vector<PreDecodeResult> generate_base_batch_no_decode(
+        const std::vector<BaseDenoiseBatchItem>& items);
     GeneratedImage  vae_decode_x_final(const torch::Tensor& x_final_cpu,
                                        int width, int height,
                                        const GenerateParams& req);

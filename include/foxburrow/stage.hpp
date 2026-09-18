@@ -100,6 +100,7 @@ public:
     // Non-empty only for a scheduler-created physical composite. The runner
     // uses the original DAG objects for state transitions and WorkQueue events.
     virtual std::vector<std::shared_ptr<Stage>> composite_members() const { return {}; }
+    virtual std::vector<std::uint64_t> composite_claim_epochs() const { return {}; }
     SchedulingClass sched_class()  const { return sched_class_; }
     ServiceTier     service_tier() const { return service_tier_; }   // §U.7 (stamped from parent job)
     void            set_service_tier(ServiceTier t) { service_tier_ = t; }

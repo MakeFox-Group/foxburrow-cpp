@@ -449,6 +449,53 @@ bool WorkQueue::assign_stage(const Stage& expected_stage, const Lane& execution_
     return true;
 }
 
+bool WorkQueue::assign_stage_cohort(
+    const std::vector<std::shared_ptr<Stage>>& stages,
+    const Lane& execution_lane,
+    const std::vector<std::uint64_t>& claim_epochs) {
+    if (stages.empty() || stages.size() != claim_epochs.size()) return false;
+    std::lock_guard lock(mu_);
+    if (execution_lane.card().power_status() != Gpu::Power::Online) return false;
+    const int lane = execution_lane.index();
+    struct Checked { StageBookkeeping* book; std::shared_ptr<Job> owner; };
+    std::vector<Checked> checked;
+    checked.reserve(stages.size());
+    for (const auto& stage : stages) {
+        if (!stage || stage->state() != StageState::Ready) return false;
+        auto found = stages_.find(stage->id());
+        if (found == stages_.end() || found->second.stage != stage) return false;
+        auto owner = found->second.owner.lock();
+        const auto current = jobs_.find(stage->job_id());
+        if (!owner || current == jobs_.end() || current->second != owner) return false;
+        const auto state = owner->state();
+        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled)
+            return false;
+        checked.push_back({&found->second, std::move(owner)});
+    }
+    for (std::size_t index = 0; index < stages.size(); ++index) {
+        const auto& stage = stages[index];
+        if (!stage->set_state(StageState::Assigned)) {
+            for (std::size_t rollback = 0; rollback < index; ++rollback)
+                stages[rollback]->set_state(StageState::Ready);
+            return false;
+        }
+        checked[index].book->exec_gpu = lane;
+        auto& owner = checked[index].owner;
+        if (owner->home_gpu() < 0) {
+            owner->set_home_gpu(lane);
+            if (bus_) {
+                bus_->publish(JobAssigned{owner->id(), lane, owner->attempt_id()});
+                bus_->publish(JobAccepted{owner->id(), lane, owner->attempt_id()});
+            }
+        }
+        if (bus_) {
+            bus_->publish(StageAssigned{stage->id(), owner->id(), lane});
+            bus_->publish(StageClaimed{stage->id(), owner->id(), lane, claim_epochs[index]});
+        }
+    }
+    return true;
+}
+
 void WorkQueue::on_stage_started(const StageId& id, int gpu_index) {
     JobId       job_id;
     std::string op_tag;

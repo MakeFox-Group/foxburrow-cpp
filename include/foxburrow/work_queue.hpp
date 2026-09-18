@@ -129,6 +129,9 @@ public:
     // Called with the runner inbox locked, before work becomes observable.
     bool assign_stage(const Stage& expected_stage, const Lane& execution_lane,
                       std::uint64_t claim_epoch);
+    bool assign_stage_cohort(const std::vector<std::shared_ptr<Stage>>& stages,
+                             const Lane& execution_lane,
+                             const std::vector<std::uint64_t>& claim_epochs);
 
     // Runner calls this just before invoking Stage::run so the
     // StageStarted catalog event fires with the actual execution GPU.

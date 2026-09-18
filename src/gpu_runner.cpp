@@ -123,7 +123,14 @@ bool GpuRunner::try_push(Work w, std::uint64_t claim_epoch) noexcept {
         bool assigned = false;
         try {
             const auto& item = inbox_.back();
-            assigned = item && WorkQueue::instance().assign_stage(*item, lane_, claim_epoch);
+            if (item) {
+                const auto members = item->composite_members();
+                assigned = members.empty()
+                    ? WorkQueue::instance().assign_stage(*item, lane_, claim_epoch)
+                    : WorkQueue::instance().assign_stage_cohort(
+                        members, lane_, item->composite_claim_epochs());
+                if (assigned && !members.empty()) item->set_state(StageState::Assigned);
+            }
         } catch (...) {
             if (inbox_.back()) inbox_.back()->set_state(StageState::Ready);
             inbox_.pop_back();
@@ -322,8 +329,15 @@ void GpuRunner::loop() {
                 lane.set_ready();
                 if (retry) {
                     try {
-                        if (!WorkQueue::instance().requeue_stage(stage->id()))
-                            WorkQueue::instance().on_stage_failed(stage->id(), retry_error);
+                        const auto members = stage->composite_members();
+                        if (members.empty()) {
+                            if (!WorkQueue::instance().requeue_stage(stage->id()))
+                                WorkQueue::instance().on_stage_failed(stage->id(), retry_error);
+                        } else {
+                            for (const auto& member : members)
+                                if (!WorkQueue::instance().requeue_stage(member->id()))
+                                    WorkQueue::instance().on_stage_failed(member->id(), retry_error);
+                        }
                     } catch (...) {
                         try { WorkQueue::instance().on_stage_failed(stage->id(),
                             "stage requeue publication failed after completion"); } catch (...) {}
@@ -332,7 +346,10 @@ void GpuRunner::loop() {
                 if (success) {
                     try {
                         const auto owner = WorkQueue::instance().get_job_for_stage(stage->id());
-                        WorkQueue::instance().on_stage_complete(stage->id());
+                        const auto members = stage->composite_members();
+                        if (members.empty()) WorkQueue::instance().on_stage_complete(stage->id());
+                        else for (const auto& member : members)
+                            WorkQueue::instance().on_stage_complete(member->id());
                         if (owner && owner->state() == JobState::Done)
                             lane.note_job_completed();
                     } catch (const std::exception& error) {
@@ -401,7 +418,15 @@ void GpuRunner::loop() {
             // the refusal — running it anyway would execute moot work and
             // publish outputs for a job nobody is waiting on, and would leave
             // WorkQueue counting a start that never legitimately happened.
-            if (!(*sp)->set_state(StageState::Running)) {
+            const auto members = (*sp)->composite_members();
+            bool started = (*sp)->set_state(StageState::Running);
+            if (started && !members.empty()) {
+                for (const auto& member : members) {
+                    if (!member->set_state(StageState::Running)) { started = false; break; }
+                    WorkQueue::instance().on_stage_started(member->id(), lane_.index());
+                }
+            }
+            if (!started) {
                 spdlog::info("[gpu-{}] stage {} went terminal before run-start "
                              "— skipping", lane_.index(), (*sp)->id());
                 // Run the SAME teardown as the loop tail before short-circuiting:
@@ -413,7 +438,8 @@ void GpuRunner::loop() {
         foxburrow::set_current_stage_ctx(nullptr);
                 continue;
             }
-            WorkQueue::instance().on_stage_started((*sp)->id(), lane_.index());
+            if (members.empty())
+                WorkQueue::instance().on_stage_started((*sp)->id(), lane_.index());
         }
 
         // Black box for the crash handlers. If the daemon dies during this stage,

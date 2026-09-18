@@ -23,7 +23,9 @@ preserving every fixture and its original result index. The manifest records
 this ordering setting. This is not a globally sequential run.
 Input-image operations use reproducible synthetic fixtures by default. A private
 replay fixture can specify `_input_file` to attach an original input image,
-including image-conditioned video requests; the path is never sent as a job parameter.
+including image-conditioned video requests with `kind=img2img`; the path is
+never sent as a job parameter. `generate` ignores binary inputs on the wire, so
+the client rejects that combination instead of silently testing text-only work.
 
 Start with the unchanged canonical set. Longer confirmation runs use repeat
 in the INI; report the actual sample size. A single canonical run is not proof
@@ -91,3 +93,9 @@ SDXL stage-concurrency and throughput assertions require `sdxl_models` in the
 in the measurement. This avoids silently excluding non-Nova checkpoints from
 performance results. Per-job latency failures do not exclude successful results
 from aggregate timing; all ceilings remain independent acceptance requirements.
+
+The focused LTX temporal comparison uses the real VAE checkpoint and compares
+full-context output with two overlapping temporal window sizes. Run it only
+with the local daemon stopped: `build/ltx_temporal_check --config
+tools/testset/ltx_temporal_check.ini`. It checks decoder numerics, not protocol
+execution or performance; the production-shaped daemon replay remains required.

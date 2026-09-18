@@ -359,7 +359,9 @@ bool case1(int dev) {
                                   (rnd() & 1) ? fb::VmmSpace::Band::workspace
                                               : fb::VmmSpace::Band::durable);
                 if (r.fail == fb::VmmSpace::Fail::ok) live.push_back(*r.span);
-                else if (r.fail != fb::VmmSpace::Fail::commit_oom) { failed.store(true); break; }
+                else if (r.fail != fb::VmmSpace::Fail::commit_oom &&
+                         !(r.fail == fb::VmmSpace::Fail::refused &&
+                           r.reason == fb::VmmSpace::Reason::execution_plan)) { failed.store(true); break; }
                 else if (!live.empty()) {   // budget full: drain one and go on
                     if (!sp.release_span(live.back())) { failed.store(true); break; }
                     live.pop_back();
@@ -496,62 +498,39 @@ bool case3v(int dev) {
     return g_failures.load() == 0;
 }
 
-// case R1: the immediate-reclaim hook contract. With a hook that frees real
-// spans the starved ladder must RETRY and succeed; with no hook it must exit
-// TYPED (commit_oom), never sleep. Ships with the R1 wait_for_idle removal.
-fb::VmmSpace* g_r1_space = nullptr;
-std::vector<fb::Span>* g_r1_pool = nullptr;
-std::size_t r1_mock_reclaim(int, std::size_t) {
-    if (g_r1_pool == nullptr || g_r1_pool->empty() || g_r1_space == nullptr)
-        return 0;
-    const fb::Span s = g_r1_pool->back();
-    g_r1_pool->pop_back();
-    return g_r1_space->release_span(s) ? s.bytes : 0;
-}
-
+// The execution ledger refuses spending already held physical capacity before
+// entering backing reclamation. Only the owner may retire its live spans.
 bool caseR1(int dev) {
-    std::printf("case R1: immediate-reclaim hook — retry on progress, typed exit on none\n");
+    std::printf("case R1: held capacity is refused until its owner releases it\n");
     RT(cudaSetDevice(dev));
     RT(cudaFree(nullptr));
     fb::VmmSpace sp;
-    auto ir = sp.init(dev, std::size_t(1) << 30, 4);
-    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+    if (!sp.init(dev, std::size_t(1) << 30, 4).ok) return false;
     std::vector<fb::Span> held;
-    for (;;) {
-        auto r = sp.alloc(std::size_t(128) << 20, fb::VmmSpace::Band::durable);
-        if (r.fail != fb::VmmSpace::Fail::ok) break;
-        held.push_back(*r.span);
+    const auto bytes = std::size_t(128) << 20;
+    for (int i = 0; i < 8; ++i) {
+        const auto result = sp.alloc(bytes, fb::VmmSpace::Band::durable);
+        if (!result.span) { check(false, "fill exact physical budget"); return false; }
+        held.push_back(*result.span);
     }
-    check(held.size() >= 4, "filled the budget (" + std::to_string(held.size()) + " x 128 MiB)");
-
-    // Leg 1: hook frees a span -> the starved ask must SUCCEED.
-    g_r1_space = &sp; g_r1_pool = &held;
-    fb::set_reclaim_hook(&r1_mock_reclaim);
-    auto r1 = sp.alloc(std::size_t(128) << 20, fb::VmmSpace::Band::durable);
-    check(r1.fail == fb::VmmSpace::Fail::ok,
-          "starved ask succeeded via the reclaim hook");
-    if (r1.fail == fb::VmmSpace::Fail::ok) held.push_back(*r1.span);
-
-    // Leg 2: no hook -> the starved ask exits TYPED, and FAST (no sleeps).
-    fb::set_reclaim_hook(nullptr);
-    const auto t0 = clk::now();
-    // Refill any slack leg 1 left, then push one past the wall.
-    for (;;) {
-        auto r = sp.alloc(std::size_t(128) << 20, fb::VmmSpace::Band::durable);
-        if (r.fail != fb::VmmSpace::Fail::ok) {
-            check(r.fail == fb::VmmSpace::Fail::commit_oom,
-                  "hookless starvation exits typed commit_oom");
-            break;
-        }
-        held.push_back(*r.span);
-    }
-    const double el = ms_between(t0, clk::now());
-    check(el < 3000.0, "no sleep component remains (refusal path took " +
-                           std::to_string(static_cast<int>(el)) + " ms)");
-    for (auto& h : held) sp.release_span(h);
+    const auto before = sp.stats();
+    const auto begin = clk::now();
+    const auto refused = sp.alloc(bytes, fb::VmmSpace::Band::durable);
+    check(refused.fail == fb::VmmSpace::Fail::refused &&
+          refused.reason == fb::VmmSpace::Reason::execution_plan,
+          "held-capacity refusal is typed at the execution ledger");
+    check(sp.stats().va_live == before.va_live && sp.stats().physical == before.physical,
+          "refusal cannot release another owner's live storage");
+    check(ms_between(begin, clk::now()) < 3000.0, "refusal never sleeps for capacity");
+    check(sp.release_span(held.back()), "owner explicitly releases capacity");
+    held.pop_back();
+    const auto retried = sp.alloc(bytes, fb::VmmSpace::Band::durable);
+    check(retried.span.has_value(), "allocation progresses after owner release");
+    if (retried.span) held.push_back(*retried.span);
+    for (const auto& span : held) sp.release_span(span);
     sp.empty_cache();
-    g_r1_space = nullptr; g_r1_pool = nullptr;
-    return g_failures.load() == 0;
+    check(sp.stats().physical == 0 && sp.stats().va_live == 0, "all ownership drains");
+    return retried.span.has_value();
 }
 
 // case 10 subset: quarantine freeze + abandon issues zero driver calls.

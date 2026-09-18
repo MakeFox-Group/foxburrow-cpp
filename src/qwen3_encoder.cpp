@@ -369,9 +369,12 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                           layer_idx, kv.key(), ds, cs, entry.dtype);
             throw std::runtime_error("qwen3 direct-load shape mismatch on " + file_key);
         }
-        TORCH_CHECK(cpu.scalar_type() == dst.scalar_type() && cpu.is_contiguous() && src.device.is_cuda(),
+        TORCH_CHECK(cpu.scalar_type() == dst.scalar_type() && cpu.is_contiguous() &&
+                    (src.device.is_cuda() || src.device.is_meta()),
                     "Qwen3 direct weight was not prepared in its execution representation: ", file_key);
-        stage_h2d(dst.data_ptr(), cpu.const_data_ptr(), cpu.nbytes(), raw_stream, dev_idx);
+        if (src.device.is_cuda())
+            stage_h2d(dst.data_ptr(), cpu.const_data_ptr(), cpu.nbytes(), raw_stream, dev_idx);
+        else dst.copy_(cpu);
     }
 
     if (sync_at_end && src.device.is_cuda()) {

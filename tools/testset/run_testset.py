@@ -342,6 +342,8 @@ async def attempt(job, url, job_id, req_id, deadline, payload, on_accepted=None)
 async def run_job(job, url, job_id, deadline_s, on_accepted=None):
     payload = b""
     if job.get("_input_file"):
+        if job["kind"] == "generate":
+            raise ValueError("input attachments require kind=img2img; generate ignores them")
         payload = Path(job["_input_file"]).read_bytes()
     elif job["kind"] in ("upscale", "bgremove", "img2img", "tag", "caption"):
         path = fixture(job.get("_input_width", job.get("width", 1024)),
@@ -661,10 +663,12 @@ def main():
                 f"status_update {position}: advertised slot groups cannot map to readiness lanes")
         for cap in {cap for seat in seats for cap in seat}:
             scalar = status.get("slots", {}).get("tag" if cap == "tags" else cap, {})
-            limit = scalar.get("free")
+            # Scalar free also subtracts accepted jobs awaiting placement;
+            # grouped openings and readiness describe physical idle seats.
+            limit = scalar.get("idle")
             if isinstance(limit, int) and sum(cap in seat for seat in seats) > limit:
                 assertion_failures.append(
-                    f"status_update {position}: grouped {cap} seats exceed scalar free capacity")
+                    f"status_update {position}: grouped {cap} seats exceed scalar idle capacity")
     successful_ids = {result["job_id"] for result in results
                       if result.get("status") == "ok"}
     # A non-empty window can still belong to an unrelated process. Each

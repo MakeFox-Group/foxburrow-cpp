@@ -7,6 +7,7 @@
 #include "foxburrow/lora_master.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/dtype.hpp"
+#include "foxburrow/sdxl_host_blocks.hpp"
 #include "foxburrow/scheduler_driver.hpp"   // §S.6 ReadyPool size -> drain-before-pull backpressure
 
 #include "foxburrow/clip_g.hpp"
@@ -945,10 +946,10 @@ Pipeline* ensure_pipeline(WorkerT* w,
 
 // CPU loader shared by admitted preparation and host-cache warming.
 SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
-    std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae)
+    std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae, bool include_unet)
 {
     const auto identity = file_content_identity(base_path);
-    return [this, base_path, target_dtype, want_embedded_vae, identity](
+    return [this, base_path, target_dtype, want_embedded_vae, identity, include_unet](
                ModelPool::Preparation& preparation) {
         identity.require_current();
         // §7.6.2 read persisted per-component payloads from the .fpcache so a cold reload / restart skips
@@ -959,10 +960,10 @@ SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
         auto ck = std::make_shared<const SDXLCheckpoint>(
             load_sdxl_checkpoint(base_path, target_dtype, want_embedded_vae,
                                  preparation,
-                                 &cached, identity));
+                                 &cached, identity, include_unet));
         // Persist on a miss OR when this load materialised an embedded VAE the cache lacked — else the VAE
         // payload would recompute on every load forever (#14/#15). persist is idempotent.
-        if (!had || (ck->vae_payload.valid() && !cached.vae.valid()))
+        if (include_unet && (!had || (ck->vae_payload.valid() && !cached.vae.valid())))
             persist_payloads(*registry_, base_path, target_dtype, *ck, identity.sha256);
         return ck;
     };
@@ -1363,7 +1364,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                         : std::make_shared<PreparedSdxlWeights>();
         const auto pool_key = [&](const FileContentIdentity& source, const std::string& sig) {
             return sdxl_checkpoint_pool_key(source, next->inference_dtype,
-                                            next->embedded_vae, sig);
+                                            next->embedded_vae, sig, !next->unet_blocks);
         };
         if (!old) {
             std::string name = req.model;
@@ -1442,14 +1443,28 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                 next->checkpoint_master = ModelCache::system().pool_for(key.type()).get(key);
                 next->baked = static_cast<bool>(next->checkpoint_master);
             }
+            if (!cached_only && next->stack.empty() && !runtime_tuning().sdxl.fp8_enabled) {
+                // A full UNet that cannot fit the physical host domain is read
+                // through fixed funded block windows. Preserve source precision.
+                const auto manifest = describe_sdxl_unet_host_blocks(next->base, next->inference_dtype);
+                const auto full_key = sdxl_checkpoint_pool_key(next->base, next->inference_dtype,
+                    next->embedded_vae, {});
+                const auto limit = ModelCache::system().pool_for(full_key.type()).capacity_snapshot().limit_bytes;
+                if (manifest->represented_bytes() > limit) {
+                    next->unet_blocks = manifest;
+                    next->unet_source_slots = 2;
+                    next->unet_source_window_bytes = static_cast<std::size_t>(std::clamp(
+                        runtime_tuning().safetensors_read_chunk_mib, 1, 256)) << 20;
+                }
+            }
             if (!next->checkpoint_master) {
                 const auto key = pool_key(next->base, "");
                 next->checkpoint_master = ModelCache::system().pool_for(key.type()).get(key);
                 if (!next->checkpoint_master && !cached_only) {
                     auto loader = make_clean_sdxl_loader(next->base.path, config_.inference_dtype,
-                                                        next->embedded_vae);
+                                                        next->embedded_vae, !next->unet_blocks);
                     next->checkpoint_master = load_sdxl_checkpoint_master(
-                        next->base, next->inference_dtype, next->embedded_vae, loader);
+                        next->base, next->inference_dtype, next->embedded_vae, loader, !next->unet_blocks);
                 }
             }
             if (!next->checkpoint_master) return std::shared_ptr<PreparedSdxlWeights>{};
@@ -1488,6 +1503,25 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             }
             reserve_derived(*next, bake_plan ? bake_plan->destination_bytes : 0,
                             bake_plan ? bake_plan->peak_bytes : 0);
+            if (next->unet_blocks && !next->unet_source) {
+                auto* scheduler = scheduler_driver_instance();
+                const auto executor = scheduler ? scheduler->host_block_executor() : nullptr;
+                const auto holder = hold_owner_for(owner.id());
+                if (!executor || !holder || holder.get() != &owner)
+                    throw std::logic_error("bounded SDXL preparation has no current attempt/executor");
+                const std::weak_ptr<Job> attempt = holder;
+                auto& pool = ModelCache::system().pool_for(next->checkpoint_master->key().type());
+                next->unet_source = HostBlockSource::bounded(next->unet_blocks,
+                    next->unet_source_slots, next->unet_source_window_bytes,
+                    pool.storage_allocator(next->checkpoint_master->key()),
+                    [executor](std::function<void()> task) { executor->submit(std::move(task)); },
+                    [attempt] {
+                        const auto current = attempt.lock();
+                        if (!current) return false;
+                        const auto state = current->state();
+                        return state != JobState::Done && state != JobState::Failed && state != JobState::Cancelled;
+                    });
+            }
         }
         if (require_bake && !next->baked && !next->stack.empty()) {
             const auto key = pool_key(next->base, next->stack_sig);
@@ -1522,11 +1556,12 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             if (!next->embedded_vae)
                 next->vae_commitment = next->verified_vae_source.content_tag();
             const auto& checkpoint = *next->checkpoint;
-            if (!checkpoint.clip_l || !checkpoint.clip_g || !checkpoint.unet)
+            if (!checkpoint.clip_l || !checkpoint.clip_g || (!checkpoint.unet && !next->unet_blocks))
                 throw std::runtime_error("SDXL checkpoint is missing a required component");
             next->component_bytes[0] = checkpoint.clip_l->bytes_as(next->inference_dtype);
             next->component_bytes[1] = checkpoint.clip_g->bytes_as(next->inference_dtype);
-            next->component_bytes[2] = checkpoint.unet->bytes_as(next->inference_dtype);
+            next->component_bytes[2] = next->unet_blocks ? next->unet_blocks->represented_bytes()
+                : checkpoint.unet->bytes_as(next->inference_dtype);
             if (next->embedded_vae) {
                 if (!checkpoint.vae)
                     throw std::runtime_error("SDXL checkpoint has no embedded VAE");
@@ -1943,7 +1978,8 @@ void Dispatcher::prepare_generate_host(GenerateParams& req, Job& owner) {
 }
 
 std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
-    const PreparedGenerateHost& prepared, const std::vector<ModelSubkind>& components) {
+    const PreparedGenerateHost& prepared, const std::vector<ModelSubkind>& components,
+    const LtxTextPreparationPlan* ltx_text_plan) {
     const auto family_dtype = prepared.family == ModelFamily::Anima ? c10::kBFloat16 : config_.inference_dtype;
     auto storage = std::make_shared<PreparedHostStorage>();
     std::vector<const ModelSource*> sources;
@@ -1996,6 +2032,12 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
             outputs.push_back({dit_plan->key, dit_plan->bake.destination_bytes,
                 checked_resource_add(dit_plan->bake.destination_bytes, dit_plan->bake.scratch_bytes)});
         }
+    }
+    if (ltx_text_plan) {
+        if (prepared.family != ModelFamily::LTX ||
+            std::find(components.begin(), components.end(), ModelSubkind::LtxGemma) == components.end())
+            throw std::logic_error("LTX prompt gather has no matching source preparation stage");
+        outputs.push_back({ltx_text_plan->key, ltx_text_plan->destination_bytes, ltx_text_plan->destination_bytes});
     }
     std::vector<ModelSource::PreparationRequest> source_requests;
     for (const auto* source : sources) {
@@ -2055,10 +2097,23 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 storage->owners.push_back(weights);
                 prepared.anima_dit_weights->publish(weights);
             }
+            if (ltx_text_plan)
+                storage->prepared_inputs.push_back(prepare_ltx_text(prepared.bundle.text_encoder, *ltx_text_plan));
         });
     storage->owners.insert(storage->owners.end(), std::make_move_iterator(source_owners.begin()),
                            std::make_move_iterator(source_owners.end()));
     return storage;
+}
+
+void Dispatcher::apply_generate_defaults(GenerateParams& req) const {
+    // Resolve each sentinel independently. Planning with an unresolved branch
+    // used to replay branch zero while execution selected the INI default,
+    // producing an incompatible workspace and operator plan.
+    if (req.cache_interval <= 0) req.cache_interval = config_.defaults.cache_interval;
+    if (req.cache_branch_id < 0) req.cache_branch_id = config_.defaults.cache_branch_id;
+    req.cache_branch_id = std::clamp(req.cache_branch_id, 0, 2);
+    if (req.hires_cache_interval <= 0)
+        req.hires_cache_interval = config_.defaults.hires_cache_interval;
 }
 
 Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
@@ -2105,18 +2160,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     // configured value.
     if (req.vae_tile_batch <= 0)     req.vae_tile_batch     = eff_tile_batch;
     if (req.upscale_tile_batch <= 0) req.upscale_tile_batch = eff_upscale_batch;
-    // Each knob resolves from its OWN sentinel. cache_branch_id used to be
-    // applied only inside this cache_interval branch, which was wrong in both
-    // directions: a request that set cache_interval never picked up the
-    // configured branch, and a request that set ONLY cache_branch had its
-    // explicit choice overwritten by the config. They are independent settings
-    // and the coupling was an accident of where the assignment sat.
-    if (req.cache_interval <= 0)  req.cache_interval  = config_.defaults.cache_interval;
-    if (req.cache_branch_id < 0)  req.cache_branch_id = config_.defaults.cache_branch_id;
-    req.cache_branch_id = std::clamp(req.cache_branch_id, 0, 2);
-    if (req.hires_cache_interval <= 0) {
-        req.hires_cache_interval = config_.defaults.hires_cache_interval;
-    }
+    apply_generate_defaults(req);
 
     return pipe;
 }

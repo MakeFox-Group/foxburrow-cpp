@@ -2065,3 +2065,23 @@ physical pool allocation is under investigation; no arbitrary padding applied.
 The acceptance tripwire now explicitly catches committed-plan overflows/missing
 workspace even if future retry handling masks their terminal outcome.
 Build8 video suite b81a89016fe24ed2b8e8b1490dfbab27 remains in progress.
+
+DeepCache root cause is now established from the same run: metadata logged
+branch_id=0 twice, execution logged branch_id=1. The HTTP cache_branch sentinel
+was unresolved during replay and clamped to zero; pipeline preparation later
+applied INI cache_branch_id=1. Shared Dispatcher::apply_generate_defaults now
+runs before stage metadata and execution. Fixture API spelling corrected from
+ignored cache_branch_id to cache_branch, with omitted-default and explicit0/2
+cases. No extra diagnostic workload needed after this direct evidence.
+
+Placement telemetry also called selection_for on every lane after selection,
+replaying metadata on pinned-out and forbidden cards just to print warmth. It
+now reads only selections already computed by the gated candidate loop. This
+removes duplicated cold metadata work and CUDA planning on forbidden devices;
+counts are correctly labelled lanes. Both fixes await the consolidated build.
+
+LTX text preparation now plans exact gathered embeddings/masks after a small
+funded tokenizer-only preflight, then funds the full source and gathered output
+in one transaction. Gathered output uses a pooled content identity and retains
+its physical lease through result aliases. CPU image/preprocessing and parsed
+tokenizer containers remain separate unfinished accounting work.

@@ -11,6 +11,8 @@
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/model_source.hpp"
+#include "foxburrow/model_cache.hpp"
+#include "foxburrow/model_base.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/vmm_space.hpp"
 
@@ -103,13 +105,32 @@ torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input,
 
 }  // namespace
 
-std::shared_ptr<const PreparedLtxText> prepare_ltx_text(
-    const ModelSource& source, const std::string& positive,
-    const std::optional<std::string>& negative) {
+namespace {
+class LtxPreparedTextModel final : public HostOnlyModel {
+public:
+    LtxPreparedTextModel(ContentKey key, std::shared_ptr<const PreparedLtxText> value)
+        : HostOnlyModel(std::move(key)), text(std::move(value)) {}
+    std::size_t host_bytes() const noexcept override { return text->storage->capacity(); }
+    void for_each_host_alloc(const HostAllocationVisitor& visit) const override {
+        visit(text->storage.get(), text->storage->capacity(), text->storage->accounting_owner());
+    }
+    const std::shared_ptr<const PreparedLtxText> text;
+};
+} // namespace
+
+LtxTextPreparationPlan plan_ltx_text(const ModelSource& source,
+    const std::string& positive, const std::optional<std::string>& negative) {
     if (fb::ExecutionScope::current())
-        throw std::logic_error("LTX text preparation cannot occupy a GPU execution lane");
+        throw std::logic_error("LTX text planning cannot occupy a GPU execution lane");
     torch::NoGradGuard no_grad;
-    auto file = source.read();
+    LtxTextPreparationPlan plan;
+    plan.source_content = source.content_tag();
+    // Tokenizer bytes are a small selected metadata prerequisite; no Gemma
+    // matrix is acquired before the complete source-plus-gather promise.
+    const auto tokenizer_source = source.selected({"spiece_model"});
+    const auto tokenizer_owner = tokenizer_source.prepare(
+        ModelRef{ModelFamily::LTX, ModelSubkind::LtxGemma, "LTX tokenizer"});
+    const auto file = tokenizer_source.read();
     const auto tokenizer = file->prepare_metadata<Gemma3Tokenizer>([&]() {
         const auto proto = file->materialize("spiece_model");
         if (proto.scalar_type() != torch::kUInt8 || !proto.is_contiguous())
@@ -117,19 +138,19 @@ std::shared_ptr<const PreparedLtxText> prepare_ltx_text(
         return std::make_shared<const Gemma3Tokenizer>(Gemma3Tokenizer::from_spiece_proto(
             proto.data_ptr<uint8_t>(), static_cast<std::size_t>(proto.nbytes())));
     });
-    auto positive_tokens = tokenizer->encode(positive, true, LtxTextEncoderImpl::kMinTokens);
-    std::optional<Gemma3Tokenizer::Encoded> negative_tokens;
-    if (negative) negative_tokens = tokenizer->encode(*negative, true, LtxTextEncoderImpl::kMinTokens);
-    const auto embedding = file->materialize_ready("model.embed_tokens.weight", torch::kBFloat16);
-    if (embedding.dim() != 2 || !embedding.is_contiguous())
-        throw std::runtime_error("LTX embedding source must be a contiguous matrix");
+    plan.positive = tokenizer->encode(positive, true, LtxTextEncoderImpl::kMinTokens);
+    if (negative) plan.negative = tokenizer->encode(*negative, true, LtxTextEncoderImpl::kMinTokens);
+    const auto embedding = source.get("model.embed_tokens.weight");
+    if (!embedding || embedding->shape.size() != 2 || embedding->shape[0] <= 0 || embedding->shape[1] <= 0)
+        throw std::runtime_error("LTX embedding header must describe a nonempty matrix");
+    plan.vocabulary = embedding->shape[0]; plan.hidden = embedding->shape[1];
     const auto checked_product = [](std::size_t a, std::size_t b) {
         if (b && a > std::numeric_limits<std::size_t>::max() / b)
             throw std::overflow_error("LTX prepared text storage overflow");
         return a * b;
     };
-    const auto row_bytes = checked_product(static_cast<std::size_t>(embedding.size(1)),
-                                           embedding.element_size());
+    const auto row_bytes = checked_product(static_cast<std::size_t>(plan.hidden),
+                                           sizeof(at::BFloat16));
     std::size_t bytes = 0;
     const auto account = [&](const Gemma3Tokenizer::Encoded& tokens) {
         if (tokens.ids.size() != tokens.mask.size() || tokens.ids.empty() ||
@@ -143,42 +164,71 @@ std::shared_ptr<const PreparedLtxText> prepare_ltx_text(
             bytes += aligned;
         }
     };
-    account(positive_tokens);
-    if (negative_tokens) account(*negative_tokens);
-    const auto allocator = file->storage_allocator();
-    if (!allocator) throw std::logic_error("LTX prepared text source has no host admission owner");
-    auto slab = HostWeightSlab::make(bytes, allocator(bytes));
-    if (!slab) throw std::runtime_error("LTX prepared text host storage allocation failed");
-    const auto gather = [&](const Gemma3Tokenizer::Encoded& tokens) {
-        PreparedLtxPrompt prompt;
-        const auto count = tokens.ids.size();
-        const auto tensor_tokens = static_cast<int64_t>(count);
-        auto* data = slab->take(count * row_bytes);
-        auto* mask = slab->take(count * sizeof(int64_t));
-        if (!data || !mask) throw std::logic_error("LTX prepared text exceeded its declared layout");
-        const auto* rows = static_cast<const uint8_t*>(embedding.const_data_ptr());
-        for (std::size_t i = 0; i < count; ++i) {
-            if (tokens.ids[i] < 0 || tokens.ids[i] >= embedding.size(0))
-                throw std::runtime_error("LTX tokenizer produced a token outside the embedding vocabulary");
-            if (tokens.mask[i] != 0 && tokens.mask[i] != 1)
-                throw std::runtime_error("LTX tokenizer produced an invalid attention mask");
-            std::memcpy(data + i * row_bytes, rows + static_cast<std::size_t>(tokens.ids[i]) * row_bytes,
-                        row_bytes);
-            prompt.real_tokens += tokens.mask[i];
-        }
-        if (!prompt.real_tokens) throw std::runtime_error("LTX text has no real tokens");
-        std::memcpy(mask, tokens.mask.data(), count * sizeof(int64_t));
-        prompt.embedding = torch::from_blob(data, {1, tensor_tokens, embedding.size(1)},
-            [slab](void*) {}, torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCPU));
-        prompt.mask = torch::from_blob(mask, {1, tensor_tokens}, [slab](void*) {},
-            torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
-        return prompt;
-    };
-    auto result = std::make_shared<PreparedLtxText>();
-    result->source_content = source.content_tag();
-    result->positive = gather(positive_tokens);
-    if (negative_tokens) result->negative = gather(*negative_tokens);
-    return result;
+    account(plan.positive);
+    if (plan.negative) account(*plan.negative);
+    plan.destination_bytes = bytes;
+    ContentDigest identity;
+    identity.field("ltx-prompt-gather-v1"); identity.field(plan.source_content);
+    identity.field(positive); identity.integer(negative.has_value());
+    if (negative) identity.field(*negative);
+    plan.key = {ModelRef{ModelFamily::LTX, ModelSubkind::LtxGemma, "LTX prompt gather"},
+                payload_hash_of(identity.finish())};
+    return plan;
+}
+
+std::shared_ptr<const PreparedLtxText> prepare_ltx_text(
+    const ModelSource& source, const LtxTextPreparationPlan& plan) {
+    if (fb::ExecutionScope::current())
+        throw std::logic_error("LTX text preparation cannot occupy a GPU execution lane");
+    if (source.content_tag() != plan.source_content)
+        throw std::logic_error("LTX prompt gather source differs from its plan");
+    auto& pool = ModelCache::system().pool_for(plan.key.type());
+    auto owner = pool.get_or_prepare(plan.key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
+        torch::NoGradGuard no_grad;
+        const auto file = source.read();
+        const auto embedding = file->materialize_ready("model.embed_tokens.weight", torch::kBFloat16);
+        if (embedding.dim() != 2 || !embedding.is_contiguous() ||
+            embedding.size(0) != plan.vocabulary || embedding.size(1) != plan.hidden)
+            throw std::runtime_error("LTX embedding source differs from its metadata plan");
+        const auto row_bytes = static_cast<std::size_t>(plan.hidden) * sizeof(at::BFloat16);
+        preparation.reserve(plan.destination_bytes);
+        auto slab = HostWeightSlab::make(plan.destination_bytes, preparation.storage(plan.destination_bytes));
+        if (!slab) throw std::runtime_error("LTX prepared text host storage allocation failed");
+        const auto gather = [&](const Gemma3Tokenizer::Encoded& tokens) {
+            PreparedLtxPrompt prompt;
+            const auto count = tokens.ids.size();
+            const auto tensor_tokens = static_cast<int64_t>(count);
+            auto* data = slab->take(count * row_bytes);
+            auto* mask = slab->take(count * sizeof(int64_t));
+            if (!data || !mask) throw std::logic_error("LTX prepared text exceeded its declared layout");
+            const auto* rows = static_cast<const uint8_t*>(embedding.const_data_ptr());
+            for (std::size_t i = 0; i < count; ++i) {
+                if (tokens.ids[i] < 0 || tokens.ids[i] >= embedding.size(0))
+                    throw std::runtime_error("LTX tokenizer produced a token outside the embedding vocabulary");
+                if (tokens.mask[i] != 0 && tokens.mask[i] != 1)
+                    throw std::runtime_error("LTX tokenizer produced an invalid attention mask");
+                std::memcpy(data + i * row_bytes, rows + static_cast<std::size_t>(tokens.ids[i]) * row_bytes,
+                            row_bytes);
+                prompt.real_tokens += tokens.mask[i];
+            }
+            if (!prompt.real_tokens) throw std::runtime_error("LTX text has no real tokens");
+            std::memcpy(mask, tokens.mask.data(), count * sizeof(int64_t));
+            prompt.embedding = torch::from_blob(data, {1, tensor_tokens, embedding.size(1)},
+                [slab](void*) {}, torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCPU));
+            prompt.mask = torch::from_blob(mask, {1, tensor_tokens}, [slab](void*) {},
+                torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
+            return prompt;
+        };
+        auto result = std::make_shared<PreparedLtxText>();
+        result->source_content = plan.source_content;
+        result->storage = slab;
+        result->positive = gather(plan.positive);
+        if (plan.negative) result->negative = gather(*plan.negative);
+        return std::make_shared<LtxPreparedTextModel>(plan.key, std::move(result));
+    });
+    const auto master = std::dynamic_pointer_cast<LtxPreparedTextModel>(owner);
+    if (!master) throw std::logic_error("LTX prompt gather key collided with another host model");
+    return std::shared_ptr<const PreparedLtxText>(master, master->text.get());
 }
 
 

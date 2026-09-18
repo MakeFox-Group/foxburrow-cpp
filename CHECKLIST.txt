@@ -284,3 +284,9 @@ BUILD DEPENDENCY RELEASE BLOCKER:
     consolidated build or real pressure validation of this follow-up yet.
 [ ] Prove the Anima compound recipe with real LoRA work under finite host
     pressure, including retry/cancellation and exact warm output reuse.
+
+[x] Implement LTX text source-plus-gather preparation in the generic host recipe,
+    with exact pooled prompt output ownership and warm output credit. Source
+    follow-up only; consolidated compilation and real pressure proof pending.
+[ ] Account LTX image decode/resize working storage and remaining tokenizer
+    container memory within authoritative host admission.

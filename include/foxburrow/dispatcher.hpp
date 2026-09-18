@@ -40,6 +40,7 @@ class HostWarmer;
 class Job;
 class GenerateJob;
 struct PreparedSdxlWeights;
+struct LtxTextPreparationPlan;
 
 struct VlmWeightLayout {
     std::size_t resident_bytes = 0;
@@ -159,6 +160,8 @@ public:
     // Idempotent: a second call on the same (worker, checkpoint) is a
     // cheap pointer lookup. Mutates req.resolved_loras + req.*_tile_*
     // defaults + req.cache_interval.
+    // Resolve request sentinels before either metadata replay or execution.
+    void apply_generate_defaults(GenerateParams& req) const;
     Pipeline* prepare_pipeline_for_generate(int worker_index,
                                             GenerateParams& req);
 
@@ -179,7 +182,8 @@ public:
     const ClipBPE& clip_tokenizer() const;
     void prepare_generate_host(GenerateParams& req, Job& owner);
     std::shared_ptr<PreparedHostStorage> prepare_generate_stage_host(
-        const PreparedGenerateHost& prepared, const std::vector<ModelSubkind>& components);
+        const PreparedGenerateHost& prepared, const std::vector<ModelSubkind>& components,
+        const LtxTextPreparationPlan* ltx_text_plan = nullptr);
     // Scheduler-only warm lookup: no file-content reads, waits or materialisation.
     void try_prepare_sdxl_identity(GenerateJob& job);
 
@@ -411,7 +415,8 @@ private:
     // keys combine verified base content with the exact ordered LoRA identity;
     // no synthetic file path or rounded display signature authorizes reuse.
     SdxlCheckpointLoader make_clean_sdxl_loader(
-        std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae);
+        std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae,
+        bool include_unet = true);
     struct Worker {
         // A worker no longer carries a residency handle. It used to take a
         // shared_ptr to the PHYSICAL card's ledger, with a standing warning that

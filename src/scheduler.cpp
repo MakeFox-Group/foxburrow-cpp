@@ -944,8 +944,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // checkpoints share a byte-identical CLIP-L, and it needed two
         // spellings because the registry's family/subkind strings disagree.
         auto warm_bytes_on = [&](int lane) -> std::size_t {
-            const auto& selected = selection_for(lane);
-            return selected ? selected->shared_weight_bytes : 0;
+            // Reporting must not run metadata replay on cards excluded by a
+            // pin, model prohibition or whole-job reservation. Apart from the
+            // wasted CPU work, that used to query CUDA plans on forbidden cards
+            // after placement had already finished its policy checks.
+            const auto selected = selected_plans.find(lane);
+            return selected != selected_plans.end() && selected->second
+                ? selected->second->shared_weight_bytes : 0;
         };
         // Whether the numbers above came from the stage's own declared keep-set
         // (component-exact) or from the label fallback (coarser). Printed so a
@@ -981,8 +986,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         }
         if (!sch.quiet)
         spdlog::info("[placement] {} model='{}' -> {} {} ({:.0f} MiB resident{}) "
-                     "| warm cards={} (idle {}) [{}] "
-                     "| idle cards={}/{} | cands={}{}",
+                     "| warm eligible lanes={} (idle {}) [{}] "
+                     "| idle lanes={}/{} | cands={}{}",
                      sch.op_tag, sch.model_ref.label,
                      lane_tag(gpus, best.gpu_index),
                      winner_warm ? "WARM" : "cold",

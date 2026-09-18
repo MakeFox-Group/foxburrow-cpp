@@ -24,6 +24,7 @@
 #include "foxburrow/gemma3_tokenizer.hpp"
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/content_key.hpp"
 
 #include <string>
 #include <memory>
@@ -46,11 +47,21 @@ struct PreparedLtxText {
     std::string source_content;
     PreparedLtxPrompt positive;
     std::optional<PreparedLtxPrompt> negative;
+    std::shared_ptr<HostWeightSlab> storage;
 };
 
+struct LtxTextPreparationPlan {
+    ContentKey key;
+    std::string source_content;
+    Gemma3Tokenizer::Encoded positive;
+    std::optional<Gemma3Tokenizer::Encoded> negative;
+    std::int64_t vocabulary = 0, hidden = 0;
+    std::size_t destination_bytes = 0;
+};
+LtxTextPreparationPlan plan_ltx_text(const ModelSource& source,
+    const std::string& positive, const std::optional<std::string>& negative);
 std::shared_ptr<const PreparedLtxText> prepare_ltx_text(
-    const ModelSource& source, const std::string& positive,
-    const std::optional<std::string>& negative);
+    const ModelSource& source, const LtxTextPreparationPlan& plan);
 
 class LtxTextEncoderImpl : public torch::nn::Module {
 public:

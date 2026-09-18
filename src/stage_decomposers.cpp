@@ -61,6 +61,8 @@ const GenerateJob& as_generate(const Job& job) {
 inline foxburrow::GenerateParams params_copy_for(const GenerateJob& g, const Stage* stage)
 {
     auto req = g.params();
+    if (const auto* dispatcher = dispatcher_for_generate())
+        dispatcher->apply_generate_defaults(req);
     if (req.prepared_sdxl) {
         req.prepared_inpaint = req.prepared_sdxl->image_inputs();
         req.prepared_prompts = req.prepared_sdxl->prompt_inputs();
@@ -218,20 +220,21 @@ public:
         }
         auto* dispatcher = dispatcher_for_generate();
         if (!dispatcher) throw std::logic_error("stage host preparation has no dispatcher");
-        auto storage = dispatcher->prepare_generate_stage_host(*prepared, components);
+        std::optional<LtxTextPreparationPlan> ltx_text_plan;
+        if (target->op_tag() == "ltx_text_encode") {
+            const auto& req = job->params();
+            const auto negative = req.cfg_scale > 1.0 && !req.negative_prompt.empty()
+                ? std::optional<std::string>(req.negative_prompt) : std::nullopt;
+            ltx_text_plan = plan_ltx_text(prepared->bundle.text_encoder, req.positive_prompt, negative);
+        }
+        auto storage = dispatcher->prepare_generate_stage_host(*prepared, components,
+            ltx_text_plan ? &*ltx_text_plan : nullptr);
         try {
             if (target->op_tag().find("esrgan") != std::string::npos) {
                 const auto& requested = job->params().hires_upscaler;
                 const auto name = requested.empty() || requested == "latent"
                     ? std::string("RealESRGAN_x2plus") : requested;
                 storage->owners.push_back(global_upscaler_cache().prepare(name));
-            }
-            if (target->op_tag() == "ltx_text_encode") {
-                const auto& req = job->params();
-                const auto negative = req.cfg_scale > 1.0 && !req.negative_prompt.empty()
-                    ? std::optional<std::string>(req.negative_prompt) : std::nullopt;
-                storage->prepared_inputs.push_back(prepare_ltx_text(prepared->bundle.text_encoder,
-                                                                   req.positive_prompt, negative));
             }
             if (target->op_tag() == "ltx_image_encode") {
                 const auto image = LtxPipeline::prepare_image(job->params(),

@@ -114,3 +114,23 @@ Source implementation after build8; not yet compiled or exercised:
   initial source boundary, LTX post-source derivations, generic raw/converted
   duplication, and oversized final masters remain unfinished. Runtime proof
   under finite host pressure is still required.
+
+## LTX text implementation follow-up
+
+Source implementation after build8; not yet compiled or exercised:
+
+LTX now obtains token/layout metadata from the selected embedded tokenizer
+before acquiring full Gemma/projection sources. The small tokenizer source is
+ordinarily funded and its temporary handles are released when planning returns.
+A verified source-plus-prompt key identifies an immutable pooled gather result;
+its exact embedding/mask slab is included in the complete source recipe peak.
+Physical gathering uses that plan inside the existing transaction, and returned
+inputs alias the pool owner so stage consumers preserve both cache and allocation
+ownership. Warm exact gathers receive output credit. The old post-source gather
+allocation path is removed.
+
+This does not account all tokenizer container memory or generic CPU image decode
+scratch. LTX image preparation still allocates decode/resize tensors outside a
+complete host recipe; that path remains an explicit gap. Small tokenizer metadata
+preflight is separate from the large source-plus-gather transaction. Real text
+work under finite pressure, warm reuse, and cancellation still need validation.

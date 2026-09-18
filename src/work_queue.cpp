@@ -526,16 +526,34 @@ bool WorkQueue::start_stage_cohort(
     std::lock_guard lk(mu_);
     std::vector<StageBookkeeping*> books;
     books.reserve(stages.size());
+    const auto restore_survivors = [&] {
+        for (const auto& member : stages) {
+            if (!member) continue;
+            const auto state = member->state();
+            if (state != StageState::Done && state != StageState::Failed
+                && state != StageState::Cancelled)
+                member->set_state(StageState::Ready);
+        }
+    };
     for (const auto& stage : stages) {
-        if (!stage || stage->state() != StageState::Assigned) return false;
+        if (!stage || stage->state() != StageState::Assigned) {
+            restore_survivors();
+            return false;
+        }
         auto found = stages_.find(stage->id());
-        if (found == stages_.end() || found->second.stage != stage) return false;
+        if (found == stages_.end() || found->second.stage != stage) {
+            restore_survivors();
+            return false;
+        }
         auto owner = found->second.owner.lock();
         const auto current = jobs_.find(stage->job_id());
-        if (!owner || current == jobs_.end() || current->second != owner) return false;
+        if (!owner || current == jobs_.end() || current->second != owner) {
+            restore_survivors();
+            return false;
+        }
         const auto state = owner->state();
         if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled)
-            return false;
+            { restore_survivors(); return false; }
         books.push_back(&found->second);
     }
     for (std::size_t index = 0; index < stages.size(); ++index) {

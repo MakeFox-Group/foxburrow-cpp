@@ -559,6 +559,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         try {
         const auto inputs = stage->retained_inputs(bus_);
         std::vector<std::pair<StageId, std::uint64_t>> cohort_claims;
+        bool defer_for_batch = false;
         std::set<int> oom_excluded;
         for (const int cuda : stage->oom_devices()) {
             if (cuda < 0 || cuda >= static_cast<int>(Gpus::instance().card_count())) continue;
@@ -625,9 +626,13 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                         for (std::size_t i = 0; i < members.size(); ++i)
                             cohort_claims.emplace_back(members[i]->id(), epochs[i]);
                         stage = make_sdxl_denoise_composite(std::move(members), std::move(epochs));
+                    } else if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   now - item.enqueued_at).count() < window) {
+                        defer_for_batch = true;
                     }
                 }
             }
+            if (defer_for_batch) break;
             std::string reason;
             set_stage_load_context(stage->job_id(), stage->id(), lane, stage->attempt_id());
             try {
@@ -647,6 +652,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // placement passes. Exclude the whole card for this pass;
                 // Scheduler::place still falls back on a later tick when it is
                 // the only eligible device.
+                if (!cohort_claims.empty()) break;
                 for (const int sibling : card.lane_indices()) excluded.insert(sibling);
                 continue;
             }

@@ -839,7 +839,9 @@ public:
           members_(std::move(members)), epochs_(std::move(epochs)) {
         if (members_.size() < 2 || members_.size() != epochs_.size())
             throw std::invalid_argument("invalid SDXL denoise composite");
-        set_id(members_.front()->id());
+        std::string cohort_id = members_.front()->id() + "~sdxl-cohort";
+        for (const auto& member : members_) cohort_id += ":" + member->id();
+        set_id(std::move(cohort_id));
         set_attempt_id(members_.front()->attempt_id());
         set_service_tier(members_.front()->service_tier());
         set_model_identity(members_.front()->model_identity());

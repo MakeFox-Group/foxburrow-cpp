@@ -956,6 +956,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     }
 
     if (auto* s = find_section(ini, "defaults")) {
+        c.defaults.batch_window_ms       = std::max(0, get_or<int>(*s, "batch_window_ms", c.defaults.batch_window_ms));
+        c.defaults.batch_max             = std::clamp(get_or<int>(*s, "batch_max", c.defaults.batch_max), 1, 16);
         c.defaults.vae_tile_batch        = get_or<int>(*s, "vae_tile_batch",        c.defaults.vae_tile_batch);
         // RETIRED [defaults] VRAM knobs: parsed into fields nothing read, which
         // is the silent-default failure this parser exists to prevent (main.cpp
@@ -1257,6 +1259,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         for (const auto& m : split_csv(get_or<std::string>(s, "deny_models", ""))) {
             g.deny_models.insert(m);
         }
+        g.batch_window_ms       = get_opt_int(s, "batch_window_ms");
+        if (g.batch_window_ms) *g.batch_window_ms = std::max(0, *g.batch_window_ms);
+        g.batch_max             = get_opt_int(s, "batch_max");
+        if (g.batch_max) *g.batch_max = std::clamp(*g.batch_max, 1, 16);
         g.vae_tile_batch        = get_opt_int(s, "vae_tile_batch");
         // Per-card: may the LTX video decode TILE, or must it evict until an
         // untiled decode fits? Default (from [defaults]) is evict.

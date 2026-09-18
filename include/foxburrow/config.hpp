@@ -247,6 +247,11 @@ struct CachesConfig {
 // Per-card knobs that may live in [defaults] (apply to all GPUs unless
 // overridden in a [GPU-<uuid>] section).
 struct DefaultsConfig {
+    // SDXL denoise fusion policy. 0/1 disables formation. These are consumed
+    // only by the scheduler's pre-admission cohort builder; execution code may
+    // never form a batch after individual stage claims have been committed.
+    int batch_window_ms       = 0;
+    int batch_max             = 1;
     // Tile-batched VAE forward — applied to BOTH encode and decode paths.
     // The pipeline reads the per-card value and uses it for tiled_vae_decode
     // and tiled_vae_encode_mean. A request can still override per-call via
@@ -1052,6 +1057,8 @@ struct GpuConfig {
 
     // Per-card overrides — std::nullopt = inherit from [defaults]
     std::optional<int> vae_tile_batch;
+    std::optional<int> batch_window_ms;
+    std::optional<int> batch_max;
     // Per-card `max_parallel = ltx:1, anima:2`. MERGED over [defaults] rather
     // than replacing it, so a card can cap one extra type without restating the
     // fleet-wide ones. An unlisted type stays uncapped (= parallel_stages).
@@ -1240,6 +1247,12 @@ void finalize_gpu_model_gates(
 // Helper: resolve effective per-card value (override > defaults).
 inline int eff_vae_tile_batch(const GpuConfig& g, const DefaultsConfig& d) {
     return g.vae_tile_batch.value_or(d.vae_tile_batch);
+}
+inline int eff_batch_window_ms(const GpuConfig& g, const DefaultsConfig& d) {
+    return g.batch_window_ms.value_or(d.batch_window_ms);
+}
+inline int eff_batch_max(const GpuConfig& g, const DefaultsConfig& d) {
+    return g.batch_max.value_or(d.batch_max);
 }
 
 // MERGE, not replace: [defaults] supplies the fleet-wide caps and the card adds

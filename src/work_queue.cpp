@@ -520,6 +520,38 @@ void WorkQueue::on_stage_started(const StageId& id, int gpu_index) {
     }
 }
 
+bool WorkQueue::start_stage_cohort(
+    const std::vector<std::shared_ptr<Stage>>& stages, int gpu_index) {
+    if (stages.empty()) return false;
+    std::lock_guard lk(mu_);
+    std::vector<StageBookkeeping*> books;
+    books.reserve(stages.size());
+    for (const auto& stage : stages) {
+        if (!stage || stage->state() != StageState::Assigned) return false;
+        auto found = stages_.find(stage->id());
+        if (found == stages_.end() || found->second.stage != stage) return false;
+        auto owner = found->second.owner.lock();
+        const auto current = jobs_.find(stage->job_id());
+        if (!owner || current == jobs_.end() || current->second != owner) return false;
+        const auto state = owner->state();
+        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled)
+            return false;
+        books.push_back(&found->second);
+    }
+    for (std::size_t index = 0; index < stages.size(); ++index) {
+        const auto& stage = stages[index];
+        if (!stage->set_state(StageState::Running))
+            throw std::logic_error("validated cohort member refused Running transition");
+        auto* book = books[index];
+        book->exec_gpu = gpu_index;
+        book->started_at = std::chrono::steady_clock::now();
+        book->op_tag = stage->op_tag();
+        if (bus_) bus_->publish(StageStarted{stage->id(), stage->job_id(),
+                                             gpu_index, stage->op_tag()});
+    }
+    return true;
+}
+
 bool WorkQueue::job_occupies_lane_locked(const Job& job, int lane) const {
     if (lane < 0) return false;
     const auto state = job.state();

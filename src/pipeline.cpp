@@ -1838,11 +1838,25 @@ SDXLPipeline::generate_base_batch_no_decode(
         throw std::invalid_argument("SDXL denoise batch requires at least two members");
     if (items.size() > 16)
         throw std::invalid_argument("SDXL denoise batch exceeds the hard width ceiling");
+    const auto* first_request = items.front().request;
+    const auto first_sampler = first_request && !first_request->sampler.empty()
+        ? parse_sampler(first_request->sampler) : std::optional<Sampler>{Sampler::EulerA};
+    const auto first_scheduler = first_request && !first_request->scheduler.empty()
+        ? parse_scheduler(first_request->scheduler)
+        : std::optional<SigmaScheduler>{SigmaScheduler::Karras};
+    if (!first_sampler || !first_scheduler)
+        throw std::invalid_argument("fused SDXL request has an invalid sampler or scheduler");
     for (const auto& item : items) {
         if (!item.request || !item.prompts || !item.prompts->valid())
             throw std::logic_error("SDXL denoise batch has incomplete prepared input");
-        const auto sampler = parse_sampler(item.request->sampler).value_or(Sampler::EulerA);
-        if (sampler != Sampler::EulerA || item.request->hires_upscale > 1.001f
+        const auto sampler = item.request->sampler.empty()
+            ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(item.request->sampler);
+        const auto scheduler = item.request->scheduler.empty()
+            ? std::optional<SigmaScheduler>{SigmaScheduler::Karras}
+            : parse_scheduler(item.request->scheduler);
+        if (!sampler || !scheduler || *sampler != *first_sampler
+            || *scheduler != *first_scheduler || *sampler != Sampler::EulerA
+            || item.request->hires_upscale > 1.001f
             || !item.request->init_image.empty() || !item.request->init_mask.empty()
             || item.request->subseed_strength != 0.0f
             || item.request->cache_interval > 1
@@ -1874,8 +1888,7 @@ SDXLPipeline::generate_base_batch_no_decode(
         schedule.sigmas = rescale_zero_terminal_snr_sigmas(schedule.sigmas);
         schedule.log_sigmas = torch::log(schedule.sigmas);
     }
-    const auto scheduler = parse_scheduler(first.scheduler).value_or(SigmaScheduler::Karras);
-    auto sigmas = build_sigmas_for_sampler(Sampler::EulerA, scheduler, first.steps,
+    auto sigmas = build_sigmas_for_sampler(Sampler::EulerA, *first_scheduler, first.steps,
                                            schedule, torch::Device(torch::kCPU))
                       .to(torch::kFloat32);
 
@@ -1934,8 +1947,9 @@ SDXLPipeline::generate_base_batch_no_decode(
     const int64_t steps = sigmas.size(0) - 1;
     std::map<double, float> timestep_cache;
     for (int64_t step = 0; step < steps; ++step) {
-        throw_if_cancelled();
-        report_step(static_cast<int>(step), static_cast<int>(steps));
+        for (const auto& item : items)
+            if (item.progress && !(item.cancelled && item.cancelled()))
+                item.progress(static_cast<int>(step), static_cast<int>(steps));
         const double sigma = sigma_cpu[step].item<double>();
         const double sigma_next = sigma_cpu[step + 1].item<double>();
         auto found = timestep_cache.find(sigma);

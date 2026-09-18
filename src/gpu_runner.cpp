@@ -55,6 +55,18 @@ namespace foxburrow {
 
 namespace {
 
+void fail_execution_members(const std::shared_ptr<Stage>& stage,
+                            const std::string& reason) {
+    if (!stage) return;
+    const auto members = stage->composite_members();
+    if (members.empty()) {
+        WorkQueue::instance().on_stage_failed(stage->id(), reason);
+        return;
+    }
+    for (const auto& member : members)
+        WorkQueue::instance().on_stage_failed(member->id(), reason);
+}
+
 // is_expendable_peer / clear_card_for_video (VIDEO PREEMPTION steps 2-4) are
 // DELETED: the card-state machine means a video stage never OOMs against
 // image peers — there are none on its card. The genuinely wedged case is the
@@ -176,7 +188,7 @@ void GpuRunner::fail_pending(const char* reason) noexcept {
         // These items never entered loop's execution scope or submitted CUDA
         // work. Retire their exact attempt after dropping the inbox lock;
         // cancellation alone cannot release a dead runner's physical claims.
-        try { WorkQueue::instance().on_stage_failed(stage->id(), reason); } catch (...) {}
+        try { fail_execution_members(stage, reason); } catch (...) {}
         try {
             lane_.card().mark_job_reservation_terminal(stage->job_id(), stage->attempt_id());
             lane_.card().release_stage_claim(stage->id());
@@ -309,8 +321,10 @@ void GpuRunner::loop() {
                         std::chrono::steady_clock::now() - completion_start).count();
                     const auto owner = WorkQueue::instance().get_job_for_stage(stage->id());
                     const auto plan = stage->committed_resource_plan(lane.card().cuda_index());
-                    if (success && !retry && owner && owner->state() == JobState::Running &&
-                        stage->state() == StageState::Running && plan) {
+                    const auto members = stage->composite_members();
+                    const bool observable = owner && owner->state() == JobState::Running;
+                    if (success && !retry && (observable || !members.empty())
+                        && stage->state() == StageState::Running && plan) {
                         try { observe_stage_resource_cost(lane.card().cuda_index(), *plan,
                             observed_compute_ms); } catch (...) {}
                     }
@@ -323,7 +337,7 @@ void GpuRunner::loop() {
                     try { lane.card().go_offline("stage claim completion failed", false); } catch (...) {}
                     success = false;
                     retry = false;
-                    try { WorkQueue::instance().on_stage_failed(stage->id(),
+                    try { fail_execution_members(stage,
                         "GPU completion failed; resource ownership retained"); } catch (...) {}
                 }
                 lane.set_ready();
@@ -339,7 +353,7 @@ void GpuRunner::loop() {
                                     WorkQueue::instance().on_stage_failed(member->id(), retry_error);
                         }
                     } catch (...) {
-                        try { WorkQueue::instance().on_stage_failed(stage->id(),
+                        try { fail_execution_members(stage,
                             "stage requeue publication failed after completion"); } catch (...) {}
                     }
                 }
@@ -348,8 +362,13 @@ void GpuRunner::loop() {
                         const auto owner = WorkQueue::instance().get_job_for_stage(stage->id());
                         const auto members = stage->composite_members();
                         if (members.empty()) WorkQueue::instance().on_stage_complete(stage->id());
-                        else for (const auto& member : members)
+                        else for (const auto& member : members) {
+                            const auto member_owner =
+                                WorkQueue::instance().get_job_for_stage(member->id());
                             WorkQueue::instance().on_stage_complete(member->id());
+                            if (member_owner && member_owner->state() == JobState::Done)
+                                lane.note_job_completed();
+                        }
                         if (owner && owner->state() == JobState::Done)
                             lane.note_job_completed();
                     } catch (const std::exception& error) {
@@ -419,13 +438,10 @@ void GpuRunner::loop() {
             // publish outputs for a job nobody is waiting on, and would leave
             // WorkQueue counting a start that never legitimately happened.
             const auto members = (*sp)->composite_members();
-            bool started = (*sp)->set_state(StageState::Running);
-            if (started && !members.empty()) {
-                for (const auto& member : members) {
-                    if (!member->set_state(StageState::Running)) { started = false; break; }
-                    WorkQueue::instance().on_stage_started(member->id(), lane_.index());
-                }
-            }
+            bool started = members.empty()
+                ? (*sp)->set_state(StageState::Running)
+                : WorkQueue::instance().start_stage_cohort(members, lane_.index());
+            if (started && !members.empty()) (*sp)->set_state(StageState::Running);
             if (!started) {
                 spdlog::info("[gpu-{}] stage {} went terminal before run-start "
                              "— skipping", lane_.index(), (*sp)->id());
@@ -567,12 +583,23 @@ void GpuRunner::loop() {
                 // becomes a real stop rather than bookkeeping.
                 foxburrow::ThreadStageHooks _hooks(
                     [&stage](int step, int total) {
-                        if (total > 0)
-                            stage.set_progress(100.0 * static_cast<double>(step)
-                                                     / static_cast<double>(total));
+                        if (total <= 0) return;
+                        const double progress = 100.0 * static_cast<double>(step)
+                                                       / static_cast<double>(total);
+                        const auto members = stage.composite_members();
+                        if (members.empty()) stage.set_progress(progress);
+                        else for (const auto& member : members)
+                            member->set_progress(progress);
                     },
                     [](c10::Device, foxburrow::PipelineStage) { },
                     [&stage] {
+                        const auto members = stage.composite_members();
+                        if (!members.empty()) {
+                            return std::all_of(members.begin(), members.end(), [](const auto& member) {
+                                const auto state = member->state();
+                                return state == StageState::Cancelled || state == StageState::Failed;
+                            });
+                        }
                         const auto s = stage.state();
                         // Failed too: a torch/preempt fails the JOB, which marks
                         // its stages Failed (work_queue.cpp on_job_failed) — the
@@ -842,18 +869,21 @@ void GpuRunner::loop() {
                     // (get_vae also runs inside non-VAE stages — img2img init encode during a
                     // denoise — and the old general override mislabeled DENOISE_BASE/LOAD_UNET
                     // rows with the VAE name; job 31956731).
-                    foxburrow::StageTimingRecord rec{
-                        stage.id(), stage.job_id(), lane_.index(), row_kind,
-                        foxburrow::stage_compute_model_or(row_kind, stage.model_ref().label),
-                        t1_wall - comp_ms, t1_wall};
-                    // The overlays that previously lived only in the [gpu-N] "billed" log line,
-                    // plus the TRUE wall start (started_at_ms above is the synthetic end−compute).
-                    rec.wall_started_at_ms = t0_wall;
-                    rec.load_ms            = load_ms;
-                    rec.overlap_ms         = std::min<std::int64_t>(overlap_ms, wall_ms);
-                    rec.vram_wait_ms       = vram_wait_ms;
-                    rec.alloc_ms           = alloc_ms;
-                    foxburrow::publish_stage_timing(rec);
+                    const auto publish_for = [&](const Stage& timed) {
+                        foxburrow::StageTimingRecord rec{
+                            timed.id(), timed.job_id(), lane_.index(), row_kind,
+                            foxburrow::stage_compute_model_or(row_kind, timed.model_ref().label),
+                            t1_wall - comp_ms, t1_wall};
+                        rec.wall_started_at_ms = t0_wall;
+                        rec.load_ms            = load_ms;
+                        rec.overlap_ms         = std::min<std::int64_t>(overlap_ms, wall_ms);
+                        rec.vram_wait_ms       = vram_wait_ms;
+                        rec.alloc_ms           = alloc_ms;
+                        foxburrow::publish_stage_timing(rec);
+                    };
+                    const auto members = stage.composite_members();
+                    if (members.empty()) publish_for(stage);
+                    else for (const auto& member : members) publish_for(*member);
                 }
                 // Publication waits until every stage-local guard is destroyed,
                 // CUDA completion is established, the physical claim is released,
@@ -960,7 +990,7 @@ void GpuRunner::loop() {
                           lane_.index(), avail_kb >> 10, rss_kb >> 10);
             const char* reason = "host_capacity: host memory exhausted (std::bad_alloc)";
             if (auto* sp = &w) {
-                WorkQueue::instance().on_stage_failed((*sp)->id(), reason);
+                fail_execution_members(*sp, reason);
             }
             // No record_error(): host exhaustion is machine-wide pressure,
             // not evidence against this card's health score.
@@ -1552,7 +1582,7 @@ void GpuRunner::loop() {
                 }
                 if (!requeued) {
                     if (auto* sp = &w) {
-                        WorkQueue::instance().on_stage_failed((*sp)->id(), fail_msg);
+                        fail_execution_members(*sp, fail_msg);
                     }
                 }
                 lane_.card().record_error();
@@ -1645,7 +1675,7 @@ void GpuRunner::loop() {
             spdlog::error("[gpu-{}] runner: work failed with unknown exception",
                           lane_.index());
             if (auto* sp = &w) {
-                WorkQueue::instance().on_stage_failed((*sp)->id(), "unknown");
+                fail_execution_members(*sp, "unknown");
             }
             lane_.card().record_error();
         }

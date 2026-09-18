@@ -451,6 +451,8 @@ public:
     struct BaseDenoiseBatchItem {
         const GenerateParams* request = nullptr;
         const EncodedPrompts* prompts = nullptr;
+        std::function<void(int, int)> progress;
+        std::function<bool()> cancelled;
     };
 
     PreDecodeResult generate_base_no_decode(const GenerateParams& req,

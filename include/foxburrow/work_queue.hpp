@@ -136,6 +136,8 @@ public:
     // Runner calls this just before invoking Stage::run so the
     // StageStarted catalog event fires with the actual execution GPU.
     void on_stage_started(const StageId& id, int gpu_index);
+    bool start_stage_cohort(const std::vector<std::shared_ptr<Stage>>& stages,
+                            int gpu_index);
 
     // Called by the runner after Stage::run completes successfully.
     // Marks the stage Done, increments published counts for its

@@ -70,7 +70,9 @@ ACTIVE ARCHITECTURAL CORRECTION
     deadline, and place the aggregate resource plan as the scheduling unit.
 [ ] Remove the superseded post-placement collector completely. Preserve exact
     4 -> 3 -> 2 -> 1 claim fallback and all-or-nothing ReadyPool claims.
-[ ] Build the complete correction before another daemon workload. Do not make
+[x] Build the complete correction before another daemon workload. The full
+    11-target build passed at 85160515, including CUDA dependency records and
+    the no-direct-bus stage-body guard. Do not make
     another batching-window change or rerun the same implementation shape.
 [x] Read current production `queue_stages` for Sucrose worker 45 and preserve
     prompt-free 40-step reference rows. Add a four-wide Nova/DPM++ 2M SDE

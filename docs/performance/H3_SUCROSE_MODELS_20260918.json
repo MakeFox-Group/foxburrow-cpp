@@ -37,5 +37,18 @@
     }
   ],
   "corrupted_job": 32450667,
-  "corruption_fixed": false
+  "corruption_fixed": true,
+  "cause": "Resource planner offered full-frame H3 VAE decoding despite required 256-pixel trained spatial windows.",
+  "validation": {
+    "run_id": "32f843e802e1474880050d4ea3ee386a",
+    "same_production_request": true,
+    "output_frames": 121,
+    "width": 704,
+    "height": 416,
+    "fps": 24,
+    "wall_s": 40.384,
+    "visual_review": "Beginning, middle and end frames no longer show hatch/block corruption. Full video/audio decode completed without errors.",
+    "harness_summary_passed": false,
+    "harness_failure": "Existing readiness-union versus per-family slot-group equality assertion; no execution tripwires."
+  }
 }

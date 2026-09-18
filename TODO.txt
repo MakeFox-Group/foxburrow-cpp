@@ -15,8 +15,12 @@ H3 CORRUPTION / SUCROSE PARITY — 2026-09-18
     within each window. Corrupted production job selected full-frame decode.
 [x] Remove invalid full-frame alternative above trained window size and reject
     incompatible runtime decode plans. Preserve reference window size/overlap.
-[ ] Build and replay exact production request; visually inspect decoded frames.
-    Earlier H3 validation video also shows artifacts on visual inspection.
+[x] Build passed and deployed. Exact production replay
+    32f843e802e1474880050d4ea3ee386a completed, 121 frames at 704x416/24fps.
+    Beginning/middle/end frames visibly clean; full audio/video decode succeeds.
+    40.384s request wall includes cold startup/load; not a performance-gate pass.
+    Harness summary still fails unrelated readiness-union equality assertions.
+    Earlier untiled H3 validation outputs do NOT establish acceptable quality.
 
 5090 FAMILY EXCLUSION / 5080 HIRES — 2026-09-18
 

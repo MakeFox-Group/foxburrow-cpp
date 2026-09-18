@@ -186,3 +186,14 @@ Image-family mixing is checked at readiness and under the admission lock using
 whole-job reservations. Mixed workload 130bc3686c38472db22623342d3caf5a produced
 all five outputs; complete service-log audit found no generation-family overlap.
 The older INI hashes above are historical after these owner-directed edits.
+
+September 18 H3 corruption correction: local H3 section now exactly matches
+Sucrose (sage3=true, NVFP4 AWQ text encoder), with identical compiled H3 defaults.
+SHA256 checks confirm six active model/tokenizer files match Sucrose byte-for-byte.
+The corrupted job already requested NVFP4 explicitly; the actual defect was
+full-frame VAE decoding changing length-normalized positional geometry. The
+resource planner now retains required 256px decoder windows and runtime rejects
+invalid larger full-frame plans. Build a409b5b8 deployed; exact production replay
+32f843e802e1474880050d4ea3ee386a produced clean inspected frames. Corrected output
+is retained at /tmp/h3-corruption-replay/32f843e802e1474880050d4ea3ee386a/results/.
+No production record or delivered attachment was replaced.

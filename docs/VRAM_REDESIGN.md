@@ -2452,3 +2452,21 @@ resident/streamed acceptance still require exact output comparisons; no
 comparison tolerance was changed. Genuine low-memory math fallback needs
 separate numerical validation because different reduction order does not
 promise bitwise identity with fused attention.
+## September 18 core performance acceptance
+
+Revision `cf5d2a6b` passed the current production-shaped minimum gates through
+the real WebSocket API. The matched Sucrose Nova SDXL fixture returned 12/12
+valid images with zero tripwires and 3.694 seconds/image aggregate across four
+RTX 5090 lanes (`fd09a94dfa82478984fa4ff5dfc5c6e7`). The production NVFP4 H3
+five-second fixture returned 4/4 valid videos at 26.054, 29.496 and 29.504
+seconds for the three measured jobs (`5ade3fab5cb141b09f160c3abb6ddb69`).
+Every H3 stage stayed off the RTX 5080; the log proves text retirement before
+DiT admission and no streaming for these videos.
+
+The preceding complete video run returned 14/14 valid outputs with zero
+tripwires (`7d95eb513af34e7e9212c9d0a9f8a05c`). Its ten-second H3 jobs completed
+in roughly 55--59 seconds, and measured LTX jobs completed in
+8.797--9.928 seconds. The legacy local INT8 H3 encoder missed the five-second
+limit by about 1.5 seconds; production uses the explicitly tested NVFP4 encoder.
+The remaining first-use DiT metadata delay was removed from the critical path
+by building the exact immutable plan concurrently with text execution.

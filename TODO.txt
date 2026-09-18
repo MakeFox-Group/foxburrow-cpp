@@ -121,6 +121,10 @@ ACTIVE SEQUENCE — DO NOT REORDER OR LOOP
         at 29.914 seconds. The remaining 0.36--0.42-second idle gap is exact DiT
         metadata construction after text encode; prebuild that same immutable
         template concurrently with text execution before another workload.
+[x] 1f. Revision cf5d2a6b overlaps each exact H3 DiT metadata trace with its
+        text stage. Production NVFP4 five-second acceptance passed 4/4 with
+        measured jobs at 26.054, 29.496 and 29.504 seconds, all on the 5090,
+        fully resident and with zero scoped tripwires.
 [ ] 2. Start foxburrowd manually with /tmp/foxburrow-loopback.ini; keep systemd
        inactive and Restart=no. Confirm the original INI checksum remains
        c0df52cdf6eb01c1d35a59f6f3902e94b2ef9e2f6bca13a2821129183795edb7.

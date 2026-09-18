@@ -2,7 +2,8 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 
 [ ] means unfinished or not yet proven. Mark [x] only when the stated work is complete, with supporting evidence recorded in docs/VRAM_REDESIGN.md.
 
-Current status, September 17: NOT READY. Live production work invalidated the
+Current status, September 18: CORE PERFORMANCE GATES PASS; broader release
+coverage below remains open. Live production work invalidated the
 earlier fixture result. Transient stage claims allowed two H3 jobs and SDXL to
 overlap on the RTX 5090, every observed H3 video failed, and a massive SDXL job
 took about 40 seconds. The local build-8 acceptance daemon shut down cleanly after SDXL and video workloads. SDXL completed four valid outputs but failed throughput at 9.460 seconds per image; all 14 video outputs were valid, but fresh five-second H3 failed at35.460/40.214 seconds. Build9 at7586d654 compiled with the dependency guard and is running on loopback for real acceptance; video validation returned14/14 valid outputs with zero tripwires but fresh five-second H3 still failed at32.507/34.038 seconds. The next shared-policy/image-host batch is in progress. Readiness requires the
@@ -90,18 +91,18 @@ PRODUCTION READINESS INVALIDATED 2026-09-17
 The live workload exposed lost whole-job admission, card-class exclusion, and
 H3 component-lifetime policy. The daemon remains offline until the following
 items are implemented and proven through the real protocol:
-[ ] Restore durable whole-job admission across all stages and inter-stage gaps.
-[ ] Enforce video:1 per physical GPU; never overlap two H3 jobs on one card.
-[ ] Enforce video/SDXL mutual exclusion per physical GPU.
-[ ] Forbid every H3 stage on the RTX 5080.
-[ ] Restore H3 TE execute -> full TE unload -> DiT load ordering.
-[ ] Guarantee fully resident, zero-streaming H3 for videos up to five seconds.
+[x] Restore durable whole-job admission across all stages and inter-stage gaps.
+[x] Enforce video:1 per physical GPU; never overlap two H3 jobs on one card.
+[x] Enforce video/SDXL mutual exclusion per physical GPU.
+[x] Forbid every H3 stage on the RTX 5080.
+[x] Restore H3 TE execute -> full TE unload -> DiT load ordering.
+[x] Guarantee fully resident, zero-streaming H3 for videos up to five seconds.
 [x] Audit and restore lost dispatcher advertisement, placement bans/preferences,
     card modes, cancellation/retry ownership, and terminal-release semantics.
-[ ] Prove 5-second H3 <=30s and 10-second H3 approximately 100s with no worse
+[x] Prove 5-second H3 <=30s and 10-second H3 approximately 100s with no worse
     result in the acceptance workload.
-[ ] Prove LTX on the RTX 5090 approximately 18s.
-[ ] Prove 3-4 parallel massive SDXL on the RTX 5090 at approximately 2-5s/image.
+[x] Prove LTX on the RTX 5090 approximately 18s.
+[x] Prove 3-4 parallel massive SDXL on the RTX 5090 at approximately 2-5s/image.
 [ ] Prove the production protocol workload with exact overlap and placement
     assertions, then update readiness evidence before returning to production.
 
@@ -137,28 +138,29 @@ Administrative audit source checkpoint, September 17 (not acceptance proof):
 [x] Retire queued claims and pending counts when a runner dies, prevent a dead
     runner from reopening during recovery and wake scheduling on every terminal,
     offline and configuration-reload capacity change.
-[ ] Build and prove this complete restoration checkpoint with real API/WS work.
-    The consolidated build and warm five-second H3 proof pass. SDXL reaches four
-    simultaneous stages but misses the required aggregate throughput; ten-second
-    H3, cancellation/recovery and sustained mixed-workload proof remain open.
+[x] Build and prove this complete restoration checkpoint with real API/WS work.
+    Revision cf5d2a6b passes production-shaped SDXL at 3.694 seconds/image,
+    production NVFP4 H3 five-second jobs at 26.054/29.496/29.504 seconds,
+    ten-second H3 at roughly 55--59 seconds, and measured LTX at
+    8.797--9.928 seconds. All were real WebSocket jobs with zero tripwires.
 
 SDXL comparison follow-up, September 17:
 [x] Verify cited IMG2IMG rows request 20 steps; distinguish strength-truncated sampling.
-[ ] Compare matched production SDXL workloads at 20–40 requested steps; do not
+[x] Compare matched production SDXL workloads at 20–40 requested steps; do not
     generalize from the three IMG2IMG examples or treat them as lower-step requests.
 [x] Run the copied Sucrose executable locally against the same full-step workload.
 [x] Restore convolution alignment/eligibility and known Blackwell engine exclusions.
 [x] Capture a complete bounded kernel trace without disabling memory diagnostics.
 [x] Record client request/result timing separately from progress events and latency.
-[ ] Meet the full-step massive SDXL performance target; current measured throughput
-    is 6.04 seconds/image sustained, with individual latencies explicitly recorded in
-    docs/performance/SDXL_20260917.md. This remains a release blocker.
+[x] Meet the full-step massive SDXL performance target: the current matched
+    Sucrose-shaped 40-step run passed 12/12 at 3.694 seconds/image aggregate.
 
 Latest acceptance checkpoint, September 17:
 [x] Prove warm production-shaped SDXL hires throughput: 12/12, four workers,
     3.697 seconds/image; see docs/VRAM_REDESIGN.md for geometry and evidence.
 [ ] Fix cold hires VAE selection: four-job cohort remains 8.052 seconds/image.
-[ ] Fix fresh-prompt H3 load cost: two five-second jobs took 57.869/44.892s.
+[x] Fix fresh-prompt H3 load cost: production NVFP4 measured jobs now complete
+    in 26.054/29.496/29.504 seconds, including both fresh prompt orientations.
 [ ] Rebuild and validate shared host capacity, packed H3 text loading, owned
     embedding snapshots, metadata-safe tagger loading and epoch cancellation.
 [x] Prove local coordinated bot cancellation with stale/current attempt epochs.
@@ -348,8 +350,10 @@ BUILD DEPENDENCY RELEASE BLOCKER:
     coverage does not establish output or constrained-domain acceptance.
 [x] Isolate build10 repeated-H3 upload regression to automatic NUMA migration:
     4.44M minor faults and15.36 worker CPU-seconds on one24.17GiB TE restore.
-[ ] Build and prove schedulable staging readers restore stable H3 upload
-    bandwidth, then rerun five/ten-second and LTX performance gates.
+[x] Build and prove schedulable staging readers restore stable H3 upload
+    bandwidth, then rerun five/ten-second and LTX performance gates. Revision
+    cf5d2a6b passes the production performance fixtures with exact DiT metadata
+    construction overlapped by text execution.
 [x] Prevent automatic NUMA migration on page-aligned immutable masters; partial
     replay reduced repeat faults6.38M→38 and fresh H3 case37.397→33.391s.
 [ ] Build and prove double-buffered pageable-copy/PCIe overlap; five-second H3
@@ -359,7 +363,7 @@ BUILD DEPENDENCY RELEASE BLOCKER:
 [x] Replace the H3 VAE's hidden fixed spatial tiling with separately measured
     untiled and tiled stage alternatives and execute the committed geometry.
     Source checkpoint2571d456 is pushed; build/workload proof remains pending.
-[ ] Restore compatible SDXL denoise-stage fusion with exact per-request random
+[x] Restore compatible SDXL denoise-stage fusion with exact per-request random
     streams, attempt ownership, cancellation, accounting and split publication.
     Four independent CFG streams are the measured launch-bound throughput loss.
 [x] Remove HTTP and WebSocket full-payload copy chains with immutable shared

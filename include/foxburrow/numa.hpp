@@ -87,6 +87,14 @@ std::size_t node_free_bytes(int node);
 // Sum of node_memory_bytes over active_nodes(). 0 if unknown.
 std::size_t total_node_memory_bytes();
 
+// Give a populated, immutable anonymous range an explicit all-allowed-nodes
+// MPOL_BIND policy. Omitting MPOL_F_NUMA_BALANCING is intentional: it prevents
+// automatic NUMA balancing from invalidating and migrating a multi-GiB master
+// toward whichever GPU staging workers happen to read it later. Existing pages
+// are not moved. Returns false when NUMA is absent or the range cannot safely be
+// policied; callers retain correct ordinary pageable storage in that case.
+bool stabilize_immutable_pages(void* address, std::size_t bytes) noexcept;
+
 // The active node with the largest free FRACTION OF ITS OWN CAPACITY, or -1 if
 // that can't be told. Not "most free bytes": that converges on equal ABSOLUTE
 // headroom, which is a non-proportional split when nodes differ in size.

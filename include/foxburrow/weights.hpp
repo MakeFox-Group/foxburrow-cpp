@@ -68,12 +68,16 @@ public:
     [[nodiscard]] std::size_t used() const noexcept {
         return used_.load(std::memory_order_relaxed);
     }
+    // Call after the slab's final contents have been populated and before
+    // publication for repeated GPU restores.
+    void stabilize_numa() noexcept;
 private:
     HostWeightSlab() = default;
     std::shared_ptr<HostStorageClaim> lifetime_;
     std::uint8_t* p_ = nullptr;
     std::size_t cap_ = 0;
     std::atomic<std::size_t> used_{0};
+    std::atomic<bool> numa_stabilized_{false};
 };
 
 

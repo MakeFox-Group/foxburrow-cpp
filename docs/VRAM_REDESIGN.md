@@ -2357,6 +2357,15 @@ The next source batch leaves the bounded workers schedulable while retaining
 GPU-local pinned destination buffers. This measured correction is not yet built
 or timed.
 
+The first schedulable-reader replay showed that worker affinity was only part of
+the defect: after two jobs Linux again invalidated6.38M source mappings, rising
+to9.42M during the next restore. Large immutable HostWeightSlabs now receive an
+explicit all-active-nodes MPOL_BIND range policy after final population and
+before publication. Existing placement is retained (no MOVE flag), every node
+remains eligible, and MPOL_F_NUMA_BALANCING is deliberately absent. Non-page-
+aligned allocator extents are refused rather than widening the policy onto
+unowned allocator metadata. Build and real H3 replay remain pending.
+
 
 ### Anima repeat divergence localized to Qwen attention selection (source fix pending validation)
 

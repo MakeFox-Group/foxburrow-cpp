@@ -1,4 +1,5 @@
 #include "foxburrow/weights.hpp"
+#include "foxburrow/numa.hpp"
 
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/vmm_space.hpp"
@@ -192,6 +193,22 @@ std::shared_ptr<HostWeightSlab> HostWeightSlab::make(
 
 HostWeightSlab::~HostWeightSlab() {
     std::free(p_);
+}
+
+void HostWeightSlab::stabilize_numa() noexcept {
+    // Small transient slabs do not justify another VMA policy split. Model
+    // masters are hundreds of MiB to tens of GiB and use dedicated page-aligned
+    // jemalloc extents; refuse a non-page-aligned address rather than touching
+    // an allocator metadata page that is not owned by this slab.
+    constexpr std::size_t threshold = std::size_t{64} << 20;
+    if (cap_ < threshold || numa_stabilized_.exchange(true, std::memory_order_acq_rel)) return;
+    if (!numa::stabilize_immutable_pages(p_, cap_)) {
+        static std::atomic<std::uint64_t> failures{0};
+        const auto occurrence = failures.fetch_add(1, std::memory_order_relaxed);
+        if (occurrence < 8 || (occurrence & 0x3fU) == 0)
+            spdlog::warn("host slab NUMA stabilization unavailable for {} MiB (occurrence {})",
+                         cap_ >> 20, occurrence + 1);
+    }
 }
 
 bool HostWeightSlab::contains(const void* pointer) const noexcept {
@@ -422,6 +439,7 @@ void Weights::finalize() {
     std::size_t total = 0;
     for (const auto& [_, t] : params_) total += static_cast<std::size_t>(t.nbytes());
     bytes_ = total;
+    for (const auto& slab : slabs_) if (slab) slab->stabilize_numa();
 }
 
 void Weights::invalidate_digest() {

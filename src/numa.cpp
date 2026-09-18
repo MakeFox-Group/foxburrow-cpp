@@ -4,9 +4,13 @@
 
 #include <sched.h>
 #include <pthread.h>
+#include <linux/mempolicy.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -174,6 +178,28 @@ std::size_t total_node_memory_bytes() {
     std::size_t n = 0;
     for (int node : active_nodes()) n += node_memory_bytes(node);
     return n;
+}
+
+bool stabilize_immutable_pages(void* address, std::size_t bytes) noexcept {
+    if (!address || !bytes) return false;
+    const auto nodes = active_nodes();
+    if (nodes.size() < 2) return false;
+    const long page = ::sysconf(_SC_PAGESIZE);
+    if (page <= 0 || reinterpret_cast<std::uintptr_t>(address) % static_cast<std::size_t>(page))
+        return false;
+    const int count = num_nodes();
+    if (count <= 0) return false;
+    constexpr auto word_bits = sizeof(unsigned long) * 8;
+    std::vector<unsigned long> mask((static_cast<std::size_t>(count) + word_bits - 1) / word_bits);
+    for (const int node : nodes)
+        mask[static_cast<std::size_t>(node) / word_bits] |=
+            1UL << (static_cast<std::size_t>(node) % word_bits);
+    // An explicit MPOL_BIND range is excluded from automatic balancing unless
+    // MPOL_F_NUMA_BALANCING is supplied. All active nodes remain legal, so this
+    // freezes no placement choice and performs no migration; it preserves the
+    // pages where the funded preparation first touched them.
+    return ::syscall(SYS_mbind, address, bytes, MPOL_BIND, mask.data(),
+                     static_cast<unsigned long>(count), 0U) == 0;
 }
 
 // Largest free FRACTION OF ITS OWN CAPACITY, not largest absolute free bytes.

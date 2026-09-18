@@ -226,7 +226,8 @@ double stage_eviction_cost_ms(const Gpu& card, std::size_t bytes,
 std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     const std::vector<StageResourcePlan>& alternatives,
     int copy_lane,
-    const std::unordered_set<std::uint64_t>& protected_tokens) {
+    const std::unordered_set<std::uint64_t>& protected_tokens,
+    bool consider_peer_completion) {
     auto* arena = fb::FbCudaAllocator::instance().arena(card.cuda_index());
     if (!arena) return std::nullopt;
     StagePlanSelection best;
@@ -238,6 +239,8 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
         priced_operators = operator_priors.count(card.cuda_index()) != 0;
     }
     const auto residency = card.residency_snapshot();
+    const auto peers = consider_peer_completion && priced_operators
+        ? card.stage_completion_quotes() : std::vector<Gpu::StageCompletionQuote>{};
     for (std::size_t index = 0; index < alternatives.size(); ++index) {
         const auto& plan = alternatives[index];
         if (!plan.complete) continue;
@@ -256,52 +259,57 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
             }
         }
         const fb::VmmSpace::ExecutionBudget budget{{plan.durable_bytes(), plan.workspace_bytes(), plan.external_bytes}};
-        const auto projected = arena->project_execution(budget, allocations);
-        if (!projected.valid) continue;
-        const auto shared = std::min(projected.shared_bytes, plan.resident_weights_bytes);
-        const auto deficit = projected.deficit_bytes;
-        auto evict_cost = stage_eviction_cost_ms(card, deficit, protected_here);
-        // A released execution can remain physically charged until its CUDA
-        // fence retires. Those bytes are reclaimable by the claim path's one
-        // bounded settle, but they are not resident rows and therefore cannot
-        // appear in stage_eviction_cost_ms. Treating that gap as infinity
-        // discarded structurally fitting resident plans and selected block
-        // streaming after the preceding stage had already released its pool.
-        if (!std::isfinite(evict_cost) && deficit) {
-            std::size_t resident_reclaimable = 0;
-            for (const auto& row : residency) {
-                if (!row.bytes || row.pinned || row.policy_pinned
-                    || protected_here.count(row.token)) continue;
-                resident_reclaimable = checked_resource_add(resident_reclaimable, row.bytes);
-            }
-            const auto immediate = std::min(deficit, resident_reclaimable);
-            const auto unsettled = checked_resource_add(arena->pending_free_bytes(),
-                                                        arena->fenced_slot_bytes());
-            if (deficit - immediate <= unsettled)
-                evict_cost = stage_eviction_cost_ms(card, immediate, protected_here);
-        }
-        const auto transferred = plan.h2d_bytes();
-        const auto warm_credit = std::min(shared, plan.initial_h2d_bytes);
-        const double transfer = stage_transfer_cost_ms(card, transferred - warm_credit);
         const double compute_cost = stage_compute_cost_ms(card, plan);
-        const double cost = compute_cost + transfer + evict_cost;
-        if (!std::isfinite(cost)) continue;
-        const bool equal_simpler = cost == best.total_cost_ms &&
-            std::pair{plan.streamed, plan.tiled()} < std::pair{best.plan.streamed, best.plan.tiled()};
-        // With no successful device observation there is no launch price.
-        // Compare known movement cost, then the amount of unpriced operator
-        // work, then arithmetic. This can choose tiling to avoid reloads, but
-        // cannot choose thousands of free launches over a fitting full stage.
-        const auto cold_order = std::tuple{transfer + evict_cost,
-            plan.operator_invocations, compute_cost};
-        const auto best_cold_order = std::tuple{best.transfer_cost_ms + best.eviction_cost_ms,
-            best.plan.operator_invocations, best.plan.compute_ms};
-        const bool better = priced_operators ? cost < best.total_cost_ms : cold_order < best_cold_order;
-        const bool equal = priced_operators ? cost == best.total_cost_ms : cold_order == best_cold_order;
-        if (!found || better || (equal && equal_simpler)) {
-            best = {plan, cost, deficit, index, shared, transfer, evict_cost};
-            best.plan.compute_ms = compute_cost;
-            found = true;
+        const auto transferred = plan.h2d_bytes();
+        std::vector<std::shared_ptr<const std::string>> completed;
+        for (std::size_t future = 0; future <= peers.size(); ++future) {
+            const double wait = future ? peers[future - 1].remaining_ms : 0.0;
+            if (future) completed.push_back(peers[future - 1].execution);
+            const auto projected = arena->project_execution(budget, allocations, completed);
+            if (!projected.valid) continue;
+            const auto shared = std::min(projected.shared_bytes, plan.resident_weights_bytes);
+            const auto deficit = projected.deficit_bytes;
+            auto evict_cost = stage_eviction_cost_ms(card, deficit, protected_here);
+            // A released execution can remain physically charged until its CUDA
+            // fence retires. Those bytes are reclaimable by the claim path's one
+            // bounded settle, but they are not resident rows and therefore cannot
+            // appear in stage_eviction_cost_ms. Treating that gap as infinity
+            // discarded structurally fitting resident plans and selected block
+            // streaming after the preceding stage had already released its pool.
+            if (!std::isfinite(evict_cost) && deficit) {
+                std::size_t resident_reclaimable = 0;
+                for (const auto& row : residency) {
+                    if (!row.bytes || row.pinned || row.policy_pinned
+                        || protected_here.count(row.token)) continue;
+                    resident_reclaimable = checked_resource_add(resident_reclaimable, row.bytes);
+                }
+                const auto immediate = std::min(deficit, resident_reclaimable);
+                const auto unsettled = checked_resource_add(arena->pending_free_bytes(),
+                                                            arena->fenced_slot_bytes());
+                if (deficit - immediate <= unsettled)
+                    evict_cost = stage_eviction_cost_ms(card, immediate, protected_here);
+            }
+            const auto warm_credit = std::min(shared, plan.initial_h2d_bytes);
+            const double transfer = stage_transfer_cost_ms(card, transferred - warm_credit);
+            const double cost = wait + compute_cost + transfer + evict_cost;
+            if (!std::isfinite(cost)) continue;
+            const bool equal_simpler = cost == best.total_cost_ms &&
+                std::pair{plan.streamed, plan.tiled()} < std::pair{best.plan.streamed, best.plan.tiled()};
+            // With no successful device observation there is no launch price.
+            // Compare known movement cost, then the amount of unpriced operator
+            // work, then arithmetic. This can choose tiling to avoid reloads, but
+            // cannot choose thousands of free launches over a fitting full stage.
+            const auto cold_order = std::tuple{transfer + evict_cost,
+                plan.operator_invocations, compute_cost};
+            const auto best_cold_order = std::tuple{best.transfer_cost_ms + best.eviction_cost_ms,
+                best.plan.operator_invocations, best.plan.compute_ms};
+            const bool better = priced_operators ? cost < best.total_cost_ms : cold_order < best_cold_order;
+            const bool equal = priced_operators ? cost == best.total_cost_ms : cold_order == best_cold_order;
+            if (!found || better || (equal && equal_simpler)) {
+                best = {plan, cost, deficit, index, shared, transfer, evict_cost, wait};
+                best.plan.compute_ms = compute_cost;
+                found = true;
+            }
         }
     }
     if (found && !priced_operators && best.plan.operator_invocations)

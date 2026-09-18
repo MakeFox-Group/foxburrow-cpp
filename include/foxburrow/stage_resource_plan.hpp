@@ -135,6 +135,9 @@ struct StagePlanSelection {
     std::size_t shared_weight_bytes = 0;
     double transfer_cost_ms = 0.0;
     double eviction_cost_ms = 0.0;
+    // Advisory only: leave the stage ready and reconsider when peers finish.
+    // No allocation or execution ownership is granted by a future quote.
+    double completion_wait_ms = 0.0;
 };
 
 // The score is advisory. A successful allocator commitment is the sole
@@ -142,7 +145,8 @@ struct StagePlanSelection {
 std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     const std::vector<StageResourcePlan>& alternatives,
     int copy_lane,
-    const std::unordered_set<std::uint64_t>& protected_tokens = {});
+    const std::unordered_set<std::uint64_t>& protected_tokens = {},
+    bool consider_peer_completion = false);
 
 void observe_stage_resource_cost(int cuda_index, const StageResourcePlan& plan,
                                  double elapsed_compute_ms);

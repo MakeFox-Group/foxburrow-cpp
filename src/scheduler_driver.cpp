@@ -272,9 +272,16 @@ void SchedulerDriver::wake() {
 
 void SchedulerDriver::loop() {
     while (!stop_.load(std::memory_order_acquire)) {
+        auto wake_at = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        // An optimization wait has its own finite deadline. Peer completion
+        // normally wakes us first; a slow peer must not stretch that deadline
+        // to the maintenance heartbeat or start a polling loop.
+        for (const auto& stage : WorkQueue::instance().ready_stages())
+            if (const auto deadline = stage->resource_completion_deadline())
+                wake_at = std::min(wake_at, *deadline);
         {
             std::unique_lock lk(mu_);
-            cv_.wait_for(lk, std::chrono::seconds(5), [this] {
+            cv_.wait_until(lk, wake_at, [this] {
                 return wake_pending_.exchange(false, std::memory_order_acq_rel)
                     || stop_.load(std::memory_order_acquire);
             });

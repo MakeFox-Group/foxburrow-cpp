@@ -2359,7 +2359,8 @@ VmmSpace::ExecutionBudget VmmSpace::execution_remaining_locked_(const ExecutionC
     return remaining;
 }
 
-std::size_t VmmSpace::execution_held_locked_(const ExecutionClaim* candidate) const noexcept {
+std::size_t VmmSpace::execution_held_locked_(const ExecutionClaim* candidate,
+    const std::vector<std::shared_ptr<const std::string>>* completed) const noexcept {
     const auto add = [](std::size_t a, std::size_t b) {
         return b > SIZE_MAX - a ? SIZE_MAX : a + b;
     };
@@ -2370,7 +2371,15 @@ std::size_t VmmSpace::execution_held_locked_(const ExecutionClaim* candidate) co
         for (std::size_t kind = 0; kind != demand.bytes.size(); ++kind)
             demand.bytes[kind] = add(demand.bytes[kind], remaining.bytes[kind]);
     };
-    for (const auto& [name, claim] : execution_claims_) { (void)name; include(claim); }
+    for (const auto& [name, claim] : execution_claims_) {
+        (void)name;
+        // Forecast only unspent commitments. Every already-funded allocation,
+        // granule, resident, output and pending free remains physically charged.
+        // Match the exact attempt owner, not a reusable textual stage name.
+        if (completed && std::find(completed->begin(), completed->end(), claim.owner) != completed->end())
+            continue;
+        include(claim);
+    }
     if (candidate) include(*candidate);
     // Each lifetime population occupies complete driver granules. Slack in
     // those same granules can satisfy future spans of that population, so it
@@ -2490,11 +2499,12 @@ bool VmmSpace::prepare_execution_claim_locked_(ExecutionClaim& claim,
 }
 
 VmmSpace::ExecutionProjection VmmSpace::project_execution(ExecutionBudget proposed,
-    const std::vector<SharedAllocation>& resources) const {
+    const std::vector<SharedAllocation>& resources,
+    const std::vector<std::shared_ptr<const std::string>>& completed) const {
     std::lock_guard lock(mu_);
     ExecutionClaim claim{nullptr, proposed, {}, {}, {}};
     if (!prepare_execution_claim_locked_(claim, resources)) return {};
-    const auto held = execution_held_locked_(&claim);
+    const auto held = execution_held_locked_(&claim, &completed);
     return {true, held, held - std::min(held, budget()), claim.shared.total()};
 }
 

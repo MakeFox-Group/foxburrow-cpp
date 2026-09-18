@@ -212,6 +212,11 @@ public:
     [[nodiscard]] std::shared_ptr<const std::string> stage_execution_owner(const std::string& stage) const;
     [[nodiscard]] bool stage_claimed(const std::string& stage) const;
     [[nodiscard]] std::size_t stage_claim_headroom() const;
+    struct StageCompletionQuote {
+        std::shared_ptr<const std::string> execution;
+        double remaining_ms = 0.0;
+    };
+    [[nodiscard]] std::vector<StageCompletionQuote> stage_completion_quotes() const;
     [[nodiscard]] std::vector<std::string> active_stage_jobs() const;
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> active_stage_models() const;
     [[nodiscard]] std::size_t active_stage_count() const;
@@ -627,6 +632,7 @@ private:
         std::string stage, job, family, model;
         std::uint64_t attempt = 0;
         fb::VmmSpace::ExecutionBudget budget{};
+        std::chrono::steady_clock::time_point predicted_completion{};
         // Only exact resident payloads earn sharing credit. Unresolved and
         // differently represented copies remain charged independently.
         std::vector<fb::VmmSpace::SharedAllocation> shared;

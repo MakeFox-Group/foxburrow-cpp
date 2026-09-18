@@ -1219,8 +1219,9 @@ public:
         return !failed_completion() && space_.claim_execution(std::move(owner), budget, resources);
     }
     [[nodiscard]] VmmSpace::ExecutionProjection project_execution(VmmSpace::ExecutionBudget budget,
-        const std::vector<VmmSpace::SharedAllocation>& resources) const {
-        return failed_completion() ? VmmSpace::ExecutionProjection{} : space_.project_execution(budget, resources);
+        const std::vector<VmmSpace::SharedAllocation>& resources,
+        const std::vector<std::shared_ptr<const std::string>>& completed = {}) const {
+        return failed_completion() ? VmmSpace::ExecutionProjection{} : space_.project_execution(budget, resources, completed);
     }
     void release_execution(const std::string& owner) noexcept;
     [[nodiscard]] std::size_t execution_headroom() const {

@@ -311,7 +311,8 @@ public:
     bool claim_execution(std::shared_ptr<const std::string> owner, ExecutionBudget budget,
                          const std::vector<SharedAllocation>& resources);
     [[nodiscard]] ExecutionProjection project_execution(ExecutionBudget budget,
-        const std::vector<SharedAllocation>& resources) const;
+        const std::vector<SharedAllocation>& resources,
+        const std::vector<std::shared_ptr<const std::string>>& completed = {}) const;
     void release_execution(const std::string& owner) noexcept;
     [[nodiscard]] std::size_t execution_headroom() const;
     bool adopt_span(Span span, const std::string& resource) noexcept;
@@ -951,7 +952,8 @@ private:
     std::array<std::size_t, 2> funded_granule_bytes_{};
     std::uint64_t next_span_id_ = 0;
     [[nodiscard]] ExecutionBudget execution_remaining_locked_(const ExecutionClaim& claim) const noexcept;
-    [[nodiscard]] std::size_t execution_held_locked_(const ExecutionClaim* candidate = nullptr) const noexcept;
+    [[nodiscard]] std::size_t execution_held_locked_(const ExecutionClaim* candidate = nullptr,
+        const std::vector<std::shared_ptr<const std::string>>* completed = nullptr) const noexcept;
     bool prepare_execution_claim_locked_(ExecutionClaim& claim,
         const std::vector<SharedAllocation>& resources) const;
     [[nodiscard]] bool execution_fits_locked_(const std::shared_ptr<const std::string>& owner,

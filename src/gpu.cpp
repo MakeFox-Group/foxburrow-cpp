@@ -1102,8 +1102,22 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         // Every alternative is attempted at most once; a stale resident plan
         // cannot indefinitely conceal a fitting streamed or tiled alternative.
         while (!alternatives.empty()) {
-            const auto selection = select_stage_resource_plan(*this, alternatives, copy_lane);
+            auto selection = select_stage_resource_plan(*this, alternatives, copy_lane, {}, true);
             if (!selection) break;
+            if (selection->completion_wait_ms > 0.0) {
+                bool first_wait = false;
+                if (stage.allow_resource_completion_wait(selection->completion_wait_ms, first_wait)) {
+                    reason = "cheaper representation awaits active peer completion";
+                    if (first_wait) spdlog::info("[stage-plan-wait] stage={} cuda={} representation={} wait_ms={:.3f} total_ms={:.3f}",
+                        stage.id(), cuda_index(), selection->plan.representation,
+                        selection->completion_wait_ms, selection->total_cost_ms);
+                    break;
+                }
+                // The original deadline expired. Price only work that can be
+                // admitted now; repeated quotes cannot extend the wait.
+                selection = select_stage_resource_plan(*this, alternatives, copy_lane);
+                if (!selection) break;
+            }
             auto plan = selection->plan;
             alternatives.erase(alternatives.begin() + selection->alternative_index);
             const fb::VmmSpace::ExecutionBudget budget{{plan.durable_bytes(),
@@ -1153,6 +1167,14 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                     return false;
                 }
                 found->second.budget = budget;
+                const double duration_ms = selection->plan.compute_ms + selection->transfer_cost_ms;
+                const auto claim_time = std::chrono::steady_clock::now();
+                const double representable_ms = std::chrono::duration<double, std::milli>(
+                    (std::chrono::steady_clock::time_point::max() - claim_time) / 2).count();
+                if (duration_ms > 0.0 && std::isfinite(duration_ms) && duration_ms < representable_ms)
+                    found->second.predicted_completion = claim_time +
+                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            std::chrono::duration<double, std::milli>(duration_ms));
                 found->second.shared = std::move(shared);
                 found->second.resident_hold = std::move(resident_hold);
                 if (auto reservation = job_reservations_.find(reservation_key);
@@ -1197,7 +1219,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         if (found != job_reservations_.end() && !found->second.established)
             job_reservations_.erase(found);
     }
-    reason = "execution storage and commitments require capacity";
+    if (reason.empty()) reason = "execution storage and commitments require capacity";
     return false;
 }
 
@@ -1249,6 +1271,23 @@ bool Gpu::stage_claimed(const std::string& stage) const {
 }
 std::size_t Gpu::stage_claim_headroom() const {
     return arena() ? arena()->execution_headroom() : 0;
+}
+std::vector<Gpu::StageCompletionQuote> Gpu::stage_completion_quotes() const {
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<StageCompletionQuote> quotes;
+    std::lock_guard lock(stage_claim_mu_);
+    for (const auto& [id, claim] : stage_claims_) {
+        (void)id;
+        // Provisional admission and overdue predictions provide no completion
+        // credit. Established peers alone may justify one bounded ready wait.
+        if (!claim.budget.total() || claim.predicted_completion <= now) continue;
+        quotes.push_back({claim.execution,
+            std::chrono::duration<double, std::milli>(claim.predicted_completion - now).count()});
+    }
+    std::sort(quotes.begin(), quotes.end(), [](const auto& left, const auto& right) {
+        return left.remaining_ms < right.remaining_ms;
+    });
+    return quotes;
 }
 std::vector<std::string> Gpu::active_stage_jobs() const {
     std::lock_guard lk(stage_claim_mu_);
@@ -1623,7 +1662,14 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
             if (e.tenant == tenant) { survivor = true; break; }
         if (!survivor)
             if (auto* a = arena(); a != nullptr)
-                if (!a->evict_tenant_exact(tenant, *ident))
+                if (a->evict_tenant_exact(tenant, *ident)) {
+                    // Retirement empties the slot but does not vacate its
+                    // physical span. Reap now, while its owner is known gone:
+                    // otherwise planning sees charged bytes without any live
+                    // residency row to price and never reaches a claim that
+                    // could reclaim them. The reap preserves CUDA vacate fences.
+                    (void)a->reap_free_slots();
+                } else
                     // Veto or identity mismatch — bytes stay credited (the
                     // row's unload hook DID free them; the surviving slot
                     // belongs to whoever re-stamped it — r6 ARF-2: do NOT

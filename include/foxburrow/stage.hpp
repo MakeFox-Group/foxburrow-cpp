@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 #include <functional>
 #include <memory>
 #include <string>
@@ -177,6 +178,30 @@ public:
         committed_plan_.reset();
         committed_plan_device_ = -1;
     }
+    // A stage gets one finite opportunity to wait for a cheaper representation.
+    // Requoting peers or migrating cards must never move this deadline forward.
+    bool allow_resource_completion_wait(double milliseconds, bool& first_wait) const {
+        first_wait = false;
+        if (!(milliseconds > 0.0) || !std::isfinite(milliseconds)) return false;
+        const auto now = std::chrono::steady_clock::now();
+        const double representable_ms = std::chrono::duration<double, std::milli>(
+            (std::chrono::steady_clock::time_point::max() - now) / 2).count();
+        if (milliseconds >= representable_ms) return false;
+        std::lock_guard lock(plan_mu_);
+        if (!completion_wait_deadline_) {
+            completion_wait_deadline_ = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double, std::milli>(milliseconds));
+            first_wait = true;
+        }
+        return now < *completion_wait_deadline_;
+    }
+    std::optional<std::chrono::steady_clock::time_point> resource_completion_deadline() const {
+        std::lock_guard lock(plan_mu_);
+        if (completion_wait_expiry_observed_) return std::nullopt;
+        if (completion_wait_deadline_ && *completion_wait_deadline_ <= std::chrono::steady_clock::now())
+            completion_wait_expiry_observed_ = true;
+        return completion_wait_deadline_;
+    }
     std::size_t         current_vram_cost() const { return current_bytes_.load(); }
 
     // Output pixels at this stage's working resolution (width*height). Used by
@@ -331,6 +356,8 @@ private:
     mutable std::mutex plan_mu_;
     mutable std::shared_ptr<const StageResourcePlan> committed_plan_;
     mutable int committed_plan_device_ = -1;
+    mutable std::optional<std::chrono::steady_clock::time_point> completion_wait_deadline_;
+    mutable bool completion_wait_expiry_observed_ = false;
 
     // Per-stage OOM retry state (see retriable() / take_or_cached). input_cache_ holds
     // inputs so an in-place re-run reuses them; oom_attempts_ bounds the retries.

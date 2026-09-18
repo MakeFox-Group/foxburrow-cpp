@@ -147,7 +147,7 @@ def validate_inline_result(job, job_id, result):
     return save_result(job_id, json.dumps(result).encode(), "application/json")
 
 
-async def attempt(job, url, job_id, req_id, deadline, payload):
+async def attempt(job, url, job_id, req_id, deadline, payload, on_accepted=None):
     params = {k: v for k, v in job.items() if k != "kind" and not k.startswith("_")}
     epoch_gen, epoch_seq = int(job.get("_attempt_gen", 1)), int(job.get("_attempt_seq", 1))
     stages, events, stage_timings, accepted, metadata = [], [], [], False, None
@@ -198,6 +198,8 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
                     continue
                 if kind == "claim_ok":
                     accepted = True
+                    if on_accepted is not None:
+                        await on_accepted()
                 elif kind == "job_event":
                     events.append({"recv_monotonic_ns": time.monotonic_ns(), **event})
                     stage = event.get("stage_kind") or event.get("stage")
@@ -231,13 +233,14 @@ async def attempt(job, url, job_id, req_id, deadline, payload):
             # timed-out accepted job and disguise the lost attempt as success.
             try:
                 await asyncio.wait_for(ws.send(json.dumps(
-                    {"type": "cancel", "job_id": job_id})), 2)
+                    {"type": "cancel", "job_id": job_id,
+                     "attempt_epoch": {"gen": epoch_gen, "seq": epoch_seq}})), 2)
             except Exception:
                 pass
             raise
 
 
-async def run_job(job, url, job_id, deadline_s):
+async def run_job(job, url, job_id, deadline_s, on_accepted=None):
     payload = b""
     if job["kind"] in ("upscale", "bgremove", "img2img", "tag", "caption"):
         path = fixture(job.get("width", 1024), job.get("height", 1024))
@@ -250,7 +253,7 @@ async def run_job(job, url, job_id, deadline_s):
     while True:
         req_id = uuid.uuid4().hex
         result = await asyncio.wait_for(
-            attempt(job, url, job_id, req_id, deadline, payload),
+            attempt(job, url, job_id, req_id, deadline, payload, on_accepted),
             max(0.1, deadline - time.monotonic()))
         # A readiness refusal before acceptance is queueing. Any execution
         # failure, including capacity, is a defect even if a retry could pass.

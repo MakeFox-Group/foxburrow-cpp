@@ -362,6 +362,25 @@ std::vector<std::shared_ptr<Stage>> WorkQueue::ready_stages() const {
     return out;
 }
 
+std::vector<ComponentDemandSnapshot::Entry> WorkQueue::unfinished_component_consumers() const {
+    std::vector<ComponentDemandSnapshot::Entry> result;
+    std::lock_guard lock(mu_);
+    result.reserve(stages_.size());
+    for (const auto& [id, entry] : stages_) {
+        (void)id;
+        const auto state = entry.stage->state();
+        if (state == StageState::Done || state == StageState::Failed || state == StageState::Cancelled) continue;
+        auto owner = entry.owner.lock();
+        if (!owner) continue;
+        const auto current = jobs_.find(owner->id());
+        if (current == jobs_.end() || current->second != owner) continue;
+        const auto job_state = owner->state();
+        if (job_state == JobState::Done || job_state == JobState::Failed || job_state == JobState::Cancelled) continue;
+        result.push_back({entry.stage, std::move(owner), entry.exec_gpu, {}});
+    }
+    return result;
+}
+
 std::vector<std::shared_ptr<Stage>> WorkQueue::stages_of(const JobId& job_id) const {
     std::vector<std::shared_ptr<Stage>> out;
     std::lock_guard lk(mu_);

@@ -149,6 +149,17 @@ public:
         return std::string(op_tag_) + "[job " + job_id_ + "]";
     }
 
+    // Cheap immutable byte declarations, usable before dependency tensors exist.
+    // Unknown representations return no speculative demand.
+    virtual std::vector<ComponentTransferDemand> component_transfer_demand() const { return {}; }
+    std::vector<ComponentTransferDemand> cached_component_transfer_demand(
+        const std::string& key,
+        const std::function<std::vector<ComponentTransferDemand>()>& builder) const;
+
+    // Byte/count summaries from an already completed operator replay. Empty
+    // means no replay is known for this card; never starts planning itself.
+    std::vector<ComponentTransferDemand> known_component_transfer_demand(int cuda_index) const;
+
     // Current footprint declaration. Resource-plan migration replaces family estimates.
     virtual std::vector<StageResourcePlan> resource_plans(
         const Gpu& g, const std::vector<torch::Tensor>& inputs) const;
@@ -332,6 +343,10 @@ protected:
     torch::Tensor take_or_cached(foxburrow::StageBus& bus, int input_idx, torch::Device dev);
 
 private:
+    mutable std::mutex transfer_demand_mu_;
+    mutable std::string transfer_demand_key_;
+    mutable std::vector<ComponentTransferDemand> transfer_demand_cache_;
+    mutable std::unordered_map<int, std::vector<ComponentTransferDemand>> known_transfer_demands_;
     // Written and consumed by this stage's executor only.
     std::unique_ptr<JobResult> job_result_;
     StageId         id_;

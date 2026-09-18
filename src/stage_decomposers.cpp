@@ -803,6 +803,38 @@ private:
 // the output dims (which drive the VRAM activation estimate) differ — out_slot/hires default to the base
 // decode so its call sites are unchanged. The decode reports VAE_DECODE_TILED at runtime (set_stage_kind)
 // when it actually tiled.
+std::vector<ComponentTransferDemand> sdxl_vae_transfer_demand(const Stage& stage, bool encode) {
+    const auto identity = std::dynamic_pointer_cast<const PreparedSdxlModel>(stage.model_identity());
+    if (!identity) return {};
+    const auto prepared = identity->snapshot();
+    if (!prepared || !prepared->metadata_ready || !prepared->vae_representation) return {};
+    const bool resident_allowed = !runtime_tuning().stream_always("sdxl_vae");
+    const auto keys = sdxl_keep_keys(stage, {SdxlComp::Vae});
+    if (keys.size() != 1 || !keys.front().valid()) return {};
+    const auto signature = keys.front().hash.digest.hex() + ":" + std::to_string(encode)
+        + ":" + std::to_string(static_cast<int>(prepared->vae_dtype))
+        + ":" + std::to_string(resident_allowed);
+    return stage.cached_component_transfer_demand(signature, [&] {
+        ComponentTransferDemand demand;
+        demand.resident_key = keys.front();
+        demand.resident_allowed = resident_allowed;
+        for (const auto& key : prepared->vae_representation->keys()) {
+            const auto* tensor = prepared->vae_representation->get(key);
+            if (!tensor) throw std::logic_error("prepared VAE transfer descriptor lost a tensor");
+            const auto bytes = static_cast<std::size_t>(tensor->nbytes());
+            demand.resident_upload_bytes = checked_resource_add(demand.resident_upload_bytes, bytes);
+            const bool branch = encode ? (key.starts_with("encoder.") || key.starts_with("quant_conv."))
+                : (key.starts_with("decoder.") || key.starts_with("post_quant_conv."));
+            if (branch) demand.streamed_forward_bytes = checked_resource_add(demand.streamed_forward_bytes, bytes);
+        }
+        if (!demand.resident_upload_bytes || !demand.streamed_forward_bytes)
+            throw std::logic_error("prepared VAE transfer descriptor has an empty branch");
+        // Until inputs exist, tiling is unknown. One real branch forward is a
+        // conservative demand bound, never an executable memory declaration.
+        return std::vector<ComponentTransferDemand>{std::move(demand)};
+    });
+}
+
 std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu& card,
     int width, int height, bool encode, bool source_prepared_pixels = false,
     const std::vector<torch::Tensor>& inputs = {}) {
@@ -953,6 +985,10 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
 
 class SdxlInitialVaeEncodeStage final : public Stage {
 public:
+    std::vector<ComponentTransferDemand> component_transfer_demand() const override {
+        return sdxl_vae_transfer_demand(*this, true);
+    }
+
     SdxlInitialVaeEncodeStage(JobId job, SchedulingClass scheduling, ModelRef model,
         OutputRef preparation, int width, int height)
         : Stage(std::move(job), "sdxl_vae_encode", scheduling, std::move(model)),
@@ -979,6 +1015,10 @@ private:
 
 class SdxlVaeDecodeFinalStage : public Stage {
 public:
+    std::vector<ComponentTransferDemand> component_transfer_demand() const override {
+        return sdxl_vae_transfer_demand(*this, false);
+    }
+
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return sdxl_keep_keys(*this, {SdxlComp::Vae});
     }
@@ -1150,6 +1190,10 @@ private:
 // GPU through SdxlBaseContext.
 class SdxlVaeEncodeHiresStage : public Stage {
 public:
+    std::vector<ComponentTransferDemand> component_transfer_demand() const override {
+        return sdxl_vae_transfer_demand(*this, true);
+    }
+
     torch::Device input_device(const Gpu&, std::size_t) const override { return torch::kCPU; }
 
     std::vector<ContentKey> keep_set(const Gpu&) const override {

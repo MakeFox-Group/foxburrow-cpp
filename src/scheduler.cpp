@@ -371,6 +371,8 @@ PlacementDecision Scheduler::place(const Stage& stage,
         return RejectReason{"stage owner is terminal"};
     Schedulable s;
     s.quiet        = quiet;
+    s.stage_id = stage.id();
+    s.component_demand = capture_component_demand(stage);
     s.blocked_gpus = blocked_gpus;
     s.job_id      = stage.job_id();
     s.attempt_id  = stage.attempt_id();
@@ -527,7 +529,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         auto [entry, inserted] = selected_plans.try_emplace(lane);
         if (inserted && sch.plans_for)
             entry->second = select_stage_resource_plan(card, sch.plans_for(card),
-                                                       gpus.lane(lane).split_slot());
+                                                       gpus.lane(lane).split_slot(), {}, false,
+                                                       sch.component_demand.get(), sch.stage_id);
         return entry->second;
     };
     auto card_vram_feasible = [&](int lane) { return selection_for(lane).has_value(); };

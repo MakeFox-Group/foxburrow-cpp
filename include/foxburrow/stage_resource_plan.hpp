@@ -19,6 +19,31 @@ class ConvolutionPlan;
 class AttentionPlan;
 struct SageAttentionPlan;
 class ModelBase;
+class Stage;
+class Job;
+
+// Transfer forecasts never grant allocation sharing. The resident key names
+// the exact full representation that can serve this branch.
+struct ComponentTransferDemand {
+    ContentKey resident_key;
+    std::size_t resident_upload_bytes = 0;
+    std::size_t streamed_forward_bytes = 0;
+    std::uint64_t forwards = 1;
+    bool resident_allowed = true;
+    bool minimum_forward_bound = true;
+    int copy_lane = -1;
+};
+struct ComponentDemandSnapshot {
+    struct Entry {
+        std::shared_ptr<Stage> stage;
+        std::shared_ptr<Job> owner;
+        int assigned_lane = -1;
+        std::vector<ComponentTransferDemand> components;
+    };
+    std::vector<Entry> entries;
+};
+std::shared_ptr<const ComponentDemandSnapshot> capture_component_demand(const Stage& candidate);
+
 namespace nvfp4 { struct LinearPlan; }
 
 inline std::size_t checked_resource_add(std::size_t a, std::size_t b) {
@@ -57,6 +82,7 @@ struct StageResourcePlan {
     // Exact components compatible with this representation. In particular a
     // streamed alternative cannot retain a full resident module by label.
     std::vector<ContentKey> retained_components;
+    std::vector<ComponentTransferDemand> component_transfers;
     // Mandatory phase exclusions, priced before admission and verified before
     // any execution allocation. Pinned residents cannot be retired.
     std::vector<std::string> required_absent_subkinds;
@@ -145,6 +171,10 @@ struct StagePlanSelection {
     // Advisory only: leave the stage ready and reconsider when peers finish.
     // No allocation or execution ownership is granted by a future quote.
     double completion_wait_ms = 0.0;
+    double demand_h2d_ms = 0.0;
+    double producer_wait_ms = 0.0;
+    std::size_t demand_consumers = 0;
+    bool demand_minimum_forward_bound = false;
 };
 
 // The score is advisory. A successful allocator commitment is the sole
@@ -153,7 +183,9 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     const std::vector<StageResourcePlan>& alternatives,
     int copy_lane,
     const std::unordered_set<std::uint64_t>& protected_tokens = {},
-    bool consider_peer_completion = false);
+    bool consider_peer_completion = false,
+    const ComponentDemandSnapshot* demand = nullptr,
+    const std::string& stage_id = {});
 
 void observe_stage_resource_cost(int cuda_index, const StageResourcePlan& plan,
                                  double elapsed_compute_ms);

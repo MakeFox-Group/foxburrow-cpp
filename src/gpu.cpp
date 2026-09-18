@@ -1038,6 +1038,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     }
     if (power_status() != Power::Online) { reason = "card offline"; return false; }
     if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
+    const auto transfer_demand = capture_component_demand(stage);
     auto alternatives = stage.resource_plans_for_inputs(*this, inputs);
     alternatives.erase(std::remove_if(alternatives.begin(), alternatives.end(),
         [](const auto& plan) { return !plan.complete; }), alternatives.end());
@@ -1103,7 +1104,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         // Every alternative is attempted at most once; a stale resident plan
         // cannot indefinitely conceal a fitting streamed or tiled alternative.
         while (!alternatives.empty()) {
-            auto selection = select_stage_resource_plan(*this, alternatives, copy_lane, {}, true);
+            auto selection = select_stage_resource_plan(*this, alternatives, copy_lane, {}, true,
+                transfer_demand.get(), stage.id());
             if (!selection) break;
             if (selection->completion_wait_ms > 0.0) {
                 bool first_wait = false;
@@ -1116,7 +1118,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 }
                 // The original deadline expired. Price only work that can be
                 // admitted now; repeated quotes cannot extend the wait.
-                selection = select_stage_resource_plan(*this, alternatives, copy_lane);
+                selection = select_stage_resource_plan(*this, alternatives, copy_lane, {}, false,
+                    transfer_demand.get(), stage.id());
                 if (!selection) break;
             }
             auto plan = selection->plan;
@@ -1203,7 +1206,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                     return false;
                 }
                 found->second.budget = budget;
-                const double duration_ms = selection->plan.compute_ms + selection->transfer_cost_ms;
+                const double duration_ms = selection->plan.compute_ms + selection->transfer_cost_ms
+                    + selection->producer_wait_ms;
                 const auto claim_time = std::chrono::steady_clock::now();
                 const double representable_ms = std::chrono::duration<double, std::milli>(
                     (std::chrono::steady_clock::time_point::max() - claim_time) / 2).count();
@@ -1211,6 +1215,14 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                     found->second.predicted_completion = claim_time +
                         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                             std::chrono::duration<double, std::milli>(duration_ms));
+                if (!selection->plan.streamed && selection->transfer_cost_ms > 0.0
+                    && std::isfinite(selection->transfer_cost_ms)
+                    && selection->transfer_cost_ms < representable_ms) {
+                    found->second.transfer_producers = selection->plan.component_transfers;
+                    found->second.predicted_upload_ready = claim_time +
+                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            std::chrono::duration<double, std::milli>(selection->transfer_cost_ms));
+                }
                 found->second.shared = std::move(shared);
                 found->second.resident_hold = std::move(resident_hold);
                 if (auto reservation = job_reservations_.find(reservation_key);
@@ -1232,7 +1244,9 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                          "workspace_mib={:.1f} operators={} compute_ms={:.3f} "
                          "transfer_ms={:.3f} eviction_ms={:.3f} total_ms={:.3f} "
                          "shared_weight_mib={:.3f} initial_h2d_mib={:.3f} "
-                         "forward_h2d_mib={:.3f} forwards={} compute_reference={}",
+                         "forward_h2d_mib={:.3f} forwards={} compute_reference={} "
+                         "demand_h2d_ms={:.3f} producer_wait_ms={:.3f} demand_consumers={} "
+                         "demand_minimum_forward_bound={}",
                          stage.job_id(), stage.id(), stage.op_tag(), cuda_index_,
                          committed.representation, committed.tile_width,
                          committed.tile_height, committed.tile_frames, committed.tile_batch,
@@ -1244,7 +1258,9 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                          selection->shared_weight_bytes / (1024.0 * 1024.0),
                          committed.initial_h2d_bytes / (1024.0 * 1024.0),
                          committed.h2d_bytes_per_forward / (1024.0 * 1024.0),
-                         committed.forward_count, committed.compute_reference);
+                         committed.forward_count, committed.compute_reference,
+                         selection->demand_h2d_ms, selection->producer_wait_ms,
+                         selection->demand_consumers, selection->demand_minimum_forward_bound);
             return true;
         }
     } catch (...) {
@@ -1314,6 +1330,19 @@ bool Gpu::stage_claimed(const std::string& stage) const {
 std::size_t Gpu::stage_claim_headroom() const {
     return arena() ? arena()->execution_headroom() : 0;
 }
+std::vector<Gpu::ComponentProducerQuote> Gpu::component_producer_quotes() const {
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<ComponentProducerQuote> quotes;
+    std::lock_guard lock(stage_claim_mu_);
+    for (const auto& [id, claim] : stage_claims_) {
+        if (!claim.budget.total() || claim.predicted_upload_ready <= now) continue;
+        const auto remaining = std::chrono::duration<double, std::milli>(claim.predicted_upload_ready - now).count();
+        for (const auto& component : claim.transfer_producers)
+            quotes.push_back({id, component, remaining});
+    }
+    return quotes;
+}
+
 std::vector<Gpu::StageCompletionQuote> Gpu::stage_completion_quotes() const {
     const auto now = std::chrono::steady_clock::now();
     std::vector<StageCompletionQuote> quotes;

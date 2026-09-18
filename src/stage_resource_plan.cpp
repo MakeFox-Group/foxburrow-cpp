@@ -6,6 +6,9 @@
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/pcie_topology.hpp"
 #include "foxburrow/stage.hpp"
+#include "foxburrow/work_queue.hpp"
+#include "foxburrow/scheduler.hpp"
+#include "foxburrow/gpus.hpp"
 #include "foxburrow/size_class.hpp"
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -36,6 +39,37 @@ std::unordered_map<int, double> operator_priors;
 std::string compute_fit_key(int device, const StageResourcePlan& plan) {
     return std::to_string(device) + ":" + plan.representation;
 }
+}
+
+std::vector<ComponentTransferDemand> Stage::cached_component_transfer_demand(
+    const std::string& key,
+    const std::function<std::vector<ComponentTransferDemand>()>& builder) const {
+    std::lock_guard lock(transfer_demand_mu_);
+    if (transfer_demand_key_ != key) {
+        auto built = builder();
+        transfer_demand_cache_ = std::move(built);
+        transfer_demand_key_ = key;
+        known_transfer_demands_.clear();
+    }
+    return transfer_demand_cache_;
+}
+
+std::vector<ComponentTransferDemand> Stage::known_component_transfer_demand(int cuda_index) const {
+    std::lock_guard lock(transfer_demand_mu_);
+    const auto found = known_transfer_demands_.find(cuda_index);
+    return found == known_transfer_demands_.end() ? std::vector<ComponentTransferDemand>{} : found->second;
+}
+
+std::shared_ptr<const ComponentDemandSnapshot> capture_component_demand(const Stage& candidate) {
+    // Families without declarations must not pay for a queue walk merely
+    // because another family opted into demand-aware transfer pricing.
+    if (candidate.component_transfer_demand().empty()) return {};
+    auto snapshot = std::make_shared<ComponentDemandSnapshot>();
+    snapshot->entries = WorkQueue::instance().unfinished_component_consumers();
+    for (auto& entry : snapshot->entries)
+        entry.components = entry.stage->component_transfer_demand();
+    std::erase_if(snapshot->entries, [](const auto& entry) { return entry.components.empty(); });
+    return snapshot;
 }
 
 std::vector<StageResourcePlan> Stage::resource_plans(
@@ -87,9 +121,45 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
             copy_bytes = checked_resource_add(copy_bytes, aligned_device_tensor_bytes(input.nbytes()));
         }
     }
+    const auto demands = component_transfer_demand();
     for (auto& plan : plans) {
+        if (!demands.empty()) {
+            // A complete single-component declaration can turn its minimum
+            // future forward bound into the actual committed branch count.
+            if (demands.size() != 1)
+                throw std::logic_error("multi-component transfer plans require explicit per-component counts");
+            plan.component_transfers = demands;
+            auto& component = plan.component_transfers.front();
+            component.forwards = plan.forward_count;
+            component.minimum_forward_bound = false;
+            if ((!plan.streamed && component.resident_upload_bytes != plan.initial_h2d_bytes)
+                || (plan.streamed && component.streamed_forward_bytes != plan.h2d_bytes_per_forward))
+                throw std::logic_error("component transfer declaration differs from executable representation");
+        }
         plan.retained_input_bytes = checked_resource_add(plan.retained_input_bytes, retained_bytes);
         plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, copy_bytes);
+    }
+    if (!demands.empty() && !plans.empty()) {
+        std::vector<ComponentTransferDemand> known;
+        for (const auto& plan : plans) {
+            if (!plan.complete) continue;
+            for (const auto& component : plan.component_transfers) {
+                const auto found = std::find_if(known.begin(), known.end(), [&](const auto& prior) {
+                    return prior.resident_key == component.resident_key && prior.copy_lane == component.copy_lane;
+                });
+                if (found == known.end()) known.push_back(component);
+                else {
+                    // Alternative tile geometries may execute different
+                    // counts. Until commitment, retain the measured minimum
+                    // across those executable alternatives, explicitly bounded.
+                    found->minimum_forward_bound |= component.minimum_forward_bound
+                        || found->forwards != component.forwards;
+                    found->forwards = std::min(found->forwards, component.forwards);
+                }
+            }
+        }
+        std::lock_guard lock(transfer_demand_mu_);
+        known_transfer_demands_[card.cuda_index()] = std::move(known);
     }
     return plans;
 }
@@ -252,7 +322,8 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     const std::vector<StageResourcePlan>& alternatives,
     int copy_lane,
     const std::unordered_set<std::uint64_t>& protected_tokens,
-    bool consider_peer_completion) {
+    bool consider_peer_completion, const ComponentDemandSnapshot* demand,
+    const std::string& stage_id) {
     auto* arena = fb::FbCudaAllocator::instance().arena(card.cuda_index());
     if (!arena) return std::nullopt;
     StagePlanSelection best;
@@ -264,6 +335,64 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
         priced_operators = operator_priors.count(card.cuda_index()) != 0;
     }
     const auto residency = card.residency_snapshot();
+    struct PendingDemand {
+        std::size_t stream_bytes = 0, consumers = 0;
+        bool minimum_bound = false;
+    };
+    std::unordered_map<ContentKey, PendingDemand, ContentKeyHash> pending;
+    // Queue ownership was captured once before card scoring. Index only this
+    // card's eligible consumers once, not once per tiling/streaming candidate.
+    if (demand) for (const auto& entry : demand->entries) {
+        if (entry.stage->id() == stage_id) continue;
+        const auto state = entry.stage->state();
+        if (state != StageState::Pending && state != StageState::Ready
+            && state != StageState::Assigned) continue;
+        const auto owner_state = entry.owner->state();
+        if (owner_state == JobState::Done || owner_state == JobState::Failed
+            || owner_state == JobState::Cancelled) continue;
+        const auto scheduling = entry.owner->scheduling_snapshot();
+        const auto allowed_lane = [&](int lane) {
+            return (!scheduling.pinned_gpu || *scheduling.pinned_gpu == lane)
+                && (entry.assigned_lane < 0 || entry.assigned_lane == lane)
+                && gpu_stage_allowed(lane, *entry.stage);
+        };
+        if (std::none_of(card.lane_indices().begin(), card.lane_indices().end(), allowed_lane)) continue;
+        if (card.max_output_edge() > 0
+            && entry.stage->footprint_edge() > static_cast<std::size_t>(card.max_output_edge())) continue;
+        // Committed work cannot change representation. Its streaming uploads
+        // are not avoidable by this choice, and resident producers are priced
+        // separately below. Neither belongs in flexible future demand.
+        if (entry.stage->committed_resource_plan(card.cuda_index())) continue;
+        const auto known = entry.stage->known_component_transfer_demand(card.cuda_index());
+        const auto& components = known.empty() ? entry.components : known;
+        for (const auto& component : components) {
+            if (!component.resident_key.valid() || !component.resident_allowed
+                || (component.copy_lane >= 0 && component.copy_lane != copy_lane)) continue;
+            auto& sum = pending[component.resident_key];
+            sum.stream_bytes = checked_resource_add(sum.stream_bytes,
+                checked_resource_mul(component.streamed_forward_bytes, component.forwards));
+            ++sum.consumers;
+            sum.minimum_bound |= component.minimum_forward_bound;
+        }
+    }
+    std::unordered_map<ContentKey, double, ContentKeyHash> producer_waits;
+    for (const auto& producer : card.component_producer_quotes()) {
+        if (producer.stage == stage_id || !producer.component.resident_key.valid()
+            || (producer.component.copy_lane >= 0 && producer.component.copy_lane != copy_lane)) continue;
+        auto [position, inserted] = producer_waits.emplace(producer.component.resident_key,
+                                                          producer.remaining_upload_ms);
+        if (!inserted) position->second = std::min(position->second, producer.remaining_upload_ms);
+    }
+    std::unordered_map<ContentKey, bool, ContentKeyHash> resident_components;
+    for (const auto& alternative : alternatives) for (const auto& component : alternative.component_transfers) {
+        if (resident_components.count(component.resident_key)) continue;
+        const bool present = std::any_of(residency.begin(), residency.end(), [&](const auto& row) {
+            return row.payload == component.resident_key.hash && row.bytes > 0
+                && (row.copy_lane < 0 || row.copy_lane == copy_lane)
+                && !residency_of(card.cuda_index()).allocation_refs(row.token, row.payload).empty();
+        });
+        resident_components.emplace(component.resident_key, present);
+    }
     const auto peers = consider_peer_completion && priced_operators
         ? card.stage_completion_quotes() : std::vector<Gpu::StageCompletionQuote>{};
     for (std::size_t index = 0; index < alternatives.size(); ++index) {
@@ -340,8 +469,33 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
             }
             evict_cost += mandatory_cost;
             const auto warm_credit = std::min(shared, plan.initial_h2d_bytes);
-            const double transfer = stage_transfer_cost_ms(card, transferred - warm_credit);
-            const double cost = wait + compute_cost + transfer + evict_cost;
+            std::size_t transfer_bytes = transferred - warm_credit;
+            double demand_h2d = 0.0, producer_wait = 0.0;
+            std::size_t demand_consumers = 0;
+            bool minimum_bound = false;
+            for (const auto& component : plan.component_transfers) {
+                const bool resident_present = resident_components.at(component.resident_key);
+                const auto producer = producer_waits.find(component.resident_key);
+                if (!plan.streamed && !resident_present && producer != producer_waits.end()) {
+                    // This is only single-flight transfer pricing. The full
+                    // cold execution budget remains charged until publication.
+                    transfer_bytes -= std::min(transfer_bytes, component.resident_upload_bytes);
+                    producer_wait = std::max(producer_wait, producer->second);
+                }
+                const auto found = pending.find(component.resident_key);
+                if (found == pending.end()) continue;
+                demand_consumers += found->second.consumers;
+                minimum_bound |= found->second.minimum_bound;
+                if (plan.streamed && !resident_present && producer == producer_waits.end()) {
+                    // Future consumers may stream independently or upload one
+                    // reusable resident. Price the smaller aggregate movement;
+                    // a resident current candidate already pays that upload.
+                    demand_h2d += stage_transfer_cost_ms(card,
+                        std::min(found->second.stream_bytes, component.resident_upload_bytes));
+                }
+            }
+            const double transfer = stage_transfer_cost_ms(card, transfer_bytes);
+            const double cost = std::max(wait, producer_wait) + compute_cost + transfer + evict_cost + demand_h2d;
             if (!std::isfinite(cost)) continue;
             const bool equal_simpler = cost == best.total_cost_ms &&
                 std::pair{plan.streamed, plan.tiled()} < std::pair{best.plan.streamed, best.plan.tiled()};
@@ -349,15 +503,17 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
             // Compare known movement cost, then the amount of unpriced operator
             // work, then arithmetic. This can choose tiling to avoid reloads, but
             // cannot choose thousands of free launches over a fitting full stage.
-            const auto cold_order = std::tuple{transfer + evict_cost,
+            const auto cold_order = std::tuple{transfer + evict_cost + demand_h2d + std::max(wait, producer_wait),
                 plan.operator_invocations, compute_cost};
-            const auto best_cold_order = std::tuple{best.transfer_cost_ms + best.eviction_cost_ms,
+            const auto best_cold_order = std::tuple{best.transfer_cost_ms + best.eviction_cost_ms
+                    + best.demand_h2d_ms + std::max(best.completion_wait_ms, best.producer_wait_ms),
                 best.plan.operator_invocations, best.plan.compute_ms};
             const bool better = priced_operators ? cost < best.total_cost_ms : cold_order < best_cold_order;
             const bool equal = priced_operators ? cost == best.total_cost_ms : cold_order == best_cold_order;
             if (!found || better || (equal && equal_simpler)) {
                 best = {plan, cost, checked_resource_add(deficit, mandatory_bytes),
-                        index, shared, transfer, evict_cost, wait};
+                        index, shared, transfer, evict_cost, wait, demand_h2d, producer_wait,
+                        demand_consumers, minimum_bound};
                 best.plan.compute_ms = compute_cost;
                 found = true;
             }

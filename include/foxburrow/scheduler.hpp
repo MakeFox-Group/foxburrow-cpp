@@ -47,6 +47,8 @@ struct Schedulable {
     ServiceTier     tier = ServiceTier::Premium;   // §U.7 premium/free → urgency coupled-quad
     std::optional<double> urgency_budget_ms{};   // §U.7 bot-supplied SLA ceiling (nullopt -> INI)
     std::function<std::vector<StageResourcePlan>(const Gpu&)> plans_for{};
+    std::shared_ptr<const ComponentDemandSnapshot> component_demand;
+    std::string stage_id;
     // Component keys for model restrictions and exact resident-content scoring.
     std::function<std::vector<ContentKey>(const Gpu&)> keep_keys_for{};
     // How long this work has waited since submit (ms). Drives two-phase urgency:

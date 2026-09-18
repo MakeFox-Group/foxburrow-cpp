@@ -1778,7 +1778,8 @@ void SDXLPipeline::set_bundle(Bundle bundle) {
             "populate bundle.sdxl_ckpt via sdxl_checkpoint_cache().get_or_load)");
     }
     (*this).set_sdxl_checkpoint(std::move(bundle.sdxl_ckpt));
-    if (!bundle.sdxl_prepared || !bundle.sdxl_prepared->unet_representation)
+    if (!bundle.sdxl_prepared || (!bundle.sdxl_prepared->unet_representation &&
+                                 !bundle.sdxl_prepared->unet_blocks))
         throw std::logic_error("SDXL execution requires prepared UNet representation");
     if (!prepared_unet_ || prepared_unet_->unet_key.hash != bundle.sdxl_prepared->unet_key.hash)
         release_unet_handle();

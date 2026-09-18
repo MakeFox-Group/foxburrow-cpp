@@ -144,10 +144,10 @@ std::size_t HostBlockManifest::funded_bytes(std::size_t slots, std::size_t windo
 }
 
 namespace {
-std::shared_future<HostBlockLease> failed(std::exception_ptr error) {
+std::future<HostBlockLease> failed(std::exception_ptr error) {
     std::promise<HostBlockLease> promise;
     promise.set_exception(std::move(error));
-    return promise.get_future().share();
+    return promise.get_future();
 }
 class ResidentSource final : public HostBlockSource {
 public:
@@ -171,13 +171,13 @@ public:
     std::size_t capacity() const noexcept override { return manifest_->blocks().size(); }
     void cancel() noexcept override { cancelled_.store(true); }
     void retain_after_failed_copy() noexcept override {}
-    std::shared_future<HostBlockLease> request(std::size_t block) override {
+    std::future<HostBlockLease> request(std::size_t block) override {
         try {
             if (cancelled_.load()) throw std::runtime_error("host block source cancelled");
             (void)manifest_->blocks().at(block);
             std::promise<HostBlockLease> promise;
             promise.set_value({block, weights_});
-            return promise.get_future().share();
+            return promise.get_future();
         } catch (...) { return failed(std::current_exception()); }
     }
 private:
@@ -250,7 +250,7 @@ public:
         std::lock_guard lock(state_->mutex);
         state_->cancelled.store(true);
     }
-    std::shared_future<HostBlockLease> request(std::size_t block) override {
+    std::future<HostBlockLease> request(std::size_t block) override {
         try {
             (void)state_->manifest->blocks().at(block);
             auto hold = std::make_shared<SlotHold>();
@@ -268,14 +268,15 @@ public:
                 hold->state = state_; hold->index = index;
             }
             auto promise = std::make_shared<std::promise<HostBlockLease>>();
-            auto future = promise->get_future().share();
+            auto future = promise->get_future();
             const auto requesting_thread = std::this_thread::get_id();
-            submit_([hold, promise, block, requesting_thread] {
+            submit_([hold = std::move(hold), promise, block, requesting_thread]() mutable {
                 try {
                     if (std::this_thread::get_id() == requesting_thread)
                         throw std::logic_error("host block preparation cannot execute inline on the requesting lane");
                     torch::NoGradGuard no_grad;
-                    auto& state = *hold->state;
+                    const auto state_owner = hold->state;
+                    auto& state = *state_owner;
                     if (!state.current()) throw std::runtime_error("host block attempt retired");
                     const auto& descriptor = state.manifest->blocks()[block];
                     const auto& slot = state.slots[hold->index];
@@ -295,6 +296,10 @@ public:
                     }
                     reader.verify_complete();
                     weights->finalize();
+                    // Only result tensor aliases own the slot when readiness
+                    // becomes visible. A fast consumer may recycle it before
+                    // this producer closure has returned.
+                    hold.reset();
                     if (!state.current()) throw std::runtime_error("host block attempt retired before publication");
                     {
                         std::lock_guard lock(state.mutex);

@@ -30,6 +30,8 @@ namespace foxburrow {
 // null/incomplete the loader computes them from the materialised Weights (the
 // caller then persists them). Either way the returned checkpoint's *_payload
 // fields are populated.
+// `include_unet=false` loads only conditioning/VAE masters and returns a null
+// UNet with a distinct verified descriptor commitment, never a partial tensor bag.
 // `source_identity` binds cached payloads and disk bytes to one verified file;
 // when omitted, the loader resolves the full file digest before reading.
 SDXLCheckpoint load_sdxl_checkpoint(
@@ -38,7 +40,8 @@ SDXLCheckpoint load_sdxl_checkpoint(
     bool want_embedded_vae,
     ModelPool::Preparation& preparation,
     const SDXLCheckpointPayloads* cached_payloads = nullptr,
-    std::optional<FileContentIdentity> source_identity = std::nullopt);
+    std::optional<FileContentIdentity> source_identity = std::nullopt,
+    bool include_unet = true);
 
 // Set the worker-thread count load_sdxl_checkpoint's phase-2 fans out
 // to. Read once per load_sdxl_checkpoint call. 0 = auto (min(8,

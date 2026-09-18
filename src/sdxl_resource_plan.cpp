@@ -12,6 +12,7 @@
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/sdxl_components.hpp"
+#include "foxburrow/sdxl_host_blocks.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/fp8_native.hpp"
@@ -485,12 +486,13 @@ static std::vector<StageResourcePlan> build_sdxl_denoise_resource_plans(
     const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,
     const GenerateParams& request, const Gpu& card, bool hires, int width, int height,
     const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer) {
-    if (!prepared.unet_representation || !conditioning.valid()) return {};
+    if ((!prepared.unet_representation && !prepared.unet_blocks) || !conditioning.valid()) return {};
     torch::NoGradGuard no_grad;
     std::vector<StageResourcePlan> alternatives;
     for (const std::int64_t query_tile : {std::int64_t{0}, std::int64_t{128}}) {
-        auto model = make_sdxl_unet_shape(*prepared.unet_representation,
-            prepared.inference_dtype, prepared.unet_tuning);
+        auto model = prepared.unet_blocks ? make_sdxl_unet_shape(*prepared.unet_blocks)
+            : make_sdxl_unet_shape(*prepared.unet_representation,
+                prepared.inference_dtype, prepared.unet_tuning);
         StageResourcePlan plan;
         plan.representation = "sdxl-unet:" + prepared.unet_key.hash.digest.hex()
             + ":attention-tile=" + std::to_string(query_tile);
@@ -516,9 +518,15 @@ static std::vector<StageResourcePlan> build_sdxl_denoise_resource_plans(
             maximum_block = std::max(maximum_block, tensor_layout(descriptors).bytes);
             model->planned_block_uploads.push_back(upload);
         }
-        for (const auto& entry : prepared.unet_representation->keys())
-            plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes,
-                prepared.unet_representation->get(entry)->nbytes());
+        if (prepared.unet_blocks) {
+            for (const auto& block : prepared.unet_blocks->blocks())
+                for (const auto& tensor : block.tensors)
+                    plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, tensor.bytes);
+        } else {
+            for (const auto& entry : prepared.unet_representation->keys())
+                plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes,
+                    prepared.unet_representation->get(entry)->nbytes());
+        }
         if (!fp8::has_fp8_tensorcores(card.device())) {
             for (const auto& entry : model->named_modules()) {
                 auto* linear = dynamic_cast<nn::LinearImpl*>(entry.value().get());
@@ -677,7 +685,7 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,
     const GenerateParams& request, const Gpu& card, bool hires, int width, int height,
     const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer) {
-    if (!prepared.unet_representation || !conditioning.valid()) return {};
+    if ((!prepared.unet_representation && !prepared.unet_blocks) || !conditioning.valid()) return {};
     const auto build = [&] {
         return build_sdxl_denoise_resource_plans(prepared, conditioning, request,
             card, hires, width, height, inputs, tokenizer);

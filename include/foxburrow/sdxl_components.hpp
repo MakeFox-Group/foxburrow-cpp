@@ -254,10 +254,10 @@ using SdxlCheckpointLoader =
 // Exact host representation identity, shared by preparation and the warmer.
 // Component selection and precision are part of the value being cached.
 ContentKey sdxl_checkpoint_pool_key(const FileContentIdentity& source,
-    c10::ScalarType dtype, bool embedded_vae, const std::string& bake_sig);
+    c10::ScalarType dtype, bool embedded_vae, const std::string& bake_sig, bool include_unet = true);
 
 std::shared_ptr<ModelBase> load_sdxl_checkpoint_master(
     const FileContentIdentity& source, c10::ScalarType dtype, bool embedded_vae,
-    const SdxlCheckpointLoader& loader);
+    const SdxlCheckpointLoader& loader, bool include_unet = true);
 
 }  // namespace foxburrow

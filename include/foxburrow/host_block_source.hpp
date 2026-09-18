@@ -90,7 +90,7 @@ public:
     using AttemptAlive = std::function<bool()>;
     virtual ~HostBlockSource() = default;
     virtual const HostBlockManifest& manifest() const noexcept = 0;
-    virtual std::shared_future<HostBlockLease> request(std::size_t block) = 0;
+    virtual std::future<HostBlockLease> request(std::size_t block) = 0;
     virtual void cancel() noexcept = 0;
     virtual void retain_after_failed_copy() noexcept = 0;
     virtual bool paged() const noexcept = 0;

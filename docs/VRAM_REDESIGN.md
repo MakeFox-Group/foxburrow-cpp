@@ -2085,3 +2085,52 @@ funded tokenizer-only preflight, then funds the full source and gathered output
 in one transaction. Gathered output uses a pooled content identity and retains
 its physical lease through result aliases. CPU image/preprocessing and parsed
 tokenizer containers remain separate unfinished accounting work.
+
+Build8 video runb81a89016fe24ed2b8e8b1490dfbab27 finished14/14 valid,
+zero scoped tripwires, FAIL fresh5s35.460/40.214s. Exact request/result
+seconds by index0..13:42.258,28.014,35.460,40.214,61.541,59.517,59.432,
+61.620,64.484,67.847,22.797,7.802,8.956,8.289. Cold warmups0/4/10 are
+retained and identified separately. LTX VAE transfer cost is now327.706ms
+with1384.944MiB initial H2D, not the prior mixed-ABI trillion-ms anomaly.
+Daemon1734310 received SIGTERM only after active_jobs was empty and logged
+shutdown complete at23:25:14.754. No further build8 parity run is needed
+before the established default-resolution correction is built.
+
+### Plain SDXL bounded host source: build9 source checkpoint
+
+The descriptor/resource-plan and preparation paths are now wired for plain
+SDXL with no LoRA and explicitly configured `fp8_enabled=false`. When the
+converted UNet alone exceeds the configured physical host domain, preparation
+loads only CLIP/VAE components under a distinct checkpoint selection key and
+retains an immutable versioned UNet descriptor. It does not publish placeholder
+weights or persist its descriptor commitment as a normal component payload.
+The same block provider feeds resident GPU materialisation and streamed GPU
+execution; disk reads run on the bounded CPU preparation executor.
+
+One derived transaction funds VAE preparation plus the complete block window.
+Admission tries two slots with the configured conversion chunk, then one slot,
+then one slot with the smallest legal conversion window. Tensor aliases retain
+slot ownership through H2D fences. Unique future results and releasing the
+producer's direct slot hold before publication prevent premature readiness from
+leaving a physically completed single-slot request spuriously busy.
+`[host-block-source]` reports attempt, represented bytes, admitted window bytes,
+slot count and physical host limit for real-daemon acceptance.
+
+This source checkpoint is unbuilt and has no oversized-domain execution proof.
+Acceptance must compare deterministic real SDXL outputs in a normal host domain
+and a smaller domain than its UNet, observe the admitted bounded source, verify
+single-slot operation, cancellation/replacement and post-run host-ledger release.
+No CPU/GPU OOM may be used as admission feedback. FP8 and LoRA transformed block
+sources, other families, combined prerequisite-plus-UNet overflow when UNet alone
+fits, and a single block too large for the remaining domain remain incomplete.
+
+Build9 source checkpoint enables the bounded plain SDXL UNet source when
+its represented size exceeds the physical host domain: no LoRA and configured
+FP8 disabled only. Conditioning-only checkpoint identity omits full UNet
+reads/storage. Exact descriptor drives unchanged UNet kernels, resident upload
+and GPU streaming. Admission tries two windows, one window, then the minimum
+conversion window before payload reads. Unique futures move ownership out of
+producer state; the producer releases its direct slot hold before publication
+to avoid a false slot-exhaustion race. Independent source review passed these
+funding/lifetime corrections; build and real bounded-domain proof remain open.
+All C++ writers are frozen for the consolidated build.

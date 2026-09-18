@@ -91,7 +91,8 @@ SDXLCheckpoint load_sdxl_checkpoint(
     bool want_embedded_vae,
     ModelPool::Preparation& preparation,
     const SDXLCheckpointPayloads* cached_payloads,
-    std::optional<FileContentIdentity> source_identity)
+    std::optional<FileContentIdentity> source_identity,
+    bool include_unet)
 {
     using clk = std::chrono::steady_clock;
     auto ms_since = [](clk::time_point a) {
@@ -126,14 +127,15 @@ SDXLCheckpoint load_sdxl_checkpoint(
     std::array<std::optional<WeightPreparation>, 4> preparations;
     std::vector<std::string> selected;
     const std::size_t component_count = want_embedded_vae ? 4 : 3;
-    for (std::size_t i = 0; i < component_count; ++i) {
+    const std::size_t component_begin = include_unet ? 0 : 1;
+    for (std::size_t i = component_begin; i < component_count; ++i) {
         const auto domain = std::string("sdxl/") + prefixes[i] + "/" +
                             std::to_string(static_cast<int>(target_dtype));
         preparations[i].emplace(WeightPreparation::claim(domain, identity.sha256, known[i]));
         if (preparations[i]->producer()) selected.emplace_back(prefixes[i]);
     }
     std::vector<const void*> reused_allocations;
-    for (std::size_t i = 0; i < component_count; ++i) {
+    for (std::size_t i = component_begin; i < component_count; ++i) {
         if (const auto ready = preparations[i]->ready())
             ready->weights->for_each_host_alloc([&](const void* identity, std::size_t, const void*) {
                 reused_allocations.push_back(identity);
@@ -146,7 +148,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
     std::vector<std::pair<std::size_t, std::string>> source_order;
     std::vector<std::string> keys_snapshot;
     for (const auto& key : file->keys()) {
-        for (std::size_t i = 0; i < component_count; ++i) {
+        for (std::size_t i = component_begin; i < component_count; ++i) {
             if (!preparations[i]->producer() || !starts_with(key, prefixes[i])) continue;
             const auto entry = file->get(key);
             source_order.emplace_back(entry->data_offset, key);
@@ -261,7 +263,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
     const std::array<ComponentPayloadHash*, 4> payloads{
         &out.unet_payload, &out.clip_l_payload, &out.clip_g_payload, &out.vae_payload};
     std::unordered_set<Weights*> producing;
-    for (std::size_t i = 0; i < component_count; ++i) {
+    for (std::size_t i = component_begin; i < component_count; ++i) {
         if (!preparations[i]->producer()) continue;
         if (component_storage[i] != 0)
             (*components[i])->retain_preparation(preparation.storage(component_storage[i]));
@@ -340,7 +342,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
 
     // Every worker is joined before publishing or destroying its source window.
     // Use the same component layouts declared before reading the source.
-    for (std::size_t i = 0; i < component_count; ++i) {
+    for (std::size_t i = component_begin; i < component_count; ++i) {
         if (preparations[i]->producer() &&
             !(*components[i])->reserve_storage(component_storage[i]))
             throw std::runtime_error("cannot allocate declared SDXL component storage: " + std::string(prefixes[i]));
@@ -409,7 +411,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
 
     // Publish every component produced here before waiting for any component
     // owned by another loader. Overlapping selections cannot wait in a cycle.
-    for (std::size_t i = 0; i < component_count; ++i) {
+    for (std::size_t i = component_begin; i < component_count; ++i) {
         if (!preparations[i]->producer()) continue;
         auto& weights = *components[i];
         weights->finalize();
@@ -418,7 +420,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
         const auto payload = known[i].valid() ? known[i] : component_payload(*weights);
         preparations[i]->publish(weights, payload);
     }
-    for (std::size_t i = 0; i < component_count; ++i) {
+    for (std::size_t i = component_begin; i < component_count; ++i) {
         auto shared = preparations[i]->get();
         *components[i] = std::move(shared.weights);
         *payloads[i] = shared.payload;
@@ -435,7 +437,14 @@ SDXLCheckpoint load_sdxl_checkpoint(
                 "): no tensors matched the " + name + " prefix — wrong family?");
         }
     };
-    require_nonempty("UNet (model.diffusion_model.*)", *out.unet);
+    if (include_unet) require_nonempty("UNet (model.diffusion_model.*)", *out.unet);
+    else {
+        out.unet.reset();
+        // A verified file commitment is intentionally distinct from a complete
+        // materialised payload hash; no partial master can alias the full one.
+        out.unet_payload = payload_hash_of(identity.sha256 + ":sdxl-unet-descriptor:"
+            + std::to_string(static_cast<int>(target_dtype)));
+    }
     require_nonempty("CLIP-L (conditioner.embedders.0.transformer.text_model.*)", *out.clip_l);
     require_nonempty("CLIP-G (conditioner.embedders.1.model.*)", *out.clip_g);
     if (want_embedded_vae) {

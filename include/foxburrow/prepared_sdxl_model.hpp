@@ -56,6 +56,8 @@ struct PreparedSdxlWeights {
     std::shared_ptr<const Weights> unet_representation;
     std::shared_ptr<const HostBlockManifest> unet_blocks;
     std::shared_ptr<HostBlockSource> unet_source;
+    std::size_t unet_source_slots = 0;
+    std::size_t unet_source_window_bytes = 0;
     ContentKey unet_key;
     SdxlTuning unet_tuning;
 };

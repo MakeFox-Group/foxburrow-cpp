@@ -495,6 +495,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             auto buffers = (*model)->named_buffers(true);
             for (std::size_t index = 0; index < blocks_->blocks().size(); ++index) {
                 const auto lease = source->request(index).get();
+                try {
                 for (const auto& tensor : blocks_->blocks()[index].tensors) {
                     const auto& key = tensor.identity.weight_key;
                     const auto* input = lease.weights->get(key);
@@ -506,7 +507,8 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                     PinnedStagingRing::instance().copy_h2d(output->data_ptr(), input->data_ptr(), input->nbytes(),
                         at::cuda::getCurrentCUDAStream(dev.index()).stream(), dev.index());
                 }
-                try { at::cuda::getCurrentCUDAStream(dev.index()).synchronize(); }
+                at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
+                }
                 catch (...) { source->retain_after_failed_copy(); throw; }
             }
         }
@@ -596,9 +598,9 @@ std::shared_ptr<UnetModel> UnetStore::get_or_produce(
 }
 
 ContentKey sdxl_checkpoint_pool_key(const FileContentIdentity& source,
-    c10::ScalarType dtype, bool embedded_vae, const std::string& bake_sig) {
+    c10::ScalarType dtype, bool embedded_vae, const std::string& bake_sig, bool include_unet) {
     ContentDigest digest;
-    digest.field("sdxl-host-representation-v3");
+    digest.field(include_unet ? "sdxl-host-representation-v3" : "sdxl-host-conditioning-v1");
     digest.field(source.sha256);
     digest.integer(static_cast<std::uint64_t>(dtype));
     digest.integer(embedded_vae ? 1 : 0);
@@ -613,9 +615,9 @@ ContentKey sdxl_checkpoint_pool_key(const FileContentIdentity& source,
 
 std::shared_ptr<ModelBase> load_sdxl_checkpoint_master(
     const FileContentIdentity& identity, c10::ScalarType dtype, bool embedded_vae,
-    const SdxlCheckpointLoader& loader) {
+    const SdxlCheckpointLoader& loader, bool include_unet) {
     const auto& base_path = identity.path;
-    const auto key = sdxl_checkpoint_pool_key(identity, dtype, embedded_vae, {});
+    const auto key = sdxl_checkpoint_pool_key(identity, dtype, embedded_vae, {}, include_unet);
     auto& pool = ModelCache::system().pool_for(key.type());
 
     // MISS PATH → meter it. Both the producer's multi-second disk read/bake AND a peer's
@@ -651,8 +653,8 @@ std::shared_ptr<ModelBase> load_sdxl_checkpoint_master(
             auto ck = loader(preparation);
             const auto sdxl = std::dynamic_pointer_cast<const SDXLCheckpoint>(ck);
             if (!sdxl || sdxl->source_sha256 != identity.sha256 ||
-                !sdxl->unet || !sdxl->clip_l || !sdxl->clip_g ||
-                sdxl->unet->dtype() != dtype || sdxl->clip_l->dtype() != dtype ||
+                static_cast<bool>(sdxl->unet) != include_unet || !sdxl->clip_l || !sdxl->clip_g ||
+                (sdxl->unet && sdxl->unet->dtype() != dtype) || sdxl->clip_l->dtype() != dtype ||
                 sdxl->clip_g->dtype() != dtype ||
                 static_cast<bool>(sdxl->vae) != embedded_vae || !sdxl->resolved_lora_sig.empty())
                 throw std::runtime_error("checkpoint loader returned different source content: " +

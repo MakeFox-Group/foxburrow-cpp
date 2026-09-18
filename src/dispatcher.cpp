@@ -1446,12 +1446,21 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             if (!cached_only && next->stack.empty() && !runtime_tuning().sdxl.fp8_enabled) {
                 // A full UNet that cannot fit the physical host domain is read
                 // through fixed funded block windows. Preserve source precision.
-                const auto manifest = describe_sdxl_unet_host_blocks(next->base, next->inference_dtype);
                 const auto full_key = sdxl_checkpoint_pool_key(next->base, next->inference_dtype,
                     next->embedded_vae, {});
                 const auto limit = ModelCache::system().pool_for(full_key.type()).capacity_snapshot().limit_bytes;
-                if (manifest->represented_bytes() > limit) {
-                    next->unet_blocks = manifest;
+                const auto header = SafetensorsFile::open_header_selected(next->base.path,
+                    {"model.diffusion_model."}, next->base.version);
+                std::size_t unet_bytes = 0;
+                for (const auto& name : header->keys()) {
+                    const auto entry = header->get(name);
+                    const auto stored = safetensors_dtype_to_torch(entry->dtype);
+                    const auto target = c10::isFloatingType(stored) ? next->inference_dtype : stored;
+                    unet_bytes = checked_resource_add(unet_bytes, HostWeightSlab::aligned_bytes(
+                        checked_resource_mul(entry->bytes / c10::elementSize(stored), c10::elementSize(target))));
+                }
+                if (unet_bytes > limit) {
+                    next->unet_blocks = describe_sdxl_unet_host_blocks(next->base, next->inference_dtype);
                     next->unet_source_slots = 2;
                     next->unet_source_window_bytes = static_cast<std::size_t>(std::clamp(
                         runtime_tuning().safetensors_read_chunk_mib, 1, 256)) << 20;
@@ -1511,6 +1520,10 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                     throw std::logic_error("bounded SDXL preparation has no current attempt/executor");
                 const std::weak_ptr<Job> attempt = holder;
                 auto& pool = ModelCache::system().pool_for(next->checkpoint_master->key().type());
+                spdlog::info("[host-block-source] job={} attempt={} family=sdxl represented_bytes={} funded_bytes={} slots={} host_limit_bytes={}",
+                    owner.id(), owner.attempt_id(), next->unet_blocks->represented_bytes(),
+                    next->unet_blocks->funded_bytes(next->unet_source_slots, next->unet_source_window_bytes),
+                    next->unet_source_slots, pool.capacity_snapshot().limit_bytes);
                 next->unet_source = HostBlockSource::bounded(next->unet_blocks,
                     next->unet_source_slots, next->unet_source_window_bytes,
                     pool.storage_allocator(next->checkpoint_master->key()),

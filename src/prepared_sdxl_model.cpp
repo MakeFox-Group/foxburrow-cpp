@@ -1,4 +1,5 @@
 #include "foxburrow/prepared_sdxl_model.hpp"
+#include "foxburrow/host_block_source.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/lora_master.hpp"
@@ -9,6 +10,7 @@
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <stdexcept>
@@ -166,12 +168,12 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
                                                std::size_t bake_peak) {
         if (transaction) throw std::logic_error("SDXL derived preparation reserved twice");
         prepared.unet_tuning = runtime_tuning().sdxl;
-        if (!bake_destination) {
+        if (!bake_destination && !prepared.unet_blocks) {
             const auto base = unet_content_key(prepared.checkpoint->unet_payload, {},
                 prepared.inference_dtype, prepared.label);
             prepared.unet_representation_owner = find_sdxl_fp8_host(base, prepared.unet_tuning);
         }
-        if (!prepared.unet_representation_owner)
+        if (!prepared.unet_representation_owner && !prepared.unet_blocks)
             fp8_plan = plan_sdxl_fp8_host(*prepared.checkpoint->unet, prepared.unet_tuning);
         std::size_t vae_destination = 0;
         if (prepared.embedded_vae && prepared.checkpoint->vae) {
@@ -191,11 +193,35 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
                 if (prepared.vae_representation_owner) vae_destination = 0;
             }
         }
-        const auto peak = std::max(bake_peak, checked_resource_add(bake_destination,
+        const auto derived_peak = std::max(bake_peak, checked_resource_add(bake_destination,
             checked_resource_add(vae_destination,
                 checked_resource_add(fp8_plan.destination_bytes, fp8_plan.scratch_bytes))));
         const auto key = prepared.checkpoint_master->key();
-        transaction.emplace(ModelCache::system().pool_for(key.type()), peak);
+        auto& pool = ModelCache::system().pool_for(key.type());
+        if (!prepared.unet_blocks) transaction.emplace(pool, derived_peak);
+        else {
+            // Prefer overlap and the configured conversion chunk. Admission
+            // may instead select one slot and then the minimum legal chunk;
+            // each quote precedes every block-window allocation and read.
+            const std::array<std::pair<std::size_t, std::size_t>, 3> choices{{
+                {prepared.unet_source_slots, prepared.unet_source_window_bytes},
+                {1, prepared.unet_source_window_bytes},
+                {1, prepared.unet_blocks->minimum_window_bytes()}}};
+            for (std::size_t i = 0; i < choices.size(); ++i) {
+                const auto [slots, window] = choices[i];
+                const auto peak = checked_resource_add(derived_peak,
+                    prepared.unet_blocks->funded_bytes(slots, window));
+                if (peak > pool.capacity_snapshot().limit_bytes && i + 1 < choices.size()) continue;
+                try {
+                    transaction.emplace(pool, peak);
+                    prepared.unet_source_slots = slots;
+                    prepared.unet_source_window_bytes = window;
+                    break;
+                } catch (const HostCapacityUnavailable&) {
+                    if (i + 1 == choices.size()) throw;
+                }
+            }
+        }
     };
     auto next = build(old, reserve_derived);
     if (!next) return old;
@@ -216,12 +242,16 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     if (!cached_only && next->metadata_ready && (next->baked || next->stack.empty())) {
         prepare_sdxl_vae_host(*next);
         const auto base = unet_content_key(next->checkpoint->unet_payload, {}, next->inference_dtype, next->label);
-        next->unet_representation_owner = prepare_sdxl_fp8_host(base, next->label,
-            next->inference_dtype, *next->checkpoint->unet, next->unet_tuning,
-            fp8_plan);
-        if (auto promoted = std::dynamic_pointer_cast<LoraMasterModel>(next->unet_representation_owner))
-            next->unet_representation = promoted->bag();
-        else next->unet_representation = next->checkpoint->unet;
+        if (!next->unet_blocks) {
+            next->unet_representation_owner = prepare_sdxl_fp8_host(base, next->label,
+                next->inference_dtype, *next->checkpoint->unet, next->unet_tuning,
+                fp8_plan);
+            if (auto promoted = std::dynamic_pointer_cast<LoraMasterModel>(next->unet_representation_owner))
+                next->unet_representation = promoted->bag();
+            else next->unet_representation = next->checkpoint->unet;
+        } else if (!next->unet_source || next->unet_tuning.fp8_enabled || !next->stack.empty()) {
+            throw std::logic_error("bounded SDXL source changed its declared representation");
+        }
         next->unet_key = base;
         if (next->unet_representation_owner)
             next->unet_key.hash = payload_hash_of(next->unet_representation_owner->key().hash.digest.hex() + ":device:" + std::to_string(static_cast<int>(next->inference_dtype)));

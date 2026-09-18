@@ -300,6 +300,7 @@ public:
     TenantId token_clip_l() const { return tok_clip_l_; }
     TenantId token_clip_g() const { return tok_clip_g_; }
     TenantId token_unet()   const { return tok_unet_; }
+    std::shared_ptr<HostBlockSource> prepared_unet_source() const;
     TenantId token_vae()    const { return tok_vae_; }
     // The at-output LoRA factor entry. Include this in the `active` set of any
     // with_oom_recovery around a forward that depends on the factors: OOM

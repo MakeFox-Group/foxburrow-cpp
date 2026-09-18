@@ -44,5 +44,112 @@
     "new_run": "ae94700fa5264eb999d1576967513a3c",
     "matching_files": 3,
     "total": 12
+  },
+  "e45e53c179e74798acb55dbeb8885331": {
+    "successful_outputs": 12,
+    "request_result_span_s": 87.520984989,
+    "seconds_per_image": 7.29341541575,
+    "result_latencies_s": [
+      36.854450687,
+      34.599509082,
+      36.763688358,
+      35.484437476,
+      26.178980858,
+      25.75023545,
+      25.135214914,
+      24.57196858,
+      25.450678731,
+      25.014991245,
+      25.711874811,
+      25.159835754
+    ],
+    "acceptance_passed": false,
+    "tripwires": 0,
+    "assertion_failures": [
+      "SDXL aggregate 7.293s/image exceeds 5.0s/image (12 images in 87.521s)"
+    ]
+  },
+  "9d4c6b16bc77457e98747f20066a3c7e": {
+    "successful_outputs": 12,
+    "request_result_span_s": 76.637772237,
+    "seconds_per_image": 6.38648101975,
+    "result_latencies_s": [
+      31.573398023,
+      31.404255132,
+      30.802931563,
+      31.601348922,
+      22.605062784,
+      22.49065646,
+      22.918704253,
+      22.337047138,
+      22.517014847,
+      22.163548077,
+      22.12175423,
+      21.812208712
+    ],
+    "acceptance_passed": false,
+    "tripwires": 0,
+    "assertion_failures": [
+      "SDXL aggregate 6.386s/image exceeds 5.0s/image (12 images in 76.638s)"
+    ]
+  },
+  "8941b56e3ea045caaabc2a69ac98770c": {
+    "successful_outputs": 16,
+    "request_result_span_s": 84.686710309,
+    "seconds_per_image": 5.2929193943125,
+    "result_latencies_s": [
+      21.074362124,
+      21.130419204,
+      21.850625372,
+      21.645623453,
+      20.23552529,
+      20.35187067,
+      20.648610768,
+      20.87106377,
+      20.675818868,
+      20.962035358,
+      20.796873869,
+      21.071664665,
+      20.594984003,
+      20.862218404,
+      20.869999943,
+      20.601229977
+    ],
+    "acceptance_passed": false,
+    "tripwires": 0,
+    "assertion_failures": [
+      "SDXL aggregate 5.293s/image exceeds 5.0s/image (16 images in 84.687s)"
+    ]
+  },
+  "nhwc_first_cohort_pixel_difference": {
+    "before_run": "e45e53c179e74798acb55dbeb8885331",
+    "after_run": "9d4c6b16bc77457e98747f20066a3c7e",
+    "measurements": [
+      {
+        "index": 0,
+        "mae_8bit": 4.040914058685303,
+        "rmse_8bit": 7.875545501708984,
+        "max_difference": 175.0
+      },
+      {
+        "index": 1,
+        "mae_8bit": 4.541306018829346,
+        "rmse_8bit": 9.505688667297363,
+        "max_difference": 197.0
+      },
+      {
+        "index": 2,
+        "mae_8bit": 4.610602378845215,
+        "rmse_8bit": 9.383785247802734,
+        "max_difference": 184.0
+      },
+      {
+        "index": 3,
+        "mae_8bit": 3.3952457904815674,
+        "rmse_8bit": 6.22759485244751,
+        "max_difference": 171.0
+      }
+    ],
+    "note": "Diagnostic only; no pixel-parity or quality threshold asserted."
   }
 }

@@ -7,8 +7,8 @@ repeating failed approaches.
 PERFORMANCE COMPLETION AUDIT — STILL OPEN
 
 [ ] Close the 1024-square to 2048-square 40-step throughput gap (last recorded
-    7.154 seconds/image with profiling). The narrower Nova reference does not
-    close this gate. Cache experiment removed; unprofiled validation running.
+    6.386 seconds/image without profiling). The narrower Nova reference does
+    not close this gate. 20-step 1536x2048 measured 5.293 seconds/image.
 [ ] Compare like-for-like Sucrose latency and throughput. The saved Sucrose TSV
     contains individual stage spans; the local 3.694 figure is aggregate
     throughput and cannot establish equal individual latency. Local measured
@@ -441,3 +441,19 @@ NHWC NORMALIZATION COHERENT BATCH — SOURCE ONLY
     preserve checkpoint module names. Keep spatial-transformer output NHWC.
 [ ] Build and real-daemon validation pending. Numerical stability, output quality,
     exact allocation commitments and throughput are not yet proven.
+
+NHWC REAL WORKLOAD EVIDENCE
+
+[x] Reviewed 346e1446 build passed. 9d4c6b16bc77457e98747f20066a3c7e
+    completed 12/12 40-step 1024->2048 images, zero tripwires, placement/cohort
+    checks passed. Throughput still fails: 6.386s/image (previous 7.293).
+[x] 8941b56e3ea045caaabc2a69ac98770c completed 16/16 lane-pinned 20-step
+    1536x2048 images, zero tripwires, concurrency checks passed. Throughput
+    narrowly fails: 5.293s/image. Do not remove the separate-lane pins merely
+    to make fusion pass; this fixture proves actual independent lane overlap.
+[x] First-cohort image comparison records 3.40-4.61/255 mean pixel difference
+    versus the preceding native-SDPA build. Same recognizable portrait on visual
+    review; not bitwise parity or a comprehensive numerical quality proof.
+[ ] Shared-family regression 29231e187980446886cb49691b69b4e3 is running
+    on the same daemon; three video cases completed so far. Preserve its final
+    result and timings before changing code or beginning another workload.

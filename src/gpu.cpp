@@ -16,6 +16,7 @@
 #include "foxburrow/eviction_market.hpp"
 #include "foxburrow/shared_module_guard.hpp"   // unpoison_device on recovery
 #include "foxburrow/scheduler.hpp"
+#include "foxburrow/work_queue.hpp"
 
 #include <cuda_runtime.h>
 #include <nvml.h>
@@ -1700,9 +1701,15 @@ std::size_t Gpu::resident_model_bytes() const {
 }
 
 void Gpu::go_offline(std::string reason, bool announce) {
-    Power prev = power_.exchange(Power::Offline, std::memory_order_acq_rel);
+    // Quiet exclusions can originate in storage destructors under other
+    // ownership locks. They only remove capacity and must not wait behind an
+    // announced transition which is taking a queue snapshot.
+    std::unique_lock lifecycle(lifecycle_mu_, std::defer_lock);
+    if (announce) lifecycle.lock();
+    Power prev;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
+        prev = power_.exchange(Power::Offline, std::memory_order_acq_rel);
         // First reason wins: only the transition INTO Offline records the root
         // cause. A later/concurrent go_offline (prev already Offline) is a
         // cascade — overwriting offline_reason_ here would lose the meaningful
@@ -1723,7 +1730,12 @@ void Gpu::go_offline(std::string reason, bool announce) {
     // sibling only, leaving the others advertising Online on a dead card.
     if (prev != Power::Offline && bus_ && announce) {
         const std::string why = offline_reason();
-        for (int lane : lane_indices_) bus_->publish(GpuOffline{lane, why});
+        for (int lane : lane_indices_) {
+            GpuOffline event{lane, why, {}};
+            for (const auto& job : WorkQueue::instance().jobs_on_execution_lane(lane))
+                event.affected.emplace_back(job);
+            bus_->publish(event);
+        }
     }
 }
 
@@ -1737,6 +1749,7 @@ void Gpu::mark_runner_unavailable(std::string reason) {
 }
 
 void Gpu::go_online() {
+    std::lock_guard lifecycle(lifecycle_mu_);
     // AN ABANDONED (OR STILL-DYING) ARENA IS STILL CARVED: FbCudaAllocator::
     // arena() returns it and has_residency() answers true, but every allocate
     // on it throws the dead-device text. Online with it is a blackhole — each

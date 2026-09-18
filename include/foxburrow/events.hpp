@@ -20,10 +20,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace foxburrow {
+
+class Job;
 
 // Failure classification for JobFailed / job_event state=failed wire
 // frames. Bot dispatch uses this to decide retry vs fail-fast.
@@ -306,6 +309,9 @@ struct GpuOnline {
 struct GpuOffline {
     int         index;
     std::string reason;
+    // Capture the affected attempts at the transition, never at asynchronous
+    // delivery: recovery may already have admitted different work by then.
+    std::vector<std::weak_ptr<Job>> affected;
 };
 
 struct GpuBusy {

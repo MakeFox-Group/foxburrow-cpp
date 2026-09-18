@@ -122,7 +122,7 @@ bool GpuRunner::try_push(Work w, std::uint64_t claim_epoch) noexcept {
         bool assigned = false;
         try {
             const auto& item = inbox_.back();
-            assigned = item && WorkQueue::instance().assign_stage(*item, lane_.index(), claim_epoch);
+            assigned = item && WorkQueue::instance().assign_stage(*item, lane_, claim_epoch);
         } catch (...) {
             if (inbox_.back()) inbox_.back()->set_state(StageState::Ready);
             inbox_.pop_back();

@@ -22,6 +22,7 @@
 
 namespace foxburrow {
 class StageBus;
+class Lane;
 }
 
 namespace foxburrow {
@@ -125,7 +126,8 @@ public:
     std::vector<std::shared_ptr<Stage>> stages_of(const JobId& job_id) const;
 
     // Called with the runner inbox locked, before work becomes observable.
-    bool assign_stage(const Stage& expected_stage, int lane, std::uint64_t claim_epoch);
+    bool assign_stage(const Stage& expected_stage, const Lane& execution_lane,
+                      std::uint64_t claim_epoch);
 
     // Runner calls this just before invoking Stage::run so the
     // StageStarted catalog event fires with the actual execution GPU.

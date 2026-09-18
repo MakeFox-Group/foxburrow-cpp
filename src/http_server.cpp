@@ -6954,9 +6954,12 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
 
     bus.subscribe<GpuOffline>([](const GpuOffline& ev) {
         auto& queue = foxburrow::WorkQueue::instance();
-        // Include assigned inbox work, not only stages whose Started event
-        // reached this thread. Completed stages on a former card are absent.
-        const auto affected = queue.jobs_on_execution_lane(ev.index);
+        // These are immutable owners captured when the card went offline.
+        // Sampling the queue here would include work admitted after recovery.
+        std::vector<std::shared_ptr<foxburrow::Job>> affected;
+        affected.reserve(ev.affected.size());
+        for (const auto& owner : ev.affected)
+            if (auto job = owner.lock()) affected.push_back(std::move(job));
         nlohmann::json ids = nlohmann::json::array();
         for (const auto& job : affected) ids.push_back(job->id());
         nlohmann::json frame{

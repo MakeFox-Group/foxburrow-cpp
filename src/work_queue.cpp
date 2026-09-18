@@ -3,6 +3,8 @@
 #include "foxburrow/family_traits.hpp"   // defining-stage rule for lane occupancy
 #include "foxburrow/stage.hpp"
 #include "foxburrow/traffic_stats.hpp"
+#include "foxburrow/lane.hpp"
+#include "foxburrow/gpu.hpp"
 
 #include <unordered_set>
 #include <stdexcept>
@@ -390,8 +392,14 @@ bool WorkQueue::inputs_satisfied_locked(const Stage& s) const {
     return true;
 }
 
-bool WorkQueue::assign_stage(const Stage& expected_stage, int lane, std::uint64_t claim_epoch) {
+bool WorkQueue::assign_stage(const Stage& expected_stage, const Lane& execution_lane,
+                             std::uint64_t claim_epoch) {
     std::lock_guard lock(mu_);
+    // Offline snapshots use this same queue lock after excluding the card.
+    // An assignment either precedes that snapshot or observes Offline here;
+    // the earlier runner check alone leaves an admission race.
+    if (execution_lane.card().power_status() != Gpu::Power::Online) return false;
+    const int lane = execution_lane.index();
     auto found = stages_.find(expected_stage.id());
     if (found == stages_.end() || found->second.stage.get() != &expected_stage) return false;
     const auto owner = found->second.owner.lock();

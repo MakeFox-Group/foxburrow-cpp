@@ -693,6 +693,10 @@ private:
     std::atomic<bool>   recovery_probe_stop_{false};
     std::thread         recovery_probe_thread_;
 
+    // Serializes announced offline snapshot/publication with recovery. Quiet
+    // exclusions from storage cleanup never acquire it; state_mu_ is released
+    // before queue snapshots.
+    std::mutex          lifecycle_mu_;
     mutable std::mutex  state_mu_;
     bool               runner_unavailable_ = false;
     std::string         offline_reason_;

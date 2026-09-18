@@ -202,7 +202,13 @@ void HostWeightSlab::stabilize_numa() noexcept {
     // an allocator metadata page that is not owned by this slab.
     constexpr std::size_t threshold = std::size_t{64} << 20;
     if (cap_ < threshold || numa_stabilized_.exchange(true, std::memory_order_acq_rel)) return;
-    if (!numa::stabilize_immutable_pages(p_, cap_)) {
+    if (numa::stabilize_immutable_pages(p_, cap_)) {
+        static std::atomic<std::uint64_t> successes{0};
+        const auto occurrence = successes.fetch_add(1, std::memory_order_relaxed);
+        if (occurrence < 16)
+            spdlog::info("host slab NUMA stabilization applied to {} MiB (occurrence {})",
+                         cap_ >> 20, occurrence + 1);
+    } else {
         static std::atomic<std::uint64_t> failures{0};
         const auto occurrence = failures.fetch_add(1, std::memory_order_relaxed);
         if (occurrence < 8 || (occurrence & 0x3fU) == 0)

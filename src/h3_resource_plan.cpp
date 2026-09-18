@@ -27,6 +27,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
 namespace foxburrow {
@@ -524,6 +525,11 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
 }
 
 void prewarm_h3_dit_resource_plan(const Stage& stage, const Gpu& card) {
+    // Sage's Meta kernels still consult the selected device's capabilities.
+    // The prewarm runs on a plain host worker, so establish the same owning
+    // context that the scheduler runner has before entering the exact trace.
+    const c10::cuda::CUDAGuard device_guard(
+        static_cast<c10::DeviceIndex>(card.cuda_index()));
     const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(
         stage.model_identity());
     const auto prepared = identity ? identity->snapshot() : nullptr;

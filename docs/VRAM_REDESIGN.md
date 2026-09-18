@@ -2454,7 +2454,7 @@ separate numerical validation because different reduction order does not
 promise bitwise identity with fused attention.
 ## September 18 core performance acceptance
 
-Revision `cf5d2a6b` passed the current production-shaped minimum gates through
+Revision `cf5d2a6b` met the current production-shaped timing gates through
 the real WebSocket API. The matched Sucrose Nova SDXL fixture returned 12/12
 valid images with zero tripwires and 3.694 seconds/image aggregate across four
 RTX 5090 lanes (`fd09a94dfa82478984fa4ff5dfc5c6e7`). The production NVFP4 H3
@@ -2469,4 +2469,7 @@ in roughly 55--59 seconds, and measured LTX jobs completed in
 8.797--9.928 seconds. The legacy local INT8 H3 encoder missed the five-second
 limit by about 1.5 seconds; production uses the explicitly tested NVFP4 encoder.
 The remaining first-use DiT metadata delay was removed from the critical path
-by building the exact immutable plan concurrently with text execution.
+by building the exact immutable plan concurrently with text execution. A
+following mixed workload exposed that the background trace lacked a current
+CUDA context for Sage capability queries. The timing result is retained for
+comparison but is not clean release evidence until the guarded rebuild passes.

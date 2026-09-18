@@ -99,7 +99,7 @@ items are implemented and proven through the real protocol:
 [x] Guarantee fully resident, zero-streaming H3 for videos up to five seconds.
 [x] Audit and restore lost dispatcher advertisement, placement bans/preferences,
     card modes, cancellation/retry ownership, and terminal-release semantics.
-[x] Prove 5-second H3 <=30s and 10-second H3 approximately 100s with no worse
+[ ] Prove 5-second H3 <=30s and 10-second H3 approximately 100s with no worse
     result in the acceptance workload.
 [x] Prove LTX on the RTX 5090 approximately 18s.
 [x] Prove 3-4 parallel massive SDXL on the RTX 5090 at approximately 2-5s/image.
@@ -138,11 +138,12 @@ Administrative audit source checkpoint, September 17 (not acceptance proof):
 [x] Retire queued claims and pending counts when a runner dies, prevent a dead
     runner from reopening during recovery and wake scheduling on every terminal,
     offline and configuration-reload capacity change.
-[x] Build and prove this complete restoration checkpoint with real API/WS work.
+[ ] Build and prove this complete restoration checkpoint with real API/WS work.
     Revision cf5d2a6b passes production-shaped SDXL at 3.694 seconds/image,
     production NVFP4 H3 five-second jobs at 26.054/29.496/29.504 seconds,
     ten-second H3 at roughly 55--59 seconds, and measured LTX at
-    8.797--9.928 seconds. All were real WebSocket jobs with zero tripwires.
+    8.797--9.928 seconds. A later mixed workload exposed missing CUDA context
+    ownership in the asynchronous H3 plan prewarm; rebuild and rerun required.
 
 SDXL comparison follow-up, September 17:
 [x] Verify cited IMG2IMG rows request 20 steps; distinguish strength-truncated sampling.

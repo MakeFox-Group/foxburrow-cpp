@@ -1,0 +1,230 @@
+#include "foxburrow/host_block_source.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/dtype.hpp"
+#include "foxburrow/model_loader_gate.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <thread>
+
+namespace foxburrow {
+
+HostBlockManifest::HostBlockManifest(std::string identity, std::filesystem::path source,
+    std::shared_ptr<const SafetensorsFile> header,
+    const std::vector<HostBlockDescriptor>& blocks)
+    : identity_(std::move(identity)), source_(std::move(source)), header_(std::move(header)) {
+    if (identity_.empty() || !header_ || blocks.empty())
+        throw std::invalid_argument("host block manifest requires immutable source metadata");
+    if (header_->host_bytes())
+        throw std::invalid_argument("host block manifest must not retain source payload storage");
+    std::map<std::string, std::pair<std::string, c10::ScalarType>> representation;
+    for (const auto& descriptor : blocks) {
+        Block block;
+        block.name = descriptor.name;
+        std::set<std::string> names;
+        if (block.name.empty()) throw std::invalid_argument("unnamed host block");
+        for (const auto& tensor : descriptor.tensors) {
+            if (tensor.weight_key.empty() || !names.insert(tensor.weight_key).second)
+                throw std::invalid_argument("host block has duplicate or empty weight key");
+            const auto entry = header_->get(tensor.source_key);
+            if (!entry) throw std::invalid_argument("host block source tensor missing: " + tensor.source_key);
+            const auto stored = safetensors_dtype_to_torch(entry->dtype);
+            const auto source_element = static_cast<std::size_t>(c10::elementSize(stored));
+            if (!source_element || entry->bytes % source_element)
+                throw std::invalid_argument("invalid host block source tensor extent");
+            const auto bytes = checked_resource_mul(entry->bytes / source_element,
+                static_cast<std::size_t>(c10::elementSize(tensor.dtype)));
+            const auto [found, inserted] = representation.emplace(tensor.weight_key,
+                std::pair{tensor.source_key, tensor.dtype});
+            if (!inserted && found->second != std::pair{tensor.source_key, tensor.dtype})
+                throw std::invalid_argument("host block weight identity changes between blocks");
+            if (inserted) represented_bytes_ = checked_resource_add(represented_bytes_,
+                HostWeightSlab::aligned_bytes(bytes));
+            const auto offset = HostWeightSlab::aligned_bytes(block.bytes);
+            block.tensors.push_back({tensor, entry->shape, offset, bytes});
+            block.bytes = checked_resource_add(offset, bytes);
+            if (tensor.dtype != stored) {
+                needs_conversion_ = true;
+                minimum_window_bytes_ = std::max(minimum_window_bytes_, source_element);
+            }
+        }
+        block.bytes = HostWeightSlab::aligned_bytes(block.bytes);
+        slot_bytes_ = std::max(slot_bytes_, block.bytes);
+        blocks_.push_back(std::move(block));
+    }
+    if (!slot_bytes_) throw std::invalid_argument("host block manifest has no weight storage");
+}
+
+std::size_t HostBlockManifest::funded_bytes(std::size_t slots, std::size_t window_bytes) const {
+    if (!slots || (needs_conversion_ && window_bytes < minimum_window_bytes_))
+        throw std::invalid_argument("host block window cannot execute its declared conversion");
+    return checked_resource_mul(slots, checked_resource_add(slot_bytes_,
+        needs_conversion_ ? HostWeightSlab::aligned_bytes(window_bytes) : 0));
+}
+
+namespace {
+std::shared_future<HostBlockLease> failed(std::exception_ptr error) {
+    std::promise<HostBlockLease> promise;
+    promise.set_exception(std::move(error));
+    return promise.get_future().share();
+}
+class ResidentSource final : public HostBlockSource {
+public:
+    ResidentSource(std::shared_ptr<const HostBlockManifest> manifest,
+                   std::shared_ptr<const Weights> weights)
+        : manifest_(std::move(manifest)), weights_(std::move(weights)) {
+        if (!manifest_ || !weights_) throw std::invalid_argument("resident host blocks require owned weights");
+        for (const auto& block : manifest_->blocks()) for (const auto& tensor : block.tensors) {
+            const auto* value = weights_->get(tensor.identity.weight_key);
+            if (!value || value->sizes().vec() != tensor.shape ||
+                value->scalar_type() != tensor.identity.dtype || !value->device().is_cpu())
+                throw std::logic_error("resident host block differs from immutable manifest");
+        }
+    }
+    const HostBlockManifest& manifest() const noexcept override { return *manifest_; }
+    bool paged() const noexcept override { return false; }
+    std::size_t capacity() const noexcept override { return manifest_->blocks().size(); }
+    void cancel() noexcept override { cancelled_.store(true); }
+    std::shared_future<HostBlockLease> request(std::size_t block) override {
+        try {
+            if (cancelled_.load()) throw std::runtime_error("host block source cancelled");
+            (void)manifest_->blocks().at(block);
+            std::promise<HostBlockLease> promise;
+            promise.set_value({block, weights_});
+            return promise.get_future().share();
+        } catch (...) { return failed(std::current_exception()); }
+    }
+private:
+    std::shared_ptr<const HostBlockManifest> manifest_;
+    std::shared_ptr<const Weights> weights_;
+    std::atomic<bool> cancelled_{false};
+};
+
+struct PagedState {
+    struct Slot { std::shared_ptr<HostWeightSlab> weights, window; bool busy = false; };
+    std::shared_ptr<const HostBlockManifest> manifest;
+    std::vector<Slot> slots;
+    HostBlockSource::AttemptAlive alive;
+    std::mutex mutex;
+    std::atomic<bool> cancelled{false};
+    bool current() const { return !cancelled.load() && alive(); }
+};
+struct SlotHold {
+    std::shared_ptr<PagedState> state;
+    std::size_t index;
+    ~SlotHold() {
+        if (!state) return;
+        std::lock_guard lock(state->mutex);
+        state->slots[index].busy = false;
+    }
+};
+class PagedSource final : public HostBlockSource {
+public:
+    PagedSource(std::shared_ptr<const HostBlockManifest> manifest, std::size_t slots,
+        std::size_t window_bytes, const Allocate& allocate, Submit submit, AttemptAlive alive)
+        : state_(std::make_shared<PagedState>()), submit_(std::move(submit)) {
+        if (!manifest || !allocate || !submit_ || !alive)
+            throw std::invalid_argument("bounded host source requires funding and CPU executor");
+        (void)manifest->funded_bytes(slots, window_bytes);
+        state_->manifest = std::move(manifest);
+        state_->alive = std::move(alive);
+        state_->slots.reserve(slots);
+        const auto storage = [&](std::size_t bytes) {
+            auto claim = allocate(HostWeightSlab::aligned_bytes(bytes));
+            if (!claim) throw std::logic_error("host block allocation has no funding claim");
+            auto slab = HostWeightSlab::make(bytes, std::move(claim));
+            if (!slab) throw std::bad_alloc();
+            return slab;
+        };
+        for (std::size_t i = 0; i < slots; ++i) {
+            auto weights = storage(state_->manifest->slot_bytes());
+            auto window = state_->manifest->needs_conversion() ? storage(window_bytes) : nullptr;
+            state_->slots.push_back({std::move(weights), std::move(window), false});
+        }
+    }
+    ~PagedSource() override { cancel(); }
+    const HostBlockManifest& manifest() const noexcept override { return *state_->manifest; }
+    bool paged() const noexcept override { return true; }
+    std::size_t capacity() const noexcept override { return state_->slots.size(); }
+    void cancel() noexcept override {
+        std::lock_guard lock(state_->mutex);
+        state_->cancelled.store(true);
+    }
+    std::shared_future<HostBlockLease> request(std::size_t block) override {
+        try {
+            (void)state_->manifest->blocks().at(block);
+            auto hold = std::make_shared<SlotHold>();
+            // Do not arm the return token until a slot has actually been taken.
+            std::size_t index = state_->slots.size();
+            if (!state_->current()) throw std::runtime_error("host block attempt retired");
+            {
+                std::lock_guard lock(state_->mutex);
+                if (state_->cancelled.load()) throw std::runtime_error("host block source cancelled");
+                for (std::size_t i = 0; i < state_->slots.size(); ++i)
+                    if (!state_->slots[i].busy) { index = i; break; }
+                if (index == state_->slots.size())
+                    throw std::runtime_error("host block lookahead exceeded its funded slots");
+                state_->slots[index].busy = true;
+                hold->state = state_; hold->index = index;
+            }
+            auto promise = std::make_shared<std::promise<HostBlockLease>>();
+            auto future = promise->get_future().share();
+            const auto requesting_thread = std::this_thread::get_id();
+            submit_([hold, promise, block, requesting_thread] {
+                try {
+                    if (std::this_thread::get_id() == requesting_thread)
+                        throw std::logic_error("host block preparation cannot execute inline on the requesting lane");
+                    torch::NoGradGuard no_grad;
+                    auto& state = *hold->state;
+                    if (!state.current()) throw std::runtime_error("host block attempt retired");
+                    const auto& descriptor = state.manifest->blocks()[block];
+                    const auto& slot = state.slots[hold->index];
+                    const auto disk_permit = model_loader_gate().acquire();
+                    if (!state.current()) throw std::runtime_error("host block attempt retired while waiting for source admission");
+                    SafetensorsReadSession reader(state.manifest->source(), state.manifest->header());
+                    auto weights = std::make_shared<Weights>(state.manifest->identity(), "",
+                        descriptor.tensors.empty() ? c10::kHalf : descriptor.tensors.front().identity.dtype,
+                        state.manifest->header()->home_node());
+                    weights->retain_storage(slot.weights);
+                    for (const auto& tensor : descriptor.tensors) {
+                        if (!state.current()) throw std::runtime_error("host block attempt retired");
+                        auto value = torch::from_blob(slot.weights->data() + tensor.offset, tensor.shape,
+                            [hold](void*) {}, torch::TensorOptions().device(torch::kCPU).dtype(tensor.identity.dtype));
+                        reader.read_into(tensor.identity.source_key, value, slot.window);
+                        weights->insert(tensor.identity.weight_key, std::move(value));
+                    }
+                    reader.verify_complete();
+                    weights->finalize();
+                    if (!state.current()) throw std::runtime_error("host block attempt retired before publication");
+                    {
+                        std::lock_guard lock(state.mutex);
+                        if (state.cancelled.load())
+                            throw std::runtime_error("host block source cancelled before publication");
+                        promise->set_value({block, std::move(weights)});
+                    }
+                } catch (...) { promise->set_exception(std::current_exception()); }
+            });
+            return future;
+        } catch (...) { return failed(std::current_exception()); }
+    }
+private:
+    std::shared_ptr<PagedState> state_;
+    Submit submit_;
+};
+} // namespace
+
+std::shared_ptr<HostBlockSource> HostBlockSource::resident(
+    std::shared_ptr<const HostBlockManifest> manifest, std::shared_ptr<const Weights> weights) {
+    return std::make_shared<ResidentSource>(std::move(manifest), std::move(weights));
+}
+std::shared_ptr<HostBlockSource> HostBlockSource::bounded(
+    std::shared_ptr<const HostBlockManifest> manifest, std::size_t slots,
+    std::size_t window_bytes, const Allocate& allocate, Submit submit, AttemptAlive alive) {
+    return std::make_shared<PagedSource>(std::move(manifest), slots, window_bytes,
+        allocate, std::move(submit), std::move(alive));
+}
+} // namespace foxburrow

@@ -2009,3 +2009,11 @@ explicit version failure or continued use of the captured immutable version.
 No operating-system OOM is needed to demonstrate this requirement. No such
 workload has passed yet; the provider is initially being implemented in separate
 files while the preceding performance batch is built and measured.
+
+Build6 video run46efc8f06c414e4c972027dbcb41315d completed14/14 valid
+outputs, zero scoped tripwires. Fresh5s request-to-result38.089/37.446s FAIL.
+Packed VAE loads are smaller, but stale same-layout vacancies bypassed generic
+recarving; the reviewed next batch fixes that fallback. Actual timing table
+is in docs/performance/H3_20260917.md. Daemon drained and SIGTERM requested
+before consolidated build7. LTX VAE transfer cost telemetry exposed a separate
+~1e12ms anomaly under investigation before that build.

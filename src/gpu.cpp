@@ -1947,29 +1947,25 @@ void Gpu::start_recovery_probe(int probe_interval_s) {
                               idx, a->abandoned() ? "abandoned" : "poisoned");
                 return;
             }
-            // Small allocation test on the device. Drain PyTorch's
-            // caching allocator FIRST — the OOM cascade exhausted
-            // recovery, but PyTorch may still be holding allocator
-            // pool memory it hasn't returned to the driver. emptyCache
-            // hands those blocks back. If the driver can then satisfy
-            // 16 MiB the card has effectively recovered.
+            // Probe only the offline card. A process-wide cache flush would
+            // synchronize and evict allocator caches serving healthy siblings.
+            // Both allocation and release must succeed before declaring recovery.
             void* p = nullptr;
             cudaError_t err = cudaSuccess;
             {
                 c10::cuda::CUDAGuard g(static_cast<int8_t>(idx));
-                c10::cuda::CUDACachingAllocator::emptyCache();
                 err = cudaMalloc(&p, 16ULL * 1024 * 1024);
-                if (err == cudaSuccess && p) cudaFree(p);
+                if (err == cudaSuccess && p) err = cudaFree(p);
             }
             if (err == cudaSuccess) {
-                spdlog::warn("[cuda:{}] recovery probe: 16 MiB alloc passed — "
+                spdlog::warn("[cuda:{}] recovery probe: 16 MiB alloc/free passed — "
                              "bringing GPU back ONLINE",
                              idx);
                 go_online();
                 recovery_probe_running_.store(false, std::memory_order_release);
                 return;
             }
-            spdlog::info("[cuda:{}] recovery probe: 16 MiB alloc failed ({}); "
+            spdlog::info("[cuda:{}] recovery probe: 16 MiB alloc/free failed ({}); "
                          "retrying in {}s",
                          idx, cudaGetErrorString(err), interval);
         }

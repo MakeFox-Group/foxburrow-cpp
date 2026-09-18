@@ -610,6 +610,13 @@ std::map<std::string, int> parse_max_parallel(const Section& s,
 }
 
 void validate_numeric_ranges(const Config& c) {
+    if (c.defaults.test_fault_inject < 0 || c.defaults.test_fault_inject > 4)
+        invalid_scalar("[defaults] test_fault_inject", std::to_string(c.defaults.test_fault_inject),
+                       "0 (off), 1 (sticky), 2 (hardware), 3 (stage failure), or 4 (OOM)");
+#ifndef FOX_DEBUG
+    if (c.defaults.test_fault_inject != 0)
+        throw std::invalid_argument("config: [defaults] test_fault_inject requires a FOX_DEBUG build");
+#endif
     auto nonnegative = [](const std::string& key, double value) {
         if (value < 0.0) invalid_scalar(key, std::to_string(value), "a value >= 0");
     };

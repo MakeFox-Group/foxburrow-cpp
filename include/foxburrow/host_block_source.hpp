@@ -1,0 +1,94 @@
+#pragma once
+
+#include "foxburrow/safetensors.hpp"
+#include "foxburrow/weights.hpp"
+
+#include <functional>
+#include <future>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace foxburrow {
+
+struct HostBlockTensor {
+    std::string source_key;
+    std::string weight_key;
+    c10::ScalarType dtype = c10::kHalf;
+};
+struct HostBlockDescriptor {
+    std::string name;
+    std::vector<HostBlockTensor> tensors;
+};
+
+// Immutable source/version and exact converted block layouts. Construction is
+// CPU preparation; consumers do not inspect files to acquire a block.
+class HostBlockManifest {
+public:
+    struct Tensor {
+        HostBlockTensor identity;
+        std::vector<std::int64_t> shape;
+        std::size_t offset = 0, bytes = 0;
+    };
+    struct Block {
+        std::string name;
+        std::vector<Tensor> tensors;
+        std::size_t bytes = 0;
+    };
+    HostBlockManifest(std::string identity, std::filesystem::path source,
+        std::shared_ptr<const SafetensorsFile> header,
+        const std::vector<HostBlockDescriptor>& blocks);
+    const std::string& identity() const noexcept { return identity_; }
+    const std::filesystem::path& source() const noexcept { return source_; }
+    const std::shared_ptr<const SafetensorsFile>& header() const noexcept { return header_; }
+    const std::vector<Block>& blocks() const noexcept { return blocks_; }
+    std::size_t slot_bytes() const noexcept { return slot_bytes_; }
+    std::size_t represented_bytes() const noexcept { return represented_bytes_; }
+    bool needs_conversion() const noexcept { return needs_conversion_; }
+    std::size_t minimum_window_bytes() const noexcept { return minimum_window_bytes_; }
+    std::size_t funded_bytes(std::size_t slots, std::size_t window_bytes) const;
+private:
+    std::string identity_;
+    std::filesystem::path source_;
+    std::shared_ptr<const SafetensorsFile> header_;
+    std::vector<Block> blocks_;
+    std::size_t slot_bytes_ = 0, minimum_window_bytes_ = 0, represented_bytes_ = 0;
+    bool needs_conversion_ = false;
+};
+
+struct HostBlockLease {
+    std::size_t block = 0;
+    std::shared_ptr<const Weights> weights;
+};
+
+// One API for funded full residency and bounded CPU-prepared blocks. A copied
+// tensor retains its rolling slot, even if its surrounding lease is destroyed.
+// GPU consumers retain leases through their H2D completion fence.
+class HostBlockSource {
+public:
+    using Allocate = std::function<std::shared_ptr<HostStorageClaim>(std::size_t)>;
+    // Must enqueue onto a bounded CPU preparation executor, never inline on a
+    // GPU lane. Source construction/admission happens before stage dispatch.
+    using Submit = std::function<void(std::function<void()>)>;
+    using AttemptAlive = std::function<bool()>;
+    virtual ~HostBlockSource() = default;
+    virtual const HostBlockManifest& manifest() const noexcept = 0;
+    virtual std::shared_future<HostBlockLease> request(std::size_t block) = 0;
+    virtual void cancel() noexcept = 0;
+    virtual bool paged() const noexcept = 0;
+    virtual std::size_t capacity() const noexcept = 0;
+
+    static std::shared_ptr<HostBlockSource> resident(
+        std::shared_ptr<const HostBlockManifest> manifest,
+        std::shared_ptr<const Weights> weights);
+    // Caller admits manifest.funded_bytes() atomically before invoking this
+    // factory. Allocate splits that promise into physical storage claims.
+    // Slots/window allocations all precede the first source read. No dynamic
+    // expansion or per-block host admission occurs during GPU execution.
+    static std::shared_ptr<HostBlockSource> bounded(
+        std::shared_ptr<const HostBlockManifest> manifest, std::size_t slots,
+        std::size_t conversion_window_bytes, const Allocate& allocate,
+        Submit submit, AttemptAlive alive);
+};
+
+} // namespace foxburrow

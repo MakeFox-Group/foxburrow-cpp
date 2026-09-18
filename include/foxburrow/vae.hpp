@@ -139,7 +139,6 @@ struct AutoencoderKLImpl : torch::nn::Module {
     std::string stream_tenant;
     torch::Device execution_device{torch::kCPU};
     std::shared_ptr<std::shared_mutex> mutation_mu;
-    std::size_t planned_forwards = 0;
 
     VAEDecoder decoder{nullptr};
     foxburrow::nn::Conv2d post_quant_conv{nullptr};

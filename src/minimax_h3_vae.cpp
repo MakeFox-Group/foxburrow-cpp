@@ -3,6 +3,7 @@
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_vae.hpp"
+#include "foxburrow/h3_vae_load.hpp"
 #include "foxburrow/int8_convrot.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
@@ -388,11 +389,12 @@ void MinimaxH3VideoVAEImpl::load(const WeightSource& f, torch::Device device,
     // declared lifetime inherits the stage's Transient bracket and is served
     // from a lane band sized in hundreds of MiB.
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
+    H3VaeLoadScope load_scope(device, "h3-video-vae");
     int loaded = 0, missing = 0;
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; return; }
-        bind_inference_tensor(dst, transfer_prepared_tensor(f.materialize_ready(key, dt), device));
+        bind_inference_tensor(dst, upload_h3_vae_weight(f.materialize_ready(key, dt), device));
         ++loaded;
     };
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
@@ -412,8 +414,8 @@ void MinimaxH3VideoVAEImpl::load(const WeightSource& f, torch::Device device,
                     reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()),
                     static_cast<std::size_t>(blob.numel()), base);
             }
-            l->use_int8_convrot(transfer_prepared_tensor(f.materialize(base + ".weight"), device),
-                                transfer_prepared_tensor(f.materialize(base + ".weight_scale").to(torch::kFloat32), device), gs);
+            l->use_int8_convrot(upload_h3_vae_weight(f.materialize(base + ".weight"), device),
+                                upload_h3_vae_weight(f.materialize(base + ".weight_scale").to(torch::kFloat32), device), gs);
             bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             if (l->bias.defined()) put(l->bias, base + ".bias", dtype);
@@ -482,6 +484,7 @@ void MinimaxH3VideoVAEImpl::load(const WeightSource& f, torch::Device device,
     if (missing > 0)
         throw std::runtime_error("minimax-h3 vae: " + std::to_string(missing) +
                                  " tensors missing from the checkpoint");
+    load_scope.validate(*this);
 }
 
 torch::Tensor MinimaxH3VideoVAEImpl::decode_chunk(const torch::Tensor& z_raw) {

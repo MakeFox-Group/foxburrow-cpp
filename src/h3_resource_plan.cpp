@@ -1,6 +1,7 @@
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/h3_resource_plan.hpp"
+#include "foxburrow/h3_vae_load.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
@@ -17,11 +18,15 @@
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/work_queue.hpp"
 #include <algorithm>
-#include <deque>
+#include <chrono>
+#include <future>
+#include <iomanip>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <spdlog/spdlog.h>
 
 namespace foxburrow {
 namespace {
@@ -139,22 +144,48 @@ std::vector<StageResourcePlan> cached_h3_metadata(
     const std::string& key,
     const std::function<std::vector<StageResourcePlan>()>& builder) {
     static std::mutex mutex;
-    static std::unordered_map<std::string, std::vector<StageResourcePlan>> cache;
-    static std::deque<std::string> order;
+    using Plans = std::vector<StageResourcePlan>;
+    struct Entry { std::shared_future<std::shared_ptr<const Plans>> ready; };
+    static std::unordered_map<std::string, std::shared_ptr<Entry>> cache;
     constexpr std::size_t kMaximumEntries = 64;
-    std::lock_guard lock(mutex);
-    if (const auto found = cache.find(key); found != cache.end())
-        return found->second;
-    auto plans = builder();
-    for (const auto& plan : plans)
-        if (!plan.prepared_models.empty())
-            throw std::logic_error("H3 resource metadata cache cannot retain prepared host weights");
-    if (cache.size() >= kMaximumEntries) {
-        cache.erase(order.front());
-        order.pop_front();
+    std::shared_ptr<Entry> entry;
+    std::shared_ptr<std::promise<std::shared_ptr<const Plans>>> producer;
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = cache.find(key); found != cache.end()) entry = found->second;
+        else {
+            producer = std::make_shared<std::promise<std::shared_ptr<const Plans>>>();
+            entry = std::make_shared<Entry>();
+            entry->ready = producer->get_future().share();
+            if (cache.size() >= kMaximumEntries) {
+                const auto victim = std::find_if(cache.begin(), cache.end(), [](const auto& candidate) {
+                    return candidate.second->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                });
+                if (victim != cache.end()) cache.erase(victim);
+            }
+            if (cache.size() < kMaximumEntries) cache.emplace(key, entry);
+        }
     }
-    order.push_back(key);
-    cache.emplace(key, plans);
+    const auto begin = std::chrono::steady_clock::now();
+    if (producer) {
+        try {
+            auto plans = builder();
+            for (const auto& plan : plans)
+                if (!plan.prepared_models.empty())
+                    throw std::logic_error("H3 resource metadata cache cannot retain prepared host weights");
+            producer->set_value(std::make_shared<const Plans>(std::move(plans)));
+        } catch (...) {
+            producer->set_exception(std::current_exception());
+            std::lock_guard lock(mutex);
+            const auto found = cache.find(key);
+            if (found != cache.end() && found->second == entry) cache.erase(found);
+            throw;
+        }
+    }
+    auto plans = *entry->ready.get();
+    spdlog::info("[resource-template] family=h3 action={} elapsed_ms={:.3f} plans={}",
+        producer ? "build" : "reuse", std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - begin).count(), plans.size());
     return plans;
 }
 }
@@ -173,13 +204,31 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     const auto dtype = torch::kBFloat16;
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     std::ostringstream key;
+    key << std::setprecision(std::numeric_limits<double>::max_digits10);
     key << stage.op_tag() << ':' << card.cuda_index() << ':' << static_cast<int>(dtype) << ':' << workspace;
+    key << ':' << std::quoted(stage.model_ref().label);
     key << ':' << prepared->request_signature << ':' << geometry.width << ':' << geometry.height
-        << ':' << geometry.frames << ':' << geometry.output_frames
+        << ':' << geometry.frames << ':' << geometry.output_frames << ':' << geometry.fps
         << ':' << cpu.text->tokens << ':' << req.steps << ':' << req.sampler;
     key << ':' << req.scheduler << ':' << req.fbcache_override
         << ':' << !req.init_image.empty() << ':' << !req.end_image.empty()
         << ':' << prepared->bundle.h3_auxiliary_identity;
+    // FPS controls the mandatory resident-only <=5s alternatives. Runtime
+    // settings change operators, cache storage and streaming representations;
+    // a template from the previous policy must never survive those changes.
+    const auto& tuning = runtime_tuning();
+    key << ":runtime:" << tuning.h3_sage << ':' << tuning.h3_sage3
+        << ':' << tuning.h3_attn_window << ':' << tuning.h3_vdn
+        << ':' << tuning.h3_vdn_fp8_out << ':' << tuning.h3_vdn_split_window
+        << ':' << tuning.h3_vdn_fused_window << ':' << tuning.h3_vdn_min_frames
+        << ':' << tuning.h3_fbcache << ':' << tuning.h3_fbcache_threshold
+        << ':' << tuning.h3_fbcache_warmup << ':' << tuning.h3_fbcache_max_consec_skips
+        << ':' << tuning.h3_fbcache_taylor_order << ':' << tuning.h3_stream_text_encoder
+        << ':' << tuning.h3_text_prefetch_depth << ':' << tuning.prefetch_depth_override
+        << ':' << tuning.stream_always("h3_dit") << ':' << req.flow_shift
+        << ':' << at::globalContext().deterministicCuDNN()
+        << ':' << at::globalContext().allowTF32CuDNN()
+        << ':' << at::globalContext().allowTF32CuBLAS();
     for (const auto& source : {prepared->bundle.primary, prepared->bundle.text_encoder,
                               prepared->bundle.vae, prepared->bundle.audio_vae})
         if (source) key << ':' << source.content_tag();
@@ -248,10 +297,12 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             const WeightSource weights(host);
             MinimaxH3VideoVAE model{nullptr};
             { ShapeModuleConstructionScope shape; model = MinimaxH3VideoVAE(MinimaxH3VideoVAEImpl::config_from_file(weights)); }
-            model->load(weights, meta, torch::kFloat16);
-            Storage resident; resident.module(*model); plan.resident_weights_bytes = resident.bytes();
             auto latent = stage.op_tag() == "h3_vae_decode" && inputs.size() == 1 ? inputs.front().to(meta) : torch::Tensor{};
             MetaAllocationTraceScope trace(512, true);
+            model->load(weights, meta, torch::kFloat16);
+            const auto layout = h3_vae_resident_layout(*model);
+            plan.resident_weights_bytes = layout.bytes;
+            plan.resident_load_layouts.push_back({"h3-video-vae", layout.hash, layout.bytes});
             torch::Tensor output;
             if (stage.op_tag() == "h3_image_encode") {
                 std::vector<torch::Tensor> rows;
@@ -282,11 +333,13 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             const WeightSource weights(host);
             MinimaxH3AudioVAE model{nullptr};
             { ShapeModuleConstructionScope shape; model = MinimaxH3AudioVAE(MinimaxH3AudioVAEImpl::config_from_file(weights)); }
-            model->load(weights, meta, torch::kFloat32);
-            Storage resident; resident.module(*model); plan.resident_weights_bytes = resident.bytes();
             if (inputs.size() != 1) throw std::logic_error("H3 audio decode input geometry missing");
             auto latent = inputs.front().to(meta);
             MetaAllocationTraceScope trace(512, true);
+            model->load(weights, meta, torch::kFloat32);
+            const auto layout = h3_vae_resident_layout(*model);
+            plan.resident_weights_bytes = layout.bytes;
+            plan.resident_load_layouts.push_back({"h3-audio-vae", layout.hash, layout.bytes});
             auto output = model->decode(latent).squeeze(0);
             finish_trace(plan, trace, {output});
             plan.initial_h2d_bytes = plan.resident_weights_bytes;

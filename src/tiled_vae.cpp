@@ -94,6 +94,9 @@ torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
 
     // A single tile covering the whole latent ⇒ no tiling needed.
     if (tile_h >= Hl && tile_w >= Wl) {
+        if (z_in.is_meta())
+            if (auto* planning = MetaOperatorPlanningScope::current())
+                planning->plan().forward_count = checked_resource_add(planning->plan().forward_count, 1);
         return decode_fn(z_in);
     }
 
@@ -135,7 +138,8 @@ torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
     const bool dev_meta = z_in.is_meta();
     if (dev_meta) {
         if (auto* planning = MetaOperatorPlanningScope::current())
-            planning->plan().forward_count = (tiles.size() + tile_batch - 1) / tile_batch;
+            planning->plan().forward_count = checked_resource_add(planning->plan().forward_count,
+                (tiles.size() + tile_batch - 1) / tile_batch);
     }
     for (size_t i = 0; i < tiles.size(); i += static_cast<size_t>(tile_batch)) {
         const size_t end = std::min(tiles.size(), i + static_cast<size_t>(tile_batch));
@@ -240,7 +244,7 @@ torch::Tensor tiled_vae_decode(FluxAutoencoderKL& vae, const torch::Tensor& z,
 torch::Tensor tiled_vae_decode(QwenImageVAE& vae, const torch::Tensor& z,
                                int tile_size, int overlap, int tile_batch) {
     auto params = vae->parameters();   // keep the vector alive
-    auto dev = params.front().device();
+    auto dev = vae->stream_host ? vae->execution_device : params.front().device();
     auto dt  = params.front().scalar_type();   // Wan/Qwen VAE loads fp32
     return tiled_vae_decode_impl(
         z, tile_size, overlap,
@@ -287,6 +291,9 @@ torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size
 
     // No tiling — a tile spanning the whole latent ⇒ single encode.
     if (tile_size <= 0 || (tile_size >= Hi / 8 && tile_size >= Wi / 8)) {
+        if (x.is_meta())
+            if (auto* planning = MetaOperatorPlanningScope::current())
+                planning->plan().forward_count = checked_resource_add(planning->plan().forward_count, 1);
         return encode_fn(x);
     }
 
@@ -336,7 +343,8 @@ torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size
     const bool dev_meta = x.is_meta();
     if (dev_meta) {
         if (auto* planning = MetaOperatorPlanningScope::current())
-            planning->plan().forward_count = (tiles.size() + tile_batch - 1) / tile_batch;
+            planning->plan().forward_count = checked_resource_add(planning->plan().forward_count,
+                (tiles.size() + tile_batch - 1) / tile_batch);
     }
     for (size_t i = 0; i < tiles.size(); i += static_cast<size_t>(tile_batch)) {
         const size_t end = std::min(tiles.size(), i + static_cast<size_t>(tile_batch));
@@ -400,7 +408,7 @@ torch::Tensor tiled_vae_encode_mean(QwenImageVAE& vae, const torch::Tensor& img,
                                     int tile_size, int overlap, int tile_batch)
 {
     auto params = vae->parameters();   // keep alive
-    auto dev = params.front().device();
+    auto dev = vae->stream_host ? vae->execution_device : params.front().device();
     auto dt  = params.front().scalar_type();   // Wan/Qwen VAE loads fp32
     return tiled_vae_encode_mean_impl(
         img, tile_size, overlap,

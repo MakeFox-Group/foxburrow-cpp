@@ -1,6 +1,7 @@
 #include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/minimax_h3_audio_vae.hpp"
+#include "foxburrow/h3_vae_load.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 
@@ -224,11 +225,12 @@ void MinimaxH3AudioVAEImpl::load(const WeightSource& f, torch::Device device,
     // WEIGHTS, not Transient (section 0.1) -- same rule as the video VAE beside
     // it. Lifetime is a property of the ALLOCATION, not of the enclosing scope.
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
+    H3VaeLoadScope load_scope(device, "h3-audio-vae");
     int loaded = 0, missing = 0;
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; return; }
-        bind_inference_tensor(dst, transfer_prepared_tensor(f.materialize_ready(key, dt), device));
+        bind_inference_tensor(dst, upload_h3_vae_weight(f.materialize_ready(key, dt), device));
         ++loaded;
     };
     auto put_conv = [&](H3Conv1d& c, const std::string& base) {
@@ -270,6 +272,7 @@ void MinimaxH3AudioVAEImpl::load(const WeightSource& f, torch::Device device,
     if (missing > 0)
         throw std::runtime_error("minimax-h3 audio vae: " + std::to_string(missing) +
                                  " tensors missing from the checkpoint");
+    load_scope.validate(*this);
 }
 
 torch::Tensor MinimaxH3AudioVAEImpl::decode(const torch::Tensor& z_in) {

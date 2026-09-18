@@ -221,3 +221,11 @@ HOST ADMISSION CONTINUATION — DESIGN ONLY, RELEASE GATES STILL OPEN
     cancellation and concurrent-family progress through real daemon workloads.
     Large-domain success does not prove these gates. See the host admission
     continuation section in docs/VRAM_REDESIGN.md for staged implementation.
+
+September 17/18 next source batch (unbuilt):
+[x] Correct VAE streaming prices to count actual tile-group forwards.
+[x] Consider tile-grid breakpoints missing from the halving-only candidate set.
+[x] Coalesce VAE/H3 metadata builds outside shared cache locks.
+[x] Include FPS and runtime H3 policy in resource-template identity.
+[x] Pack H3 video/audio VAE weights into declared mixed-precision slots.
+[ ] Validate this batch and meet fresh5s H3/40-step massive SDXL targets.

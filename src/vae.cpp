@@ -317,7 +317,6 @@ void AutoencoderKLImpl::begin_stream_session(bool encode, torch::Device device) 
 }
 
 torch::Tensor AutoencoderKLImpl::decode(const torch::Tensor& z) {
-    if (z.is_meta()) ++planned_forwards;
     if (stream_host && !stream_session) throw std::logic_error("VAE decode has no streaming session");
     auto h = z;
     const std::size_t count = decoder->up->size();
@@ -336,7 +335,6 @@ torch::Tensor AutoencoderKLImpl::decode(const torch::Tensor& z) {
 
 torch::Tensor AutoencoderKLImpl::encode_mean(const torch::Tensor& x) {
     if (!has_encoder_) throw std::logic_error("VAE encoder was not constructed");
-    if (x.is_meta()) ++planned_forwards;
     if (stream_host && !stream_session) throw std::logic_error("VAE encode has no streaming session");
     auto h = x;
     const std::size_t count = encoder->down->size();

@@ -1844,3 +1844,32 @@ jobs, exact content/precision, cancellation and concurrent families. Prove
 bounded forward progress, output validity, physical peak conservation and no
 repeated source rereads/recovery loop. A deterministic refusal, an indefinite
 wait or a larger configured domain is not passing admission evidence.
+
+### Build 5 acceptance and following implementation batch
+
+Build5 completed at revision2f4f712a (two strict compilation declarations fixed);
+original INI remains intact and the daemon uses the existing loopback overlay.
+Build4 shut down politely with no active jobs and systemd remains inactive,
+Restart=no, NRestarts=0. Build5 initial 40-step1024²→2048² cohort
+`73efabd7f74642f5971542292347acec` produced4/4 correct results and zero scoped
+tripwires, but throughput FAILED8.996s/image (35.984s cohort, cold).
+
+Found a real streaming cost defect: tiled metadata replay compresses repeated
+forwards, while the VAE streaming plan counted those compressed calls instead
+of all actual tile groups (25 actual calls priced as2). Next source preserves
+additive exact forward counts, adds geometry-derived tile-grid candidates
+(including efficient intermediate edges omitted by halving), and moves VAE
+template building outside the shared cache mutex with per-key coalescing.
+
+Build5 H3run `0335c128a0c548a3bf896bebdbf979d4` is ongoing. First5s cached
+returned28.190s; fresh5s returned35.539/36.440s, improved from46.166/57.662s
+but still FAIL. Staging at52.58GiB showed4.773s CPU copying,1.413s submission
+and1.870s DMA waiting; the previous build needed63.719s CPU copying at151.77GiB.
+The log confirms TE→DiT mapped-slot recarving with zero driver calls.
+
+Next source packs H3 video/audio VAE weights into exact declared resident slots
+while tracing load scratch and preserving existing precision. H3 metadata keys
+now include FPS (required by the <=5s resident-only rule), exact scalar precision,
+model label and runtime operator/streaming/cache settings. Independent H3 plans
+coalesce by key without holding a process-wide mutex through metadata replay.
+These changes have not been built or tested yet.

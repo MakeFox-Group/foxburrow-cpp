@@ -79,6 +79,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     const GenerateParams& request, bool source_prepared_pixels, const torch::Tensor& latent) {
     if (width <= 0 || height <= 0 || width % 8 || height % 8)
         throw std::invalid_argument("VAE resource plan requires positive pixel dimensions divisible by eight");
+    const auto replay_started = std::chrono::steady_clock::now();
     max_tile_batch = std::max(1, max_tile_batch);
     std::vector<int> tiles;
     if (requested_tile > 0) tiles.push_back(encode ? std::max(8, requested_tile) : requested_tile);
@@ -88,6 +89,34 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
         for (int tile = std::max(width, height) / 16; tile >= minimum; tile /= 2)
             tiles.push_back(tile);
         if (tiles.back() != minimum) tiles.push_back(minimum);
+        // Halving alone misses the edges at which a whole tile row/column
+        // disappears. For a 256-latent axis with overlap 8, edge 128 still
+        // needs three tiles; 136 needs two, while 96 retains three with less
+        // work. Sample a logarithmic grid-count ladder (2,3,4,6,...) on both
+        // axes, then replay the actual clamped geometry and batch sizes.
+        // Keep the shrinking fallback above: a tighter budget may require an
+        // edge between efficient grid breakpoints, including sub-8 decodes.
+        const int latent_h = height / 8, latent_w = width / 8;
+        const int largest = std::max(latent_h, latent_w);
+        const int shortest = std::min(latent_h, latent_w);
+        const int requested_overlap = std::max(0, overlap);
+        for (const int extent : {latent_h, latent_w}) {
+            for (std::int64_t base = 2; base <= extent; base *= 2) {
+                for (const auto count : {base, base + base / 2}) {
+                    if (count > extent) continue;
+                    const std::int64_t active_overlap = requested_overlap >= shortest
+                        ? shortest / 4 : requested_overlap;
+                    const auto edge = (extent + (count - 1) * active_overlap + count - 1) / count;
+                    const auto aligned = ((edge + 7) / 8) * 8;
+                    // Smaller candidates use the existing fallback, where
+                    // overlap clamps change the grid instead of this formula.
+                    if (aligned <= active_overlap || aligned >= largest) continue;
+                    tiles.push_back(static_cast<int>(aligned));
+                }
+            }
+        }
+        std::sort(tiles.begin() + 1, tiles.end(), std::greater<int>());
+        tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
     }
     torch::NoGradGuard no_grad;
     std::size_t resident = 0, upload = 0;
@@ -127,7 +156,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             plan.tile_batch = batch;
             plan.resident_weights_bytes = resident;
             plan.initial_h2d_bytes = upload;
-            model->planned_forwards = 0;
+            plan.forward_count = 0;
             MetaAllocationTraceScope trace(512, true);
             MetaOperatorPlanningScope operators(card.cuda_index(), plan,
                 fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
@@ -165,7 +194,10 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 streamed.resident_weights_bytes = 0;
                 streamed.initial_h2d_bytes = 0;
                 streamed.h2d_bytes_per_forward = branch_upload;
-                streamed.forward_count = model->planned_forwards;
+                // Tiled replay compresses identical allocation cycles. Its
+                // plan count describes actual execution groups; counting the
+                // model calls made during replay would underprice streaming.
+                streamed.forward_count = plan.forward_count;
                 streamed.streaming_layouts = {{"sdxl-vae-block", layout.hash, maximum_block}};
                 streamed.streaming_ring_bytes = checked_resource_mul(maximum_block,
                     static_cast<std::size_t>(depth + 1));
@@ -174,6 +206,9 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             if (batch == 1) break;
         }
     }
+    spdlog::info("[resource-replay] family=sdxl op=vae_{} cuda={} width={} height={} tile_candidates={} plans={} elapsed_ms={:.3f}",
+        encode ? "encode" : "decode", card.cuda_index(), width, height, tiles.size(), alternatives.size(),
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - replay_started).count());
     return alternatives;
 }
 

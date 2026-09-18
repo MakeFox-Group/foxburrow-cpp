@@ -23,3 +23,9 @@ this setting from the streamed run's saved `manifest.json` configuration;
 its default is one. The two-worker parity INIs set it to two. Two CLIP sessions
 on the same lane cannot satisfy this concurrency requirement. Baseline runs
 must actually choose resident plans; the original policy alone is not proof.
+
+Text/denoiser parity fixtures explicitly use untiled VAE geometry (tile2048,
+batch1) so a representation change cannot silently change the downstream VAE
+tilings and confound the pixel comparison. Separate VAE fixtures cover both
+untiled and tiled execution with matching explicit geometry. No pairs have
+yet been executed against the private-shell batch.

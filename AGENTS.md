@@ -13,8 +13,8 @@ access and operating boundaries: `docs/OPERATIONS.md`.
   actual validation status and remaining work honestly.
 - Use the existing primary branch and normal checkout. Avoid additional
   branches and worktrees. Keep continuation context in the repository.
-- Parallel implementation is authorized. Coordinate file ownership and serialize
-  commits in the shared checkout; read the relevant source and comments directly.
+- Do not use sub-agents or delegate project work. Complete implementation,
+  investigation, review, testing and documentation directly in this checkout.
 - Local test-bot and local burrow restarts are authorized. All other machines
   and the production database are read-only until specifically authorized.
 - Remove replaced implementations and compatibility paths during redesign;

@@ -252,6 +252,11 @@ evidence.
     image. Validate these targets through the real protocol and record exact
     geometry, model, concurrency, placement, and timings with the result.
 
+36. **Do not delegate project work to sub-agents.** Implementation,
+    investigation, review, testing and documentation are performed directly in
+    the primary checkout. Historical authorization or requests for parallel
+    agents no longer apply.
+
 
 ## Continuity
 

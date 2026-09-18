@@ -10,6 +10,9 @@ If the same failure class occurs twice, stop the run. Do not add another local
 patch or rerun the same workload. Compare both evidence windows, identify the
 shared design assumption, and replace that mechanism before another run.
 
+Do not use sub-agents or delegate any remaining project work. Finish the active
+implementation, review, build and acceptance sequence directly.
+
 COMPLETED IN THE CURRENT SOURCE BATCH
 
 [x] Restore durable whole-job video admission and image/video exclusion.

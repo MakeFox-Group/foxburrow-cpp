@@ -834,6 +834,26 @@ def main():
             cohort = "measured denoise" if denoise_only else "stage"
             assertion_failures.append(
                 f"peak simultaneous SDXL {cohort} execution {peak} is below {minimum_stage}")
+    minimum_cohort = cfg.getint("min_sdxl_cohort_width", fallback=0)
+    if minimum_cohort:
+        cohort_rows = re.findall(
+            r"\[sdxl-cohort\] physical_stage=\S+ width=(\d+) cuda=(\d+) pass=(base|hires)",
+            log)
+        required_passes = {
+            value.strip() for value in cfg.get("required_sdxl_cohort_passes", "").split(",")
+            if value.strip()
+        }
+        observed = collections.defaultdict(list)
+        for width, cuda, pass_name in cohort_rows:
+            observed[pass_name].append((int(width), int(cuda)))
+        passes = required_passes or set(observed)
+        if not passes:
+            assertion_failures.append("SDXL cohort width requested but no cohort execution was logged")
+        for pass_name in sorted(passes):
+            widest = max((width for width, _ in observed.get(pass_name, [])), default=0)
+            if widest < minimum_cohort:
+                assertion_failures.append(
+                    f"widest SDXL {pass_name} cohort {widest} is below {minimum_cohort}")
     max_sdxl_spi = cfg.getfloat("max_sdxl_seconds_per_image", fallback=0.0)
     performance = {}
     if max_sdxl_spi > 0:

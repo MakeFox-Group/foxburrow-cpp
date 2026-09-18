@@ -1563,8 +1563,8 @@ bool sdxl_denoise_fusion_candidate(const std::shared_ptr<Stage>& stage) {
         && !generate_needs_advanced_cond(request);
 }
 
-bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
-                                    const std::shared_ptr<Stage>& right) {
+bool sdxl_denoise_fusion_structurally_compatible(
+    const std::shared_ptr<Stage>& left, const std::shared_ptr<Stage>& right) {
     if (!sdxl_denoise_fusion_candidate(left) || !sdxl_denoise_fusion_candidate(right))
         return false;
     const auto a = std::dynamic_pointer_cast<SdxlDenoiseStage>(left);
@@ -1580,6 +1580,24 @@ bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
     const auto bs = br.sampler.empty() ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(br.sampler);
     const auto ac = ar.scheduler.empty() ? std::optional<SigmaScheduler>{SigmaScheduler::Karras} : parse_scheduler(ar.scheduler);
     const auto bc = br.scheduler.empty() ? std::optional<SigmaScheduler>{SigmaScheduler::Karras} : parse_scheduler(br.scheduler);
+    return as && bs && ac && bc && *as == *bs && *ac == *bc
+        && ar.width == br.width && ar.height == br.height && ar.steps == br.steps
+        && ar.prediction == br.prediction && ar.zsnr == br.zsnr
+        && ar.cache_interval == br.cache_interval && ar.cache_branch_id == br.cache_branch_id
+        && ar.hires_upscale == br.hires_upscale && ar.hires_steps == br.hires_steps
+        && ar.hires_denoise == br.hires_denoise
+        && ar.hires_cache_interval == br.hires_cache_interval
+        && ar.denoising_strength == br.denoising_strength
+        && ar.resolved_loras.empty() && br.resolved_loras.empty();
+}
+
+bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
+                                    const std::shared_ptr<Stage>& right) {
+    if (!sdxl_denoise_fusion_structurally_compatible(left, right)) return false;
+    const auto a = std::dynamic_pointer_cast<SdxlDenoiseStage>(left);
+    const auto b = std::dynamic_pointer_cast<SdxlDenoiseStage>(right);
+    const auto aj = generate_job_for(*a), bj = generate_job_for(*b);
+    const auto ar = params_copy_for(*aj, a.get()), br = params_copy_for(*bj, b.get());
     const auto actx = SdxlBaseContextRegistry::instance().get(aj->attempt_id());
     const auto bctx = SdxlBaseContextRegistry::instance().get(bj->attempt_id());
     if (!actx || !bctx) return false;
@@ -1590,17 +1608,8 @@ bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
     if (ap == actx->encoded.by_text.end() || an == actx->encoded.by_text.end()
         || bp == bctx->encoded.by_text.end() || bn == bctx->encoded.by_text.end()) return false;
     const int chunks = ap->second.num_chunks;
-    if (an->second.num_chunks != chunks || bp->second.num_chunks != chunks
-        || bn->second.num_chunks != chunks) return false;
-    return as && bs && ac && bc && *as == *bs && *ac == *bc
-        && ar.width == br.width && ar.height == br.height && ar.steps == br.steps
-        && ar.prediction == br.prediction && ar.zsnr == br.zsnr
-        && ar.cache_interval == br.cache_interval && ar.cache_branch_id == br.cache_branch_id
-        && ar.hires_upscale == br.hires_upscale && ar.hires_steps == br.hires_steps
-        && ar.hires_denoise == br.hires_denoise
-        && ar.hires_cache_interval == br.hires_cache_interval
-        && ar.denoising_strength == br.denoising_strength
-        && ar.resolved_loras.empty() && br.resolved_loras.empty();
+    return an->second.num_chunks == chunks && bp->second.num_chunks == chunks
+        && bn->second.num_chunks == chunks;
 }
 
 std::shared_ptr<Stage> make_sdxl_denoise_composite(

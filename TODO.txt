@@ -61,6 +61,15 @@ ONE-TIME INTEGRATION FAILURES
     the first ready stage still pays placement/template cost before coalescing,
     so its batching deadline has already expired when later DAGs become ready.
     Replace post-placement collection rather than adjusting the window again.
+[x] Fourth SDXL cohort attempt 5160e3e134b54babb22313f1937b4ac6
+    proved that pre-placement ordering alone was insufficient. Four valid
+    outputs took 38.413 seconds (9.603 seconds/image) and emitted no cohorts.
+    The first text encode completed 24 ms before the other three; its denoise
+    ReadyPool deadline had expired before the scheduler could observe those
+    already-admitted downstream peers. The run stopped after that first group.
+    Replace the time-only decision with an admitted-DAG barrier: a ready member
+    waits for structurally compatible Pending denoise peers already present in
+    live job DAGs, then full encoded compatibility is revalidated at Ready.
 
 ACTIVE ARCHITECTURAL CORRECTION
 

@@ -589,13 +589,32 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             if (!dispatcher) throw std::logic_error("SDXL fusion requires dispatcher");
             const auto cohort_pending = ready_pool_.all_claimable();
             const auto cohort_now = std::chrono::steady_clock::now();
+            std::vector<std::shared_ptr<Stage>> future_peers;
+            for (const auto& live_job : wq.list_jobs()) {
+                if (terminal_job(live_job)) continue;
+                for (const auto& peer : wq.stages_of(live_job->id())) {
+                    const auto peer_state = peer->state();
+                    if ((peer_state == StageState::Pending || peer_state == StageState::Ready)
+                        && sdxl_denoise_fusion_structurally_compatible(
+                            original_stage, peer)) {
+                        future_peers.push_back(peer);
+                    }
+                }
+            }
             struct LaneCohort {
                 int lane = -1;
                 int width = 1;
                 int window_ms = 0;
+                std::size_t potential = 0;
                 std::vector<PooledStage> members;
             } best;
             auto better = [](const LaneCohort& candidate, const LaneCohort& current) {
+                const auto candidate_target = std::min(
+                    candidate.potential, static_cast<std::size_t>(candidate.width));
+                const auto current_target = std::min(
+                    current.potential, static_cast<std::size_t>(current.width));
+                if (candidate_target != current_target)
+                    return candidate_target > current_target;
                 if (candidate.members.size() != current.members.size())
                     return candidate.members.size() > current.members.size();
                 const bool candidate_full = candidate.members.size() >=
@@ -630,15 +649,37 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     if (const auto pin = peer_owner->pinned_gpu(); pin && *pin != lane) continue;
                     candidate.members.push_back(peer);
                 }
+                candidate.potential = candidate.members.size();
+                for (const auto& peer : future_peers) {
+                    if (candidate.potential >= static_cast<std::size_t>(candidate.width)) break;
+                    if (peer->id() == original_stage->id()) continue;
+                    if (std::ranges::any_of(candidate.members, [&](const auto& ready) {
+                            return ready.stage->id() == peer->id();
+                        })) continue;
+                    // A Ready peer with incompatible encoded chunk counts is
+                    // no longer a possible member. A Pending peer has not
+                    // published those counts yet; its structural signature is
+                    // sufficient to hold this already-admitted cohort barrier.
+                    if (peer->state() == StageState::Ready
+                        && !sdxl_denoise_fusion_compatible(original_stage, peer)) continue;
+                    const auto peer_owner = wq.get_job_for_stage(peer->id());
+                    if (terminal_job(peer_owner) || !gpu_stage_allowed(lane, *peer)) continue;
+                    if (peer->oom_devices().count(card.cuda_index())) continue;
+                    if (const auto pin = peer_owner->pinned_gpu(); pin && *pin != lane) continue;
+                    ++candidate.potential;
+                }
                 if (better(candidate, best)) best = std::move(candidate);
             }
             if (best.lane >= 0) {
                 const auto deadline = item.enqueued_at
                     + std::chrono::milliseconds(best.window_ms);
+                const bool admitted_barrier = best.potential >=
+                    static_cast<std::size_t>(best.width);
                 if (best.members.size() < static_cast<std::size_t>(best.width)
-                    && cohort_now < deadline) {
+                    && (admitted_barrier || cohort_now < deadline)) {
                     std::lock_guard lock(mu_);
-                    if (!next_cohort_deadline_ || deadline < *next_cohort_deadline_)
+                    if (!admitted_barrier
+                        && (!next_cohort_deadline_ || deadline < *next_cohort_deadline_))
                         next_cohort_deadline_ = deadline;
                     continue;
                 }

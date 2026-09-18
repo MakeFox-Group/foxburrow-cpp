@@ -12,6 +12,11 @@ public:
 };
 
 bool sdxl_denoise_fusion_candidate(const std::shared_ptr<Stage>& stage);
+// Structural compatibility is available while a peer still waits for text
+// encoding. Full compatibility additionally requires encoded prompt chunk
+// counts and is used before a physical cohort is built.
+bool sdxl_denoise_fusion_structurally_compatible(
+    const std::shared_ptr<Stage>& left, const std::shared_ptr<Stage>& right);
 bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
                                     const std::shared_ptr<Stage>& right);
 std::shared_ptr<Stage> make_sdxl_denoise_composite(

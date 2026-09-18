@@ -51,9 +51,10 @@ ACTIVE SEQUENCE — DO NOT REORDER OR LOOP
 
 [x] 1. Finish the single consolidated build and dependency guard. Build at
        19b5968f passed, including CUDA dependency and direct-bus guards.
-[ ] 1a. Fix the exact VAE transfer representation and reservation transition
-        telemetry exposed by the first real workload; rebuild once.
-[ ] 1b. Install owning-device/context guards around VMM driver transactions
+[x] 1a. Fix the exact VAE transfer representation and reservation transition
+        telemetry exposed by the first real workload; consolidated rebuild at
+        f3bad60c passed the dependency and direct-bus guards.
+[x] 1b. Install owning-device/context guards around VMM driver transactions
         and cross-device reclaim after the source audit prompted by Xid 31.
 [ ] 2. Start foxburrowd manually with /tmp/foxburrow-loopback.ini; keep systemd
        inactive and Restart=no. Confirm the original INI checksum remains

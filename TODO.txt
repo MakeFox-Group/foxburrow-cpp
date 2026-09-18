@@ -1,3 +1,11 @@
+5090 FAMILY EXCLUSION / 5080 HIRES — 2026-09-18
+
+[x] Restore 5080 upscaling in existing INI; hires derives from ESRGAN availability.
+[x] Add INI max_parallel image_families:1 to prohibit mixed image families on
+    the 5090. Both readiness and atomic stage admission inspect durable job
+    reservations; same-family SDXL concurrency still permits three jobs.
+[ ] Build, restart, verify advertised hires and exercise family exclusion.
+
 LIVE SLOT REPORT FIX — 2026-09-18
 
 [x] Diagnose Glucose reporting one free slot despite five idle runners: fleet

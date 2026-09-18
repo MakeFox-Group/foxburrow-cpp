@@ -1092,6 +1092,19 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         reason = "card is draining for queued video work";
         return false;
     }
+    if (family_is_image(incoming_family)) {
+        const auto limit = max_parallel_.find("image_families");
+        if (limit != max_parallel_.end()) {
+            std::set<std::string> families{family};
+            for (const auto& [key, held] : job_reservations_)
+                if (!is_member_reservation(key) && family_is_image(family_from_string(held.family)))
+                    families.insert(held.family);
+            if (families.size() > static_cast<std::size_t>(limit->second)) {
+                reason = "configured concurrent image-family limit";
+                return false;
+            }
+        }
+    }
     for (const auto& [key, held] : job_reservations_) {
         if (is_member_reservation(key)) continue;
         const auto held_family = family_from_string(held.family);
@@ -1476,6 +1489,16 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     // before video can acquire the mutually exclusive whole-job reservation.
     if (family_is_image(family) && video_demanded()
         && (own.empty() || !job_reservations_.count(own))) return false;
+    if (family_is_image(family)) {
+        const auto limit = max_parallel_.find("image_families");
+        if (limit != max_parallel_.end()) {
+            std::set<std::string> families{family_name};
+            for (const auto& [key, held] : job_reservations_)
+                if (key != own && family_is_image(family_from_string(held.family)))
+                    families.insert(held.family);
+            if (families.size() > static_cast<std::size_t>(limit->second)) return false;
+        }
+    }
     std::size_t same_family = 0;
     std::size_t same_group = 0;
     for (const auto& [key, held] : job_reservations_) {

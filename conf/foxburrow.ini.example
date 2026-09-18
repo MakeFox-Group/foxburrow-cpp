@@ -748,3 +748,7 @@ max_output_edge = 2048
 #   gpu  — merge on the worker GPU (inline on the job's own busy card), then pull the baked weights back to
 #          host and cache identically. Set this on hosts too slow / low-core to CPU-bake.
 # bake_backend = cpu
+
+# Per-GPU max_parallel also accepts image_families:1 to prohibit mixing
+# SDXL and Anima jobs while permitting multiple jobs of the same image family.
+# Combine with sdxl:3, anima:1, video:1 for three SDXL OR one Anima OR one video.

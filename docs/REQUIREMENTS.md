@@ -257,10 +257,11 @@ evidence.
     the primary checkout. Historical authorization or requests for parallel
     agents no longer apply.
 
-37. **Glucose production slots (September 18).** The 5080 serves SDXL and LTX
-    only. The 5090 permits three parallel SDXL jobs, one Anima job, and one
+37. **Glucose production slots (September 18).** The 5080 serves SDXL (including hires), upscaling and LTX. The 5090 permits three parallel SDXL jobs, one Anima job, and one
     shared H3/LTX video slot. These are shared card limits, not independent
-    capacity pools: video still excludes image generation on its card.
+    capacity pools: SDXL, Anima and video are mutually exclusive on the 5090.
+    Configure image_families:1 alongside video:1; SDXL jobs may overlap only
+    with other SDXL jobs, up to the configured limit of three.
     Idle capabilities must not disappear merely because fleet demand hints
     mention another family. Advertised free capacity must respect these limits.
 

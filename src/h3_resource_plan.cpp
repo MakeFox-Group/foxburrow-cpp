@@ -217,8 +217,11 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     const auto tensor_key = [&](const torch::Tensor& tensor) {
         key << ":tensor:" << tensor.defined();
         if (!tensor.defined()) return;
-        key << ':' << static_cast<int>(tensor.scalar_type()) << ':' << tensor.device().str()
-            << ':' << tensor.storage_offset() << ':' << tensor.dim();
+        // Operator metadata depends on layout, not where the ready tensor is
+        // currently stored. Omitting device and storage offset lets an exact
+        // CPU shape forecast populate the same template while its producer is
+        // still running; execution input transfer remains priced separately.
+        key << ':' << static_cast<int>(tensor.scalar_type()) << ':' << tensor.dim();
         for (const auto value : tensor.sizes()) key << ':' << value;
         key << ":strides";
         for (const auto value : tensor.strides()) key << ':' << value;
@@ -518,5 +521,24 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             return std::vector<StageResourcePlan>{video_encoder_resource_plan(inputs, card.cuda_index())};
         throw std::logic_error("unknown H3 stage resource declaration: " + stage.op_tag());
     });
+}
+
+void prewarm_h3_dit_resource_plan(const Stage& stage, const Gpu& card) {
+    const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(
+        stage.model_identity());
+    const auto prepared = identity ? identity->snapshot() : nullptr;
+    if (!prepared || !prepared->h3_inputs || !prepared->h3_inputs->text)
+        return;
+    const auto& cpu = *prepared->h3_inputs;
+    const auto text_config = MinimaxH3TextEncoderImpl::config_from_file(
+        prepared->bundle.text_encoder.header());
+    auto states = torch::empty({1, cpu.text->tokens, text_config.hidden},
+        torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCPU));
+    auto tags = torch::empty(cpu.text->tags.sizes(), cpu.text->tags.options().device(torch::kCPU));
+    std::vector<torch::Tensor> inputs{std::move(states), std::move(tags)};
+    if (!cpu.keyframes.empty())
+        inputs.push_back(torch::empty(cpu.condition_noise.sizes(),
+            cpu.condition_noise.options().device(torch::kCPU)));
+    (void)h3_resource_plans(stage, card, inputs);
 }
 }

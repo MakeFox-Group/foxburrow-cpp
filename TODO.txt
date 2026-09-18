@@ -108,6 +108,19 @@ ACTIVE SEQUENCE — DO NOT REORDER OR LOOP
         metadata plans one batched tensor. Concatenate the CPU conditioning
         first and upload each sequence/pooled side once so runtime allocation
         topology matches the planned batched path and removes redundant H2D.
+[x] 1d. Four-wide base and hires execution now completes without tripwires.
+        The exact Sucrose-shaped Nova/DPM workload passed 12/12 at 3.694
+        seconds/image aggregate on the RTX 5090. The 1024-square to 2048-square
+        stress workload passed 12/12 functionally but remains 8.445
+        seconds/image and is not accepted as the throughput gate.
+[x] 1e. Video acceptance returned 14/14 valid outputs with zero tripwires.
+        H3 ten-second jobs and all measured LTX jobs passed; LTX measured
+        8.797--9.928 seconds. Two legacy INT8 fresh-prompt five-second H3 jobs
+        measured 31.481/31.565 seconds. The production Sucrose NVFP4 fixture
+        reduced this to one 30.106-second miss, with the other fresh orientation
+        at 29.914 seconds. The remaining 0.36--0.42-second idle gap is exact DiT
+        metadata construction after text encode; prebuild that same immutable
+        template concurrently with text execution before another workload.
 [ ] 2. Start foxburrowd manually with /tmp/foxburrow-loopback.ini; keep systemd
        inactive and Restart=no. Confirm the original INI checksum remains
        c0df52cdf6eb01c1d35a59f6f3902e94b2ef9e2f6bca13a2821129183795edb7.

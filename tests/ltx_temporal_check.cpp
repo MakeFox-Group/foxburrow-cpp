@@ -1,4 +1,6 @@
 #include "foxburrow/config.hpp"
+#include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/cuda_arena.hpp"
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/model_cache.hpp"
 #include "foxburrow/model_source.hpp"
@@ -18,15 +20,26 @@ int main(int argc, char** argv) {
         foxburrow::ModelCache::init(config.caches);
         foxburrow::ModelSource source(settings.get<std::string>("check.model"));
         const auto owner = source.prepare({foxburrow::ModelFamily::LTX,
-            foxburrow::ModelSubkind::LtxTae, "temporal-decode-check"});
+            foxburrow::ModelSubkind::LtxTae, "temporal-decode-check"},
+            {{"per_channel_statistics.mean-of-means", torch::kFloat32},
+             {"per_channel_statistics.std-of-means", torch::kFloat32}});
         const int device = settings.get<int>("check.device");
         const c10::cuda::CUDAGuard guard(device);
+        fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
+        fb::FbCudaAllocator::set_serve_weights(true);
+        fb::Arena::CarveRequest request;
+        request.capacity = settings.get<std::size_t>("check.arena_mib") << 20;
+        request.lanes = 1;
+        request.lane_band = request.job_band = request.workspace = request.pool_reserve = std::size_t(16) << 20;
+        for (const auto& result : fb::FbCudaAllocator::carve_all(request, {device}))
+            TORCH_CHECK(result.ok, "cannot carve decoder validation arena");
         const auto dtype = torch::kBFloat16;
         auto weights = foxburrow::ltx_vae_host_weights(source, dtype);
         foxburrow::LtxVideoVAE model{nullptr};
         { foxburrow::ShapeModuleConstructionScope shapes; model = foxburrow::LtxVideoVAE(); }
         const auto loaded = foxburrow::restore_module_from_host(*model, weights,
-            torch::Device(torch::kCUDA, device), dtype);
+            torch::Device(torch::kCPU), dtype);
+        model->to(torch::Device(torch::kCUDA, device));
         TORCH_CHECK(loaded.missing.empty() && loaded.shape_mismatches.empty(), "incomplete VAE weights");
         const auto frames = settings.get<int>("check.latent_frames");
         const auto spatial = settings.get<int>("check.latent_spatial");

@@ -10,7 +10,10 @@ PRODUCTION FAILURE CAUSES — 2026-09-18 EVENING
     decode did not start until 16:43:36 despite idle execution lanes.
 [x] Include measured/predicted compute cost in GPU selection; remove fixed SM
     bonus that underpriced expensive streamed LTX on the 5080.
-[ ] Validate numerical equivalence of temporal decoding and allocation funding.
+[x] Validate temporal decoder against full context using the real LTX VAE:
+    49 latent frames, two temporal core sizes; max BF16 difference 0.015625,
+    mean 0.000472/0.000313. New pinned-frontier VA allocation regression passes.
+    Full VMM suite is NOT green: three older exhaustion/reclaim assertions fail.
     Added real-checkpoint temporal/full decoder comparison and pinned-frontier
     VA regression; replay client can now attach original production images.
     Follow-up build fixes obsolete speed helper and streamed host ownership.

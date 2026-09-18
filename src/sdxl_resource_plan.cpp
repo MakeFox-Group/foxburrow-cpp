@@ -485,7 +485,7 @@ namespace foxburrow {
 static std::vector<StageResourcePlan> build_sdxl_denoise_resource_plans(
     const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,
     const GenerateParams& request, const Gpu& card, bool hires, int width, int height,
-    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer) {
+    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer, int batch_width) {
     if ((!prepared.unet_representation && !prepared.unet_blocks) || !conditioning.valid()) return {};
     torch::NoGradGuard no_grad;
     std::vector<StageResourcePlan> alternatives;
@@ -496,7 +496,9 @@ static std::vector<StageResourcePlan> build_sdxl_denoise_resource_plans(
                 prepared.inference_dtype, prepared.unet_tuning);
         StageResourcePlan plan;
         plan.representation = "sdxl-unet:" + prepared.unet_key.hash.digest.hex()
-            + ":attention-tile=" + std::to_string(query_tile);
+            + ":attention-tile=" + std::to_string(query_tile)
+            + ":batch=" + std::to_string(batch_width);
+        plan.tile_batch = batch_width;
         plan.attention_query_tile = query_tile;
         plan.retained_components = {prepared.unet_key};
         plan.resident_weights_bytes = sdxl_unet_layout(model).bytes;
@@ -547,7 +549,7 @@ static std::vector<StageResourcePlan> build_sdxl_denoise_resource_plans(
         MetaOperatorPlanningScope operators(card.cuda_index(), plan,
             fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
         auto output = sdxl_denoise_metadata_forward(prepared, request, conditioning,
-            model, hires, width, height, input, tokenizer);
+            model, hires, width, height, input, tokenizer, batch_width);
         plan.output_bytes = aligned_device_tensor_bytes(output.nbytes());
         const auto separated = checked_resource_add(plan.output_bytes, plan.library_workspace_bytes);
         plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
@@ -625,7 +627,7 @@ struct DenoiseTemplateKey {
 std::string sdxl_denoise_template_key(const PreparedSdxlWeights& prepared,
     const SDXLPipeline::EncodedPrompts& conditioning, const GenerateParams& request,
     const Gpu& card, bool hires, int width, int height,
-    const std::vector<torch::Tensor>& inputs) {
+    const std::vector<torch::Tensor>& inputs, int batch_width) {
     DenoiseTemplateKey key;
     key.text("sdxl-denoise-template-v1");
     key.text(card.uuid()); key.scalar(card.cuda_index());
@@ -645,6 +647,7 @@ std::string sdxl_denoise_template_key(const PreparedSdxlWeights& prepared,
     key.scalar(tuning.fp8_protect_ffn_down); key.scalar(tuning.fp8_act_headroom);
     key.scalar(tuning.fp8_dynamic_act); key.scalar(tuning.fp8_calib_forwards);
     key.scalar(hires); key.scalar(width); key.scalar(height);
+    key.scalar(batch_width);
     key.scalar(request.width); key.scalar(request.height);
     key.scalar(request.steps); key.scalar(request.cfg_scale);
     key.text(request.sampler); key.text(request.scheduler);
@@ -685,11 +688,11 @@ struct DenoiseTemplateEntry {
 std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,
     const GenerateParams& request, const Gpu& card, bool hires, int width, int height,
-    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer) {
+    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer, int batch_width) {
     if ((!prepared.unet_representation && !prepared.unet_blocks) || !conditioning.valid()) return {};
     const auto build = [&] {
         return build_sdxl_denoise_resource_plans(prepared, conditioning, request,
-            card, hires, width, height, inputs, tokenizer);
+            card, hires, width, height, inputs, tokenizer, batch_width);
     };
     // Complex prompt graphs, crop/mask preparation and variation blending keep
     // per-attempt replay until their exact structural signatures are defined.
@@ -701,7 +704,7 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
             (!request.prepared_inpaint->active && !request.prepared_inpaint->full_res));
     if (!plain) return build();
     const auto key = sdxl_denoise_template_key(prepared, conditioning, request,
-        card, hires, width, height, inputs);
+        card, hires, width, height, inputs, batch_width);
     static std::mutex cache_mu;
     static std::unordered_map<std::string, std::shared_ptr<DenoiseTemplateEntry>> cache;
     constexpr std::size_t max_templates = 128;

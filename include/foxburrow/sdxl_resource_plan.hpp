@@ -20,10 +20,12 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
 
 torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
     GenerateParams request, const SDXLPipeline::EncodedPrompts& conditioning,
-    SDXLUNet& unet, bool hires, int width, int height, const torch::Tensor& input, const ClipBPE& tokenizer);
+    SDXLUNet& unet, bool hires, int width, int height, const torch::Tensor& input,
+    const ClipBPE& tokenizer, int batch_width = 1);
 std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,
     const GenerateParams& request, const Gpu& card, bool hires, int width, int height,
-    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer);
+    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer,
+    int batch_width = 1);
 
 }

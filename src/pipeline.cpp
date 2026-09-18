@@ -492,7 +492,8 @@ static GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                          const SdxlPreEncodedIn* pre = nullptr,
                                          const SdxlHiresLatentResume* hires_resume = nullptr,
                                          const torch::Tensor& initial_latent_input = {},
-                                         SDXLUNet* metadata_unet = nullptr);
+                                         SDXLUNet* metadata_unet = nullptr,
+                                         int metadata_batch_width = 1);
 
 }  // anonymous namespace
 
@@ -502,7 +503,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                   SdxlSplitDecodeOut* split_out,
                                   const SdxlPreEncodedIn* pre,
                                   const SdxlHiresLatentResume* hires_resume,
-                                  const torch::Tensor& initial_latent_input, SDXLUNet* metadata_unet) {
+                                  const torch::Tensor& initial_latent_input, SDXLUNet* metadata_unet,
+                                  int metadata_batch_width) {
     // Handles released on EVERY exit, throws included (D2). The staged
     // mid-function releases stay — they free bytes earlier on success; this
     // guarantees the floor.
@@ -554,6 +556,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     }
     const auto device = mgr.device();
     const auto dtype  = mgr.inference_dtype();
+    const int execution_batch = metadata_unet ? std::max(1, metadata_batch_width) : 1;
 
     // Auto-detect prediction type from checkpoint markers (forge convention:
     // a "v_pred" key in the state_dict means v-prediction; "ztsnr" means use
@@ -864,6 +867,12 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     // Batch [uncond, cond] together for CFG.
     auto context_batch    = torch::cat({neg.sequence, pos.sequence}, /*dim=*/0).to(dtype);
     auto added_cond_batch = torch::cat({added_cond_neg, added_cond_pos}, /*dim=*/0).to(dtype);
+    if (execution_batch > 1) {
+        context_batch = torch::cat({neg.sequence.repeat({execution_batch, 1, 1}),
+                                    pos.sequence.repeat({execution_batch, 1, 1})}, 0).to(dtype);
+        added_cond_batch = torch::cat({added_cond_neg.repeat({execution_batch, 1}),
+                                       added_cond_pos.repeat({execution_batch, 1})}, 0).to(dtype);
+    }
 
 
 
@@ -1148,15 +1157,18 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // img2img / inpaint: x_init = init_latent + noise * sigma_start.
         auto noise = foxburrow::build_init_noise_for(gen,
             req.subseed, req.subseed_strength,
-            {1, 4, H_latent, W_latent}, device);
+            {execution_batch, 4, H_latent, W_latent}, device);
         const double sigma_start = sigmas[0].item<double>();
-        x = init_latent.to(torch::kFloat32) + noise * sigma_start;
+        auto init = init_latent.to(torch::kFloat32);
+        if (execution_batch > 1 && init.size(0) == 1)
+            init = init.repeat({execution_batch, 1, 1, 1});
+        x = init + noise * sigma_start;
         x = x.to(dtype);
     } else {
         // t2i: pure noise at sigma_max.
         x = foxburrow::build_init_noise_for(gen,
             req.subseed, req.subseed_strength,
-            {1, 4, H_latent, W_latent}, device);
+            {execution_batch, 4, H_latent, W_latent}, device);
         // k-diffusion convention: scale initial noise by sigma_max.
         x = x * sigmas[0].item<double>();
         x = x.to(dtype);
@@ -1325,7 +1337,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // log-sigma space, so t carries a fractional part. timestep_embedding
         // floats it anyway; truncating to kLong here dropped the interpolation
         // (e.g. 543.7 -> 543), perturbing the conditioning every step. Keep fp32.
-        auto t_batched = torch::full({2}, t, torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        auto t_batched = torch::full({x_scaled.size(0) * 2}, t, torch::TensorOptions().dtype(torch::kFloat32).device(device));
 
         // calculate_denoised (forge's parameterisation, sigma_data = 1):
         //   eps:   x_denoised = x_in - sigma * out
@@ -1522,6 +1534,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                     + std::to_string(hr_height));
             }
             x_hr = transfer_prepared_tensor(hires_resume->x_hr_cpu.to(dtype), device);
+            if (execution_batch > 1 && x_hr.size(0) == 1)
+                x_hr = x_hr.repeat({execution_batch, 1, 1, 1});
             spdlog::info("sdxl hires-resume: using upstream x_hr "
                          "[{},{},{},{}] from CPU",
                          x_hr.size(0), x_hr.size(1), x_hr.size(2), x_hr.size(3));
@@ -1604,7 +1618,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // sample() call.
         auto gen_hr = foxburrow::make_job_generator(
             device, static_cast<uint64_t>(seed) + 0x9E3779B97F4A7C15ULL);
-        auto noise_hr = torch::randn({1, 4, H_lat_hr, W_lat_hr}, gen_hr,
+        auto noise_hr = torch::randn({execution_batch, 4, H_lat_hr, W_lat_hr}, gen_hr,
                                      torch::TensorOptions().dtype(torch::kFloat32).device(device));
         x_hr = x_hr.to(torch::kFloat32) + noise_hr * sigma_start;
         x_hr = x_hr.to(dtype);
@@ -1615,6 +1629,12 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         auto added_cond_neg_hr = make_added_cond(
             neg.pooled, req.height, req.width, 0, 0, hr_height, hr_width).to(device);
         added_cond_batch = torch::cat({added_cond_neg_hr, added_cond_pos_hr}, /*dim=*/0).to(dtype);
+        if (execution_batch > 1) {
+            context_batch = torch::cat({neg.sequence.repeat({execution_batch, 1, 1}),
+                                        pos.sequence.repeat({execution_batch, 1, 1})}, 0).to(dtype);
+            added_cond_batch = torch::cat({added_cond_neg_hr.repeat({execution_batch, 1}),
+                                           added_cond_pos_hr.repeat({execution_batch, 1})}, 0).to(dtype);
+        }
 
         // 4b) Regional conditioning must follow into the hires pass. Without
         //     this, ATTENTION mode loses its scope (hires refines with the
@@ -1744,7 +1764,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
 
 torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
     GenerateParams request, const SDXLPipeline::EncodedPrompts& conditioning,
-    SDXLUNet& unet, bool hires, int width, int height, const torch::Tensor& input, const ClipBPE& tokenizer) {
+    SDXLUNet& unet, bool hires, int width, int height, const torch::Tensor& input,
+    const ClipBPE& tokenizer, int batch_width) {
     SDXLPipeline pipeline(torch::Device(torch::kMeta), prepared.inference_dtype, tokenizer);
     if (request.prediction == PredictionType::Epsilon && prepared.checkpoint->v_pred)
         request.prediction = PredictionType::VPrediction;
@@ -1756,7 +1777,7 @@ torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
         request.hires_upscale = 1.0f;
     }
     (void)sdxl_generate_impl(pipeline, request, &output, &conditioning,
-        hires ? &resume : nullptr, hires ? torch::Tensor{} : input, &unet);
+        hires ? &resume : nullptr, hires ? torch::Tensor{} : input, &unet, batch_width);
     return output.x_final;
 }
 

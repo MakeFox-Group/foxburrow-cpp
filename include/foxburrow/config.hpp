@@ -63,6 +63,8 @@ model_groups_for(const ModelRegistry& registry);
 struct ServerConfig {
     std::string address = "0.0.0.0";
     std::string log_level = "info";
+    // Empty disables activity profiling; otherwise write a TSV on drained shutdown.
+    std::string kernel_profile_path;
     int  port = 15888;
     int  io_threads     = 4;
     int  hasher_threads = 4;

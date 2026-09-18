@@ -836,6 +836,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         spdlog::set_level(spdlog::level::from_str(ini.server.log_level));
+        foxburrow::start_native_kernel_profile(ini.server.kernel_profile_path);
         // Retain the log sink for the process lifetime: CUDA may report errors
         // from background threads and during static resource teardown. The
         // callback makes no CUDA calls and cannot propagate an exception.
@@ -2387,6 +2388,12 @@ int main(int argc, char** argv) {
         initialize_cudnn(cudnnOpsVersionCheck(), "ops");
         initialize_cudnn(cudnnGraphVersionCheck(), "graph");
         foxburrow::preload_registered_cuda_kernels(dev);
+        if (!ini.server.kernel_profile_path.empty()) {
+            // Force the profiler's preallocated context buffers to materialize
+            // before the seal even when ordinary model/library prewarming is off.
+            auto probe = torch::ones({256}, torch::TensorOptions().dtype(torch::kFloat).device(torch::kCUDA, dev));
+            (void)probe.sum().item<float>();
+        }
     }
     // Initialize actual DMA and completion-event state for every retained host
     // buffer before any card's physical budget is measured.
@@ -2587,6 +2594,7 @@ int main(int argc, char** argv) {
             if (arena && !arena->failed_completion()) arena->settle_deferred_releases();
         }
         native_exit_safe = foxburrow::shutdown_video_encoder_pool();
+        foxburrow::finish_native_kernel_profile();
         foxburrow::CpuMeter::instance().stop();
         foxburrow::DemandTracker::instance().detach();
         foxburrow::set_residency_event_bus(nullptr);

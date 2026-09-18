@@ -14,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
+#include <fstream>
+#include <cstring>
 #include <mutex>
 #include <map>
 #include <memory>
@@ -76,6 +78,86 @@ struct Registry {
 Registry& registry() {
     static Registry* const value = new Registry;
     return *value;
+}
+
+constexpr std::size_t kProfileBuffers = 64;
+constexpr std::size_t kProfileBufferBytes = 256 * 1024;
+constexpr std::size_t kProfileKernelNames = 4096;
+constexpr std::uint64_t kProfileRecords = 10000000;
+struct KernelProfile {
+    struct Totals {
+        std::uint64_t count = 0, total_ns = 0, max_ns = 0;
+        std::uint64_t first_ns = 0, last_ns = 0;
+    };
+    std::mutex mutex;
+    std::unique_ptr<std::uint8_t[]> buffers;
+    std::array<bool, kProfileBuffers> busy{};
+    std::map<std::pair<std::uint32_t, std::string>, Totals> kernels;
+    std::ofstream output;
+    std::uint64_t records = 0, omitted = 0, incomplete = 0, refused_buffers = 0, parse_errors = 0;
+    bool active = false;
+};
+KernelProfile& kernel_profile() {
+    // CUPTI may return buffers during library teardown; callback state outlives it.
+    static auto* state = new KernelProfile;
+    return *state;
+}
+
+void CUPTIAPI request_kernel_buffer(std::uint8_t** buffer, std::size_t* size,
+                                    std::size_t* max_records, CUpti_BufferCallbackRequestInfo*) noexcept {
+    *buffer = nullptr;
+    *size = 0;
+    *max_records = 0;
+    auto& state = kernel_profile();
+    std::lock_guard lock(state.mutex);
+    for (std::size_t i = 0; i < kProfileBuffers; ++i) {
+        if (state.busy[i]) continue;
+        state.busy[i] = true;
+        *buffer = state.buffers.get() + i * kProfileBufferBytes;
+        *size = kProfileBufferBytes;
+        return;
+    }
+    ++state.refused_buffers;
+}
+
+void CUPTIAPI complete_kernel_buffer(std::uint8_t* buffer, std::size_t,
+                                     std::size_t valid, CUpti_BufferCallbackCompleteInfo*) noexcept {
+    auto& state = kernel_profile();
+    std::lock_guard lock(state.mutex);
+    try {
+        CUpti_Activity* record = nullptr;
+        CUptiResult result;
+        while ((result = cuptiActivityGetNextRecord_v2(registry().subscriber, buffer, valid, &record)) == CUPTI_SUCCESS) {
+            if (record->kind != CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) continue;
+            const auto& kernel = *reinterpret_cast<const CUpti_ActivityKernel12*>(record);
+            if (kernel.start == 0 || kernel.end <= kernel.start) { ++state.incomplete; continue; }
+            if (state.records >= kProfileRecords) { ++state.omitted; continue; }
+            const char* name = kernel.name ? kernel.name : "<unnamed>";
+            // Bound storage even for generated kernels with arbitrary names.
+            const auto name_size = ::strnlen(name, 2049);
+            if (name_size > 2048) { ++state.omitted; continue; }
+            auto key = std::make_pair(kernel.deviceId, std::string(name, name_size));
+            auto found = state.kernels.find(key);
+            if (found == state.kernels.end()) {
+                if (state.kernels.size() >= kProfileKernelNames) { ++state.omitted; continue; }
+                found = state.kernels.try_emplace(std::move(key)).first;
+            }
+            auto& total = found->second;
+            const auto elapsed = kernel.end - kernel.start;
+            ++total.count;
+            total.total_ns += elapsed;
+            total.max_ns = std::max(total.max_ns, elapsed);
+            total.first_ns = total.first_ns ? std::min(total.first_ns, kernel.start) : kernel.start;
+            total.last_ns = std::max(total.last_ns, kernel.end);
+            ++state.records;
+        }
+        if (result != CUPTI_ERROR_MAX_LIMIT_REACHED) ++state.parse_errors;
+    } catch (...) {
+        ++state.parse_errors;
+    }
+    const auto offset = static_cast<std::size_t>(buffer - state.buffers.get());
+    if (offset < kProfileBuffers * kProfileBufferBytes && offset % kProfileBufferBytes == 0)
+        state.busy[offset / kProfileBufferBytes] = false;
 }
 
 template<class Function>
@@ -589,6 +671,57 @@ void install_native_module_inventory() {
              CUPTI_RUNTIME_TRACE_CBID_cudaFreeHost_v3020, CUPTI_RUNTIME_TRACE_CBID_cudaHostUnregister_v4000})
             checked(cuptiEnableCallback(1, state.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, id), "host allocation callback enable");
     });
+}
+
+void start_native_kernel_profile(const std::string& path) {
+    if (path.empty()) return;
+    auto& state = kernel_profile();
+    if (state.active) throw std::runtime_error("native kernel profile already enabled");
+    state.output.open(path, std::ios::out | std::ios::trunc);
+    if (!state.output) throw std::runtime_error("cannot open native kernel profile: " + path);
+    state.buffers = std::make_unique<std::uint8_t[]>(kProfileBuffers * kProfileBufferBytes);
+    auto subscriber = registry().subscriber;
+    // Preallocate the entire bounded device pool before the boot budget seal.
+    // This prevents profiling buffers from becoming unaccounted runtime growth.
+    std::size_t bytes = 4 * 1024 * 1024, count = 8, size = sizeof(std::size_t);
+    checked(cuptiActivitySetAttribute_v2(subscriber, CUPTI_ACTIVITY_ATTR_DEVICE_BUFFER_SIZE, &size, &bytes), "profile buffer size");
+    checked(cuptiActivitySetAttribute_v2(subscriber, CUPTI_ACTIVITY_ATTR_DEVICE_BUFFER_POOL_LIMIT, &size, &count), "profile pool limit");
+    checked(cuptiActivitySetAttribute_v2(subscriber, CUPTI_ACTIVITY_ATTR_DEVICE_BUFFER_PRE_ALLOCATE_VALUE, &size, &count), "profile preallocation");
+    checked(cuptiActivityRegisterCallbacks_v2(subscriber, request_kernel_buffer, complete_kernel_buffer), "profile callbacks");
+    checked(cuptiActivityEnable_v2(subscriber, CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, nullptr), "profile concurrent kernels");
+    state.active = true;
+    spdlog::warn("[kernel-profile] enabled diagnostic collection; timing includes tracing overhead and boot kernels; output={}", path);
+}
+
+void finish_native_kernel_profile() noexcept {
+    auto& state = kernel_profile();
+    if (!state.active) return;
+    state.active = false;
+    try {
+        checked(cuptiActivityDisable_v2(registry().subscriber, CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, nullptr), "profile disable");
+        checked(cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED), "profile flush");
+        std::size_t dropped = 0;
+        checked(cuptiActivityGetNumDroppedRecords_v2(registry().subscriber, nullptr, 0, &dropped), "profile dropped records");
+        std::lock_guard lock(state.mutex);
+        state.output << "# records=" << state.records << " dropped=" << dropped
+                     << " omitted=" << state.omitted << " incomplete=" << state.incomplete
+                     << " refused_buffers=" << state.refused_buffers << " parse_errors=" << state.parse_errors << '\n';
+        state.output << "device\tcount\ttotal_ns\tmax_ns\tfirst_ns\tlast_ns\tkernel\n";
+        for (const auto& [key, total] : state.kernels) {
+            auto name = key.second;
+            for (auto& ch : name) if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
+            state.output << key.first << '\t' << total.count << '\t' << total.total_ns << '\t'
+                         << total.max_ns << '\t' << total.first_ns << '\t' << total.last_ns << '\t' << name << '\n';
+        }
+        state.output.flush();
+        if (!state.output) throw std::runtime_error("native kernel profile write failed");
+        spdlog::info("[kernel-profile] wrote {} kernel records in {} groups; dropped={} omitted={} incomplete={} refused-buffers={} parse-errors={}",
+                     state.records, state.kernels.size(), dropped, state.omitted, state.incomplete, state.refused_buffers, state.parse_errors);
+    } catch (const std::exception& error) {
+        spdlog::error("[kernel-profile] could not finalize: {}", error.what());
+    } catch (...) {
+        spdlog::error("[kernel-profile] could not finalize");
+    }
 }
 
 void preload_registered_cuda_kernels(int device) {

@@ -130,3 +130,16 @@ sets [defaults] nvenc_max_width=4096 and nvenc_max_height=4096 for persistent
 encoder initialization. Automatic service restarting remains disabled during
 validation. Encoder pool reuse and late-allocation behavior still need real
 workload evidence.
+
+## Optional local kernel timing collection
+
+For a bounded diagnostic run, set `[server] kernel_profile_path` to a local
+TSV output path in the test INI. Empty (the default) disables collection.
+The native CUPTI subscriber records concurrent kernel activity without
+removing residency or allocation diagnostics. Drained shutdown writes
+per-device/kernel counts, summed and maximum durations, first/last timestamps,
+and collection-loss counters. Kernel times overlap under concurrency; their
+sum is not job wall time. Profiling adds overhead, so use a subsequent run
+with the setting empty for acceptance measurements. Buffer pools are bounded
+and initialized before the GPU budget seal. The installed Nsight2026.1 client
+cannot share this subscriber even when the burrow permits multiple subscribers.

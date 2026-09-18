@@ -23,9 +23,14 @@
 #include <unordered_set>
 #include "foxburrow/component_model.hpp"
 #include "foxburrow/image_io.hpp"
+#include "foxburrow/host_tensor_allocation.hpp"
+#include "foxburrow/content_digest.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/image_ops.hpp"
 
 #include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <ATen/Parallel.h>
+#include "foxburrow/cpu_preparation_scope.hpp"
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -795,18 +800,100 @@ torch::Tensor ltx_center_crop_resize(const torch::Tensor& src, int64_t out_h, in
               .permute({1, 2, 0}).contiguous();
 }
 
-torch::Tensor LtxPipeline::prepare_image(const GenerateParams& req, const Geometry& geo,
-                                         c10::ScalarType dtype) {
+namespace {
+ContentKey ltx_image_key(const GenerateParams& req, const LtxImagePreparationPlan& plan) {
+    ContentDigest digest;
+    digest.field("ltx-image-prepare-v1");
+    digest.field(std::string_view(reinterpret_cast<const char*>(req.init_image.data()), req.init_image.size()));
+    digest.integer(plan.height); digest.integer(plan.width);
+    digest.integer(plan.final_height); digest.integer(plan.final_width); digest.integer(static_cast<int>(plan.dtype));
+    return {ModelRef{ModelFamily::LTX, ModelSubkind::LtxTae, "LTX prepared image"}, payload_hash_of(digest.finish())};
+}
+torch::Tensor ltx_prepare_pixels(torch::Tensor decoded, const LtxImagePreparationPlan& plan,
+    const ImageStorageAllocator& allocate, MetaAllocationTraceScope* trace = nullptr,
+    std::size_t* native_overlap = nullptr) {
+    auto image = to_rgb_hwc(std::move(decoded));
+    image = ltx_center_crop_resize(image, plan.height, plan.width);
+    if (image.size(0) != plan.final_height || image.size(1) != plan.final_width) {
+        auto resized = lanczos_resize_u8(image, plan.final_height, plan.final_width,
+                                        allocate, plan.resize_scratch_bytes);
+        if (trace && native_overlap)
+            *native_overlap = checked_resource_add(trace->live_bytes(), plan.resize_scratch_bytes);
+        image = std::move(resized);
+    }
+    auto normalized = image.permute({2, 0, 1}).to(torch::kFloat32);
+    // Explicit same-device scalar storage participates in both the Meta trace
+    // and physical claim; a wrapped host Scalar would be invisible to Meta.
+    const auto denominator = torch::full({}, 255.0f, normalized.options());
+    normalized.div_(denominator);
+    return normalized.to(plan.dtype).unsqueeze(0).unsqueeze(0).contiguous();
+}
+class LtxPreparedImageModel final : public HostOnlyModel {
+public:
+    LtxPreparedImageModel(ContentKey key, std::shared_ptr<const PreparedLtxImage> value)
+        : HostOnlyModel(std::move(key)), image(std::move(value)) {}
+    std::size_t host_bytes() const noexcept override { return image->storage->capacity(); }
+    void for_each_host_alloc(const HostAllocationVisitor& visit) const override {
+        visit(image->storage.get(), image->storage->capacity(), image->storage->accounting_owner());
+    }
+    const std::shared_ptr<const PreparedLtxImage> image;
+};
+}
+LtxImagePreparationPlan LtxPipeline::plan_image(const GenerateParams& req, const Geometry& geo,
+                                               c10::ScalarType dtype) {
+    if (fb::ExecutionScope::current()) throw std::logic_error("image planning cannot occupy a GPU lane");
     torch::NoGradGuard no_grad;
+    CpuPreparationThreadScope local_tensor_work;
     if (req.init_image.empty()) throw std::logic_error("LTX image preparation has no source image");
-    auto image = to_rgb_hwc(decode_image_bytes(req.init_image, false));
-    image = ltx_center_crop_resize(image, geo.height, geo.width);
-    if (image.size(0) != geo.blh * LtxVideoVAEImpl::kSpatialScale ||
-        image.size(1) != geo.blw * LtxVideoVAEImpl::kSpatialScale)
-        image = lanczos_resize_u8(image, geo.blh * LtxVideoVAEImpl::kSpatialScale,
-                                 geo.blw * LtxVideoVAEImpl::kSpatialScale);
-    return image.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f)
-                .to(dtype).unsqueeze(0).unsqueeze(0).contiguous();
+    LtxImagePreparationPlan plan;
+    plan.decode = plan_image_decode(req.init_image.data(), req.init_image.size());
+    plan.height = geo.height; plan.width = geo.width;
+    plan.final_height = geo.blh * LtxVideoVAEImpl::kSpatialScale;
+    plan.final_width = geo.blw * LtxVideoVAEImpl::kSpatialScale;
+    plan.dtype = dtype; plan.key = ltx_image_key(req, plan);
+    plan.resize_scratch_bytes = plan_lanczos_resize_u8(plan.height, plan.width, 3,
+                                                      plan.final_height, plan.final_width);
+    // The decoded tensor remains owned throughout the transform. It is priced
+    // separately from ATen's real expression trace and the native resize arena.
+    auto decoded = torch::empty({plan.decode.height, plan.decode.width, plan.decode.channels},
+                                torch::TensorOptions().dtype(torch::kUInt8).device(torch::kMeta));
+    MetaAllocationTraceScope trace(256);
+    std::size_t native_overlap = 0;
+    auto output = ltx_prepare_pixels(decoded, plan, {}, &trace, &native_overlap);
+    plan.tensor_peak_bytes = trace.peak_bytes();
+    plan.destination_bytes = HostWeightSlab::aligned_bytes(output.nbytes());
+    plan.peak_bytes = std::max(plan.decode.peak_bytes,
+        checked_resource_add(plan.decode.output_bytes, std::max(plan.tensor_peak_bytes, native_overlap)));
+    return plan;
+}
+std::shared_ptr<const PreparedLtxImage> LtxPipeline::prepare_image(
+    const GenerateParams& req, const LtxImagePreparationPlan& plan) {
+    if (fb::ExecutionScope::current()) throw std::logic_error("image preparation cannot occupy a GPU lane");
+    if (ltx_image_key(req, plan) != plan.key) throw std::logic_error("LTX image changed after preparation planning");
+    torch::NoGradGuard no_grad;
+    // The admitted tensor allocator is local to this CPU preparation lane.
+    // Keep ATen scratch allocation on that lane; independent image stages can
+    // still run concurrently without changing global intra-op settings.
+    CpuPreparationThreadScope local_tensor_work;
+    auto& pool = ModelCache::system().pool_for(plan.key.type());
+    const auto base = pool.get_or_prepare(plan.key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
+        // Per-allocation claims split the already admitted outer promise;
+        // scratch releases return its reusable credit before the next phase.
+        ModelPool::Transaction transaction(pool, plan.peak_bytes);
+        preparation.reserve(0);
+        const auto allocate = pool.storage_allocator(plan.key);
+        const auto decoded = decode_image_bytes(req.init_image.data(), req.init_image.size(), plan.decode, allocate);
+        HostTensorAllocationScope tensors(allocate, plan.tensor_peak_bytes);
+        auto image = std::make_shared<PreparedLtxImage>();
+        image->pixels = ltx_prepare_pixels(decoded, plan, allocate);
+        image->storage = host_tensor_storage(image->pixels);
+        if (!image->storage || image->storage->capacity() != plan.destination_bytes)
+            throw std::logic_error("LTX image output lost its funded tensor storage");
+        return std::make_shared<LtxPreparedImageModel>(plan.key, std::move(image));
+    });
+    const auto model = std::dynamic_pointer_cast<LtxPreparedImageModel>(base);
+    if (!model) throw std::logic_error("LTX image preparation key returned a different model type");
+    return std::shared_ptr<const PreparedLtxImage>(model, model->image.get());
 }
 
 torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams&, const Geometry& geo,

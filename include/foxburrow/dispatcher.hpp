@@ -41,6 +41,12 @@ class Job;
 class GenerateJob;
 struct PreparedSdxlWeights;
 struct LtxTextPreparationPlan;
+// Synchronous derived work priced with all source prerequisites. Only output
+// metadata enters a deferred admission predicate; publish never survives a try.
+struct HostPreparationStep {
+    ModelSource::PreparationOutput output;
+    std::function<void(PreparedHostStorage&)> publish;
+};
 
 struct VlmWeightLayout {
     std::size_t resident_bytes = 0;
@@ -183,7 +189,8 @@ public:
     void prepare_generate_host(GenerateParams& req, Job& owner);
     std::shared_ptr<PreparedHostStorage> prepare_generate_stage_host(
         const PreparedGenerateHost& prepared, const std::vector<ModelSubkind>& components,
-        const LtxTextPreparationPlan* ltx_text_plan = nullptr);
+        const LtxTextPreparationPlan* ltx_text_plan = nullptr,
+        const HostPreparationStep* additional = nullptr);
     // Scheduler-only warm lookup: no file-content reads, waits or materialisation.
     void try_prepare_sdxl_identity(GenerateJob& job);
 

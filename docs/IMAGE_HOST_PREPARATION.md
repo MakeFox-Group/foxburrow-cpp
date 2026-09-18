@@ -73,3 +73,43 @@ PNG/JPEG uploads including grayscale, alpha, 16-bit PNG, palette, Adam7,
 progressive JPEG and CMYK, plus resize/crop and cancellation under finite host
 pressure. An exact native allocation-plan mismatch is a failure, even when the
 machine has enough unused RAM to finish.
+
+## Source implementation, 2026-09-17 follow-up (not runtime proof)
+
+PNG/JPEG now have explicit decoder plans. PNG counts inflated output symbols
+through a fixed-size IDAT reader and canonical Huffman tables; no concatenated
+compressed copy or inflated image is created by planning. JPEG uses the bundled
+header parser on the stack and prices MCU planes, progressive coefficients,
+resampling rows and output. Hooks split physical claims, enforce the plan, and
+preserve the first allocator failure until native cleanup finishes. The decoded
+output directly owns its slab; ordinary shared decoder callers also no longer
+copy an entire native image into a second tensor.
+
+Native Lanczos planning invokes the bundled sampler layout calculation with a
+query allocator that returns before allocating or touching pixels. LTX replays
+the real preprocessing expressions on Meta with the host allocator's 256-byte
+alignment. The physical CPU tensor allocator splits the same host transaction
+and tensor deleters retain slab claims after scopes and models disappear. A
+shared preparation thread scope controls only the current OpenMP/MKL task, so
+ATen allocations cannot escape its thread-local funded scope. It also selects
+the RGB bilinear implementation without private index/weight tensor arrays.
+This replaces the former private bake-worker thread guard. ATen lazy thread
+initialization completes before the local limit is installed.
+
+LTX image output participates in the same source-plus-derived recipe as its
+VAE source. A metadata-only whole-recipe predicate prices the complete cold
+source and image peak, or protects the actual warm output. The synchronous
+publisher cannot escape into deferred predicates. Successful images remain
+owned by their pooled model and stage bus until asynchronous consumers finish.
+
+Remaining blockers: no consolidated build or real image workload has proved
+these changes; PNG/JPEG variants and finite-pressure cancellation are still
+required. Other previously accepted stb formats do not yet have funded plans;
+LTX reports that unsupported planning explicitly, so equivalent format support
+is still a release blocker. Other families still use ordinary decode and need
+CPU-stage migration. Encoded upload ownership, tokenizer/codec C++ metadata,
+oversized final image/output windowing and native allocations outside the
+selected operators remain unfinished. Raw CPU allocation within a funded scope
+is rejected by ATen's non-simple-context check; ordinary raw callers retain
+the original allocator/deleter path. Supporting funded raw consumers requires
+an explicit ownership mechanism before adding such operators to this scope.

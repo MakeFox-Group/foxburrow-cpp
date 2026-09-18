@@ -33,13 +33,24 @@ public:
         try {
             if (old > state->limit || bytes > state->limit - old)
                 throw std::logic_error("CPU preprocessing exceeded its tensor allocation plan");
-            auto storage = HostWeightSlab::make(bytes, state->allocate(bytes));
+            auto claim = state->allocate(bytes);
+            if (!claim) throw std::logic_error("CPU preprocessing received an unfunded allocation claim");
+            auto storage = HostWeightSlab::make(bytes, std::move(claim));
             if (!storage) throw std::bad_alloc();
             auto owner = std::make_unique<HostTensorAllocation>();
             owner->state = state; owner->storage = std::move(storage);
             void* pointer = owner->storage->data();
             return {pointer, owner.release(), free_host_tensor, c10::Device(c10::DeviceType::CPU)};
         } catch (...) { state->live.fetch_sub(bytes, std::memory_order_relaxed); throw; }
+    }
+    c10::DeleterFnPtr raw_deleter() const override {
+        // Stock raw allocations outside a funded scope keep their original
+        // address/deleter contract. Scoped storage has a non-simple context;
+        // raw_allocate's own check rejects that unsupported use before release.
+        return fallback->raw_deleter();
+    }
+    bool is_simple_data_ptr(const c10::DataPtr& pointer) const override {
+        return pointer.get_deleter() != free_host_tensor && fallback->is_simple_data_ptr(pointer);
     }
     void copy_data(void* destination, const void* source, std::size_t bytes) const override {
         fallback->copy_data(destination, source, bytes);

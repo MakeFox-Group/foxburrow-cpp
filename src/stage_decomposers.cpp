@@ -227,19 +227,29 @@ public:
                 ? std::optional<std::string>(req.negative_prompt) : std::nullopt;
             ltx_text_plan = plan_ltx_text(prepared->bundle.text_encoder, req.positive_prompt, negative);
         }
+        std::optional<LtxImagePreparationPlan> image_plan;
+        std::optional<HostPreparationStep> image_step;
+        std::shared_ptr<const PreparedLtxImage> prepared_image;
+        if (target->op_tag() == "ltx_image_encode") {
+            image_plan = LtxPipeline::plan_image(job->params(),
+                LtxPipeline::geometry_for(job->params()), torch::kBFloat16);
+            image_step = HostPreparationStep{
+                {image_plan->key, image_plan->destination_bytes, image_plan->peak_bytes},
+                [&](PreparedHostStorage& result) {
+                    prepared_image = LtxPipeline::prepare_image(job->params(), *image_plan);
+                    result.prepared_inputs.push_back(prepared_image);
+                }};
+        }
         auto storage = dispatcher->prepare_generate_stage_host(*prepared, components,
-            ltx_text_plan ? &*ltx_text_plan : nullptr);
+            ltx_text_plan ? &*ltx_text_plan : nullptr, image_step ? &*image_step : nullptr);
+        if (prepared_image)
+            bus.publish(id(), 0, prepared_image->pixels, torch::Device(torch::kCPU));
         try {
             if (target->op_tag().find("esrgan") != std::string::npos) {
                 const auto& requested = job->params().hires_upscaler;
                 const auto name = requested.empty() || requested == "latent"
                     ? std::string("RealESRGAN_x2plus") : requested;
                 storage->owners.push_back(global_upscaler_cache().prepare(name));
-            }
-            if (target->op_tag() == "ltx_image_encode") {
-                const auto image = LtxPipeline::prepare_image(job->params(),
-                    LtxPipeline::geometry_for(job->params()), torch::kBFloat16);
-                bus.publish(id(), 0, image, torch::Device(torch::kCPU));
             }
         } catch (const HostCapacityUnavailable& blocked) {
             if (!storage->can_admit_additional) throw;

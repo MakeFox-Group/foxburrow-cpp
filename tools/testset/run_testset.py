@@ -13,11 +13,13 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import struct
 from fractions import Fraction
 import tempfile
 import threading
 import time
 import uuid
+import zlib
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
@@ -36,13 +38,13 @@ TRIPWIRE = re.compile(
     r"\[execution-plan\].*requested=|allocation exceeds its committed resource plan|"
     r"workspace is absent from committed stage plan", re.IGNORECASE)
 
-def fixture(w, h):
-    key = (int(w), int(h))
+def fixture(w, h, image_format="png"):
+    key = (int(w), int(h), image_format)
     with _fixture_lock:
         if key in _fixtures: return _fixtures[key]
     import numpy as np
     from PIL import Image
-    w, h = key
+    w, h, image_format = key
     rng = np.random.default_rng(20260822)   # fixed: same noise on every machine
     yy, xx = np.mgrid[0:h, 0:w]
     img = np.zeros((h, w, 3), np.float32)
@@ -53,8 +55,34 @@ def fixture(w, h):
     disc = ((xx - cx) ** 2 + (yy - cy) ** 2) <= r * r
     img[disc] = (0.95, 0.35, 0.15)
     img += rng.normal(0.0, 0.03, img.shape).astype(np.float32)
-    path = os.path.join(FIXTURE_DIR, f"fb_testset_fixture_{w}x{h}.png")
-    Image.fromarray(np.clip(img * 255.0, 0, 255).astype(np.uint8)).save(path)
+    pixels = np.clip(img * 255.0, 0, 255).astype(np.uint8)
+    picture = Image.fromarray(pixels)
+    suffix = "jpg" if image_format.startswith("jpeg") else "png"
+    path = os.path.join(FIXTURE_DIR, f"fb_testset_fixture_{w}x{h}_{image_format}.{suffix}")
+    if image_format == "png-adam7":
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        scanlines = bytearray()
+        for x, y, dx, dy in ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8),
+                              (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)):
+            if x >= w or y >= h:
+                continue
+            for row in pixels[y::dy, x::dx]:
+                scanlines.extend(b"\0" + row.tobytes())
+        Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 1)) +
+            chunk(b"IDAT", zlib.compress(scanlines)) + chunk(b"IEND", b""))
+    elif image_format in ("png", "png-gray", "png-rgba", "png-palette", "png16"):
+        if image_format == "png-gray": picture = picture.convert("L")
+        elif image_format == "png-rgba": picture = picture.convert("RGBA")
+        elif image_format == "png-palette": picture = picture.quantize(colors=64)
+        elif image_format == "png16": picture = Image.fromarray(pixels[..., 0].astype(np.uint16) * 257)
+        picture.save(path, format="PNG")
+    elif image_format in ("jpeg", "jpeg-progressive", "jpeg-cmyk"):
+        if image_format == "jpeg-cmyk": picture = picture.convert("CMYK")
+        picture.save(path, format="JPEG", quality=90, progressive=image_format == "jpeg-progressive")
+    else:
+        raise ValueError("unsupported input fixture format: " + image_format)
     with _fixture_lock:
         _fixtures[key] = path
     return path
@@ -246,7 +274,9 @@ async def attempt(job, url, job_id, req_id, deadline, payload, on_accepted=None)
 async def run_job(job, url, job_id, deadline_s, on_accepted=None):
     payload = b""
     if job["kind"] in ("upscale", "bgremove", "img2img", "tag", "caption"):
-        path = fixture(job.get("width", 1024), job.get("height", 1024))
+        path = fixture(job.get("_input_width", job.get("width", 1024)),
+                       job.get("_input_height", job.get("height", 1024)),
+                       job.get("_input_format", "png"))
         payload = Path(path).read_bytes()
     # Synthetic input construction is client setup, not burrow execution.
     started_ns = time.monotonic_ns()
@@ -265,6 +295,7 @@ async def run_job(job, url, job_id, deadline_s, on_accepted=None):
         if result["status"] == "ok" or result.get("accepted") or not retryable:
             return {**result, "wall_s": round(time.monotonic() - start, 3),
                     "request_started_ns": started_ns,
+                    "input_bytes": len(payload), "input_sha256": hashlib.sha256(payload).hexdigest(),
                     "readiness_refusals": refused}
         refused += 1
         remaining = deadline - time.monotonic()

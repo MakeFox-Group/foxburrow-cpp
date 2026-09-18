@@ -146,6 +146,8 @@ ImageDecodePlan plan_png(const std::uint8_t* data, std::size_t len, bool rgba) {
     stbi__context context; stbi__start_mem(&context, data, static_cast<int>(len));
     int width = 0, height = 0, channels = 0;
     if (!stbi__png_info(&context, &width, &height, &channels)) invalid_codec_plan();
+    if (const auto limit = max_input_edge_limit(); limit > 0 && (width > limit || height > limit))
+        throw std::runtime_error("image_io: source exceeds configured max_input_edge");
     int depth = 0, color = 0, interlace = 0; bool iphone = false, transparency = false, end = false;
     std::size_t capacity = 0, encoded = 0, peak = 0;
     for (std::size_t offset = 8; !end;) {

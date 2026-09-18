@@ -300,3 +300,14 @@ BUILD DEPENDENCY RELEASE BLOCKER:
     fallback observed at3GiB, no capacity excess or scoped tripwires.
 [ ] Extend bounded host proof to transformed LoRA/FP8 sources, GPU streaming,
     cancellation/replacement and other required families.
+
+[x] Implement source-specific PNG/JPEG native allocation plans and funded
+    decoder hooks; adopt decoded pixels without a duplicate full image.
+[x] Compose LTX VAE-source and CPU image preparation in one host recipe;
+    trace tensor lifetimes and price native Lanczos sampler storage separately.
+[ ] Build and prove actual LTX image work across PNG/JPEG variants, crop/resize,
+    finite host pressure, cancellation and successful output ownership.
+[ ] Restore funded planning for other previously accepted image formats;
+    migrate remaining family image/mask decoding out of GPU execution stages.
+[ ] Fund upload/tokenizer metadata and oversized image/master working windows;
+    PNG/JPEG/LTX source changes do not establish universal admission.

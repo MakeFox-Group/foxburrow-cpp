@@ -21,7 +21,9 @@ void* codec_malloc(std::size_t bytes) noexcept {
         const auto aligned = foxburrow::HostWeightSlab::aligned_bytes(bytes);
         if (aligned > scope.limit - scope.bytes)
             throw std::logic_error("image decoder exceeded its native allocation plan");
-        auto slab = foxburrow::HostWeightSlab::make(aligned, scope.allocate(aligned));
+        auto claim = scope.allocate(aligned);
+        if (!claim) throw std::logic_error("image decoder received an unfunded allocation claim");
+        auto slab = foxburrow::HostWeightSlab::make(aligned, std::move(claim));
         if (!slab) throw std::bad_alloc();
         void* pointer = slab->data();
         scope.live.emplace(pointer, std::move(slab));
@@ -95,6 +97,8 @@ int max_input_edge_limit() {
 torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
                                  bool prefer_rgba)
 {
+    if (!data || len == 0 || len > static_cast<std::size_t>(INT_MAX))
+        throw std::invalid_argument("image_io: invalid encoded image length");
     int W = 0, H = 0, C_in = 0;
     const int desired = prefer_rgba ? 4 : 0;   // 0 = use source channels
 
@@ -122,13 +126,12 @@ torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
         throw std::runtime_error(std::string("image_io: stbi_load failed: ") +
                                  stbi_failure_reason());
     }
-    // RAII the stb buffer so torch::empty (which can throw on CPU OOM) and
-    // the memcpy can't leak the decoded H*W*C image on the exception path.
-    std::unique_ptr<unsigned char, void(*)(void*)> pixels(raw, stbi_image_free);
+    // Adopt native pixels directly; shared ownership also covers exceptions
+    // while constructing the tensor's storage object.
+    std::shared_ptr<unsigned char> pixels(raw, [](void* pointer) { std::free(pointer); });
     const int C_out = (desired > 0) ? desired : C_in;
     auto t = torch::from_blob(raw, {H, W, C_out},
-        [](void* pointer) { std::free(pointer); }, torch::TensorOptions().dtype(torch::kByte));
-    pixels.release();
+        [pixels = std::move(pixels)](void*) {}, torch::TensorOptions().dtype(torch::kByte));
     return t;
 }
 

@@ -1993,7 +1993,7 @@ void Dispatcher::prepare_generate_host(GenerateParams& req, Job& owner) {
 
 std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
     const PreparedGenerateHost& prepared, const std::vector<ModelSubkind>& components,
-    const LtxTextPreparationPlan* ltx_text_plan) {
+    const LtxTextPreparationPlan* ltx_text_plan, const HostPreparationStep* additional) {
     const auto family_dtype = prepared.family == ModelFamily::Anima ? c10::kBFloat16 : config_.inference_dtype;
     auto storage = std::make_shared<PreparedHostStorage>();
     std::vector<const ModelSource*> sources;
@@ -2052,6 +2052,10 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
             std::find(components.begin(), components.end(), ModelSubkind::LtxGemma) == components.end())
             throw std::logic_error("LTX prompt gather has no matching source preparation stage");
         outputs.push_back({ltx_text_plan->key, ltx_text_plan->destination_bytes, ltx_text_plan->destination_bytes});
+    }
+    if (additional) {
+        if (!additional->publish) throw std::logic_error("derived host preparation has no publisher");
+        outputs.push_back(additional->output);
     }
     std::vector<ModelSource::PreparationRequest> source_requests;
     for (const auto* source : sources) {
@@ -2113,6 +2117,7 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
             }
             if (ltx_text_plan)
                 storage->prepared_inputs.push_back(prepare_ltx_text(prepared.bundle.text_encoder, *ltx_text_plan));
+            if (additional) additional->publish(*storage);
         });
     storage->owners.insert(storage->owners.end(), std::make_move_iterator(source_owners.begin()),
                            std::make_move_iterator(source_owners.end()));

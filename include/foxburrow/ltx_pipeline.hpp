@@ -18,6 +18,7 @@
 // the TAE.
 
 #include "foxburrow/residency.hpp"
+#include "foxburrow/image_io.hpp"
 #include <initializer_list>
 #include "foxburrow/gemma3_tokenizer.hpp"
 #include "foxburrow/job_params.hpp"
@@ -39,6 +40,19 @@
 #include <vector>
 
 namespace foxburrow {
+
+struct LtxImagePreparationPlan {
+    ContentKey key;
+    ImageDecodePlan decode;
+    int height = 0, width = 0, final_height = 0, final_width = 0;
+    c10::ScalarType dtype = c10::kBFloat16;
+    std::size_t tensor_peak_bytes = 0, resize_scratch_bytes = 0;
+    std::size_t peak_bytes = 0, destination_bytes = 0;
+};
+struct PreparedLtxImage {
+    torch::Tensor pixels;
+    std::shared_ptr<HostWeightSlab> storage;
+};
 
 // Snap to what the TAE can represent: dims /32, frames to the nearest 8N-7.
 // Resolved paths of the four LTX weight files, so the dispatcher can pull them
@@ -184,8 +198,10 @@ public:
     // text encode and on a TAE-warm card rather than the Gemma-warm one.
     torch::Tensor stage_image_encode(const GenerateParams& req, const Geometry& geo,
                                      const torch::Tensor& image);
-    static torch::Tensor prepare_image(const GenerateParams& req, const Geometry& geo,
-                                       c10::ScalarType dtype);
+    static LtxImagePreparationPlan plan_image(const GenerateParams& req, const Geometry& geo,
+                                              c10::ScalarType dtype);
+    static std::shared_ptr<const PreparedLtxImage> prepare_image(
+        const GenerateParams& req, const LtxImagePreparationPlan& plan);
 
     // Guide strength for I2V. The blueprint's base pass uses 0.7: the guide
     // frames get denoise_mask = 1 - strength, so their timestep is

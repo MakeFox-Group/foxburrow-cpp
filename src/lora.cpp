@@ -5,6 +5,7 @@
 #include "foxburrow/cuda_arena.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // emptyStockCache for the bake flushes
 #include "foxburrow/thread_guard.hpp"
+#include "foxburrow/cpu_preparation_scope.hpp"
 #include "foxburrow/lora_bake.hpp"
 #include "foxburrow/pipeline.hpp"
 
@@ -1031,38 +1032,7 @@ static inline unsigned long long ns_elapsed(std::chrono::steady_clock::time_poin
 // serialized unrelated image preparation and pageable H2D staging copies.
 // Resolve the loaded libtorch runtime's APIs rather than linking another
 // OpenMP/MKL runtime whose thread settings would control the wrong library.
-struct BakeWorkerIntraopGuard {
-    struct Runtime {
-        using Get = int (*)();
-        using Set = void (*)(int);
-        using Local = int (*)(int);
-        Get omp_get = reinterpret_cast<Get>(dlsym(RTLD_DEFAULT, "omp_get_max_threads"));
-        Set omp_set = reinterpret_cast<Set>(dlsym(RTLD_DEFAULT, "omp_set_num_threads"));
-        Local mkl_local = reinterpret_cast<Local>(dlsym(RTLD_DEFAULT, "MKL_Set_Num_Threads_Local"));
-        Runtime() {
-            if (!omp_get || !omp_set || !mkl_local)
-                throw std::runtime_error("LoRA CPU workers require thread-local OpenMP and MKL controls");
-        }
-    };
-    static const Runtime& runtime() { static const Runtime value; return value; }
-    const Runtime& api = runtime();
-    int previous_omp = 0;
-    int previous_mkl = 0;
-    BakeWorkerIntraopGuard() {
-        // Complete ATen's first-use initialization before installing the local
-        // limits, or its lazy initialization can overwrite them mid-operation.
-        at::init_num_threads();
-        previous_omp = api.omp_get();
-        previous_mkl = api.mkl_local(1);
-        api.omp_set(1);
-    }
-    ~BakeWorkerIntraopGuard() {
-        api.omp_set(previous_omp);
-        api.mkl_local(previous_mkl);
-    }
-    BakeWorkerIntraopGuard(const BakeWorkerIntraopGuard&) = delete;
-    BakeWorkerIntraopGuard& operator=(const BakeWorkerIntraopGuard&) = delete;
-};
+
 
 // Fast path for the COMMON plain low-rank LoRA on a 2-D weight: fuse
 // W += (scale·alpha/rank)·(up @ down) via addmm_ — NO full-weight delta is
@@ -1597,7 +1567,7 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
     std::vector<torch::Tensor> outputs(plan.rows.size());
     std::atomic<std::size_t> next{0};
     auto worker = [&] {
-        BakeWorkerIntraopGuard intraop_guard;
+        CpuPreparationThreadScope intraop_guard;
         torch::NoGradGuard no_grad;
         g_tl_bake = {};
         const auto begin = std::chrono::steady_clock::now();
@@ -1840,7 +1810,7 @@ std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
         std::vector<std::vector<PreparedLoraFactor>> outputs(rows.size());
         std::atomic<std::size_t> next{0};
         run_pool(workers, [&] {
-            BakeWorkerIntraopGuard intraop_guard;
+            CpuPreparationThreadScope intraop_guard;
             torch::NoGradGuard worker_no_grad;
             for (;;) {
                 const auto index = next.fetch_add(1);

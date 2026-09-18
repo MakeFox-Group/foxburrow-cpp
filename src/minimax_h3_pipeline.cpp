@@ -542,6 +542,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         auto loaded = h3_dit_cache().get(payload, device_, dtype_, "h3_dit", "H3-DiT", 0.5,
             ds.path(), [ds, sources, loras, streamed, depth](MinimaxH3DiT& model, torch::Device device,
                 c10::ScalarType dtype, const std::shared_ptr<const Weights>& host) {
+                ComponentLoadScope load_scope(StageKind::LOAD_DIT, "H3-DiT");
                 if (!host) throw std::logic_error("H3 DiT has no prepared host master");
                 const WeightSource source(*host);
                 auto config = MinimaxH3DiTImpl::config_from_file(source);

@@ -1495,7 +1495,10 @@ void Gpu::release_job_reservation(const std::string& job, std::uint64_t attempt)
     if (found == job_reservations_.end()) return;
     const bool claimed = std::any_of(stage_claims_.begin(), stage_claims_.end(),
         [&](const auto& item) {
-            return item.second.job == job && item.second.attempt == attempt;
+            return std::any_of(item.second.members.begin(), item.second.members.end(),
+                [&](const auto& member) {
+                    return member.job == job && member.attempt == attempt;
+                });
         });
     if (claimed) {
         // Migration establishes the destination before retiring the source.
@@ -1517,7 +1520,10 @@ void Gpu::mark_job_reservation_terminal(const std::string& job, std::uint64_t at
     if (reservation == job_reservations_.end()) return;
     const bool claimed = std::any_of(stage_claims_.begin(), stage_claims_.end(),
         [&](const auto& item) {
-            return item.second.job == job && item.second.attempt == attempt;
+            return std::any_of(item.second.members.begin(), item.second.members.end(),
+                [&](const auto& member) {
+                    return member.job == job && member.attempt == attempt;
+                });
         });
     if (claimed) reservation->second.terminal = true;
     else {

@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace foxburrow {
+class CudnnAttentionPlan;
 
 struct AttentionGeometry {
     std::int64_t batch = 1, heads = 1, kv_heads = 1;
@@ -21,9 +22,10 @@ struct AttentionGeometry {
     std::vector<std::int64_t> mask_shape;
     // Storage for normalizing non-contiguous inputs is explicitly funded.
     bool normalize_inputs = true;
+    bool requires_lse = false;
 };
 
-enum class AttentionBackend { Empty, Flash, Efficient, Math };
+enum class AttentionBackend { Empty, Flash, Efficient, Math, Cudnn };
 
 class AttentionPlan final {
 public:
@@ -38,6 +40,7 @@ public:
                        const at::Tensor& v, const std::optional<at::Tensor>& mask,
                        std::optional<double> scale) const;
 private:
+    std::shared_ptr<const CudnnAttentionPlan> cudnn_;
     int device_ = -1;
     AttentionGeometry geometry_;
     AttentionBackend backend_ = AttentionBackend::Math;

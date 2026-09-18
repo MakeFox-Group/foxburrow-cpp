@@ -400,3 +400,18 @@ UNPROFILED RESULTS AND COMPARISON HARNESS
     single-node API since 9.13), with workspace and exact layout planning before
     execution. Check SM120 eligibility and native executable lifetimes. No
     precision reduction or skipped denoising. This backend is NOT implemented.
+
+NATIVE SDPA IMPLEMENTATION — SOURCE REVIEW / BUILD PENDING
+
+[x] Add cuDNN single-node attention planning for unmasked equal-head FP16/BF16
+    width-64 geometry on SM120. Capability selection happens before admission;
+    unsupported native plans retain existing declared attention alternatives.
+[x] Query exact native workspace and execute identical B,T,H,D normalization
+    and output strides in metadata/runtime. Misaligned views clone explicitly.
+    Preserve FP16/BF16; reject engine notes that down-convert inputs.
+[x] Keep per-thread native executables, fixed workspace after deserialization,
+    and allocator-owned completion retention/deferred descriptor destruction.
+[x] Distinguish LSE-required plans so partial attention remains on its declared
+    Flash implementation; full attention must not break LSE consumers.
+[ ] Review/build then real daemon acceptance. Native support, pixel quality,
+    memory accounting, performance and concurrency are not yet proven.

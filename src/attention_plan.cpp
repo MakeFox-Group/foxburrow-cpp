@@ -1,4 +1,5 @@
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/cudnn_attention_plan.hpp"
 #include "foxburrow/size_class.hpp"
 
 #include "foxburrow/cuda_allocator.hpp"
@@ -38,7 +39,8 @@ bool same_geometry(const AttentionGeometry& a, const AttentionGeometry& b) {
         a.query_tokens == b.query_tokens && a.key_tokens == b.key_tokens &&
         a.query_width == b.query_width && a.value_width == b.value_width &&
         a.dtype == b.dtype && a.causal == b.causal && a.has_mask == b.has_mask &&
-        a.boolean_mask == b.boolean_mask && a.gqa == b.gqa && a.mask_shape == b.mask_shape;
+        a.boolean_mask == b.boolean_mask && a.gqa == b.gqa && a.mask_shape == b.mask_shape
+        && a.requires_lse == b.requires_lse;
 }
 std::vector<std::int64_t> mask_shape(const AttentionGeometry& g) {
     if (g.mask_shape.empty() || g.mask_shape.size() > 4)
@@ -204,6 +206,14 @@ std::shared_ptr<const AttentionPlan> prepare_attention(int device,
     const auto k = metadata(device, {g.batch, g.kv_heads, g.key_tokens, g.query_width}, g.dtype);
     const auto v = metadata(device, {g.batch, g.kv_heads, g.key_tokens, g.value_width}, g.dtype);
     sdp::sdp_params parameters{q, k, v, {}, 0.0, g.causal, g.gqa};
+    if (!query_tile) {
+        if (auto native = prepare_cudnn_attention(device, g)) {
+            plan->backend_ = AttentionBackend::Cudnn;
+            reserve_buffer(native->workspace_bytes());
+            plan->cudnn_ = std::move(native);
+            return plan;
+        }
+    }
     if (!g.has_mask && !query_tile && g.query_width == g.value_width &&
         g.query_width % 8 == 0 && sdp::can_use_flash_attention(parameters, false)) {
         plan->backend_ = AttentionBackend::Flash;
@@ -265,11 +275,14 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
             c10::str(query.sizes(), " strides=", query.strides()),
             c10::str(key.sizes(), " strides=", key.strides()),
             c10::str(value.sizes(), " strides=", value.strides()));
-    const auto incoming = geometry_of(query, key, value, mask, g.causal, g.gqa);
+    auto incoming = geometry_of(query, key, value, mask, g.causal, g.gqa);
+    incoming.requires_lse = g.requires_lse;
     if (!(query.is_meta() ? same_geometry(g, incoming) : matches(query.get_device(), incoming)))
         throw std::logic_error("attention execution differs from its committed geometry");
     if (backend_ == AttentionBackend::Empty)
         return at::zeros({g.batch, g.heads, g.query_tokens, g.value_width}, query.options());
+    if (backend_ == AttentionBackend::Cudnn)
+        return cudnn_->execute(query, key, value, scale);
     const auto normalize = [&](const at::Tensor& input) {
         const bool math_copy = backend_ == AttentionBackend::Math && !input.is_contiguous();
         // Flash accepts strided heads and sequence slices. Preserve KV-cache
@@ -378,7 +391,8 @@ at::Tensor managed_attention(const at::Tensor& q, const at::Tensor& k,
 
 std::pair<at::Tensor, at::Tensor> managed_flash_attention_lse(const at::Tensor& q,
     const at::Tensor& k, const at::Tensor& v, bool causal, std::optional<double> scale) {
-    const auto geometry = geometry_of(q, k, v, {}, causal, q.size(1) != k.size(1));
+    auto geometry = geometry_of(q, k, v, {}, causal, q.size(1) != k.size(1));
+    geometry.requires_lse = true;
     if (q.is_meta()) {
         auto* scope = MetaOperatorPlanningScope::current();
         if (!scope) throw std::logic_error("partial attention metadata requires native planning");

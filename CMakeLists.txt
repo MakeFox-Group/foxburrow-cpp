@@ -336,6 +336,7 @@ add_library(foxburrow_core STATIC
     src/image_family_resource_plan.cpp
     src/bgremover_resource_plan.cpp
     src/attention_plan.cpp
+    src/cudnn_attention_plan.cpp
     src/attention_kernel_plan.cu
     src/convolution_plan.cpp
     src/sdxl_resource_plan.cpp

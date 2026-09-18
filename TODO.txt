@@ -9,8 +9,13 @@ NATIVE ATTENTION DRIVER EXHAUSTION — 2026-09-18
     earlier measured speed gain was not material. Use managed Flash attention.
 [x] Treat specific cuDNN driver-execution failure as restart-required locally
     and capacity on the wire, so it quarantines the card without retry charges.
-[ ] Build and replay failing production shapes before restoring network service.
-[ ] Preserve failure evidence and confirm production resumes without repeat.
+[x] Build db9ffbf7 passed; six concurrent production-shaped SDXL/hires replays
+    completed with zero GPU errors. Known harness slot assertion still fails.
+    Evidence: docs/performance/ATTENTION_DRIVER_REPLAY_20260918.json.
+[x] Preserve failure evidence. Original systemd service restored PID 2362074,
+    zero restarts; prod bot reconnected 14:31:20, production tagging succeeded.
+    GPUs healthy and no new execution errors at immediate check.
+[ ] Confirm sustained production health at subsequent 30-minute log checks.
 
 H3 CORRUPTION / SUCROSE PARITY — 2026-09-18
 

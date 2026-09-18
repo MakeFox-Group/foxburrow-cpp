@@ -27,6 +27,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <stdexcept>
 #include <unordered_map>
@@ -42,16 +43,21 @@ class ModelPool;
 class HostCapacityUnavailable : public std::runtime_error {
 public:
     HostCapacityUnavailable(ModelPool& owner, const std::string& pool, std::size_t requested,
-                            std::size_t retained, std::size_t limit)
+                            std::size_t retained, std::size_t limit,
+                            std::optional<ContentKey> missing = std::nullopt)
         : std::runtime_error("host capacity unresolved in pool '" + pool +
               "': requested=" + std::to_string(requested) +
               " retained=" + std::to_string(retained) +
               " limit=" + std::to_string(limit)),
-          pool(&owner), requested_bytes(requested), retained_bytes(retained), limit_bytes(limit) {}
+          pool(&owner), requested_bytes(requested), retained_bytes(retained), limit_bytes(limit),
+          missing_key(std::move(missing)) {}
     ModelPool* const pool;
     const std::size_t requested_bytes;
     const std::size_t retained_bytes;
     const std::size_t limit_bytes;
+    // A later publication can satisfy this request without its refused cold
+    // allocation. Omitted for missing transforms of an already resident key.
+    const std::optional<ContentKey> missing_key;
 };
 
 class ModelPool {

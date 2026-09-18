@@ -1577,3 +1577,29 @@ Nsight's legacy subscriber still cannot coexist, so the INI-controlled native
 collector supplies the evidence. Plain VAE encode metadata now uses exact,
 request-independent bounded templates; original configuration remains intact.
 The local test daemon is stopped and automatic service restarting stays off.
+
+September 17 follow-up implementation batch (acceptance pending):
+- SDXL GEGLU combines exact GELU and multiplication while preserving the stored
+  low-precision intermediate rounding; a native parity target accompanies it.
+- Upscaler preparation inspects PTH geometry first, reserves source and final
+  representation together, deduplicates source storages, and converts directly
+  into a retained final slab. Metadata construction removes large placeholder
+  allocations in upscaler, background removal and tagger preparation.
+- Deferred host preparation may retry when its exact formerly missing model has
+  become resident; that retry does not bypass the physical capacity checks.
+- H3 VAE metadata uses requested output frames, including in its cache key.
+  Text-loader telemetry distinguishes INT8 ConvRot from NVFP4.
+- LoRA worker threads scope OpenMP/MKL limits locally instead of changing ATen's
+  process-wide thread setting during unrelated work.
+- Production TXT2IMG inspection found <=1MP base geometry in the bounded latest
+  10,000 Sucrose rows. Large final outputs use separate hires stages; for example
+  #32426931 requests 20 base steps at 768x1024 and 15 hires steps at strength0.33,
+  resulting in 1536x2048. The bot supplies RealESRGAN_x2plus when no upscaler is
+  specified. A separate fixture preserves that stage structure; full-resolution
+  stress requirements remain unchanged. It uses synthetic prompts with explicit
+  conditioning chunks, not copied user prompts.
+- Previous warm H3 timing used cached text and enabled FBCache. Fresh prompts
+  and explicit production quality settings remain separate unproven coverage;
+  cached results must not stand in for these cases.
+Build and real-daemon validation of this batch are in progress. No release gate
+has been marked complete from source inspection alone. Original INI untouched.

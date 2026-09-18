@@ -24,4 +24,9 @@ torch::Tensor rms_norm_mod_fused(const torch::Tensor& x, const torch::Tensor& w,
 // h, one write. bf16/f16, fp32 math.
 torch::Tensor swiglu_fused(const torch::Tensor& h, int64_t ffn);
 
+// GEGLU: h[..., :ffn] * gelu(h[..., ffn:]), using exact erf GELU.
+// Preserve the GELU intermediate's input-dtype rounding before multiplying.
+// Metadata planning and execution both allocate only the final output.
+torch::Tensor geglu_fused(const torch::Tensor& h, int64_t ffn);
+
 }  // namespace foxburrow::fused

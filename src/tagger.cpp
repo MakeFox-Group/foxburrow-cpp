@@ -1,4 +1,5 @@
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/tagger.hpp"
 
 #include "foxburrow/image_io.hpp"
@@ -66,7 +67,7 @@ AttentionPoolLatentImpl::AttentionPoolLatentImpl(int dim, int num_heads, int mlp
     : num_heads_(num_heads), head_dim_(dim / num_heads)
 {
     if (dim % num_heads != 0) throw std::invalid_argument("AttentionPoolLatent: dim % heads != 0");
-    latent  = register_parameter("latent", torch::empty({1, 1, dim}));
+    latent  = register_parameter("latent", foxburrow::nn::construction_empty({1, 1, dim}));
     q       = register_module("q",       foxburrow::nn::Linear(dim, dim,     /*bias=*/true));
     kv      = register_module("kv",      foxburrow::nn::Linear(dim, 2 * dim, /*bias=*/true));
     proj    = register_module("proj",    foxburrow::nn::Linear(dim, dim,     /*bias=*/true));
@@ -139,7 +140,7 @@ SigLIPViTTaggerImpl::SigLIPViTTaggerImpl(int num_classes) : num_classes_(num_cla
                               /*groups=*/1,
                               /*bias=*/true));
     pos_embed = register_parameter(
-        "pos_embed", torch::empty({1, kJTPNumPatches, kJTPEmbedDim}));
+        "pos_embed", foxburrow::nn::construction_empty({1, kJTPNumPatches, kJTPEmbedDim}));
 
     blocks = register_module("blocks", torch::nn::ModuleList());
     for (int i = 0; i < kJTPDepth; ++i) {

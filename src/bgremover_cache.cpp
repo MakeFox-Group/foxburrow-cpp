@@ -1,4 +1,5 @@
 #include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
 #include "foxburrow/residency.hpp"    // component_tenant
 
@@ -55,7 +56,10 @@ public:
         }
         auto source_owner = source_.prepare(key().ref, transforms);
         const auto file = source_.read();
-        const auto shape = BiRefNet();
+        const auto shape = [] {
+            ShapeModuleConstructionScope construction;
+            return BiRefNet();
+        }();
         auto weights = std::make_shared<Weights>(label_, "", dtype_, file->home_node());
         const auto collect = [&](const auto& named) {
             for (const auto& kv : named) {
@@ -98,7 +102,10 @@ protected:
                     "produce_host_master() did not run before materialise");
 
         auto loaded = std::make_shared<LoadedBiRefNet>();
-        loaded->model = BiRefNet();
+        loaded->model = [] {
+            ShapeModuleConstructionScope construction;
+            return BiRefNet();
+        }();
         const auto stats = restore_module_from_host(*loaded->model, *master(), dev, dtype_);
         if (!stats.missing.empty() || !stats.shape_mismatches.empty())
             throw std::runtime_error("BiRefNet host master and device structure disagree");

@@ -841,3 +841,6 @@ target_link_libraries(library_pressure_check PRIVATE foxburrow_core spdlog::spdl
 
 add_executable(nvfp4_ownership_check EXCLUDE_FROM_ALL tests/nvfp4_ownership_check.cpp)
 target_link_libraries(nvfp4_ownership_check PRIVATE foxburrow_core Threads::Threads)
+
+add_executable(geglu_check EXCLUDE_FROM_ALL tests/geglu_check.cpp)
+target_link_libraries(geglu_check PRIVATE foxburrow_core Threads::Threads)

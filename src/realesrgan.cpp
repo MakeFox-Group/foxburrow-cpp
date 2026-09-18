@@ -1,8 +1,6 @@
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/realesrgan.hpp"
 
-#include "foxburrow/pth_loader.hpp"
-
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -159,13 +157,15 @@ torch::Tensor RRDBNetImpl::forward(const torch::Tensor& x_in) {
 
 // ---------- Loader ----------
 
-RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path,
-                              std::optional<FileVersion> expected_version) {
-    auto sd = load_pth_state_dict(path, expected_version);
+RRDBNet build_rrdbnet_from_state_dict(
+    const std::unordered_map<std::string, torch::Tensor>& sd,
+    const std::string& label) {
     auto it = sd.find("conv_first.weight");
     if (it == sd.end()) {
-        throw std::runtime_error("rrdbnet: missing conv_first.weight in " + path.string());
+        throw std::runtime_error("rrdbnet: missing conv_first.weight in " + label);
     }
+    if (it->second.dim() != 4)
+        throw std::runtime_error("rrdbnet: conv_first.weight must have rank four");
     const int64_t in_ch = it->second.size(1);
     int scale = 0;
     if      (in_ch == 3)  scale = 4;
@@ -196,8 +196,9 @@ RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path,
     const auto num_grow_ch = static_cast<int>(growth->second.size(0));
 
     spdlog::info("RRDBNet: loading {} (scale={}, num_feat={}, num_block={}, params={})",
-                 path.filename().string(), scale, num_feat, num_block, sd.size());
+                 label, scale, num_feat, num_block, sd.size());
 
+    ShapeModuleConstructionScope shape;
     auto net = RRDBNet(scale, /*num_in_ch=*/3, /*num_out_ch=*/3,
                        num_feat, num_block, num_grow_ch);
 
@@ -208,14 +209,16 @@ RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path,
     for (auto& kv : net->named_parameters(/*recurse=*/true)) {
         auto sit = sd.find(kv.key());
         if (sit == sd.end()) { ++missing; continue; }
+        if (!sit->second.is_floating_point())
+            throw std::runtime_error("rrdbnet: non-floating parameter " + kv.key());
         if (sit->second.sizes() != kv.value().sizes()) {
             throw std::runtime_error("rrdbnet: shape mismatch on " + kv.key());
         }
-        bind_inference_tensor(kv.value(), sit->second.clone());
+        bind_inference_tensor(kv.value(), sit->second);
         ++loaded;
     }
     if (missing > 0) {
-        throw std::runtime_error("RRDB source is missing " + std::to_string(missing) + " parameters: " + path.string());
+        throw std::runtime_error("RRDB source is missing " + std::to_string(missing) + " parameters: " + label);
     }
     spdlog::info("  RRDBNet weight-load: {} params loaded", loaded);
     return net;

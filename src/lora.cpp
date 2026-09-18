@@ -16,6 +16,8 @@
 #include <c10/core/Allocator.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <ATen/Parallel.h>
+#include <dlfcn.h>
 #include <spdlog/spdlog.h>
 #include <spdlog/fmt/fmt.h>
 
@@ -1016,9 +1018,7 @@ struct BakeStats {
 // loader gate before merging), so a process-wide instance reset at the top of
 // every bake attributed one bake's worker folds to whichever bake happened to
 // read the counters last. Each bake_loras_into_weights now owns its own and
-// threads it down; the adjacent BakeIntraopGuard is ref-counted for exactly this
-// concurrency, which is what makes the omission an oversight rather than a
-// design choice.
+// threads it down. Each worker also owns its local intra-op limit.
 struct TlBake { unsigned long long read_ns = 0, compute_ns = 0; };
 static thread_local TlBake g_tl_bake;
 static inline unsigned long long ns_elapsed(std::chrono::steady_clock::time_point t0) {
@@ -1026,23 +1026,42 @@ static inline unsigned long long ns_elapsed(std::chrono::steady_clock::time_poin
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 }
 
-// at::set_num_threads is process-global; the bounded CPU bake lane runs up to N bakes concurrently, so
-// ref-count the intra-op=1 window: the FIRST active bake forces 1 (saving the prior value), the LAST
-// restores it. RAII-guards only the brief set/restore, not the bake — concurrent bakes still run parallel.
-static std::mutex g_bake_intraop_mu;
-static int        g_bake_active       = 0;
-static int        g_bake_prev_intraop = 0;
-struct BakeIntraopGuard {
-    BakeIntraopGuard() {
-        std::lock_guard<std::mutex> lk(g_bake_intraop_mu);
-        if (g_bake_active++ == 0) { g_bake_prev_intraop = at::get_num_threads(); at::set_num_threads(1); }
+// Bake workers already provide inter-op parallelism. Limit nested OpenMP and
+// MKL work on those threads only; changing ATen's process-wide setting also
+// serialized unrelated image preparation and pageable H2D staging copies.
+// Resolve the loaded libtorch runtime's APIs rather than linking another
+// OpenMP/MKL runtime whose thread settings would control the wrong library.
+struct BakeWorkerIntraopGuard {
+    struct Runtime {
+        using Get = int (*)();
+        using Set = void (*)(int);
+        using Local = int (*)(int);
+        Get omp_get = reinterpret_cast<Get>(dlsym(RTLD_DEFAULT, "omp_get_max_threads"));
+        Set omp_set = reinterpret_cast<Set>(dlsym(RTLD_DEFAULT, "omp_set_num_threads"));
+        Local mkl_local = reinterpret_cast<Local>(dlsym(RTLD_DEFAULT, "MKL_Set_Num_Threads_Local"));
+        Runtime() {
+            if (!omp_get || !omp_set || !mkl_local)
+                throw std::runtime_error("LoRA CPU workers require thread-local OpenMP and MKL controls");
+        }
+    };
+    static const Runtime& runtime() { static const Runtime value; return value; }
+    const Runtime& api = runtime();
+    int previous_omp = 0;
+    int previous_mkl = 0;
+    BakeWorkerIntraopGuard() {
+        // Complete ATen's first-use initialization before installing the local
+        // limits, or its lazy initialization can overwrite them mid-operation.
+        at::init_num_threads();
+        previous_omp = api.omp_get();
+        previous_mkl = api.mkl_local(1);
+        api.omp_set(1);
     }
-    ~BakeIntraopGuard() {
-        std::lock_guard<std::mutex> lk(g_bake_intraop_mu);
-        if (--g_bake_active == 0) at::set_num_threads(g_bake_prev_intraop);
+    ~BakeWorkerIntraopGuard() {
+        api.omp_set(previous_omp);
+        api.mkl_local(previous_mkl);
     }
-    BakeIntraopGuard(const BakeIntraopGuard&) = delete;
-    BakeIntraopGuard& operator=(const BakeIntraopGuard&) = delete;
+    BakeWorkerIntraopGuard(const BakeWorkerIntraopGuard&) = delete;
+    BakeWorkerIntraopGuard& operator=(const BakeWorkerIntraopGuard&) = delete;
 };
 
 // Fast path for the COMMON plain low-rank LoRA on a 2-D weight: fuse
@@ -1572,6 +1591,7 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
     std::vector<torch::Tensor> outputs(plan.rows.size());
     std::atomic<std::size_t> next{0};
     auto worker = [&] {
+        BakeWorkerIntraopGuard intraop_guard;
         torch::NoGradGuard no_grad;
         g_tl_bake = {};
         const auto begin = std::chrono::steady_clock::now();
@@ -1838,8 +1858,8 @@ std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
         }
         std::vector<std::vector<PreparedLoraFactor>> outputs(rows.size());
         std::atomic<std::size_t> next{0};
-        BakeIntraopGuard intraop_guard;
         run_pool(workers, [&] {
+            BakeWorkerIntraopGuard intraop_guard;
             torch::NoGradGuard worker_no_grad;
             for (;;) {
                 const auto index = next.fetch_add(1);
@@ -1904,7 +1924,6 @@ Weights bake_loras_into_component(const Weights& clean,
     if (plan.destination_bytes > SIZE_MAX - plan.scratch_bytes)
         throw std::overflow_error("component LoRA preparation peak overflow");
     preparation.reserve(plan.destination_bytes + plan.scratch_bytes);
-    BakeIntraopGuard intraop_guard;
     BakeStats statistics;
     return bake_host_component(clean, prefix, stack, false, plan, preparation, statistics);
 }
@@ -1924,8 +1943,7 @@ SDXLCheckpoint bake_loras_into_weights(
     // -- the read was logged where it happened. prefetch_ms is kept at 0 so
     // the breakdown below still adds up.
     double prefetch_ms = 0.0;
-    // Force torch's intra-op pool to 1 for the bake so our inter-op worker threads don't each spawn an
-    // intra-op pool (N×N thrash). Ref-counted across concurrent bakes on the bounded CPU lane (see guard).
+    // Each physical bake worker limits its own nested intra-op parallelism.
     const auto unet_plan = plan_host_bake_component(*clean.unet, "lora_unet_", stack, false);
     const auto clip_l_plan = plan_host_bake_component(*clean.clip_l, "lora_te1_text_model_", stack, false);
     const auto clip_g_plan = plan_host_bake_component(*clean.clip_g, "", stack, true);
@@ -1935,7 +1953,6 @@ SDXLCheckpoint bake_loras_into_weights(
         peak += bytes;
     }
     preparation.reserve(peak);
-    BakeIntraopGuard intraop_guard;
     BakeStats bake_stats;   // phase-timer buckets for THIS bake (folded by the component workers)
     // Copies metadata/flags and SHARES the slice pointers. The three baked
     // components are replaced outright below, so only the VAE stays shared --

@@ -755,26 +755,33 @@ std::vector<char> read_record_bytes(caffe2::serialize::PyTorchStreamReader& r,
     return out;
 }
 
-// Build a 1-D CPU at::Tensor wrapping the bytes of `archive/data/<key>`.
-// We copy the bytes once; the Tensor owns its storage afterwards. (Using
-// from_blob with a custom deleter would let us avoid the copy at the cost of
-// holding the reader alive — for ESRGAN-size models the copy is negligible.)
-at::Tensor read_storage_as_tensor(caffe2::serialize::PyTorchStreamReader& r,
-                                  const std::string& key,
-                                  c10::ScalarType dtype, int64_t nelems)
+// One ZIP storage becomes one physical slab; pickle tensor views keep the slab
+// and its capacity claim alive without intermediate record/vector/tensor copies.
+at::Tensor read_storage_as_tensor(caffe2::serialize::PyTorchStreamReader& reader,
+    const std::string& key, c10::ScalarType dtype, int64_t nelems,
+    const Weights::StorageAllocator& allocator, bool metadata, std::size_t& planned_bytes)
 {
-    auto bytes = read_record_bytes(r, "data/" + key);
-    const size_t expected = nelems * c10::elementSize(dtype);
-    if (bytes.size() != expected) {
-        throw std::runtime_error("pth storage size mismatch for " + key +
-            ": got " + std::to_string(bytes.size()) +
-            " bytes, expected " + std::to_string(expected) +
-            " for " + std::to_string(nelems) + " elems of " +
-            c10::toString(dtype));
-    }
-    auto t = at::empty({nelems}, at::TensorOptions().dtype(dtype).device(c10::kCPU));
-    std::memcpy(t.data_ptr(), bytes.data(), expected);
-    return t;
+    const auto element_bytes = static_cast<std::size_t>(c10::elementSize(dtype));
+    if (nelems < 0 || static_cast<std::uint64_t>(nelems) > SIZE_MAX / element_bytes)
+        throw std::overflow_error("pth storage dimensions overflow: " + key);
+    const auto expected = static_cast<std::size_t>(nelems) * element_bytes;
+    const auto record = "data/" + key;
+    if (reader.getRecordSize(record) != expected)
+        throw std::runtime_error("pth storage size mismatch: " + key);
+    const auto aligned = HostWeightSlab::aligned_bytes(expected);
+    if (aligned > SIZE_MAX - planned_bytes)
+        throw std::overflow_error("pth storage plan overflow");
+    planned_bytes += aligned;
+    const auto options = at::TensorOptions().dtype(dtype);
+    if (metadata || expected == 0)
+        return at::empty({nelems}, options.device(metadata ? c10::kMeta : c10::kCPU));
+    if (!allocator) throw std::logic_error("pth source has no host storage funding");
+    auto storage = HostWeightSlab::make(aligned, allocator(aligned));
+    if (!storage) throw std::runtime_error("pth source allocation failed: " + key);
+    auto* destination = storage->take(expected);
+    if (reader.getRecord(record, destination, expected) != expected)
+        throw std::runtime_error("pth source read was incomplete: " + key);
+    return at::from_blob(destination, {nelems}, [storage](void*) {}, options.device(c10::kCPU));
 }
 
 // Walk an IValue dict, flattening into a string->Tensor map. Drops non-Tensor
@@ -794,11 +801,9 @@ void collect_tensors(const c10::IValue& v,
     }
 }
 
-}  // namespace
-
-std::unordered_map<std::string, torch::Tensor>
-load_pth_state_dict(const std::filesystem::path& path,
-                    std::optional<FileVersion> expected_version)
+PthStatePlan read_pth_state_dict(const std::filesystem::path& path,
+    std::optional<FileVersion> expected_version,
+    const Weights::StorageAllocator& allocator, bool metadata)
 {
     const auto source = std::make_shared<VersionedPthReader>(path, expected_version);
     caffe2::serialize::PyTorchStreamReader reader(source);
@@ -807,9 +812,19 @@ load_pth_state_dict(const std::filesystem::path& path,
     // prefix (e.g. "archive/") so we ask for the bare "data.pkl" record.
     auto pkl = read_record_bytes(reader, "data.pkl");
 
-    auto read_cb = [&reader](const std::string& key, c10::ScalarType dt,
-                             int64_t nelems) -> at::Tensor {
-        return read_storage_as_tensor(reader, key, dt, nelems);
+    PthStatePlan plan;
+    std::unordered_map<std::string, at::Tensor> storages;
+    auto read_cb = [&](const std::string& key, c10::ScalarType dt,
+                       int64_t nelems) -> at::Tensor {
+        if (const auto found = storages.find(key); found != storages.end()) {
+            if (found->second.scalar_type() != dt || found->second.numel() != nelems)
+                throw std::runtime_error("pth storage alias has inconsistent geometry: " + key);
+            return found->second;
+        }
+        auto tensor = read_storage_as_tensor(reader, key, dt, nelems, allocator,
+                                             metadata, plan.storage_bytes);
+        storages.emplace(key, tensor);
+        return tensor;
     };
 
     Interpreter interp(reinterpret_cast<const std::uint8_t*>(pkl.data()),
@@ -818,23 +833,37 @@ load_pth_state_dict(const std::filesystem::path& path,
     auto root = interp.final_value();
     source->require_unchanged();
 
-    std::unordered_map<std::string, torch::Tensor> out;
+    auto& out = plan.tensors;
     if (root.isGenericDict()) {
         auto outer = root.toGenericDict();
         // Try the top-level first.
         collect_tensors(root, out);
-        if (!out.empty()) return out;
+        if (!out.empty()) return plan;
 
         // Otherwise descend into params_ema / params.
         for (const char* preferred : {"params_ema", "params"}) {
             auto it = outer.find(c10::IValue(preferred));
             if (it == outer.end()) continue;
             collect_tensors(it->value(), out);
-            if (!out.empty()) return out;
+            if (!out.empty()) return plan;
         }
     }
     throw std::runtime_error("pth_loader: " + path.string() +
         " — no tensor dict at top level or under params_ema/params");
+}
+
+}  // namespace
+
+PthStatePlan inspect_pth_state_dict(const std::filesystem::path& path,
+                                  std::optional<FileVersion> expected_version) {
+    return read_pth_state_dict(path, expected_version, {}, true);
+}
+
+std::unordered_map<std::string, torch::Tensor>
+load_pth_state_dict(const std::filesystem::path& path,
+                   std::optional<FileVersion> expected_version,
+                   const Weights::StorageAllocator& allocator) {
+    return read_pth_state_dict(path, expected_version, allocator, false).tensors;
 }
 
 }  // namespace foxburrow

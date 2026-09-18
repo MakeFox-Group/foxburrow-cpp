@@ -17,6 +17,7 @@
 #include "foxburrow/model_loader_gate.hpp"   // bound concurrent cold disk reads
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/realesrgan.hpp"
+#include "foxburrow/pth_loader.hpp"
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_ESRGAN timing)
 
 #include <spdlog/spdlog.h>
@@ -26,15 +27,7 @@
 
 namespace foxburrow {
 
-// The upscaler master. One per file, held in the [cache-3] forever pool; the
-// per-card RRDBNet is a DeviceCopy underneath it.
-//
-// host_bytes() is 0 on purpose. The .pth is a pickle, not safetensors, and
-// build_rrdbnet_from_pth reads and discards it -- there is no retained host-side
-// materialisation to budget for. What the pool is really holding here is the
-// IDENTITY plus the device copies hanging off it, which is exactly the thing
-// that was missing: before this there was no host cache for upscalers at all
-// and every cold miss re-read the file.
+// One immutable, funded host representation serves every physical GPU.
 class UpscalerModel final : public Model<RRDBNet> {
 public:
     // `pinned` is a PREDICATE over the target card, not a bool snapshot.
@@ -55,42 +48,56 @@ public:
     // host_bytes() now comes from Model<RRDBNet>'s default -- master_.bytes().
 
 public:
-    // PHASE A (plan §2/§6): read the source ONCE into the host master, then let
-    // the file go. Post-math means final dtype here, so a materialise is a
-    // memcpy: the .pth is fp32 and the device wants fp16, and converting on
-    // every card every time is exactly the work this master exists to remove.
-    //
-    // Called by the POOL PRODUCER, not by materialise: ModelPool charges
-    // resident_ from host_bytes() at insert, so filling later would insert the
-    // master at 0 bytes and its budget would never be enforced.
-    //
-    // Channels-last is deliberately NOT baked in here. It is a DEVICE layout,
-    // and HostWeights holds standard-contiguous tensors so one master serves
-    // every card regardless of what layout each wants; the permute after upload
-    // is trivial next to a re-read plus a re-convert.
-    void produce_host_master() {
-        if (master()) return;
-        RRDBNet net = build_rrdbnet_from_pth(source_.path, source_.version);   // CPU fp32
-        // Capture the architecture so phase B can rebuild without the file.
-        arch_ = Arch{net->scale_, net->num_feat_,
-                     static_cast<int>(net->body->size()), net->num_grow_ch_};
-        // Post-math: stored at the dtype the device wants, so load_into's
-        // matched-dtype fast path is a single staged byte copy rather than a
-        // per-tensor CPU convert.
-        auto w = std::make_shared<Weights>(label_, /*prefix=*/"",
-                                           torch::kHalf, /*home_node=*/-1);
-        auto stash = [&](auto named) {
+    void produce_host_master(ModelPool::Preparation& preparation) {
+        if (master()) throw std::logic_error("upscaler master was already prepared");
+        // Inspect pickle tensor geometry without reading any weight payload.
+        // All source storages and final channels-last fp16 storage must fit
+        // together before the first physical weight allocation or disk read.
+        const auto plan = inspect_pth_state_dict(source_.path, source_.version);
+        const auto shape = build_rrdbnet_from_state_dict(plan.tensors, label_);
+        arch_ = Arch{shape->scale_, shape->num_feat_,
+                     static_cast<int>(shape->body->size()), shape->num_grow_ch_};
+        std::size_t destination_bytes = 0;
+        const auto measure = [&](const auto& named) {
             for (const auto& kv : named) {
-                auto tensor = kv.value().detach().to(torch::kHalf);
-                tensor = tensor.dim() == 4
-                    ? tensor.contiguous(at::MemoryFormat::ChannelsLast) : tensor.contiguous();
-                w->insert(kv.key(), std::move(tensor));
+                const auto elements = static_cast<std::size_t>(kv.value().numel());
+                if (elements > SIZE_MAX / sizeof(std::uint16_t))
+                    throw std::overflow_error("upscaler master geometry overflow");
+                const auto bytes = HostWeightSlab::aligned_bytes(elements * sizeof(std::uint16_t));
+                if (bytes > SIZE_MAX - destination_bytes)
+                    throw std::overflow_error("upscaler master layout overflow");
+                destination_bytes += bytes;
+            }
+        };
+        measure(shape->named_parameters());
+        measure(shape->named_buffers());
+        if (plan.storage_bytes > SIZE_MAX - destination_bytes)
+            throw std::overflow_error("upscaler preparation peak overflow");
+        preparation.reserve(plan.storage_bytes + destination_bytes);
+        auto state = load_pth_state_dict(source_.path, source_.version,
+            [&](std::size_t bytes) { return preparation.storage(bytes); });
+        const auto net = build_rrdbnet_from_state_dict(state, label_);
+        auto weights = std::make_shared<Weights>(label_, "", torch::kHalf, -1);
+        weights->retain_preparation(preparation.storage(destination_bytes));
+        if (!weights->reserve_storage(destination_bytes))
+            throw std::runtime_error("upscaler master allocation failed");
+        const auto stash = [&](const auto& named) {
+            for (const auto& kv : named) {
+                // Copy and convert directly into the final slab. NHWC staging
+                // followed by a view produces channels-last without a second
+                // fp16 tensor or an unfunded temporary layout conversion.
+                const auto& tensor = kv.value();
+                auto stored = tensor.dim() == 4
+                    ? weights->stage_host(tensor.permute({0, 2, 3, 1}), torch::kHalf)
+                        .permute({0, 3, 1, 2})
+                    : weights->stage_host(tensor, torch::kHalf);
+                weights->insert(kv.key(), std::move(stored));
             }
         };
         stash(net->named_parameters());
         stash(net->named_buffers());
-        w->finalize();
-        set_master(std::move(w));
+        weights->finalize();
+        set_master(std::move(weights));
     }
 
 protected:
@@ -120,8 +127,11 @@ protected:
         // PHASE B: build the shape, then pour the master in. No disk, no parse,
         // no dtype conversion -- every tensor below is already what the card
         // wants, so each copy_ is a straight H2D.
-        auto net = std::make_shared<RRDBNet>(
-            arch_.scale, 3, 3, arch_.num_feat, arch_.num_block, arch_.num_grow_ch);
+        auto net = [&] {
+            ShapeModuleConstructionScope shape;
+            return std::make_shared<RRDBNet>(
+                arch_.scale, 3, 3, arch_.num_feat, arch_.num_block, arch_.num_grow_ch);
+        }();
         (*net)->eval();
         // Weights::load_into, NOT a hand-rolled copy_ loop: it DMAs through
         // PinnedStagingRing::copy_h2d (a copy_ loop bypasses the pinned staging
@@ -267,33 +277,17 @@ std::shared_ptr<ModelBase> UpscalerCache::prepare(const std::string& requested) 
             return pinned_.count(kk) > 0;
         };
 
-    // The master lives in the [cache-3] forever pool: two files, ~134 MB on disk,
-    // wanted constantly and cheap to hold. Before this it had NO host cache at
-    // all -- build_rrdbnet_from_pth read the .pth from disk on every cold miss.
-    //
-    // The device copy is what the registry tracks, and its token is what the
-    // callers' keep-sets use, so nothing above this line changes.
     const auto source = file_content_identity(path);
     ContentKey key;
     key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler, name};
     key.hash = payload_hash_of(source.sha256 + ":rrdbnet:fp16:channels-last");
 
-    // §6: "Model<Module>::produce opens, converts, closes." The host master is
-    // filled HERE, inside the producer, not lazily on first materialise --
-    // ModelPool charges resident_ from host_bytes() at INSERT, so a master that
-    // fills itself later is inserted at 0 bytes and its budget is never
-    // enforced. (Measured exactly that: the entry read 31.9 MiB while the pool
-    // total read 0.0 MiB.)
-    //
-    // Gated: this is the multi-MiB disk read, and model_loader_gate is what
-    // bounds concurrent cold loads. get_or_produce is single-flight per key, so
-    // exactly one thread runs this.
-    auto master = ModelCache::system().pool_for(key.type()).get_or_produce(
-        key, [&]() -> std::shared_ptr<ModelBase> {
-            auto m = std::make_shared<UpscalerModel>(key, source, name, pin_pred);
+    auto master = ModelCache::system().pool_for(key.type()).get_or_prepare(
+        key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
+            auto model = std::make_shared<UpscalerModel>(key, source, name, pin_pred);
             auto gate_token = model_loader_gate().acquire();
-            m->produce_host_master();
-            return m;
+            model->produce_host_master(preparation);
+            return model;
         });
 
     return master;

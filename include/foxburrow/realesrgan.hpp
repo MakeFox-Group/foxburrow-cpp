@@ -10,7 +10,7 @@
 // conv stages). scale=2 models compensate with a 2× pixel-unshuffle at the
 // input so the net effect is 2×.
 //
-// Always loaded in fp32 (file dtype) then cast to inference dtype at runtime.
+// Host preparation converts once into the retained inference representation.
 
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
@@ -68,11 +68,11 @@ struct RRDBNetImpl : torch::nn::Module {
 };
 TORCH_MODULE(RRDBNet);
 
-// Build + load an RRDBNet from a .pth state dict on disk. Inspects
-// conv_first.weight shape to pick scale=2 vs scale=4. Always returns on CPU
-// in fp32; caller `.to(device).to(dtype)` after.
-RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path,
-                              std::optional<FileVersion> expected_version = std::nullopt);
+// Build the architecture from tensor geometry and bind the supplied immutable
+// storage without cloning. Metadata dictionaries produce a metadata-only model.
+RRDBNet build_rrdbnet_from_state_dict(
+    const std::unordered_map<std::string, torch::Tensor>& state,
+    const std::string& label);
 
 // Tile-based forward — runs the net on overlapping `tile_size`-input-pixel
 // tiles to bound activation memory. tile_pad is the overlap on each edge that

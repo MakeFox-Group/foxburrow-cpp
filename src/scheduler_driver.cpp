@@ -478,7 +478,15 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // Only re-enter a refused preparation after its actual owner set can
         // make room. A five-second heartbeat is an observation, not another
         // destructive eviction attempt or another disk read of the same data.
-        if (deferred && !deferred->pool->can_admit(deferred->bytes)) continue;
+        if (deferred) {
+            // A competing producer may already have supplied the missing
+            // representation. Requiring its cold peak again would strand a
+            // warm hit behind capacity it no longer needs. Keys present at
+            // refusal are excluded: an unfinished conversion still needs RAM.
+            const bool published = deferred->missing_key &&
+                static_cast<bool>(deferred->pool->get(*deferred->missing_key));
+            if (!published && !deferred->pool->can_admit(deferred->bytes)) continue;
+        }
         if (deferred) {
             std::lock_guard lock(mu_);
             host_deferred_.erase(stage->id());
@@ -691,7 +699,7 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s) {
         clear_stage_load_context();
         {
             std::lock_guard lock(mu_);
-            host_deferred_[s->id()] = HostDeferred{e.pool, e.requested_bytes, s};
+            host_deferred_[s->id()] = HostDeferred{e.pool, e.requested_bytes, s, e.missing_key};
         }
         if (s->set_state(StageState::Ready))
             spdlog::info("[prep] {} deferred for physical host capacity: {}", s->id(), e.what());

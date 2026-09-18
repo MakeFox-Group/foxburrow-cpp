@@ -13,6 +13,7 @@
 #pragma once
 
 #include "foxburrow/event_bus.hpp"
+#include "foxburrow/content_key.hpp"
 #include "foxburrow/gpu_runner.hpp"
 #include "foxburrow/scheduler.hpp"
 #include "foxburrow/ready_pool.hpp"
@@ -23,6 +24,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -142,6 +144,7 @@ private:
         ModelPool* pool = nullptr;
         std::size_t bytes = 0;
         std::weak_ptr<Stage> stage;
+        std::optional<ContentKey> missing_key;
     };
     std::unordered_map<StageId, HostDeferred> host_deferred_;
     // Pre-first-stage card ownership for queued video attempts. The durable

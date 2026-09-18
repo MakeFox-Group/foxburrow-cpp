@@ -230,12 +230,8 @@ int main(int argc, char** argv) {
     c10::cuda::CUDACachingAllocator::setAllocatorSettings(
         "max_split_size_mb:512,expandable_segments:False");
 
-    // Materialise ATen's intra-op thread pool NOW, while num_threads is still the full
-    // configured value. The pool is created LAZILY on first parallel region and keeps
-    // whatever size was current at that moment — so if the first one happened inside a
-    // LoRA bake (BakeIntraopGuard forces at::set_num_threads(1) for the bake window),
-    // the pool was pinned to a single thread for the rest of the process, silently
-    // serialising every later CPU-parallel op. init_num_threads() binds it up front.
+    // Initialize the configured ATen runtime before preparation workers start.
+    // LoRA workers apply nested parallelism limits only to their own threads.
     at::init_num_threads();
 
     spdlog::set_pattern("[%H:%M:%S.%e] [%^%l%$] %v");

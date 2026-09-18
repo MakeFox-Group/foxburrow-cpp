@@ -526,7 +526,8 @@ ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes,
     if (!forever_) evict_to_fit_(bytes, lk, incoming);
     if (!fits_locked_(bytes))
         throw HostCapacityUnavailable(*this, id_, bytes,
-            checked_host_sum(resident_bytes_locked_(), pending_), max_bytes_);
+            checked_host_sum(resident_bytes_locked_(), pending_), max_bytes_,
+            incoming && !map_.count(*incoming) ? std::optional<ContentKey>(*incoming) : std::nullopt);
     pending_ = checked_host_sum(pending_, bytes);
     return HostReservation{ledger_, bytes};
 }
@@ -670,7 +671,7 @@ std::shared_ptr<ModelBase> ModelPool::get_or_produce_owned_(
         const auto remaining = additional_bytes_locked_(*made);
         if (!fits_locked_(remaining, credit))
             throw HostCapacityUnavailable(*this, id_, remaining,
-                checked_host_sum(resident_bytes_locked_(), pending_), max_bytes_);
+                checked_host_sum(resident_bytes_locked_(), pending_), max_bytes_, key);
         lru_.push_front(key);
         try {
             const auto [entry, inserted] = map_.emplace(key, Entry{made, lru_.begin()});

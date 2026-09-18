@@ -370,6 +370,7 @@ std::shared_ptr<ModelBase> TaggerCache::prepare(const std::string& requested) {
         }
         auto source_owner = source.prepare(key.ref, transforms);
         auto file = source.read();
+        ShapeModuleConstructionScope construction;
         std::shared_ptr<Tagger> blueprint;
         if (resolved.kind == "pilot2") {
             blueprint = std::make_shared<PILOT2Tagger>(prepare_jtp_tagger(*file, resolved.tags_json, c10::kHalf));

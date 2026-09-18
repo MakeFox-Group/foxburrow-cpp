@@ -174,7 +174,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     std::ostringstream key;
     key << stage.op_tag() << ':' << card.cuda_index() << ':' << static_cast<int>(dtype) << ':' << workspace;
     key << ':' << prepared->request_signature << ':' << geometry.width << ':' << geometry.height
-        << ':' << geometry.frames << ':' << cpu.text->tokens << ':' << req.steps << ':' << req.sampler;
+        << ':' << geometry.frames << ':' << geometry.output_frames
+        << ':' << cpu.text->tokens << ':' << req.steps << ':' << req.sampler;
     key << ':' << req.scheduler << ':' << req.fbcache_override
         << ':' << !req.init_image.empty() << ':' << !req.end_image.empty()
         << ':' << prepared->bundle.h3_auxiliary_identity;
@@ -257,7 +258,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 if (inputs.size() != 1) throw std::logic_error("H3 video decode input geometry missing");
                 auto pixels = model->decode(latent);
                 auto clip = pixels.squeeze(0).permute({1, 0, 2, 3}).add_(1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);
-                if (clip.size(0) > geometry.frames) clip = clip.narrow(0, 0, geometry.frames);
+                if (clip.size(0) > geometry.output_frames)
+                    clip = clip.narrow(0, 0, geometry.output_frames);
                 output = clip.contiguous();
             }
             finish_trace(plan, trace, {output});

@@ -479,7 +479,7 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
     // burrow with no arena, where stock owns the whole card -- which is exactly
     // the shape of "the allocator made it worse".
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
-    int packed = 0, plain = 0, awq = 0, missing = 0;
+    int nvfp4 = 0, int8_convrot = 0, plain = 0, awq = 0, missing = 0;
 
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
@@ -506,7 +506,7 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
                 f.materialize(base + ".weight_scale_2").to(torch::kFloat32).item<float>());
             bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
-            ++packed;
+            ++nvfp4;
         } else if (we && se && we->dtype == "I8"
                    && foxburrow::int8cr::has_int8_tensorcores(device)) {
             // INT8 + ConvRot. Told apart from NVFP4 by the I8 dtype and by having
@@ -520,7 +520,7 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
             l->use_int8_convrot(std::move(wq), std::move(sc), gs);
             bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
-            ++packed;
+            ++int8_convrot;
         } else if (we) {
             put(l->weight, base + ".weight", dtype);
             ++plain;
@@ -555,9 +555,9 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
             p + "post_attention_layernorm.weight", dtype);
     }
 
-    spdlog::info("[h3-text] LLM resident: {} NVFP4 weight-only, {} plain, "
+    spdlog::info("[h3-text] LLM resident: {} NVFP4 weight-only, {} INT8 ConvRot, {} plain, "
                  "{} AWQ pre-scales, {} missing",
-                 packed, plain, awq, missing);
+                 nvfp4, int8_convrot, plain, awq, missing);
     if (missing > 0)
         throw std::runtime_error("minimax-h3 text: " + std::to_string(missing) +
                                  " LLM tensors missing from the checkpoint");

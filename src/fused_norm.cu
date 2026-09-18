@@ -19,6 +19,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <climits>
 
 namespace foxburrow::fused {
 
@@ -241,7 +242,66 @@ __global__ void swiglu_kernel(const T* __restrict__ h, T* __restrict__ out,
     }
 }
 
+template <typename T>
+__global__ void geglu_kernel(const T* __restrict__ h, T* __restrict__ out,
+                             long long total, int width)
+{
+    const long long stride = static_cast<long long>(blockDim.x) * gridDim.x;
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total; i += stride) {
+        const long long row = i / width;
+        const long long source = row * width + i;
+        const float value = to_f32<T>(h[source]);
+        const float gate = to_f32<T>(h[source + width]);
+        constexpr float alpha = 0.70710678118654752440f;
+        // Match native exact GELU, including its stored low-precision
+        // intermediate. Keeping the unrounded GELU in float here would
+        // change the denoising trajectory.
+        const T activated = from_f32<T>(gate * 0.5f * (1.f + erff(gate * alpha)));
+        out[i] = from_f32<T>(value * to_f32<T>(activated));
+    }
+}
+
 }  // namespace
+
+torch::Tensor geglu_fused(const torch::Tensor& h, int64_t ffn)
+{
+    TORCH_CHECK(h.dim() > 0 && ffn > 0 && ffn <= INT_MAX / 2 && h.size(-1) == 2 * ffn,
+                "geglu_fused: expected [..., 2*ffn] tensor");
+    auto shape = h.sizes().vec();
+    shape.back() = ffn;
+    // The CPU path is used for host execution only, never CUDA admission.
+    if (!h.is_meta() && !h.is_cuda()) {
+        return h.narrow(-1, 0, ffn) * torch::gelu(h.narrow(-1, ffn, ffn));
+    }
+    c10::cuda::OptionalCUDAGuard guard;
+    if (h.is_cuda()) guard.set_device(h.device());
+    auto input = h.contiguous();
+    auto output = torch::empty(shape, h.options());
+    if (h.is_meta() || output.numel() == 0) return output;
+    const auto stream = at::cuda::getCurrentCUDAStream(h.get_device());
+    const auto total = output.numel();
+    const auto blocks = static_cast<int>(std::min<int64_t>((total + kThreads - 1) / kThreads, 65535));
+    switch (h.scalar_type()) {
+        case torch::kHalf:
+            geglu_kernel<__half><<<blocks, kThreads, 0, stream.stream()>>>(
+                reinterpret_cast<const __half*>(input.const_data_ptr()),
+                reinterpret_cast<__half*>(output.mutable_data_ptr()), total, static_cast<int>(ffn));
+            break;
+        case torch::kBFloat16:
+            geglu_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream.stream()>>>(
+                reinterpret_cast<const __nv_bfloat16*>(input.const_data_ptr()),
+                reinterpret_cast<__nv_bfloat16*>(output.mutable_data_ptr()), total, static_cast<int>(ffn));
+            break;
+        case torch::kFloat:
+            geglu_kernel<float><<<blocks, kThreads, 0, stream.stream()>>>(
+                input.const_data_ptr<float>(), output.mutable_data_ptr<float>(), total, static_cast<int>(ffn));
+            break;
+        default: TORCH_CHECK(false, "geglu_fused: unsupported dtype ", h.scalar_type());
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return output;
+}
 
 torch::Tensor swiglu_fused(const torch::Tensor& h, int64_t ffn)
 {

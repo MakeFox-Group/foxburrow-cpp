@@ -4,6 +4,7 @@
 #include <atomic>
 
 #include "foxburrow/fp8_quant.hpp"   // nan_flag_first — upstream NaN bisect
+#include "foxburrow/fused_norm.hpp"
 
 #include "foxburrow/dit_common.hpp"
 
@@ -352,8 +353,7 @@ GEGLUImpl::GEGLUImpl(int dim_in, int dim_out) : dim_out_(dim_out) {
 
 torch::Tensor GEGLUImpl::forward(const torch::Tensor& x) {
     auto h = proj->forward(x);                         // [..., 2*dim_out]
-    auto parts = h.chunk(2, /*dim=*/-1);
-    return parts[0] * torch::gelu(parts[1]);
+    return fused::geglu_fused(h, dim_out_);
 }
 
 struct FeedForwardImpl : torch::nn::Module {

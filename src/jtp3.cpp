@@ -1,4 +1,5 @@
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/jtp3.hpp"
 
 #include "foxburrow/image_io.hpp"
@@ -48,7 +49,7 @@ torch::Tensor swiglu(const torch::Tensor& x) {
 
 NaFlexEmbedsImpl::NaFlexEmbedsImpl() {
     pos_embed = register_parameter("pos_embed",
-        torch::empty({1, kJTP3PosEmbedH, kJTP3PosEmbedW, kJTP3EmbedDim}));
+        foxburrow::nn::construction_empty({1, kJTP3PosEmbedH, kJTP3PosEmbedW, kJTP3EmbedDim}));
     proj = register_module("proj",
         foxburrow::nn::Linear(kJTP3PatchInDim, kJTP3EmbedDim, /*bias=*/true));
 }
@@ -190,7 +191,7 @@ HydraPoolImpl::HydraPoolImpl(const HydraPoolConfig& cfg)
         throw std::invalid_argument("HydraPool: tie_kv checkpoints are not supported by this port");
 
     q = register_parameter("q",
-        torch::empty({n_heads_, cfg.n_classes, cfg.head_dim}));
+        foxburrow::nn::construction_empty({n_heads_, cfg.n_classes, cfg.head_dim}));
     const int kv_out = cfg.tie_kv ? cfg.attn_dim : (2 * cfg.attn_dim);
     kv = register_module("kv",
         foxburrow::nn::Linear(cfg.input_dim, kv_out, /*bias=*/false));
@@ -207,7 +208,7 @@ HydraPoolImpl::HydraPoolImpl(const HydraPoolConfig& cfg)
 
     // BatchLinear weight as a raw parameter; no bias in JTP-3 hydra.
     out_proj_weight = register_parameter("out_proj_weight",
-        torch::empty({cfg.n_classes, cfg.attn_dim, 2 * cfg.output_dim}));
+        foxburrow::nn::construction_empty({cfg.n_classes, cfg.attn_dim, 2 * cfg.output_dim}));
 }
 
 torch::Tensor HydraPoolImpl::forward(const torch::Tensor& x,

@@ -1,4 +1,5 @@
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/hydra35.hpp"
 
 #include "foxburrow/state_dict_loader.hpp"
@@ -99,7 +100,7 @@ Hydra35PoolImpl::Hydra35PoolImpl(const Hydra35PoolConfig& cfg)
         throw std::invalid_argument("Hydra35Pool: attn_dim % head_dim != 0");
 
     q = register_parameter("q",
-        torch::empty({n_heads_, cfg.n_classes, cfg.head_dim}));
+        foxburrow::nn::construction_empty({n_heads_, cfg.n_classes, cfg.head_dim}));
     kv = register_module("kv",
         foxburrow::nn::Linear(cfg.input_dim, 2 * cfg.attn_dim, /*bias=*/false));
     ff = register_module("ff", Hydra35FeedForward(cfg.attn_dim, cfg.ff_dim));
@@ -148,7 +149,7 @@ torch::Tensor Hydra35PoolImpl::forward(const torch::Tensor& x,
 
 Hydra35HeadImpl::Hydra35HeadImpl(int n_classes, int input_dim) {
     weight = register_parameter("weight",
-        torch::empty({n_classes, input_dim}));
+        foxburrow::nn::construction_empty({n_classes, input_dim}));
 }
 
 torch::Tensor Hydra35HeadImpl::forward(const torch::Tensor& x) {

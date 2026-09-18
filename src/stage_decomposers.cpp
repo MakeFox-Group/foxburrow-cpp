@@ -855,10 +855,14 @@ public:
         contexts_.reserve(members_.size());
         for (const auto& member : members_) {
             const auto job = generate_job_for(*member);
+            const auto job_state = job->state();
+            if (job_state == JobState::Done || job_state == JobState::Failed
+                || job_state == JobState::Cancelled)
+                throw SdxlCohortUnavailable("SDXL cohort member became terminal");
             requests_.push_back(params_copy_for(*job, member.get()));
             auto context = SdxlBaseContextRegistry::instance().get(job->attempt_id());
             if (!context || !context->encoded.valid())
-                throw std::logic_error("SDXL denoise cohort lost prepared conditioning");
+                throw SdxlCohortUnavailable("SDXL cohort member lost prepared conditioning");
             contexts_.push_back(std::move(context));
         }
         if (!set_state(StageState::Ready))
@@ -966,6 +970,10 @@ public:
             const auto owner = WorkQueue::instance().get_job_for_stage(members_[i]->id());
             if (!owner || owner->state() == JobState::Cancelled
                 || owner->state() == JobState::Failed) continue;
+            if (!results[i].error.empty()) {
+                WorkQueue::instance().on_stage_failed(members_[i]->id(), results[i].error);
+                continue;
+            }
             bus.publish(members_[i]->id(), kSlotSdxlXFinal,
                         std::move(results[i].x_final), lane.card().device());
         }

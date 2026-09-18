@@ -1981,10 +1981,11 @@ SDXLPipeline::generate_base_batch_no_decode(
         auto model_output = unet->forward(model_input, timesteps, context, added, nullptr);
         auto branches = model_output.chunk(2, 0);
         auto guided = branches[0] + cfg * (branches[1] - branches[0]);
+        auto model_out = guided.to(x.dtype());
         auto denoised = v_pred
-            ? x / (sigma * sigma + 1.0)
-                - guided.to(x.dtype()) * (sigma / std::sqrt(sigma * sigma + 1.0))
-            : x - guided.to(x.dtype()) * sigma;
+            ? x * (1.0 / (sigma * sigma + 1.0))
+                + model_out * (-sigma / std::sqrt(sigma * sigma + 1.0))
+            : x - sigma * model_out;
         double sigma_up = 0.0, sigma_down = 0.0;
         if (sigma_next > 0.0) {
             const double up_sq = sigma_next * sigma_next
@@ -2002,16 +2003,25 @@ SDXLPipeline::generate_base_batch_no_decode(
             x = x + torch::cat(noises, 0) * sigma_up;
         }
     }
-    auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
-        x.options().dtype(torch::kInt32));
-    fp8::nan_flag_first(x, 0, first_bad);
-    if (transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
-        throw std::runtime_error("fused SDXL denoise produced nonfinite latent");
     release_unet_handle();
     std::vector<PreDecodeResult> results;
     results.reserve(items.size());
-    for (int64_t row = 0; row < batch; ++row)
-        results.push_back({x.slice(0, row, row + 1).detach(), first.width, first.height});
+    auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
+        x.options().dtype(torch::kInt32));
+    for (int64_t row = 0; row < batch; ++row) {
+        if (items[row].cancelled && items[row].cancelled()) {
+            results.push_back({{}, first.width, first.height, {}});
+            continue;
+        }
+        auto output = x.slice(0, row, row + 1).detach();
+        first_bad.fill_(std::numeric_limits<int>::max());
+        fp8::nan_flag_first(output, 0, first_bad);
+        if (transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
+            results.push_back({{}, first.width, first.height,
+                               "fused SDXL denoise produced nonfinite latent"});
+        else
+            results.push_back({std::move(output), first.width, first.height, {}});
+    }
     return results;
 }
 
@@ -2201,10 +2211,11 @@ SDXLPipeline::generate_hires_batch_no_decode(
         auto model_output = unet->forward(model_input, timesteps, context, added, nullptr);
         auto branches = model_output.chunk(2, 0);
         auto guided = branches[0] + cfg * (branches[1] - branches[0]);
+        auto model_out = guided.to(x.dtype());
         auto denoised = v_pred
-            ? x / (sigma * sigma + 1.0)
-                - guided.to(x.dtype()) * (sigma / std::sqrt(sigma * sigma + 1.0))
-            : x - guided.to(x.dtype()) * sigma;
+            ? x * (1.0 / (sigma * sigma + 1.0))
+                + model_out * (-sigma / std::sqrt(sigma * sigma + 1.0))
+            : x - sigma * model_out;
         double sigma_up = 0.0, sigma_down = 0.0;
         if (sigma_next > 0.0) {
             const double up_sq = sigma_next * sigma_next
@@ -2222,16 +2233,25 @@ SDXLPipeline::generate_hires_batch_no_decode(
             x = x + torch::cat(noises, 0) * sigma_up;
         }
     }
-    auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
-        x.options().dtype(torch::kInt32));
-    fp8::nan_flag_first(x, 0, first_bad);
-    if (transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
-        throw std::runtime_error("fused SDXL hires denoise produced nonfinite latent");
     release_unet_handle();
     std::vector<PreDecodeResult> results;
     results.reserve(items.size());
-    for (int64_t row = 0; row < batch; ++row)
-        results.push_back({x.slice(0, row, row + 1).detach(), hr_width, hr_height});
+    auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
+        x.options().dtype(torch::kInt32));
+    for (int64_t row = 0; row < batch; ++row) {
+        if (items[row].cancelled && items[row].cancelled()) {
+            results.push_back({{}, hr_width, hr_height, {}});
+            continue;
+        }
+        auto output = x.slice(0, row, row + 1).detach();
+        first_bad.fill_(std::numeric_limits<int>::max());
+        fp8::nan_flag_first(output, 0, first_bad);
+        if (transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
+            results.push_back({{}, hr_width, hr_height,
+                               "fused SDXL hires denoise produced nonfinite latent"});
+        else
+            results.push_back({std::move(output), hr_width, hr_height, {}});
+    }
     return results;
 }
 

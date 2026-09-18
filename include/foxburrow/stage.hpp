@@ -69,11 +69,6 @@ struct OutputDecl {
 
 class Stage : public fb::AllocOwner {
 public:
-    struct ExecutionMember {
-        StageId stage;
-        JobId job;
-        std::uint64_t attempt = 0;
-    };
     // The id is NOT passed in — it's POSITIONAL, minted by the engine (admit_stage_dag) from the stage's
     // index in decompose()'s vector. Subclasses pass only job_id/op_tag/sched/model.
     Stage(JobId job_id, OpTag op_tag,
@@ -99,7 +94,7 @@ public:
     // Physical composite stages override this with every original DAG member.
     // Admission uses the complete set for job reservations and family caps;
     // completion still belongs to the original stage ids.
-    virtual std::vector<ExecutionMember> execution_members() const {
+    virtual std::vector<StageExecutionMember> execution_members() const {
         return {{id_, job_id_, attempt_id_}};
     }
     // Non-empty only for a scheduler-created physical composite. The runner

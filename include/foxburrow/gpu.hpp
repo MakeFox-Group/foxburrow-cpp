@@ -55,6 +55,11 @@ class EventBus;
 // complete — gpu.cpp includes the real definition.
 struct ContentKey;
 class Stage;
+struct StageExecutionMember {
+    std::string stage;
+    std::string job;
+    std::uint64_t attempt = 0;
+};
 // GpuLedger is GONE -- the last thing left of it was this forward declaration,
 // with no definition anywhere in the tree and no member holding one. Residency
 // is the arena's slot table plus the residency rows; there is no second record
@@ -638,7 +643,7 @@ private:
     struct StageClaim {
         std::string stage, job, family, model;
         std::uint64_t attempt = 0;
-        std::vector<Stage::ExecutionMember> members;
+        std::vector<StageExecutionMember> members;
         fb::VmmSpace::ExecutionBudget budget{};
         std::chrono::steady_clock::time_point predicted_completion{};
         std::chrono::steady_clock::time_point predicted_upload_ready{};

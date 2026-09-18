@@ -168,6 +168,23 @@ continues its existing planned convolution. Bounding-box extraction scans the
 contiguous CPU mask directly, avoiding value-sized nonzero/index buffers.
 
 No consolidated build or actual Anima image/mask job has validated this follow-up.
-Non-PNG/JPEG planning, uploads/metadata ownership and oversized final working
+GIF/PSD/HDR planning, uploads/metadata ownership and oversized final working
 sets remain explicit blockers. This implementation does not close the complete
 host admission requirement.
+
+
+### BMP, TGA and PNM funded plans (source only)
+
+`image_codec_plan.inc` now uses bundled decoder header parsers to quote BMP,
+TGA and binary P5/P6 PNM. BMP decodes directly into RGB/RGBA with its palette on
+the stack. TGA quotes the decoded image plus heap palette, then old/new output
+conversion overlap after palette release. PNM quotes 8/16-bit source output,
+channel conversion overlap, and final 16-to-8 overlap. Size arithmetic is checked;
+BMP's minimum signed height is rejected before absolute-value overflow. Raw TGA
+truncation is rejected before the bundled unchecked row read could expose
+unwritten output. PNG/JPEG planners and all funded cleanup hooks are retained.
+
+The LTX codec fixture now includes BMP RGB/palette/RGBA, TGA raw/RLE/palette,
+PPM, PGM and 16-bit PGM. These fixtures submit real image-conditioned video work;
+none of these new paths has yet been compiled or executed. GIF, PSD, HDR and
+PIC still require funded planners; no uncharged fallback is installed.

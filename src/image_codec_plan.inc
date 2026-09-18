@@ -233,13 +233,74 @@ ImageDecodePlan plan_jpeg(const std::uint8_t* data, std::size_t len, bool rgba) 
     const auto output = codec_align(codec_add(codec_mul(codec_mul(context.img_x,context.img_y),channels),1));
     return {ImageDecodePlan::Codec::Jpeg, int(context.img_x), int(context.img_y), channels, rgba, codec_add(peak,output), output};
 }
+ImageDecodePlan plan_simple_codec(const std::uint8_t* data, std::size_t len,
+                                 bool rgba, ImageDecodePlan::Codec codec) {
+    stbi__context context; stbi__start_mem(&context, data, static_cast<int>(len));
+    int width = 0, height = 0, channels = 0, bits = 8;
+    std::size_t palette = 0;
+    if (codec == ImageDecodePlan::Codec::Bmp) {
+        stbi__bmp_data header{}; header.all_a = 255;
+        if (!stbi__bmp_parse_header(&context, &header)) invalid_codec_plan();
+        const auto signed_height = static_cast<std::int32_t>(context.img_y);
+        if (signed_height == INT_MIN || context.img_x > INT_MAX) invalid_codec_plan();
+        width = static_cast<int>(context.img_x);
+        height = signed_height < 0 ? -signed_height : signed_height;
+        channels = header.bpp == 24 && header.ma == 0xff000000 ? 3 : header.ma ? 4 : 3;
+    } else if (codec == ImageDecodePlan::Codec::Tga) {
+        if (len < 18 || !stbi__tga_info(&context, &width, &height, &channels)) invalid_codec_plan();
+        if (data[1]) {
+            const auto entries = unsigned(data[5]) | (unsigned(data[6]) << 8);
+            if (!entries) invalid_codec_plan();
+            palette = codec_align(codec_mul(entries, channels));
+        }
+    } else {
+        bits = stbi__pnm_info(&context, &width, &height, &channels);
+        if (bits != 8 && bits != 16) invalid_codec_plan();
+    }
+    if (width <= 0 || height <= 0 || width > STBI_MAX_DIMENSIONS || height > STBI_MAX_DIMENSIONS)
+        invalid_codec_plan();
+    if (const auto limit = max_input_edge_limit(); limit > 0 && (width > limit || height > limit))
+        throw std::runtime_error("image_io: source exceeds configured max_input_edge");
+    const auto pixels = codec_mul(width, height);
+    // BMP decodes directly to the requested RGB/RGBA width and keeps its
+    // palette on the stack. TGA's heap palette is freed before conversion.
+    if (codec == ImageDecodePlan::Codec::Tga && !data[1] && data[2] < 8) {
+        // The bundled raw-row path does not check getn's return value. Reject
+        // truncation before it could publish unwritten output bytes.
+        const auto required = codec_add(codec_add(18, data[0]),
+            codec_mul(pixels, (unsigned(data[16]) + 7) / 8));
+        if (required > len) invalid_codec_plan();
+    }
+    const auto native_channels = codec == ImageDecodePlan::Codec::Bmp && rgba ? 4 : channels;
+    std::size_t raw = codec_mul(codec_mul(pixels, native_channels), bits / 8);
+    if (raw > INT_MAX) invalid_codec_plan();
+    std::size_t output = codec_align(raw);
+    std::size_t peak = codec_add(output, palette);
+    if (rgba && native_channels != 4) {
+        raw = codec_mul(codec_mul(pixels, 4), bits / 8);
+        if (raw > INT_MAX) invalid_codec_plan();
+        const auto next = codec_align(raw);
+        peak = std::max(peak, codec_add(output, next)); output = next;
+    }
+    if (bits == 16) {
+        const auto next = codec_align(raw / 2);
+        peak = std::max(peak, codec_add(output, next)); output = next;
+    }
+    return {codec, width, height, rgba ? 4 : channels, rgba, peak, output};
+}
 }
 ImageDecodePlan plan_image_decode(const std::uint8_t* data, std::size_t len, bool rgba) {
     if (!data || len < 2 || len > INT_MAX) invalid_codec_plan();
     ImageDecodePlan plan;
     if (len >= 8 && std::memcmp(data, "\211PNG\r\n\032\n", 8) == 0) plan = plan_png(data,len,rgba);
     else if (data[0] == 0xff && data[1] == 0xd8) plan = plan_jpeg(data,len,rgba);
-    else throw std::runtime_error("image_io: host preparation planning requires PNG or JPEG");
+    else if (data[0] == 'B' && data[1] == 'M') plan = plan_simple_codec(data,len,rgba,ImageDecodePlan::Codec::Bmp);
+    else if (data[0] == 'P' && (data[1] == '5' || data[1] == '6')) plan = plan_simple_codec(data,len,rgba,ImageDecodePlan::Codec::Pnm);
+    else {
+        stbi__context context; stbi__start_mem(&context, data, static_cast<int>(len));
+        if (len >= 18 && stbi__tga_test(&context)) plan = plan_simple_codec(data,len,rgba,ImageDecodePlan::Codec::Tga);
+        else throw std::runtime_error("image_io: no funded allocation plan for this image format");
+    }
     if (const auto limit = max_input_edge_limit(); limit > 0 && (plan.width > limit || plan.height > limit))
         throw std::runtime_error("image_io: source exceeds configured max_input_edge");
     return plan;
@@ -251,9 +312,15 @@ torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
     struct Active { explicit Active(CodecAllocationScope& s) { codec_allocations = &s; } ~Active() { codec_allocations = nullptr; } } active(scope);
     stbi__context context; stbi__start_mem(&context, data, static_cast<int>(len));
     int width = 0, height = 0, channels = 0; stbi__result_info info{}; info.bits_per_channel = 8;
-    void* raw = plan.codec == ImageDecodePlan::Codec::Png
-        ? stbi__png_load(&context, &width, &height, &channels, plan.prefer_rgba ? 4 : 0, &info)
-        : stbi__jpeg_load(&context, &width, &height, &channels, plan.prefer_rgba ? 4 : 0, &info);
+    void* raw = nullptr;
+    const int desired = plan.prefer_rgba ? 4 : 0;
+    switch (plan.codec) {
+        case ImageDecodePlan::Codec::Png: raw = stbi__png_load(&context,&width,&height,&channels,desired,&info); break;
+        case ImageDecodePlan::Codec::Jpeg: raw = stbi__jpeg_load(&context,&width,&height,&channels,desired,&info); break;
+        case ImageDecodePlan::Codec::Bmp: raw = stbi__bmp_load(&context,&width,&height,&channels,desired,&info); break;
+        case ImageDecodePlan::Codec::Tga: raw = stbi__tga_load(&context,&width,&height,&channels,desired,&info); break;
+        case ImageDecodePlan::Codec::Pnm: raw = stbi__pnm_load(&context,&width,&height,&channels,desired,&info); break;
+    }
     if (raw && info.bits_per_channel == 16)
         raw = stbi__convert_16_to_8(static_cast<stbi__uint16*>(raw), width, height, plan.prefer_rgba ? 4 : channels);
     if (scope.failure) std::rethrow_exception(scope.failure);

@@ -65,6 +65,7 @@ struct ServerConfig {
     std::string log_level = "info";
     // Empty disables activity profiling; otherwise write a TSV on drained shutdown.
     std::string kernel_profile_path;
+    bool stage_output_fingerprints = false;
     int  port = 15888;
     int  io_threads     = 4;
     int  hasher_threads = 4;

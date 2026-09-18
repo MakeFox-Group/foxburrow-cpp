@@ -57,7 +57,10 @@ def fixture(w, h, image_format="png"):
     img += rng.normal(0.0, 0.03, img.shape).astype(np.float32)
     pixels = np.clip(img * 255.0, 0, 255).astype(np.uint8)
     picture = Image.fromarray(pixels)
-    suffix = "jpg" if image_format.startswith("jpeg") else "png"
+    suffix = ("jpg" if image_format.startswith("jpeg") else
+              "bmp" if image_format.startswith("bmp") else
+              "tga" if image_format.startswith("tga") else
+              "pnm" if image_format in ("ppm", "pgm", "pgm16") else "png")
     path = os.path.join(FIXTURE_DIR, f"fb_testset_fixture_{w}x{h}_{image_format}.{suffix}")
     if image_format == "png-adam7":
         def chunk(kind, data):
@@ -81,6 +84,19 @@ def fixture(w, h, image_format="png"):
     elif image_format in ("jpeg", "jpeg-progressive", "jpeg-cmyk"):
         if image_format == "jpeg-cmyk": picture = picture.convert("CMYK")
         picture.save(path, format="JPEG", quality=90, progressive=image_format == "jpeg-progressive")
+    elif image_format in ("bmp", "bmp-palette", "bmp-rgba"):
+        if image_format == "bmp-palette": picture = picture.quantize(colors=64)
+        elif image_format == "bmp-rgba": picture = picture.convert("RGBA")
+        picture.save(path, format="BMP")
+    elif image_format in ("tga", "tga-rle", "tga-palette"):
+        if image_format == "tga-palette": picture = picture.quantize(colors=64)
+        picture.save(path, format="TGA", compression="tga_rle" if image_format == "tga-rle" else None)
+    elif image_format in ("ppm", "pgm"):
+        if image_format == "pgm": picture = picture.convert("L")
+        picture.save(path, format="PPM")
+    elif image_format == "pgm16":
+        samples = (pixels[..., 0].astype(np.uint16) * 257).astype(">u2")
+        Path(path).write_bytes(f"P5\n{w} {h}\n65535\n".encode("ascii") + samples.tobytes())
     else:
         raise ValueError("unsupported input fixture format: " + image_format)
     with _fixture_lock:

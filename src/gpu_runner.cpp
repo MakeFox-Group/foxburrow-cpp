@@ -1,3 +1,4 @@
+#include "foxburrow/stage_output_fingerprint.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/gpu_runner.hpp"
 
@@ -698,6 +699,7 @@ void GpuRunner::loop() {
                 Gpu::Occupancy _occupancy(lane_.card(), stage.id());
 
                 try {
+                    StageOutputFingerprintScope fingerprint_scope(stage, lane_);
                     stage.run(lane_, bus_);
                     _fb_trace.complete();
                 } catch (const foxburrow::CancelledSignal&) {

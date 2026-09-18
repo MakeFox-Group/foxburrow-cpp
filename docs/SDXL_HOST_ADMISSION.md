@@ -1,5 +1,14 @@
 # SDXL compound host admission
 
+FP8 expression storage now has an explicit funded backing slab. The metadata
+plan counts aligned cumulative allocations for one unchanged quantization
+expression, including CPU scalar wrappers; the maximum becomes reusable scratch
+inside the compound promise. Outputs are copied into final immutable storage
+before a new expression can reuse that backing. Live tensor owners or an active
+scope prevent reuse. This removes the previous numerical-only scratch claim.
+This source change still requires consolidated build and workload validation.
+It does not yet enable bounded FP8 or LoRA transformation providers.
+
 Status: implemented and independently source-reviewed; awaiting the consolidated
 build and real daemon acceptance workloads. This document does not claim a
 passing low-memory LoRA or FP8 workload.

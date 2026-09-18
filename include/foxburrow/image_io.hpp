@@ -30,10 +30,10 @@ namespace foxburrow {
 void set_max_input_edge_limit(int edge);
 int  max_input_edge_limit();
 
-// Exact native allocation plan for the bundled PNG/JPEG decoder. Planning reads
+// Exact native allocation plan for the bundled supported decoders. Planning reads
 // encoded metadata and DEFLATE symbols, never allocates a decoded pixel image.
 struct ImageDecodePlan {
-    enum class Codec { Png, Jpeg };
+    enum class Codec { Png, Jpeg, Bmp, Tga, Pnm };
     Codec codec;
     int width = 0, height = 0, channels = 0;
     bool prefer_rgba = false;

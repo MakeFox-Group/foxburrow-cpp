@@ -2294,3 +2294,16 @@ records its returned CUDA status. Logging exceptions are swallowed so diagnostic
 do not change native cleanup failure handling. No extra synchronization, reset,
 workload, or restart is introduced. The next already-planned build/restart must
 supply attribution evidence; this patch has not yet executed.
+
+Build9 Anima streaming acceptance FAIL despite valid outputs: DiT run
+c81066e76df742d5904e026ce30e0f78 returned8/8 with zero tripwires,
+but resident/streamed exact pixel differences at0,3,4,6,7 and peak1 private
+session. Identical resident repeats also differ (cases1/5 and2/6), so
+this is not established as a streaming-only defect. VAE pair streamed
+4f473a3f9e59481c82a2bcc419b68e76 returned10/10 valid, zero tripwires,
+matching stage/tile geometry, but pixel differences at1,4,5,6,7,8,9
+and peak1. Both overlays inherited original anima:1, explaining refusal
+and absent overlap. Separate local anima:2 overlays are prepared; original
+INI remains unchanged. Bounded INI-controlled stage output fingerprints
+will locate first numerical divergence before any tolerance change.
+Same build9 is now starting bounded4GiB host + GPU-streaming acceptance.

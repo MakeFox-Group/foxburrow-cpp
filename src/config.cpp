@@ -663,6 +663,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     if (auto* s = find_section(ini, "server")) {
         c.server.address        = get_or<std::string>(*s, "address",        c.server.address);
         c.server.log_level      = get_or<std::string>(*s, "log_level", c.server.log_level);
+        c.server.stage_output_fingerprints = get_or<bool>(*s, "stage_output_fingerprints", c.server.stage_output_fingerprints);
         c.server.kernel_profile_path = get_or<std::string>(*s, "kernel_profile_path", c.server.kernel_profile_path);
         const std::set<std::string> levels{
             "trace", "debug", "info", "warning", "error", "critical", "off"};

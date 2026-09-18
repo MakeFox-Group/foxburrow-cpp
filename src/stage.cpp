@@ -1,3 +1,4 @@
+#include "foxburrow/stage_output_fingerprint.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/stage.hpp"
 #include "foxburrow/tensor_transfer.hpp"
@@ -598,6 +599,7 @@ void StageBus::publish(const std::string& stage_id, int slot,
             : c10::cuda::getCurrentCUDAStream();
         event->record(stream);
     }
+    fingerprint_stage_output(stage_id, slot, tensor);
     torch::Tensor retired;
     {
         std::unique_lock lock(mu_);

@@ -18,6 +18,9 @@ io_threads     = 4
 hasher_threads = 4
 # trace, debug, info, warning, error, critical, off
 log_level = info
+# Exact output SHA256 diagnostics; synchronizes D2H and changes timings.
+# Boot reserves 64 KiB in the shared host domain for each GPU lane.
+stage_output_fingerprints = false
 
 # Master safety switch — flip to true after reviewing the rest of this file.
 enabled = false

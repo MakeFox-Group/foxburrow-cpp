@@ -4,6 +4,8 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/sdxl_components.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/host_tensor_allocation.hpp"
+#include "foxburrow/cpu_preparation_scope.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
@@ -358,13 +360,18 @@ std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor& sour
 SdxlFp8HostPlan plan_sdxl_fp8_host(const Weights& clean, const SdxlTuning& tuning) {
     SdxlFp8HostPlan plan;
     if (!tuning.fp8_enabled) return plan;
+    CpuPreparationThreadScope local_tensor_work;
     for (const auto& name : clean.keys()) {
         const auto& source = *clean.get(name);
         if (sdxl_fp8_selected(name, source, tuning)) {
-            MetaAllocationTraceScope trace;
             const auto metadata = torch::empty(source.sizes(), source.options().device(torch::kMeta));
+            MetaAllocationTraceScope trace(HostWeightSlab::aligned_bytes(1));
+            HostTensorAllocationTraceScope host_trace;
             const auto tensors = quantize_sdxl_host_tensor(metadata, tuning);
-            plan.scratch_bytes = std::max(plan.scratch_bytes, trace.peak_bytes());
+            // One expression uses a bump region: every intermediate is funded,
+            // including CPU scalar wrappers created by the tensor operators.
+            plan.scratch_bytes = std::max(plan.scratch_bytes, checked_resource_add(
+                trace.allocated_bytes(), host_trace.allocated_bytes()));
             for (const auto& tensor : tensors)
                 if (tensor.defined()) plan.destination_bytes = checked_resource_add(plan.destination_bytes,
                     HostWeightSlab::aligned_bytes(tensor.nbytes()));
@@ -388,13 +395,22 @@ std::shared_ptr<ModelBase> prepare_sdxl_fp8_host(
     auto& pool = ModelCache::system().pool_for(key.type());
     return pool.get_or_prepare(key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
         torch::NoGradGuard no_grad;
+        CpuPreparationThreadScope local_tensor_work;
         preparation.reserve(checked_resource_add(plan.destination_bytes, plan.scratch_bytes));
         Weights storage(unet_fp8_tenant(label), clean.prefix(), dtype, clean.home_node());
         storage.retain_preparation(preparation.storage(plan.destination_bytes));
         if (!storage.reserve_storage(plan.destination_bytes)) throw std::runtime_error("SDXL FP8 source allocation refused");
+        std::unique_ptr<HostTensorScratch> scratch;
+        if (plan.scratch_bytes) {
+            auto backing = HostWeightSlab::make(plan.scratch_bytes, preparation.storage(plan.scratch_bytes));
+            if (!backing) throw std::bad_alloc();
+            scratch = std::make_unique<HostTensorScratch>(std::move(backing));
+        }
         for (const auto& name : clean.keys()) {
             const auto& source = *clean.get(name);
             if (!sdxl_fp8_selected(name, source, tuning)) { storage.insert_host(name, source); continue; }
+            if (!scratch) throw std::logic_error("SDXL FP8 transform has no funded scratch layout");
+            HostTensorAllocationScope expression(*scratch);
             const auto values = quantize_sdxl_host_tensor(source, tuning);
             const auto stem = name.substr(0, name.size() - std::string("weight").size());
             storage.insert_host(stem + "weight_fp8", values[0]);

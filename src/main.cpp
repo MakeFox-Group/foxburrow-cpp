@@ -1,3 +1,4 @@
+#include "foxburrow/stage_output_fingerprint.hpp"
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/host_tensor_allocation.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
@@ -1595,6 +1596,8 @@ int main(int argc, char** argv) {
     // section), so this only wires what was accepted. A config with no
     // [cache-N] sections leaves the cache empty and the per-kind caches in force.
     foxburrow::ModelCache::init(ini.caches);
+    foxburrow::initialize_stage_output_fingerprints(
+        ini.server.stage_output_fingerprints, foxburrow::Gpus::instance().lane_count());
 
     foxburrow::Dispatcher dispatcher(std::move(cfg));
     dispatcher.registry().attach(bus);

@@ -3,6 +3,14 @@
 Access verified 2026-09-13; process state rechecked at 05:48 America/Chicago.
 Recheck before acting; checkout revisions do not establish the running executable.
 
+Current local testing, September 17: the original `conf/foxburrow.ini` keeps
+its owner-requested `0.0.0.0` listener. Isolated validation uses a separate
+temporary INI with a loopback listener. Do not change or recreate the original
+INI to isolate a test. The loopback instructions in the dated September 13
+observations below describe that historical maintenance window. Production
+readiness remains blocked by the performance checklist; systemd restart is
+still disabled during local validation.
+
 ## Authorization
 
 Local test-bot and local burrow restarts are authorized. All other hosts and
@@ -45,6 +53,14 @@ connection settings (`server`, `database`, `username`, `password`). Read them
 without printing secrets. Authenticated MariaDB access over SSH to carbohydrate
 is verified. Passwordless `sudo mariadb` fails authentication; do not rely on it.
 Do not copy credentials into commands recorded in documentation or into Git.
+
+For production reads, the verified credential source is carbohydrate's
+`/home/makefoxbot/bot/conf/settings.ini`, section `[mysql]`. The local development
+bot credentials do not necessarily grant production access. Read without
+printing secrets. A mode-0600 anonymous client option file passed through
+`/proc/self/fd/<fd>` and `pass_fds` permits authenticated bounded MariaDB reads
+without environment settings or a persistent remote credential file. Quote
+option values correctly, including embedded backslashes and double quotes.
 
 Before querying large tables, inspect indexes and schema. Use short, bounded
 queries and `SET STATEMENT max_statement_time=5 FOR SELECT ...`. Production

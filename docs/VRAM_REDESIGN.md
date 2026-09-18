@@ -1560,3 +1560,18 @@ are not yet validated. The initial Nsight capture contained no CUDA events
 because the native residency inventory used an exclusive CUPTI subscription;
 its subscription now permits concurrent profiler subscribers without disabling
 inventory or allocator safety. Build and real workload evidence are pending.
+
+The SDXL investigation is recorded in `docs/performance/SDXL_20260917.md`.
+The copied Sucrose executable also takes about 6.5 seconds/image on the same
+full-step local workload; production's apparent advantage was overstated by
+comparing IMG2IMG requests with 16 or 7 actual steps against full-20-step
+TXT2IMG. This does not waive the performance target. Current sustained real
+protocol runs on 44fe1a0d completed 12/12 production-shaped IMG2IMG requests
+at 5.321 seconds/image and 16/16 full-step TXT2IMG requests at 6.040. Both had
+zero tripwires and passed placement/concurrency/status/output assertions, but
+both failed the 5-second throughput ceiling. Individual latencies are recorded
+separately. The new native profile captured 214,063 kernels without loss;
+Nsight's legacy subscriber still cannot coexist, so the INI-controlled native
+collector supplies the evidence. Plain VAE encode metadata now uses exact,
+request-independent bounded templates; original configuration remains intact.
+The local test daemon is stopped and automatic service restarting stays off.

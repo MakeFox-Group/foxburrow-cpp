@@ -139,3 +139,13 @@ Administrative audit source checkpoint, September 17 (not acceptance proof):
     The consolidated build and warm five-second H3 proof pass. SDXL reaches four
     simultaneous stages but misses the required aggregate throughput; ten-second
     H3, cancellation/recovery and sustained mixed-workload proof remain open.
+
+SDXL comparison follow-up, September 17:
+[x] Verify actual production step counts, strength, conditioning and overlap.
+[x] Run the copied Sucrose executable locally against the same full-step workload.
+[x] Restore convolution alignment/eligibility and known Blackwell engine exclusions.
+[x] Capture a complete bounded kernel trace without disabling memory diagnostics.
+[x] Record client request/result timing separately from progress events and latency.
+[ ] Meet the full-step massive SDXL performance target; current measured throughput
+    is 6.04 seconds/image sustained, with individual latencies explicitly recorded in
+    docs/performance/SDXL_20260917.md. This remains a release blocker.

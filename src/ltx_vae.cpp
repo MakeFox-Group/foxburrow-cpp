@@ -293,29 +293,58 @@ std::int64_t ltx_vae_spatial_halo() {
     return static_cast<std::int64_t>(std::ceil(radius)) + 1;
 }
 
-torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z, int64_t tile_lat) {
+std::int64_t ltx_vae_temporal_halo() {
+    double radius = 1.0, scale = 1.0;
+    for (const auto& spec : ltx_vae_decoder_spec()) {
+        radius += (spec.res > 0 ? 2.0 * spec.res : 1.0) / scale;
+        if (spec.res == 0) scale *= spec.st;
+    }
+    radius += 1.0 / scale;
+    return static_cast<std::int64_t>(std::ceil(radius)) + 1;
+}
+
+torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z,
+                                           int64_t tile_lat, int64_t tile_frames) {
     torch::NoGradGuard ng;
-    TORCH_CHECK(z.dim() == 5 && tile_lat > 0, "ltx-vae: invalid tiled decode geometry");
-    const auto height = z.size(3), width = z.size(4);
-    if (height <= tile_lat && width <= tile_lat) return decode(z);
+    TORCH_CHECK(z.dim() == 5 && tile_lat >= 0 && tile_frames >= 0,
+                "ltx-vae: invalid tiled decode geometry");
+    const auto frames = z.size(1), height = z.size(3), width = z.size(4);
+    const auto spatial_step = tile_lat ? tile_lat : std::max(height, width);
+    const auto temporal_step = tile_frames ? tile_frames : frames;
+    if (height <= spatial_step && width <= spatial_step && frames <= temporal_step)
+        return decode(z);
     const auto halo = ltx_vae_spatial_halo();
+    const auto temporal_halo = ltx_vae_temporal_halo();
+    const auto output_frames = (frames - 1) * 8 + 1;
     torch::Tensor result;
-    for (int64_t y = 0; y < height; y += tile_lat) {
-        const auto y0 = std::max<int64_t>(0, y - halo);
-        const auto y1 = std::min(height, y + tile_lat + halo);
-        const auto core_h = std::min(tile_lat, height - y);
-        for (int64_t x = 0; x < width; x += tile_lat) {
-            const auto x0 = std::max<int64_t>(0, x - halo);
-            const auto x1 = std::min(width, x + tile_lat + halo);
-            const auto core_w = std::min(tile_lat, width - x);
-            const auto tile = z.narrow(3, y0, y1 - y0).narrow(4, x0, x1 - x0).contiguous();
-            const auto decoded = decode(tile);
-            if (!result.defined()) result = torch::empty(
-                {decoded.size(0), decoded.size(1), decoded.size(2), height * kSpatialScale, width * kSpatialScale}, decoded.options());
-            result.narrow(3, y * kSpatialScale, core_h * kSpatialScale)
-                  .narrow(4, x * kSpatialScale, core_w * kSpatialScale)
-                  .copy_(decoded.narrow(3, (y - y0) * kSpatialScale, core_h * kSpatialScale)
-                                 .narrow(4, (x - x0) * kSpatialScale, core_w * kSpatialScale));
+    for (int64_t t = 0; t < frames; t += temporal_step) {
+        const auto t0 = std::max<int64_t>(0, t - temporal_halo);
+        const auto t1 = std::min(frames, t + temporal_step + temporal_halo);
+        // Each temporal shuffle drops one leading frame: three shuffles give
+        // 8*T-7 frames. A window beginning at latent t0 has global offset 8*t0.
+        const auto frame_begin = t * 8;
+        const auto frame_end = std::min(output_frames, (t + temporal_step) * 8);
+        for (int64_t y = 0; y < height; y += spatial_step) {
+            const auto y0 = std::max<int64_t>(0, y - halo);
+            const auto y1 = std::min(height, y + spatial_step + halo);
+            const auto core_h = std::min(spatial_step, height - y);
+            for (int64_t x = 0; x < width; x += spatial_step) {
+                const auto x0 = std::max<int64_t>(0, x - halo);
+                const auto x1 = std::min(width, x + spatial_step + halo);
+                const auto core_w = std::min(spatial_step, width - x);
+                const auto tile = z.narrow(1, t0, t1 - t0)
+                    .narrow(3, y0, y1 - y0).narrow(4, x0, x1 - x0).contiguous();
+                const auto decoded = decode(tile);
+                if (!result.defined()) result = torch::empty(
+                    {decoded.size(0), output_frames, decoded.size(2),
+                     height * kSpatialScale, width * kSpatialScale}, decoded.options());
+                result.narrow(1, frame_begin, frame_end - frame_begin)
+                      .narrow(3, y * kSpatialScale, core_h * kSpatialScale)
+                      .narrow(4, x * kSpatialScale, core_w * kSpatialScale)
+                      .copy_(decoded.narrow(1, frame_begin - t0 * 8, frame_end - frame_begin)
+                                     .narrow(3, (y - y0) * kSpatialScale, core_h * kSpatialScale)
+                                     .narrow(4, (x - x0) * kSpatialScale, core_w * kSpatialScale));
+            }
         }
     }
     return result;

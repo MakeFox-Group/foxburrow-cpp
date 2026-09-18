@@ -975,7 +975,8 @@ private:
         const std::vector<SharedAllocation>& resources) const;
     [[nodiscard]] bool execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
                                             ExecutionKind kind, std::size_t bytes) const noexcept;
-    bool fund_span_locked_(Span span, const std::string& resource) noexcept;
+    bool fund_span_locked_(Span span, const std::string& resource,
+                           std::optional<ExecutionKind> kind = std::nullopt) noexcept;
     void refund_span_locked_(std::uintptr_t base) noexcept;
     void refund_settled_span_locked_(Span span) noexcept;
 

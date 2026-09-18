@@ -1157,7 +1157,7 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     const SharedModuleGuard access(tae_mu_, device_, SharedModuleGuard::Mode::Shared);
     record_module_stream(*vae, device_);
     if (plan->tiled()) set_stage_kind(StageKind::VAE_DECODE_TILED);
-    auto pixels = plan->tiled() ? vae->decode_tiled(latent, plan->tile_width) : vae->decode(latent);
+    auto pixels = plan->tiled() ? vae->decode_tiled(latent, plan->tile_width, plan->tile_frames) : vae->decode(latent);
     pixels = pixels.squeeze(0).clamp(0.0f, 1.0f).contiguous();
     fingerprint("vae_decode/pixels", pixels, tae_token_);
     return pixels;

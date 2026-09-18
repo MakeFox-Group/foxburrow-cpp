@@ -559,19 +559,6 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // broker occupancy conjunct in the per-GPU loop below; idle-PREFERENCE is
     // emergent from the value() spill_self term.
 
-    // §7.2.1 C·speed: per-GPU compute throughput (SMs × clock) as the time-dilation
-    // proxy for predicted runtime (§7.10.2 tput_scale) — a faster GPU saves wall-time
-    // vs the fleet, so it earns positive speed value. Fleet-max-normalised: the fastest
-    // card gets the full kSpeedRefMs bias, slower cards proportionally less.
-    double fleet_max_tput = 1.0;
-    for (std::size_t gi = 0; gi < gpus.lane_count(); ++gi) {
-        const auto& gp = gpus.lane(static_cast<int>(gi)).card();
-        if (gp.power_status() != Gpu::Power::Online) continue;
-        const double t = static_cast<double>(gp.properties().multiProcessorCount);
-        if (t > fleet_max_tput) fleet_max_tput = t;
-    }
-    constexpr double kSpeedRefMs = 2000.0;   // speed-bias reference scale
-
     // §7.2.1 C·speed REACHABILITY factor.
     //
     // The raw proxy above is SM count, which measures the silicon a card HAS, not
@@ -724,21 +711,18 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // §7.12.6 unforced retention bias below, never as a value() term.
         foxburrow::ValueInputs vi;
         vi.affinity_ms   = -resid;          // §7.2.1 B·affinity: reload-saved if M resident here (residency_bonus)
-        {
-            // SM count scaled by how much of it this op can actually reach on
-            // this card (see capability_tput_scale): a card missing the family's
-            // fast path must not out-bid one that has it on raw SM count alone.
-            const double tput = static_cast<double>(g.properties().multiProcessorCount)
-                              * capability_tput_scale(g, sch.model_ref.family);
-            vi.speed_ms = kSpeedRefMs * (tput / fleet_max_tput);   // §7.2.1 C·speed time-dilation proxy
-        }
+        // The selected plan already prices this exact device's compute and
+        // launch work. A fixed SM bonus cannot price resident versus streamed
+        // video or a tiled decoder taking tens of seconds longer.
+        vi.speed_ms = 0.0;
         // §7.13.2 protect (P_last/keeper_floor): a keeper-protected (top-N hot, last-warm)
         // model earns the keeper protection floor on its protected GPU — pins the warm copy
         // where the keeper-lease holds it (bounded by idle-first, so it can't override load-spread).
         if (!sch.model_ref.label.empty()
             && foxburrow::broker_instance().keeper_protected(sch.model_ref.label, static_cast<int>(i)))
             vi.protect_ms = foxburrow::broker_instance().config().value_coeffs.keeper_floor;
-        vi.setup_ms      = evict;
+        vi.setup_ms      = evict + selected_plan.plan.compute_ms
+                          + selected_plan.demand_h2d_ms + selected_plan.producer_wait_ms;
         vi.transfer_ms   = pcie + input_xfer;
         vi.spill_self_ms = lp;
         const double switch_cost_ms = -foxburrow::value_8term(vi, foxburrow::broker_instance().config().value_coeffs).total;

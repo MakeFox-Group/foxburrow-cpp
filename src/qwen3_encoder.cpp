@@ -1,3 +1,4 @@
+#include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/shape_module_construction.hpp"
@@ -558,6 +559,14 @@ torch::Tensor Qwen3DecoderLayerImpl::forward(const torch::Tensor& x,
     auto h = x + self_attn->forward(input_layernorm->forward(x), cos, sin);
     h = h + mlp->forward(post_attention_layernorm->forward(h));
     return h;
+}
+
+std::size_t qwen3_stream_layer_bytes(torch::nn::Module& layer, int index,
+                                    const Qwen3StreamingSource& source) {
+    TORCH_CHECK(source.device.is_meta(), "Qwen3 stream layout requires a Meta device");
+    MetaAllocationTraceScope allocations(512);
+    stream_load_qwen_layer(layer, index, source, false);
+    return allocations.allocated_bytes();
 }
 
 // ---------- Qwen3Model ----------

@@ -53,27 +53,35 @@ std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
     const auto metadata_input = torch::empty_strided(input.sizes(), input.strides(),
         input.options().device(torch::kMeta));
     std::vector<StageResourcePlan> plans;
-    std::vector<int> tiles{0};
-    if (!encode)
+    std::vector<int> tiles{0}, temporal_tiles{0};
+    if (!encode) {
         for (auto tile = std::max(shape[3], shape[4]) / 2; tile > 0; tile /= 2)
-            tiles.push_back(static_cast<int>(tile));
-    for (const auto tile : tiles) {
+            if (tile + 2 * ltx_vae_spatial_halo() < std::max(shape[3], shape[4]))
+                tiles.push_back(static_cast<int>(tile));
+        for (auto tile = shape[1] / 2; tile > 0; tile /= 2)
+            if (tile + 2 * ltx_vae_temporal_halo() < shape[1])
+                temporal_tiles.push_back(static_cast<int>(tile));
+    }
+    for (const auto temporal_tile : temporal_tiles) for (const auto tile : tiles) {
         StageResourcePlan plan;
         plan.representation = encode ? "ltx-vae-encode" : "ltx-vae-decode";
         plan.retained_components = components;
         plan.resident_weights_bytes = resident;
         plan.initial_h2d_bytes = resident;
         plan.retained_input_bytes = aligned_device_tensor_bytes(input.storage().nbytes());
-        plan.tile_width = tile; plan.tile_height = tile;
+        plan.tile_width = tile; plan.tile_height = tile; plan.tile_frames = temporal_tile;
         MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
         MetaAllocationTraceScope trace(512, true);
         torch::Tensor output;
         if (encode) {
             output = model->encode(metadata_input).narrow(1, 0, 1).contiguous().flatten();
         } else {
-            auto pixels = tile ? model->decode_tiled(metadata_input, tile) : model->decode(metadata_input);
+            auto pixels = (tile || temporal_tile)
+                ? model->decode_tiled(metadata_input, tile, temporal_tile)
+                : model->decode(metadata_input);
             output = pixels.squeeze(0).clamp(0.0f, 1.0f).contiguous();
-            if (tile) plan.forward_count = ((shape[3] + tile - 1) / tile) * ((shape[4] + tile - 1) / tile);
+            // The trace already executes every tile, so forward_count remains
+            // one; multiplying it again would double-charge tiled compute.
         }
         const auto flag = torch::empty({1}, output.options().dtype(torch::kInt32));
         plan.output_bytes = aligned_device_tensor_bytes(output.storage().nbytes());

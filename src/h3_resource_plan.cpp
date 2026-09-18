@@ -107,7 +107,8 @@ void identify(StageResourcePlan& plan, const Stage& stage, const PreparedGenerat
 }
 std::vector<StageResourcePlan> modes(StageResourcePlan resident, const Stage& stage,
     const PreparedGenerateHost& prepared, ModelSubkind component, c10::ScalarType dtype,
-    const std::vector<Storage>& blocks, int maximum_depth, bool force_stream) {
+    const std::vector<Storage>& blocks, int maximum_depth, bool force_stream,
+    std::size_t loader_entry_bytes = 0) {
     std::size_t streamed_bytes = 0;
     ModuleLayout maximum;
     for (const auto& block : blocks) {
@@ -115,6 +116,9 @@ std::vector<StageResourcePlan> modes(StageResourcePlan resident, const Stage& st
         streamed_bytes = checked_resource_add(streamed_bytes, layout.bytes);
         if (layout.bytes > maximum.bytes) maximum = layout;
     }
+    if (loader_entry_bytes > maximum.bytes)
+        maximum = tensor_layout({{"loader-storage", torch::kUInt8,
+                                  {static_cast<std::int64_t>(loader_entry_bytes)}}});
     std::vector<StageResourcePlan> alternatives;
     resident.initial_h2d_bytes = resident.resident_weights_bytes;
     identify(resident, stage, prepared, component, dtype);
@@ -386,8 +390,21 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 identify(plan, stage, *prepared, ModelSubkind::H3Text, dtype);
                 return std::vector<StageResourcePlan>{std::move(plan)};
             }
+            Qwen3StreamingSource streamed_source;
+            streamed_source.host = host;
+            streamed_source.device = meta;
+            streamed_source.dtype = dtype;
+            const auto first = weights.get("model.layers.0.self_attn.q_proj.weight");
+            streamed_source.nvfp4_weight_only = first && first->dtype == "U8";
+            streamed_source.int8_convrot = first && first->dtype == "I8";
+            std::size_t loader_entry_bytes = 0;
+            for (std::size_t index = 0; index < model->llm->layers->size(); ++index)
+                loader_entry_bytes = std::max(loader_entry_bytes,
+                    qwen3_stream_layer_bytes(*model->llm->layers[index],
+                        static_cast<int>(index), streamed_source));
             return modes(plan, stage, *prepared, ModelSubkind::H3Text, dtype, blocks,
-                std::max(1, runtime_tuning().h3_text_prefetch_depth), runtime_tuning().h3_stream_text_encoder);
+                std::max(1, runtime_tuning().h3_text_prefetch_depth),
+                runtime_tuning().h3_stream_text_encoder, loader_entry_bytes);
         }
         if (stage.op_tag() == "h3_image_encode") {
             const auto& source = prepared->bundle.vae;

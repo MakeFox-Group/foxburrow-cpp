@@ -469,6 +469,17 @@ std::size_t VmmSpace::band_largest_va_locked_(Band b) const noexcept {
         const std::uintptr_t hi = b == Band::durable ? c.ws_lw : c.ws_lw + adj;
         largest = std::max(largest, longest_clean_run_locked_(lo, hi));
     }
+    // Workspace can borrow whole free granules from durable territory when
+    // a live durable span pins the frontier. Address placement is a preference,
+    // not a capacity partition; no resident or fenced allocation is moved.
+    if (b == Band::workspace) {
+        for (const auto& [addr, block] : band_(Band::durable).free_by_addr) {
+            const auto lo = align_up_(addr, gran_);
+            const auto hi = (addr + block.bytes) & ~(gran_ - 1);
+            if (hi > lo && hi - lo > largest)
+                largest = std::max(largest, longest_clean_run_locked_(lo, hi));
+        }
+    }
     return largest;
 }
 
@@ -544,6 +555,41 @@ std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, Band band) noex
             }
         }
         if (round == 0 && !extend_band_locked_(band, bytes)) break;
+    }
+    if (band == Band::workspace) {
+        auto& donor = band_(Band::durable);
+        const auto extent = align_up_(bytes, gran_);
+        // Whole granules keep execution-kind funding unambiguous even though
+        // the backing address lies in the peer's preferred territory.
+        for (bool mapped_only : {true, false}) {
+            for (int b = bucket_for_(extent); b < kBuckets; ++b) {
+                auto& bucket = donor.buckets[static_cast<std::size_t>(b)];
+                for (const auto& [address, size] : bucket) {
+                    const auto lo = align_up_(address, gran_);
+                    const auto hi = (address + size) & ~(gran_ - 1);
+                    if (hi <= lo || hi - lo < extent) continue;
+                    // find_run uses the request size; trim it down to a whole
+                    // granule run before consuming the larger funded extent.
+                    const auto found = find_run(lo, hi - lo, mapped_only);
+                    if (!found) continue;
+                    const auto base = found & ~(gran_ - 1);
+                    if (base < lo || base + extent > hi ||
+                        longest_clean_run_locked_(base, base + extent) < extent) continue;
+                    // Copy before erasing the referenced map entry.
+                    const auto block = address;
+                    const auto block_size = size;
+                    bucket.erase(block);
+                    donor.free_by_addr.erase(block);
+                    if (base > block) va_give_locked_({block, base - block});
+                    if (base + extent < block + block_size)
+                        va_give_locked_({base + extent, block + block_size - base - extent});
+                    live_spans_[base] = extent;
+                    va_live_bytes_ += extent;
+                    va_live_peak_ = std::max(va_live_peak_, va_live_bytes_);
+                    return Span{base, extent};
+                }
+            }
+        }
     }
     return std::nullopt;
 }
@@ -711,7 +757,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band, const std::s
             return res;
         }
         span = *taken;
-        if (!fund_span_locked_(span, resource)) {
+        if (!fund_span_locked_(span, resource,
+                band == Band::durable ? ExecutionKind::durable : ExecutionKind::workspace)) {
             live_spans_.erase(span.base);
             va_live_bytes_ -= span.bytes;
             va_give_clean_locked_(span.base, span.bytes);
@@ -2484,10 +2531,11 @@ bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& 
     return false;
 }
 
-bool VmmSpace::fund_span_locked_(Span span, const std::string& resource) noexcept {
+bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
+                                 std::optional<ExecutionKind> requested_kind) noexcept {
     if (next_span_id_ == UINT64_MAX) return false;
-    const auto kind = band_of_locked_(span.base) == Band::durable
-        ? ExecutionKind::durable : ExecutionKind::workspace;
+    const auto kind = requested_kind.value_or(band_of_locked_(span.base) == Band::durable
+        ? ExecutionKind::durable : ExecutionKind::workspace);
     const auto index = static_cast<std::size_t>(kind);
     try {
         const auto& owner = ExecutionScope::current();

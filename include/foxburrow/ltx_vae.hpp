@@ -58,6 +58,7 @@ struct LtxVaeBlockSpec { int res; int64_t ch; int64_t up_in, up_out, st, sh, sw;
 const std::vector<LtxVaeBlockSpec>& ltx_vae_decoder_spec();
 const std::vector<LtxVaeBlockSpec>& ltx_vae_encoder_spec();
 std::int64_t ltx_vae_spatial_halo();
+std::int64_t ltx_vae_temporal_halo();
 at::Tensor ltx_pixel_norm_silu(const at::Tensor& input);
 std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
     const Gpu& card, const std::vector<ContentKey>& components,
@@ -121,11 +122,10 @@ public:
     // The caller trims the temporal warm-up; see ltx_pipeline.
     torch::Tensor decode(const torch::Tensor& z);
 
-    // Expand each spatial core by the decoder's complete receptive-field halo,
-    // then copy only its valid center into the output. Temporal context remains
-    // intact; channel-only normalization introduces no spatial-global state.
+    // Expand spatial/temporal cores by the full receptive-field halo, then
+    // copy only valid centers. Zero on an axis means keep that axis intact.
     torch::Tensor decode_tiled(const torch::Tensor& z,
-                               int64_t tile_lat);
+                               int64_t tile_lat, int64_t tile_frames = 0);
 
     // pixels [B,T,3,H,W] in [0,1] -> latent [B,ceil(T/8),128,H/32,W/32],
     // NORMALISED (per_channel_statistics applied), i.e. the DiT's space.

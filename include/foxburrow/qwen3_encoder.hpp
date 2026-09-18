@@ -134,6 +134,11 @@ struct Qwen3StreamingSource {
     bool enabled() const { return host != nullptr || !file.empty(); }
 };
 
+// Exact bump storage consumed by the real streamed loader, including load
+// temporaries. The caller supplies a shape-only layer and a prepared source.
+std::size_t qwen3_stream_layer_bytes(torch::nn::Module& layer, int index,
+                                    const Qwen3StreamingSource& source);
+
 // ---------- Qwen3 model (text encoder for Z-Image) ----------
 //
 // Returns the penultimate hidden state (the input to the last layer, after

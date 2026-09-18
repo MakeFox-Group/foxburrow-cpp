@@ -543,6 +543,13 @@ void log_vram_inventory(int device, const char* why) {
     }
     std::size_t free_b = 0, total_b = 0;
     {
+        // Capacity diagnostics also run on HTTP pool threads. Those threads
+        // may never have touched CUDA, and CUDAGuard queries the current
+        // runtime device before selecting this one. Establish a primary
+        // context first when the driver reports that the thread has none.
+        CUcontext context = nullptr;
+        if (cuCtxGetCurrent(&context) == CUDA_SUCCESS && !context)
+            C10_CUDA_CHECK(cudaSetDevice(device));
         c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(device));
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
             free_b = total_b = 0;

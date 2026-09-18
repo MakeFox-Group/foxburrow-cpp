@@ -528,6 +528,10 @@ void prewarm_h3_dit_resource_plan(const Stage& stage, const Gpu& card) {
     // Sage's Meta kernels still consult the selected device's capabilities.
     // The prewarm runs on a plain host worker, so establish the same owning
     // context that the scheduler runner has before entering the exact trace.
+    // cudaSetDevice must precede CUDAGuard on a fresh std::async thread:
+    // CUDAGuard first queries the thread's current runtime device, and the
+    // driver's diagnostic layer rejects that query while no context exists.
+    C10_CUDA_CHECK(cudaSetDevice(card.cuda_index()));
     const c10::cuda::CUDAGuard device_guard(
         static_cast<c10::DeviceIndex>(card.cuda_index()));
     const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(

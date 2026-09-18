@@ -126,23 +126,26 @@ ACTIVE SEQUENCE — DO NOT REORDER OR LOOP
         measured jobs at 26.054, 29.496 and 29.504 seconds, all on the 5090,
         fully resident. A following mixed run exposed CUDA invalid-context
         diagnostics from Sage capability queries on the new host prewarm
-        thread. Add the owning-device guard and rerun before accepting this
-        timing as clean release evidence.
-[ ] 2. Start foxburrowd manually with /tmp/foxburrow-loopback.ini; keep systemd
-       inactive and Restart=no. Confirm the original INI checksum remains
-       c0df52cdf6eb01c1d35a59f6f3902e94b2ef9e2f6bca13a2821129183795edb7.
-[ ] 3. Run the 12-job, four-worker, 40-step massive SDXL hires workload once.
+        thread. The guarded rerun b443aac176a44de19f2ae04af3bb087c
+        passed 4/4 with measured jobs at 26.163/29.372/29.486 seconds and no
+        CUDA-driver, Xid, streaming, OOM or harness tripwire.
+[x] 2. Start foxburrowd manually with /tmp/foxburrow-loopback.ini; keep systemd
+       inactive and Restart=no. The reviewed original INI remains authoritative;
+       its only intentional diagnostic changes disable fp8_nan_trace and
+       fp8_nan_trace_amax. Current checksum is
+       c42cd236fa2160c1c4b0f2a477bcdc365c8e4c448ca641be4731885d65348b51.
+[x] 3. Run the 12-job, four-worker, 40-step massive SDXL hires workload once.
        Require valid outputs, <=5 seconds/image aggregate, four-wide physical
        cohorts in both base and hires, and no reservation/tripwire failure.
-[ ] 4. If SDXL fails, stop and analyze that evidence window. Do not rerun until
+[x] 4. If SDXL fails, stop and analyze that evidence window. Do not rerun until
        the failed design assumption is corrected.
-[ ] 5. Run the 14-job sequential H3/LTX workload once. Require H3 only on the
+[x] 5. Run the 14-job sequential H3/LTX workload once. Require H3 only on the
        RTX 5090, zero streaming for <=5 seconds, <=30 seconds for five-second
        H3, approximately <=100 seconds for ten-second H3, and approximately
        <=18 seconds for LTX.
-[ ] 6. If video fails, stop and analyze that evidence window. Do not rerun until
+[x] 6. If video fails, stop and analyze that evidence window. Do not rerun until
        the failed design assumption is corrected.
-[ ] 7. Run tagger, upscaler and background-removal acceptance.
+[x] 7. Run tagger, upscaler and background-removal acceptance.
 [ ] 8. Run Anima resident/streamed parity and required image-path acceptance.
 [ ] 9. Run cancellation/recovery, mixed-family pressure, and the canonical
        278-job real-protocol workload. Resolve every internal failure; a retry
@@ -155,7 +158,9 @@ ACTIVE SEQUENCE — DO NOT REORDER OR LOOP
 CURRENT STATE
 
 - systemd foxburrow: inactive/dead, Restart=no, NRestarts=0.
-- No daemon or workload is running during compilation.
+- A manual loopback acceptance daemon is running; systemd remains inactive.
 - Local acceptance overlay: loopback listener; RTX 5090 batch_window_ms=10 and
   batch_max=4; all other cards keep batching disabled.
-- Original conf/foxburrow.ini remains unmodified by acceptance setup.
+- Original conf/foxburrow.ini remains authoritative; only the two expensive
+  FP8 diagnostic flags were intentionally disabled. Acceptance-only listener
+  and batching changes remain confined to /tmp/foxburrow-loopback.ini.

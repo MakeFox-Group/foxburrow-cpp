@@ -1,5 +1,34 @@
 # VRAM execution redesign
 
+## September 18 core production performance evidence
+
+The production-shaped NVFP4 H3 run
+`b443aac176a44de19f2ae04af3bb087c` completed 4/4 real API jobs. After its
+declared cold warmup, fresh five-second requests measured 26.163, 29.372 and
+29.486 seconds. Every H3 stage used cuda:0 (RTX 5090), the DiT plan was fully
+resident (`streamed=false`), and the scoped log contained no CUDA-driver, Xid,
+OOM, streaming or harness tripwire. The async exact-plan worker now establishes
+the device primary context before entering runtime guards. Earlier complete
+video evidence measured ten-second H3 at roughly 55--59 seconds and LTX at
+8.797--9.928 seconds.
+
+Mixed run `76149d8a4ec24fd0875b754fac6f0f2a` completed 6/6 requests with zero
+tripwires. Its reservation intervals prove physical-card exclusion: the first
+H3 released cuda:0 at 08:09:40.147 and the four-wide SDXL cohort acquired it at
+08:09:40.416; the last SDXL member released it at 08:10:14.472 and the second
+H3 acquired it at 08:10:14.527. SDXL text stages could use cuda:1 while video
+owned cuda:0, but no H3 stage used the RTX 5080. The capacity diagnostic path
+also establishes a primary context on previously CUDA-naive HTTP threads, so
+pressure logging no longer produces invalid-context diagnostics.
+
+Matched Sucrose-shaped 40-step SDXL run `fd09a94dfa82478984fa4ff5dfc5c6e7`
+completed 12/12 at 3.694 seconds/image aggregate with four concurrent RTX 5090
+lanes. This meets the owner's 2--5 second/image throughput requirement and
+compares directly with the retained read-only Sucrose rows in
+`docs/performance/SUCROSE_SDXL_CURRENT_20260918.tsv`. The broader canonical,
+cancellation/recovery and sustained-pressure release gates remain open in
+`CHECKLIST.txt`.
+
 Status, September 13 at 07:15 CDT: the owner requires the sweeping redesign
 to be approximately 98% implemented BEFORE any further testing. The fifth
 mixed run was interrupted deliberately after three completed jobs; its active

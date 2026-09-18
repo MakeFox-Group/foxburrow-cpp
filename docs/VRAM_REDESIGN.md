@@ -1643,3 +1643,27 @@ INT8 ConvRot. These are different representations and must be recorded as such.
 No configuration or precision change is implied by a matched comparison.
 Universal streaming, pressure progression, lifecycle/recovery, bot integration
 and broad performance acceptance remain open; no release claim is made.
+
+Build3 acceptance follow-up (daemon source24740997 plus H3 load telemetry):
+- Build passed. Original INI remains untouched; local service Restart=no and
+  NRestarts=0. Updated local bot cancellation code a0fd346d built and pushed,
+  but no remote bot deployment occurred.
+- Utility run24dc847e40eb4a6a83df46b74cd55a16 passed4/4: JTP-3,
+  background removal, upscaler and Anima. Output/status/reservation assertions
+  passed; zero workload tripwires. Driver context-query diagnostics remain
+  under investigation, so this is not a blanket error-free claim.
+- Cold hires run47bdafb207e74830915dcf13d7add55f completed4/4 correctly,
+  improved to25.177s total/6.294s per image, still above5s. Last two final VAE
+  stages selected tiling while two untiled peers were active; completion-aware
+  cost comparison remains needed.
+- H3 runab3f8972b44b4adaa4ac64eb8d98a9ad was deliberately cancelled after
+  its first text stage because DiT admission stalled. Packed INT8 TE loading
+  took6.825s and encoding0.275s, but retiring its model left the empty25.9GiB
+  slot physically charged. No DiT started. The next source batch reaps empty
+  slots after exact owner retirement through existing CUDA vacate fences.
+  The interrupted run is failed evidence, not a successful performance result.
+- Additional pending fixes remove job-held incomplete SDXL prerequisites,
+  defer exact conversions until their actual publication, expose host-copy
+  and H2D submission time, and capture bounded context-query caller stacks.
+  Resident/streamed Anima and SDXL integration is proceeding as a coherent
+  implementation batch; source completion does not establish acceptance.

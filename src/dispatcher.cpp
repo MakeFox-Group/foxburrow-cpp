@@ -1506,22 +1506,25 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             }
             for (const auto bytes : next->component_bytes)
                 if (!bytes) throw std::runtime_error("SDXL component contains no tensor storage");
+            // External VAE conversion belongs to the same ownership transaction
+            // as the checkpoint and its final UNet representation. Publish no
+            // job hold until every potentially deferred allocation has finished.
+            if (!next->embedded_vae && (next->baked || next->stack.empty())) {
+                SafetensorsFile::TensorPreparations conversions;
+                for (const auto& key : next->verified_vae_source.keys()) {
+                    const auto entry = next->verified_vae_source.get(key);
+                    if (entry && c10::isFloatingType(safetensors_dtype_to_torch(entry->dtype)))
+                        conversions.emplace_back(key, next->vae_dtype);
+                }
+                next->external_vae_master = next->verified_vae_source.prepare(
+                    ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, next->vae_label}, conversions);
+            }
             next->metadata_ready = true;
         }
         return next;
     });
     if (!cached_only && !result)
         throw std::runtime_error("SDXL model could not be prepared: " + req.model);
-    if (!cached_only && result && !result->embedded_vae) {
-        SafetensorsFile::TensorPreparations conversions;
-        for (const auto& key : result->verified_vae_source.keys()) {
-            const auto entry = result->verified_vae_source.get(key);
-            if (entry && c10::isFloatingType(safetensors_dtype_to_torch(entry->dtype)))
-                conversions.emplace_back(key, result->vae_dtype);
-        }
-        owner.add_hold(result->verified_vae_source.prepare(
-            ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, result->vae_label}, conversions));
-    }
     return result;
 }
 

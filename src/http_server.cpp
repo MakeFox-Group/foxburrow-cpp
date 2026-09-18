@@ -2694,6 +2694,8 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
                     {"ev_syncs",      r.ev_syncs},
                     {"blocked_ms",     r.ev_block_ms},
                     {"freelist_waits", r.freelist_waits},
+                    {"h2d_cpu_copy_ms", r.h2d_cpu_copy_ms},
+                    {"h2d_submit_ms", r.h2d_submit_ms},
                 });
             }
             out["staging_ring"] = std::move(rings);

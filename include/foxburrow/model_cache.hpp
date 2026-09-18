@@ -62,13 +62,15 @@ public:
     HostCapacityUnavailable(ModelPool& owner, const std::string& pool, std::size_t requested,
                             std::size_t retained, std::size_t limit,
                             std::optional<ContentKey> missing = std::nullopt,
-                            std::shared_ptr<HostAdmissionTicket> queued = {})
+                            std::shared_ptr<HostAdmissionTicket> queued = {},
+                            std::function<bool()> publication_ready = {})
         : std::runtime_error("host capacity unresolved in pool '" + pool +
               "': requested=" + std::to_string(requested) +
               " retained=" + std::to_string(retained) +
               " limit=" + std::to_string(limit)),
           pool(&owner), requested_bytes(requested), retained_bytes(retained), limit_bytes(limit),
-          missing_key(std::move(missing)), ticket(std::move(queued)) {}
+          missing_key(std::move(missing)), ticket(std::move(queued)),
+          ready_after_publication(std::move(publication_ready)) {}
     ModelPool* const pool;
     const std::size_t requested_bytes;
     const std::size_t retained_bytes;
@@ -77,6 +79,9 @@ public:
     // allocation. Omitted for missing transforms of an already resident key.
     const std::optional<ContentKey> missing_key;
     const std::shared_ptr<HostAdmissionTicket> ticket;
+    // Exact missing conversion publication; the predicate must retain only
+    // weak source ownership so deferral itself cannot pin required capacity.
+    const std::function<bool()> ready_after_publication;
 };
 
 class ModelPool {

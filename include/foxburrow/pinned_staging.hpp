@@ -76,6 +76,8 @@ public:
         std::uint64_t ev_syncs     = 0;
         std::uint64_t ev_block_ms   = 0;
         std::uint64_t freelist_waits = 0;
+        std::uint64_t h2d_cpu_copy_ms = 0;
+        std::uint64_t h2d_submit_ms = 0;
     };
     std::vector<RingStats> stats() const;
 
@@ -108,6 +110,9 @@ private:
         std::atomic<std::uint64_t> ev_syncs{0};     // reuse hit an unfinished DMA
         std::atomic<std::uint64_t> ev_block_ns{0};   // ns spent in cudaEventSynchronize
         std::atomic<std::uint64_t> freelist_waits{0}; // concurrent borrower contention
+        // Sum of caller wall time per wave, not CPU time across copy workers.
+        std::atomic<std::uint64_t> h2d_cpu_copy_ns{0};
+        std::atomic<std::uint64_t> h2d_submit_ns{0};
     };
 
     // Bare index into the preallocated ring vector — no lock (the vector is

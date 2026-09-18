@@ -190,7 +190,23 @@ std::shared_ptr<ModelBase> ModelSource::prepare(const ModelRef& role,
     // A warm raw source may have been prepared for another component or dtype.
     // Its conversion latch coalesces just the missing transforms; cold producers
     // already performed these under their complete pre-read reservation.
-    typed->file()->prepare_tensors(tensors);
+    const auto generation = typed->file()->conversion_generation();
+    try {
+        typed->file()->prepare_tensors(tensors);
+    } catch (const HostCapacityUnavailable& blocked) {
+        // Another request may complete this exact transform on the retained
+        // source. Its cache key already existed at refusal, so a missing-key
+        // probe cannot observe that progress. Observe publication, not merely
+        // allocation or a different transform, without pinning source storage.
+        const auto ready = [source = std::weak_ptr<SafetensorsFile>(typed->file()),
+                            generation, requested = tensors] {
+            const auto current = source.lock();
+            return current && current->conversion_generation() != generation &&
+                current->planned_conversion_bytes(requested) == 0;
+        };
+        throw HostCapacityUnavailable(*blocked.pool, blocked.pool->id(), blocked.requested_bytes,
+            blocked.retained_bytes, blocked.limit_bytes, blocked.missing_key, blocked.ticket, ready);
+    }
     {
         std::lock_guard lock(cell_->mu);
         cell_->resident = typed->file();
@@ -287,6 +303,7 @@ void SafetensorsFile::prepare_tensors(const TensorPreparations& tensors, Storage
     std::lock_guard lock(ready_mu_);
     if (storage) ready_storage_.push_back(std::move(storage));
     for (auto& [key, tensor] : converted) ready_.emplace(std::move(key), std::move(tensor));
+    conversion_generation_.fetch_add(1, std::memory_order_release);
 }
 
 std::shared_ptr<HostWeightSlab> SafetensorsFile::storage_for(const void* pointer) const {

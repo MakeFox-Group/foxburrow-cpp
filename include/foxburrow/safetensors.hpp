@@ -5,7 +5,9 @@
 
 #include <torch/torch.h>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -58,6 +60,9 @@ public:
     using TensorPreparations = std::vector<std::pair<std::string, c10::ScalarType>>;
     [[nodiscard]] std::size_t planned_conversion_bytes(const TensorPreparations& tensors) const;
     void prepare_tensors(const TensorPreparations& tensors, StorageAllocator allocator = {});
+    [[nodiscard]] std::uint64_t conversion_generation() const noexcept {
+        return conversion_generation_.load(std::memory_order_acquire);
+    }
     // Parsed immutable helper data follows this versioned source's cache
     // lifetime. Concurrent CPU preparation shares one producer; GPU loaders
     // consume prepared results rather than parsing the same asset per copy.
@@ -201,6 +206,7 @@ private:
     // tensors; materialize_ready may add exact-dtype source views. Guarded by ready_mu_.
     mutable std::mutex ready_mu_;
     std::mutex conversion_mu_;
+    std::atomic<std::uint64_t> conversion_generation_{0};
     std::unordered_map<std::string, torch::Tensor> ready_;
     std::vector<std::shared_ptr<HostWeightSlab>> ready_storage_;
     StorageAllocator storage_allocator_;

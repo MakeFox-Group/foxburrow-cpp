@@ -556,7 +556,9 @@ public:
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
         if (auto* disp = dispatcher_for_generate())
-            disp->bake_loras_for(req, job_id());   // CPU resolve + host-bake; the job HOLDS the baked bag
+            disp->bake_loras_for(req, job_id());
+        if (req.prepared_sdxl)
+            req.prepared_sdxl->prepare_image_inputs(*gj, req, dispatcher_for_generate()->clip_tokenizer());
     }
 };
 
@@ -591,8 +593,11 @@ public:
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
         if (auto* disp = dispatcher_for_generate())
-            disp->load_checkpoint_for(req, job_id());   // CPU resolve + disk read; the job HOLDS the clean bag
-        if (req.prepared_sdxl) req.prepared_sdxl->prepare_image_inputs(*gj, req, dispatcher_for_generate()->clip_tokenizer());
+            disp->load_checkpoint_for(req, job_id());
+        // LoRA prerequisites stay reclaimable until the bake finishes. Its
+        // successor prepares image inputs after publishing the final weights.
+        if (req.loras.empty() && req.prepared_sdxl)
+            req.prepared_sdxl->prepare_image_inputs(*gj, req, dispatcher_for_generate()->clip_tokenizer());
     }
 };
 

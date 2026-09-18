@@ -44,6 +44,7 @@ struct PreparedSdxlWeights {
     // Actual pool handles keep their allocations accounted for and prevent
     // eviction between CPU preparation and the last consumer of this attempt.
     std::shared_ptr<ModelBase> checkpoint_master;
+    std::shared_ptr<ModelBase> external_vae_master;
     std::shared_ptr<const SDXLCheckpoint> checkpoint;
     std::vector<std::shared_ptr<ModelBase>> lora_masters;
     std::vector<std::pair<std::shared_ptr<const Weights>, float>> stack;

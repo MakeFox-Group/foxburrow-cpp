@@ -842,8 +842,25 @@ int main(int argc, char** argv) {
                 try {
                     auto& logger = *static_cast<std::shared_ptr<spdlog::logger>*>(data);
                     while (length && (message[length - 1] == '\0' || message[length - 1] == '\n')) --length;
+                    const std::string_view text(message, length);
                     logger->log(level == CU_LOG_LEVEL_ERROR ? spdlog::level::err : spdlog::level::warn,
-                                "[cuda-driver] {}", std::string_view(message, length));
+                                "[cuda-driver] {}", text);
+                    // The driver reports context probes made inside libraries,
+                    // too. Preserve the caller stack before deciding whether a
+                    // failed probe is an initialization fallback or a real bug.
+                    // Bound diagnostics across all threads and avoid reentry;
+                    // the callback must never issue another CUDA operation.
+                    static std::atomic<unsigned> context_traces{0};
+                    static thread_local bool tracing = false;
+                    if (!tracing && level == CU_LOG_LEVEL_ERROR &&
+                        text.find("cuCtxGetDevice") != std::string_view::npos &&
+                        context_traces.fetch_add(1, std::memory_order_relaxed) < 16) {
+                        tracing = true;
+                        void* frames[48];
+                        const int count = ::backtrace(frames, 48);
+                        ::backtrace_symbols_fd(frames, count, STDERR_FILENO);
+                        tracing = false;
+                    }
                 } catch (...) {}
             }, driver_logger, nullptr);
         if (driver_log_status != CUDA_SUCCESS) {

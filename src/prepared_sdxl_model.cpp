@@ -87,6 +87,12 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     if (old && (cached_only || old->metadata_ready) && (!require_bake || old->baked || old->stack.empty())) return old;
     auto next = build(old);
     if (!next) return old;
+    // Probes and the clean-load prerequisite may warm cache entries, but must
+    // not retain an unfinished representation on the job. Otherwise several
+    // jobs can pin every clean source while each waits for its bake/convert
+    // peak, leaving no reclaimable capacity and no executable GPU consumer.
+    // A failed final preparation unwinds its temporary handles completely.
+    if (cached_only || (!next->baked && !next->stack.empty())) return next;
     if (!next->checkpoint || !next->checkpoint_master ||
         next->checkpoint->source_sha256 != next->base.sha256 ||
         (next->baked ? next->checkpoint->resolved_lora_sig != next->stack_sig

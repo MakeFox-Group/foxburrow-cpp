@@ -274,6 +274,7 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
             off += n;
         }
 
+        const auto copy_started = std::chrono::steady_clock::now();
         at::parallel_for(0, static_cast<std::int64_t>(wave.size()), 1,
             [&](std::int64_t begin, std::int64_t end) {
                 for (auto i = begin; i < end; ++i) {
@@ -282,6 +283,11 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                                 s + chunk.offset, chunk.bytes);
                 }
             });
+
+        const auto submit_started = std::chrono::steady_clock::now();
+        dr.h2d_cpu_copy_ns.fetch_add(static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                submit_started - copy_started).count()), std::memory_order_relaxed);
 
         // Preserve caller-stream order. Any consumer submitted after this call
         // sees every DMA ahead of it, exactly as on the former serial path.
@@ -302,6 +308,10 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
             }
             dr.cv.notify_one();
         }
+        dr.h2d_submit_ns.fetch_add(static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - submit_started).count()),
+            std::memory_order_relaxed);
     }
     failure.complete = true;
 }
@@ -395,6 +405,8 @@ std::vector<PinnedStagingRing::RingStats> PinnedStagingRing::stats() const {
         s.ev_syncs      = dr->ev_syncs.load(std::memory_order_relaxed);
         s.ev_block_ms    = dr->ev_block_ns.load(std::memory_order_relaxed) / 1000000ull;
         s.freelist_waits = dr->freelist_waits.load(std::memory_order_relaxed);
+        s.h2d_cpu_copy_ms = dr->h2d_cpu_copy_ns.load(std::memory_order_relaxed) / 1000000ull;
+        s.h2d_submit_ms = dr->h2d_submit_ns.load(std::memory_order_relaxed) / 1000000ull;
         out.push_back(s);
     }
     return out;

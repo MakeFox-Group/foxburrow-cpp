@@ -483,8 +483,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // representation. Requiring its cold peak again would strand a
             // warm hit behind capacity it no longer needs. Keys present at
             // refusal are excluded: an unfinished conversion still needs RAM.
-            const bool published = deferred->missing_key &&
-                static_cast<bool>(deferred->pool->get(*deferred->missing_key));
+            const bool published = (deferred->missing_key &&
+                static_cast<bool>(deferred->pool->get(*deferred->missing_key))) ||
+                (deferred->ready_after_publication && deferred->ready_after_publication());
             if (!published && !deferred->pool->can_admit(deferred->bytes, {}, deferred->ticket)) continue;
         }
         const bool load = stage->op_tag().find("_load") != std::string::npos;
@@ -705,7 +706,8 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s,
         clear_stage_load_context();
         {
             std::lock_guard lock(mu_);
-            host_deferred_[s->id()] = HostDeferred{e.pool, e.requested_bytes, s, e.missing_key, e.ticket};
+            host_deferred_[s->id()] = HostDeferred{e.pool, e.requested_bytes, s, e.missing_key, e.ticket,
+                                                  e.ready_after_publication};
         }
         if (s->set_state(StageState::Ready))
             spdlog::info("[prep] {} deferred for physical host capacity: {}", s->id(), e.what());

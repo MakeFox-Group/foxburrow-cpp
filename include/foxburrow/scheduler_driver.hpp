@@ -148,6 +148,7 @@ private:
         std::weak_ptr<Stage> stage;
         std::optional<ContentKey> missing_key;
         std::shared_ptr<HostAdmissionTicket> ticket;
+        std::function<bool()> ready_after_publication;
     };
     std::unordered_map<StageId, HostDeferred> host_deferred_;
     // Pre-first-stage card ownership for queued video attempts. The durable

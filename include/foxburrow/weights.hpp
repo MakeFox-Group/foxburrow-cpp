@@ -132,7 +132,9 @@ public:
     void retain_shared_storage(const Weights& source);
     void insert_host(std::string stripped_key, const torch::Tensor& cpu_tensor);
 
-    // Thread-safe placement into declared storage, followed by direct conversion.
+    // Thread-safe placement into declared storage, before bounded source reads.
+    [[nodiscard]] torch::Tensor allocate_host(at::IntArrayRef shape, c10::ScalarType dtype);
+    // Placement followed by direct conversion into the final storage.
     [[nodiscard]] torch::Tensor stage_host(const torch::Tensor& cpu_tensor,
                                               std::optional<c10::ScalarType> dtype = std::nullopt);
 

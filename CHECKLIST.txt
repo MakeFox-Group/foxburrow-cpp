@@ -249,3 +249,11 @@ September 17/18 build-6 checkpoint:
 [ ] Fresh five-second H3 gate remains open: build5 measured 35.539/36.440s.
 [ ] Forty-step 1024-base/2048-hires SDXL gate remains open: build5 cold
     four-job cohort measured 8.996 seconds/image; no timing substitution.
+
+Build6 acceptance follow-up:
+[x] Build7b4f9567 successfully; start actual local daemon from loopback copy.
+[ ] Restore efficient resident hires selection: four40-step jobs returnedvalid
+    images but11.260s/image; every hires UNet streamed.
+[x] Implement bounded sub-tensor reads/conversion into funded SDXL host masters;
+    independent source review passed, build/workload proof pending.
+[ ] Prove reduced-reader/window fallback under constrained host capacity.

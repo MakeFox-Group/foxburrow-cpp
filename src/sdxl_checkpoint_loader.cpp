@@ -173,16 +173,38 @@ SDXLCheckpoint load_sdxl_checkpoint(
         : std::max(1u, std::min(std::thread::hardware_concurrency(), 8u));
     n_threads = std::min(n_threads, static_cast<unsigned>(std::clamp(runtime_tuning().safetensors_read_threads, 1, 64)));
     n_threads = static_cast<unsigned>(std::max<std::size_t>(1, std::min<std::size_t>(n_threads, n_keys)));
-    std::vector<std::size_t> window_bytes(n_threads);
-    for (std::size_t i = 0; i < n_keys; ++i)
-        window_bytes[i % n_threads] = std::max(window_bytes[i % n_threads],
-            HostWeightSlab::aligned_bytes(file->get(keys_snapshot[i])->bytes));
-    auto peak = master_bytes;
-    for (const auto bytes : window_bytes) {
-        if (bytes > SIZE_MAX - peak) throw std::overflow_error("SDXL bounded-read peak overflow");
-        peak += bytes;
+    auto window_limit = static_cast<std::size_t>(std::clamp(
+        runtime_tuning().safetensors_read_chunk_mib, 1, 256)) << 20;
+    std::vector<std::size_t> window_bytes;
+    std::size_t peak = 0;
+    // Fund only conversion windows: matching representations read directly into
+    // final slabs. Under pressure reduce CPU fan-out and then the window, with
+    // a finite admission ladder and no allocation or disk IO before success.
+    for (;;) {
+        window_bytes.assign(n_threads, 0);
+        for (std::size_t i = 0; i < n_keys; ++i) {
+            const auto entry = file->get(keys_snapshot[i]);
+            const auto stored = safetensors_dtype_to_torch(entry->dtype);
+            if (!at::isFloatingType(stored) || stored == target_dtype) continue;
+            window_bytes[i % n_threads] = std::max(window_bytes[i % n_threads],
+                HostWeightSlab::aligned_bytes(std::min(entry->bytes, window_limit)));
+        }
+        peak = master_bytes;
+        for (const auto bytes : window_bytes) {
+            if (bytes > SIZE_MAX - peak) throw std::overflow_error("SDXL bounded-read peak overflow");
+            peak += bytes;
+        }
+        try {
+            preparation.reserve(peak);
+            break;
+        } catch (const HostCapacityUnavailable&) {
+            if (peak == master_bytes) throw;
+            if (n_threads > 1) n_threads = std::max(1u, n_threads / 2);
+            else if (window_limit > HostWeightSlab::aligned_bytes(1))
+                window_limit = std::max(HostWeightSlab::aligned_bytes(1), window_limit / 2);
+            else throw;
+        }
     }
-    preparation.reserve(peak);
     std::vector<std::shared_ptr<HostWeightSlab>> windows(n_threads);
     for (std::size_t i = 0; i < windows.size(); ++i) if (window_bytes[i]) {
         windows[i] = HostWeightSlab::make(window_bytes[i], preparation.storage(window_bytes[i]));
@@ -288,8 +310,11 @@ SDXLCheckpoint load_sdxl_checkpoint(
             const auto t0 = clk::now();
             // Copy and convert once, directly into the final master slab.
             // The source view is temporary; no file reference escapes the copy.
-            torch::Tensor ready =
-                bucket->stage_host(reader->materialize_into(key, windows[tid]), target_dtype);
+            const auto entry = file->get(key);
+            const auto stored = safetensors_dtype_to_torch(entry->dtype);
+            const auto target = at::isFloatingType(stored) ? target_dtype : stored;
+            auto ready = bucket->allocate_host(entry->shape, target);
+            reader->read_into(key, ready, windows[tid]);
             const auto t1 = clk::now();
             const auto dms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
             const std::size_t nb = static_cast<std::size_t>(ready.nbytes());

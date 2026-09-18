@@ -461,29 +461,49 @@ void SafetensorsReadSession::verify_complete() const {
         throw std::runtime_error("source changed during bounded preparation: " + path_.string());
 }
 
-torch::Tensor SafetensorsReadSession::materialize_into(std::string_view key,
-    const std::shared_ptr<HostWeightSlab>& window) const {
+void SafetensorsReadSession::read_into(std::string_view key,
+    const torch::Tensor& destination, const std::shared_ptr<HostWeightSlab>& window) const {
     const auto entry = header_->get(key);
     if (!entry) throw std::out_of_range("bounded source tensor is missing: " + std::string(key));
-    const auto options = torch::TensorOptions().device(torch::kCPU)
-        .dtype(safetensors_dtype_to_torch(entry->dtype));
-    if (!entry->bytes) return torch::empty(entry->shape, options);
-    if (!window || window->capacity() < entry->bytes)
-        throw std::logic_error("bounded source tensor exceeds its funded read window");
+    const auto stored = safetensors_dtype_to_torch(entry->dtype);
+    const auto element_bytes = static_cast<std::size_t>(c10::elementSize(stored));
+    if (!destination.defined() || !destination.device().is_cpu() || !destination.is_contiguous()
+        || destination.sizes().vec() != entry->shape
+        || static_cast<std::size_t>(destination.numel()) != entry->bytes / element_bytes)
+        throw std::logic_error("bounded source destination differs from its declared tensor");
+    if (!entry->bytes) return;
+    const bool convert = destination.scalar_type() != stored;
+    if (convert && (!window || window->capacity() < element_bytes))
+        throw std::logic_error("bounded source conversion has no funded window");
     const auto offset = header_->header_bytes() + 8 + entry->data_offset;
-    const auto chunk = static_cast<std::size_t>(std::clamp(runtime_tuning().safetensors_read_chunk_mib, 1, 256)) << 20;
+    auto chunk = static_cast<std::size_t>(std::clamp(runtime_tuning().safetensors_read_chunk_mib, 1, 256)) << 20;
+    if (convert) chunk = std::min(chunk, window->capacity());
+    chunk -= chunk % element_bytes;
     IoScope meter(IoPhase::Disk, entry->bytes);
+    const auto flat = destination.view({-1});
     std::size_t read = 0;
     while (read < entry->bytes) {
-        const auto count = ::pread(fd_, window->data() + read,
-            std::min(chunk, entry->bytes - read), static_cast<off_t>(offset + read));
-        if (count < 0 && errno == EINTR) continue;
-        if (count < 0) throw_errno("pread(" + path_.string() + ")");
-        if (!count) throw std::runtime_error("short bounded source read: " + path_.string());
-        read += static_cast<std::size_t>(count);
+        const auto bytes = std::min(chunk, entry->bytes - read);
+        auto* target = convert ? window->data()
+            : static_cast<std::uint8_t*>(destination.data_ptr()) + read;
+        std::size_t done = 0;
+        while (done < bytes) {
+            const auto count = ::pread(fd_, target + done, bytes - done,
+                                      static_cast<off_t>(offset + read + done));
+            if (count < 0 && errno == EINTR) continue;
+            if (count < 0) throw_errno("pread(" + path_.string() + ")");
+            if (!count) throw std::runtime_error("short bounded source read: " + path_.string());
+            done += static_cast<std::size_t>(count);
+        }
+        if (convert) {
+            const auto elements = static_cast<int64_t>(bytes / element_bytes);
+            const auto source = torch::from_blob(target, {elements}, [window](void*) {},
+                torch::TensorOptions().device(torch::kCPU).dtype(stored));
+            flat.narrow(0, static_cast<int64_t>(read / element_bytes), elements).copy_(source);
+        }
+        read += bytes;
     }
     bytes_read_.fetch_add(read, std::memory_order_relaxed);
-    return torch::from_blob(window->data(), entry->shape, [window](void*) {}, options);
 }
 
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path,

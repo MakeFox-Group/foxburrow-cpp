@@ -230,7 +230,7 @@ public:
     ~SafetensorsReadSession();
     SafetensorsReadSession(const SafetensorsReadSession&) = delete;
     SafetensorsReadSession& operator=(const SafetensorsReadSession&) = delete;
-    torch::Tensor materialize_into(std::string_view key,
+    void read_into(std::string_view key, const torch::Tensor& destination,
         const std::shared_ptr<HostWeightSlab>& window) const;
     void verify_complete() const;
     std::size_t bytes_read() const noexcept { return bytes_read_.load(std::memory_order_relaxed); }

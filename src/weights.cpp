@@ -277,8 +277,19 @@ torch::Tensor Weights::stage_host(const torch::Tensor& cpu_tensor,
         throw std::invalid_argument("Weights::stage_host requires a defined tensor");
     const auto dtype = requested_dtype && at::isFloatingType(cpu_tensor.scalar_type())
         ? *requested_dtype : cpu_tensor.scalar_type();
+    auto output = allocate_host(cpu_tensor.sizes(), dtype);
+    output.copy_(cpu_tensor);
+    return output;
+}
+
+torch::Tensor Weights::allocate_host(at::IntArrayRef shape, c10::ScalarType dtype) {
     const auto element_size = static_cast<std::size_t>(c10::elementSize(dtype));
-    const auto numel = static_cast<std::size_t>(cpu_tensor.numel());
+    std::size_t numel = 1;
+    for (const auto extent : shape) {
+        if (extent < 0 || (extent && numel > SIZE_MAX / static_cast<std::size_t>(extent)))
+            throw std::overflow_error("host weight shape overflow");
+        numel *= static_cast<std::size_t>(extent);
+    }
     if (numel > SIZE_MAX / element_size)
         throw std::overflow_error("host weight storage size overflow");
     const auto bytes = numel * element_size;
@@ -289,13 +300,10 @@ torch::Tensor Weights::stage_host(const torch::Tensor& cpu_tensor,
     }
     if (bytes != 0 && !destination)
         throw std::runtime_error("host tensor exceeds its declared component storage: " + label_);
-    const auto options = cpu_tensor.options().device(torch::kCPU).dtype(dtype);
+    const auto options = torch::TensorOptions().device(torch::kCPU).dtype(dtype);
     auto output = bytes != 0
-        ? at::from_blob(destination, cpu_tensor.sizes(), [keep](void*) {}, options)
-        : at::empty(cpu_tensor.sizes(), options);
-    // Convert directly into final storage. No memoized conversion tensor or
-    // contiguous clone remains alive beside the source and destination slabs.
-    output.copy_(cpu_tensor);
+        ? at::from_blob(destination, shape, [keep](void*) {}, options)
+        : at::empty(shape, options);
     return output;
 }
 

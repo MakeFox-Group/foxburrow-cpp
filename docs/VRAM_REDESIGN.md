@@ -1932,3 +1932,18 @@ retirement is priced, pinned conflicts defer, and claims revalidate/settle
 retirement before physical admission. Embedding-cache hits preserve warm DiT.
 The existing whole-video exclusive reservation prevents conflicting phases
 from entering between checks. Workload proof remains pending.
+
+Build6 (7b4f9567) compiled and linked successfully after fixing const ModuleList
+access in QwenImageVAE. Original INI remains unchanged; acceptance copy differs
+only in listener127.0.0.1. Daemon SHA is captured under the existing acceptance
+directory. Cold40-step hires run8e787abae49c46a188649885ad190cc5 returned4/4
+valid images, zero scoped tripwires, but FAILED11.260s/image (45.038s cohort).
+All four hires UNets chose streaming, generating about100GiB H2D. Exact tile
+forward counts were correct; this is a separate plan-selection regression.
+
+Next source replaces largest-tensor CPU read windows with INI-chunk-bounded
+conversion, reading matching dtypes directly into funded final master storage.
+Preparation can reduce reader concurrency and then window size through finite
+admission attempts before payload reads. Whole final masters still need to fit;
+this does not implement masters exceeding the host domain. Independent source
+review passed. No workload or compilation of these new changes yet.

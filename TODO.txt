@@ -46,6 +46,13 @@ ONE-TIME INTEGRATION FAILURES
     exact pin enforcement correctly prevented physical fusion. Preserve pin
     semantics. The next cohort proof uses an otherwise identical unpinned local
     fixture; the pinned workload remains a separate independent-lane proof.
+[x] Second SDXL cohort attempt e8867dfd07294ad1bae0a12c605137dc:
+    12/12 outputs valid, zero tripwires, and reservation/VAE fixes passed. It
+    failed throughput at 7.655 seconds/image and logged no cohorts. Root cause:
+    the scheduler collected peers from the outer tick snapshot taken before a
+    cold 474 ms resource-template build, so the 10 ms deadline expired against
+    stale membership. No rerun occurred. Cohort collection now refreshes the
+    atomic ReadyPool snapshot after placement returns.
 
 ACTIVE SEQUENCE — DO NOT REORDER OR LOOP
 

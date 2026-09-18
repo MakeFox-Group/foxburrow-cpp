@@ -620,10 +620,17 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 const int width = eff_batch_max(gpu_cfg, dispatcher->defaults());
                 const int window = eff_batch_window_ms(gpu_cfg, dispatcher->defaults());
                 if (width > 1 && window > 0) {
+                    // Placement can build a cold resource template before it
+                    // returns a card. Peers that become Ready during that work
+                    // must participate in this collection decision; the outer
+                    // tick snapshot predates the build and can be hundreds of
+                    // milliseconds stale against a short batching window.
+                    const auto cohort_pending = ready_pool_.all_claimable();
+                    const auto cohort_now = std::chrono::steady_clock::now();
                     std::vector<std::shared_ptr<Stage>> members{stage};
                     std::vector<std::uint64_t> epochs{item.enqueued_epoch};
                     auto oldest_enqueued = item.enqueued_at;
-                    for (const auto& candidate : pending) {
+                    for (const auto& candidate : cohort_pending) {
                         if (candidate.stage->id() == stage->id()
                             || candidate.stage->state() != StageState::Ready
                             || !sdxl_denoise_fusion_compatible(stage, candidate.stage)
@@ -641,7 +648,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                         }
                     }
                     const auto deadline = oldest_enqueued + std::chrono::milliseconds(window);
-                    if (static_cast<int>(members.size()) < width && now < deadline) {
+                    if (static_cast<int>(members.size()) < width && cohort_now < deadline) {
                         defer_for_batch = true;
                         std::lock_guard lock(mu_);
                         if (!next_cohort_deadline_ || deadline < *next_cohort_deadline_)

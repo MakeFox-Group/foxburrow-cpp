@@ -72,6 +72,9 @@ ACTIVE ARCHITECTURAL CORRECTION
     4 -> 3 -> 2 -> 1 claim fallback and all-or-nothing ReadyPool claims.
 [ ] Build the complete correction before another daemon workload. Do not make
     another batching-window change or rerun the same implementation shape.
+[x] Read current production `queue_stages` for Sucrose worker 45 and preserve
+    prompt-free 40-step reference rows. Add a four-wide Nova/DPM++ 2M SDE
+    production-shaped workload with the geometry rounding difference explicit.
 
 ACTIVE SEQUENCE — DO NOT REORDER OR LOOP
 

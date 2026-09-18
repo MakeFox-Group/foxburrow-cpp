@@ -576,6 +576,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 oom_excluded.insert(lane);
         }
         std::set<int> excluded = oom_excluded;
+        std::set<int> claim_excluded;
         bool may_retry_oom_card = !oom_excluded.empty();
 
         // Coalescing precedes placement. Waiting after place() made the first
@@ -662,35 +663,61 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                         cohort_epochs.clear();
                     }
 
-                    // Placement may choose only a lane on which every member's
-                    // policy, exact pin, OOM history and configured batch width
-                    // permit this physical cohort.
-                    for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
-                        const int lane = static_cast<int>(lane_index);
-                        const auto cfg = dispatcher->gpu_config(lane);
-                        bool allowed = eff_batch_window_ms(cfg, dispatcher->defaults()) > 0
-                            && eff_batch_max(cfg, dispatcher->defaults()) >=
-                                static_cast<int>(cohort_members.size());
-                        auto& card = Gpus::instance().lane(lane).card();
-                        for (const auto& member : cohort_members) {
-                            const auto member_owner = wq.get_job_for_stage(member->id());
-                            allowed = allowed && !terminal_job(member_owner)
-                                && gpu_stage_allowed(lane, *member)
-                                && !member->oom_devices().count(card.cuda_index())
-                                && (!member_owner->pinned_gpu()
-                                    || *member_owner->pinned_gpu() == lane);
+                    if (!cohort_members.empty()) {
+                        // Placement may choose only a lane on which every
+                        // member's policy, exact pin, OOM history and configured
+                        // batch width permit this physical cohort.
+                        for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
+                            const int lane = static_cast<int>(lane_index);
+                            const auto cfg = dispatcher->gpu_config(lane);
+                            bool allowed = eff_batch_window_ms(cfg, dispatcher->defaults()) > 0
+                                && eff_batch_max(cfg, dispatcher->defaults()) >=
+                                    static_cast<int>(cohort_members.size());
+                            auto& card = Gpus::instance().lane(lane).card();
+                            for (const auto& member : cohort_members) {
+                                const auto member_owner = wq.get_job_for_stage(member->id());
+                                allowed = allowed && !terminal_job(member_owner)
+                                    && gpu_stage_allowed(lane, *member)
+                                    && !member->oom_devices().count(card.cuda_index())
+                                    && (!member_owner->pinned_gpu()
+                                        || *member_owner->pinned_gpu() == lane);
+                            }
+                            if (!allowed) excluded.insert(lane);
                         }
-                        if (!allowed) excluded.insert(lane);
                     }
                 }
             }
         }
 
-        const auto planned_stage = stage;
-        const auto planned_inputs = inputs;
-        const auto planned_claims = cohort_claims;
-        const auto planned_members = cohort_members;
-        const auto planned_epochs = cohort_epochs;
+        auto planned_stage = stage;
+        auto planned_inputs = inputs;
+        auto planned_claims = cohort_claims;
+        auto planned_members = cohort_members;
+        auto planned_epochs = cohort_epochs;
+        auto rebuild_cohort_exclusions = [&] {
+            excluded = oom_excluded;
+            excluded.insert(claim_excluded.begin(), claim_excluded.end());
+            if (planned_members.empty()) return;
+            auto* dispatcher = dispatcher_for_generate();
+            if (!dispatcher) throw std::logic_error("SDXL fusion requires dispatcher");
+            for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
+                const int lane = static_cast<int>(lane_index);
+                const auto cfg = dispatcher->gpu_config(lane);
+                bool allowed = eff_batch_window_ms(cfg, dispatcher->defaults()) > 0
+                    && eff_batch_max(cfg, dispatcher->defaults()) >=
+                        static_cast<int>(planned_members.size());
+                auto& card = Gpus::instance().lane(lane).card();
+                for (const auto& member : planned_members) {
+                    const auto member_owner = wq.get_job_for_stage(member->id());
+                    allowed = allowed && !terminal_job(member_owner)
+                        && gpu_stage_allowed(lane, *member)
+                        && !member->oom_devices().count(card.cuda_index())
+                        && (!member_owner->pinned_gpu()
+                            || *member_owner->pinned_gpu() == lane);
+                }
+                if (!allowed) excluded.insert(lane);
+            }
+        };
         while (true) {
             stage = planned_stage;
             inputs = planned_inputs;
@@ -720,9 +747,34 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     continue;
                 }
                 const auto& reason = std::get<RejectReason>(decision);
+                if (!reason.transient && !planned_members.empty()) {
+                    // Aggregate planning can prove a wide cohort cannot fit
+                    // before the physical claim is attempted. Preserve the
+                    // same 4 -> 3 -> 2 -> 1 bounded fallback used by admission,
+                    // and re-place each narrower exact resource plan.
+                    if (planned_members.size() > 2) {
+                        planned_members.pop_back();
+                        planned_epochs.pop_back();
+                        planned_claims.clear();
+                        for (std::size_t i = 0; i < planned_members.size(); ++i)
+                            planned_claims.emplace_back(
+                                planned_members[i]->id(), planned_epochs[i]);
+                        planned_stage = make_sdxl_denoise_composite(
+                            planned_members, planned_epochs);
+                        planned_inputs = planned_stage->retained_inputs(bus_);
+                    } else {
+                        planned_stage = original_stage;
+                        planned_inputs = original_inputs;
+                        planned_claims.clear();
+                        planned_members.clear();
+                        planned_epochs.clear();
+                    }
+                    rebuild_cohort_exclusions();
+                    continue;
+                }
                 if (!reason.transient && excluded.empty()) {
-                    ready_pool_.withdraw(stage->id());
-                    wq.on_stage_failed(stage->id(), reason.text);
+                    ready_pool_.withdraw(original_stage->id());
+                    wq.on_stage_failed(original_stage->id(), reason.text);
                 }
                 break;
             }
@@ -824,7 +876,21 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // placement passes. Exclude the whole card for this pass;
                 // Scheduler::place still falls back on a later tick when it is
                 // the only eligible device.
-                for (const int sibling : card.lane_indices()) excluded.insert(sibling);
+                for (const int sibling : card.lane_indices()) {
+                    excluded.insert(sibling);
+                    claim_excluded.insert(sibling);
+                }
+                if (!planned_claims.empty() && cohort_claims.empty()) {
+                    // This card already exhausted every cohort width and the
+                    // ordinary member claim. Continue elsewhere as width one;
+                    // batch-only lane restrictions no longer apply.
+                    planned_stage = original_stage;
+                    planned_inputs = original_inputs;
+                    planned_claims.clear();
+                    planned_members.clear();
+                    planned_epochs.clear();
+                    rebuild_cohort_exclusions();
+                }
                 continue;
             }
             stage->bind_execution_inputs(inputs);

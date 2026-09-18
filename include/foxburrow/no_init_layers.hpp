@@ -1701,7 +1701,20 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
     }
 
     torch::Tensor forward(const torch::Tensor& input) {
-        torch::Tensor out = at::conv2d(input, weight, bias,
+        // Give half-precision spatial convolutions their native Tensor Core
+        // layout. Leaving both operands planar makes cuDNN select expensive
+        // SGEMM paths for the large image workload. Perform conversions here,
+        // above both metadata replay and the CUDA convolution boundary, so
+        // the exact temporary storage is included in the stage commitment.
+        // Existing NHWC activations pass through without another allocation.
+        const bool channels_last = (input.is_cuda() || input.is_meta())
+            && input.dim() == 4
+            && (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16);
+        const auto conv_input = channels_last
+            ? input.contiguous(at::MemoryFormat::ChannelsLast) : input;
+        const auto conv_weight = channels_last
+            ? weight.contiguous(at::MemoryFormat::ChannelsLast) : weight;
+        torch::Tensor out = at::conv2d(conv_input, conv_weight, bias,
                           /*stride=*/{stride_, stride_},
                           /*padding=*/{padding_, padding_},
                           /*dilation=*/{dilation_, dilation_},
@@ -1714,7 +1727,9 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
         if (!loras.empty()) {
             for (const auto& l : loras) {
                 if (l.D.defined()) {
-                    auto delta = at::conv2d(input, l.D, /*bias=*/{},
+                    const auto delta_weight = channels_last
+                        ? l.D.contiguous(at::MemoryFormat::ChannelsLast) : l.D;
+                    auto delta = at::conv2d(conv_input, delta_weight, /*bias=*/{},
                                             {stride_, stride_}, {padding_, padding_},
                                             {dilation_, dilation_}, groups_);
                     if (l.scale != 1.0f) delta.mul_(l.scale);

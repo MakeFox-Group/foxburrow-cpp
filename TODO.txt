@@ -204,3 +204,17 @@ CURRENT STATE
   5090 batching values are now present there; all other card sections retain
   their prior values. No listener address or other acceptance-only setting was
   copied from /tmp/foxburrow-loopback.ini.
+
+CURRENT CONVOLUTION BATCH — SOURCE COMPLETE, BUILD/PROOF PENDING
+
+[x] Convert FP16/BF16 GPU Conv2d activations and filters to channels-last in
+    the shared layer before both metadata replay and CUDA execution. Trace
+    conversion storage; preserve dtype, model values and LoRA delta geometry.
+[x] Make unmanaged convolution execute the normalized filter used to prepare
+    its declared native plan, rather than the original mismatching layout.
+[ ] Complete consistent rebuild and dependency guards after the shared header
+    change. Then run the real massive workload once and inspect kernel costs,
+    numerical validity and declared-memory compliance before further changes.
+[ ] Establish output quality/parity and core-family coverage for the layout
+    change. Tensor Core reduction ordering can differ; do not claim bitwise
+    equality or acceptance without measured evidence.

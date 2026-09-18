@@ -636,7 +636,7 @@ at::Tensor convolution(const at::Tensor& input, const at::Tensor& weight,
         throw std::logic_error("GPU stage convolution has no committed resource plan");
     const auto limit = resources ? resources->library_workspace_bytes
         : fb::FbCudaAllocator::instance().workspace_grant(device);
-    return prepare_convolution(device, geometry, limit)->execute(input, weight);
+    return prepare_convolution(device, geometry, limit)->execute(input, normalized_weight);
 }
 at::Tensor convolution_forward(const at::Tensor& input, const at::Tensor& weight,
     at::IntArrayRef padding, at::IntArrayRef stride, at::IntArrayRef dilation,

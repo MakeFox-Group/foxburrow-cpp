@@ -151,6 +151,7 @@ private:
 SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dtype,
                              const SdxlTuning& tuning);
 ModuleLayout sdxl_unet_layout(SDXLUNet& model);
+std::size_t sdxl_unet_convolution_repack_bytes(SDXLUNet& model);
 ContentKey sdxl_unet_streamed_key(ContentKey resident);
 
 class UnetStore {

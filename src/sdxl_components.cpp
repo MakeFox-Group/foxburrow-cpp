@@ -465,6 +465,19 @@ ModuleLayout sdxl_unet_layout(SDXLUNet& model) {
     return tensor_layout(entries);
 }
 
+std::size_t sdxl_unet_convolution_repack_bytes(SDXLUNet& model) {
+    std::size_t peak = 0;
+    for (const auto& entry : model->named_modules()) {
+        const auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
+        if (!convolution) continue;
+        const auto& weight = convolution->weight;
+        if ((weight.scalar_type() == at::kHalf || weight.scalar_type() == at::kBFloat16)
+            && !weight.is_contiguous(at::MemoryFormat::ChannelsLast))
+            peak = std::max(peak, aligned_device_tensor_bytes(weight.nbytes()));
+    }
+    return peak;
+}
+
 DeviceCopy UnetModel::materialise(Gpu& g)
 {
     fb::AllocOwnerScope _own(this->alloc_owner_ref());
@@ -533,6 +546,26 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                 }
                 catch (...) { source->retain_after_failed_copy(); throw; }
             }
+        }
+    }
+    if (!streamed_) {
+        // This module has not been published to residency or another lane.
+        // Reuse each parameter's owned allocation, with one funded temporary
+        // filter at a time, instead of repacking it on every UNet forward.
+        // Upload and both copies use the stage stream; allocator retirement
+        // fences keep the temporary alive until its final copy completes.
+        fb::LifetimeScope temporary(fb::Lifetime::Transient);
+        torch::NoGradGuard no_grad;
+        for (const auto& entry : (*model)->named_modules()) {
+            auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
+            if (!convolution) continue;
+            auto& weight = convolution->weight;
+            if ((weight.scalar_type() != at::kHalf && weight.scalar_type() != at::kBFloat16)
+                || weight.is_contiguous(at::MemoryFormat::ChannelsLast)) continue;
+            auto packed = weight.contiguous(at::MemoryFormat::ChannelsLast);
+            auto destination = weight.as_strided(packed.sizes(), packed.strides());
+            destination.copy_(packed);
+            bind_inference_tensor(weight, destination);
         }
     }
     if (promoted && !streamed_) {

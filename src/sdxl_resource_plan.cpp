@@ -525,6 +525,7 @@ static std::vector<StageResourcePlan> build_sdxl_denoise_resource_plans(
         plan.attention_query_tile = query_tile;
         plan.retained_components = {prepared.unet_key};
         plan.resident_weights_bytes = sdxl_unet_layout(model).bytes;
+        const auto convolution_repack_bytes = sdxl_unet_convolution_repack_bytes(model);
         std::size_t maximum_block = 0;
         bool unsupported_stream_representation = false;
         for (const auto& [prefix, block] : model->stream_blocks()) {
@@ -581,7 +582,12 @@ static std::vector<StageResourcePlan> build_sdxl_denoise_resource_plans(
         const bool force_streamed = runtime_tuning().stream_always("sdxl_unet");
         if (force_streamed && unsupported_stream_representation)
             throw std::runtime_error("SDXL FP8 streaming requires native FP8 support on the selected device");
-        if (!force_streamed) alternatives.push_back(plan);
+        if (!force_streamed) {
+            auto resident = plan;
+            resident.transient_load_bytes = std::max(resident.transient_load_bytes,
+                convolution_repack_bytes);
+            alternatives.push_back(std::move(resident));
+        }
         if (!unsupported_stream_representation && maximum_block) {
             const auto* dispatcher = dispatcher_for_generate();
             const int maximum_depth = runtime_tuning().prefetch_depth_override > 0

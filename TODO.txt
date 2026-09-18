@@ -261,3 +261,17 @@ CONVOLUTION ACCEPTANCE CHECKPOINT — 2026-09-18
 No daemon or build remains active after this checkpoint. Manual daemon exited
 normally after SIGTERM; trace and result artifacts are recorded above. Systemd
 remains inactive. Do not rerun the same source to chase timing noise.
+
+RESIDENT UNET FILTER PREPARATION — SOURCE BATCH
+
+[x] Repack resident SDXL Conv2d filters once before device-copy publication,
+    into their original owned allocations. One temporary filter is declared
+    in transient_load_bytes; no persistent duplicate or uncharged cache.
+[x] Keep repacking on the current stage stream and use the existing writer
+    fence before residency publication. Streamed block copies retain their
+    existing per-forward conversions and private ownership.
+[ ] Build and prove this batch. The forward metadata trace still includes the
+    conversion upper bound for streamed operation; resident plans additionally
+    declare the exact largest filter temporary used during materialization.
+[ ] Measure whether this removes the observed direct-copy cost; those kernel
+    groups also include activation conversion, so no speedup is claimed yet.

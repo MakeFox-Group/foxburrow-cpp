@@ -2142,5 +2142,11 @@ queue delay. Daemon started on existing loopback overlay; original INI remains
 unchanged. Parity fixtures now alternate lanes0/1 rather than pinning all work
 to lane0, so the required two-session overlap can actually be exercised.
 All source writers thawed after binary/SHA capture; no live rebuilds during
-GPU acceptance. First workload is the12-case CLIP baseline with DeepCache
+GPU acceptance. First workload is the14-case CLIP baseline with DeepCache
 default/explicit branch variants, then video/paired streaming/host-domain gates.
+
+Build9 CLIP resident baseline70e7ea286a0e4725b98f2f8d8d7411fa PASS14/14,
+zero tripwires, including configured DeepCache branch, explicit branches0/2,
+long prompts, clean/no-CFG and baked LoRA. This validates the effective-default
+correction against its former failure. Streaming comparison is still pending.
+Video build9 is running with host-copy counters enabled.

@@ -29,6 +29,8 @@ Completed source milestones (build and workload validation remain below):
 [x] Replace Anima GPU LoRA baking with shared, funded CPU master preparation and immutable component loading.
 [x] Retain real workload output artifacts and add separate JTP-3 protocol fixtures with confidence validation.
 
+[x] Resolve DeepCache defaults before metadata replay; build9 passed all14 resident CLIP/DeepCache/LoRA cases (70e7ea286a0e4725b98f2f8d8d7411fa).
+
 These milestones describe implemented mechanisms, not completed release gates.
 
 [ ] 01. Exact resource plans for every supported stage and family: actual model representation, request geometry, inputs, outputs, temporary storage, graph storage and library workspace. Remove guessed family constants and mid-execution surprises.

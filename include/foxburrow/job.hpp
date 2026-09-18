@@ -19,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace foxburrow {
@@ -123,6 +124,17 @@ public:
     // scoring. Atomic jobs return their single model; composite jobs
     // return the family's hero model (e.g. SDXL UNet).
     virtual ModelRef primary_model() const = 0;
+
+    // Admission charges transport-owned encoded inputs to the same physical
+    // host ledger as model and preparation storage. Once every preparation
+    // stage has published, the queue retires the receive allocations while
+    // preserving request-presence metadata used by later GPU stages.
+    virtual void fund_request_storage() {}
+    virtual void release_request_storage() noexcept {}
+    virtual bool stage_consumes_request_storage(std::string_view,
+                                                bool preparation_stage) const {
+        return preparation_stage;
+    }
 
     // Cost (true value; for composite jobs derived from the DAG).
 
@@ -273,6 +285,8 @@ public:
            double threshold = 0.2, int top_k = 250);
 
     ModelRef primary_model() const override { return tagger_; }
+    void fund_request_storage() override;
+    void release_request_storage() noexcept override { image_.release_storage(); }
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
 
@@ -295,6 +309,8 @@ public:
                std::uint64_t seed = 0);
 
     ModelRef primary_model() const override { return vlm_; }
+    void fund_request_storage() override;
+    void release_request_storage() noexcept override { image_.release_storage(); }
 
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
@@ -314,6 +330,8 @@ public:
                 std::string output_format = "rgba");
 
     ModelRef primary_model() const override { return bgrem_; }
+    void fund_request_storage() override;
+    void release_request_storage() noexcept override { image_.release_storage(); }
 
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
@@ -332,6 +350,8 @@ public:
                int tile_batch_override = 0);
 
     ModelRef primary_model() const override { return upscaler_; }
+    void fund_request_storage() override;
+    void release_request_storage() noexcept override { image_.release_storage(); }
 
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
@@ -361,6 +381,10 @@ public:
     int requested_height() const { return requested_height_; }
 
     ModelRef primary_model() const override;
+    void fund_request_storage() override;
+    void release_request_storage() noexcept override;
+    bool stage_consumes_request_storage(std::string_view op,
+                                        bool preparation_stage) const override;
 
     std::vector<std::shared_ptr<Stage>>
         decompose(const StageDecomposerCtx& ctx) override;

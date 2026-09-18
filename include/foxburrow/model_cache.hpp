@@ -240,6 +240,13 @@ public:
     // the evict callback so a victim can be attributed to its displacer.
     [[nodiscard]] HostReservation reserve_host(std::size_t bytes,
                                                const ContentKey* incoming = nullptr);
+    // Adopt a transport allocation that physically exists before job
+    // admission. Reclaim idle cache entries where possible, then record the
+    // actual allocation even if active owners temporarily leave the domain
+    // above its retention limit. Omitting it would make subsequent admission
+    // reason from fictional free RAM; refusing it cannot undo the receive.
+    [[nodiscard]] std::shared_ptr<HostStorageClaim> adopt_existing_host(
+        std::size_t bytes, const void* allocation_identity);
     [[nodiscard]] Weights::StorageAllocator storage_allocator(ContentKey incoming) {
         return [this, incoming = std::move(incoming)](std::size_t bytes) {
             return std::make_shared<HostReservation>(reserve_host(bytes, &incoming));

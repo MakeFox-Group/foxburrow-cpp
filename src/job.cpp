@@ -1,6 +1,7 @@
 #include "foxburrow/job.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
+#include "foxburrow/model_cache.hpp"
 
 #include <openssl/rand.h>   // result delivery secrets (next_result_secret)
 #include <array>
@@ -54,6 +55,15 @@ std::uint64_t next_job_attempt() {
 std::uint64_t next_result_revision() {
     static std::atomic<std::uint64_t> next{1};
     return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+void fund_encoded_image(EncodedImageBytes& image, ModelType type) {
+    if (image.empty() || image.funded()) return;
+    if (!ModelCache::initialised())
+        throw std::logic_error("request image admission preceded host memory initialization");
+    auto& pool = ModelCache::system().pool_for(type);
+    auto claim = pool.adopt_existing_host(image.allocation_bytes(), image.data());
+    image.retain_funding(std::move(claim));
 }
 
 // 128 random bits, hex. Minted alongside every revision; see JobResult::secret
@@ -282,6 +292,10 @@ TagJob::TagJob(JobId id, ModelRef tagger,
       tagger_(std::move(tagger)),
       image_(std::move(image_bytes)),
       threshold_(threshold), top_k_(top_k) {}
+
+void TagJob::fund_request_storage() {
+    fund_encoded_image(image_, ModelType::of(tagger_));
+}
 
 
 namespace {
@@ -645,6 +659,10 @@ CaptionJob::CaptionJob(JobId id, ModelRef vlm,
       max_new_tokens_(max_new_tokens),
       temperature_(temperature), top_p_(top_p), seed_(seed) {}
 
+void CaptionJob::fund_request_storage() {
+    fund_encoded_image(image_, ModelType::of(vlm_));
+}
+
 
 std::vector<std::shared_ptr<Stage>> TagJob::decompose(const StageDecomposerCtx&) {
     auto tag = std::make_shared<TagStage>(id(), tagger_, threshold_, top_k_);
@@ -667,6 +685,10 @@ BgremoveJob::BgremoveJob(JobId id, ModelRef bgrem,
       image_(std::move(image_bytes)),
       output_format_(std::move(output_format)) {}
 
+void BgremoveJob::fund_request_storage() {
+    fund_encoded_image(image_, ModelType::of(bgrem_));
+}
+
 
 std::vector<std::shared_ptr<Stage>> BgremoveJob::decompose(const StageDecomposerCtx&) {
     auto remove = std::make_shared<BgremoveStage>(id(), bgrem_);
@@ -685,6 +707,10 @@ UpscaleJob::UpscaleJob(JobId id, ModelRef upscaler,
       tile_size_override_(tile_size_override),
       tile_pad_(tile_pad),
       tile_batch_override_(tile_batch_override) {}
+
+void UpscaleJob::fund_request_storage() {
+    fund_encoded_image(image_, ModelType::of(upscaler_));
+}
 
 
 std::vector<std::shared_ptr<Stage>> UpscaleJob::decompose(const StageDecomposerCtx&) {
@@ -757,6 +783,27 @@ GenerateJob::GenerateJob(JobId id, ModelFamily family, GenerateParams params)
         params_.width  = round16(params_.width,  params_.hires_upscale);
         params_.height = round16(params_.height, params_.hires_upscale);
     }
+}
+
+void GenerateJob::fund_request_storage() {
+    const auto type = ModelType{family_, ModelRole::Checkpoint};
+    fund_encoded_image(params_.init_image, type);
+    fund_encoded_image(params_.end_image, type);
+    fund_encoded_image(params_.init_mask, type);
+}
+
+void GenerateJob::release_request_storage() noexcept {
+    params_.init_image.release_storage();
+    params_.end_image.release_storage();
+    params_.init_mask.release_storage();
+}
+
+bool GenerateJob::stage_consumes_request_storage(
+    std::string_view op, bool preparation_stage) const {
+    // SDXL enhance decodes the supplied image directly as an independent CPU
+    // root so it can overlap text preparation. Every other encoded-image read
+    // is inside an explicit host-preparation stage.
+    return preparation_stage || (family_ == ModelFamily::SDXL && op == "sdxl_enhance_source");
 }
 
 ModelRef GenerateJob::primary_model() const {

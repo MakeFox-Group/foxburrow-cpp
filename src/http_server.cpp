@@ -715,8 +715,9 @@ private:
         if (f.binary) {
             auto storage = std::exchange(rb_, std::make_shared<beast::flat_buffer>());
             const auto region = storage->data();
+            const auto allocation = storage->capacity();
             f.payload = foxburrow::EncodedImageBytes::adopt(
-                std::move(storage), region.data(), region.size());
+                std::move(storage), region.data(), region.size(), allocation);
         } else {
             f.text = beast::buffers_to_string(rb_->data());
             rb_->consume(rb_->size());

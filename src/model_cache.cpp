@@ -532,6 +532,31 @@ ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes,
     return HostReservation{ledger_, account_, bytes};
 }
 
+std::shared_ptr<HostStorageClaim> ModelPool::adopt_existing_host(
+    std::size_t bytes, const void* allocation_identity) {
+    if (!bytes || !allocation_identity)
+        throw std::invalid_argument("cannot adopt empty host storage");
+    std::unique_lock lock(mu_);
+    if (allocations_.count(allocation_identity))
+        throw std::logic_error("host allocation identity is already charged");
+    if (!fits_locked_(bytes)) evict_to_fit_(bytes, lock);
+    // The receive already succeeded. If active owners prevent enough
+    // retirement, record the overage truthfully; future fit decisions now see
+    // it and must reclaim/retire before funding additional preparation.
+    // Keep the claim inert until the allocation row exists. If either control
+    // block or map allocation throws, no destructor can refund pending credit
+    // that this adoption path never created.
+    auto claim = std::make_shared<HostReservation>();
+    if (!allocations_.emplace(allocation_identity,
+            HostAllocation{bytes, account_}).second)
+        throw std::logic_error("host allocation identity raced admission");
+    claim->ledger_ = ledger_;
+    claim->account_ = account_;
+    claim->bytes_ = bytes;
+    claim->identity_ = allocation_identity;
+    return claim;
+}
+
 ModelPool::HostReservation::~HostReservation() {
     if (!ledger_) return;
     auto ledger = ledger_;

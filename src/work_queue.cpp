@@ -5,6 +5,7 @@
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/lane.hpp"
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/model_cache.hpp"
 
 #include <unordered_set>
 #include <stdexcept>
@@ -58,6 +59,11 @@ bool WorkQueue::accepting() const {
 
 void WorkQueue::submit(std::shared_ptr<Job> job) {
     if (!job) return;
+    // The transport allocation already exists when the request reaches this
+    // admission boundary. Charge that exact allocation before the job becomes
+    // visible to decomposition or scheduling. EncodedImageBytes makes this
+    // idempotent for shared request copies.
+    job->fund_request_storage();
     JobId id;
     JobKind kind;
     std::uint64_t attempt_id = job->attempt_id();
@@ -520,6 +526,7 @@ void WorkQueue::on_stage_complete(const StageId& id) {
     JobId done_job_id;
     std::shared_ptr<Job> completed_owner;
     std::unique_ptr<JobResult> result;
+    bool storage_consumers_complete = false;
     {
         std::lock_guard lk(mu_);
         auto it = stages_.find(id);
@@ -551,7 +558,29 @@ void WorkQueue::on_stage_complete(const StageId& id) {
                 newly_ready.emplace_back(sid, bk.stage->job_id());
             }
         }
+        bool has_storage_consumer = false;
+        storage_consumers_complete = true;
+        if (auto admitted = stages_by_job_.find(done_job_id);
+            admitted != stages_by_job_.end()) {
+            for (const auto& stage_id : admitted->second) {
+                const auto found = stages_.find(stage_id);
+                if (found != stages_.end() && owner->stage_consumes_request_storage(
+                        found->second.stage->op_tag(),
+                        found->second.stage->role() == StageRole::Prep)) {
+                    has_storage_consumer = true;
+                    if (found->second.stage->state() != StageState::Done) {
+                        storage_consumers_complete = false;
+                        break;
+                    }
+                }
+            }
+        }
+        storage_consumers_complete = storage_consumers_complete && has_storage_consumer;
     }
+    // Every declared encoded-input consumer has returned and published its
+    // derived storage. Retire the receive allocations and their ledger claims
+    // outside the queue lock; later stages retain only presence metadata.
+    if (storage_consumers_complete) completed_owner->release_request_storage();
     if (bus_) {
         // StageDone for the just-finished stage (PLAN.md §1.9 — event
         // catalog completion; consumed by the scheduler for

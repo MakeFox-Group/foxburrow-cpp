@@ -555,6 +555,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     for (const auto& item : pending) {
         auto stage = item.stage;
         auto owner = wq.get_job_for_stage(stage->id());
+        const auto pooled_item = ready_pool_.get(stage->id());
+        if (!pooled_item || pooled_item->status != ClaimStatus::Pooled
+            || pooled_item->enqueued_epoch != item.enqueued_epoch) continue;
         if (terminal_job(owner) || stage->state() != StageState::Ready) {
             ready_pool_.withdraw(stage->id());
             continue;
@@ -564,7 +567,8 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         const auto original_inputs = stage->retained_inputs(bus_);
         auto inputs = original_inputs;
         std::vector<std::pair<StageId, std::uint64_t>> cohort_claims;
-        bool defer_for_batch = false;
+        std::vector<std::shared_ptr<Stage>> cohort_members;
+        std::vector<std::uint64_t> cohort_epochs;
         std::set<int> oom_excluded;
         for (const int cuda : stage->oom_devices()) {
             if (cuda < 0 || cuda >= static_cast<int>(Gpus::instance().card_count())) continue;
@@ -573,11 +577,126 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         }
         std::set<int> excluded = oom_excluded;
         bool may_retry_oom_card = !oom_excluded.empty();
+
+        // Coalescing precedes placement. Waiting after place() made the first
+        // member pay cold template construction before looking for peers; a
+        // short cohort deadline was consequently expired before the snapshot
+        // was taken. Build one exact ReadyPool scheduling unit first, then ask
+        // placement to score its aggregate resource plan.
+        if (sdxl_denoise_fusion_candidate(original_stage)) {
+            auto* dispatcher = dispatcher_for_generate();
+            if (!dispatcher) throw std::logic_error("SDXL fusion requires dispatcher");
+            const auto cohort_pending = ready_pool_.all_claimable();
+            const auto cohort_now = std::chrono::steady_clock::now();
+            struct LaneCohort {
+                int lane = -1;
+                int width = 1;
+                int window_ms = 0;
+                std::vector<PooledStage> members;
+            } best;
+            auto better = [](const LaneCohort& candidate, const LaneCohort& current) {
+                if (candidate.members.size() != current.members.size())
+                    return candidate.members.size() > current.members.size();
+                const bool candidate_full = candidate.members.size() >=
+                    static_cast<std::size_t>(candidate.width);
+                const bool current_full = current.members.size() >=
+                    static_cast<std::size_t>(current.width);
+                if (candidate_full != current_full) return candidate_full;
+                return candidate.width > current.width;
+            };
+            for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
+                const int lane = static_cast<int>(lane_index);
+                if (excluded.count(lane) || !gpu_stage_allowed(lane, *original_stage)) continue;
+                auto& card = Gpus::instance().lane(lane).card();
+                if (original_stage->oom_devices().count(card.cuda_index())) continue;
+                if (const auto pin = owner->pinned_gpu(); pin && *pin != lane) continue;
+                const auto gpu_cfg = dispatcher->gpu_config(lane);
+                LaneCohort candidate;
+                candidate.lane = lane;
+                candidate.width = eff_batch_max(gpu_cfg, dispatcher->defaults());
+                candidate.window_ms = eff_batch_window_ms(gpu_cfg, dispatcher->defaults());
+                if (candidate.width <= 1 || candidate.window_ms <= 0) continue;
+                candidate.members.push_back(item);
+                for (const auto& peer : cohort_pending) {
+                    if (candidate.members.size() >= static_cast<std::size_t>(candidate.width)) break;
+                    if (peer.stage->id() == original_stage->id()
+                        || peer.stage->state() != StageState::Ready
+                        || !sdxl_denoise_fusion_compatible(original_stage, peer.stage)
+                        || !gpu_stage_allowed(lane, *peer.stage)) continue;
+                    const auto peer_owner = wq.get_job_for_stage(peer.stage->id());
+                    if (terminal_job(peer_owner)) continue;
+                    if (peer.stage->oom_devices().count(card.cuda_index())) continue;
+                    if (const auto pin = peer_owner->pinned_gpu(); pin && *pin != lane) continue;
+                    candidate.members.push_back(peer);
+                }
+                if (better(candidate, best)) best = std::move(candidate);
+            }
+            if (best.lane >= 0) {
+                const auto deadline = item.enqueued_at
+                    + std::chrono::milliseconds(best.window_ms);
+                if (best.members.size() < static_cast<std::size_t>(best.width)
+                    && cohort_now < deadline) {
+                    std::lock_guard lock(mu_);
+                    if (!next_cohort_deadline_ || deadline < *next_cohort_deadline_)
+                        next_cohort_deadline_ = deadline;
+                    continue;
+                }
+                if (best.members.size() > 1) {
+                    try {
+                        cohort_members.reserve(best.members.size());
+                        cohort_epochs.reserve(best.members.size());
+                        for (const auto& member : best.members) {
+                            cohort_members.push_back(member.stage);
+                            cohort_epochs.push_back(member.enqueued_epoch);
+                            cohort_claims.emplace_back(member.stage->id(), member.enqueued_epoch);
+                        }
+                        stage = make_sdxl_denoise_composite(cohort_members, cohort_epochs);
+                        inputs = stage->retained_inputs(bus_);
+                    } catch (const SdxlCohortUnavailable& error) {
+                        spdlog::info("scheduler: SDXL cohort skipped before placement: {}",
+                                     error.what());
+                        stage = original_stage;
+                        inputs = original_inputs;
+                        cohort_claims.clear();
+                        cohort_members.clear();
+                        cohort_epochs.clear();
+                    }
+
+                    // Placement may choose only a lane on which every member's
+                    // policy, exact pin, OOM history and configured batch width
+                    // permit this physical cohort.
+                    for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
+                        const int lane = static_cast<int>(lane_index);
+                        const auto cfg = dispatcher->gpu_config(lane);
+                        bool allowed = eff_batch_window_ms(cfg, dispatcher->defaults()) > 0
+                            && eff_batch_max(cfg, dispatcher->defaults()) >=
+                                static_cast<int>(cohort_members.size());
+                        auto& card = Gpus::instance().lane(lane).card();
+                        for (const auto& member : cohort_members) {
+                            const auto member_owner = wq.get_job_for_stage(member->id());
+                            allowed = allowed && !terminal_job(member_owner)
+                                && gpu_stage_allowed(lane, *member)
+                                && !member->oom_devices().count(card.cuda_index())
+                                && (!member_owner->pinned_gpu()
+                                    || *member_owner->pinned_gpu() == lane);
+                        }
+                        if (!allowed) excluded.insert(lane);
+                    }
+                }
+            }
+        }
+
+        const auto planned_stage = stage;
+        const auto planned_inputs = inputs;
+        const auto planned_claims = cohort_claims;
+        const auto planned_members = cohort_members;
+        const auto planned_epochs = cohort_epochs;
         while (true) {
-            stage = original_stage;
-            inputs = original_inputs;
-            cohort_claims.clear();
-            defer_for_batch = false;
+            stage = planned_stage;
+            inputs = planned_inputs;
+            cohort_claims = planned_claims;
+            cohort_members = planned_members;
+            cohort_epochs = planned_epochs;
             // A single-capable-card family can have every runner excluded by
             // its previous physical OOM. Enter once to clear that advisory set
             // instead of leaving the Ready stage parked forever.
@@ -611,69 +730,6 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             if (lane < 0 || lane >= static_cast<int>(runners_.size()))
                 throw std::logic_error("scheduler selected an invalid runner");
             auto& card = Gpus::instance().lane(lane).card();
-            std::vector<std::shared_ptr<Stage>> cohort_members;
-            std::vector<std::uint64_t> cohort_epochs;
-            if (sdxl_denoise_fusion_candidate(stage)) {
-                auto* dispatcher = dispatcher_for_generate();
-                if (!dispatcher) throw std::logic_error("SDXL fusion requires dispatcher");
-                const auto gpu_cfg = dispatcher->gpu_config(lane);
-                const int width = eff_batch_max(gpu_cfg, dispatcher->defaults());
-                const int window = eff_batch_window_ms(gpu_cfg, dispatcher->defaults());
-                if (width > 1 && window > 0) {
-                    // Placement can build a cold resource template before it
-                    // returns a card. Peers that become Ready during that work
-                    // must participate in this collection decision; the outer
-                    // tick snapshot predates the build and can be hundreds of
-                    // milliseconds stale against a short batching window.
-                    const auto cohort_pending = ready_pool_.all_claimable();
-                    const auto cohort_now = std::chrono::steady_clock::now();
-                    std::vector<std::shared_ptr<Stage>> members{stage};
-                    std::vector<std::uint64_t> epochs{item.enqueued_epoch};
-                    auto oldest_enqueued = item.enqueued_at;
-                    for (const auto& candidate : cohort_pending) {
-                        if (candidate.stage->id() == stage->id()
-                            || candidate.stage->state() != StageState::Ready
-                            || !sdxl_denoise_fusion_compatible(stage, candidate.stage)
-                            || !gpu_stage_allowed(lane, *candidate.stage)) continue;
-                        const auto candidate_owner = wq.get_job_for_stage(candidate.stage->id());
-                        if (terminal_job(candidate_owner)) continue;
-                        if (candidate.stage->oom_devices().count(card.cuda_index())) continue;
-                        if (const auto pin = candidate_owner->pinned_gpu()) {
-                            if (*pin != lane) continue;
-                        }
-                        oldest_enqueued = std::min(oldest_enqueued, candidate.enqueued_at);
-                        if (static_cast<int>(members.size()) < width) {
-                            members.push_back(candidate.stage);
-                            epochs.push_back(candidate.enqueued_epoch);
-                        }
-                    }
-                    const auto deadline = oldest_enqueued + std::chrono::milliseconds(window);
-                    if (static_cast<int>(members.size()) < width && cohort_now < deadline) {
-                        defer_for_batch = true;
-                        std::lock_guard lock(mu_);
-                        if (!next_cohort_deadline_ || deadline < *next_cohort_deadline_)
-                            next_cohort_deadline_ = deadline;
-                    } else if (members.size() > 1) {
-                        try {
-                            for (std::size_t i = 0; i < members.size(); ++i)
-                                cohort_claims.emplace_back(members[i]->id(), epochs[i]);
-                            cohort_members = members;
-                            cohort_epochs = epochs;
-                            stage = make_sdxl_denoise_composite(members, epochs);
-                            inputs = stage->retained_inputs(bus_);
-                        } catch (const SdxlCohortUnavailable& error) {
-                            // Fusion is optional. A peer can cancel and retire
-                            // its context while this snapshot is being built;
-                            // run the innocent primary as ordinary width one.
-                            spdlog::info("scheduler: SDXL cohort skipped: {}", error.what());
-                            stage = original_stage;
-                            inputs = original_inputs;
-                            cohort_claims.clear();
-                        }
-                    }
-                }
-            }
-            if (defer_for_batch) break;
             std::string reason;
             set_stage_load_context(stage->job_id(), stage->id(), lane, stage->attempt_id());
             try {

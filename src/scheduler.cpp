@@ -363,7 +363,11 @@ PlacementDecision Scheduler::place_on(const Stage& stage, int gpu_index,
 PlacementDecision Scheduler::place(const Stage& stage,
                                    const std::set<int>& blocked_gpus,
                                    bool quiet, const std::vector<torch::Tensor>& inputs) const {
-    auto job = WorkQueue::instance().get_job_for_stage(stage.id());
+    // Composite execution stages are scheduler-owned and therefore do not
+    // have their synthetic physical ID in WorkQueue. Their job_id remains the
+    // primary member's admitted owner, which is also the scheduling-policy
+    // owner for ordinary stages.
+    auto job = WorkQueue::instance().get_job(stage.job_id());
     if (!job) return RejectReason{"stage owner is no longer current"};
     const auto scheduling = job->scheduling_snapshot();
     const auto state = scheduling.state;

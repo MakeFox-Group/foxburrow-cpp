@@ -7,7 +7,8 @@ repeating failed approaches.
 PERFORMANCE COMPLETION AUDIT — STILL OPEN
 
 [ ] Close the 1024-square to 2048-square 40-step throughput gap (last recorded
-    8.445 seconds/image). The narrower Nova reference does not close this gate.
+    7.154 seconds/image with profiling). The narrower Nova reference does not
+    close this gate. Cache experiment removed; unprofiled validation running.
 [ ] Compare like-for-like Sucrose latency and throughput. The saved Sucrose TSV
     contains individual stage spans; the local 3.694 figure is aggregate
     throughput and cannot establish equal individual latency. Local measured
@@ -24,10 +25,19 @@ PERFORMANCE COMPLETION AUDIT — STILL OPEN
 [x] Capture a native CUPTI trace of this massive workload. Run 6b6ffd0b
     completed 12 outputs and captured 750464 records without drops/errors.
     Full kernel aggregates are committed in docs/performance.
-[ ] Resolve costly convolution engine/layout selection: FP16 and BF16 SGEMM
-    groups account for 13.675 and 12.461 kernel-seconds. Correlate geometry
-    before changing plans; preserve precision, accounting and sm120 exclusions.
-    Finish the coherent implementation batch before another workload run.
+[x] Replace costly planar half-precision convolution paths with channels-last
+    operands; resident filters repack once with exact summed load scratch.
+    Massive-image throughput improved from 8.433 to 7.154 seconds/image in
+    profiled runs, but still misses the five-second requirement.
+[x] Establish denoise kernel busy union above 99% in warm windows. Do not
+    attribute the remaining gap to large host launch bubbles.
+[x] Reject and remove stage text-projection cache after two defective workload
+    outcomes and only 0.247s observed base-cohort improvement. Do not revisit.
+[x] Implement bounded cohort narrowing on transient placement rejection so
+    an unavailable wide batch cannot indefinitely block ready work.
+[ ] Finish unprofiled massive and Sucrose-shaped Yiffy/Heun validation on
+    966ab70d. Build passed; original INI untouched; local temporary config only.
+
 
 RULE FOR REPEATED FAILURES
 

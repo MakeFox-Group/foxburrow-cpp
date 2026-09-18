@@ -83,6 +83,12 @@ std::vector<std::int64_t> packed_strides(const std::vector<std::int64_t>& shape)
 
 ConvolutionGeometry canonical(ConvolutionGeometry geometry) {
     const auto rank = geometry.input_shape.size();
+    const auto item = static_cast<std::int64_t>(c10::elementSize(geometry.dtype));
+    for (auto* alignment : {&geometry.input_alignment, &geometry.weight_alignment}) {
+        if (*alignment == 0) *alignment = item;
+        if (*alignment < item || *alignment > 16 || (*alignment & (*alignment - 1)))
+            throw std::invalid_argument("invalid convolution tensor alignment");
+    }
     if (rank < 3 || rank > 5 || geometry.weight_shape.size() != rank || geometry.groups <= 0)
         throw std::invalid_argument("unsupported convolution rank or group count");
     (void)packed_strides(geometry.input_shape);
@@ -158,6 +164,7 @@ std::string geometry_key(int device, const ConvolutionGeometry& geometry) {
     };
     add(device); add(static_cast<std::int64_t>(geometry.dtype)); add(geometry.groups);
     add(geometry.transposed); add(geometry.deterministic); add(geometry.allow_tf32);
+    add(geometry.input_alignment); add(geometry.weight_alignment);
     for (const auto* values : {&geometry.input_shape, &geometry.weight_shape,
          &geometry.input_strides, &geometry.weight_strides, &geometry.stride,
          &geometry.padding, &geometry.dilation, &geometry.output_padding}) {
@@ -188,13 +195,11 @@ cudnnDataType_t cudnn_type(c10::ScalarType dtype) {
 }
 
 Descriptor tensor_descriptor(std::vector<std::int64_t> shape,
-    std::vector<std::int64_t> strides, c10::ScalarType dtype, std::int64_t id) {
+    std::vector<std::int64_t> strides, c10::ScalarType dtype, std::int64_t id,
+    std::int64_t alignment) {
     if (shape.size() == 3) { shape.push_back(1); strides.push_back(1); }
     Descriptor descriptor(CUDNN_BACKEND_TENSOR_DESCRIPTOR);
     const auto type = cudnn_type(dtype);
-    // Every tensor view remains valid at its element alignment. A plan cannot
-    // assume a stronger alignment merely because its owning slab has it.
-    const std::int64_t alignment = static_cast<std::int64_t>(c10::elementSize(dtype));
     descriptor.set(CUDNN_ATTR_TENSOR_DATA_TYPE, CUDNN_TYPE_DATA_TYPE, 1, &type);
     descriptor.set(CUDNN_ATTR_TENSOR_DIMENSIONS, CUDNN_TYPE_INT64, static_cast<std::int64_t>(shape.size()), shape.data());
     descriptor.set(CUDNN_ATTR_TENSOR_STRIDES, CUDNN_TYPE_INT64, static_cast<std::int64_t>(strides.size()), strides.data());
@@ -273,7 +278,6 @@ struct ConvolutionPlan::Impl : fb::VmmSpace::DeferredRelease {
     fb::Arena& arena;
     const int device;
     const ConvolutionGeometry geometry;
-    const std::string key;
     const std::vector<std::int64_t> output;
     const std::size_t workspace;
     const std::string serialized;
@@ -282,7 +286,7 @@ struct ConvolutionPlan::Impl : fb::VmmSpace::DeferredRelease {
     Impl(fb::Arena& physical, int index, ConvolutionGeometry shape,
          std::vector<std::int64_t> result, const Descriptor& selected)
         : arena(physical), device(index), geometry(std::move(shape)),
-          key(geometry_key(device, geometry)), output(std::move(result)),
+          output(std::move(result)),
           workspace(workspace_size(selected)), serialized(serialize(selected)) {
         dispose = [](fb::VmmSpace::DeferredRelease* node) noexcept {
             auto* state = static_cast<Impl*>(node);
@@ -309,7 +313,52 @@ std::size_t ConvolutionPlan::workspace_bytes() const noexcept { return aligned_d
 const std::vector<std::int64_t>& ConvolutionPlan::output_shape() const noexcept { return impl_->output; }
 const ConvolutionGeometry& ConvolutionPlan::geometry() const noexcept { return impl_->geometry; }
 bool ConvolutionPlan::matches(int device, const ConvolutionGeometry& geometry) const {
-    return impl_->key == geometry_key(device, canonical(geometry));
+    const auto& state = *impl_;
+    const auto& expected = state.geometry;
+    if (device != state.device || geometry.dtype != expected.dtype ||
+        geometry.groups != expected.groups || geometry.transposed != expected.transposed ||
+        geometry.deterministic != expected.deterministic || geometry.allow_tf32 != expected.allow_tf32 ||
+        geometry.input_shape != expected.input_shape || geometry.weight_shape != expected.weight_shape)
+        return false;
+    const auto item = static_cast<std::int64_t>(c10::elementSize(geometry.dtype));
+    if ((geometry.input_alignment ? geometry.input_alignment : item) < expected.input_alignment ||
+        (geometry.weight_alignment ? geometry.weight_alignment : item) < expected.weight_alignment) return false;
+    // This is an execution hot path: comparing every declared plan must not
+    // rebuild validated geometry, output dimensions and an allocated cache key.
+    const auto spatial_equal = [](const auto& incoming, const auto& declared) {
+        if (incoming.size() != 1 && incoming.size() != declared.size()) return false;
+        for (std::size_t axis = 0; axis < declared.size(); ++axis)
+            if (incoming[incoming.size() == 1 ? 0 : axis] != declared[axis]) return false;
+        return true;
+    };
+    if (!spatial_equal(geometry.stride, expected.stride) ||
+        !spatial_equal(geometry.padding, expected.padding) ||
+        !spatial_equal(geometry.dilation, expected.dilation) ||
+        !spatial_equal(geometry.output_padding, expected.output_padding)) return false;
+    const auto strides_equal = [](const auto& shape, const auto& incoming, const auto& declared) {
+        if (!incoming.empty() && incoming.size() != shape.size()) return false;
+        std::int64_t packed = 1;
+        for (std::size_t axis = shape.size(); axis-- > 0;) {
+            const auto stride = incoming.empty() ? packed : incoming[axis];
+            if (shape[axis] != 1 && stride != declared[axis]) return false;
+            // The declared shape has already passed checked planning.
+            if (incoming.empty() && axis) packed *= shape[axis];
+        }
+        return true;
+    };
+    if (!strides_equal(expected.input_shape, geometry.input_strides, expected.input_strides) ||
+        !strides_equal(expected.weight_shape, geometry.weight_strides, expected.weight_strides)) return false;
+    // A singleton channel axis can expand in a transposed convolution. Its
+    // otherwise irrelevant stride still selects the physical output layout.
+    if (state.output.size() >= 4 && state.output[1] != 1 &&
+        std::any_of(state.output.begin() + 2, state.output.end(), [](auto extent) { return extent != 1; })) {
+        const bool incoming_channels_last = geometry.input_strides.empty()
+            ? std::all_of(expected.input_shape.begin() + 2, expected.input_shape.end(),
+                          [](auto extent) { return extent == 1; })
+            : geometry.input_strides[1] == 1;
+        if (incoming_channels_last != (expected.input_strides[1] == 1)) return false;
+    }
+    return true;
 }
 
 std::shared_ptr<const ConvolutionPlan> prepare_convolution(
@@ -338,9 +387,9 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
         c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
         C10_CUDA_CHECK(cudaSetDevice(device));
         const auto output = output_dimensions(geometry);
-        auto input = tensor_descriptor(geometry.input_shape, geometry.input_strides, geometry.dtype, 1);
-        auto weight = tensor_descriptor(geometry.weight_shape, geometry.weight_strides, geometry.dtype, 2);
-        auto result = tensor_descriptor(output, convolution_output_strides(geometry.input_strides, output), geometry.dtype, 3);
+        auto input = tensor_descriptor(geometry.input_shape, geometry.input_strides, geometry.dtype, 1, geometry.input_alignment);
+        auto weight = tensor_descriptor(geometry.weight_shape, geometry.weight_strides, geometry.dtype, 2, geometry.weight_alignment);
+        auto result = tensor_descriptor(output, convolution_output_strides(geometry.input_strides, output), geometry.dtype, 3, 16);
         Descriptor convolution(CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR);
         const auto compute = geometry.dtype == c10::ScalarType::Double ? CUDNN_DATA_DOUBLE : CUDNN_DATA_FLOAT;
         const auto mode = CUDNN_CROSS_CORRELATION;
@@ -445,7 +494,7 @@ at::Tensor ConvolutionPlan::execute(const at::Tensor& input, const at::Tensor& w
     auto& state = *impl_;
     const auto same_storage_layout = [](const at::Tensor& tensor,
         const std::vector<std::int64_t>& shape, const std::vector<std::int64_t>& strides) {
-        if (tensor.sizes().vec() != shape) return false;
+        if (tensor.sizes() != at::IntArrayRef(shape)) return false;
         for (std::size_t axis = 0; axis < shape.size(); ++axis)
             if (shape[axis] != 1 && tensor.stride(axis) != strides[axis]) return false;
         return true;
@@ -455,6 +504,9 @@ at::Tensor ConvolutionPlan::execute(const at::Tensor& input, const at::Tensor& w
         !same_storage_layout(input, state.geometry.input_shape, state.geometry.input_strides) ||
         !same_storage_layout(weight, state.geometry.weight_shape, state.geometry.weight_strides))
         throw std::logic_error("convolution execution differs from its selected geometry");
+    if (reinterpret_cast<std::uintptr_t>(input.const_data_ptr()) % state.geometry.input_alignment ||
+        reinterpret_cast<std::uintptr_t>(weight.const_data_ptr()) % state.geometry.weight_alignment)
+        throw std::logic_error("convolution tensor pointer violates its planned alignment");
     auto claim = state.arena.device_claim();
     if (!claim) throw std::runtime_error("convolution execution device is unavailable");
     c10::cuda::CUDAGuard guard(input.device());
@@ -506,6 +558,8 @@ at::Tensor convolution(const at::Tensor& input, const at::Tensor& weight,
     geometry.input_shape = input.sizes().vec(); geometry.weight_shape = weight.sizes().vec();
     geometry.input_strides = input.strides().vec();
     geometry.weight_strides = normalized_weight.strides().vec();
+    geometry.input_alignment = convolution_tensor_alignment(input);
+    geometry.weight_alignment = convolution_tensor_alignment(normalized_weight);
     geometry.padding = padding.vec(); geometry.stride = stride.vec(); geometry.dilation = dilation.vec();
     geometry.groups = groups; geometry.dtype = input.scalar_type(); geometry.deterministic = deterministic;
     geometry.allow_tf32 = allow_tf32; geometry.transposed = transposed;

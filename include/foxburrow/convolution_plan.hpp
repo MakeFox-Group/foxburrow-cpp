@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 namespace foxburrow {
@@ -24,10 +25,19 @@ struct ConvolutionGeometry {
     std::vector<std::int64_t> output_padding{0};
     c10::ScalarType dtype = c10::ScalarType::Half;
     std::int64_t groups = 1;
+    std::int64_t input_alignment = 0;
+    std::int64_t weight_alignment = 0;
     bool transposed = false;
     bool deterministic = false;
     bool allow_tf32 = false;
 };
+
+// Managed allocations have at least 16-byte base alignment. A view may
+// reduce it; metadata can prove the same bound without touching GPU storage.
+inline std::int64_t convolution_tensor_alignment(const at::Tensor& tensor) {
+    return std::gcd(std::int64_t{16},
+        (tensor.storage_offset() % 16) * static_cast<std::int64_t>(tensor.element_size()));
+}
 
 class ConvolutionPlan final : public std::enable_shared_from_this<ConvolutionPlan> {
 public:

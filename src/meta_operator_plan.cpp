@@ -263,6 +263,8 @@ at::Tensor convolution_meta_impl(const at::Tensor& input, const at::Tensor& weig
         geometry.weight_shape = normalized_weight.sizes().vec();
         geometry.input_strides = normalized.strides().vec();
         geometry.weight_strides = normalized_weight.strides().vec();
+        geometry.input_alignment = convolution_tensor_alignment(normalized);
+        geometry.weight_alignment = convolution_tensor_alignment(normalized_weight);
         geometry.stride = stride.vec(); geometry.padding = padding.vec();
         geometry.dilation = dilation.vec(); geometry.output_padding = output_padding.vec();
         geometry.transposed = transposed; geometry.groups = groups;

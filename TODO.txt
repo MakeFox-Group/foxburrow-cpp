@@ -1,0 +1,69 @@
+FOXBURROW CURRENT WORK — 2026-09-18
+
+Purpose: keep the remaining production-restoration path finite. CHECKLIST.txt
+holds the full release gates. This file records the active sequence and prevents
+repeating failed approaches.
+
+RULE FOR REPEATED FAILURES
+
+If the same failure class occurs twice, stop the run. Do not add another local
+patch or rerun the same workload. Compare both evidence windows, identify the
+shared design assumption, and replace that mechanism before another run.
+
+COMPLETED IN THE CURRENT SOURCE BATCH
+
+[x] Restore durable whole-job video admission and image/video exclusion.
+[x] Enforce video:1 per physical GPU and forbid H3 on the RTX 5080.
+[x] Preserve H3 text-encoder execution/unload before DiT loading.
+[x] Implement exact SDXL base and hires cohort execution with independent RNG,
+    conditioning, CFG, progress, cancellation and output publication.
+[x] Add physical-card cohort placement, bounded collection, exact logical pins,
+    OOM-card exclusion and 4 -> 3 -> 2 -> 1 admission fallback.
+[x] Retain composite inputs, host preparations, contexts, claims and reservations
+    through asynchronous completion.
+[x] Isolate member-local nonfinite failures after timing publication so healthy
+    cohort members still complete.
+[x] Add physical cohort telemetry and fail-closed acceptance assertions for
+    four-wide base and hires execution.
+[x] Commit and push the source batch through 19b5968f.
+
+ONE-TIME INTEGRATION FAILURES
+
+[x] First consolidated compile: stage_decomposers.cpp lacked the direct
+    sampler.hpp include. Added the explicit dependency in 19b5968f. This error
+    has not recurred.
+
+ACTIVE SEQUENCE — DO NOT REORDER OR LOOP
+
+[ ] 1. Finish the single consolidated build and dependency guard.
+[ ] 2. Start foxburrowd manually with /tmp/foxburrow-loopback.ini; keep systemd
+       inactive and Restart=no. Confirm the original INI checksum remains
+       c0df52cdf6eb01c1d35a59f6f3902e94b2ef9e2f6bca13a2821129183795edb7.
+[ ] 3. Run the 12-job, four-worker, 40-step massive SDXL hires workload once.
+       Require valid outputs, <=5 seconds/image aggregate, four-wide physical
+       cohorts in both base and hires, and no reservation/tripwire failure.
+[ ] 4. If SDXL fails, stop and analyze that evidence window. Do not rerun until
+       the failed design assumption is corrected.
+[ ] 5. Run the 14-job sequential H3/LTX workload once. Require H3 only on the
+       RTX 5090, zero streaming for <=5 seconds, <=30 seconds for five-second
+       H3, approximately <=100 seconds for ten-second H3, and approximately
+       <=18 seconds for LTX.
+[ ] 6. If video fails, stop and analyze that evidence window. Do not rerun until
+       the failed design assumption is corrected.
+[ ] 7. Run tagger, upscaler and background-removal acceptance.
+[ ] 8. Run Anima resident/streamed parity and required image-path acceptance.
+[ ] 9. Run cancellation/recovery, mixed-family pressure, and the canonical
+       278-job real-protocol workload. Resolve every internal failure; a retry
+       does not convert a failed execution into a pass.
+[ ] 10. Update CHECKLIST.txt and docs/VRAM_REDESIGN.md with exact evidence,
+        commit and push. Do not mark production ready while any gate is open.
+[ ] 11. Restore the intended production INI batching values only after local
+        proof. Remote deployment or restart still requires owner permission.
+
+CURRENT STATE
+
+- systemd foxburrow: inactive/dead, Restart=no, NRestarts=0.
+- No daemon or workload is running during compilation.
+- Local acceptance overlay: loopback listener; RTX 5090 batch_window_ms=10 and
+  batch_max=4; all other cards keep batching disabled.
+- Original conf/foxburrow.ini remains unmodified by acceptance setup.

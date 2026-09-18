@@ -149,3 +149,25 @@ query and bind exact CPU library workspace before executing it. A bounded CPU
 scan can obtain the bounding box without nonzero's variable-size allocations.
 These are implementation prerequisites, not proof that current Anima image
 preparation already meets the law.
+
+## Anima source implementation follow-up
+
+The two CPU phases above are now wired in source. Anima's GPU pipeline has no
+remaining raw image decoder calls. Shared ImagePreparationGraph prices decoder
+slab padding and native resize peaks alongside the real Meta tensor lifetimes;
+LTX uses the same graph. PreparedAnimaImage owns deduplicated final CPU slabs and
+its immutable box through the pooled host model and per-stage request copy.
+Actual retained latent dimensions determine hires/inpaint/decode preparation.
+
+The shared CPU mask feather now uses explicit separable tensor operations and a
+single-output bilinear restore, without native convolution workspace. Gaussian
+coefficients, radius, reflection, downsampling and threshold rules are preserved;
+floating accumulation can differ from the former CPU library convolution.
+Real full-res mask parity is therefore required before readiness. GPU feather
+continues its existing planned convolution. Bounding-box extraction scans the
+contiguous CPU mask directly, avoiding value-sized nonzero/index buffers.
+
+No consolidated build or actual Anima image/mask job has validated this follow-up.
+Non-PNG/JPEG planning, uploads/metadata ownership and oversized final working
+sets remain explicit blockers. This implementation does not close the complete
+host admission requirement.

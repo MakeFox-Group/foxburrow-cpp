@@ -2261,3 +2261,36 @@ zero tripwires. Paired verifier against7136fcee97554c899dded8927c54c661
 PASS exact decoded pixels, matching explicit tiled/untiled decode and
 hires encode geometry, peak2 private concurrent sessions. Anima pairs
 remain running; no performance or universal-host claim follows from parity.
+
+
+### 2026-09-18 native lifecycle diagnostic boundary
+
+Read-only kernel journal correlation found paired `refcntRequestReference_IMPL`
+state-1/current-0 warnings at 2026-09-17 23:37:37.928627/37.947938,
+23:50:40.944169/40.963094, 23:51:48.021585/48.040539,
+23:53:33.775219/33.794225, and 23:59:47.575289/47.595809.
+Each pair precedes the daemon's `devices:` message by approximately 13–14 ms
+from its last warning. The source interval is initial CUDA availability/device
+count/property discovery, before NVML probe or NVENC pool initialization.
+Installed driver 595.71.05 `common/inc/nvstatuscodes.h` defines status 0x56 as
+`NV_ERR_NOT_SUPPORTED`. This identifies the returned status, not the underlying
+unsupported driver transition; the warning is not declared harmless.
+
+The single `NV_ERR_INVALID_OBJECT_HANDLE` journal entry at
+23:53:12.257620 falls after `scheduler driver: stopped` at 23:53:11.853 and
+before `shutdown complete` at 23:53:12.463. No Xid occurred in this inspected
+window. Source review found no reset or NVML shutdown race: probe threads join
+before graph/deferred retirement and NVENC destruction; NVENC resources close
+under their retained primary context before its reference is released. Existing
+logs cannot identify the offending native call or even prove that this process
+issued it. No driver/configuration change or speculative lifecycle fix follows.
+
+Source-only diagnostic additions in `main.cpp` and `video_encoder.cpp` emit
+`[native-teardown]` before/after probe joining, graph retirement, per-device
+deferred release, NVENC pool shutdown, native stream settlement, frame release,
+encoder release, and primary-context release. Entries carry microsecond wall
+clock timestamps for correlation with the kernel journal; primary release also
+records its returned CUDA status. Logging exceptions are swallowed so diagnostics
+do not change native cleanup failure handling. No extra synchronization, reset,
+workload, or restart is introduced. The next already-planned build/restart must
+supply attribution evidence; this patch has not yet executed.

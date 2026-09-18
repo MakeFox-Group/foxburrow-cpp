@@ -24,6 +24,7 @@
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/anima_pipeline.hpp"
+#include "foxburrow/anima_image.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/ltx_resource_plan.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
@@ -68,6 +69,7 @@ inline foxburrow::GenerateParams params_copy_for(const GenerateJob& g, const Sta
         req.prepared_prompts = req.prepared_sdxl->prompt_inputs();
     }
     if (stage) {
+        if (const auto storage = stage->retain_host_preparation()) req.prepared_anima_image = storage->anima_image;
         if (const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage->model_identity())) {
             req.prepared_host = identity->snapshot();
             if (!req.prepared_host && stage->role() != StageRole::Prep)
@@ -239,6 +241,35 @@ public:
                     prepared_image = LtxPipeline::prepare_image(job->params(), *image_plan);
                     result.prepared_inputs.push_back(prepared_image);
                 }};
+        }
+        std::optional<AnimaImagePreparationPlan> anima_image_plan;
+        if (prepared->family == ModelFamily::Anima && !job->params().init_image.empty()) {
+            const auto& req = job->params();
+            const auto& op = target->op_tag();
+            const bool image_input = op == "anima_init_latent" || op == "anima_inpaint_encode" ||
+                op == "anima_enhance_encode" || op == "anima_enhance_source" ||
+                (op == "anima_vae_decode" && !req.init_mask.empty() && req.inpaint_full_res && req.hires_upscale <= 1.001f);
+            if (image_input) {
+                int height = ((req.height / 8 + 1) / 2) * 16;
+                int width = ((req.width / 8 + 1) / 2) * 16;
+                if (op == "anima_enhance_source") width = height = 0;
+                if (op == "anima_inpaint_encode" || op == "anima_vae_decode") {
+                    auto refs = target->inputs();
+                    refs.insert(refs.end(),target->after().begin(),target->after().end());
+                    const auto retained = bus.retained_inputs(refs);
+                    const auto found = std::find_if(retained.begin(),retained.end(),[](const auto& tensor) {
+                        return tensor.defined() && tensor.dim() == 4 && tensor.size(1) == 16;
+                    });
+                    if (found == retained.end()) throw std::logic_error("Anima image preparation lost its latent geometry");
+                    height = found->size(2) * 8; width = found->size(3) * 8;
+                }
+                anima_image_plan = plan_anima_image(req,width,height);
+                image_step = HostPreparationStep{
+                    {anima_image_plan->key,anima_image_plan->destination_bytes,anima_image_plan->peak_bytes},
+                    [&](PreparedHostStorage& result) {
+                        result.anima_image = prepare_anima_image(req,*anima_image_plan);
+                    }};
+            }
         }
         auto storage = dispatcher->prepare_generate_stage_host(*prepared, components,
             ltx_text_plan ? &*ltx_text_plan : nullptr, image_step ? &*image_step : nullptr);

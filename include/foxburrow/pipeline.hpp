@@ -56,6 +56,7 @@ std::string baked_label(const std::string& stem, const std::string& sig);
 
 // CPU-prepared inpaint pixels and immutable crop geometry for this request.
 struct PreparedSdxlPrompts;
+struct PreparedAnimaImage;
 struct PreparedInpaint {
     bool active = false, full_res = false;
     int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
@@ -110,6 +111,7 @@ struct GenerateParams {
     // Internal per-attempt identity/ownership handoff; never serialized.
     std::shared_ptr<PreparedSdxlModel> prepared_sdxl;
     std::shared_ptr<const PreparedInpaint> prepared_inpaint;
+    std::shared_ptr<const PreparedAnimaImage> prepared_anima_image;
     std::shared_ptr<const PreparedSdxlPrompts> prepared_prompts;
     std::shared_ptr<const PreparedGenerateHost> prepared_host;
 
@@ -444,6 +446,7 @@ private:
 // Source ownership belongs to an admitted stage and is released only after
 // its asynchronous consumers complete; diagnostic stage records keep no pin.
 struct PreparedHostStorage {
+    std::shared_ptr<const PreparedAnimaImage> anima_image;
     // Metadata-only whole-source feasibility for later derived preparation.
     ModelSource::AdmissionCheck can_admit_additional;
     std::vector<std::shared_ptr<ModelBase>> owners;

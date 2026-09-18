@@ -323,3 +323,11 @@ BUILD DEPENDENCY RELEASE BLOCKER:
 [x] Prove SDXL VAE resident/streamed parity for explicit tiled/untiled
     decode and hires encode: build9 passed8 paired outputs and two private
     overlapping stream sessions, with identical requested tile geometry.
+[x] Move all Anima GPU image/mask decoding and crop-box derivation into funded
+    CPU preparation, with scalar-only box metadata preceding complete recipes.
+[x] Replace opaque CPU mask-feather convolution workspace with explicit shared
+    separable operations; use bounded mask scanning instead of nonzero arrays.
+[ ] Build and prove Anima img2img, full-res/whole-frame inpaint, all fill modes,
+    hires conditioning and paste-back with real work and finite host pressure.
+[ ] Confirm CPU mask-feather/crop parity against prior real outputs; source
+    review alone does not prove equivalent floating accumulation.

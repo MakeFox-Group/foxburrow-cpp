@@ -345,6 +345,17 @@ struct SessionSlot {
 // in the encode loop cannot leak a session or a pitched allocation.
 // ---------------------------------------------------------------------------
 
+// Native teardown diagnostics must not change destructor failure behavior.
+void native_teardown_boundary(const char* phase, const char* boundary, int device,
+                              int status = 0) noexcept {
+    try {
+        const auto wall_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        spdlog::info("[native-teardown] phase={} boundary={} cuda={} status={} wall_us={}",
+                     phase, boundary, device, status, wall_us);
+    } catch (...) {}
+}
+
 class PrimaryContext {
 public:
     explicit PrimaryContext(int device_index) {
@@ -358,7 +369,11 @@ public:
         held_ = true;
     }
     ~PrimaryContext() {
-        if (held_) driver_api().PrimaryCtxRelease(dev_);
+        if (held_) {
+            native_teardown_boundary("primary-context-release", "begin", dev_);
+            const auto status = driver_api().PrimaryCtxRelease(dev_);
+            native_teardown_boundary("primary-context-release", "end", dev_, status);
+        }
     }
     PrimaryContext(const PrimaryContext&) = delete;
     PrimaryContext& operator=(const PrimaryContext&) = delete;
@@ -1464,12 +1479,18 @@ bool VideoEncoderSession::Impl::teardown() noexcept {
             while (pending_count) collect_one(false);
         }
         // Also covers a conversion whose subsequent map/submit threw.
+        native_teardown_boundary("nvenc-stream-settle", "begin", device_index);
         stream.synchronize();
+        native_teardown_boundary("nvenc-stream-settle", "end", device_index);
+        native_teardown_boundary("nvenc-frame-release", "begin", device_index);
         for (auto& frame : owned->frames)
             if (frame) frame->close();
         owned->frames = {};
+        native_teardown_boundary("nvenc-frame-release", "end", device_index);
+        native_teardown_boundary("nvenc-encoder-release", "begin", device_index);
         if (owned->encoder) owned->encoder->close();
         owned->encoder.reset();
+        native_teardown_boundary("nvenc-encoder-release", "end", device_index);
         initialized = false;
     } catch (const std::exception& error) {
         quarantine();

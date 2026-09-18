@@ -2579,6 +2579,14 @@ int main(int argc, char** argv) {
     // does or static destruction runs over live threads.
     bool native_exit_safe = true;
     const auto teardown = [&]() {
+        const auto native_phase = [](const char* phase, const char* boundary, int device = -1) noexcept {
+            try {
+                const auto wall_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                spdlog::info("[native-teardown] phase={} boundary={} cuda={} wall_us={}",
+                             phase, boundary, device, wall_us);
+            } catch (...) {}
+        };
         foxburrow::register_reload_handler({});
         driver.stop();
         // Background fp8 weight-cache writes outlive the stage that started
@@ -2595,7 +2603,9 @@ int main(int argc, char** argv) {
         // — so without this the probes would keep publishing into a
         // destroyed bus for the whole of that. Joined here, with the other
         // bus detaches.
+        native_phase("probes", "begin");
         if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().stop_probes();
+        native_phase("probes", "end");
         // The event reaper dereferences Gpus / the arena / spdlog every
         // 250 ms; a detached copy kept doing so through static destruction.
         // Stop and join it HERE, before the objects it reads go away (the
@@ -2604,15 +2614,23 @@ int main(int argc, char** argv) {
         if (event_reaper_guard.t.joinable()) event_reaper_guard.t.join();
         external_cleanup_tasks.join();
         quiesce_tasks.join();
+        native_phase("graph-retirement", "begin");
         foxburrow::CudaGraphSession::settle_retirement();
+        native_phase("graph-retirement", "end");
         // A runner can defer its encoder return after the reaper's last poll.
         // All producers and capture owners have joined now; drain the final
         // healthy-device ownership queue before host sources are retired.
         for (int device = 0; device < fb::kMaxDevices; ++device) {
             auto* arena = fb::FbCudaAllocator::instance().arena(device);
-            if (arena && !arena->failed_completion()) arena->settle_deferred_releases();
+            if (arena && !arena->failed_completion()) {
+                native_phase("deferred-releases", "begin", device);
+                arena->settle_deferred_releases();
+                native_phase("deferred-releases", "end", device);
+            }
         }
+        native_phase("nvenc-pool", "begin");
         native_exit_safe = foxburrow::shutdown_video_encoder_pool();
+        native_phase("nvenc-pool", "end");
         foxburrow::finish_native_kernel_profile();
         foxburrow::CpuMeter::instance().stop();
         foxburrow::DemandTracker::instance().detach();

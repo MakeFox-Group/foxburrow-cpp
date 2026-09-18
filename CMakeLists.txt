@@ -465,6 +465,7 @@ add_library(foxburrow_core STATIC
     src/siglip2.cpp
     src/image_io.cpp
     src/image_preparation.cpp
+    src/anima_image.cpp
     src/host_tensor_allocation.cpp
     src/jtp3.cpp
     src/hydra35.cpp

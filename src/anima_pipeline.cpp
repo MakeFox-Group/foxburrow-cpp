@@ -42,7 +42,7 @@
 #include <c10/util/ScopeExit.h>
 #include "foxburrow/cost_model.hpp"             // vram_coeff::kAnimaDitGateBpp
 #include "foxburrow/cosmos_dit.hpp"
-#include "foxburrow/image_io.hpp"                // decode_image_bytes / lanczos_resize_u8 (img2img)
+#include "foxburrow/anima_image.hpp"
 #include "foxburrow/fp8_native.hpp"        // has_fp8_tensorcores (sm_89+ gate)
 #include <cstring>
 #include <limits>
@@ -241,64 +241,18 @@ std::vector<double> build_anima_hires_schedule(const GenerateParams& req) {
 // (anima_expand_region removed — logic-identical to the SDXL original, now shared as
 //  inpaint_common::expand_region.)
 
-// Deterministic "only masked" crop box, a PURE function of req (mask + dims + padding) so every
-// stage — init_latent, dit_sample, vae_decode paste-back — recomputes the SAME box independently
-// (no cross-stage threading needed, cross-GPU-safe). full_res=false ⇒ whole-frame inpaint.
-struct AnimaInpaintBox { bool full_res = false; int x1 = 0, y1 = 0, x2 = 0, y2 = 0; };
-static AnimaInpaintBox anima_inpaint_box(const GenerateParams& req, int procW, int procH) {
-    AnimaInpaintBox b;
-    // Full-res ("only masked") crop is incompatible with hires/Enhance, exactly as in
-    // the SDXL twin (pipeline.cpp:1042-1048): the whole frame gets ESRGAN+hires-refined,
-    // so cropping to the mask (and pasting back) would leave the rest un-enhanced and can
-    // duplicate the subject when the crop overlaps it. Without this term the hires pass
-    // re-derived the box at hires dims and blended a ZOOMED crop into the un-zoomed
-    // full-frame ESRGAN latent, then pasted that canvas back into a plain lanczos upscale
-    // — discarding the whole-frame ESRGAN work outside the box as well. Because this
-    // function is the single pure source consulted by stage_init_latent, run_dit_sampler
-    // and stage_vae_decode, the one term makes all three fall back to whole-frame
-    // consistently. Note the HTTP layer defaults inpaint_full_res to 1, so every Anima
-    // inpaint+hires request reaches here unless the caller explicitly passes 0.
-    if (req.init_image.empty() || req.init_mask.empty() || !req.inpaint_full_res
-        || req.hires_upscale > 1.001f) return b;
-    const int W = procW, H = procH;
-    auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
-    // Reduce ANY multi-channel mask to luminance (channel 0). decode_image_bytes with
-    // prefer_rgba=false keeps the source channel count, so an L/A grayscale+alpha PNG
-    // arrives as [H,W,2] — `>= 3` left that unreduced, and the expand({...,3}) below then
-    // threw on the size-2 dim (a size-2 dim cannot grow to 3). Channel 0 is luminance for
-    // L=1 / LA=2 / RGB=3 / RGBA=4 alike, so `> 1` is the correct test — and it matches the
-    // three sibling reductions (:274, :958, :1484).
-    if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
-    if (mh.size(0) != H || mh.size(1) != W)
-        mh = lanczos_resize_u8(mh.expand({mh.size(0), mh.size(1), 3}).contiguous(), H, W)
-                 .slice(2, 0, 1).contiguous();
-    auto m = mh.to(torch::kFloat32).div_(255.0f).permute({2, 0, 1}).contiguous()
-               .unsqueeze(0);   // [1,1,H,W] 1=repaint (CPU)
-    if (req.mask_invert) m = (1.0 - m);
-    if (req.mask_blur > 0) m = mask_feather(m, static_cast<double>(req.mask_blur));
-    int x1, y1, x2, y2;
-    if (!crop_region(m, req.inpaint_full_res_padding, W, H, x1, y1, x2, y2)) return b;
-    expand_region(x1, y1, x2, y2, /*proc*/ W, H, /*img*/ W, H);
-    if (x2 - x1 < 8 || y2 - y1 < 8) return b;   // degenerate box → fall back to whole-frame
-    b.full_res = true; b.x1 = x1; b.y1 = y1; b.x2 = x2; b.y2 = y2;
-    return b;
+// CPU preparation publishes one immutable crop box with its funded pixels.
+// GPU stages and their metadata replay consume the same coordinates.
+static const PreparedAnimaImage& anima_image_inputs(const GenerateParams& req, int width = 0, int height = 0) {
+    if (!req.prepared_anima_image) throw std::logic_error("Anima image GPU stage has no CPU-prepared inputs");
+    const auto& prepared = *req.prepared_anima_image;
+    if ((width && prepared.width != width) || (height && prepared.height != height))
+        throw std::logic_error("Anima prepared image geometry differs from its GPU stage");
+    return prepared;
 }
-
-// Decode the inpaint mask → repaint prob [1,1,procH,procW] on `dev` (1=repaint, UNblurred), with
-// mask_invert applied and cropped+upscaled to the same full_res box as the image. Shared by the
-// fill (stage_init_latent) path so its mask matches run_dit_sampler's keep mask exactly.
-static torch::Tensor anima_repaint_mask(const GenerateParams& req, const AnimaInpaintBox& box,
-                                        int Himg, int Wimg, torch::Device dev) {
-    auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
-    if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
-    if (mh.size(0) != Himg || mh.size(1) != Wimg) mh = lanczos_resize_u8(mh, Himg, Wimg);
-    if (box.full_res)
-        mh = lanczos_resize_u8(
-            mh.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
-    auto r = transfer_prepared_tensor(mh.to(torch::kFloat32).div_(255.0f)
-        .permute({2, 0, 1}).contiguous().unsqueeze(0), dev);
-    if (req.mask_invert) r = (1.0 - r);
-    return r;   // [1,1,Himg,Wimg] 1=repaint
+static AnimaImageBox anima_inpaint_box(const GenerateParams& req, int width, int height) {
+    if (req.init_image.empty() || req.init_mask.empty() || !req.inpaint_full_res || req.hires_upscale > 1.001f) return {};
+    return anima_image_inputs(req,width,height).box;
 }
 
 // inpaint_fill=0 ("fill"): bleed the surrounding (keep) colours inward across the masked region so
@@ -913,29 +867,10 @@ AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateP
         inpaint_conditioning = stage_inpaint_encode(req, Wlat * 8, Hlat * 8);
 
     torch::NoGradGuard ng;
-    // 1. Decode the input bytes → drop alpha / expand gray → resize to the (snapped) pixel dims so
-    //    the /8 VAE latent lands exactly on {Hlat, Wlat} → [-1,1] NCHW fp32.
-    auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-    // Handles 1/2/3/4 channels. The open-coded pair this replaces covered 4 and
-    // 1 but fell through on 2 (grey+alpha), leaving a 2-channel buffer for a
-    // consumer that reads H*W*3 — the same heap over-read round 3 fixed on the
-    // SDXL enhance path, at the sites that fix did not reach. LA PNGs reach this
-    // daemon in production; this file documents the incident.
-    img_hwc = foxburrow::to_rgb_hwc(img_hwc);
     const int Himg = Hlat * 8, Wimg = Wlat * 8;
-    if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
-        img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
-    // Inpaint "only masked" (inpaint_full_res): crop to the mask box and upscale the crop to fill the
-    // canvas, so the masked region is denoised at FULL resolution. The paste-back (vae_decode)
-    // recomputes the same box and composites the result into the original. No-op for whole-frame.
+    const auto& pixels = anima_image_inputs(req,Wimg,Himg);
     const bool inpaint = !req.init_mask.empty();
-    const auto box = anima_inpaint_box(req, Wimg, Himg);
-    if (box.full_res)
-        img_hwc = lanczos_resize_u8(
-            img_hwc.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
-    auto img_pm1 = transfer_prepared_tensor(
-        img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
-            .permute({2, 0, 1}).contiguous().unsqueeze(0), impl_->device);
+    auto img_pm1 = transfer_prepared_tensor(pixels.cropped,impl_->device);
 
     // inpaint_fill: how the MASKED region seeds regeneration. 0="fill" (bleed surrounding colours —
     // Forge default), 1="original" (keep the original content — no-op), 2/3 = latent noise / nothing.
@@ -943,7 +878,7 @@ AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateP
     // run_dit_sampler's per-step blend regardless of this.
     torch::Tensor fill_repaint;   // [1,1,Himg,Wimg] 1=repaint (feathered)
     if (inpaint && req.inpaint_fill != 1) {
-        fill_repaint = anima_repaint_mask(req, box, Himg, Wimg, impl_->device);
+        fill_repaint = transfer_prepared_tensor(pixels.mask_cropped,impl_->device);
         if (req.mask_blur > 0)
             fill_repaint = mask_feather(fill_repaint, static_cast<double>(req.mask_blur));
         if (req.inpaint_fill == 0)   // bleed surrounding colours into the masked region before encode
@@ -985,33 +920,10 @@ AnimaPipeline::InpaintConditioning AnimaPipeline::stage_inpaint_encode(
     const int Hlat = height / 8, Wlat = width / 8;
     const int Himg = Hlat * 8, Wimg = Wlat * 8;
     InpaintConditioning result;
-    // Encode the original image once for the denoiser's preserved region.
-    auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-    img_hwc = foxburrow::to_rgb_hwc(img_hwc);   // also covers C==2 (grey+alpha)
-    if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
-        img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
-    // Inpaint "only masked" (inpaint_full_res): crop the image AND mask to the SAME box, upscaled
-    // to the canvas, so z0 + the keep mask match the cropped latent the sampler denoises. The
-    // paste-back (stage_vae_decode) recomputes the same box and composites back. No-op whole-frame.
-    const auto box = anima_inpaint_box(req, Wimg, Himg);
-    if (box.full_res)
-        img_hwc = lanczos_resize_u8(
-            img_hwc.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
-    auto img_pm1 = transfer_prepared_tensor(
-        img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
-            .permute({2, 0, 1}).contiguous().unsqueeze(0), impl_->device);
-    result.clean = encode_image_to_latent(img_pm1, "inpaint_vae_encode");   // [1,16,Hlat,Wlat]
-    // Mask → repaint prob (white=1=repaint) → feather-blur → bicubic to latent → keep = 1 - repaint.
-    auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
-    if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
-    if (mh.size(0) != Himg || mh.size(1) != Wimg)
-        mh = lanczos_resize_u8(mh, Himg, Wimg);
-    if (box.full_res)
-        mh = lanczos_resize_u8(
-            mh.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
-    auto repaint = transfer_prepared_tensor(mh.to(torch::kFloat32).div_(255.0f)
-        .permute({2, 0, 1}).contiguous().unsqueeze(0), impl_->device);  // [1,1,Himg,Wimg]
-    if (req.mask_invert) repaint = (1.0 - repaint);   // consistent with box + paste-back overlay
+    const auto& pixels = anima_image_inputs(req,Wimg,Himg);
+    auto img_pm1 = transfer_prepared_tensor(pixels.cropped,impl_->device);
+    result.clean = encode_image_to_latent(img_pm1, "inpaint_vae_encode");
+    auto repaint = transfer_prepared_tensor(pixels.mask_cropped,impl_->device);
     if (req.mask_blur > 0)
         repaint = mask_feather(repaint, static_cast<double>(req.mask_blur));
     auto latmask = torch::nn::functional::interpolate(repaint,
@@ -1433,16 +1345,7 @@ torch::Tensor AnimaPipeline::stage_decode_init_pixels(const GenerateParams& req)
     torch::NoGradGuard ng;
     if (req.init_image.empty())
         throw std::runtime_error("anima enhance: no init_image");
-    auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-    // Handles 1/2/3/4 channels. The open-coded pair this replaces covered 4 and
-    // 1 but fell through on 2 (grey+alpha), leaving a 2-channel buffer for a
-    // consumer that reads H*W*3 — the same heap over-read round 3 fixed on the
-    // SDXL enhance path, at the sites that fix did not reach. LA PNGs reach this
-    // daemon in production; this file documents the incident.
-    img_hwc = foxburrow::to_rgb_hwc(img_hwc);
-    return transfer_prepared_tensor(
-        img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
-            .permute({2, 0, 1}).contiguous().unsqueeze(0), impl_->device);
+    return transfer_prepared_tensor(anima_image_inputs(req).original,impl_->device);
 }
 
 // ─────────────────────── hires (LATENT-upscale) pass ────────────────────────
@@ -1489,19 +1392,8 @@ torch::Tensor AnimaPipeline::stage_encode_init_only(const GenerateParams& req) {
     int Hlat = req.height / 8, Wlat = req.width / 8;
     if (Hlat & 1) ++Hlat;
     if (Wlat & 1) ++Wlat;
-    auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-    // Handles 1/2/3/4 channels. The open-coded pair this replaces covered 4 and
-    // 1 but fell through on 2 (grey+alpha), leaving a 2-channel buffer for a
-    // consumer that reads H*W*3 — the same heap over-read round 3 fixed on the
-    // SDXL enhance path, at the sites that fix did not reach. LA PNGs reach this
-    // daemon in production; this file documents the incident.
-    img_hwc = foxburrow::to_rgb_hwc(img_hwc);
-    const int Himg = Hlat * 8, Wimg = Wlat * 8;
-    if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
-        img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
-    auto img_pm1 = transfer_prepared_tensor(
-        img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
-            .permute({2, 0, 1}).contiguous().unsqueeze(0), impl_->device);
+    const auto& pixels = anima_image_inputs(req,Wlat * 8,Hlat * 8);
+    auto img_pm1 = transfer_prepared_tensor(pixels.original,impl_->device);
     return encode_image_to_latent(img_pm1, "vae_encode");   // tiled encode + normalize [1,16,Hlat,Wlat]
 }
 
@@ -1578,24 +1470,15 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
 
     // Inpaint "only masked" paste-back (SDXL apply_overlay parity): whole-frame inpaint already
     // composites in the latent, but full_res processed just the mask box upscaled to the canvas —
-    // uncrop the result back into the original at the box and feather-composite so the unmasked
+    // use the prepared crop coordinates to feather-composite into the original so the unmasked
     // region stays byte-exact original. No-op for whole-frame / non-inpaint (box.full_res == false).
     const int Himg = Hlat * 8, Wimg = Wlat * 8;
     if (auto box = anima_inpaint_box(req, Wimg, Himg); box.full_res) {
         namespace F = torch::nn::functional;
         auto dev = impl_->device;
-        auto oh = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-        oh = foxburrow::to_rgb_hwc(oh);   // also covers C==2 (grey+alpha)
-        if (oh.size(0) != Himg || oh.size(1) != Wimg) oh = lanczos_resize_u8(oh, Himg, Wimg);
-        auto orig = transfer_prepared_tensor(
-            oh.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
-                .permute({2, 0, 1}).contiguous().unsqueeze(0), dev);   // [1,3,Himg,Wimg] [-1,1]
-        auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
-        if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
-        if (mh.size(0) != Himg || mh.size(1) != Wimg) mh = lanczos_resize_u8(mh, Himg, Wimg);
-        auto overlay = transfer_prepared_tensor(mh.to(torch::kFloat32).div_(255.0f)
-            .permute({2, 0, 1}).contiguous().unsqueeze(0), dev);   // [1,1,Himg,Wimg] 1=repaint
-        if (req.mask_invert) overlay = (1.0 - overlay);
+        const auto& pixels = anima_image_inputs(req,Wimg,Himg);
+        auto orig = transfer_prepared_tensor(pixels.original,dev);
+        auto overlay = transfer_prepared_tensor(pixels.mask_original,dev);
         if (req.mask_blur > 0) overlay = mask_feather(overlay, static_cast<double>(req.mask_blur));
         overlay = overlay.clamp(0.0f, 1.0f);
         const int64_t bw = box.x2 - box.x1, bh = box.y2 - box.y1;

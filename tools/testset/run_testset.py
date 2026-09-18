@@ -104,6 +104,12 @@ def validate_video_result(path, job, timeout):
         raise ValueError("decoded video frame count differs from the request")
     if Fraction(stream["r_frame_rate"]) != Fraction(str(job.get("fps", 24))):
         raise ValueError("video frame rate differs from the request")
+    if job.get("_audio_sample_rate"):
+        audio = [entry for entry in streams if entry.get("codec_type") == "audio"]
+        if len(audio) != 1 or int(audio[0].get("sample_rate", 0)) != job["_audio_sample_rate"]:
+            raise ValueError("video audio stream or sample rate differs from the request")
+        if audio[0].get("channels") != job.get("_audio_channels", 2):
+            raise ValueError("video audio channel count differs from the request")
     return {"decoded_streams": streams}
 
 

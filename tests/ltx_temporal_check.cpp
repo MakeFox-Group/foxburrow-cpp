@@ -33,6 +33,22 @@ int main(int argc, char** argv) {
         request.lane_band = request.job_band = request.workspace = request.pool_reserve = std::size_t(16) << 20;
         for (const auto& result : fb::FbCudaAllocator::carve_all(request, {device}))
             TORCH_CHECK(result.ok, "cannot carve decoder validation arena");
+        for (const auto type : {torch::kFloat32, torch::kFloat16, torch::kBFloat16}) {
+            for (const int temporal : {1, 5}) {
+                const auto pixels = torch::randn({2, 8, temporal, 3, 4},
+                    torch::TensorOptions().device(torch::Device(torch::kCUDA, device)).dtype(type));
+                const auto normalized = foxburrow::ltx_pixel_norm_silu(pixels);
+                for (const bool causal : {false, true}) {
+                    const auto first = normalized.narrow(2, 0, 1);
+                    const auto expected = causal
+                        ? torch::cat({first, first, normalized}, 2)
+                        : torch::cat({first, normalized, normalized.narrow(2, temporal - 1, 1)}, 2);
+                    const auto actual = foxburrow::ltx_pixel_norm_silu(pixels, causal ? 2 : 1, causal ? 0 : 1);
+                    TORCH_CHECK(torch::equal(actual, expected), "fused temporal padding changed normalized values");
+                }
+            }
+        }
+        std::cout << "LTX fused normalization/padding parity: PASS\n";
         const auto dtype = torch::kBFloat16;
         auto weights = foxburrow::ltx_vae_host_weights(source, dtype);
         foxburrow::LtxVideoVAE model{nullptr};

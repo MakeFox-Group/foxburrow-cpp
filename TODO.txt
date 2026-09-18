@@ -2,9 +2,14 @@ CURRENT FOLLOW-UP — 2026-09-18
 
 [x] Owner accepts approximately 42s for five-second H3; durable requirement updated.
 [x] Separate streamed H3 forward workspace tracing from resident load scratch.
+    Forced streaming replay a8dd197cd1bf4716b12cf85e09282019 completed H3
+    241-frame original-image case in 88.928s, with 2854.6 MiB workspace
+    (was 2849.5 MiB), no ring/budget error. Remaining mixed run in progress.
 [x] Reduce LTX padding/residual/output copies and duplicate boundary windows.
 [x] Real-checkpoint temporal parity after allocation changes: cores 38/25,
     76 latent frames, both max/mean pixel difference zero.
+[x] Fuse LTX PixelNorm/SiLU with temporal replication padding, removing a
+    full activation copy per residual convolution; validation pending.
 [ ] Build and validate forced H3 streaming, 601-frame LTX, ordinary LTX and
     numerical temporal parity; preserve actual results, including failures.
 [ ] Restore original production service only after allocation failures are fixed.

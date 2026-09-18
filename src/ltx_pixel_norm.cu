@@ -10,7 +10,8 @@ namespace foxburrow {
 namespace {
 template<class T>
 __global__ void pixel_norm_silu_kernel(const T* input, T* output,
-    std::int64_t channels, std::int64_t pixels, std::int64_t batches) {
+    std::int64_t channels, std::int64_t pixels, std::int64_t batches,
+    std::int64_t frame_pixels, int front, int back) {
     for (std::int64_t position = blockIdx.x * blockDim.x + threadIdx.x;
          position < batches * pixels; position += static_cast<std::int64_t>(blockDim.x) * gridDim.x) {
         const auto batch = position / pixels, pixel = position % pixels;
@@ -27,13 +28,26 @@ __global__ void pixel_norm_silu_kernel(const T* input, T* output,
             // matching the two public operators' intermediate representation.
             const T normalized = static_cast<T>(__fdiv_rn(static_cast<float>(input[index]), denominator));
             const float value = static_cast<float>(normalized);
-            output[index] = static_cast<T>(value / (1.0f + expf(-value)));
+            const T activated = static_cast<T>(value / (1.0f + expf(-value)));
+            const auto output_pixels = pixels + (front + back) * frame_pixels;
+            const auto output_base = (batch * channels + channel) * output_pixels;
+            output[output_base + front * frame_pixels + pixel] = activated;
+            // Each edge pixel owns its replicas; no cross-thread dependency.
+            if (pixel < frame_pixels)
+                for (int edge = 0; edge < front; ++edge)
+                    output[output_base + edge * frame_pixels + pixel] = activated;
+            if (pixel >= pixels - frame_pixels)
+                for (int edge = 0; edge < back; ++edge)
+                    output[output_base + (front + edge) * frame_pixels + pixel + frame_pixels] = activated;
         }
     }
 }
 }
 
-at::Tensor ltx_pixel_norm_silu(const at::Tensor& input) {
+at::Tensor ltx_pixel_norm_silu(const at::Tensor& input, int front, int back) {
+    TORCH_CHECK(input.dim() == 5 && front >= 0 && back >= 0, "invalid LTX normalization padding");
+    auto output_shape = input.sizes().vec();
+    output_shape[2] += front + back;
     if (input.is_meta()) {
         TORCH_CHECK(input.dim() == 5 && input.is_contiguous() && input.size(1) > 0,
                     "LTX PixelNorm metadata requires contiguous NCDHW input");
@@ -41,7 +55,7 @@ at::Tensor ltx_pixel_norm_silu(const at::Tensor& input) {
             ++scope->plan().operator_invocations;
             scope->plan().compute_operations += 8.0 * input.numel();
         }
-        return at::empty_like(input);
+        return at::empty(output_shape, input.options());
     }
     TORCH_CHECK(input.is_cuda() && input.dim() == 5 && input.is_contiguous() && input.size(1) > 0,
                 "LTX PixelNorm requires contiguous CUDA NCDHW input");
@@ -50,17 +64,17 @@ at::Tensor ltx_pixel_norm_silu(const at::Tensor& input) {
     TORCH_CHECK(arena, "LTX PixelNorm has no physical device arena");
     auto claim = arena->device_claim();
     TORCH_CHECK(claim, "LTX PixelNorm device is unavailable");
-    auto output = at::empty_like(input);
+    auto output = at::empty(output_shape, input.options());
     const auto pixels = input.size(2) * input.size(3) * input.size(4);
     if (pixels == 0 || input.size(0) == 0) return output;
     const auto blocks = static_cast<unsigned>(std::min<std::int64_t>(65535, (pixels * input.size(0) + 255) / 256));
     const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
     if (input.scalar_type() == at::kHalf) {
-        pixel_norm_silu_kernel<<<blocks, 256, 0, stream.stream()>>>(input.data_ptr<at::Half>(), output.data_ptr<at::Half>(), input.size(1), pixels, input.size(0));
+        pixel_norm_silu_kernel<<<blocks, 256, 0, stream.stream()>>>(input.data_ptr<at::Half>(), output.data_ptr<at::Half>(), input.size(1), pixels, input.size(0), input.size(3) * input.size(4), front, back);
     } else if (input.scalar_type() == at::kBFloat16) {
-        pixel_norm_silu_kernel<<<blocks, 256, 0, stream.stream()>>>(input.data_ptr<at::BFloat16>(), output.data_ptr<at::BFloat16>(), input.size(1), pixels, input.size(0));
+        pixel_norm_silu_kernel<<<blocks, 256, 0, stream.stream()>>>(input.data_ptr<at::BFloat16>(), output.data_ptr<at::BFloat16>(), input.size(1), pixels, input.size(0), input.size(3) * input.size(4), front, back);
     } else if (input.scalar_type() == at::kFloat) {
-        pixel_norm_silu_kernel<<<blocks, 256, 0, stream.stream()>>>(input.data_ptr<float>(), output.data_ptr<float>(), input.size(1), pixels, input.size(0));
+        pixel_norm_silu_kernel<<<blocks, 256, 0, stream.stream()>>>(input.data_ptr<float>(), output.data_ptr<float>(), input.size(1), pixels, input.size(0), input.size(3) * input.size(4), front, back);
     } else TORCH_CHECK(false, "unsupported LTX PixelNorm dtype");
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return output;

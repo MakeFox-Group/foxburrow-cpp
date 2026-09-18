@@ -59,7 +59,7 @@ const std::vector<LtxVaeBlockSpec>& ltx_vae_decoder_spec();
 const std::vector<LtxVaeBlockSpec>& ltx_vae_encoder_spec();
 std::int64_t ltx_vae_spatial_halo();
 std::int64_t ltx_vae_temporal_halo();
-at::Tensor ltx_pixel_norm_silu(const at::Tensor& input);
+at::Tensor ltx_pixel_norm_silu(const at::Tensor& input, int front = 0, int back = 0);
 std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
     const Gpu& card, const std::vector<ContentKey>& components,
     const torch::Tensor& input, c10::ScalarType dtype, bool encode);

@@ -75,8 +75,8 @@ LtxVaeResBlockImpl::LtxVaeResBlockImpl(int64_t ch, bool causal) : causal_(causal
 }
 
 torch::Tensor LtxVaeResBlockImpl::forward(const torch::Tensor& x) {
-    auto h = causal_conv(conv1, ltx_pixel_norm_silu(x), causal_);
-    h = causal_conv(conv2, ltx_pixel_norm_silu(h), causal_);
+    auto h = conv1->forward(ltx_pixel_norm_silu(x, causal_ ? 2 : 1, causal_ ? 0 : 1));
+    h = conv2->forward(ltx_pixel_norm_silu(h, causal_ ? 2 : 1, causal_ ? 0 : 1));
     // norm3 is Identity and there is no conv_shortcut (in == out), so the
     // residual is the raw input.
     return h.add_(x);
@@ -198,7 +198,7 @@ torch::Tensor LtxVideoVAEImpl::encode(const torch::Tensor& px) {
 
     x = causal_conv(enc_conv_in, x, /*causal=*/true);
     for (auto& [idx, m] : enc_blocks_) { (void)idx; x = m.forward<torch::Tensor>(x); }
-    x = causal_conv(enc_conv_out, ltx_pixel_norm_silu(x), /*causal=*/true);   // [B,129,T,h,w]
+    x = enc_conv_out->forward(ltx_pixel_norm_silu(x, 2, 0));   // [B,129,T,h,w]
 
     // latent_log_var "uniform": 128 means + 1 shared logvar. Only means are used.
     auto means = x.narrow(1, 0, kLatentChannels);
@@ -391,7 +391,7 @@ torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z) {
         (void)idx;
         x = m.forward<torch::Tensor>(x);
     }
-    x = causal_conv(conv_out, ltx_pixel_norm_silu(x), kDecoderCausal);   // [B,48,T,H,W]
+    x = conv_out->forward(ltx_pixel_norm_silu(x, 1, 1));   // [B,48,T,H,W]
 
     // 48 -> 3 by pixel-unshuffle of 4. The channel axis decomposes as
     // (c p r q) with p the temporal patch (1 here), and the output pairs

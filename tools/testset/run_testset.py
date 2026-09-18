@@ -636,16 +636,35 @@ def main():
             count = group.get("count", 0)
             if caps and isinstance(count, int) and count >= 0:
                 advertised[caps] += count
-        ready = collections.Counter()
+        # Readiness describes each card's capability UNION. Family limits
+        # split its seats into narrower groups; no individual seat must carry
+        # that entire union. Match advertised seats to capable physical lanes.
+        lanes = []
         for card in status.get("readiness", []) or []:
-            caps = tuple(sorted(str(cap) for cap in card.get("caps", [])))
-            lanes_free = card.get("lanes_free", 0)
-            if caps and isinstance(lanes_free, int) and lanes_free >= 0:
-                ready[caps] += lanes_free
-        if advertised != ready:
+            caps = frozenset(str(cap) for cap in card.get("caps", []))
+            count = card.get("lanes_free", 0)
+            if caps and isinstance(count, int) and count >= 0:
+                lanes.extend([caps] * count)
+        seats = [frozenset(caps) for caps, count in advertised.items() for _ in range(count)]
+        assigned = {}
+        def match(seat, visited):
+            for lane, caps in enumerate(lanes):
+                if lane in visited or not seats[seat].issubset(caps):
+                    continue
+                visited.add(lane)
+                if lane not in assigned or match(assigned[lane], visited):
+                    assigned[lane] = seat
+                    return True
+            return False
+        if len(seats) != len(lanes) or any(not match(seat, set()) for seat in range(len(seats))):
             assertion_failures.append(
-                f"status_update {position}: slots_v2 {dict(advertised)} differs from "
-                f"readiness free lanes {dict(ready)}")
+                f"status_update {position}: advertised slot groups cannot map to readiness lanes")
+        for cap in {cap for seat in seats for cap in seat}:
+            scalar = status.get("slots", {}).get("tag" if cap == "tags" else cap, {})
+            limit = scalar.get("free")
+            if isinstance(limit, int) and sum(cap in seat for seat in seats) > limit:
+                assertion_failures.append(
+                    f"status_update {position}: grouped {cap} seats exceed scalar free capacity")
     successful_ids = {result["job_id"] for result in results
                       if result.get("status") == "ok"}
     # A non-empty window can still belong to an unrelated process. Each

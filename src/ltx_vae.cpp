@@ -316,21 +316,27 @@ torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z,
     const auto halo = ltx_vae_spatial_halo();
     const auto temporal_halo = ltx_vae_temporal_halo();
     const auto output_frames = (frames - 1) * 8 + 1;
+    // Keep every window's shape identical, including the edges. The stage's
+    // asynchronous reuse pool then reuses the same buffers and library plans
+    // instead of retaining several incompatible edge/interior working sets.
+    const auto temporal_window = std::min(frames, temporal_step + 2 * temporal_halo);
+    const auto height_window = std::min(height, spatial_step + 2 * halo);
+    const auto width_window = std::min(width, spatial_step + 2 * halo);
     torch::Tensor result;
     for (int64_t t = 0; t < frames; t += temporal_step) {
-        const auto t0 = std::max<int64_t>(0, t - temporal_halo);
-        const auto t1 = std::min(frames, t + temporal_step + temporal_halo);
+        const auto t0 = std::min(std::max<int64_t>(0, t - temporal_halo), frames - temporal_window);
+        const auto t1 = t0 + temporal_window;
         // Each temporal shuffle drops one leading frame: three shuffles give
         // 8*T-7 frames. A window beginning at latent t0 has global offset 8*t0.
         const auto frame_begin = t * 8;
         const auto frame_end = std::min(output_frames, (t + temporal_step) * 8);
         for (int64_t y = 0; y < height; y += spatial_step) {
-            const auto y0 = std::max<int64_t>(0, y - halo);
-            const auto y1 = std::min(height, y + spatial_step + halo);
+            const auto y0 = std::min(std::max<int64_t>(0, y - halo), height - height_window);
+            const auto y1 = y0 + height_window;
             const auto core_h = std::min(spatial_step, height - y);
             for (int64_t x = 0; x < width; x += spatial_step) {
-                const auto x0 = std::max<int64_t>(0, x - halo);
-                const auto x1 = std::min(width, x + spatial_step + halo);
+                const auto x0 = std::min(std::max<int64_t>(0, x - halo), width - width_window);
+                const auto x1 = x0 + width_window;
                 const auto core_w = std::min(spatial_step, width - x);
                 const auto tile = z.narrow(1, t0, t1 - t0)
                     .narrow(3, y0, y1 - y0).narrow(4, x0, x1 - x0).contiguous();

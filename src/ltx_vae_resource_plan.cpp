@@ -10,6 +10,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <spdlog/spdlog.h>
 
 namespace foxburrow {
 std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
@@ -89,6 +90,11 @@ std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
         const auto named = checked_resource_add(plan.output_bytes, plan.library_workspace_bytes);
         plan.activation_bytes = trace.peak_bytes() > named ? trace.peak_bytes() - named : 0;
         plan.complete = true;
+        spdlog::info("[ltx-vae-plan] cuda={} encode={} frames={} height={} width={} tile={}x{} weights_mib={:.1f} workspace_mib={:.1f} peak_mib={:.1f} output_mib={:.1f} library_mib={:.1f}",
+            card.cuda_index(), encode, shape[1], shape[3], shape[4], tile, temporal_tile,
+            resident / 1048576.0, plan.workspace_bytes() / 1048576.0,
+            trace.peak_bytes() / 1048576.0, plan.output_bytes / 1048576.0,
+            plan.library_workspace_bytes / 1048576.0);
         plans.push_back(std::move(plan));
     }
     Cached stored{key.str(), plans}, retired;

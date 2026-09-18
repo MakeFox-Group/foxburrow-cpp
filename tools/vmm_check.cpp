@@ -1419,7 +1419,15 @@ bool case21(int dev) {
     sp.release_span(*donor.span);
     const auto request = 64 * mib + 512;
     check(sp.stats().va_largest_workspace >= request, "admission sees donor VA");
+    const auto owner = std::make_shared<const std::string>("workspace-borrow-check");
+    fb::VmmSpace::ExecutionBudget budget;
+    budget.bytes[1] = request + 512;
+    check(sp.claim_execution(owner, budget, {}), "exact workspace budget admitted");
+    fb::ExecutionScope execution(owner);
     const auto borrowed = sp.alloc(request, fb::VmmSpace::Band::workspace);
+    const auto tail = sp.alloc(512, fb::VmmSpace::Band::workspace);
+    check(tail.span.has_value(), "VA granule padding does not consume tensor budget");
+    if (tail.span) sp.release_span(*tail.span);
     check(borrowed.span.has_value(), "workspace allocation crosses pinned address partition");
     if (borrowed.span) {
         check(borrowed.span->base >= donor.span->base && borrowed.span->end() <= donor.span->end(),
@@ -1430,6 +1438,7 @@ bool case21(int dev) {
     }
     sp.release_span(*workspace.span);
     sp.release_span(*pin.span);
+    sp.release_execution(*owner);
     check(sp.stats().va_live == 0, "borrowed VA returns completely after release");
     sp.empty_cache();
     check(sp.stats().physical == 0, "borrowed backing fully released");

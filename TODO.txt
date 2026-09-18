@@ -19,6 +19,15 @@ PRODUCTION FAILURE CAUSES — 2026-09-18 EVENING
     Follow-up build fixes obsolete speed helper and streamed host ownership.
 [ ] Build coherent fixes, replay affected real production shapes locally,
     confirm no streaming spills/OOMs/stage starvation, deploy and reconnect.
+    First mixed replay f87685f4e8a544b58178916511d68cab: four SDXL/hires passed,
+    zero execution tripwires, but both LTX requests stalled before decode.
+    Cancelled the replay; this is NOT a successful video validation.
+    Normalize decoder window shapes so edge/interior buffers reuse one pool;
+    emit candidate memory sizes to diagnose remaining admission rejection.
+    Exact-budget VA borrowing now passes independently on BOTH physical GPUs.
+    Fix harness slot checks to match shared-family groups to readiness lanes,
+    rather than requiring every lane to expose its card's full capability union.
+    Production and isolated services currently stopped for this follow-up build.
 
 AUTOMATIC GPU RECOVERY — 2026-09-18
 

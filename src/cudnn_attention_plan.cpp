@@ -192,7 +192,6 @@ std::shared_ptr<const CudnnAttentionPlan> prepare_cudnn_attention(
     if (cudnnBackendFinalize(operation.get()) != CUDNN_STATUS_SUCCESS) return {};
     auto properties = device_properties(device);
     Descriptor graph(CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR);
-    graph.descriptor(CUDNN_ATTR_OPERATIONGRAPH_DEVICEPROP, properties);
     const auto raw = operation.get();
     graph.set(CUDNN_ATTR_OPERATIONGRAPH_OPS, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &raw);
     if (cudnnBackendFinalize(graph.get()) != CUDNN_STATUS_SUCCESS) return {};
@@ -235,7 +234,7 @@ std::shared_ptr<const CudnnAttentionPlan> prepare_cudnn_attention(
             spdlog::info("[attention-plan] cuda={} backend=cudnn batch={} heads={} q={} k={} d={} workspace_bytes={}",
                 device, g.batch, g.heads, g.query_tokens, g.key_tokens, g.query_width, workspace_size(selected));
             return std::shared_ptr<const CudnnAttentionPlan>(new CudnnAttentionPlan(
-                std::make_unique<Impl>(*arena, device, g, selected)));
+                std::make_unique<CudnnAttentionPlan::Impl>(*arena, device, g, selected)));
         }
     }
     return {};

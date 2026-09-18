@@ -2179,9 +2179,9 @@ SDXLPipeline::generate_hires_batch_no_decode(
     auto pos_pool_batch = transfer_prepared_tensor(torch::cat(pos_pooled, 0), device);
     auto context = torch::cat({neg_seq_batch, pos_seq_batch}, 0);
     auto added = torch::cat({
-        make_added_cond(neg_pool_batch, first.height, first.width, 0, 0,
+        make_added_cond(neg_pool_batch, first_request->height, first_request->width, 0, 0,
                         hr_height, hr_width).to(device, dtype),
-        make_added_cond(pos_pool_batch, first.height, first.width, 0, 0,
+        make_added_cond(pos_pool_batch, first_request->height, first_request->width, 0, 0,
                         hr_height, hr_width).to(device, dtype)}, 0);
     auto cfg = torch::tensor(cfg_values,
         torch::TensorOptions().dtype(dtype).device(device)).view({batch, 1, 1, 1});

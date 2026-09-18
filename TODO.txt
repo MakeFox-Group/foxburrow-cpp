@@ -22,7 +22,10 @@ CURRENT FOLLOW-UP — 2026-09-18
     Evidence: docs/performance/VIDEO_FAILURE_FIXES_20260918.json.
 [x] Restore original production service after allocation validation: PID 2585288,
     original INI SHA256 unchanged, listening on 0.0.0.0:15888.
-[ ] Verify production bot reconnect and successful real work.
+[x] Production bot Worker 43 reconnected at 18:55:23. All five lanes healthy,
+    four real production tag jobs completed by 18:56:00, zero restarts.
+    Both requested fixes are deployed. No further implementation pending for
+    this incident; retain normal 30-minute production log checks.
 
 PRODUCTION FAILURE CAUSES — 2026-09-18 EVENING
 
@@ -44,8 +47,9 @@ PRODUCTION FAILURE CAUSES — 2026-09-18 EVENING
     Added real-checkpoint temporal/full decoder comparison and pinned-frontier
     VA regression; replay client can now attach original production images.
     Follow-up build fixes obsolete speed helper and streamed host ownership.
-[ ] Build coherent fixes, replay affected real production shapes locally,
+[x] Build coherent fixes, replay affected real production shapes locally,
     confirm no streaming spills/OOMs/stage starvation, deploy and reconnect.
+    Completed by the final follow-up recorded above. Earlier checkpoints:
     First mixed replay f87685f4e8a544b58178916511d68cab: four SDXL/hires passed,
     zero execution tripwires, but both LTX requests stalled before decode.
     Cancelled the replay; this is NOT a successful video validation.
@@ -64,7 +68,7 @@ PRODUCTION FAILURE CAUSES — 2026-09-18 EVENING
     replace them with exact typed admission refusal and explicit owner-release
     progress checks. Full two-card suite PASS; 76-frame decoder parity PASS
     with zero difference for temporal cores of 38 and 25 latent frames.
-    Original production service remains stopped pending final validation.
+    Production was stopped at that intermediate checkpoint; restored above.
 
 AUTOMATIC GPU RECOVERY — 2026-09-18
 

@@ -75,7 +75,10 @@ FP16 and BF16, including single-frame and batched causal/noncausal boundaries.
 The real checkpoint's temporal/full-context comparison still has zero observed
 pixel difference. Final four-job LTX replay passed 4/4, zero tripwires/assertion failures.
 The three 241-frame cases completed in 22.882, 16.017 and 24.719 seconds.
-Original production service restored; live verification is recorded in TODO.txt.
+Original production service restored as PID 2585288 on 0.0.0.0:15888,
+zero restarts. Production bot Worker 43 reconnected at 18:55:23; four real
+production tag jobs completed by 18:56:00. All five lanes report healthy.
+The original INI hash above is unchanged.
 
 NVIDIA documents the separation between virtual-address reservations and
 physical backing in its [VMM guide](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/virtual-memory-management.html).

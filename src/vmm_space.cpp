@@ -757,7 +757,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band, const std::s
             return res;
         }
         span = *taken;
-        if (!fund_span_locked_(span, resource,
+        // VA borrowing reserves whole granules, but the execution plan funds
+        // requested tensor bytes; physical edge granules are charged separately.
+        if (!fund_span_locked_(Span{span.base, bytes}, resource,
                 band == Band::durable ? ExecutionKind::durable : ExecutionKind::workspace)) {
             live_spans_.erase(span.base);
             va_live_bytes_ -= span.bytes;

@@ -21,7 +21,9 @@ consumes its jobs in fixture order after one representative of each model in
 the INI's `first_models` list. This exposes the restored families early while
 preserving every fixture and its original result index. The manifest records
 this ordering setting. This is not a globally sequential run.
-Input-image operations use reproducible synthetic fixtures.
+Input-image operations use reproducible synthetic fixtures by default. A private
+replay fixture can specify `_input_file` to attach an original input image,
+including image-conditioned video requests; the path is never sent as a job parameter.
 
 Start with the unchanged canonical set. Longer confirmation runs use repeat
 in the INI; report the actual sample size. A single canonical run is not proof

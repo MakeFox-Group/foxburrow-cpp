@@ -1,0 +1,52 @@
+#include "foxburrow/config.hpp"
+#include "foxburrow/ltx_vae.hpp"
+#include "foxburrow/model_cache.hpp"
+#include "foxburrow/model_source.hpp"
+#include "foxburrow/weights.hpp"
+#include <boost/property_tree/ini_parser.hpp>
+#include <c10/cuda/CUDAGuard.h>
+#include <iostream>
+
+int main(int argc, char** argv) {
+    if (argc != 3 || std::string(argv[1]) != "--config") return 2;
+    try {
+        torch::NoGradGuard no_grad;
+        boost::property_tree::ptree settings;
+        boost::property_tree::read_ini(argv[2], settings);
+        torch::set_num_threads(settings.get<int>("check.cpu_threads"));
+        const auto config = foxburrow::load_config_from_ini(settings.get<std::string>("check.daemon_config"));
+        foxburrow::ModelCache::init(config.caches);
+        foxburrow::ModelSource source(settings.get<std::string>("check.model"));
+        const auto owner = source.prepare({foxburrow::ModelFamily::LTX,
+            foxburrow::ModelSubkind::LtxTae, "temporal-decode-check"});
+        const int device = settings.get<int>("check.device");
+        const c10::cuda::CUDAGuard guard(device);
+        const auto dtype = torch::kBFloat16;
+        auto weights = foxburrow::ltx_vae_host_weights(source, dtype);
+        foxburrow::LtxVideoVAE model{nullptr};
+        { foxburrow::ShapeModuleConstructionScope shapes; model = foxburrow::LtxVideoVAE(); }
+        const auto loaded = foxburrow::restore_module_from_host(*model, weights,
+            torch::Device(torch::kCUDA, device), dtype);
+        TORCH_CHECK(loaded.missing.empty() && loaded.shape_mismatches.empty(), "incomplete VAE weights");
+        const auto frames = settings.get<int>("check.latent_frames");
+        const auto spatial = settings.get<int>("check.latent_spatial");
+        torch::manual_seed(1826);
+        const auto input = torch::randn({1, frames, 128, spatial, spatial},
+            torch::TensorOptions().dtype(torch::kFloat32)).to(torch::Device(torch::kCUDA, device), dtype);
+        const auto expected = model->decode(input).to(torch::kFloat32);
+        for (const int tile : {frames / 2, frames / 3}) {
+            const auto actual = model->decode_tiled(input, 0, tile).to(torch::kFloat32);
+            TORCH_CHECK(actual.sizes() == expected.sizes(), "temporal output geometry changed");
+            const auto delta = (actual - expected).abs();
+            const auto maximum = delta.max().item<float>();
+            const auto mean = delta.mean().item<float>();
+            std::cout << "tile=" << tile << " max=" << maximum << " mean=" << mean << std::endl;
+            TORCH_CHECK(torch::isfinite(actual).all().item<bool>() &&
+                maximum <= settings.get<float>("check.max_error") &&
+                mean <= settings.get<float>("check.mean_error"), "temporal decode differs from full context");
+        }
+        std::cout << "LTX temporal decode parity: PASS\n";
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n'; return 1;
+    }
+}

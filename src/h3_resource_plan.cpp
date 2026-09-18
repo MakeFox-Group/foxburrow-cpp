@@ -391,7 +391,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 return std::vector<StageResourcePlan>{std::move(plan)};
             }
             Qwen3StreamingSource streamed_source;
-            streamed_source.host = host;
+            streamed_source.host = std::make_shared<Weights>(host);
             streamed_source.device = meta;
             streamed_source.dtype = dtype;
             const auto first = weights.get("model.layers.0.self_attn.q_proj.weight");

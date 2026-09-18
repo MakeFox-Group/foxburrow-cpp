@@ -341,7 +341,9 @@ async def attempt(job, url, job_id, req_id, deadline, payload, on_accepted=None)
 
 async def run_job(job, url, job_id, deadline_s, on_accepted=None):
     payload = b""
-    if job["kind"] in ("upscale", "bgremove", "img2img", "tag", "caption"):
+    if job.get("_input_file"):
+        payload = Path(job["_input_file"]).read_bytes()
+    elif job["kind"] in ("upscale", "bgremove", "img2img", "tag", "caption"):
         path = fixture(job.get("_input_width", job.get("width", 1024)),
                        job.get("_input_height", job.get("height", 1024)),
                        job.get("_input_format", "png"))

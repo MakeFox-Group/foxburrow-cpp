@@ -11,6 +11,9 @@ PRODUCTION FAILURE CAUSES — 2026-09-18 EVENING
 [x] Include measured/predicted compute cost in GPU selection; remove fixed SM
     bonus that underpriced expensive streamed LTX on the 5080.
 [ ] Validate numerical equivalence of temporal decoding and allocation funding.
+    Added real-checkpoint temporal/full decoder comparison and pinned-frontier
+    VA regression; replay client can now attach original production images.
+    Follow-up build fixes obsolete speed helper and streamed host ownership.
 [ ] Build coherent fixes, replay affected real production shapes locally,
     confirm no streaming spills/OOMs/stage starvation, deploy and reconnect.
 

@@ -1406,6 +1406,36 @@ bool case20(int dev) {
     return true;
 }
 
+bool case21(int dev) {
+    std::printf("case 21: workspace borrows free durable VA behind a live frontier\n");
+    RT(cudaSetDevice(dev));
+    const std::size_t mib = std::size_t(1) << 20;
+    fb::VmmSpace sp;
+    if (!sp.init(dev, 256 * mib, 1).ok) return false;
+    const auto donor = sp.alloc(200 * mib, fb::VmmSpace::Band::durable);
+    const auto pin = sp.alloc(4 * mib, fb::VmmSpace::Band::durable);
+    const auto workspace = sp.alloc(32 * mib, fb::VmmSpace::Band::workspace);
+    if (!donor.span || !pin.span || !workspace.span) return false;
+    sp.release_span(*donor.span);
+    const auto request = 64 * mib + 512;
+    check(sp.stats().va_largest_workspace >= request, "admission sees donor VA");
+    const auto borrowed = sp.alloc(request, fb::VmmSpace::Band::workspace);
+    check(borrowed.span.has_value(), "workspace allocation crosses pinned address partition");
+    if (borrowed.span) {
+        check(borrowed.span->base >= donor.span->base && borrowed.span->end() <= donor.span->end(),
+              "borrowed allocation occupies the released durable hole");
+        RT(cudaMemset(reinterpret_cast<void*>(borrowed.span->base), 0x5a, request));
+        RT(cudaDeviceSynchronize());
+        sp.release_span(*borrowed.span);
+    }
+    sp.release_span(*workspace.span);
+    sp.release_span(*pin.span);
+    check(sp.stats().va_live == 0, "borrowed VA returns completely after release");
+    sp.empty_cache();
+    check(sp.stats().physical == 0, "borrowed backing fully released");
+    return borrowed.span.has_value();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1462,6 +1492,7 @@ int main(int argc, char** argv) {
         ok &= case18(dev);
         ok &= case19(dev);
         ok &= case20(dev);
+        ok &= case21(dev);
     }
     if (!ok || g_failures.load() != 0) {
         std::printf("\nSUITE RESULT: FAIL (%d check(s))\n", g_failures.load());

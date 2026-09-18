@@ -864,3 +864,6 @@ target_link_libraries(nvfp4_ownership_check PRIVATE foxburrow_core Threads::Thre
 
 add_executable(geglu_check EXCLUDE_FROM_ALL tests/geglu_check.cpp)
 target_link_libraries(geglu_check PRIVATE foxburrow_core Threads::Threads)
+
+add_executable(ltx_temporal_check EXCLUDE_FROM_ALL tests/ltx_temporal_check.cpp)
+target_link_libraries(ltx_temporal_check PRIVATE foxburrow_core Threads::Threads)

@@ -559,38 +559,6 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // broker occupancy conjunct in the per-GPU loop below; idle-PREFERENCE is
     // emergent from the value() spill_self term.
 
-    // §7.2.1 C·speed REACHABILITY factor.
-    //
-    // The raw proxy above is SM count, which measures the silicon a card HAS, not
-    // the throughput this op can actually reach on it. Those differ whenever a
-    // family's fast path needs hardware the card lacks: FP8 E4M3 tensor cores
-    // arrived with sm_89, so on Ampere the Anima/Wan kernels fall back to bf16
-    // SDPA and the fp8 projection GEMM is skipped entirely.
-    //
-    // Left uncorrected this is not merely imprecise, it is backwards. Maltose's
-    // 3090 Ti has 84 SMs against 48 on a 5070, so the proxy rates it the fastest
-    // card in the box and hands it the full speed bias — steering Anima onto the
-    // ONE card that just lost both fp8 fast paths, in preference to the cards
-    // that have them.
-    //
-    // The discounts are deliberately coarse: sage's published win runs ~15% at
-    // 1024² and grows toward ~50% at 2048², and Anima additionally loses the fp8
-    // GEMM while Wan does not. They are a correction for a proxy, not a
-    // measurement — the honest long-term fix is to score from observed
-    // per-family throughput, which queue_stages already records.
-    constexpr double kNoFp8AnimaScale = 0.65;   // loses sage AND the fp8 GEMM
-    // kNoFp8WanScale (0.75, "loses sage only") went with the Wan family.
-    auto capability_tput_scale = [](const Gpu& gpu, ModelFamily fam) -> double {
-        // FP8 E4M3 tensor cores: sm_89 (Ada) and newer. Mirrors the runtime gates
-        // in fp8::has_fp8_tensorcores() and sage_fp8_supported().
-        //
-        // Keyed on the stage's family rather than an op_tag prefix, for the same
-        // reason as the gate table: the family is already known and a string
-        // match is a second answer that can silently disagree.
-        if (gpu.compute_capability() >= 89) return 1.0;
-        if (fam == ModelFamily::Anima) return kNoFp8AnimaScale;
-        return 1.0;
-    };
     bool deferred_busy = false;              // one-task-per-GPU occupancy: a busy-skip => transient defer
 
     // audit (accepted-by-design race): this loop samples available_bytes()/snapshot()/busy_status()/

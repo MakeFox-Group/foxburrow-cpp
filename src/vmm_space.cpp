@@ -98,6 +98,13 @@ VmmSpace::InitReport VmmSpace::init(int device, std::size_t physical_budget,
     InitReport rep;
     const auto& a = vmm::api();
     if (!a.ok) { rep.error = "VMM API unavailable: " + a.why; return rep; }
+    vmm::DeviceContextGuard context(device);
+    if (!context) {
+        rep.error = "owning CUDA context unavailable: " +
+                    vmm::error_string(context.result());
+        return rep;
+    }
+    context_ = context.context();
     gran_ = vmm::granularity(device);
     if (gran_ == 0) { rep.error = "granularity query failed"; return rep; }
     device_ = device;
@@ -139,8 +146,19 @@ VmmSpace::InitReport VmmSpace::init(int device, std::size_t physical_budget,
         }
     }
     if (va_reserved_ < budget_) {
+        const auto partial_reserved = va_reserved_;
+        for (const auto& reserved : chunks_) {
+            va_calls_.fetch_add(1, std::memory_order_relaxed);
+            (void)a.MemAddressFree(static_cast<CUdeviceptr>(reserved.base),
+                                   reserved.bytes);
+        }
+        chunks_.clear();
+        granule_base_.clear();
+        granules_.clear();
+        va_reserved_ = 0;
+        context_ = nullptr;
         rep.error = "VA reservation failed: got " +
-                    std::to_string(va_reserved_ >> 20) + " MiB of budget " +
+                    std::to_string(partial_reserved >> 20) + " MiB of budget " +
                     std::to_string(budget_ >> 20) + " MiB";
         return rep;
     }

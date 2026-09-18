@@ -32,6 +32,10 @@ namespace fb::vmm {
 // finding out mid-carve which symbol was missing.
 struct Api {
     CUresult (*GetErrorString)(CUresult, const char**) = nullptr;
+    CUresult (*CtxGetCurrent)(CUcontext*) = nullptr;
+    CUresult (*CtxPushCurrent)(CUcontext) = nullptr;
+    CUresult (*CtxPopCurrent)(CUcontext*) = nullptr;
+    CUresult (*DevicePrimaryCtxRetain)(CUcontext*, CUdevice) = nullptr;
     CUresult (*MemGetAllocationGranularity)(std::size_t*,
                                             const CUmemAllocationProp*,
                                             CUmemAllocationGranularity_flags) = nullptr;
@@ -54,6 +58,28 @@ struct Api {
 // Resolve the table. Idempotent and thread-safe; the first caller pays the
 // dlsym walk, everyone else reads the cached table.
 const Api& api() noexcept;
+
+// Make the retained primary context for `device` current on this host thread
+// and restore the preceding context at scope exit. VMM mappings belong to a
+// CUDA context: routing a pointer by its recorded device is not sufficient if
+// the reclaiming thread still has another card's context current. The retained
+// primary contexts intentionally live until process exit, matching the arenas
+// and their process-lifetime VA reservations.
+class DeviceContextGuard {
+public:
+    explicit DeviceContextGuard(int device, CUcontext expected = nullptr) noexcept;
+    ~DeviceContextGuard() noexcept;
+    DeviceContextGuard(const DeviceContextGuard&) = delete;
+    DeviceContextGuard& operator=(const DeviceContextGuard&) = delete;
+    explicit operator bool() const noexcept { return context_ != nullptr && result_ == CUDA_SUCCESS; }
+    [[nodiscard]] CUcontext context() const noexcept { return context_; }
+    [[nodiscard]] CUresult result() const noexcept { return result_; }
+    void release() noexcept;
+private:
+    CUcontext context_ = nullptr;
+    CUresult result_ = CUDA_ERROR_INVALID_CONTEXT;
+    bool pushed_ = false;
+};
 
 // "VMM is usable on this process" — the table resolved AND a granularity
 // query on `device` answers. Cached per device. The arena consults this once

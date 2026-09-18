@@ -512,8 +512,15 @@ public:
     class DriverClaim {
     public:
         explicit DriverClaim(VmmSpace& space) noexcept
-            : device_(capture_ ? &space : nullptr) {
-            if (!device_) { capture_.release(); return; }
+            : device_(capture_ ? &space : nullptr),
+              context_(device_ ? space.device_ : -1,
+                       device_ ? space.context_ : nullptr) {
+            if (!device_ || !context_) {
+                context_.release();
+                device_.release();
+                capture_.release();
+                return;
+            }
             g_cumem_active.fetch_add(1, std::memory_order_acq_rel);
             held_ = true;
         }
@@ -525,6 +532,7 @@ public:
             if (held_) {
                 held_ = false;
                 g_cumem_active.fetch_sub(1, std::memory_order_acq_rel);
+                context_.release();
                 device_.release();
             }
             capture_.release();
@@ -532,6 +540,7 @@ public:
     private:
         CaptureSensitiveClaim capture_;
         DeviceClaim device_;
+        vmm::DeviceContextGuard context_;
         bool held_ = false;
     };
 
@@ -934,6 +943,7 @@ private:
         std::size_t n_done) noexcept;
 
     int          device_ = -1;
+    CUcontext    context_ = nullptr;
     std::size_t  gran_   = 0;
     std::atomic<std::size_t> budget_{0};
     bool boot_budget_sealed_ = false;

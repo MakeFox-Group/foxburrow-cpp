@@ -768,6 +768,11 @@ def main():
                         or (family in images and any(value in videos for value in held.values()))):
                     assertion_failures.append(
                         f"cuda:{cuda}: overlapping video/image reservations at {job_id}")
+                if (cfg.getboolean("assert_image_family_exclusion", False)
+                        and family in images
+                        and any(value in images and value != family for value in held.values())):
+                    assertion_failures.append(
+                        f"cuda:{cuda}: overlapping image families at {job_id}")
                 held[key] = family
                 peak_sdxl[cuda] = max(peak_sdxl[cuda],
                                       sum(value == "sdxl" for value in held.values()))

@@ -77,7 +77,7 @@ void fingerprint_stage_output(const std::string& stage, int slot, const at::Tens
     auto& buffer = *buffers.at(static_cast<std::size_t>(scope.lane_.index()));
     auto* context = buffer.hash.get();
     check_digest(EVP_DigestInit_ex(context, EVP_sha256(), nullptr));
-    const auto element = tensor.element_size();
+    const auto element = static_cast<std::size_t>(tensor.element_size());
     const auto count = static_cast<std::size_t>(tensor.numel());
     if (!element || element > chunk_bytes || count > std::numeric_limits<std::size_t>::max() / element)
         throw std::overflow_error("fingerprint tensor size overflow");

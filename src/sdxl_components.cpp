@@ -117,11 +117,8 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
     } else {
         load_module_from_weights(*model, weights, dev, dtype_, kName, tenant);
     }
-    const auto after = allocated_bytes_on(dev);
-
-    const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
-    const std::size_t module_bytes = resident_module_bytes(**model, dev);
-    const std::size_t measured     = streamed_ ? module_bytes : std::max(delta_bytes, module_bytes);
+    // Residency belongs to this module, not allocations on sibling lanes.
+    const std::size_t measured = resident_module_bytes(**model, dev);
 
     // 7.6.4 bandwidth-ledger feed -- the text encoders' H2D load is a real
     // upstream PCIe sample, exactly as it was through ComponentModuleCache.

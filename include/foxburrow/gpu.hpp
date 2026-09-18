@@ -638,6 +638,7 @@ private:
     struct StageClaim {
         std::string stage, job, family, model;
         std::uint64_t attempt = 0;
+        std::vector<Stage::ExecutionMember> members;
         fb::VmmSpace::ExecutionBudget budget{};
         std::chrono::steady_clock::time_point predicted_completion{};
         std::chrono::steady_clock::time_point predicted_upload_ready{};

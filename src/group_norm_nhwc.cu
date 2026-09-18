@@ -1,6 +1,7 @@
 #include "foxburrow/group_norm_nhwc.hpp"
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/detail/IntegerDivider.cuh>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
 #include <cuda_fp16.h>
@@ -12,6 +13,7 @@ namespace foxburrow::fused {
 namespace {
 constexpr int kThreads = 256;
 constexpr int kTile = 4096;
+template<class I> using Divider = at::cuda::detail::IntDivider<I>;
 struct Moments { float mean, m2; unsigned count; };
 __device__ Moments combine(Moments a, Moments b) {
     if (!b.count) return a;
@@ -52,18 +54,21 @@ template<class T> __device__ T rounded(float value);
 template<> __device__ __half rounded(float value) { return __float2half_rn(value); }
 template<> __device__ __nv_bfloat16 rounded(float value) { return __float2bfloat16_rn(value); }
 
-template<class T>
+template<class T, class I>
 __global__ void partial_moments(const T* input, float* partial,
-    int64_t channels, int64_t spatial, int64_t groups, int64_t tiles) {
-    const int64_t tile = blockIdx.x % tiles;
-    const int64_t group_row = blockIdx.x / tiles;
-    const int64_t batch = group_row / groups, group = group_row % groups;
+    int64_t channels, int64_t spatial, int64_t groups, int64_t tiles,
+    Divider<I> tile_div, Divider<I> group_div, Divider<I> width_div) {
+    const auto tile_row = tile_div.divmod(static_cast<I>(blockIdx.x));
+    const int64_t tile = tile_row.mod, group_row = tile_row.div;
+    const auto location = group_div.divmod(static_cast<I>(group_row));
+    const int64_t batch = location.div, group = location.mod;
     const int64_t width = channels / groups, length = spatial * width;
     const int64_t begin = tile * kTile;
     Moments moments{0,0,0};
     for (int64_t position = begin + threadIdx.x;
          position < length && position < begin + kTile; position += kThreads) {
-        const int64_t pixel = position / width, channel = group * width + position % width;
+        const auto coordinate = width_div.divmod(static_cast<I>(position));
+        const int64_t pixel = coordinate.div, channel = group * width + coordinate.mod;
         const float value = read(input[(batch * spatial + pixel) * channels + channel]);
         const float delta = value - moments.mean;
         ++moments.count;
@@ -95,14 +100,16 @@ __global__ void finish_moments(const float* partial, float* statistics,
     }
 }
 
-template<class T, bool Silu>
+template<class T, bool Silu, class I>
 __global__ void apply_norm(const T* input, const T* weight, const T* bias,
     const float* statistics, T* output, int64_t elements,
-    int64_t channels, int64_t spatial, int64_t groups) {
+    int64_t channels, int64_t spatial, int64_t groups,
+    Divider<I> channel_div, Divider<I> batch_div, Divider<I> group_div) {
     const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= elements) return;
-    const int64_t channel = index % channels, batch = index / (spatial * channels);
-    const int64_t group = channel / (channels / groups);
+    const int64_t channel = channel_div.mod(static_cast<I>(index));
+    const int64_t batch = batch_div.div(static_cast<I>(index));
+    const int64_t group = group_div.div(static_cast<I>(channel));
     const float mean = statistics[(batch * groups + group) * 2];
     const float rstd = statistics[(batch * groups + group) * 2 + 1];
     const float scale = rstd * (weight ? read(weight[channel]) : 1.0f);
@@ -114,7 +121,7 @@ __global__ void apply_norm(const T* input, const T* weight, const T* bias,
     } else output[index] = normalized;
 }
 
-template<class T>
+template<class T, class I>
 void launch(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias,
     at::Tensor& partial, at::Tensor& statistics, at::Tensor& output,
     int64_t groups, int64_t tiles, double eps, bool silu) {
@@ -124,17 +131,22 @@ void launch(const at::Tensor& input, const at::Tensor& weight, const at::Tensor&
     const auto* w = weight.defined() ? reinterpret_cast<const T*>(weight.const_data_ptr()) : nullptr;
     const auto* b = bias.defined() ? reinterpret_cast<const T*>(bias.const_data_ptr()) : nullptr;
     auto* y = reinterpret_cast<T*>(output.mutable_data_ptr());
-    partial_moments<<<static_cast<unsigned>(n * groups * tiles), kThreads, 0, stream>>>(
-        x, partial.data_ptr<float>(), c, spatial, groups, tiles);
+    const Divider<I> channel_div(static_cast<I>(c)), batch_div(static_cast<I>(spatial * c));
+    const Divider<I> width_div(static_cast<I>(c / groups));
+    partial_moments<T,I><<<static_cast<unsigned>(n * groups * tiles), kThreads, 0, stream>>>(
+        x, partial.data_ptr<float>(), c, spatial, groups, tiles,
+        Divider<I>(static_cast<I>(tiles)), Divider<I>(static_cast<I>(groups)), width_div);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     finish_moments<<<static_cast<unsigned>(n * groups), kThreads, 0, stream>>>(
         partial.data_ptr<float>(), statistics.data_ptr<float>(), tiles, static_cast<float>(eps));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     const auto blocks = static_cast<unsigned>((input.numel() + kThreads - 1) / kThreads);
-    if (silu) apply_norm<T,true><<<blocks,kThreads,0,stream>>>(
-        x,w,b,statistics.data_ptr<float>(),y,input.numel(),c,spatial,groups);
-    else apply_norm<T,false><<<blocks,kThreads,0,stream>>>(
-        x,w,b,statistics.data_ptr<float>(),y,input.numel(),c,spatial,groups);
+    if (silu) apply_norm<T,true,I><<<blocks,kThreads,0,stream>>>(
+        x,w,b,statistics.data_ptr<float>(),y,input.numel(),c,spatial,groups,
+        channel_div,batch_div,width_div);
+    else apply_norm<T,false,I><<<blocks,kThreads,0,stream>>>(
+        x,w,b,statistics.data_ptr<float>(),y,input.numel(),c,spatial,groups,
+        channel_div,batch_div,width_div);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }
@@ -161,9 +173,16 @@ at::Tensor group_norm_nhwc(const at::Tensor& input, const at::Tensor& weight,
     auto output = at::empty_like(input, input.options(), at::MemoryFormat::ChannelsLast);
     if (input.is_meta()) return output;
     c10::cuda::CUDAGuard guard(input.device());
-    if (input.scalar_type() == at::kHalf)
-        launch<__half>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu);
-    else launch<__nv_bfloat16>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu);
+    // The fast divider's documented dividend bound is INT_MAX, not UINT_MAX.
+    // Larger tensors keep exact 64-bit indexing rather than truncate coordinates.
+    const bool narrow = input.numel() <= INT_MAX;
+    if (input.scalar_type() == at::kHalf) {
+        if (narrow) launch<__half,unsigned>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu);
+        else launch<__half,int64_t>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu);
+    } else {
+        if (narrow) launch<__nv_bfloat16,unsigned>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu);
+        else launch<__nv_bfloat16,int64_t>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu);
+    }
     return output;
 }
 }

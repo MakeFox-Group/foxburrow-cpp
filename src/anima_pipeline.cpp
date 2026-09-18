@@ -1570,6 +1570,22 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
                         aligned_device_tensor_bytes(source->nbytes()));
                     plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, source->nbytes());
                 }
+                // restore_module_from_host materialises buffers as well as
+                // parameters. The DiT's position/frequency state is an 8 MiB
+                // buffer at production geometry; omitting it made a resident
+                // plan exactly 8 MiB smaller than the load it authorized.
+                for (const auto& buffer : pipeline.impl_->dit->named_buffers()) {
+                    const auto* source = weights->weights.get(buffer.key());
+                    if (!source || source->sizes() != buffer.value().sizes()
+                        || source->scalar_type() != buffer.value().scalar_type()
+                        || !source->is_non_overlapping_and_dense() || !source->device().is_cpu())
+                        throw std::logic_error("Anima prepared DiT buffer differs from module: " + buffer.key());
+                    if (buffer.key().starts_with("blocks."))
+                        block_upload = checked_resource_add(block_upload, source->nbytes());
+                    plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes,
+                        aligned_device_tensor_bytes(source->nbytes()));
+                    plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, source->nbytes());
+                }
                 for (std::size_t index = 0; index < pipeline.impl_->dit->blocks->size(); ++index) {
                     auto& block = *pipeline.impl_->dit->blocks[index];
                     const auto layout = module_layout(block, compute_dtype);

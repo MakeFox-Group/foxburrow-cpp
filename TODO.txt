@@ -355,3 +355,19 @@ TEXT PROJECTION VALIDATION — HIRES TRACE CORRECTION
     hires changes size conditioning only, not text. Metadata now follows the
     same retained projection lifetime. Do not add arbitrary reservation slack.
 [ ] Rebuild and validate corrected full workload, then compare output artifacts.
+
+PROJECTION REUSE DECISION — STOP TUNING THIS MECHANISM
+
+[x] Corrected run 8d3b46c2619a4447aff8a8629ebf6b72 stalled with four ready
+    hires stages and an idle card. Manually interrupted all four jobs; no output
+    completed. Zero tripwires does not mean it passed. Daemon stopped normally.
+[x] The only completed base cohort took 13.281s versus 13.528s before caching:
+    no demonstrated material speedup. Remove the projection cache entirely;
+    do not keep revising it or spend a third run proving the same mechanism.
+[x] Retain the harmless removal of duplicated hires metadata text construction.
+[x] Fix the exposed progress defect: placement narrowed a cohort only on
+    permanent rejection, so a transient rejection could hold all ready work
+    forever. Try the existing bounded 4->3->2->1 exact-plan fallback on either
+    rejection; defer only after no narrower plan can run. Log the reason.
+[ ] Rebuild coherent removal/progress fix, run massive workload without profiler
+    for acceptance and run the newly prepared Sucrose-shaped Yiffy fixture.

@@ -1226,12 +1226,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
 
     const bool v_pred = (req.prediction == PredictionType::VPrediction);
 
-    // Only ordinary conditioning is immutable for the entire denoise stage.
-    // Streaming reloads identical weights into each named block; the projections
-    // belong to this stage, not to the shared resident module or streaming slot.
-    UNetTextProjectionScope text_projections(
-        (regional_latent || advanced_cond) ? torch::Tensor{} : context_batch);
-
     // DeepCache state — one instance shared across the whole sampler loop.
     // CFG runs in a single batched UNet call (uncond + cond) so a single
     // cache slot serves both branches.
@@ -1637,7 +1631,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         added_cond_batch = torch::cat({added_cond_neg_hr, added_cond_pos_hr}, /*dim=*/0).to(dtype);
         if (execution_batch > 1) {
             // Text conditioning is already batched above and does not change
-            // with image size. Preserve its identity and stage-owned K/V.
+            // with image size. Reuse the existing text tensor.
             added_cond_batch = torch::cat({added_cond_neg_hr.repeat({execution_batch, 1}),
                                            added_cond_pos_hr.repeat({execution_batch, 1})}, 0).to(dtype);
         }
@@ -1945,7 +1939,6 @@ SDXLPipeline::generate_base_batch_no_decode(
     auto neg_pool_batch = transfer_prepared_tensor(torch::cat(neg_pooled, 0), device);
     auto pos_pool_batch = transfer_prepared_tensor(torch::cat(pos_pooled, 0), device);
     auto context = torch::cat({neg_seq_batch, pos_seq_batch}, 0);
-    UNetTextProjectionScope text_projections(context);
     auto added = torch::cat({
         make_added_cond(neg_pool_batch, first.height, first.width, 0, 0,
                         first.height, first.width).to(device, dtype),
@@ -2185,7 +2178,6 @@ SDXLPipeline::generate_hires_batch_no_decode(
     auto neg_pool_batch = transfer_prepared_tensor(torch::cat(neg_pooled, 0), device);
     auto pos_pool_batch = transfer_prepared_tensor(torch::cat(pos_pooled, 0), device);
     auto context = torch::cat({neg_seq_batch, pos_seq_batch}, 0);
-    UNetTextProjectionScope text_projections(context);
     auto added = torch::cat({
         make_added_cond(neg_pool_batch, first_request->height, first_request->width, 0, 0,
                         hr_height, hr_width).to(device, dtype),

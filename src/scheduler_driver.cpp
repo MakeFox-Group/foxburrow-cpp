@@ -830,11 +830,13 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     continue;
                 }
                 const auto& reason = std::get<RejectReason>(decision);
-                if (!reason.transient && !planned_members.empty()) {
-                    // Aggregate planning can prove a wide cohort cannot fit
-                    // before the physical claim is attempted. Preserve the
-                    // same 4 -> 3 -> 2 -> 1 bounded fallback used by admission,
-                    // and re-place each narrower exact resource plan.
+                if (!planned_members.empty()) {
+                    // An unavailable wide cohort must not hold ready work
+                    // behind a transient placement rejection indefinitely.
+                    // Try narrower exact plans against the current card state;
+                    // if even width one is unavailable, defer normally below.
+                    spdlog::info("[sdxl-cohort-plan] width={} unavailable: {}; narrowing",
+                                 planned_members.size(), reason.text);
                     if (planned_members.size() > 2) {
                         planned_members.pop_back();
                         planned_epochs.pop_back();

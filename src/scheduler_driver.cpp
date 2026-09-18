@@ -630,6 +630,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                             || !gpu_stage_allowed(lane, *candidate.stage)) continue;
                         const auto candidate_owner = wq.get_job_for_stage(candidate.stage->id());
                         if (terminal_job(candidate_owner)) continue;
+                        if (candidate.stage->oom_devices().count(card.cuda_index())) continue;
                         if (const auto pin = candidate_owner->pinned_gpu()) {
                             if (*pin != lane) continue;
                         }

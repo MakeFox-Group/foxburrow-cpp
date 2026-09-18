@@ -899,6 +899,23 @@ void GpuRunner::loop() {
                     if (members.empty()) publish_for(stage);
                     else for (const auto& member : members) publish_for(*member);
                 }
+                // Row-local validation failures are terminalized only after
+                // every member's timing row exists. ClaimCompletion then runs
+                // normal success fanout; WorkQueue's terminal-idempotent doors
+                // skip these failed members while completing finite survivors.
+                for (auto& [member_id, error] : stage.take_execution_member_failures()) {
+                    try {
+                        WorkQueue::instance().on_stage_failed(member_id, std::move(error));
+                    } catch (const std::exception& publication_error) {
+                        try { spdlog::error(
+                            "[gpu-{}] member {} failure publication failed after timing: {}",
+                            lane_.index(), member_id, publication_error.what()); } catch (...) {}
+                    } catch (...) {
+                        try { spdlog::error(
+                            "[gpu-{}] member {} failure publication failed after timing",
+                            lane_.index(), member_id); } catch (...) {}
+                    }
+                }
                 // Publication waits until every stage-local guard is destroyed,
                 // CUDA completion is established, the physical claim is released,
                 // and this lane is eligible for the dependent stage.

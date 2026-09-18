@@ -6,8 +6,15 @@ AUTOMATIC GPU RECOVERY — 2026-09-18
     OOM recovery and parameter failures out of the restart path.
 [x] Close admission and use normal shutdown with a bounded watchdog; never
     reset a live primary context underneath libtorch or reuse stale handles.
-[ ] Build, exercise failure/restart locally, then prove real GPU work succeeds.
-[ ] Deploy and record production reconnection. Existing service restarts on failure.
+[x] Build 332159bb passed. Injected poisoned cuda:0 after initialization;
+    automatic teardown exited 75 and supervisor restarted exactly once.
+    New PID reported all lanes healthy; six real concurrent SDXL/hires jobs
+    completed with zero execution tripwires. Known slot assertion still fails.
+    Evidence: docs/performance/GPU_REBUILD_20260918.json.
+[x] Deployed with original INI unchanged. Production PID 2377783, all five
+    lanes healthy, zero restarts; prod bot reconnected at 14:46:42.
+[x] Owner accepts whole-burrow supervised restart, including interruption of
+    healthy cards. Independent per-GPU worker processes are not required.
 
 NATIVE ATTENTION DRIVER EXHAUSTION — 2026-09-18
 

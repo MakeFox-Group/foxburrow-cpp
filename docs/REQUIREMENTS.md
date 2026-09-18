@@ -278,6 +278,8 @@ evidence.
     awaiting manual intervention or consume every job's retry budget on it.
     Context recreation must preserve ownership safety; never reset a context
     while its old library handles, tensors or work may still be used.
+    The owner explicitly accepts restarting the whole burrow through systemd,
+    including temporary interruption of healthy GPUs, to recreate GPU state.
 
 ## Continuity
 

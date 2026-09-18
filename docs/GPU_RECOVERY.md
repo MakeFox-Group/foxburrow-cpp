@@ -37,5 +37,34 @@ The current hardware-fault probe interval is 30 seconds. No settings come from
 environment variables. A hardware problem requiring an OS/driver reset may
 remain broken after process recreation; the burrow does not reboot the host.
 
-Validation pending: build, local fault/restart exercise, real post-restart
-SDXL work, then production reconnect.
+Validated locally on build 332159bb:
+
+- Injected the existing simulated poisoned-arena condition on cuda:0 after
+  runner/server initialization. Admission closed at 14:44:50.704, teardown
+  completed at 14:44:51.956 and the process exited 75. Systemd recorded exactly
+  one automatic restart, replacing PID 2376351 with PID 2376639.
+- The replacement process reported all five lanes healthy. Six real
+  production-shaped SDXL/hires requests completed with three concurrent
+  clients, all outputs decoded at expected geometry, and zero execution
+  tripwires. Run `a12227a11b3040df9607ab2c186945ba`.
+- The overall workload harness summary still fails its unrelated, outdated
+  slot-group/readiness-union equality assertion. Preserve that failure in
+  evidence; it does not represent a failed generation.
+- The first injection attempt revealed that the old test hook ran before
+  runner initialization and caused startup abort 134. The hook now runs only
+  after the recovery watcher and runners exist; that first restart is not
+  evidence of the new controlled path.
+
+Evidence: `performance/GPU_REBUILD_20260918.json`. This uses simulated context
+poisoning, not a deliberately illegal GPU memory access. The deadline fallback
+and every hardware probe failure variant were reviewed but not forced in this
+exercise; normal teardown completed within the five-second test deadline.
+Production uses the default 120-second deadline.
+
+Deployment: production service restored with the original INI unchanged,
+PID 2377783 and zero restarts. All five lanes reported healthy; the production
+bot reconnected at 14:46:42. The owner explicitly accepted whole-burrow
+supervised restart, including the temporary interruption of healthy cards.
+Systemd relaunches the process; this does not perform a hardware GPU reset or
+reboot the host. Ordinary administrative stops remain stopped; recovery exits
+with nonzero status 75 to trigger the existing Restart=on-failure policy.

@@ -1,0 +1,127 @@
+{
+  "revision": "332159bb",
+  "run_id": "a12227a11b3040df9607ab2c186945ba",
+  "summary": {
+    "passed": false,
+    "expected": 6,
+    "counts": {
+      "ok": 6
+    },
+    "valid_log_window": true,
+    "tripwires": 0,
+    "assertion_failures": [
+      "status_update 0: slots_v2 {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 4}",
+      "status_update 1: slots_v2 {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 2: slots_v2 {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 3: slots_v2 {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 4: slots_v2 {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 6: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 7: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 8: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 9: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 10: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 11: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 12: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 27: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 28: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 29: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 30: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 31: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 32: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 33: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+      "status_update 34: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+      "status_update 35: slots_v2 {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 4}",
+      "status_update 36: slots_v2 {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2} differs from readiness free lanes {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+      "status_update 37: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+      "status_update 39: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 40: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 41: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 42: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 43: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 44: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 45: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 46: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 47: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 50: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 51: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 52: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 53: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2}",
+      "status_update 56: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 57: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 58: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3}",
+      "status_update 59: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 60: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 61: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 62: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 63: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 64: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 65: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 66: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 67: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 68: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 69: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 70: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 71: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 72: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 73: slots_v2 {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 3, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 74: slots_v2 {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 4, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}",
+      "status_update 75: slots_v2 {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 1, ('bgremove', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 2, ('bgremove', 'tag', 'tags', 'upscale'): 1, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1} differs from readiness free lanes {('anima', 'anima_hires', 'bgremove', 'h3', 'ltx', 'sdxl', 'sdxl_hires', 'tag', 'tags', 'upscale'): 4, ('ltx', 'sdxl', 'sdxl_hires', 'upscale'): 1}"
+    ]
+  },
+  "jobs": [
+    {
+      "job_id": "testset-a12227a11b3040df9607ab2c186945ba-0",
+      "status": "ok",
+      "case": "prod-32454626",
+      "model": "molKeunMix_XL",
+      "wall_s": 15.947,
+      "sha256": "9293b394a1b9a198415b9dcf24a3e50bda2ef1f774495b8bf12b63c161b2506f"
+    },
+    {
+      "job_id": "testset-a12227a11b3040df9607ab2c186945ba-2",
+      "status": "ok",
+      "case": "prod-32454626",
+      "model": "molKeunMix_XL",
+      "wall_s": 15.956,
+      "sha256": "9293b394a1b9a198415b9dcf24a3e50bda2ef1f774495b8bf12b63c161b2506f"
+    },
+    {
+      "job_id": "testset-a12227a11b3040df9607ab2c186945ba-1",
+      "status": "ok",
+      "case": "prod-32455136",
+      "model": "xavier_v10",
+      "wall_s": 23.237,
+      "sha256": "edd6689ff294b4176d878483fa063ac4af4e0faa511b7c1c3048c71f5e772e93"
+    },
+    {
+      "job_id": "testset-a12227a11b3040df9607ab2c186945ba-3",
+      "status": "ok",
+      "case": "prod-32455136",
+      "model": "xavier_v10",
+      "wall_s": 7.342,
+      "sha256": "ca72b6b67bbcf5506170b94a0fcf0073a3ec884eb69a8dd9750fc30825d74129"
+    },
+    {
+      "job_id": "testset-a12227a11b3040df9607ab2c186945ba-4",
+      "status": "ok",
+      "case": "prod-32454626",
+      "model": "molKeunMix_XL",
+      "wall_s": 8.469,
+      "sha256": "c21c57f7fed6d4850ec950eb0895db7affa56dd3ab415476d0e564a1058720f7"
+    },
+    {
+      "job_id": "testset-a12227a11b3040df9607ab2c186945ba-5",
+      "status": "ok",
+      "case": "prod-32455136",
+      "model": "xavier_v10",
+      "wall_s": 5.702,
+      "sha256": "8562c1b3381b123155607579535f746cbbfd28fb1af495e289868dee8af3f667"
+    }
+  ],
+  "recovery_log": [
+    "[14:44:50.454] [warning] [debug] fb_simulate_poison_device=0: injected 1 MiB fake quarantine \u2014 this card WILL go offline; test configs only",
+    "[14:44:50.704] [error] [gpu-recovery] cuda:0 cannot recover; closing admission and rebuilding process-owned GPU contexts through supervisor restart",
+    "[14:44:51.956] [error] [gpu-recovery] teardown complete; exiting 75 for fresh GPU contexts"
+  ],
+  "supervisor": "Sep 18 14:44:40 glucose systemd[1]: Started foxburrow-gpu-rebuild-verify.service - Verify automatic GPU rebuild after runtime fault.\nSep 18 14:44:53 glucose systemd[1]: foxburrow-gpu-rebuild-verify.service: Main process exited, code=exited, status=75/TEMPFAIL\nSep 18 14:44:53 glucose systemd[1]: foxburrow-gpu-rebuild-verify.service: Failed with result 'exit-code'.\nSep 18 14:44:53 glucose systemd[1]: foxburrow-gpu-rebuild-verify.service: Consumed 10.675s CPU time over 12.553s wall clock time, 8.5G memory peak.\nSep 18 14:44:58 glucose systemd[1]: foxburrow-gpu-rebuild-verify.service: Scheduled restart job, restart counter is at 1.\nSep 18 14:44:58 glucose systemd[1]: Started foxburrow-gpu-rebuild-verify.service - Verify automatic GPU rebuild after runtime fault.\nSep 18 14:46:15 glucose systemd[1]: Stopping foxburrow-gpu-rebuild-verify.service - Verify automatic GPU rebuild after runtime fault...\n"
+}

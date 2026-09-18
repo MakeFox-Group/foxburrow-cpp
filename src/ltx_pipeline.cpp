@@ -29,6 +29,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/ScopeExit.h>
 #include <spdlog/spdlog.h>
 
 #include <cstring>
@@ -1056,8 +1057,13 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     auto dit = load_dit(req);
     const auto pin = Gpus::instance().card(device_.index()).pin(ltx_active({dit_token_}));
     const SharedModuleGuard guard(dit_mu_, device_, SharedModuleGuard::Mode::Exclusive);
+    const auto plan = StageResourcePlanScope::current();
+    TORCH_CHECK(plan && !plan->retained_components.empty(), "LTX graph owner requires its weight identity");
+    dit->begin_graph_stage(dit.ptr(), dit_mu_, plan->retained_components.front(), device_.index());
+    const auto graph_stage = c10::make_scope_exit([&dit] { dit->end_graph_stage(); });
     record_module_stream(*dit, device_);
     auto latent = sample_dit(req, geo, ctx, cond, dit, device_, dtype_);
+    dit->publish_graph_residency();
     fingerprint("dit_sample/latent", latent, dit_token_);
     return latent;
 }

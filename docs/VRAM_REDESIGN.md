@@ -1696,3 +1696,15 @@ now establishes the context first. Other driver diagnostics remain under review.
 The actual local C# bot integration executable builds cleanly and has an isolated
 loopback MariaDB schema prepared; its real submission/cancellation/persistence
 roundtrip remains to run after video timing finishes. No remote modifications.
+
+The next source batch also publishes LTX capture pools and static graph I/O as
+independently reclaimable exact-identity residency, retaining funded allocation
+generations and refusing eviction during active use. Capture geometry includes
+shape/stride/dtype/fps/conditioning; mismatches retire the old capture.
+
+Retired vacant durable slots can now split/join in place across layout changes.
+Only the exact incoming prefix is funded; any tail remains uncharged vacant VA.
+Every donor must be unfunded, unpinned, unfenced and mapped for the new prefix;
+new allocation/slot generations prevent false old sharing. This targets expensive
+H3 TE/DiT remapping without special casing either component. Neither mechanism
+has been built or exercised yet.

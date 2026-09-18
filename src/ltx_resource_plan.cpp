@@ -208,6 +208,10 @@ std::vector<StageResourcePlan> dit_plans(const Stage& stage, const Gpu& card,
         auto graph = plan;
         graph.representation = "ltx-dit-cuda-graph";
         graph.graph_storage_bytes = graph.workspace_reuse_bytes;
+        if (model->graph_geometry_signature().empty())
+            throw std::logic_error("LTX graph metadata did not record a capture layout");
+        graph.retained_components.push_back(ltx_graph_content_key(
+            graph.retained_components.front(), model->graph_geometry_signature()));
         // Graph replay submits the captured forward as one driver operation per
         // diffusion step.  Arithmetic is unchanged; only the thousands of
         // eager launches represented by operator_invocations are collapsed.

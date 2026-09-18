@@ -1680,6 +1680,60 @@ bool VmmSpace::idle_span(Span s, bool vacate_fence,
     return true;
 }
 
+bool VmmSpace::recarve_vacant_spans(const std::vector<Span>& sources, std::size_t bytes) noexcept {
+    if (sources.empty() || !bytes || bytes % kAlignVmm || !initialised() || abandoned()) return false;
+    std::lock_guard lock(mu_);
+    if (abandoned() || !initialised()) return false;
+    const auto base = sources.front().base;
+    auto end = base;
+    for (const auto& source : sources) {
+        const auto found = live_spans_.find(source.base);
+        if (source.base != end || source.bytes > UINTPTR_MAX - end ||
+            found == live_spans_.end() || found->second != source.bytes ||
+            !vacant_spans_.count(source.base) || funded_spans_.count(source.base) ||
+            span_fenced_locked_(source) || band_of_locked_(source.base) != Band::durable)
+            return false;
+        end += source.bytes;
+    }
+    if (bytes > end - base) return false;
+    const auto prefix_end = base + bytes;
+    const auto lo = base & ~(gran_ - 1);
+    const auto hi = align_up_(prefix_end, gran_);
+    for (auto address = lo; address < hi; address += gran_) {
+        const auto index = gindex_(address);
+        if (index < 0) return false;
+        const auto& granule = granules_[static_cast<std::size_t>(index)];
+        if (granule.state != GState::mapped || granule.quarantined) return false;
+    }
+    if (!execution_fits_locked_(ExecutionScope::current(), ExecutionKind::durable, bytes)) return false;
+    // Preallocate map nodes before funding or changing any existing extent.
+    std::map<std::uintptr_t, std::size_t> tail_span;
+    std::set<std::uintptr_t> tail_vacancy;
+    try {
+        if (prefix_end < end) {
+            tail_span.emplace(prefix_end, end - prefix_end);
+            tail_vacancy.emplace(prefix_end);
+        }
+    } catch (...) { return false; }
+    if (!fund_span_locked_(Span{base, bytes}, {})) return false;
+    for (const auto& source : sources) {
+        if (source.base != base) live_spans_.erase(source.base);
+        vacant_spans_.erase(source.base);
+        // Every donor fence was checked above. An unfenced historical audit
+        // label must not survive the new allocation generation and geometry.
+        vacate_guards_.erase(source.base);
+    }
+    live_spans_.find(base)->second = bytes;
+    if (!tail_span.empty()) {
+        live_spans_.insert(tail_span.extract(tail_span.begin()));
+        vacant_spans_.insert(tail_vacancy.extract(tail_vacancy.begin()));
+    }
+    for (auto address = lo; address < hi; address += gran_)
+        ++granules_[static_cast<std::size_t>(gindex_(address))].refs;
+    refresh_guard_bounds_locked_();
+    return true;
+}
+
 bool VmmSpace::reclaim_span(Span s) noexcept {
     if (!initialised() || abandoned()) return false;
     std::lock_guard<std::mutex> lk(mu_);
@@ -2597,6 +2651,32 @@ bool VmmSpace::rename_resource(Span span, const std::string& resource) noexcept 
     // Sharing binds allocation identities, so a rename cannot substitute a copy.
     try { found->second.resource = resource; } catch (...) { return false; }
     return true;
+}
+
+std::size_t VmmSpace::publish_resource(const std::vector<std::uintptr_t>& addresses,
+                                       const std::string& resource) {
+    if (resource.empty()) throw std::invalid_argument("resource publication requires identity");
+    std::lock_guard lock(mu_);
+    if (abandoned()) throw std::runtime_error("resource publication on abandoned device");
+    std::map<std::uintptr_t, std::string> replacements;
+    std::size_t bytes = 0;
+    for (const auto address : addresses) {
+        auto found = funded_spans_.upper_bound(address);
+        if (found == funded_spans_.begin()) throw std::logic_error("resource storage is not funded");
+        --found;
+        if (address - found->first >= found->second.bytes || vacant_spans_.count(found->first) ||
+            !live_spans_.count(found->first))
+            throw std::logic_error("resource storage is not live");
+        if (!found->second.resource.empty() && found->second.resource != resource)
+            throw std::logic_error("resource storage belongs to another publication");
+        if (replacements.emplace(found->first, resource).second) {
+            if (found->second.bytes > SIZE_MAX - bytes) throw std::overflow_error("resource bytes overflow");
+            bytes += found->second.bytes;
+        }
+    }
+    // Every validation and potentially throwing copy precedes publication.
+    for (auto& [base, name] : replacements) funded_spans_.at(base).resource.swap(name);
+    return bytes;
 }
 
 std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner,

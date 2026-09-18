@@ -2,6 +2,9 @@
 
 #include <memory>
 #include <functional>
+#include <cstdint>
+#include <string>
+#include <vector>
 
 namespace foxburrow {
 
@@ -20,6 +23,8 @@ public:
     std::shared_ptr<void> stream_lifetime() const;
     void with_pool_warmup(const std::function<void()>& forward);
     bool warmed() const noexcept;
+    std::size_t publish_storage(const std::string& resource,
+                                const std::vector<std::uintptr_t>& io);
     // False means current contention. No native capture or pool mutation occurs.
     [[nodiscard]] bool try_capture_begin();
     void capture_end();

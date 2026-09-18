@@ -725,6 +725,8 @@ public:
     void empty_pool_cache(PoolId id = {}) noexcept;
     void record_pool_use(PoolId id, cudaStream_t stream);
     void retain_pool_resource(PoolId id, std::shared_ptr<void> resource);
+    std::size_t publish_pool_resource(PoolId id, const std::vector<std::uintptr_t>& io,
+                                      const std::string& resource);
     void retain_allocation_resource(std::uintptr_t base, std::shared_ptr<void> resource);
     [[nodiscard]] bool check_pool_live(PoolId id,
                                       const std::set<std::uintptr_t>& expected) const noexcept;

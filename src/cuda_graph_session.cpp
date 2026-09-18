@@ -321,6 +321,13 @@ void CudaGraphSession::with_pool_warmup(const std::function<void()>& forward) {
     }
 }
 
+std::size_t CudaGraphSession::publish_storage(const std::string& resource,
+                                              const std::vector<std::uintptr_t>& io) {
+    auto& state = *impl_;
+    if (!state.ended || state.closed) throw std::logic_error("only a complete graph can publish reusable storage");
+    return state.arena.publish_pool_resource(state.pool, io, resource);
+}
+
 bool CudaGraphSession::warmed() const noexcept { return impl_->warmed; }
 
 bool CudaGraphSession::try_capture_begin() {

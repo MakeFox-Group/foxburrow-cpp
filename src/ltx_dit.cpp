@@ -17,6 +17,10 @@
 #include <ATen/cuda/CUDAContext.h>
 #include "foxburrow/cuda_graph_session.hpp"
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/gpus.hpp"
+#include "foxburrow/residency.hpp"
+#include <bit>
+#include <utility>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAStream.h>
 
@@ -1113,7 +1117,9 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
 // next load_block() can refill it in place.
 // Queue block `idx`'s weights on the copy stream. Out-of-range is a no-op so
 // the tail of the loop simply stops issuing.
-LtxDiTImpl::~LtxDiTImpl() = default;
+LtxDiTImpl::~LtxDiTImpl() {
+    try { clear_graph_storage_(); } catch (...) {}
+}
 
 void LtxDiTImpl::issue_prefetch_(int idx) {
     if (idx < 0 || idx >= cfg_.num_layers) return;
@@ -1557,7 +1563,77 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
 // ---- CUDA-graph capture for the resident forward_av (opt-in, self-verifying) --
 // The toggle (ltx_cuda_graph_enabled) comes from the [ltx] cuda_graph INI knob via
 // ltx_pipeline.hpp, set at startup — NOT an env var.
+ContentKey ltx_graph_content_key(const ContentKey& weights, const std::string& geometry) {
+    ContentKey key = weights;
+    key.ref.label += ":graph";
+    key.hash = payload_hash_of(weights.hash.digest.hex() + ":cuda-graph:" + geometry);
+    return key;
+}
+
+void LtxDiTImpl::begin_graph_stage(std::weak_ptr<LtxDiTImpl> owner,
+    std::shared_ptr<std::shared_mutex> mutex, const ContentKey& weights, int device) {
+    graph_owner_ = std::move(owner);
+    graph_mutex_ = std::move(mutex);
+    graph_weights_key_ = weights;
+    graph_device_ = device;
+    graph_in_use_.store(true, std::memory_order_release);
+}
+
+void LtxDiTImpl::end_graph_stage() noexcept {
+    // A deferred/failed first capture must not leave an unadvertised idle pool.
+    if (graph_ && !graph_token_) {
+        try { clear_graph_storage_(); } catch (...) {}
+    }
+    graph_in_use_.store(false, std::memory_order_release);
+}
+
+void LtxDiTImpl::publish_graph_residency() {
+    if (!graph_ || !graph_ready_ || graph_token_) return;
+    if (!graph_mutex_ || graph_owner_.expired() || !graph_weights_key_.valid() || graph_device_ < 0)
+        throw std::logic_error("graph publication requires its component owner");
+    const auto key = ltx_graph_content_key(graph_weights_key_, graph_geometry_signature_);
+    const auto tenant = "ltx-graph:" + key.hash.digest.hex();
+    std::vector<std::uintptr_t> io;
+    for (const auto* tensor : {&g_x_, &g_ax_, &g_sig_, &g_ctx_, &g_actx_, &g_pos_, &g_v_out_, &g_a_out_})
+        if (tensor->defined() && tensor->numel())
+            io.push_back(reinterpret_cast<std::uintptr_t>(tensor->storage().data_ptr().get()));
+    const auto bytes = graph_->publish_storage(tenant, io);
+    if (!bytes) throw std::logic_error("captured graph has no funded storage");
+    auto live = std::make_shared<std::atomic<bool>>(true);
+    ComponentTenancy row;
+    row.label = graph_weights_key_.ref.label + ":graph";
+    row.family = "ltx";
+    row.subkind = "cuda_graph";
+    row.tenant = tenant;
+    row.payload = key.hash;
+    row.bytes = bytes;
+    row.unload = [owner = graph_owner_, mutex = graph_mutex_, live] {
+        if (!live->load(std::memory_order_acquire)) return true;
+        const auto model = owner.lock();
+        if (!model) return true;
+        if (model->graph_in_use_.load(std::memory_order_acquire)) return false;
+        std::unique_lock lock(*mutex, std::try_to_lock);
+        if (!lock.owns_lock() || model->graph_in_use_.load(std::memory_order_acquire)) return false;
+        // Clear publication before calling the normal owner cleanup. The
+        // residency retirement already owns this row and removes it on return.
+        live->store(false, std::memory_order_release);
+        model->graph_token_ = 0;
+        model->clear_graph_storage_();
+        return true;
+    };
+    const auto token = Gpus::instance().card(graph_device_).register_model(std::move(row));
+    if (!token) throw std::logic_error("graph residency publication failed");
+    graph_publication_live_ = std::move(live);
+    graph_token_ = token;
+    spdlog::info("[ltx-graph] cuda={} published token={} storage_mib={:.1f} payload={}",
+        graph_device_, token, bytes / (1024.0 * 1024.0), key.hash.digest.hex());
+}
+
 void LtxDiTImpl::clear_graph_storage_() {
+    if (graph_publication_live_) graph_publication_live_->store(false, std::memory_order_release);
+    const auto token = std::exchange(graph_token_, 0);
+    if (token && graph_device_ >= 0) (void)residency_of(graph_device_).forget(token);
+    graph_publication_live_.reset();
     graph_ready_ = false;
     for (auto* tensor : {&g_x_, &g_ax_, &g_sig_, &g_ctx_, &g_actx_,
                          &g_pos_, &g_v_out_, &g_a_out_})
@@ -1706,6 +1782,22 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
     // First-Block-Cache is active: a captured graph replays ALL blocks and cannot
     // skip, and the cache's ~40% step-skip is worth far more than the graph's
     // launch-overhead savings.
+    ContentDigest geometry;
+    geometry.field("ltx-cuda-graph-layout-v1");
+    for (const auto* tensor : {&x_in, &ax_in, &v_context, &a_context, &pos}) {
+        geometry.integer(tensor->defined());
+        if (!tensor->defined()) continue;
+        geometry.integer(static_cast<std::uint64_t>(tensor->scalar_type()));
+        geometry.integer(tensor->dim());
+        for (const auto size : tensor->sizes()) geometry.integer(size);
+        for (const auto stride : tensor->strides()) geometry.integer(stride);
+    }
+    geometry.integer(std::bit_cast<std::uint64_t>(frame_rate));
+    geometry.integer(cond_tokens);
+    const auto requested_geometry = geometry.finish();
+    if (graph_ && graph_geometry_signature_ != requested_geometry)
+        clear_graph_storage_();
+    graph_geometry_signature_ = requested_geometry;
     auto* fb_ = foxburrow::current_fbcache();
     const auto execution_plan = StageResourcePlanScope::current();
     if (x_in.is_meta() || cfg_.stream_blocks || !ltx_cuda_graph_enabled()

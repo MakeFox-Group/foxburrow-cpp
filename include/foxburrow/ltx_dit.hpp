@@ -2,6 +2,9 @@
 
 #include "foxburrow/weight_source.hpp"
 #include "foxburrow/weights.hpp"
+#include "foxburrow/content_key.hpp"
+#include <atomic>
+#include <shared_mutex>
 
 // LtxDiT — the LTX-2.3 22B video transformer.
 //
@@ -348,6 +351,13 @@ public:
                    c10::ScalarType dtype);
 
     const LtxDiTConfig& config() const { return cfg_; }
+    const std::string& graph_geometry_signature() const { return graph_geometry_signature_; }
+    void begin_graph_stage(std::weak_ptr<LtxDiTImpl> owner,
+                           std::shared_ptr<std::shared_mutex> mutex,
+                           const ContentKey& weights, int device);
+    void publish_graph_residency();
+    void end_graph_stage() noexcept;
+
 
     // Derive the architecture from the checkpoint (dim/layers/heads/latent),
     // mirroring wan_dit_config_from — a new LTX revision should load without a
@@ -387,6 +397,14 @@ private:
     //  giving one job the other's RoPE time base.)
 
     // ---- CUDA-graph capture state for forward_av_graphed (opt-in, self-verifying) ----
+    std::string graph_geometry_signature_;
+    ContentKey graph_weights_key_;
+    std::weak_ptr<LtxDiTImpl> graph_owner_;
+    std::shared_ptr<std::shared_mutex> graph_mutex_;
+    std::atomic<bool> graph_in_use_{false};
+    std::shared_ptr<std::atomic<bool>> graph_publication_live_;
+    std::uint64_t graph_token_ = 0;
+    int graph_device_ = -1;
     std::unique_ptr<CudaGraphSession> graph_;
     bool graph_ready_    = false;        // captured AND verified against eager
     std::vector<int64_t> graph_x_shape_; // shape the graph was captured for (re-capture on change)
@@ -458,6 +476,8 @@ private:
                                           c10::ScalarType dt, double frame_rate);
 };
 TORCH_MODULE(LtxDiT);
+ContentKey ltx_graph_content_key(const ContentKey& weights, const std::string& geometry);
+
 
 inline int ltx_apply_lora(LtxDiTImpl& dit, const WeightSource& f, float scale,
                           torch::Device device, c10::ScalarType dtype) {

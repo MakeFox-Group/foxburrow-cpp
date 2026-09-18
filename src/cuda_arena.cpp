@@ -908,6 +908,64 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         // the band has nothing left to give.
     }
 
+    // A layout change must not move bytes merely because its old layout key
+    // differs. Join/split retired vacancies in place before asking VMM for new
+    // VA; only the exact incoming prefix is funded and pinned. Surplus remains
+    // available for another layout or a later merge back to a larger model.
+    if (idx < 0) {
+        if (!slot_fences_.empty()) sweep_slot_fences_locked_();
+        const auto want = align_up(bytes);
+        std::vector<std::size_t> vacant;
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            const auto& slot = slots_[i];
+            if (slot.vacant() && !slot.occupied() && !slot.pins() &&
+                !filling_bases_.count(slot.span().base)) vacant.push_back(i);
+        }
+        std::sort(vacant.begin(), vacant.end(), [&](auto left, auto right) {
+            return slots_[left].span().base < slots_[right].span().base;
+        });
+        struct VacancyRun { std::vector<Span> spans; std::size_t bytes = 0; };
+        std::vector<VacancyRun> runs;
+        for (std::size_t first = 0; first < vacant.size(); ++first) {
+            VacancyRun run;
+            for (auto next = first; next < vacant.size(); ++next) {
+                const auto span = slots_[vacant[next]].span();
+                if (!run.spans.empty() && run.spans.back().end() != span.base) break;
+                if (span.bytes > SIZE_MAX - run.bytes) break;
+                run.bytes += span.bytes;
+                run.spans.push_back(span);
+                if (run.bytes >= want) { runs.push_back(std::move(run)); break; }
+            }
+        }
+        std::sort(runs.begin(), runs.end(), [](const auto& left, const auto& right) {
+            return left.bytes < right.bytes;
+        });
+        // No vector allocation may fail after VMM has committed the recarve.
+        slots_.reserve(slots_.size() + 1);
+        for (const auto& run : runs) {
+            if (!space_.recarve_vacant_spans(run.spans, want)) continue;
+            const auto base = run.spans.front().base;
+            const auto end = run.spans.back().end();
+            std::erase_if(slots_, [&](const auto& slot) {
+                return slot.span().base >= base && slot.span().base < end;
+            });
+            idx = static_cast<int>(slots_.size());
+            slots_.emplace_back(key, Span{base, want}, WeightSlot::Home::Weights);
+            space_.pin(Span{base, want}, VmmSpace::kPinSpan);
+            if (run.bytes > want) {
+                slots_.emplace_back(0, Span{base + want, run.bytes - want}, WeightSlot::Home::Weights);
+                slots_.back().set_vacant(true);
+            }
+            assert(vacant_bytes_ >= want);
+            vacant_bytes_ -= want;
+            recompute_slot_bounds_locked_();
+            spdlog::info("[fb-slot] dev={} key=0x{:x} recarved {} MiB from {} vacant span(s), "
+                         "{} MiB remain vacant, 0 driver calls", device_, key, want >> 20,
+                         run.spans.size(), (run.bytes - want) >> 20);
+            break;
+        }
+    }
+
     // A VACANT slot (reap survival) must be re-claimed before use. Success
     // is the zero-driver-call fast path: same VA, same mapping, begin_fill
     // resets the cursor, the H2D copy was owed anyway. Failure means a
@@ -2705,6 +2763,17 @@ void Arena::record_pool_use(PoolId id, cudaStream_t stream) {
     auto& streams = it->second.streams;
     if (std::find(streams.begin(), streams.end(), stream) == streams.end())
         streams.push_back(stream);
+}
+
+std::size_t Arena::publish_pool_resource(PoolId id, const std::vector<std::uintptr_t>& io,
+                                        const std::string& resource) {
+    std::lock_guard lock(mu_);
+    const auto found = private_pools_.find(id);
+    if (found == private_pools_.end() || found->second.execution_workspace)
+        throw std::logic_error("graph publication requires its retained capture pool");
+    auto addresses = io;
+    addresses.insert(addresses.end(), found->second.blocks.begin(), found->second.blocks.end());
+    return space_.publish_resource(addresses, resource);
 }
 
 void Arena::retain_pool_resource(PoolId id, std::shared_ptr<void> resource) {

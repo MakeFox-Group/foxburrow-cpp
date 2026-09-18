@@ -317,6 +317,10 @@ public:
     [[nodiscard]] std::size_t execution_headroom() const;
     bool adopt_span(Span span, const std::string& resource) noexcept;
     bool rename_resource(Span span, const std::string& resource) noexcept;
+    // Publish already-owned pool/IO spans without changing funding, lifetime
+    // population, or allocation generation. Returns deduplicated real bytes.
+    std::size_t publish_resource(const std::vector<std::uintptr_t>& addresses,
+                                 const std::string& resource);
     std::uint64_t claim_external(std::size_t bytes, std::string owner,
                                  std::string execution);
     void release_external(std::uint64_t id) noexcept;
@@ -422,6 +426,9 @@ public:
     // reader retired and every granule is mapped and healthy. A fenced span
     // should keep its identity for a later reclaim rather than being recarved.
     bool reclaim_span(Span s) noexcept;
+    // Join/split fully retired contiguous vacancies without touching mappings.
+    // Fund only the requested prefix; the remaining VA stays vacant.
+    bool recarve_vacant_spans(const std::vector<Span>& sources, std::size_t bytes) noexcept;
     [[nodiscard]] bool span_fenced(Span s) const noexcept;
 
     // ---- pins / exclusion set --------------------------------------------

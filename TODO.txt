@@ -11,10 +11,18 @@ CURRENT FOLLOW-UP — 2026-09-18
 [x] Real-checkpoint temporal parity after allocation changes: cores 38/25,
     76 latent frames, both max/mean pixel difference zero.
 [x] Fuse LTX PixelNorm/SiLU with temporal replication padding, removing a
-    full activation copy per residual convolution; validation pending.
-[ ] Build and validate forced H3 streaming, 601-frame LTX, ordinary LTX and
-    numerical temporal parity; preserve actual results, including failures.
-[ ] Restore original production service only after allocation failures are fixed.
+    full activation copy per residual convolution. Fused operator parity PASS
+    for FP32/FP16/BF16 and causal/noncausal edges, temporal parity max/mean
+    zero. Final 601-frame replay completed untiled in 85.139s, decode 21.367s
+    (previously 165.420s / 100.214s). Untiled workspace 26208 MiB, was 43511.
+[x] Build and validate forced H3 streaming, 601-frame LTX, ordinary LTX and
+    numerical temporal parity. Mixed replay 10/10 PASS; final LTX 4/4 PASS,
+    zero tripwires/assertion failures. Final normal LTX: 22.882s, 16.017s,
+    24.719s for 241 frames; long 601-frame job 85.139s.
+    Evidence: docs/performance/VIDEO_FAILURE_FIXES_20260918.json.
+[x] Restore original production service after allocation validation: PID 2585288,
+    original INI SHA256 unchanged, listening on 0.0.0.0:15888.
+[ ] Verify production bot reconnect and successful real work.
 
 PRODUCTION FAILURE CAUSES — 2026-09-18 EVENING
 

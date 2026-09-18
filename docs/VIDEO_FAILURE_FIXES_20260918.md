@@ -58,7 +58,24 @@ but failed its execution workspace budget. Resident load scratch had seeded a
 different best-fit workspace history. The follow-up traces streamed forward
 workspace separately. LTX follow-up removes redundant padding, residual and
 output allocations and avoids decoding the same anchored boundary window
-repeatedly. These follow-up changes are awaiting workload validation.
+repeatedly. The combined follow-up replay passed 10/10 jobs with zero tripwires or
+assertion failures. Forced streamed H3 completed the original 241-frame job in
+88.928 seconds, using 2854.6 MiB of forward workspace instead of 2849.5 MiB.
+
+The final LTX implementation also writes normalized/SiLU-activated pixels
+straight into their temporally padded destination, preserving intermediate
+rounding and replication. Consumed residual activations release their handles
+before the next convolution, enabling same-stream execution-pool reuse.
+The 601-frame job's untiled workspace falls from 43511 to 26208 MiB, fitting
+the 5090 without temporal tiling. Its total time falls from 165.420 to 85.139
+seconds; VAE decode falls from 100.214 to 21.367 seconds.
+
+Fused padding matches separate normalization and padding exactly for FP32,
+FP16 and BF16, including single-frame and batched causal/noncausal boundaries.
+The real checkpoint's temporal/full-context comparison still has zero observed
+pixel difference. Final four-job LTX replay passed 4/4, zero tripwires/assertion failures.
+The three 241-frame cases completed in 22.882, 16.017 and 24.719 seconds.
+Original production service restored; live verification is recorded in TODO.txt.
 
 NVIDIA documents the separation between virtual-address reservations and
 physical backing in its [VMM guide](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/virtual-memory-management.html).

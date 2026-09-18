@@ -621,8 +621,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 for (const int sibling : card.lane_indices()) excluded.insert(sibling);
                 continue;
             }
-            Gpus::instance().move_job_reservation(
-                stage->job_id(), stage->attempt_id(), card.cuda_index());
+            for (const auto& member : stage->execution_members())
+                Gpus::instance().move_job_reservation(
+                    member.job, member.attempt, card.cuda_index());
             struct ClaimRollback {
                 Gpu& card;
                 const Stage& stage;
@@ -635,9 +636,13 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                         // the newly-created row before dropping its last claim
                         // so release_stage_claim retires it rather than leaving
                         // a permanent established reservation.
-                        if (terminal_job(owner))
-                            Gpus::instance().mark_job_reservations_terminal(
-                                stage.job_id(), stage.attempt_id());
+                        for (const auto& member : stage.execution_members()) {
+                            const auto member_owner =
+                                WorkQueue::instance().get_job_for_stage(member.stage);
+                            if (terminal_job(member_owner))
+                                Gpus::instance().mark_job_reservations_terminal(
+                                    member.job, member.attempt);
+                        }
                         card.release_stage_claim(stage.id());
                         stage.clear_resource_plan();
                     }

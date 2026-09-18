@@ -710,6 +710,18 @@ target_link_libraries(convrot_check PRIVATE
 # library provides cuTensorMapEncodeTiled for the TMA descriptors.
 add_subdirectory(src/sage/sage3)
 target_sources(foxburrow_core PRIVATE $<TARGET_OBJECTS:foxburrow_sage3>)
+if(CMAKE_GENERATOR MATCHES "Ninja")
+    # Missing depfiles otherwise let old CUDA objects survive public header
+    # changes and read/write the wrong fields in shared C++ resource plans.
+    # Run after every core build, including incremental builds with no relink.
+    add_custom_target(cuda_dependency_check
+        COMMAND "${CMAKE_COMMAND}" "-DNINJA=${CMAKE_MAKE_PROGRAM}"
+            "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_cuda_dependencies.cmake"
+        DEPENDS foxburrow_core
+        COMMENT "Checking CUDA header dependency records")
+    add_dependencies(foxburrowd cuda_dependency_check)
+endif()
 target_link_libraries(foxburrow_core PUBLIC cuda)
 # cuBLAS directly (h3_vdn_kernels.cu: bf16-in/fp32-out batched GEMM through
 # cublasGemmStridedBatchedEx on the ATen handle). Same library libtorch_cuda

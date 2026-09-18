@@ -215,7 +215,8 @@ std::shared_ptr<ModelBase> ModelSource::prepare(const ModelRef& role,
 }
 
 std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
-    const std::vector<PreparationRequest>& requests, const ModelRef& role, AdmissionCheck* admission) {
+    const std::vector<PreparationRequest>& requests, const ModelRef& role, AdmissionCheck* admission,
+    const std::vector<PreparationOutput>& outputs, const std::function<void()>& continuation) {
     struct Request {
         ModelSource source;
         SafetensorsFile::TensorPreparations tensors;
@@ -223,9 +224,16 @@ std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
         std::size_t raw_bytes;
         std::string storage_key, whole_key;
         ContentKey pool_key;
+        bool unconditional = false;
+        std::vector<ContentKey> satisfied_by;
     };
     std::vector<Request> planned;
-    for (const auto& [source, tensors] : requests) {
+    for (const auto& input : requests) {
+        const auto& source = input.source;
+        const auto& tensors = input.tensors;
+        if (input.satisfied_by && std::none_of(outputs.begin(), outputs.end(), [&](const auto& output) {
+                return output.key == *input.satisfied_by;
+            })) throw std::logic_error("host source dependency has no declared derived output");
         const auto content = source.content_tag();
         const auto storage_key = content + ":" + source.selection_tag_;
         auto found = std::find_if(planned.begin(), planned.end(), [&](const auto& request) {
@@ -233,15 +241,24 @@ std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
         });
         if (found != planned.end()) {
             found->tensors.insert(found->tensors.end(), tensors.begin(), tensors.end());
+            found->unconditional |= !input.satisfied_by;
+            if (input.satisfied_by) found->satisfied_by.push_back(*input.satisfied_by);
             continue;
         }
         auto header = source.hdr();
         const auto raw_bytes = header->selected_storage_bytes(source.prefixes_);
         ContentKey key{role, payload_hash_of(storage_key + ":host-source-v2")};
         key.ref.label = source.path_.filename().string();
-        planned.push_back({source, tensors, std::move(header), raw_bytes, storage_key, content + ":0:", std::move(key)});
+        planned.push_back({source, tensors, std::move(header), raw_bytes, storage_key, content + ":0:",
+            std::move(key), !input.satisfied_by, input.satisfied_by ? std::vector<ContentKey>{*input.satisfied_by} : std::vector<ContentKey>{}});
     }
-    if (planned.empty()) return {};
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        if (outputs[i].peak_bytes < outputs[i].destination_bytes)
+            throw std::logic_error("host derived output peak is below its destination");
+        for (std::size_t j = 0; j < i; ++j)
+            if (outputs[i].key == outputs[j].key)
+                throw std::logic_error("host recipe declares a derived output twice");
+    }
     // Stable source order also prevents two overlapping batches waiting on
     // source producers in opposite orders.
     std::sort(planned.begin(), planned.end(), [](const auto& a, const auto& b) {
@@ -249,19 +266,37 @@ std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
     });
     auto& pool = ModelCache::system().pool_for(ModelType::of(role));
     struct Snapshot {
-        std::size_t bytes = 0;
+        std::size_t bytes = 0, final_bytes = 0;
+        std::vector<bool> needed;
+        std::vector<std::shared_ptr<ModelBase>> derived;
         std::vector<std::shared_ptr<SafetensorsFile>> files;
         std::vector<std::shared_ptr<ModelBase>> owners;
         std::vector<const void*> allocations;
     };
-    const auto snapshot = [planned, pool_ptr = &pool] {
+    const auto snapshot = [planned, outputs, pool_ptr = &pool] {
         Snapshot result;
         const auto add = [&](std::size_t bytes) {
             if (bytes > SIZE_MAX - result.bytes) throw std::overflow_error("host source transaction peak overflow");
             result.bytes += bytes;
         };
+        for (const auto& output : outputs) {
+            auto owner = ModelCache::system().pool_for(output.key.type()).get(output.key);
+            if (owner) owner->for_each_host_alloc([&](const void* identity, std::size_t, const void*) {
+                if (identity) result.allocations.push_back(identity);
+            });
+            result.derived.push_back(std::move(owner));
+        }
+        const auto warm = [&](const ContentKey& key) {
+            for (std::size_t i = 0; i < outputs.size(); ++i)
+                if (outputs[i].key == key) return static_cast<bool>(result.derived[i]);
+            return false;
+        };
         std::unordered_map<SafetensorsFile*, SafetensorsFile::TensorPreparations> conversions;
         for (const auto& request : planned) {
+            const bool needed = request.unconditional || std::any_of(request.satisfied_by.begin(),
+                request.satisfied_by.end(), [&](const auto& key) { return !warm(key); });
+            result.needed.push_back(needed);
+            if (!needed) continue;
             if (auto owner = pool_ptr->get(request.pool_key)) result.owners.push_back(std::move(owner));
             std::shared_ptr<SafetensorsFile> file;
             {
@@ -285,13 +320,21 @@ std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
             }
         }
         for (const auto& [file, tensors] : conversions) add(file->planned_conversion_bytes(tensors));
+        result.final_bytes = result.bytes;
+        for (std::size_t i = 0; i < outputs.size(); ++i) {
+            if (result.derived[i]) continue;
+            if (outputs[i].peak_bytes > SIZE_MAX - result.final_bytes)
+                throw std::overflow_error("host derived recipe peak overflow");
+            result.bytes = std::max(result.bytes, result.final_bytes + outputs[i].peak_bytes);
+            result.final_bytes += outputs[i].destination_bytes;
+        }
         return result;
     };
     const AdmissionCheck feasible = [snapshot, pool_ptr = &pool](std::size_t additional,
         const std::shared_ptr<HostAdmissionTicket>& ticket) {
         const auto retained = snapshot();
-        if (additional > SIZE_MAX - retained.bytes) throw std::overflow_error("compound host peak overflow");
-        return pool_ptr->can_admit(retained.bytes + additional, {}, ticket, retained.allocations);
+        if (additional > SIZE_MAX - retained.final_bytes) throw std::overflow_error("compound host peak overflow");
+        return pool_ptr->can_admit(std::max(retained.bytes, retained.final_bytes + additional), {}, ticket, retained.allocations);
     };
     if (admission) *admission = feasible;
     try {
@@ -301,7 +344,12 @@ std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
         ModelPool::Transaction transaction(pool, retained.bytes);
         std::vector<std::shared_ptr<ModelBase>> owners;
         owners.reserve(planned.size());
-        for (const auto& request : planned) owners.push_back(request.source.prepare(role, request.tensors));
+        for (std::size_t i = 0; i < planned.size(); ++i) {
+            if (!retained.needed[i]) continue;
+            const auto& request = planned[i];
+            owners.push_back(request.source.prepare(role, request.tensors));
+        }
+        if (continuation) continuation();
         return owners;
     } catch (const HostCapacityUnavailable& blocked) {
         // This predicate retains only metadata. A fresh snapshot protects actual

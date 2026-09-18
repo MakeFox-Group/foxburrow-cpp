@@ -5,7 +5,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 Current status, September 17: NOT READY. Live production work invalidated the
 earlier fixture result. Transient stage claims allowed two H3 jobs and SDXL to
 overlap on the RTX 5090, every observed H3 video failed, and a massive SDXL job
-took about 40 seconds. The local acceptance daemon is stopped cleanly while the September 17/18 build-6 batch compiles. Readiness requires the
+took about 40 seconds. The local acceptance daemon is stopped cleanly while the September 17/18 build-7 batch compiles. Readiness requires the
 restoration and real-protocol performance gates below.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.

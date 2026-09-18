@@ -4,6 +4,7 @@
 #include "foxburrow/header_cache.hpp"
 #include "foxburrow/versioned_file_cache.hpp"
 #include "foxburrow/content_digest.hpp"
+#include "foxburrow/content_key.hpp"
 
 #include <filesystem>
 #include <functional>
@@ -137,11 +138,18 @@ public:
 
     // Admit every selected source/conversion in one CPU preparation unit before
     // the first payload read. Returned owners retain the complete source set.
-    using PreparationRequest = std::pair<ModelSource, SafetensorsFile::TensorPreparations>;
+    struct PreparationRequest;
+    struct PreparationOutput {
+        ContentKey key;
+        std::size_t destination_bytes = 0;
+        std::size_t peak_bytes = 0;
+    };
     using AdmissionCheck = std::function<bool(std::size_t, const std::shared_ptr<HostAdmissionTicket>&)>;
     static std::vector<std::shared_ptr<ModelBase>> prepare_batch(
         const std::vector<PreparationRequest>& requests, const ModelRef& role,
-        AdmissionCheck* admission = nullptr);
+        AdmissionCheck* admission = nullptr,
+        const std::vector<PreparationOutput>& outputs = {},
+        const std::function<void()>& continuation = {});
 
 
 
@@ -181,6 +189,13 @@ private:
     std::shared_ptr<Cell> cell_ = std::make_shared<Cell>();
     std::vector<std::string> prefixes_{""};
     std::string selection_tag_ = "0:";
+};
+
+struct ModelSource::PreparationRequest {
+    ModelSource source;
+    SafetensorsFile::TensorPreparations tensors;
+    // A complete warm derived output can replace this prerequisite entirely.
+    std::optional<ContentKey> satisfied_by;
 };
 
 }  // namespace foxburrow

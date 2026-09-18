@@ -77,6 +77,7 @@ public:
     virtual void cancel() noexcept = 0;
     virtual bool paged() const noexcept = 0;
     virtual std::size_t capacity() const noexcept = 0;
+    virtual void for_each_host_alloc(const HostAllocationVisitor& visit) const = 0;
 
     static std::shared_ptr<HostBlockSource> resident(
         std::shared_ptr<const HostBlockManifest> manifest,

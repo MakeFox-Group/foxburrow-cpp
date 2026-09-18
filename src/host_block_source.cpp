@@ -87,6 +87,9 @@ public:
     }
     const HostBlockManifest& manifest() const noexcept override { return *manifest_; }
     bool paged() const noexcept override { return false; }
+    void for_each_host_alloc(const HostAllocationVisitor& visit) const override {
+        weights_->for_each_host_alloc(visit);
+    }
     std::size_t capacity() const noexcept override { return manifest_->blocks().size(); }
     void cancel() noexcept override { cancelled_.store(true); }
     std::shared_future<HostBlockLease> request(std::size_t block) override {
@@ -149,6 +152,15 @@ public:
     ~PagedSource() override { cancel(); }
     const HostBlockManifest& manifest() const noexcept override { return *state_->manifest; }
     bool paged() const noexcept override { return true; }
+    void for_each_host_alloc(const HostAllocationVisitor& visit) const override {
+        // Slot storage is immutable after construction. Do not hold the slot
+        // mutex while calling a ledger visitor with its own lock ordering.
+        for (const auto& slot : state_->slots) {
+            visit(slot.weights.get(), slot.weights->capacity(), slot.weights->accounting_owner());
+            if (slot.window)
+                visit(slot.window.get(), slot.window->capacity(), slot.window->accounting_owner());
+        }
+    }
     std::size_t capacity() const noexcept override { return state_->slots.size(); }
     void cancel() noexcept override {
         std::lock_guard lock(state_->mutex);

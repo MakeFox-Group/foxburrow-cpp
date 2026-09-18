@@ -299,7 +299,7 @@ QwenImageVAEImpl::QwenImageVAEImpl(int64_t dim, int64_t z_dim,
     const auto append = [](std::vector<StreamBlock>& blocks, const std::string& prefix,
                            const torch::nn::ModuleList& modules) {
         for (std::size_t i = 0; i < modules->size(); ++i)
-            blocks.emplace_back(prefix + std::to_string(i) + ".", modules[i]);
+            blocks.emplace_back(prefix + std::to_string(i) + ".", modules->ptr(i));
     };
     encode_blocks_ = {{"encoder.conv1.", encoder->conv1.ptr()}};
     append(encode_blocks_, "encoder.downsamples.", encoder->downsamples);

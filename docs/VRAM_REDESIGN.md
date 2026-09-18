@@ -1924,3 +1924,11 @@ guarantee equal H3 image patch grids or embedding-piece shapes. The next source
 key includes exact prepared text/image/pack structure without retaining storage.
 H3 geometry currently fixesFPS24; explicit FPS keying preserves the resident
 policy dependency rather than relying on that implementation constant.
+
+Build6 is compiling the coherent source batch through cc4e1b00. Shared stage
+plans now declare mandatory absent component subkinds: H3 text cache misses
+retire prior DiT residency; DiT claims retire all H3 text residency. Mandatory
+retirement is priced, pinned conflicts defer, and claims revalidate/settle
+retirement before physical admission. Embedding-cache hits preserve warm DiT.
+The existing whole-video exclusive reservation prevents conflicting phases
+from entering between checks. Workload proof remains pending.

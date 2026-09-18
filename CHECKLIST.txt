@@ -5,7 +5,7 @@ FOXBURROW — PRODUCTION READINESS CHECKLIST
 Current status, September 17: NOT READY. Live production work invalidated the
 earlier fixture result. Transient stage claims allowed two H3 jobs and SDXL to
 overlap on the RTX 5090, every observed H3 video failed, and a massive SDXL job
-took about 40 seconds. The local loopback acceptance daemon is running the September 17 build-4 video batch. Readiness requires the
+took about 40 seconds. The local acceptance daemon is stopped cleanly while the September 17/18 build-6 batch compiles. Readiness requires the
 restoration and real-protocol performance gates below.
 
 Production scope: the tagger is used; captioning/VLM inference is not. Captioning/VLM redesign and acceptance are excluded by owner instruction. Preserve completed edits without further feature work; prioritize generation, tagging and the shared execution system.
@@ -63,9 +63,9 @@ STAGE 2 — BUILD AND RESTORE LOCAL OPERATION
 
 STAGE 3 — PROVE THE REAL DAEMON HERE
 
-[x] 15. Rerun the complete 278-job workload through the real API/WS with real models and GPUs. Eliminate the 144 co-residency refusals, 23 cold-infeasible failures and 51 CUDA unknown errors. Retry success does not erase an internal failure.
+[ ] 15. Rerun the complete 278-job workload through the real API/WS with real models and GPUs. Eliminate the 144 co-residency refusals, 23 cold-infeasible failures and 51 CUDA unknown errors. Retry success does not erase an internal failure.
 
-[x] 16. Establish GPU and output correctness: no Xid/MMU faults, CUDA unknown errors, NaNs, corrupt/black results or missing work. Cover the implicated NVFP4 paths on both cards and verify requested model, precision, dimensions, image, video and audio semantics.
+[ ] 16. Establish GPU and output correctness: no Xid/MMU faults, CUDA unknown errors, NaNs, corrupt/black results or missing work. Cover the implicated NVFP4 paths on both cards and verify requested model, precision, dimensions, image, video and audio semantics.
 
 [ ] 17. Exercise the full workload matrix: parallel stages on one card, both cards together, mixed families, cold/warm switches, LoRA variants, cross-card transfers, streaming and tiling alternatives. Verify actual placement restrictions and preferences.
 
@@ -241,3 +241,11 @@ Host transaction follow-up source (unbuilt; universal gates remain unchecked):
     LoRA/FP8/VAE preparation; prove constrained-domain forward progress.
 [ ] Subdivide oversized individual source tensors and support final masters
     larger than the domain through shared windowed consumption.
+
+September 17/18 build-6 checkpoint:
+[x] Commit grouped host funding, bounded SDXL source reads and exact H3
+    phase exclusions (cc4e1b00); source reviews complete.
+[ ] Build and exercise this complete batch through the real daemon.
+[ ] Fresh five-second H3 gate remains open: build5 measured 35.539/36.440s.
+[ ] Forty-step 1024-base/2048-hires SDXL gate remains open: build5 cold
+    four-job cohort measured 8.996 seconds/image; no timing substitution.

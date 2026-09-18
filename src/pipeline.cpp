@@ -1903,10 +1903,10 @@ SDXLPipeline::generate_base_batch_no_decode(
                                            schedule, torch::Device(torch::kCPU))
                       .to(torch::kFloat32);
 
-    std::vector<torch::Tensor> neg_seq, pos_seq, neg_added, pos_added;
+    std::vector<torch::Tensor> neg_seq, pos_seq, neg_pooled, pos_pooled;
     std::vector<float> cfg_values;
     neg_seq.reserve(items.size()); pos_seq.reserve(items.size());
-    neg_added.reserve(items.size()); pos_added.reserve(items.size());
+    neg_pooled.reserve(items.size()); pos_pooled.reserve(items.size());
     cfg_values.reserve(items.size());
     int chunks = 1;
     for (const auto& item : items) {
@@ -1928,21 +1928,22 @@ SDXLPipeline::generate_base_batch_no_decode(
         const auto pos_it = item.prompts->by_text.find(req.positive_prompt);
         const auto neg_it = item.prompts->by_text.find(req.negative_prompt);
         const auto& empty = item.prompts->by_text.at("");
-        auto ps = transfer_prepared_tensor(
-            padded_sequence(pos_it->second, empty).to(dtype), device);
-        auto ns = transfer_prepared_tensor(
-            padded_sequence(neg_it->second, empty).to(dtype), device);
-        auto pp = transfer_prepared_tensor(pos_it->second.pooled.to(dtype), device);
-        auto np = transfer_prepared_tensor(neg_it->second.pooled.to(dtype), device);
-        pos_seq.push_back(std::move(ps)); neg_seq.push_back(std::move(ns));
-        pos_added.push_back(make_added_cond(pp, req.height, req.width, 0, 0,
-                                             req.height, req.width).to(device, dtype));
-        neg_added.push_back(make_added_cond(np, req.height, req.width, 0, 0,
-                                             req.height, req.width).to(device, dtype));
+        pos_seq.push_back(padded_sequence(pos_it->second, empty).to(dtype));
+        neg_seq.push_back(padded_sequence(neg_it->second, empty).to(dtype));
+        pos_pooled.push_back(pos_it->second.pooled.to(dtype));
+        neg_pooled.push_back(neg_it->second.pooled.to(dtype));
         cfg_values.push_back(req.cfg_scale);
     }
-    auto context = torch::cat({torch::cat(neg_seq, 0), torch::cat(pos_seq, 0)}, 0);
-    auto added = torch::cat({torch::cat(neg_added, 0), torch::cat(pos_added, 0)}, 0);
+    auto neg_seq_batch = transfer_prepared_tensor(torch::cat(neg_seq, 0), device);
+    auto pos_seq_batch = transfer_prepared_tensor(torch::cat(pos_seq, 0), device);
+    auto neg_pool_batch = transfer_prepared_tensor(torch::cat(neg_pooled, 0), device);
+    auto pos_pool_batch = transfer_prepared_tensor(torch::cat(pos_pooled, 0), device);
+    auto context = torch::cat({neg_seq_batch, pos_seq_batch}, 0);
+    auto added = torch::cat({
+        make_added_cond(neg_pool_batch, first.height, first.width, 0, 0,
+                        first.height, first.width).to(device, dtype),
+        make_added_cond(pos_pool_batch, first.height, first.width, 0, 0,
+                        first.height, first.width).to(device, dtype)}, 0);
     auto cfg = torch::tensor(cfg_values,
         torch::TensorOptions().dtype(dtype).device(device)).view({batch, 1, 1, 1});
 
@@ -2128,10 +2129,10 @@ SDXLPipeline::generate_hires_batch_no_decode(
     auto sigmas = full_sigmas.slice(0, start_idx, total).contiguous();
     const double sigma_start = sigmas[0].item<double>();
 
-    std::vector<torch::Tensor> neg_seq, pos_seq, neg_added, pos_added;
+    std::vector<torch::Tensor> neg_seq, pos_seq, neg_pooled, pos_pooled;
     std::vector<float> cfg_values;
     neg_seq.reserve(items.size()); pos_seq.reserve(items.size());
-    neg_added.reserve(items.size()); pos_added.reserve(items.size());
+    neg_pooled.reserve(items.size()); pos_pooled.reserve(items.size());
     cfg_values.reserve(items.size());
     int chunks = 1;
     for (const auto& item : items) {
@@ -2166,19 +2167,22 @@ SDXLPipeline::generate_hires_batch_no_decode(
             || !pos_it->second.pooled.sizes().equals(pooled_shape)
             || !neg_it->second.pooled.sizes().equals(pooled_shape))
             throw std::invalid_argument("fused SDXL hires conditioning shapes differ");
-        auto ps = transfer_prepared_tensor(pos_sequence.to(dtype), device);
-        auto ns = transfer_prepared_tensor(neg_sequence.to(dtype), device);
-        auto pp = transfer_prepared_tensor(pos_it->second.pooled.to(dtype), device);
-        auto np = transfer_prepared_tensor(neg_it->second.pooled.to(dtype), device);
-        pos_seq.push_back(std::move(ps)); neg_seq.push_back(std::move(ns));
-        pos_added.push_back(make_added_cond(pp, req.height, req.width, 0, 0,
-                                             hr_height, hr_width).to(device, dtype));
-        neg_added.push_back(make_added_cond(np, req.height, req.width, 0, 0,
-                                             hr_height, hr_width).to(device, dtype));
+        pos_seq.push_back(pos_sequence.to(dtype));
+        neg_seq.push_back(neg_sequence.to(dtype));
+        pos_pooled.push_back(pos_it->second.pooled.to(dtype));
+        neg_pooled.push_back(neg_it->second.pooled.to(dtype));
         cfg_values.push_back(req.cfg_scale);
     }
-    auto context = torch::cat({torch::cat(neg_seq, 0), torch::cat(pos_seq, 0)}, 0);
-    auto added = torch::cat({torch::cat(neg_added, 0), torch::cat(pos_added, 0)}, 0);
+    auto neg_seq_batch = transfer_prepared_tensor(torch::cat(neg_seq, 0), device);
+    auto pos_seq_batch = transfer_prepared_tensor(torch::cat(pos_seq, 0), device);
+    auto neg_pool_batch = transfer_prepared_tensor(torch::cat(neg_pooled, 0), device);
+    auto pos_pool_batch = transfer_prepared_tensor(torch::cat(pos_pooled, 0), device);
+    auto context = torch::cat({neg_seq_batch, pos_seq_batch}, 0);
+    auto added = torch::cat({
+        make_added_cond(neg_pool_batch, first.height, first.width, 0, 0,
+                        hr_height, hr_width).to(device, dtype),
+        make_added_cond(pos_pool_batch, first.height, first.width, 0, 0,
+                        hr_height, hr_width).to(device, dtype)}, 0);
     auto cfg = torch::tensor(cfg_values,
         torch::TensorOptions().dtype(dtype).device(device)).view({batch, 1, 1, 1});
 

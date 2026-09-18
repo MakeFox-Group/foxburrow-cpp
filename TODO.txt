@@ -79,11 +79,11 @@ ONE-TIME INTEGRATION FAILURES
 
 ACTIVE ARCHITECTURAL CORRECTION
 
-[ ] Form an SDXL cohort from one atomic ReadyPool snapshot before any member is
+[x] Form an SDXL cohort from one atomic ReadyPool snapshot before any member is
     placed. Compute the lanes jointly allowed by every member, preserve exact
     pins and physical OOM exclusions, wait once against the anchor's enqueue
     deadline, and place the aggregate resource plan as the scheduling unit.
-[ ] Remove the superseded post-placement collector completely. Preserve exact
+[x] Remove the superseded post-placement collector completely. Preserve exact
     4 -> 3 -> 2 -> 1 claim fallback and all-or-nothing ReadyPool claims.
 [x] Build the complete correction before another daemon workload. The full
     11-target build passed at 85160515, including CUDA dependency records and
@@ -102,6 +102,12 @@ ACTIVE SEQUENCE — DO NOT REORDER OR LOOP
         f3bad60c passed the dependency and direct-bus guards.
 [x] 1b. Install owning-device/context guards around VMM driver transactions
         and cross-device reclaim after the source audit prompted by Xid 31.
+[x] 1c. The first four-wide execution reached the fused base executor, then
+        exceeded its committed allocation plan by 2,339,328 bytes. Runtime had
+        uploaded and retained every member's conditioning separately although
+        metadata plans one batched tensor. Concatenate the CPU conditioning
+        first and upload each sequence/pooled side once so runtime allocation
+        topology matches the planned batched path and removes redundant H2D.
 [ ] 2. Start foxburrowd manually with /tmp/foxburrow-loopback.ini; keep systemd
        inactive and Restart=no. Confirm the original INI checksum remains
        c0df52cdf6eb01c1d35a59f6f3902e94b2ef9e2f6bca13a2821129183795edb7.

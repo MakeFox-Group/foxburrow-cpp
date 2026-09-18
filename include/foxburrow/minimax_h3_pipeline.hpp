@@ -179,7 +179,7 @@ public:
                                                  const torch::Tensor& waveform);
 
     // Component load/unload, each independently evictable.
-    MinimaxH3TextEncoder& load_text();   void unload_text();
+    MinimaxH3TextEncoder& load_text(const PreparedGenerateHost& prepared);   void unload_text();
     // Handle only — the store keeps the module warm; this stops THIS pipeline
     // being the live holder whose refcount makes every eviction DECLINE.
     // Called at the END of the stage that used it, on the lane that holds it:

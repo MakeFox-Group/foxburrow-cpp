@@ -316,7 +316,10 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             auto host = h3_prepared_host_weights(source, ModelSubkind::H3Text, dtype);
             const WeightSource weights(host);
             MinimaxH3TextEncoder model{nullptr};
-            { ShapeModuleConstructionScope shape; model = MinimaxH3TextEncoder(MinimaxH3TextEncoderImpl::config_from_file(weights)); }
+            auto config = MinimaxH3TextEncoderImpl::config_from_file(weights);
+            config.include_vision = !cpu.text->images.empty();
+            plan.representation += config.include_vision ? ":vision" : ":text-only";
+            { ShapeModuleConstructionScope shape; model = MinimaxH3TextEncoder(config); }
             // Trace load scratch and the forward in the same execution pool.
             // Final weight allocations are excluded by the loader and declared
             // separately below; freed conversion buffers may be reused by the

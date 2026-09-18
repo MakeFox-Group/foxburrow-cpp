@@ -380,13 +380,15 @@ MinimaxH3Pipeline::geometry_for(const GenerateParams& req) {
 }
 
 // ---- component loading ----------------------------------------------------
-MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
-    const ModelSource ts = bundle_.text_encoder ? bundle_.text_encoder
-                                                : ModelSource(h3_text_path());
+MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text(const PreparedGenerateHost& prepared) {
+    if (!prepared.h3_inputs || !prepared.h3_inputs->text)
+        throw std::logic_error("H3 text load requires prepared conditioning");
+    const bool include_vision = !prepared.h3_inputs->text->images.empty();
+    const ModelSource ts = prepared.bundle.text_encoder;
     const auto plan = StageResourcePlanScope::current();
     if (!plan) throw std::logic_error("H3 text load requires a committed resource plan");
-    const auto payload = payload_hash_of(ts.content_tag() + ":h3_text" +
-        (plan->streamed ? ":stream:" + std::to_string(plan->prefetch_depth) : ":resident"));
+    const auto payload = h3_component_payload(prepared, ModelSubkind::H3Text,
+        plan->streamed, plan->prefetch_depth);
     // THE PIPELINE HANDLE IS NOT A RESIDENCY ANSWER — ask the store, and refresh
     // the token AND the guard from the live copy. A stale token pins something
     // that no longer identifies the entry, so the pin protects nothing; a stale
@@ -410,7 +412,7 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
         auto loaded = h3_text_cache().get(
             payload, device_, dtype_, "h3_text", "H3-Qwen3VL",
             /*evict_priority=*/0.4, ts.path(),
-            [ts, stream_te, te_depth](MinimaxH3TextEncoder& m, torch::Device dev,
+            [ts, stream_te, te_depth, include_vision](MinimaxH3TextEncoder& m, torch::Device dev,
                                       c10::ScalarType dt,
                                       const std::shared_ptr<const Weights>& host_w) {
                 ComponentLoadScope _ls(StageKind::LOAD_TEXT_ENCODER, "H3-Qwen3VL");
@@ -422,7 +424,9 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
                 std::shared_ptr<SafetensorsFile> tf;
                 if (!host_w) tf = ts.read();
                 const WeightSource src = host_w ? WeightSource(*host_w) : WeightSource(*tf);
-                { ShapeModuleConstructionScope shape; m = MinimaxH3TextEncoder(MinimaxH3TextEncoderImpl::config_from_file(src)); }
+                auto config = MinimaxH3TextEncoderImpl::config_from_file(src);
+                config.include_vision = include_vision;
+                { ShapeModuleConstructionScope shape; m = MinimaxH3TextEncoder(config); }
                 m->load(src, ts.path(), dev, dt, stream_te, te_depth, host_w);
             },
             /*family=*/"h3", /*min_bytes=*/nullptr,
@@ -466,29 +470,12 @@ void MinimaxH3Pipeline::unload_text() {
     const bool had = static_cast<bool>(text_);
     text_token_ = kNoTenant;
     text_ = MinimaxH3TextEncoder{nullptr};
-    // DROP THE BUNDLE'S ENTRY, NOT ONLY THE LANE'S MEMORY (round-6 audit).
-    // Pipelines are per LANE and the H3 DAG hops lanes: text_payload_ is set
-    // only by load_text() on the lane that ran text_encode, so when
-    // dit_sample lands on a sibling lane its release_for_dit_sample() found
-    // an empty (or stale — the TE is a per-request override, bf16 vs
-    // int8_convrot) payload and dropped nothing. The 15-26 GiB encoder then
-    // sat resident through the DiT reserve: hot-vetoed (idle < 5 s), the
-    // torch gate read the shortfall as unreachable, and the job bounced —
-    // the 04:27:01 sequence release_for_dit_sample's header describes.
-    // bundle_ is set on every stage by prepare_pipeline_for_generate with
-    // the same override resolution load_text uses, so derive the payload
-    // exactly as the loader does; drop() is idempotent (an absent entry is
-    // a no-op) and holder-safe (declines while a lane still holds it).
-    {
-        const ModelSource ts = bundle_.text_encoder ? bundle_.text_encoder
-                                                    : ModelSource(h3_text_path());
-        const auto tag = ts.known_content_tag();
-        const auto want = tag ? payload_hash_of(*tag + ":h3_text") : ComponentPayloadHash{};
-        if (want.valid()) h3_text_cache().drop(want, device_, dtype_);
-        if (text_payload_ != ComponentPayloadHash{} && text_payload_ != want)
-            h3_text_cache().drop(text_payload_, device_, dtype_);   // stale lane memory
-        text_payload_ = ComponentPayloadHash{};
-    }
+    // Retire the exact shape/streaming representation acquired by this lane.
+    // Other lanes' phase exclusions are enforced by the shared claim planner;
+    // an unsuffixed source hash cannot identify their prepared representations.
+    if (text_payload_ != ComponentPayloadHash{})
+        h3_text_cache().drop(text_payload_, device_, dtype_);
+    text_payload_ = ComponentPayloadHash{};
 
     // PROVE IT CAME BACK -- but ask the ARENA, not the driver.
     //
@@ -780,6 +767,11 @@ ComponentPayloadHash h3_component_payload(const PreparedGenerateHost& prepared,
         case ModelSubkind::H3AudioVae: source = &prepared.bundle.audio_vae; kind = ":h3_avae"; break;
         default: throw std::logic_error("invalid H3 component identity");
     }
+    if (component == ModelSubkind::H3Text) {
+        if (!prepared.h3_inputs || !prepared.h3_inputs->text)
+            throw std::logic_error("H3 text identity requires prepared conditioning");
+        kind += prepared.h3_inputs->text->images.empty() ? ":text-only" : ":vision";
+    }
     if (component == ModelSubkind::H3Text || component == ModelSubkind::H3Dit)
         kind += streamed ? ":stream:" + std::to_string(depth) : ":resident";
     if (component == ModelSubkind::H3Dit)
@@ -901,7 +893,7 @@ MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
     // mandatory phase boundary: all text work and the host cache copy complete,
     // then the encoder is released before the DiT can load.
     const auto release = c10::make_scope_exit([this] { unload_text(); });
-    auto& te = load_text();
+    auto& te = load_text(*req.prepared_host);
     const auto _pin = Gpus::instance().card(device_.index()).pin(
         h3_active({text_token_}));
 

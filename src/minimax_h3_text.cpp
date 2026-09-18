@@ -381,7 +381,8 @@ void MinimaxH3TextEncoderImpl::reset() {
     // H3 supplies its own quantized embedding and deliberately has no final norm.
     bind_inference_tensor(llm->embed_tokens->weight, nn::construction_empty({0}));
     bind_inference_tensor(llm->norm->weight, nn::construction_empty({0}));
-    visual = register_module("visual", MinimaxH3Vision(cfg_));
+    if (cfg_.include_vision) visual = register_module("visual", MinimaxH3Vision(cfg_));
+    else visual = MinimaxH3Vision{nullptr};
 }
 
 MinimaxH3TextConfig MinimaxH3TextEncoderImpl::config_from_file(const WeightSource& f) {
@@ -729,7 +730,7 @@ void MinimaxH3TextEncoderImpl::load(const WeightSource& f, const std::filesystem
             at::TensorOptions().device(device).dtype(torch::kFloat32)));
     }
 
-    visual->load(f, device, dtype);
+    if (visual) visual->load(f, device, dtype);
 
     // THE 50 DECODER LAYERS ARE ALWAYS PACKED. Only their RESIDENCY varies.
     //
@@ -758,9 +759,9 @@ void MinimaxH3TextEncoderImpl::load(const WeightSource& f, const std::filesystem
         if (actual.hash != declared_layout->layout_hash || actual.bytes != declared_layout->bytes)
             throw std::logic_error("H3 text storage differs from its committed packed layout");
     }
-    spdlog::info("[h3-text] ready on {} — {} layers, hidden {}, vision {}x{}",
-                 device.str(), cfg_.num_layers, cfg_.hidden, cfg_.vis_depth,
-                 cfg_.vis_hidden);
+    spdlog::info("[h3-text] ready on {} — {} layers, hidden {}, vision_enabled={} vision {}x{}",
+                 device.str(), cfg_.num_layers, cfg_.hidden, cfg_.include_vision,
+                 cfg_.vis_depth, cfg_.vis_hidden);
 }
 
 ModuleLayout h3_text_resident_layout(const torch::nn::Module& model) {
@@ -882,6 +883,8 @@ std::shared_ptr<const PreparedH3Text> prepare_h3_text(
 MinimaxH3TextEncoderImpl::Encoded
 MinimaxH3TextEncoderImpl::encode(const PreparedH3Text& prepared) {
     torch::NoGradGuard ng;
+    if (!prepared.images.empty() && !visual)
+        throw std::logic_error("image conditioning requires the prepared H3 vision tower");
     std::vector<H3VisionOutput> vis;
     for (const auto& image : prepared.images)
         vis.push_back(visual->forward(transfer_prepared_tensor(image.patches.to(dtype_), device_), image.grid_h, image.grid_w));

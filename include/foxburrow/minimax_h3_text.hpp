@@ -63,6 +63,8 @@ namespace foxburrow {
 class Weights;
 
 struct MinimaxH3TextConfig {
+    // Exact request-derived module shape; text-only conditioning never invokes vision.
+    bool include_vision = true;
     // ---- LLM ----
     int64_t vocab       = 151936;
     int64_t hidden      = 5120;

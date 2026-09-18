@@ -294,3 +294,9 @@ BUILD DEPENDENCY RELEASE BLOCKER:
     follow-up only; consolidated compilation and real pressure proof pending.
 [ ] Account LTX image decode/resize working storage and remaining tokenizer
     container memory within authoritative host admission.
+
+[x] Prove plain SDXL UNet larger than host domain using the actual daemon:
+    build9 normal/4GiB/3GiB each4/4 outputs, exact pixel parity; one-slot
+    fallback observed at3GiB, no capacity excess or scoped tripwires.
+[ ] Extend bounded host proof to transformed LoRA/FP8 sources, GPU streaming,
+    cancellation/replacement and other required families.

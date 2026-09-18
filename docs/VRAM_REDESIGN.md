@@ -2160,3 +2160,52 @@ The next source batch includes shared component demand pricing (f6c3ce73),
 physical video-concurrency-sized NVENC pools, text-only H3 encoder component
 selection, full SDXL host recipe composition, and funded image preparation.
 These source changes have no build or workload proof yet.
+
+### Pending native video capacity and H3 text-only shape checkpoint
+
+The next source batch sizes retained NVENC sessions from eligible encoding lanes
+capped by the physical card's configured video concurrency. Build 9 retained four
+4096x4096 sessions on the 5090 despite video:1. Both H3 and LTX retire the session
+synchronously before the encode stage finishes, while the whole-job card
+reservation remains held. GPU policy reload now rejects concurrency or newly
+enabled video cards that exceed the boot-initialized native session capacity.
+This removes unused sessions rather than discounting their measured allocation;
+actual recovered VRAM and performance remain unmeasured until the next boot.
+Implementation: main.cpp, video_encoder.hpp/.cpp, and the dispatcher GPU-policy
+reload preflight. Independent source review passed; no new workload ran yet.
+
+For H3, immutable prepared conditioning now selects a text-only encoder shell
+when its image list is empty. Runtime and metadata replay omit the registered
+vision tower in that shape, and the shared component identity distinguishes
+text-only/image-conditioned and resident/streamed representations. The full
+vision tower remains mandatory for image conditioning; encode rejects an image
+on a text-only shell. Source weights, quantization and text arithmetic are
+unchanged. The omitted original INT8 ConvRot checkpoint vision tensors total
+1135.381 MiB. The exact acquired encoder payload retires before DiT admission;
+shared mandatory phase exclusions remain in force.
+Implementation: minimax_h3_text.hpp/.cpp, minimax_h3_pipeline.hpp/.cpp, and
+h3_resource_plan.cpp. This source is unbuilt/unvalidated. The separate
+fb_release_h3_vision.jsonl fixture sends a real PNG through img2img and must prove
+the full vision path; existing fourteen-job timing fixtures remain unchanged.
+
+Build 9 video 22aed370de634b19bc86ee31d4905574 completed 14 valid outputs with zero
+tripwires; fresh 5s 32.507/34.038s still fail 30s. All three resident TE uploads
+showed 2.203–2.232s CPU-copy wall and 7.486–7.543s summed worker CPU for 25.28 GiB,
+with 1–3 minor faults, zero major faults, and 3.9–7.4ms queue delay. The severe
+build 8 CPU-copy outlier did not recur, so no speculative NUMA/priority change
+was made. Whole-run copy telemetry: 28.977s caller wall, 84.643s worker CPU,
+3106 minor/0 major faults and 313.6ms queue delay. Read-only 1Hz observations are
+stored at /tmp/foxburrow-acceptance-20260917/video9-copy-observer.jsonl.
+
+Build9 plain SDXL bounded-host proof: normal-domain baseline
+2d80c19780aa4a9d8ebe0cac5bd31967,4GiB a2eb82bd66994129a84cb05caeca271e,
+3GiB01d4e2dab3e14a4e902ead65540a5580 each passed4/4 real daemon jobs,
+zero tripwires. verify_host_blocks.py found exact decoded-pixel parity for
+both bounded runs against the baseline; all used resident GPU denoising.
+Actual UNet represented bytes5,134,932,992 exceeded both physical host domains.
+4GiB chose2 funded slots,3GiB required and observed1 slot. Domain sampling
+remained within capacity; post-3GiB idle telemetry was2,137,366,272 resident
+bytes with zero pending. All restarts followed empty active_jobs and clean
+SIGTERM exit; original INI unchanged. This closes only plain untransformed
+SDXL source proof, not FP8/LoRA paging, other families, GPU-streamed paging,
+source replacement or cancellation while block reads are in flight.

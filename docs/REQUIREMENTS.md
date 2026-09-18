@@ -271,6 +271,13 @@ evidence.
     Do not substitute another precision or encoder while diagnosing corruption.
     The production bot's per-job settings are part of the effective configuration.
 
+39. **Automatically rebuild GPUs that cannot recover (September 18).** Detect
+    persistent driver/library execution failures and context corruption, stop
+    scheduling work onto the affected GPU, and escalate bounded recovery to
+    teardown and reconstruction. Do not leave a failed GPU permanently offline
+    awaiting manual intervention or consume every job's retry budget on it.
+    Context recreation must preserve ownership safety; never reset a context
+    while its old library handles, tensors or work may still be used.
 
 ## Continuity
 

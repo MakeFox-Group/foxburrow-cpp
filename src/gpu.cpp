@@ -2069,14 +2069,13 @@ void Gpu::start_recovery_probe(int probe_interval_s) {
                              idx);
                 return;
             }
-            // Probing an abandoned or dying carve is futile (go_online would
-            // refuse anyway) and each tick pays a process-wide emptyCache;
-            // exit and leave the card Offline until restart (round-9 audit).
+            // A poisoned arena cannot be revived by an allocation-only probe.
+            // Request fresh process-owned CUDA state instead.
             if (const auto* a = arena(); a != nullptr && (a->abandoned() || a->failed_completion())) {
                 GpuRecovery::request(idx);
                 recovery_probe_running_.store(false, std::memory_order_release);
                 spdlog::error("[cuda:{}] recovery probe: arena {} — exiting; card "
-                              "stays Offline until restart",
+                              "requests supervised context rebuild",
                               idx, a->abandoned() ? "abandoned" : "poisoned");
                 return;
             }
@@ -2108,12 +2107,13 @@ void Gpu::start_recovery_probe(int probe_interval_s) {
                          idx, cudaGetErrorString(err), interval);
         }
         recovery_probe_running_.store(false, std::memory_order_release);
-        spdlog::info("[cuda:{}] recovery probe: stop requested; exiting", idx);
+        spdlog::info("[cuda:{}] recovery probe: stopped; rebuild_requested={}",
+                     idx, GpuRecovery::requested());
       } catch (const std::exception& e) {
         // A probe failure (e.g. CUDAGuard/emptyCache throwing, or a Boost
         // system_error) must NEVER escape the thread body — an uncaught
-        // exception here would call std::terminate and abort the whole
-        // daemon. Log and swallow so the card just stays offline.
+        // exception here would call std::terminate. Escalate through the
+        // bounded shutdown watcher instead.
         recovery_probe_running_.store(false, std::memory_order_release);
         GpuRecovery::request(idx);
         spdlog::error("[cuda:{}] recovery probe: aborted by exception ({}); "

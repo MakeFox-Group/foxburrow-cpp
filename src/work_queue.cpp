@@ -766,6 +766,18 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
         std::lock_guard lk(mu_);
         auto it = stages_.find(id);
         if (it == stages_.end()) return;
+        // Failure publication is terminal-idempotent under the queue lock.
+        // Composite members can be cancelled or completed independently while
+        // their physical wrapper is unwinding; a late wrapper error must not
+        // overwrite that terminal or emit a contradictory StageFailed event.
+        const auto prior_state = it->second.stage->state();
+        if (prior_state == StageState::Done || prior_state == StageState::Failed
+            || prior_state == StageState::Cancelled) return;
+        if (const auto prior_owner = it->second.owner.lock()) {
+            const auto owner_state = prior_owner->state();
+            if (owner_state == JobState::Done || owner_state == JobState::Failed
+                || owner_state == JobState::Cancelled) return;
+        }
         it->second.stage->set_error(error);
         it->second.stage->set_state(StageState::Failed);
         job_id = it->second.stage->job_id();

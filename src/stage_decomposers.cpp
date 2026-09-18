@@ -42,6 +42,7 @@
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace foxburrow {
 
@@ -754,7 +755,8 @@ private:
 // unlike the VRAM-driven VAE_DECODE_TILED).
 class SdxlDenoiseStage : public Stage {
 public:
-    bool fusion_base_plain() const { return !hires_ && !initial_latent_; }
+    bool fusion_plain() const { return !initial_latent_; }
+    bool fusion_hires() const { return hires_; }
     int fusion_width() const { return width_; }
     int fusion_height() const { return height_; }
     // UNet only. The CLIPs are deliberately NOT kept: text_encode has already
@@ -845,6 +847,16 @@ public:
         set_attempt_id(members_.front()->attempt_id());
         set_service_tier(members_.front()->service_tier());
         set_model_identity(members_.front()->model_identity());
+        requests_.reserve(members_.size());
+        contexts_.reserve(members_.size());
+        for (const auto& member : members_) {
+            const auto job = generate_job_for(*member);
+            requests_.push_back(params_copy_for(*job, member.get()));
+            auto context = SdxlBaseContextRegistry::instance().get(job->attempt_id());
+            if (!context || !context->encoded.valid())
+                throw std::logic_error("SDXL denoise cohort lost prepared conditioning");
+            contexts_.push_back(std::move(context));
+        }
         if (!set_state(StageState::Ready))
             throw std::logic_error("cannot ready SDXL denoise composite");
     }
@@ -856,6 +868,24 @@ public:
         std::vector<StageExecutionMember> result;
         for (const auto& member : members_)
             result.push_back({member->id(), member->job_id(), member->attempt_id()});
+        return result;
+    }
+    std::vector<torch::Tensor> retained_inputs(const StageBus& bus) const override {
+        std::vector<torch::Tensor> result;
+        for (const auto& member : members_) {
+            auto inputs = member->retained_inputs(bus);
+            result.insert(result.end(), inputs.begin(), inputs.end());
+        }
+        return result;
+    }
+    std::vector<std::shared_ptr<PreparedHostStorage>>
+    retain_host_preparations() const override {
+        std::vector<std::shared_ptr<PreparedHostStorage>> result;
+        std::unordered_set<const PreparedHostStorage*> seen;
+        for (const auto& member : members_)
+            for (auto& storage : member->retain_host_preparations())
+                if (storage && seen.insert(storage.get()).second)
+                    result.push_back(std::move(storage));
         return result;
     }
     std::vector<ContentKey> keep_set(const Gpu& card) const override {
@@ -870,37 +900,26 @@ public:
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
-        const auto job = generate_job_for(*members_.front());
-        const auto request = params_copy_for(*job, members_.front().get());
+        const auto& request = requests_.front();
         const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
-        const auto context = SdxlBaseContextRegistry::instance().get(job->attempt_id());
+        const auto& context = contexts_.front();
         if (!prepared || !context || !context->encoded.valid()) return {};
         auto plans = sdxl_denoise_resource_plans(*prepared, context->encoded, request,
-            card, false, members_.front()->fusion_width(), members_.front()->fusion_height(),
+            card, members_.front()->fusion_hires(), members_.front()->fusion_width(),
+            members_.front()->fusion_height(),
             inputs, dispatcher_for_generate()->clip_tokenizer(), static_cast<int>(members_.size()));
         plans.erase(std::remove_if(plans.begin(), plans.end(),
             [](const auto& plan) { return plan.streamed; }), plans.end());
         return plans;
     }
     void run(Lane& lane, StageBus& bus) override {
-        std::vector<GenerateParams> requests;
-        std::vector<std::shared_ptr<SdxlBaseContext>> contexts;
-        requests.reserve(members_.size()); contexts.reserve(members_.size());
-        for (const auto& member : members_) {
-            const auto job = generate_job_for(*member);
-            requests.push_back(params_copy_for(*job, member.get()));
-            auto context = SdxlBaseContextRegistry::instance().get_or_create(job);
-            if (!context->encoded.valid())
-                throw std::logic_error("SDXL fused denoise lost prepared conditioning");
-            contexts.push_back(std::move(context));
-        }
-        auto* pipe = ensure_sdxl_pipeline_for(lane, requests.front());
+        auto* pipe = ensure_sdxl_pipeline_for(lane, requests_.front());
         pipe->set_stage_keep(keep_tokens(lane.card()));
         std::vector<SDXLPipeline::BaseDenoiseBatchItem> items;
         items.reserve(members_.size());
         for (std::size_t i = 0; i < members_.size(); ++i) {
             std::weak_ptr<Stage> weak = members_[i];
-            items.push_back({&requests[i], &contexts[i]->encoded,
+            items.push_back({&requests_[i], &contexts_[i]->encoded,
                 [weak](int step, int total) {
                     if (auto member = weak.lock(); member && total > 0)
                         member->set_progress(100.0 * step / total);
@@ -912,10 +931,21 @@ public:
                     return state == StageState::Cancelled || state == StageState::Failed;
                 }});
         }
-        auto results = pipe->generate_base_batch_no_decode(items);
+        std::vector<torch::Tensor> latents;
+        if (members_.front()->fusion_hires()) {
+            latents.reserve(members_.size());
+            for (const auto& member : members_)
+                latents.push_back(member->take_or_cached(bus, 0, lane.card().device()));
+        }
+        auto results = members_.front()->fusion_hires()
+            ? pipe->generate_hires_batch_no_decode(items, latents)
+            : pipe->generate_base_batch_no_decode(items);
         for (std::size_t i = 0; i < members_.size(); ++i) {
             const auto state = members_[i]->state();
             if (state == StageState::Cancelled || state == StageState::Failed) continue;
+            const auto owner = WorkQueue::instance().get_job_for_stage(members_[i]->id());
+            if (!owner || owner->state() == JobState::Cancelled
+                || owner->state() == JobState::Failed) continue;
             bus.publish(members_[i]->id(), kSlotSdxlXFinal,
                         std::move(results[i].x_final), lane.card().device());
         }
@@ -923,6 +953,8 @@ public:
 private:
     std::vector<std::shared_ptr<SdxlDenoiseStage>> members_;
     std::vector<std::uint64_t> epochs_;
+    std::vector<GenerateParams> requests_;
+    std::vector<std::shared_ptr<SdxlBaseContext>> contexts_;
 };
 
 // ONE final-decode stage for both the base decode (non-hires final, or the base->ESRGAN feed inside a
@@ -1487,14 +1519,15 @@ private:
 
 bool sdxl_denoise_fusion_candidate(const std::shared_ptr<Stage>& stage) {
     const auto denoise = std::dynamic_pointer_cast<SdxlDenoiseStage>(stage);
-    if (!denoise || !denoise->fusion_base_plain()) return false;
+    if (!denoise || !denoise->fusion_plain()) return false;
     const auto job = generate_job_for(*denoise);
     const auto request = params_copy_for(*job, denoise.get());
     const auto sampler = request.sampler.empty()
         ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(request.sampler);
     return sampler && *sampler == Sampler::EulerA
-        && request.init_image.empty() && request.init_mask.empty()
+        && request.init_mask.empty()
         && request.subseed_strength == 0.0f && request.cache_interval <= 1
+        && (!denoise->fusion_hires() || request.hires_cache_interval <= 1)
         && !generate_needs_advanced_cond(request);
 }
 
@@ -1504,6 +1537,7 @@ bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
         return false;
     const auto a = std::dynamic_pointer_cast<SdxlDenoiseStage>(left);
     const auto b = std::dynamic_pointer_cast<SdxlDenoiseStage>(right);
+    if (a->fusion_hires() != b->fusion_hires()) return false;
     if (a->fusion_width() != b->fusion_width() || a->fusion_height() != b->fusion_height())
         return false;
     const auto aj = generate_job_for(*a), bj = generate_job_for(*b);
@@ -1530,6 +1564,10 @@ bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
         && ar.width == br.width && ar.height == br.height && ar.steps == br.steps
         && ar.prediction == br.prediction && ar.zsnr == br.zsnr
         && ar.cache_interval == br.cache_interval && ar.cache_branch_id == br.cache_branch_id
+        && ar.hires_upscale == br.hires_upscale && ar.hires_steps == br.hires_steps
+        && ar.hires_denoise == br.hires_denoise
+        && ar.hires_cache_interval == br.hires_cache_interval
+        && ar.denoising_strength == br.denoising_strength
         && ar.resolved_loras.empty() && br.resolved_loras.empty();
 }
 

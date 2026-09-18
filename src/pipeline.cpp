@@ -2160,7 +2160,7 @@ SDXLPipeline::generate_hires_batch_no_decode(
             if (seed < 0) seed = -seed;
         }
         generators.push_back(make_job_generator(
-            device, static_cast<std::uint64_t>(seed) + 1ULL));
+            device, static_cast<std::uint64_t>(seed) + 0x9E3779B97F4A7C15ULL));
         auto noise = torch::randn({1, 4, h, w}, generators.back(),
             torch::TensorOptions().dtype(torch::kFloat32).device(device));
         auto hydrated = transfer_prepared_tensor(latent.to(torch::kFloat32), device);

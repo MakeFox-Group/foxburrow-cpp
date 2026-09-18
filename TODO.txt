@@ -330,3 +330,16 @@ GPU TIMELINE DECISION — SOURCE OF NEXT OPTIMIZATION
     remaining activation-layout movement, and exact-precision attention kernels.
     Preserve requested numerics and ownership; no implicit FP8/FP4 changes.
     Kernel activity is not SM utilization; the trace does not prove saturation.
+
+EXACT TEXT PROJECTION REUSE
+
+[x] Add stage-owned cross-attention K/V reuse for immutable ordinary SDXL
+    conditioning, including fused base/hires batches. Entries are thread-local
+    to a scope, keyed by layer plus retained exact context identity. No shared
+    module mutation, self-attention reuse, or approximate feature caching.
+[x] The metadata sampler follows the same scope and retains projected tensors
+    through stage exit; its peak and reusable arena trace include their storage.
+    Streamed blocks reload identical weights; entries never alias weight slots.
+    Regional/advanced conditioning and the FP8 shared projection path bypass it.
+[ ] Build, run real massive SDXL workload, compare output hashes against the
+    prior seeded run and throughput. Do not claim a speedup before measurement.

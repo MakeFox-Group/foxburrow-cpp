@@ -31,6 +31,35 @@
 
 namespace foxburrow {
 
+struct UNetTextProjectionScope::State {
+    torch::Tensor context;
+    std::map<const void*, std::pair<torch::Tensor, torch::Tensor>> projections;
+};
+thread_local UNetTextProjectionScope::State* UNetTextProjectionScope::current_ = nullptr;
+UNetTextProjectionScope::UNetTextProjectionScope(const torch::Tensor& context)
+    : state_(std::make_unique<State>()), previous_(current_) {
+    state_->context = context;
+    current_ = state_.get();
+}
+UNetTextProjectionScope::~UNetTextProjectionScope() { current_ = previous_; }
+bool UNetTextProjectionScope::lookup(const void* layer, const torch::Tensor& context,
+                                    torch::Tensor& key, torch::Tensor& value) {
+    if (!current_ || !context.defined() || !current_->context.defined()
+        || !context.is_same(current_->context)) return false;
+    const auto found = current_->projections.find(layer);
+    if (found == current_->projections.end()) return false;
+    key = found->second.first;
+    value = found->second.second;
+    return true;
+}
+void UNetTextProjectionScope::retain(const void* layer, const torch::Tensor& context,
+                                    const torch::Tensor& key, const torch::Tensor& value) {
+    if (current_ && context.defined() && current_->context.defined()
+        && context.is_same(current_->context))
+        current_->projections.insert_or_assign(layer, std::make_pair(key, value));
+}
+
+
 
 namespace {
 
@@ -329,8 +358,11 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
         v = to_v->fp8_gemm_pre(qc).view({B, Tk, H, D}).transpose(1, 2);
     } else {
         q = to_q->forward(x).view({B, Tq, H, D}).transpose(1, 2);
-        k = to_k->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
-        v = to_v->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
+        if (!UNetTextProjectionScope::lookup(this, context, k, v)) {
+            k = to_k->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
+            v = to_v->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
+            UNetTextProjectionScope::retain(this, context, k, v);
+        }
     }
 
     auto out = foxburrow::managed_attention(

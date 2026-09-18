@@ -27,6 +27,27 @@ class HostBlockManifest;
 //   num_res_blocks=2, transformer_depth=[0, 2, 10] (level 0 has no attn),
 //   context_dim=2048, num_head_channels=64, adm_in_channels=2816.
 
+// Stage-local exact projections of immutable text conditioning. The caller
+// guarantees that this tensor and model weights do not change inside the scope.
+// Independent execution threads never share entries; metadata uses this same scope.
+class UNetTextProjectionScope {
+public:
+    explicit UNetTextProjectionScope(const torch::Tensor& immutable_context);
+    ~UNetTextProjectionScope();
+    UNetTextProjectionScope(const UNetTextProjectionScope&) = delete;
+    UNetTextProjectionScope& operator=(const UNetTextProjectionScope&) = delete;
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+    State* previous_;
+    static thread_local State* current_;
+public:
+    static bool lookup(const void* layer, const torch::Tensor& context,
+                       torch::Tensor& key, torch::Tensor& value);
+    static void retain(const void* layer, const torch::Tensor& context,
+                       const torch::Tensor& key, const torch::Tensor& value);
+};
+
 // ---------- DeepCache state ----------
 //
 // Pass an instance into `SDXLUNetImpl::forward()` to enable block-level feature

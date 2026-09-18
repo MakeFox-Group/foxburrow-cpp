@@ -462,6 +462,12 @@ public:
     // request generator; only the immutable UNet forward is widened.
     std::vector<PreDecodeResult> generate_base_batch_no_decode(
         const std::vector<BaseDenoiseBatchItem>& items);
+    // Exact multi-request Euler-Ancestral hires refinement.  Each item supplies
+    // its own pre-noise latent and RNG; the immutable UNet forward alone is
+    // widened across requests.
+    std::vector<PreDecodeResult> generate_hires_batch_no_decode(
+        const std::vector<BaseDenoiseBatchItem>& items,
+        const std::vector<torch::Tensor>& pre_noise_latents);
     GeneratedImage  vae_decode_x_final(const torch::Tensor& x_final_cpu,
                                        int width, int height,
                                        const GenerateParams& req);

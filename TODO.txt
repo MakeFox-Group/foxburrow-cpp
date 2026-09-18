@@ -343,3 +343,15 @@ EXACT TEXT PROJECTION REUSE
     Regional/advanced conditioning and the FP8 shared projection path bypass it.
 [ ] Build, run real massive SDXL workload, compare output hashes against the
     prior seeded run and throughput. Do not claim a speedup before measurement.
+
+TEXT PROJECTION VALIDATION — HIRES TRACE CORRECTION
+
+[x] Build passed. Run ddacc1fab82e4792997af0a515d7f436 failed the first
+    hires cohort allocation commitment (3 errors, 1 interrupted, 8 not run).
+    Stop-on-error worked; daemon was stopped normally. No throughput claim.
+[x] Root cause: metadata batch_width>1 rebuilt the identical text context at
+    the hires boundary, so its cache missed every time; fused execution kept
+    the original context and retained K/V. Remove the redundant reconstruction:
+    hires changes size conditioning only, not text. Metadata now follows the
+    same retained projection lifetime. Do not add arbitrary reservation slack.
+[ ] Rebuild and validate corrected full workload, then compare output artifacts.

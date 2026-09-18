@@ -1636,8 +1636,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             neg.pooled, req.height, req.width, 0, 0, hr_height, hr_width).to(device);
         added_cond_batch = torch::cat({added_cond_neg_hr, added_cond_pos_hr}, /*dim=*/0).to(dtype);
         if (execution_batch > 1) {
-            context_batch = torch::cat({neg.sequence.repeat({execution_batch, 1, 1}),
-                                        pos.sequence.repeat({execution_batch, 1, 1})}, 0).to(dtype);
+            // Text conditioning is already batched above and does not change
+            // with image size. Preserve its identity and stage-owned K/V.
             added_cond_batch = torch::cat({added_cond_neg_hr.repeat({execution_batch, 1}),
                                            added_cond_pos_hr.repeat({execution_batch, 1})}, 0).to(dtype);
         }

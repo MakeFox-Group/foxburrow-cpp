@@ -1,3 +1,18 @@
+H3 CORRUPTION / SUCROSE PARITY — 2026-09-18
+
+[x] Retrieve production output 32450667 read-only. Visible corruption in decoded
+    frames; successful completion and valid MP4 structure did not prove quality.
+[x] Sucrose live config: sage3=true, NVFP4 AWQ text encoder. Compiled H3 defaults
+    match current checkout (only comment differences). Replace local H3 section
+    with those exact two settings; remove local INT8 TE / FBCache overrides.
+[x] Verify SHA256 equality for DiT, NVFP4 TE, INT8 video VAE, FP32 audio VAE,
+    timestep grid and tokenizer. All six identical; no model replacement needed.
+[x] Production job already overrode TE=NVFP4 and FBCache=true. Therefore changing
+    the local default cannot by itself explain or fix the reported corruption.
+[ ] Restart to activate Sucrose-matching H3 defaults.
+[ ] Isolate implementation corruption without altering Sucrose settings/models.
+    Earlier H3 validation video also shows artifacts on visual inspection.
+
 5090 FAMILY EXCLUSION / 5080 HIRES — 2026-09-18
 
 [x] Restore 5080 upscaling in existing INI; hires derives from ESRGAN availability.

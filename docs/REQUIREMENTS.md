@@ -265,6 +265,12 @@ evidence.
     Idle capabilities must not disappear merely because fleet demand hints
     mention another family. Advertised free capacity must respect these limits.
 
+38. **H3 must match Sucrose exactly (September 18).** Use Sucrose's H3
+    settings and model files, including text encoder, DiT, video/audio VAEs,
+    tokenizer and auxiliary model data. Verify file contents, not filenames.
+    Do not substitute another precision or encoder while diagnosing corruption.
+    The production bot's per-job settings are part of the effective configuration.
+
 
 ## Continuity
 

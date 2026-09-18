@@ -6,6 +6,9 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/sdxl_helpers.hpp"
 #include "foxburrow/weights.hpp"
+#include "foxburrow/shared_module_guard.hpp"
+#include "foxburrow/block_prefetcher.hpp"
+#include <c10/util/ScopeExit.h>
 
 #include "foxburrow/esrgan_common.hpp"
 #include "foxburrow/fp8_quant.hpp"
@@ -33,6 +36,14 @@ namespace foxburrow {
 
 torch::Tensor sdxl_vae_decode_tensor(AutoencoderKL& vae, const torch::Tensor& latent,
     int tile, int overlap, int batch) {
+    const auto device = vae->stream_host ? vae->execution_device : latent.device();
+    SharedModuleGuard guard(vae->mutation_mu, device, vae->stream_host
+        ? SharedModuleGuard::Mode::Exclusive : SharedModuleGuard::Mode::Shared);
+    const auto cleanup = c10::make_scope_exit([&] {
+        if (vae->stream_host) vae->stream_session.reset();
+        else if (device.is_cuda()) record_module_stream(*vae, device);
+    });
+    if (vae->stream_host) vae->begin_stream_session(false, device);
     auto z = latent.to(torch::kFloat32) / kSDXLScalingFactor;
     auto image = tiled_vae_decode(vae, z, tile, overlap, batch);
     auto nonfinite = torch::full({1}, std::numeric_limits<int>::max(), image.options().dtype(torch::kInt32));
@@ -49,6 +60,14 @@ torch::Tensor sdxl_vae_decode_tensor(AutoencoderKL& vae, const torch::Tensor& la
 
 torch::Tensor sdxl_vae_encode_tensor(AutoencoderKL& vae, const torch::Tensor& image01,
     c10::ScalarType output_dtype, int tile, int overlap, int batch) {
+    const auto device = vae->stream_host ? vae->execution_device : image01.device();
+    SharedModuleGuard guard(vae->mutation_mu, device, vae->stream_host
+        ? SharedModuleGuard::Mode::Exclusive : SharedModuleGuard::Mode::Shared);
+    const auto cleanup = c10::make_scope_exit([&] {
+        if (vae->stream_host) vae->stream_session.reset();
+        else if (device.is_cuda()) record_module_stream(*vae, device);
+    });
+    if (vae->stream_host) vae->begin_stream_session(true, device);
     auto image = image01.mul(2.0f).sub(1.0f);
     auto mean = tiled_vae_encode_mean(vae, image, tile, overlap, batch);
     return (mean * kSDXLScalingFactor).to(output_dtype);

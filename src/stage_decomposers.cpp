@@ -1,3 +1,4 @@
+#include "foxburrow/vae_cache.hpp"
 #include "foxburrow/h3_resource_plan.hpp"
 #include "foxburrow/stage_decomposers.hpp"
 #include "foxburrow/runtime_tuning.hpp"
@@ -832,7 +833,10 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
             throw std::logic_error("VAE decode planning requires one retained latent");
         append_input_layout(inputs.front());
     }
-    const auto key = card.uuid() + input_key + ":" + req.prepared_sdxl->commitment() + ":" +
+    const auto stream_key = ":stream=" + std::to_string(runtime_tuning().stream_always("sdxl_vae"))
+        + ":depth=" + std::to_string(runtime_tuning().prefetch_depth_override)
+        + ":default-depth=" + std::to_string(dispatcher_for_generate() ? dispatcher_for_generate()->defaults().prefetch_depth : 1);
+    const auto key = card.uuid() + input_key + stream_key + ":" + req.prepared_sdxl->commitment() + ":" +
         std::to_string(width) + ":" + std::to_string(height) + ":" + std::to_string(max_batch) + ":" +
         std::to_string(req.vae_tile_size) + ":" + std::to_string(req.vae_tile_overlap) + ":" +
         std::to_string(workspace) + ":" + std::to_string(at::globalContext().deterministicCuDNN()) + ":" +
@@ -860,7 +864,7 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
                 (!req.prepared_inpaint->active && !req.prepared_inpaint->full_res));
         const bool share_template = plain_request &&
             (!encode || !source_prepared_pixels || req.prepared_inpaint->encode_image.device().is_cpu());
-        const auto template_key = card.uuid() + input_key + ":vae=" + prepared->vae_commitment
+        const auto template_key = card.uuid() + input_key + stream_key + ":vae=" + prepared->vae_commitment
             + ":encode=" + std::to_string(encode)
             + ":prepared-pixels=" + std::to_string(source_prepared_pixels)
             + ":dtype=" + std::to_string(static_cast<int>(prepared->vae_dtype))
@@ -897,7 +901,11 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
                 source_prepared_pixels, encode ? torch::Tensor{} : inputs.front());
         }
         const auto components = stage.keep_set(card);
-        for (auto& plan : plans) plan.retained_components = components;
+        for (auto& plan : plans) {
+            plan.retained_components = components;
+            if (plan.streamed)
+                for (auto& key : plan.retained_components) key = sdxl_vae_streamed_key(key);
+        }
         return plans;
     });
 }

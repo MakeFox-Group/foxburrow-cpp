@@ -1729,3 +1729,32 @@ assignment rechecks card power under the queue lock. H3 adaLN casts now occur
 only for consumed modulation components, preserving arithmetic and precision.
 Planner bootstrap now establishes a missing CUDA context before device-guard
 queries, resolving the second identified driver-201 backtrace source.
+
+Build-4 lifecycle run `d33d74da564d41e39804150c7af3e199` PASSED: cancellation
+at accepted, LOAD_CHECKPOINT, TEXT_ENCODE, DENOISE_BASE, VAE_DECODE; reconnect
+with actual current-epoch cancellation; retired-attempt resubmission rejection;
+old-epoch and bare WebSocket cancellation rejection; old-epoch REST409; all five
+replacement generations and an independent follow-up completed. No scoped
+tripwires or reservation imbalance. This does not prove GPU fault recovery.
+
+Current source work is SDXL VAE prepared-host binding/streaming. Build-4 40-step
+hires acceptance is running while that coherent batch finishes.
+
+Consolidated next batch source ready: SDXL VAE now binds funded prepared CPU
+weights directly, removes GPU-to-host capture and whole-checkpoint retention,
+and supports shared block streaming for encode/decode with protected sessions.
+Plans enumerate resident/streamed spatial variants and price each actual tile
+batch forward. Added VAE parity fixtures. Staging workers now roll back boot
+resources and contain affinity setup exceptions on startup failure. Unbuilt.
+
+Build-4 40-step massive hires run `fed19f5709c94f0daf6abf7f4dd68419` completed
+4/4 correct outputs, zero scoped tripwires, but FAILED throughput: 29.103s cohort,
+7.276s/image, individual latency27.457–29.093s. Geometry1024x1024 base40steps,
+2048x2048 hires15steps at strength0.33. Original INI fp8=false was preserved.
+
+Known remaining host-law gaps from source audit: compound prerequisite A+B can
+exceed the total physical host domain even if each separately fits, producing
+retry churn; individual oversized masters need a smaller bounded preparation
+representation. CPU image/auxiliary metadata allocations need broader explicit
+accounting. Existing working sets fit this host, but that does not prove the
+universal host admission requirement. No capacity bypass was introduced.

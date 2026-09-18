@@ -182,7 +182,8 @@ SEPTEMBER 17 — NEXT CONSOLIDATED SOURCE BATCH (NOT YET BUILT)
 [x] Share exact eligible SDXL denoise metadata plans; coalesce concurrent builds
     and measure actual build/reuse cost. Keep live placement/claims independent.
 [ ] Prove the new staging throughput and resident/streamed CLIP parity.
-[ ] Complete SDXL VAE streaming and prepared host binding.
+[x] Complete SDXL VAE streaming and prepared host binding source.
+[ ] Prove VAE parity and pressure through the real daemon.
 
 Build-4 video evidence in progress: eight H3 jobs returned valid decoded video
 and audio; cached 5s was 27.963s request-to-result, fresh 5s was 46.166/57.662s.
@@ -197,3 +198,9 @@ September 17/18 build-4 completed evidence:
 [x] Actual C# bot persisted a 768x1024 20-step SDXL image and four nonzero
     GPU queue_stages rows; stale cancellation survived and current cancellation
     received daemon acknowledgement. Full scheduler/recovery proof remains open.
+
+[x] Prove cancellation at accepted/checkpoint/text/denoise/VAE phases, reconnect,
+    retired-attempt rejection, stale WS/REST cancellation fencing and successful
+    replacements through real daemon API (d33d74da564d41e39804150c7af3e199).
+    Five replacements and subsequent work completed; no reservation imbalance or
+    scoped tripwires. GPU fault/recovery remains a separate unproven gate.

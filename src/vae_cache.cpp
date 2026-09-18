@@ -14,6 +14,8 @@
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/weights.hpp"
+#include "foxburrow/shared_module_guard.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -32,15 +34,17 @@ ComponentPayloadHash vae_residency_payload(const ComponentPayloadHash& weights,
 }
 
 
-namespace {
-
-}  // namespace
+ContentKey sdxl_vae_streamed_key(ContentKey key) {
+    key.hash = payload_hash_of(key.hash.digest.hex() + ":vae-streamed");
+    return key;
+}
 
 LoadedVAE VAECache::get(const ModelSource& weights,
                         const std::string& prefix,
                         torch::Device device,
                         std::string label,
-                        std::optional<c10::ScalarType> dtype_override)
+                        std::optional<c10::ScalarType> dtype_override,
+                        std::shared_ptr<const Weights> prepared, bool streamed)
 {
     // Resolve the compute dtype: per-request override wins, else the
     // configured default for this prefix (standalone vs embedded).
@@ -54,22 +58,14 @@ LoadedVAE VAECache::get(const ModelSource& weights,
         vae_dtype,
         /*source=*/ weights,
         /*ckpt_pin=*/ nullptr,
-        // BY VALUE, not by reference. The master STORES this closure and
-        // re-invokes it every time the device copy is re-materialised after an
-        // eviction -- long after this frame is gone. It captures the SOURCE
-        // (a path), not a file: the file is read here, transiently, and dies
-        // when this lambda returns. Nothing keeps ~161 MiB of VAE bytes in
-        // host RAM between loads -- the master's device copy is the cache.
-        [weights, prefix](AutoencoderKL& model, torch::Device dev, c10::ScalarType dt) {
-            auto f = weights.read();
-            return load_state_dict_with_prefix(*model, *f, prefix, dev, dt);
-        });
+        std::move(prepared), streamed);
 }
 
 LoadedVAE VAECache::get_embedded(const std::shared_ptr<const SDXLCheckpoint>& ckpt,
                                   torch::Device device,
                                   std::string label,
-                                  std::optional<c10::ScalarType> dtype_override)
+                                  std::optional<c10::ScalarType> dtype_override,
+                        std::shared_ptr<const Weights> prepared, bool streamed)
 {
     // Embedded VAE always carries the SDXLCheckpoint's "embedded" qualifier
     // and uses the embedded_dtype_ default (standalone_dtype_ is for
@@ -89,9 +85,7 @@ LoadedVAE VAECache::get_embedded(const std::shared_ptr<const SDXLCheckpoint>& ck
         vae_dtype,
         /*source=*/ {},
         /*ckpt_pin=*/ ckpt,
-        [vae_bag](AutoencoderKL& model, torch::Device dev, c10::ScalarType dt) {
-            return vae_bag->load_into(*model, dev, dt);
-        });
+        std::move(prepared), streamed);
 }
 
 // The VAE master. One per (identity, qualifier, dtype); the per-card
@@ -108,27 +102,15 @@ LoadedVAE VAECache::get_embedded(const std::shared_ptr<const SDXLCheckpoint>& ck
 class VaeModel final : public Model<AutoencoderKL> {
 public:
     VaeModel(ContentKey key, std::string label, c10::ScalarType dtype,
-             std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
-             const char* subkind, VAECache::VaeLoadFn loader)
+             const char* subkind, std::shared_ptr<const Weights> prepared, bool streamed)
         : Model<AutoencoderKL>(std::move(key)), label_(std::move(label)),
-          dtype_(dtype), ckpt_pin_(std::move(ckpt_pin)),
-          subkind_(subkind), loader_(std::move(loader)) {}
+          dtype_(dtype),
+          subkind_(subkind), streamed_(streamed) {
+        if (!prepared) throw std::logic_error("VAE requires its committed prepared host representation");
+        this->set_master(std::move(prepared));
+    }
 
-    // HOST MASTER, captured on the first load — this used to return a flat 0.
-    //
-    // Zero host bytes had two costs, both measured on the 5070. The loader read
-    // and re-parsed the safetensors file on EVERY device load: ~645 ms for a
-    // ~160 MiB VAE, which is disk speed, not PCIe speed. And a master reporting
-    // zero bytes is a reap_dead candidate the moment it has no device copy, so
-    // it was also being thrown away between jobs. A single enhance job paid it
-    // twice -- 645 ms at vae_encode_hires and 616 ms again at vae_decode_final,
-    // because the UNet load in between evicted the device copy.
-    //
-    // Once captured, the master is the honest per-entry answer: the pool budgets
-    // it, evicts it by the same rules as everything else, and reap_dead leaves
-    // it alone. Later loads are an H2D from RAM with no disk read, no header
-    // parse and no dtype conversion -- the same conversion upscale, bgremove and
-    // the Anima VAE already had.
+    [[nodiscard]] bool streamed() const noexcept override { return streamed_; }
     std::size_t host_bytes() const noexcept override {
         const auto m = this->master();
         return m ? m->bytes() : 0;
@@ -162,40 +144,31 @@ protected:
         // a previous override left behind).
         ComponentLoadScope load_scope(StageKind::LOAD_VAE, label_);
 
-        auto model = std::make_shared<AutoencoderKL>(/*include_encoder=*/true);
+        torch::NoGradGuard no_grad;
+        std::shared_ptr<AutoencoderKL> model;
+        { ShapeModuleConstructionScope shape; model = std::make_shared<AutoencoderKL>(true); }
         const auto t0_load = std::chrono::steady_clock::now();
-        const auto before = allocated_bytes_on(dev);
-        // NAME THE OCCUPANT. This path calls allocate_storage_on directly rather
-        // than going through load_module_from_weights, so nothing else opens the
-        // scope -- and an unnamed fill is refused a slot entirely (see
-        // Arena::plan_fill), which would leave the VAE on the slow band path
-        // forever. The same composition as the residency row, so the slot and
-        // the row agree on who is in there.
-        fb::WeightTenantScope _fb_tenant(component_tenant(label_, subkind_));
-        // WARM PATH: restore from the host master. Same tenant scope, same
-        // allocation site -- only the SOURCE of the bytes differs.
         const auto host = this->master();
-        LoadStats stats;
-        if (host) {
-            load_module_from_weights(*model, *host, dev, dtype_, "VAE",
-                                     component_tenant(label_, subkind_));
-        } else {
-            allocate_storage_on(**model, dev, dtype_);
-            if (dev.is_cuda()) { c10::cuda::CUDAGuard gd(dev); at::cuda::getCurrentCUDAStream(dev.index()).synchronize(); }
-            stats = loader_(*model, dev, dtype_);
-            if (dev.is_cuda()) { c10::cuda::CUDAGuard gd(dev); at::cuda::getCurrentCUDAStream(dev.index()).synchronize(); }
-            // CAPTURE ONCE, from whatever the loader produced -- so the master
-            // cannot disagree with what a cold load would have built. One D2H of
-            // ~160 MiB buys every later load on this card and every other card.
-            this->set_master(std::make_shared<const Weights>(
-                capture_module_to_host(**model, std::string(subkind_) + ":" + label_, dtype_,
-                    ModelCache::system().pool_for(this->key().type()).storage_allocator(this->key()))));
-        }
-        const auto after = allocated_bytes_on(dev);
-
-        const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
-        const std::size_t module_bytes = resident_module_bytes(**model, dev);
-        const std::size_t measured     = std::max(delta_bytes, module_bytes);
+        const auto tenant = component_tenant(label_, subkind_) +
+            (streamed_ ? ":streamed:" + key().hash.digest.hex() : "");
+        if (streamed_) {
+            const auto bind = [&](auto entries) {
+                for (const auto& entry : entries) {
+                    const auto& target = entry.value();
+                    const auto* source = host->get(entry.key());
+                    if (!source || source->sizes() != target.sizes() || source->scalar_type() != dtype_)
+                        throw std::logic_error("VAE prepared streaming tensor differs: " + entry.key());
+                    bind_inference_tensor(target, at::empty_strided(source->sizes(), source->strides(),
+                        source->options().device(at::kMeta)));
+                }
+            };
+            bind((*model)->named_parameters(true)); bind((*model)->named_buffers(true));
+            (*model)->stream_host = host;
+            (*model)->stream_tenant = tenant;
+        } else load_module_from_weights(*model, *host, dev, dtype_, "VAE", tenant);
+        (*model)->execution_device = dev;
+        (*model)->eval();
+        const std::size_t measured = resident_module_bytes(**model, dev);
 
         // 7.6.4 bandwidth-ledger feed -- the VAE's H2D load is a real upstream
         // PCIe sample, exactly like the UNet/CLIP loads. Preserved verbatim.
@@ -208,18 +181,12 @@ protected:
                     sw, static_cast<double>(measured) / load_ms, /*dirty=*/false);
             }
         }
-        spdlog::info("  [VAE] loaded {} params, {} buffers ({:.1f} MiB on {}) missing={} mismatched={}",
-                     stats.params_loaded, stats.buffers_loaded,
-                     measured / (1024.0 * 1024.0), dev.str(),
-                     stats.missing.size(), stats.shape_mismatches.size());
-
-        // Record `measured`, the same number the log line above prints, not the
-        // bare module footprint. module_bytes.hpp states the contract as
-        // "callers take max(...) so the registry never under-counts", and
-        // UnetModel and ComponentModel both follow it — the VAE recorded the
-        // floor while logging the max, so an operator read one MiB figure in the
-        // load line and a different one on /vram for the same entry.
-        DeviceCopy copy(model, measured);
+        spdlog::info("  [VAE] ready {:.1f} MiB on {} streamed={}",
+            measured / (1024.0 * 1024.0), dev.str(), streamed_);
+        DeviceCopy copy(model, measured, streamed_ ? DeviceCopy::Form::Streamed : DeviceCopy::Form::Full,
+            streamed_ ? host->bytes() : measured);
+        (*model)->mutation_mu = copy.mutation_mu_ptr();
+        publish_writer_fence((*model)->mutation_mu, dev);
         if (g.has_residency()) {
             ComponentTenancy re;
             re.family  = "vae";
@@ -227,6 +194,7 @@ protected:
             re.label   = label_;
             re.bytes   = measured;
             re.payload = key().hash;
+            re.tenant = tenant;
             // KEEP-BIAS for the standalone override VAE, from [type-sdxl-vae].
             //
             // It is a FLEET CONSTANT: one ~161 MiB sdxl-vae-fp16-fix that [vae]
@@ -265,9 +233,8 @@ protected:
 private:
     std::string                           label_;
     c10::ScalarType                       dtype_;
-    std::shared_ptr<const SDXLCheckpoint> ckpt_pin_;
     const char*                           subkind_;
-    VAECache::VaeLoadFn                   loader_;
+    bool streamed_;
 };
 
 LoadedVAE VAECache::load_or_get_internal(
@@ -278,9 +245,9 @@ LoadedVAE VAECache::load_or_get_internal(
     c10::ScalarType vae_dtype,
     const ModelSource& source,
     std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
-    const VaeLoadFn& loader)
+    std::shared_ptr<const Weights> prepared, bool streamed)
 {
-    Key k{identity, qualifier, device.str(), static_cast<int>(vae_dtype)};
+    Key k{identity, qualifier, device.str(), streamed, static_cast<int>(vae_dtype)};
 
     const bool is_standalone = qualifier.empty();
     const bool is_embedded   = (qualifier == "embedded" || qualifier == "first_stage_model.");
@@ -303,12 +270,13 @@ LoadedVAE VAECache::load_or_get_internal(
     ContentKey ckey;
     ckey.ref  = ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, label};
     ckey.hash = vae_residency_payload(payload, qualifier, vae_dtype);
+    if (streamed) ckey = sdxl_vae_streamed_key(ckey);
 
     auto& gpu = Gpus::instance().card(device.index());
     auto master = ModelCache::system().pool_for(ckey.type()).get_or_produce(
         ckey, [&]() -> std::shared_ptr<ModelBase> {
             return std::make_shared<VaeModel>(ckey, label, vae_dtype,
-                                              ckpt_pin, subkind, loader);
+                                              subkind, prepared, streamed);
         });
 
     // Index the pointer-identity the cross-GPU picker and the CM drop path still
@@ -357,7 +325,7 @@ bool VAECache::has_entry(const std::string& identity, const std::string& qualifi
     const std::string dev = device.str();
     std::shared_lock rl(meta_mu_);
     for (const auto& [k, ckey] : key_index_) {
-        if (k.identity != identity || k.qualifier != qualifier || k.device_str != dev) continue;
+        if (k.streamed || k.identity != identity || k.qualifier != qualifier || k.device_str != dev) continue;
         auto m = ModelCache::system().pool_for(ckey.type()).get(ckey);
         if (m && m->resident_on(Gpus::instance().card(device.index()))) return true;
     }

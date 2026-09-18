@@ -1,5 +1,8 @@
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/vae.hpp"
+#include "foxburrow/block_prefetcher.hpp"
+#include "foxburrow/weights.hpp"
+#include "foxburrow/module_load.hpp"
 #include "foxburrow/vae_common.hpp"
 
 #include "foxburrow/state_dict_loader.hpp"
@@ -180,18 +183,6 @@ VAEDecoderImpl::VAEDecoderImpl() {
     conv_out = register_module("conv_out", make_conv3x3(final_ch, out_channels));
 }
 
-torch::Tensor VAEDecoderImpl::forward(const torch::Tensor& z) {
-    auto h = conv_in->forward(z);
-    h = mid->forward(h);
-    // Execute stages from highest index DOWN to 0.
-    for (int i = static_cast<int>(up->size()) - 1; i >= 0; --i) {
-        h = up[i]->as<VAEUpStageImpl>()->forward(h);
-    }
-    h = torch::silu(norm_out->forward(h));
-    h = conv_out->forward(h);
-    return h;
-}
-
 // ---------- Downsample (asymmetric pad + stride-2 conv) ----------
 
 VAEDownsampleImpl::VAEDownsampleImpl(int channels) {
@@ -261,17 +252,6 @@ VAEEncoderImpl::VAEEncoderImpl() {
     conv_out = register_module("conv_out", make_conv3x3(cur_in, 2 * z_channels));
 }
 
-torch::Tensor VAEEncoderImpl::forward(const torch::Tensor& x) {
-    auto h = conv_in->forward(x);
-    for (size_t i = 0; i < down->size(); ++i) {
-        h = down[i]->as<VAEDownStageImpl>()->forward(h);
-    }
-    h = mid->forward(h);
-    h = torch::silu(norm_out->forward(h));
-    h = conv_out->forward(h);
-    return h;
-}
-
 // ---------- AutoencoderKL ----------
 
 AutoencoderKLImpl::AutoencoderKLImpl(bool include_encoder) : has_encoder_(include_encoder) {
@@ -283,20 +263,94 @@ AutoencoderKLImpl::AutoencoderKLImpl(bool include_encoder) : has_encoder_(includ
     }
 }
 
+std::vector<AutoencoderKLImpl::StreamBlock> AutoencoderKLImpl::stream_blocks(bool encode) {
+    if (encode) {
+        if (!has_encoder_) throw std::logic_error("VAE encoder was not constructed");
+        std::vector<StreamBlock> blocks{{"encoder.conv_in.", encoder->conv_in.ptr()}};
+        for (std::size_t i = 0; i < encoder->down->size(); ++i)
+            blocks.emplace_back("encoder.down." + std::to_string(i) + ".", encoder->down[i]);
+        blocks.emplace_back("encoder.mid.", encoder->mid.ptr());
+        blocks.emplace_back("encoder.norm_out.", encoder->norm_out.ptr());
+        blocks.emplace_back("encoder.conv_out.", encoder->conv_out.ptr());
+        blocks.emplace_back("quant_conv.", quant_conv.ptr());
+        return blocks;
+    }
+    std::vector<StreamBlock> blocks{{"post_quant_conv.", post_quant_conv.ptr()},
+        {"decoder.conv_in.", decoder->conv_in.ptr()}, {"decoder.mid.", decoder->mid.ptr()}};
+    for (int i = static_cast<int>(decoder->up->size()) - 1; i >= 0; --i)
+        blocks.emplace_back("decoder.up." + std::to_string(i) + ".", decoder->up[i]);
+    blocks.emplace_back("decoder.norm_out.", decoder->norm_out.ptr());
+    blocks.emplace_back("decoder.conv_out.", decoder->conv_out.ptr());
+    return blocks;
+}
+
+void AutoencoderKLImpl::begin_stream_session(bool encode, torch::Device device) {
+    if (!stream_host || stream_session)
+        throw std::logic_error("VAE streaming session requires an idle prepared representation");
+    std::vector<StreamedBlockSequence::Block> blocks;
+    for (auto& [prefix, module] : stream_blocks(encode)) {
+        std::vector<std::pair<torch::Tensor, torch::Tensor>> tensors;
+        const auto collect = [&](auto entries) {
+            for (const auto& entry : entries) {
+                const auto& target = entry.value();
+                if (!target.defined() || !target.numel()) continue;
+                const auto* source = stream_host->get(prefix + entry.key());
+                if (!source || source->sizes() != target.sizes() || source->scalar_type() != target.scalar_type())
+                    throw std::logic_error("VAE streaming source differs: " + prefix + entry.key());
+                tensors.emplace_back(target, *source);
+            }
+        };
+        collect(module->named_parameters(true)); collect(module->named_buffers(true));
+        blocks.push_back({prefix, module, "sdxl-vae-block",
+            [tensors, device] {
+                for (const auto& [target, source] : tensors)
+                    bind_inference_tensor(target, transfer_prepared_tensor(source, device));
+            },
+            [tensors] {
+                for (const auto& [target, source] : tensors)
+                    bind_inference_tensor(target, at::empty_strided(source.sizes(), source.strides(),
+                        source.options().device(at::kMeta)));
+            }});
+    }
+    stream_session = std::make_shared<StreamedBlockSequence>(stream_host, device,
+        stream_host->dtype(), stream_tenant, std::move(blocks));
+}
+
 torch::Tensor AutoencoderKLImpl::decode(const torch::Tensor& z) {
-    auto h = post_quant_conv->forward(z);
-    return decoder->forward(h);
+    if (z.is_meta()) ++planned_forwards;
+    if (stream_host && !stream_session) throw std::logic_error("VAE decode has no streaming session");
+    auto h = z;
+    const std::size_t count = decoder->up->size();
+    const auto step = [&](std::size_t index) {
+        if (index == 0) h = post_quant_conv->forward(h);
+        else if (index == 1) h = decoder->conv_in->forward(h);
+        else if (index == 2) h = decoder->mid->forward(h);
+        else if (index < 3 + count) h = decoder->up[count - 1 - (index - 3)]->as<VAEUpStageImpl>()->forward(h);
+        else if (index == 3 + count) h = torch::silu(decoder->norm_out->forward(h));
+        else h = decoder->conv_out->forward(h);
+    };
+    if (stream_session) stream_session->run(0, count + 5, step);
+    else for (std::size_t i = 0; i < count + 5; ++i) step(i);
+    return h;
 }
 
 torch::Tensor AutoencoderKLImpl::encode_mean(const torch::Tensor& x) {
-    if (!has_encoder_) {
-        throw std::runtime_error("AutoencoderKL::encode_mean: encoder not loaded "
-                                 "(construct with include_encoder=true)");
-    }
-    auto h = encoder->forward(x);                      // [B, 8, h, w]
-    auto moments = quant_conv->forward(h);             // [B, 8, h, w]
-    auto chunks = moments.chunk(2, /*dim=*/1);
-    return chunks[0];                                  // mean only — img2img convention
+    if (!has_encoder_) throw std::logic_error("VAE encoder was not constructed");
+    if (x.is_meta()) ++planned_forwards;
+    if (stream_host && !stream_session) throw std::logic_error("VAE encode has no streaming session");
+    auto h = x;
+    const std::size_t count = encoder->down->size();
+    const auto step = [&](std::size_t index) {
+        if (index == 0) h = encoder->conv_in->forward(h);
+        else if (index <= count) h = encoder->down[index - 1]->as<VAEDownStageImpl>()->forward(h);
+        else if (index == count + 1) h = encoder->mid->forward(h);
+        else if (index == count + 2) h = torch::silu(encoder->norm_out->forward(h));
+        else if (index == count + 3) h = encoder->conv_out->forward(h);
+        else h = quant_conv->forward(h);
+    };
+    if (stream_session) stream_session->run(0, count + 5, step);
+    else for (std::size_t i = 0; i < count + 5; ++i) step(i);
+    return h.chunk(2, 1)[0];
 }
 
 // ---------- Build helper ----------

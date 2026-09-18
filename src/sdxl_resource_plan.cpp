@@ -1,3 +1,4 @@
+#include "foxburrow/vae_cache.hpp"
 #include "foxburrow/sdxl_resource_plan.hpp"
 
 #include "foxburrow/convolution_plan.hpp"
@@ -91,6 +92,16 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     torch::NoGradGuard no_grad;
     std::size_t resident = 0, upload = 0;
     auto model = make_sdxl_vae_shape(prepared, resident, upload);
+    std::size_t maximum_block = 0, branch_upload = 0;
+    for (const auto& [prefix, block] : model->stream_blocks(encode)) {
+        (void)prefix;
+        const auto layout = module_layout(*block, prepared.vae_dtype);
+        maximum_block = std::max(maximum_block, layout.bytes);
+        for (const auto& parameter : block->parameters())
+            branch_upload = checked_resource_add(branch_upload, parameter.nbytes());
+        for (const auto& buffer : block->buffers())
+            branch_upload = checked_resource_add(branch_upload, buffer.nbytes());
+    }
     // Bus latents are already physically charged; CPU image sources have no
     // device storage until the exact upload expression below executes.
     torch::Tensor external;
@@ -116,6 +127,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             plan.tile_batch = batch;
             plan.resident_weights_bytes = resident;
             plan.initial_h2d_bytes = upload;
+            model->planned_forwards = 0;
             MetaAllocationTraceScope trace(512, true);
             MetaOperatorPlanningScope operators(card.cuda_index(), plan,
                 fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
@@ -137,7 +149,28 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             plan.activation_bytes = trace.peak_bytes();
             plan.workspace_reuse_bytes = trace.graph_pool_bytes();
             plan.complete = true;
-            alternatives.push_back(std::move(plan));
+            if (!runtime_tuning().stream_always("sdxl_vae")) alternatives.push_back(plan);
+            const auto* dispatcher = dispatcher_for_generate();
+            const int forced_depth = runtime_tuning().prefetch_depth_override;
+            const int maximum_depth = forced_depth > 0 ? forced_depth
+                : (dispatcher ? std::max(1, dispatcher->defaults().prefetch_depth) : 1);
+            const auto layout = tensor_layout({{"sdxl-vae-block", c10::kByte,
+                {static_cast<std::int64_t>(maximum_block)}}});
+            for (int depth = forced_depth > 0 ? maximum_depth : 1; depth <= maximum_depth; ++depth) {
+                auto streamed = plan;
+                streamed.streamed = true;
+                streamed.prefetch_depth = depth;
+                streamed.representation += ":stream=" + std::to_string(depth);
+                for (auto& key : streamed.retained_components) key = sdxl_vae_streamed_key(key);
+                streamed.resident_weights_bytes = 0;
+                streamed.initial_h2d_bytes = 0;
+                streamed.h2d_bytes_per_forward = branch_upload;
+                streamed.forward_count = model->planned_forwards;
+                streamed.streaming_layouts = {{"sdxl-vae-block", layout.hash, maximum_block}};
+                streamed.streaming_ring_bytes = checked_resource_mul(maximum_block,
+                    static_cast<std::size_t>(depth + 1));
+                alternatives.push_back(std::move(streamed));
+            }
             if (batch == 1) break;
         }
     }

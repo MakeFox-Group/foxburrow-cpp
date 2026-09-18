@@ -615,6 +615,10 @@ AutoencoderKL SDXLPipeline::get_vae() {
   // PIN-OR-RETRY — see get_clip_l. A displaced VAE decodes a wrong-but-
   // plausible image the tripwire cannot see; the retry re-fetches from the
   // cache (fresh copy once the raced eviction completes).
+  if (!prepared_unet_ || !prepared_unet_->vae_representation)
+      throw std::logic_error("VAE execution preceded committed CPU preparation");
+  const auto* plan = StageResourcePlanScope::current();
+  const bool streamed = plan && plan->streamed;
   for (int attempt = 0; ; ++attempt) {
     LoadedVAE handle;
     if (vae_override_) {
@@ -625,10 +629,12 @@ AutoencoderKL SDXLPipeline::get_vae() {
         // job 31956731 (lactose) logged LOAD_UNET and DENOISE_BASE rows as "sdxl-vae-fp16-fix".
         set_stage_vae_model(vae_override_->path().stem().string());
         handle = global_vae_cache().get(
-            vae_override_, "", device_, label_, vae_dtype_override_);
+            vae_override_, "", device_, label_, vae_dtype_override_,
+            prepared_unet_->vae_representation, streamed);
     } else if (sdxl_ckpt_ && sdxl_ckpt_->vae) {
         handle = global_vae_cache().get_embedded(
-            sdxl_ckpt_, device_, label_, vae_dtype_override_);
+            sdxl_ckpt_, device_, label_, vae_dtype_override_,
+            prepared_unet_->vae_representation, streamed);
     } else {
         throw std::runtime_error(
             "SDXLPipeline::get_vae: no override VAE and no embedded VAE "

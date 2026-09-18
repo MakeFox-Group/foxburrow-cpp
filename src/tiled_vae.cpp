@@ -211,7 +211,7 @@ torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
 torch::Tensor tiled_vae_decode(AutoencoderKL& vae, const torch::Tensor& z,
                                int tile_size, int overlap, int tile_batch) {
     auto params = vae->parameters();   // keep the vector alive
-    auto dev = params.front().device();
+    auto dev = vae->stream_host ? vae->execution_device : params.front().device();
     auto dt  = params.front().scalar_type();
     return tiled_vae_decode_impl(
         z, tile_size, overlap,
@@ -388,7 +388,7 @@ torch::Tensor tiled_vae_encode_mean(AutoencoderKL& vae, const torch::Tensor& img
                                     int tile_size, int overlap, int tile_batch)
 {
     auto params = vae->parameters();   // keep alive; avoid dangling iterator
-    auto dev = params.front().device();
+    auto dev = vae->stream_host ? vae->execution_device : params.front().device();
     auto dt  = params.front().scalar_type();
     return tiled_vae_encode_mean_impl(
         img, tile_size, overlap,

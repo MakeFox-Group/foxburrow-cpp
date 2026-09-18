@@ -35,6 +35,8 @@
 namespace foxburrow {
 
 struct SDXLCheckpoint;
+class Weights;
+ContentKey sdxl_vae_streamed_key(ContentKey key);
 
 ComponentPayloadHash vae_residency_payload(const ComponentPayloadHash& weights,
     const std::string& qualifier, c10::ScalarType dtype);
@@ -52,42 +54,24 @@ struct LoadedVAE {
 
 class VAECache {
 public:
-    // Get-or-load the VAE encoded under `prefix` in `weights`, on `device`.
-    // `prefix == ""` is the standalone-file convention (encoder.*, decoder.*);
-    // `prefix == "first_stage_model."` is the embedded-in-SDXL convention.
-    // `label` is the human-readable id shown in /vram (typically the
-    // checkpoint short-name for embedded, the override file stem otherwise).
-    //
-    // Threadsafe. Repeated calls with the same (weights_ptr, prefix, device)
-    // return the same module without reloading; the registry's last_used is
-    // touched on every hit.
-    // `dtype_override` (nullopt = use configured default for the prefix)
-    // selects the compute dtype; cache entries are keyed by dtype so
-    // fp16/fp32/bf16 variants of the same VAE coexist.
-    // `weights` is a ModelSource: a PATH plus header, never bytes. The loader
-    // reads the file transiently on a cold load and drops it. Identity is the
-    // path, so the same override VAE asked for by fifty checkpoints across a
-    // thousand jobs is ONE entry per (device, dtype) -- pointer identity on a
-    // per-job SafetensorsFile never matched itself, and each miss pinned another
-    // full copy of the file in RAM (fifty resident copies of one 161 MiB VAE).
+    // Get the exact prepared inference-dtype host representation on a device.
+    // CPU preparation owns conversion and storage. Execution never rereads a
+    // file or captures device weights back to the host. Streamed and resident
+    // representations have distinct keys; dtype remains part of both keys.
     LoadedVAE get(const ModelSource& weights,
                   const std::string& prefix,
                   torch::Device device,
                   std::string label,
-                  std::optional<c10::ScalarType> dtype_override = std::nullopt);
+                  std::optional<c10::ScalarType> dtype_override,
+                  std::shared_ptr<const Weights> prepared, bool streamed);
 
-    // Embedded-VAE flavor: the VAE Weights bag lives inside a cached
-    // SDXLCheckpoint (when no standalone override is in play). Shares the
-    // same underlying cache (keyed by opaque identity = address of the
-    // checkpoint's Weights bag) so cross-GPU dispatch, hires-fix, and the
-    // SdxlComponentOwner paths all hit a single entry per device per dtype.
-    // Pinning the shared_ptr<const SDXLCheckpoint> in the cache entry keeps
-    // the Weights bag alive even if the dispatcher's Cache<SDXLCheckpoint>
-    // evicts the source checkpoint while this VAE is still resident.
+    // Embedded identity comes from the checkpoint payload. `prepared` may
+    // alias its VAE bag or own the funded inference-dtype conversion.
     LoadedVAE get_embedded(const std::shared_ptr<const SDXLCheckpoint>& ckpt,
                            torch::Device device,
                            std::string label,
-                           std::optional<c10::ScalarType> dtype_override = std::nullopt);
+                           std::optional<c10::ScalarType> dtype_override,
+                  std::shared_ptr<const Weights> prepared, bool streamed);
 
     // Force-drop a specific entry (used by the registry's unload hook when
     // it evicts). The opaque-identity overload covers both the
@@ -135,19 +119,16 @@ public:
     }
 
 private:
-    // Cache key — keyed by (identity, qualifier, device, dtype) so fp16/fp32/
-    // bf16 variants of the same VAE coexist. `==`/hash are EXACTLY the
-    // pre-template definitions (identity void* + qualifier + device_str + dtype);
-    // a keying change risks a double-load (PCIe ~320 MiB) or serving the
-    // wrong-dtype/wrong-identity VAE.
+    // Index only: physical copies and single-flight belong to ModelPool.
     struct Key {
         std::string            identity;   // override: file path; embedded: identity_of(bag)
         std::string            qualifier;  // safetensors prefix OR "embedded"
         std::string            device_str;
+        bool                   streamed;
         int                    dtype;      // static_cast<int>(ScalarType)
         bool operator==(const Key& o) const {
             return identity == o.identity && qualifier == o.qualifier
-                && device_str == o.device_str && dtype == o.dtype;
+                && device_str == o.device_str && dtype == o.dtype && streamed == o.streamed;
         }
     };
     struct KeyHash {
@@ -155,7 +136,7 @@ private:
             return std::hash<std::string>{}(k.identity)
                  ^ (std::hash<std::string>{}(k.qualifier) << 1)
                  ^ (std::hash<std::string>{}(k.device_str) << 2)
-                 ^ (std::hash<int>{}(k.dtype) << 3);
+                 ^ (std::hash<int>{}(k.dtype) << 3) ^ (std::hash<bool>{}(k.streamed) << 4);
         }
     };
 
@@ -165,13 +146,6 @@ private:
     // VaeModel, which outlives every device copy hanging off it.)
 
 public:
-    using VaeLoadFn = std::function<LoadStats(AutoencoderKL&,
-                                              torch::Device,
-                                              c10::ScalarType)>;
-
-    // Unified get-or-load. Both public overloads route here; the loader
-    // closure encapsulates which source (SafetensorsFile vs Weights bag)
-    // the caller is loading from.
     LoadedVAE load_or_get_internal(
         const std::string& identity,
         const std::string& qualifier,
@@ -182,7 +156,7 @@ public:
         // Empty for embedded. Nothing is pinned by this.
         const ModelSource& source,
         std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
-        const VaeLoadFn& loader);
+        std::shared_ptr<const Weights> prepared, bool streamed);
 
     c10::ScalarType standalone_dtype_ = c10::kFloat;
     c10::ScalarType embedded_dtype_   = c10::kFloat;

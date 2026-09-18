@@ -6,8 +6,13 @@
 #include <torch/torch.h>
 
 #include <vector>
+#include <memory>
+#include <shared_mutex>
 
 namespace foxburrow {
+
+class Weights;
+class StreamedBlockSequence;
 
 // SDXL VAE decoder (LDM AutoencoderKL). Encoder omitted from the prototype
 // (added later for img2img). Forced fp32 for numerical stability per A1111.
@@ -95,7 +100,6 @@ TORCH_MODULE(VAEDecoderMid);
 
 struct VAEDecoderImpl : torch::nn::Module {
     VAEDecoderImpl();
-    torch::Tensor forward(const torch::Tensor& z);
 
     foxburrow::nn::Conv2d conv_in{nullptr};
     VAEDecoderMid mid{nullptr};
@@ -109,7 +113,6 @@ TORCH_MODULE(VAEDecoder);
 // = mean ∥ logvar). For img2img we take the mean only.
 struct VAEEncoderImpl : torch::nn::Module {
     VAEEncoderImpl();
-    torch::Tensor forward(const torch::Tensor& x);  // returns mean+logvar [B,8,h,w]
 
     foxburrow::nn::Conv2d conv_in{nullptr};
     torch::nn::ModuleList down{nullptr};  // ModuleList of VAEDownStage
@@ -127,6 +130,16 @@ struct AutoencoderKLImpl : torch::nn::Module {
     // Caller must scale by kSDXLScalingFactor afterwards. Throws if encoder
     // wasn't included at construction.
     torch::Tensor encode_mean(const torch::Tensor& x);
+
+    using StreamBlock = std::pair<std::string, std::shared_ptr<torch::nn::Module>>;
+    std::vector<StreamBlock> stream_blocks(bool encode);
+    void begin_stream_session(bool encode, torch::Device device);
+    std::shared_ptr<const Weights> stream_host;
+    std::shared_ptr<StreamedBlockSequence> stream_session;
+    std::string stream_tenant;
+    torch::Device execution_device{torch::kCPU};
+    std::shared_ptr<std::shared_mutex> mutation_mu;
+    std::size_t planned_forwards = 0;
 
     VAEDecoder decoder{nullptr};
     foxburrow::nn::Conv2d post_quant_conv{nullptr};

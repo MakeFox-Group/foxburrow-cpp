@@ -6,6 +6,7 @@
 #include "foxburrow/progress.hpp"
 #include "foxburrow/sdxl_components.hpp"
 #include "foxburrow/vae_cache.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 
 #include <bit>
 #include <cmath>
@@ -24,6 +25,71 @@ std::string lora_request_identity(const std::vector<LoraRequest>& requests) {
     }
     return digest.finish();
 }
+
+namespace {
+
+void prepare_sdxl_vae_host(PreparedSdxlWeights& prepared) {
+    if (!prepared.embedded_vae) {
+        if (!prepared.external_vae_master)
+            throw std::logic_error("SDXL external VAE source has no prepared owner");
+        const auto file = prepared.verified_vae_source.read();
+        auto weights = std::make_shared<Weights>(prepared.vae_label, "",
+            prepared.vae_dtype, file->home_node());
+        for (const auto& name : file->keys()) {
+            if (!prepared.verified_vae_source.includes_tensor(name)) continue;
+            const auto entry = file->get(name);
+            if (!entry) throw std::logic_error("prepared VAE tensor disappeared: " + name);
+            const auto source_dtype = safetensors_dtype_to_torch(entry->dtype);
+            const auto dtype = at::isFloatingType(source_dtype) ? prepared.vae_dtype : source_dtype;
+            const auto& tensor = file->materialize_ready(name, dtype);
+            weights->retain_storage(file->storage_for(tensor.const_data_ptr()));
+            weights->insert(name, tensor);
+        }
+        weights->finalize();
+        prepared.vae_representation = std::move(weights);
+        return;
+    }
+    const auto source = prepared.checkpoint->vae;
+    if (!source) throw std::logic_error("SDXL embedded VAE has no prepared weights");
+    bool conversion = false;
+    std::size_t destination = 0;
+    const auto names = source->keys();
+    for (const auto& name : names) {
+        const auto& tensor = *source->get(name);
+        const auto dtype = at::isFloatingType(tensor.scalar_type())
+            ? prepared.vae_dtype : tensor.scalar_type();
+        conversion |= dtype != tensor.scalar_type();
+        destination = checked_resource_add(destination, HostWeightSlab::aligned_bytes(
+            checked_resource_mul(static_cast<std::size_t>(tensor.numel()), c10::elementSize(dtype))));
+    }
+    if (!conversion) {
+        prepared.vae_representation = source;
+        return;
+    }
+    ContentKey key;
+    key.ref = ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, prepared.vae_label};
+    key.hash = payload_hash_of(vae_residency_payload(prepared.checkpoint->vae_payload,
+        "embedded", prepared.vae_dtype).digest.hex() + ":host-storage");
+    auto& pool = ModelCache::system().pool_for(key.type());
+    prepared.vae_representation_owner = pool.get_or_prepare(key,
+        [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
+            torch::NoGradGuard no_grad;
+            preparation.reserve(destination);
+            Weights weights(prepared.vae_label, source->prefix(), prepared.vae_dtype, source->home_node());
+            weights.retain_preparation(preparation.storage(destination));
+            if (!weights.reserve_storage(destination))
+                throw std::runtime_error("SDXL VAE host representation allocation refused");
+            for (const auto& name : names)
+                weights.insert(name, weights.stage_host(*source->get(name), prepared.vae_dtype));
+            weights.finalize();
+            return std::make_shared<LoraMasterModel>(key, prepared.vae_label, std::move(weights));
+        });
+    const auto master = std::dynamic_pointer_cast<LoraMasterModel>(prepared.vae_representation_owner);
+    if (!master) throw std::logic_error("SDXL VAE host representation has the wrong pool type");
+    prepared.vae_representation = master->bag();
+}
+
+} // namespace
 
 PreparedSdxlModel::PreparedSdxlModel(std::uint64_t attempt, std::string label)
     : attempt_(attempt), label_(std::move(label)),
@@ -102,6 +168,7 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
                 old->stack_sig != next->stack_sig || old->request_sig != next->request_sig))
         throw std::logic_error("prepared SDXL attempt changed content");
     if (!cached_only && next->metadata_ready && (next->baked || next->stack.empty())) {
+        prepare_sdxl_vae_host(*next);
         next->unet_tuning = runtime_tuning().sdxl;
         const auto base = unet_content_key(next->checkpoint->unet_payload, {}, next->inference_dtype, next->label);
         next->unet_representation_owner = prepare_sdxl_fp8_host(base, next->label,

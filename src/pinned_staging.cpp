@@ -12,6 +12,7 @@
 #include "foxburrow/gpus.hpp"      // local sticky-fault exclusion
 
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/ScopeExit.h>
 #include <ATen/ops/empty.h>
 #include <spdlog/spdlog.h>
 
@@ -94,7 +95,14 @@ public:
         try {
             for (std::size_t i = 0; i < count; ++i)
                 workers_.emplace_back([this, node] {
-                    if (node >= 0) numa::bind_thread_to_node(node);
+                    // Affinity is best-effort, like bind_thread_to_node's
+                    // ordinary false result. Filesystem/logging exceptions
+                    // must not escape a worker's thread entry and terminate.
+                    try { if (node >= 0) numa::bind_thread_to_node(node); }
+                    catch (...) {
+                        try { spdlog::warn("PinnedStagingRing: copy worker NUMA binding failed for node {}", node); }
+                        catch (...) {}
+                    }
                     for (;;) {
                         std::shared_ptr<Batch> batch;
                         Slice slice;
@@ -179,20 +187,46 @@ void PinnedStagingRing::configure(std::size_t count_per_device, std::size_t buff
 void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
     if (!rings_.empty()) return;  // idempotent
     rings_.resize(device_nodes.size());
+    bool complete = false;
+    const auto rollback = c10::make_scope_exit([&] {
+        if (complete) return;
+        // Preallocation submits no DMA. Roll back every completed device as
+        // well as the partial one if allocation or worker creation throws.
+        // Runtime destruction deliberately retains potentially pending DMA
+        // storage, so it cannot perform this startup-only cleanup for us.
+        int previous = -1;
+        const bool restore = cudaGetDevice(&previous) == cudaSuccess;
+        for (std::size_t dev = 0; dev < rings_.size(); ++dev) {
+            auto& ring = rings_[dev];
+            if (!ring) continue;
+            ring->copy_pool.reset();
+            (void)cudaSetDevice(static_cast<int>(dev));
+            for (auto& buffer : ring->bufs) {
+                if (buffer.ev) (void)cudaEventDestroy(buffer.ev);
+                if (buffer.ptr) (void)cudaFreeHost(buffer.ptr);
+            }
+        }
+        rings_.clear();
+        if (restore) (void)cudaSetDevice(previous);
+    });
     for (std::size_t dev = 0; dev < device_nodes.size(); ++dev) {
         const int node = device_nodes[dev];
         // Disabled device ordinals have no pool and cannot submit transfers.
         if (node < 0) continue;
-        auto dr = std::make_unique<DeviceRing>();
+        rings_[dev] = std::make_unique<DeviceRing>();
+        auto* dr = rings_[dev].get();
         dr->numa_node = node;
 
         // Bind the allocating thread to the GPU's NUMA node so the pinned pages
         // land locally (first-touch), then allocate under a CUDAGuard so the
         // device-bound events are created on the right device. Unbind before the
         // next device — its node may differ.
-        const bool bound = (node >= 0) && numa::bind_thread_to_node(node);
         cudaError_t allocation_error = cudaSuccess;
         {
+            const bool bound = numa::bind_thread_to_node(node);
+            const auto unbind = c10::make_scope_exit([&] {
+                if (bound) { try { numa::unbind_thread(); } catch (...) {} }
+            });
             c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
             dr->bufs.resize(count_per_device_);
             for (std::size_t i = 0; i < count_per_device_; ++i) {
@@ -209,16 +243,7 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
                 }
                 dr->free.push_back(i);
             }
-            if (allocation_error != cudaSuccess) {
-                // No DMA has been submitted during boot, so every partial
-                // buffer/event can be released immediately.
-                for (auto& buffer : dr->bufs) {
-                    if (buffer.ev) cudaEventDestroy(buffer.ev);
-                    if (buffer.ptr) cudaFreeHost(buffer.ptr);
-                }
-            }
         }
-        if (bound) numa::unbind_thread();
         if (allocation_error != cudaSuccess)
             throw_staging_cuda_error(static_cast<int>(dev), "boot staging allocation", allocation_error);
         dr->copy_pool = std::make_unique<CopyPool>(copy_threads_, node);
@@ -226,8 +251,8 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
                      "ready on NUMA node {} ({:.2f} GiB)",
                      dev, count_per_device_, buf_bytes_ / (1024.0 * 1024.0), node,
                      count_per_device_ * buf_bytes_ / (1024.0 * 1024.0 * 1024.0));
-        rings_[dev] = std::move(dr);
     }
+    complete = true;
 }
 
 void PinnedStagingRing::initialize_transfers() {

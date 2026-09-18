@@ -381,3 +381,22 @@ PROJECTION REUSE DECISION — STOP TUNING THIS MECHANISM
     rejection; defer only after no narrower plan can run. Log the reason.
 [ ] Rebuild coherent removal/progress fix, run massive workload without profiler
     for acceptance and run the newly prepared Sucrose-shaped Yiffy fixture.
+
+UNPROFILED RESULTS AND COMPARISON HARNESS
+
+[x] ae94700fa5264eb999d1576967513a3c: 12/12 massive Nova outputs, zero
+    tripwires and all placement/cohort checks; throughput FAILED 7.393s/image.
+[x] cbc9b07801d84b5c9f6accb3df24fc5f: 12/12 Yiffy/Heun outputs, zero
+    tripwires; first cohort ~60s and warm jobs ~40-44s. Direct request/result
+    interval calculation yields 12.299s/image. Timing gates FAILED.
+[x] Fix harness hard-coded Nova filtering: SDXL measured models are now explicit
+    comma-separated INI sdxl_models; missing configuration fails before launch.
+    Update all committed SDXL assertion INIs. Do not rerun unchanged workloads
+    merely to rediscover saved timings. Original failing evidence stays intact.
+[x] Read Sucrose overlap: 32444219 overlaps smaller 640x768 Yiffy v52 jobs;
+    32444229 is alone until H3 begins after it. Their 14.128s/11.937s individual
+    spans are not four-wide massive-job throughput. Remote SDXL fp8=false.
+[ ] Next implementation candidate: native cuDNN SDPA (installed backend 9.25,
+    single-node API since 9.13), with workspace and exact layout planning before
+    execution. Check SM120 eligibility and native executable lifetimes. No
+    precision reduction or skipped denoising. This backend is NOT implemented.

@@ -534,6 +534,12 @@ def main():
     if not config.read(args.config):
         parser.error("test configuration does not exist")
     cfg = config["testset"]
+    sdxl_models = {name.strip() for name in cfg.get("sdxl_models", "").split(",")
+                   if name.strip()}
+    if (any(cfg.getfloat(key, fallback=0) > 0 for key in
+            ("min_sdxl_stage_concurrency", "min_sdxl_denoise_concurrency",
+             "max_sdxl_seconds_per_image")) and not sdxl_models):
+        raise ValueError("SDXL stage/performance assertions require INI sdxl_models")
     endpoint = urlparse(cfg["url"])
     if endpoint.scheme != "ws" or endpoint.hostname not in ("127.0.0.1", "::1", "localhost"):
         parser.error("workload execution is restricted to this host")
@@ -808,7 +814,7 @@ def main():
             continue
         edges = []
         for job, result in zip(jobs, results):
-            if job.get("model") != "novaFurryXL_V160":
+            if job.get("model") not in sdxl_models:
                 continue
             if denoise_only and (job.get("_warmup") or result.get("status") != "ok"):
                 continue
@@ -859,7 +865,7 @@ def main():
     if max_sdxl_spi > 0:
         batch = []
         for job, result in zip(jobs, results):
-            if (job.get("model") != "novaFurryXL_V160" or job.get("_warmup")
+            if (job.get("model") not in sdxl_models or job.get("_warmup")
                     or result.get("status") != "ok"):
                 continue
             start = result.get("request_started_ns")

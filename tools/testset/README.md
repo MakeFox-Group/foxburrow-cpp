@@ -83,3 +83,9 @@ terminal identity, rejects replay of the cancelled epoch, and completes a new
 attempt with the same job ID. It then completes an independent job to check
 continued progress. This covers the selected boundaries only; it does not
 simulate GPU faults or prove all transfer/encoder interruption points.
+
+SDXL stage-concurrency and throughput assertions require `sdxl_models` in the
+`[testset]` INI section: a comma-separated list of exact checkpoint names included
+in the measurement. This avoids silently excluding non-Nova checkpoints from
+performance results. Per-job latency failures do not exclude successful results
+from aggregate timing; all ceilings remain independent acceptance requirements.

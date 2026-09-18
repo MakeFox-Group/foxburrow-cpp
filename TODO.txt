@@ -32,10 +32,26 @@ ONE-TIME INTEGRATION FAILURES
 [x] First consolidated compile: stage_decomposers.cpp lacked the direct
     sampler.hpp include. Added the explicit dependency in 19b5968f. This error
     has not recurred.
+[x] First SDXL cohort acceptance attempt c40d9af22297454ba2db5ae41396f84b:
+    four accepted jobs completed independent base denoise, then all failed VAE
+    decode planning because the transfer descriptor described prepared source
+    bytes instead of the executable target representation. The duplicate
+    reservation assertion was a second telemetry defect: every stage claim was
+    logged as an acquisition although only the first inserted the durable row.
+    No rerun occurred. Both contracts are being corrected before another run.
+[x] The first cohort fixture pinned its four jobs to distinct logical lanes, so
+    exact pin enforcement correctly prevented physical fusion. Preserve pin
+    semantics. The next cohort proof uses an otherwise identical unpinned local
+    fixture; the pinned workload remains a separate independent-lane proof.
 
 ACTIVE SEQUENCE — DO NOT REORDER OR LOOP
 
-[ ] 1. Finish the single consolidated build and dependency guard.
+[x] 1. Finish the single consolidated build and dependency guard. Build at
+       19b5968f passed, including CUDA dependency and direct-bus guards.
+[ ] 1a. Fix the exact VAE transfer representation and reservation transition
+        telemetry exposed by the first real workload; rebuild once.
+[ ] 1b. Install owning-device/context guards around VMM driver transactions
+        and cross-device reclaim after the source audit prompted by Xid 31.
 [ ] 2. Start foxburrowd manually with /tmp/foxburrow-loopback.ini; keep systemd
        inactive and Restart=no. Confirm the original INI checksum remains
        c0df52cdf6eb01c1d35a59f6f3902e94b2ef9e2f6bca13a2821129183795edb7.

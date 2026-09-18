@@ -617,7 +617,7 @@ AutoencoderKL SDXLPipeline::get_vae() {
   // cache (fresh copy once the raced eviction completes).
   if (!prepared_unet_ || !prepared_unet_->vae_representation)
       throw std::logic_error("VAE execution preceded committed CPU preparation");
-  const auto* plan = StageResourcePlanScope::current();
+  const auto plan = StageResourcePlanScope::current();
   const bool streamed = plan && plan->streamed;
   for (int attempt = 0; ; ++attempt) {
     LoadedVAE handle;

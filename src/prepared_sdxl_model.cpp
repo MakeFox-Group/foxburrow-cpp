@@ -3,6 +3,7 @@
 #include "foxburrow/lora.hpp"
 #include "foxburrow/lora_master.hpp"
 #include "foxburrow/component_id.hpp"
+#include "foxburrow/dtype.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/sdxl_components.hpp"
 #include "foxburrow/vae_cache.hpp"

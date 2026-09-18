@@ -204,3 +204,20 @@ September 17/18 build-4 completed evidence:
     replacements through real daemon API (d33d74da564d41e39804150c7af3e199).
     Five replacements and subsequent work completed; no reservation imbalance or
     scoped tripwires. GPU fault/recovery remains a separate unproven gate.
+
+HOST ADMISSION CONTINUATION — DESIGN ONLY, RELEASE GATES STILL OPEN
+[ ] Plan complete preparation transactions across held prerequisites, outputs
+    and concurrent scratch, with exact shared allocation identities.
+[ ] Reserve the complete missing peak once through the physical HostLedger;
+    nested producers consume that credit and preserve single-flight fairness.
+[ ] Gate deferred preparation on complete transaction feasibility, removing
+    prerequisite-A/allocation-B reconstruction loops.
+[ ] Eliminate avoidable full raw-source plus converted-master copies through
+    bounded selected-range reads into funded final layouts.
+[ ] Support final host masters larger than the domain with shared bounded
+    CPU preparation windows, including oversized individual tensor ranges.
+[ ] Account for prepared images and auxiliary preprocessing scratch/lifetimes.
+[ ] Prove compound pressure, raw-to-final reduction, oversized final masters,
+    cancellation and concurrent-family progress through real daemon workloads.
+    Large-domain success does not prove these gates. See the host admission
+    continuation section in docs/VRAM_REDESIGN.md for staged implementation.

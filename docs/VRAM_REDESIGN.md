@@ -1758,3 +1758,89 @@ retry churn; individual oversized masters need a smaller bounded preparation
 representation. CPU image/auxiliary metadata allocations need broader explicit
 accounting. Existing working sets fit this host, but that does not prove the
 universal host admission requirement. No capacity bypass was introduced.
+
+### Host admission continuation: complete preparation transactions
+
+Status: design only. The unified physical host ledger and funded slabs are
+implemented, but universal host admission is not proven. Neither a 64 GiB nor
+a 264 GiB successful workload establishes the missing mechanisms below.
+
+The concrete compound failure is preparation holding prerequisite A while it
+reserves B. Each allocation can fit independently although their simultaneous
+minimum exceeds the domain. Refusal unwinds A into the idle cache. The scheduler
+currently asks `can_admit(B)`, which can quote eviction of A, then retries the
+producer that reacquires A before requesting B again. The retry tests the wrong
+unit of work. Relevant paths are `ModelPool::reserve_host`, scheduler
+`HostDeferred`, `Dispatcher::prepare_generate_stage_host` (multiple sources),
+and final SDXL checkpoint/LoRA/representation preparation.
+
+Implementation stages:
+
+1. Describe the complete CPU preparation transaction before allocating. Resolve
+   exact source versions, representation/dtype keys, reusable physical allocation
+   IDs, missing outputs, dependencies and scratch concurrency. Compute peak
+   storage from the dependency lifetime graph: retained prerequisites plus live
+   produced outputs plus concurrently live scratch. Do not sum unrelated peaks
+   or count a shared source once per consumer. Metadata inspection must not read
+   whole weight payloads merely to construct this plan.
+2. Admit that transaction through the existing HostLedger and fair ticket queue.
+   Revalidate selected cache generations/owners under the same domain lock.
+   One reservation funds the missing peak; nested source, conversion and bake
+   producers split this credit into the existing physical slab claims instead
+   of independently reserving the same bytes. Producer single-flight ownership
+   and dependency ordering must prevent cyclic waits between transactions.
+   Join an already funded producer without promising its output twice.
+3. Keep pending scratch charged until actual scratch destruction. Published
+   storage retains its physical claim independently of transaction completion,
+   cache membership, asynchronous consumers and cancellation. Free transaction
+   buffers can return credit to the transaction for reuse; the domain sees
+   exactly the sum of still-pending capacity and live bound allocations.
+   Release temporary prerequisite holds before deferring a refused transaction.
+4. Store complete transaction feasibility in deferred preparation, including
+   exact representation-publication predicates. Reconsider after relevant
+   capacity/publication changes, not a heartbeat that repeats the same partial
+   read. A plan whose minimum exceeds total capacity must choose a smaller
+   supported representation; eviction and retry cannot fix that inequality.
+   Global generation alone is a wakeup hint, never proof that the plan fits.
+
+There are two distinct representation reductions, and finishing the first does
+not finish the second:
+
+- Avoidable raw-source duplication: SDXL checkpoint loading currently reserves
+  `source_bytes + master_bytes`; generic ModelSource preparation retains the
+  selected raw source plus converted representations. Add selected-range reads
+  directly into final funded component layouts, with bounded conversion scratch
+  and exact packed/integer/float handling. Preserve immutable content identity
+  across reads and concurrent consumers. Unchanged source views still need real
+  leases; do not refund a source while a view points into it. This can allow a
+  final master that fits the domain to prepare without a second complete copy.
+- Final master larger than the domain: a whole `Weights` bag still cannot fit.
+  Implement a shared block/range host source with bounded CPU preparation
+  windows. Fund exact host windows, conversion scratch, transport slots and
+  overlapped consumers in the same domain. Dedicated CPU preparation supplies
+  windows; GPU lanes never perform cold disk reads. Each window stays owned
+  through H2D completion and all consumers before reuse. Existing GPU streaming
+  alone is insufficient because its current source is a complete host master.
+  Oversized individual tensors require row/range windows too. Preserve requested
+  precision and arithmetic; no silent quantization or geometry reduction.
+
+Immediate-family migration scope:
+
+- SDXL: selected checkpoint components, clean/baked LoRA dependencies, FP8
+  representation, CLIP and VAE dtype conversions, and prepared image inputs.
+- Anima: selected Qwen/DiT/VAE sources, text LoRA factors and DiT baking.
+- H3: TE and DiT phase-specific sources plus DiT branch/adapter/curve inputs;
+  preserve complete TE release before DiT and the 5080 prohibition.
+- LTX: Gemma/projection/connectors, gathered text inputs and DiT/VAE sources.
+- Tagger/background removal: raw selected source plus target-dtype aliases;
+  image decode/transform scratch must enter the same preparation accounting.
+- Upscaler: pickle backing storages plus final channels-last representation;
+  bounded range decoding must preserve shared-storage aliases and offsets.
+
+Acceptance must exercise a domain where each prerequisite individually fits
+but their old compound peak does not, cold conversion where final storage fits
+but raw+final does not, and a final master exceeding the domain. Use real daemon
+jobs, exact content/precision, cancellation and concurrent families. Prove
+bounded forward progress, output validity, physical peak conservation and no
+repeated source rereads/recovery loop. A deterministic refusal, an indefinite
+wait or a larger configured domain is not passing admission evidence.

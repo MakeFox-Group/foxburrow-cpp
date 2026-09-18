@@ -17,8 +17,13 @@ PERFORMANCE COMPLETION AUDIT — STILL OPEN
     fusion contract in stage_decomposers.cpp. Its passing result proves lane
     concurrency, not four-wide fused base/hires execution. Preserve sampler
     semantics; never change a production fixture sampler to make fusion pass.
-[ ] Locate the retained massive-image run and identify its dominant stage costs
-    before implementing the next coherent optimization batch.
+[x] Locate the retained massive-image run and identify its dominant stage costs.
+    Run 1c9b073592784f4aa2cc599b4b22e461 has 74.020 seconds of base/hires
+    denoise union versus 0.699 seconds of UNet loading. Stage breakdown is in
+    docs/performance/SDXL_2048_STAGE_COSTS_20260918.tsv.
+[ ] Capture a scoped native CUPTI trace of this massive workload, then optimize
+    its dominant denoise execution costs. Existing Nsight SQLite captures have
+    no CUDA data; do not repeat that failed profiling method.
 
 RULE FOR REPEATED FAILURES
 

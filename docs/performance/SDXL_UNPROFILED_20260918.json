@@ -1,0 +1,48 @@
+{
+  "ae94700fa5264eb999d1576967513a3c": {
+    "successful_outputs": 12,
+    "request_result_span_s": 88.721719447,
+    "seconds_per_image": 7.393476620583333,
+    "result_latencies_s": [
+      35.205484594,
+      33.772072078,
+      35.171386429,
+      33.283693802,
+      26.731485634,
+      26.347843543,
+      25.496634482,
+      24.796662909,
+      24.738542895,
+      25.39178882,
+      24.614881804,
+      27.691623255
+    ],
+    "acceptance_passed": false
+  },
+  "cbc9b07801d84b5c9f6accb3df24fc5f": {
+    "successful_outputs": 12,
+    "request_result_span_s": 147.591714613,
+    "seconds_per_image": 12.299309551083333,
+    "result_latencies_s": [
+      60.710893978,
+      60.97344085,
+      59.739016535,
+      59.799273326,
+      41.190074808,
+      40.270071914,
+      42.669669028,
+      43.615326604,
+      41.412355947,
+      42.046179855,
+      41.921547295,
+      42.647965216
+    ],
+    "acceptance_passed": false
+  },
+  "nova_artifact_hash_comparison": {
+    "previous_run": "df315982326841d8881d38a30bbf6569",
+    "new_run": "ae94700fa5264eb999d1576967513a3c",
+    "matching_files": 3,
+    "total": 12
+  }
+}

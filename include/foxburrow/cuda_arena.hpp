@@ -309,6 +309,8 @@ using RingOwner = std::uint64_t;
 struct DrainReport {
     std::size_t   residual_bytes  = 0;
     std::uint32_t residual_blocks = 0;
+    std::size_t   published_bytes = 0;
+    std::uint32_t published_blocks = 0;
     std::size_t   peak_bytes      = 0;
     bool           heap_reset = false;   // kept for report-shape compatibility
     std::uintptr_t span_base  = 0;
@@ -864,6 +866,9 @@ public:
     };
     [[nodiscard]] StreamStats stream_stats() const noexcept;
 
+    // Classify storage handed to downstream consumers; retain its full charge.
+    // The marker dies with the allocation and is cleared on pool reuse.
+    void publish_stage_output(std::uintptr_t storage_base) noexcept;
     DrainReport drain_lane(std::uint32_t lane) noexcept;
 
     // {live, peak} transient bytes for a lane since its last drain — the
@@ -1739,6 +1744,7 @@ private:
         // lane, for memory that is behaving exactly as intended, and a
         // tripwire that always fires is a tripwire nobody reads.
         bool          workspace     = false;
+        bool          published     = false; // stage output or registered graph IO
     };
     std::unordered_map<std::uintptr_t, LaneLive> lane_live_;
     // There is deliberately NO settle-time byte counter beside these: the

@@ -2773,7 +2773,13 @@ std::size_t Arena::publish_pool_resource(PoolId id, const std::vector<std::uintp
         throw std::logic_error("graph publication requires its retained capture pool");
     auto addresses = io;
     addresses.insert(addresses.end(), found->second.blocks.begin(), found->second.blocks.end());
-    return space_.publish_resource(addresses, resource);
+    const auto bytes = space_.publish_resource(addresses, resource);
+    // Static graph IO can have originated as ordinary transient tensors.
+    // Publication transfers their lifetime to the registered graph owner.
+    for (const auto base : addresses)
+        if (auto live = lane_live_.find(base); live != lane_live_.end())
+            live->second.published = true;
+    return bytes;
 }
 
 void Arena::retain_pool_resource(PoolId id, std::shared_ptr<void> resource) {
@@ -2969,6 +2975,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 out.error = std::current_exception();
                 return out;
             }
+            if (auto live = lane_live_.find(block.span.base); live != lane_live_.end())
+                live->second.published = false;
             block.live = true;
             block.ready = false;
             block.cached = false;
@@ -3335,10 +3343,10 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
     // fence carries one event per distinct stream.
     std::sort(streams.begin(), streams.end());
     streams.erase(std::unique(streams.begin(), streams.end()), streams.end());
-    int prev = -1;
-    if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
-    if (prev != device_ && cudaSetDevice(device_) != cudaSuccess) {
-        cudaGetLastError();
+    // Host cache eviction may run on a thread that never entered CUDA.
+    // Query the driver context without asking the runtime for a current device.
+    vmm::DeviceContextGuard context(device_);
+    if (!context) {
         if (degraded != nullptr) *degraded = true;
         return out;
     }
@@ -3367,8 +3375,6 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
         }
         out.push_back(e);
     }
-    if (prev >= 0 && prev != device_ && cudaSetDevice(prev) != cudaSuccess)
-        cudaGetLastError();
     if (failed > 0) {
         if (degraded != nullptr) *degraded = true;
         // NEVER SILENT (audit r4): any failed record happens exactly in the
@@ -3836,21 +3842,8 @@ bool Arena::deallocate_locked_(std::uintptr_t base) noexcept try {
         // of the tensor -- which on a multi-GPU process is regularly the wrong
         // one. That mismatch is precisely why the free path cannot consult the
         // current device for anything.
-        int prev = -1;
-        if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
-        struct RestoreDevice {
-            int previous;
-            int owning;
-            ~RestoreDevice() {
-                if (previous >= 0 && previous != owning &&
-                    cudaSetDevice(previous) != cudaSuccess) (void)cudaGetLastError();
-            }
-        } restore{prev, device_};
-        bool failed = false;
-        if (prev != device_ && cudaSetDevice(device_) != cudaSuccess) {
-            cudaGetLastError();
-            failed = true;
-        }
+        vmm::DeviceContextGuard context(device_);
+        bool failed = !context;
         for (cudaStream_t s : streams) {
             if (failed) break;
             cudaEvent_t e = take_event_locked_();
@@ -3912,6 +3905,12 @@ bool Arena::deallocate_locked_(std::uintptr_t base) noexcept try {
 // are left alone: they may still have cross-stream readers (the v3 lesson),
 // and they return to service through their own deallocate/settle like any
 // other block. The peak resets here so the next stage measures its own.
+void Arena::publish_stage_output(std::uintptr_t storage_base) noexcept {
+    std::lock_guard lock(mu_);
+    if (auto live = lane_live_.find(storage_base); live != lane_live_.end())
+        live->second.published = true;
+}
+
 DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
     if (!carved()) return {};
     std::lock_guard<std::mutex> lk(mu_);
@@ -3931,6 +3930,11 @@ DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
         // cuBLAS holds its workspace for the life of the (handle, stream), so
         // it is present at every boundary by design, not by leak.
         if (info.workspace) continue;
+        if (info.published) {
+            r.published_bytes += info.bytes;
+            ++r.published_blocks;
+            continue;
+        }
         r.residual_bytes += info.bytes;
         r.residual_blocks += 1;
     }

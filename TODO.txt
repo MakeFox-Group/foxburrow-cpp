@@ -1,3 +1,15 @@
+OVERNIGHT CONTEXT / LIVE RETENTION — 2026-09-19
+
+[x] Trace two invalid-context incidents to host cache eviction querying the
+    runtime device before a CUDA context exists on that thread.
+[x] Use the existing driver context guard for vacate and deferred-free fences;
+    restore the caller's original context, including no context.
+[x] Distinguish published stage outputs and graph IO from unowned residuals.
+    Keep physical charges, stream fences and live storage unchanged; clear the
+    reporting marker when execution-pool storage is reused.
+[ ] Build and validate mixed real-daemon work, cancellation and cache churn.
+[ ] Deploy locally, check fresh production logs, record evidence and push.
+
 STARTUP / RETENTION / PROTOCOL WARNINGS — 2026-09-18
 
 [x] Remove obsolete pre-arena pre-warm path and its retired settings; keep

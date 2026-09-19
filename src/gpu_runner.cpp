@@ -704,6 +704,10 @@ void GpuRunner::loop() {
                                 }
                                 // Accounting only: drain_lane frees no storage.
                                 const auto residual = arena->drain_lane(lane);
+                                if (residual.published_blocks)
+                                    spdlog::info("[fb-retained] dev={} lane={} published={} MiB blocks={}",
+                                                dev, lane, residual.published_bytes >> 20,
+                                                residual.published_blocks);
                                 if (residual.residual_bytes > (16ull << 20))
                                     spdlog::warn("[fb-band] dev={} lane={} retains {} MiB in {} blocks at stage boundary (peak {} MiB)",
                                                  dev, lane, residual.residual_bytes >> 20,

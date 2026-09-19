@@ -1,4 +1,5 @@
 #include "foxburrow/stage_output_fingerprint.hpp"
+#include "foxburrow/cuda_allocator.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/stage.hpp"
 #include "foxburrow/tensor_transfer.hpp"
@@ -601,17 +602,29 @@ void StageBus::publish(const std::string& stage_id, int slot,
     }
     fingerprint_stage_output(stage_id, slot, tensor);
     torch::Tensor retired;
+    bool retained = false;
     {
         std::unique_lock lock(mu_);
         const auto it = slots_.find({stage_id, slot});
         if (it == slots_.end()) return; // terminal attempt cannot resurrect its outputs
         auto& output = it->second;
         retired = std::move(output.tensor);
-        if (output.refcount > 0) output.tensor = std::move(tensor);
+        if (output.refcount > 0) {
+            output.tensor = tensor;
+            retained = true;
+        }
         output.device = device;
         output.ready_event.swap(ready);
         ++output.generation;
         output.published = true;
+    }
+    // A published tensor is expected to survive its producer. Mark its actual
+    // storage (also for views), while the local handle still protects it. This changes
+    // reporting only: DataPtr ownership and stream fences still control release.
+    if (retained && tensor.defined() && tensor.is_cuda() && tensor.numel()) {
+        if (auto* arena = fb::FbCudaAllocator::instance().arena(tensor.device().index()))
+            arena->publish_stage_output(
+                reinterpret_cast<std::uintptr_t>(tensor.storage().data_ptr().get()));
     }
 }
 

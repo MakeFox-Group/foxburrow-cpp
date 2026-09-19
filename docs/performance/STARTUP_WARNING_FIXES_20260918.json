@@ -1,0 +1,29 @@
+{
+  "passed": true,
+  "worker_type": "makefoxsrv.FoxBurrowWorker",
+  "completed_job": 178977836212700,
+  "stage_rows": 10,
+  "gpu_stage_rows": 8,
+  "sha256": "0CE12A9B5EA3C72B1D92746D5821CA7009C5A0DE9A8F5151C66BF94445BF901F",
+  "stale_cancel_survived": true,
+  "direct_tag_counts": [
+    74,
+    74,
+    74,
+    74,
+    74,
+    74,
+    74,
+    74
+  ],
+  "cancelled_job": 178977836212701,
+  "cancelled_epoch": "1789778361.2",
+  "daemon_cancellation_received": true,
+  "run": "20260919-003921-7759003",
+  "daemon_prewarm_failures": 0,
+  "daemon_residual_warnings": 0,
+  "daemon_execution_errors": 0,
+  "bot_unknown_submitted_frames": 0,
+  "production_bot_modified": false,
+  "nvidia_timer_warning": "Reproduced in standalone CUPTI callback initialization; remains unresolved"
+}

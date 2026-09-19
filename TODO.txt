@@ -4,9 +4,15 @@ STARTUP / RETENTION / PROTOCOL WARNINGS — 2026-09-18
     mandatory runner library initialization before boot budget sealing.
 [x] Classify pool backing using its live-tensor flag in stage residual reports;
     cached storage retains its physical accounting and completion obligations.
-[ ] Add submitted acknowledgment handling in makefoxsrv; local integration only.
-[ ] Trace NVIDIA unsupported reference transition to its actual caller.
-[ ] Build batch, local bot tagging/generation/cancel workload and retention checks.
+[x] Add submitted acknowledgment handling in makefoxsrv; local integration only.
+[x] Trace NVIDIA unsupported reference transition: standalone CUPTI callback
+    initialization sends TIMER_SET_GR_TICK_FREQ (0x20800407), rejected with
+    NV_ERR_NOT_SUPPORTED (0x56). Vendor warning remains unresolved; no
+    supported callback API switch avoids it. Preserve safety instrumentation.
+[x] Both builds pass. Actual local bot integration 20260919-003921-7759003
+    passes generation, persistence, timing, stale/current cancellation and eight
+    direct tags. Zero pre-warm failures, residual warnings or unknown submitted
+    frames. Evidence: docs/STARTUP_WARNING_FIXES_20260918.md.
 [ ] Restore local production burrow; DO NOT deploy or restart production bot.
 
 CURRENT FOLLOW-UP — 2026-09-18

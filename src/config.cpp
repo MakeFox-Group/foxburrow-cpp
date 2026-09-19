@@ -978,8 +978,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.max_parallel          = parse_max_parallel(*s, "defaults");
         c.defaults.upscale_tile_batch    = get_or<int>(*s, "upscale_tile_batch",    c.defaults.upscale_tile_batch);
         c.defaults.cudnn_workspace_mib   = get_or<int>(*s, "cudnn_workspace_mib",   c.defaults.cudnn_workspace_mib);
-        c.defaults.vram_prewarm     = get_or<bool>(*s, "vram_prewarm",     c.defaults.vram_prewarm);
-        c.defaults.vram_prewarm_fp8 = get_or<bool>(*s, "vram_prewarm_fp8", c.defaults.vram_prewarm_fp8);
         c.defaults.vram_emptycache_min_reclaim_mib = get_or<int>(*s, "vram_emptycache_min_reclaim_mib", c.defaults.vram_emptycache_min_reclaim_mib);
         c.defaults.vram_admission_reject = get_or<bool>(*s, "vram_admission_reject", c.defaults.vram_admission_reject);
         c.defaults.vram_prefetch_reserve_mib = get_or<int>(*s, "vram_prefetch_reserve_mib", c.defaults.vram_prefetch_reserve_mib);

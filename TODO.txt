@@ -1,3 +1,14 @@
+STARTUP / RETENTION / PROTOCOL WARNINGS — 2026-09-18
+
+[x] Remove obsolete pre-arena pre-warm path and its retired settings; keep
+    mandatory runner library initialization before boot budget sealing.
+[x] Classify pool backing using its live-tensor flag in stage residual reports;
+    cached storage retains its physical accounting and completion obligations.
+[ ] Add submitted acknowledgment handling in makefoxsrv; local integration only.
+[ ] Trace NVIDIA unsupported reference transition to its actual caller.
+[ ] Build batch, local bot tagging/generation/cancel workload and retention checks.
+[ ] Restore local production burrow; DO NOT deploy or restart production bot.
+
 CURRENT FOLLOW-UP — 2026-09-18
 
 [x] Owner accepts approximately 42s for five-second H3; durable requirement updated.

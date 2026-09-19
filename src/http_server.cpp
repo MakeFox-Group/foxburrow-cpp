@@ -2967,8 +2967,8 @@ void StatusBroadcaster::loop() {
 
         // Speculation pre-warm REMOVED (operator decision): models load on demand
         // when a job needs them and stay resident until evicted for a real need —
-        // no speculative warming. (Startup cuBLAS/cuDNN handle warm in main.cpp
-        // vram_prewarm is a separate, kept feature; it warms handles, not models.)
+        // no speculative warming. Runner startup initializes only library
+        // handles and scratch before the physical boot budget is sealed.
 
         last_push_ = std::chrono::steady_clock::now();
     }

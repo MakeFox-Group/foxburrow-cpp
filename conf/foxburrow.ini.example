@@ -266,13 +266,8 @@ cudnn_workspace_mib = 256
 # driver-OOM. Because that physical reconciliation is now load-bearing, the
 # static safety pad below defaults to 0 (raise only to debug a specific card).
 #
-# Startup pre-warm: before the per-card budget is anchored, run a tiny mm +
-# conv2d (and an fp8 _scaled_mm when an fp8 family is enabled) so the one-time,
-# OFF-POOL cuBLAS/cuDNN handle scratch is created and folded into the anchor.
-# Without it the first GEMM on a card filled to the fence fails with
-# CUBLAS_STATUS_ALLOC_FAILED at cublasCreate. Cheap, one-time. Leave on.
-vram_prewarm     = true
-vram_prewarm_fp8 = true
+# GPU runners initialize library handles and scratch after arena creation,
+# before sealing the physical boot budget. This is mandatory accounting setup.
 #
 # Honest-Floor admission policy. The admission gate denominates on physical
 # truth (fresh cudaMemGetInfo) and EVICTS-or-REJECTS rather than letting an

@@ -1393,65 +1393,8 @@ int main(int argc, char** argv) {
         // The call populates card_total for the telemetry below.
         (void)free_now();
 
-        // VRAM pre-warm: create the one-time, OFF-POOL cuBLAS/cuDNN HANDLE
-        // scratch NOW — on a settled card, with the current device already
-        // selected by cudaSetDevice above — so it folds into the free_post
-        // anchor below. The first inference GEMM would otherwise allocate it
-        // lazily, and on a card filled to the fence that fails at cublasCreate
-        // (CUBLAS_STATUS_ALLOC_FAILED). The transient warm tensors are
-        // emptyCache'd; only the handle scratch survives in the anchor. The
-        // runtime physical-floor ledger catches any later off-pool growth.
-        if (ini.defaults.vram_prewarm) {
-            try {
-                auto opt = torch::TensorOptions().dtype(torch::kHalf)
-                               .device(torch::kCUDA, dev.index());
-                auto a = torch::randn({256, 256}, opt);
-                auto b = torch::randn({256, 256}, opt);
-                auto c = torch::mm(a, b);                      // cuBLAS-Lt handle (addmm path)
-                auto x = torch::randn({1, 8, 64, 64}, opt);
-                auto w = torch::randn({8, 8, 3, 3}, opt);
-                auto y = torch::conv2d(x, w, /*bias=*/{}, /*stride=*/1, /*pad=*/1);  // cuDNN handle
-                c.sum().item<float>();
-                y.sum().item<float>();                         // sync so the handle allocs happen
-                // fp8 (_scaled_mm) requires compute capability >= 8.9 (Ada/Hopper+).
-                // ASK FIRST rather than attempt-and-catch: on an Ampere card (a 3090 Ti
-                // is sm_86) the throw is guaranteed, and libtorch puts a full C++
-                // backtrace in what() — so every restart dumped a dozen stack frames
-                // into the log for a condition we can read off the device properties.
-                int cc_major = 0, cc_minor = 0;
-                cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev.index());
-                cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev.index());
-                const int cc = cc_major * 10 + cc_minor;
-                const bool fp8_capable = cc >= 89;
-                if (ini.defaults.vram_prewarm_fp8 && !fp8_capable) {
-                    spdlog::info("gpu[{}] fp8 pre-warm skipped: sm_{} has no _scaled_mm "
-                                 "(needs sm_89+); cuBLAS/cuDNN scratch still anchored",
-                                 i, cc);
-                }
-                if (ini.defaults.vram_prewarm_fp8 && fp8_capable) {
-                    try {
-                        auto fa = torch::randn({64, 64}, opt).to(torch::kFloat8_e4m3fn);
-                        auto fb = torch::randn({64, 64}, opt).to(torch::kFloat8_e4m3fn);
-                        auto sc = torch::ones({1}, torch::TensorOptions()
-                                      .dtype(torch::kFloat32).device(torch::kCUDA, dev.index()));
-                        auto fc = at::_scaled_mm(fa, fb.t(), sc, sc,
-                                                 /*bias=*/std::nullopt,
-                                                 /*scale_result=*/std::nullopt,
-                                                 /*out_dtype=*/torch::kBFloat16,
-                                                 /*use_fast_accum=*/false);
-                        fc.sum().item<float>();
-                    } catch (const std::exception& fe) {
-                        spdlog::warn("gpu[{}] fp8 pre-warm skipped: {}", i, fe.what());
-                    }
-                }
-                c10::cuda::CUDACachingAllocator::emptyCache();  // pooled warm → driver; handle scratch survives
-                spdlog::info("gpu[{}] VRAM pre-warm done (cuBLAS/cuDNN{} handle scratch folded into anchor)",
-                             i, ini.defaults.vram_prewarm_fp8 ? "+fp8" : "");
-            } catch (const std::exception& we) {
-                spdlog::warn("gpu[{}] VRAM pre-warm failed (non-fatal): {}", i, we.what());
-            }
-        }
-
+        // Runner threads initialize their own library handles and streams
+        // after the managed arena exists, before the final boot budget seal.
         const std::size_t free_before = free_now();
         void* probe = nullptr;
         const cudaError_t e = cudaMalloc(&probe, 1);   // forces primary context

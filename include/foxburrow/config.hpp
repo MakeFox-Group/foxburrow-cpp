@@ -308,18 +308,6 @@ struct DefaultsConfig {
     // is the backstop that makes an allocator OOM mean "genuinely full" rather
     // than "the driver got there first". Plan §Budget: "safety needs a real
     // default".
-    // Startup VRAM pre-warm. Before the budget anchor is measured, run a tiny
-    // mm + conv2d per device so the one-time, off-pool cuBLAS/cuDNN HANDLE
-    // scratch (which a direct cudaMalloc inside the library reserves, invisible
-    // to the caching allocator) is created and folded into free_post. Without
-    // this, the first GEMM on a card already filled to the fence fails with
-    // CUBLAS_STATUS_ALLOC_FAILED at cublasCreate. The transient warm tensors are
-    // emptyCache'd away; only the handle scratch survives in the anchor. Cheap
-    // (one-time, ms). Per-GPU override available.
-    bool vram_prewarm = true;
-    // Also warm an fp8 _scaled_mm when an fp8-using family (Z-Image / Flux2) is
-    // enabled, so that handle family's off-pool scratch is folded in too.
-    bool vram_prewarm_fp8 = true;
     // --- Honest-Floor admission knobs (see ARCHITECTURE / ledger spec) -------
     // Off-pool cushion per concurrent admitter, scaled ×max(1,inflight) at use:
     // covers cuBLAS/cuDNN handle scratch a just-admitted stage allocates before

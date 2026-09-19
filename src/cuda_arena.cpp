@@ -3920,8 +3920,12 @@ DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
     for (const auto& [base, info] : lane_live_) {
         (void)base;
         if (info.lane != lane) continue;
-        // Residual = blocks whose FREE was never issued — an upstream leak.
-        // A freed-but-unsettled block is on its way out and is not one.
+        // A pool owns its backing after the tensor's last handle is released.
+        // Cached backing is reusable capacity, not a surviving tensor. Keep
+        // physical pool accounting intact and inspect its actual live flag.
+        const auto pooled = pool_blocks_.find(base);
+        if (pooled != pool_blocks_.end() && !pooled->second.live) continue;
+        // Ordinary freed-but-unsettled blocks are already on their way out.
         if (info.logical_freed) continue;
         // Library scratch is not a residual either — see LaneLive::workspace.
         // cuBLAS holds its workspace for the life of the (handle, stream), so

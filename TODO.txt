@@ -13,7 +13,10 @@ STARTUP / RETENTION / PROTOCOL WARNINGS — 2026-09-18
     passes generation, persistence, timing, stale/current cancellation and eight
     direct tags. Zero pre-warm failures, residual warnings or unknown submitted
     frames. Evidence: docs/STARTUP_WARNING_FIXES_20260918.md.
-[ ] Restore local production burrow; DO NOT deploy or restart production bot.
+[x] Restore local production burrow PID 2624510 at 19:40:04. All five lanes
+    healthy, zero restarts, twelve production tags complete by 19:41:08 with
+    no pre-warm/retention warnings. Original INI unchanged. Production bot
+    not deployed or restarted; its old acknowledgment log remains expected.
 
 CURRENT FOLLOW-UP — 2026-09-18
 

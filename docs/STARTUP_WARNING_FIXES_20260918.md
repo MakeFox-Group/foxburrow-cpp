@@ -28,6 +28,11 @@ Daemon log: zero pre-warm failures, zero stage-retention warnings, zero executio
 errors. Bot log: zero unknown submitted frames. Original INI SHA256 remains
 `6b02470aa6b6eb8b9a9892a6aa3d8d6f40b9e9a88206884521d5df431a37ebc1`.
 
+Production burrow restored at 19:40:04 as PID 2624510, all five lanes healthy,
+zero restarts. Twelve production tags completed by 19:41:08 without pre-warm
+or retention warnings. Production bot source was pushed but its deployment
+and process remain unchanged, so its existing acknowledgment message remains.
+
 ## NVIDIA warning: reproduced and identified, not eliminated
 
 Plain `cuInit(0)` succeeds without the warning. A standalone program that calls

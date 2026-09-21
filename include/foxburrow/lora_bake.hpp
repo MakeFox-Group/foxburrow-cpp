@@ -34,16 +34,15 @@ struct HostBakeComponentPlan {
     std::size_t destination_bytes = 0, scratch_bytes = 0;
     unsigned workers = 1;
     // Where the rows merge. Fixed at planning, so execution can never run a
-    // plan on the backend it was not funded for.
+    // plan on the backend it was not funded for. The GPU workspace belongs to
+    // the whole bake sequence (SdxlHostBakePlan::device_scratch_bytes).
     BakeBackend backend = BakeBackend::Cpu;
-    // GPU backend only: the card's peak for the largest touched row (upload +
-    // merge + cast), traced through the executor's own operations.
-    std::size_t device_scratch_bytes = 0;
 };
 struct SdxlHostBakePlan {
     std::array<HostBakeComponentPlan, 3> components;
     std::size_t destination_bytes = 0, peak_bytes = 0;
-    std::size_t device_scratch_bytes = 0;   // max over components (they bake in turn)
+    // GPU backend: one capture-mode trace across the components in bake order.
+    std::size_t device_scratch_bytes = 0;
 };
 // One component of a GPU bake sequence: its clean weights, kohya prefix, the
 // OpenCLIP-G mapping flag, and the row plan that says which rows it touches.

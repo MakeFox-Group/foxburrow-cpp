@@ -1735,7 +1735,9 @@ HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::
             throw std::overflow_error("LoRA worker storage overflow");
         plan.scratch_bytes += peaks[i];
     }
-    if (gpu) plan.device_scratch_bytes = plan_gpu_bake_workspace({{&clean, prefix, clip_g, &plan}}, stack);
+    // The device workspace is planned by the caller over its WHOLE bake
+    // sequence (plan_sdxl_host_bake), since one stage's pool carries blocks
+    // across components; a per-component figure here would be dead work.
     return plan;
 }
 

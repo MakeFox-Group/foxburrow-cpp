@@ -680,10 +680,15 @@ public:
         if (!bake.ready) throw std::logic_error("SDXL GPU bake resource plan preceded CPU preparation");
         StageResourcePlan plan;
         plan.representation = "sdxl-gpu-lora-bake";
+        plan.complete = true;
+        // The CPU warm stage already published a baked master found warm in
+        // the pool: run() only re-enters that published result, touching no
+        // device memory, so declare none rather than quote a merge.
+        if (const auto prepared = req.prepared_sdxl->snapshot(); prepared && prepared->baked)
+            return {std::move(plan)};
         // Best-fit reuse high-water of the whole bake, like the denoise plans.
         plan.workspace_reuse_bytes = bake.device_scratch_bytes;
         plan.initial_h2d_bytes = bake.upload_bytes;
-        plan.complete = true;
         return {std::move(plan)};
     }
     std::size_t footprint_pixels() const override { return 0; }

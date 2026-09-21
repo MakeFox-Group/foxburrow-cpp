@@ -2317,6 +2317,10 @@ int main(int argc, char** argv) {
     // Wire StageBus to the event bus so cross-GPU handoffs publish
     // TransferDone (events.hpp).
     foxburrow::set_stage_bus_event_bus(&bus);
+    foxburrow::set_bake_backend(foxburrow::parse_bake_backend(ini.scheduler.bake_backend));
+    spdlog::info("[lora] bake backend: {}", foxburrow::bake_backend() == foxburrow::BakeBackend::Gpu
+        ? "GPU (rows merged on an admitted card, baked master kept in host RAM)"
+        : "CPU (host bake on the cpu_bake lane)");
     foxburrow::SchedulerDriver driver(
         bus, stage_bus,
         std::chrono::seconds(ini.scheduler.metadata_ttl_seconds),

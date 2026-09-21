@@ -401,7 +401,10 @@ AnimaDitHostPlan plan_anima_dit_weights(const PreparedGenerateHost& prepared, c1
         metadata.insert(name.substr(prefix.size()), torch::empty(entry->shape,
             torch::TensorOptions().device(torch::kMeta).dtype(representation)));
     }
-    plan.bake = plan_host_bake_component(metadata, "lora_unet_", prepared.loras, false);
+    // CPU until Anima's DiT preparation is split around a GPU bake stage: this
+    // bake runs inside the shared generic host preparation, which never holds
+    // an admitted card to merge on.
+    plan.bake = plan_host_bake_component(metadata, "lora_unet_", prepared.loras, false, BakeBackend::Cpu);
     return plan;
 }
 

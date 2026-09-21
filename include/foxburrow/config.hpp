@@ -888,6 +888,11 @@ struct SchedulerConfig {
     // in-flight − queued) as the "cpu_bake" slot lane so the bot won't over-send bake-needing jobs.
     int cpu_bake_slots = 2;
 
+    // Where SDXL and Anima LoRA stacks are merged: "gpu" (default) merges into
+    // the resident components on the card that loads them, declared as that
+    // load's transient; "cpu" bakes a host copy on the cpu_bake lane first.
+    std::string bake_backend = "gpu";
+
     // Bounded PARALLEL CPU clean-checkpoint disk-load lane width (daemon-global): at most this many cold
     // checkpoint disk reads run concurrently off-GPU; the rest wait. Symmetric to cpu_bake_slots. A WARM
     // checkpoint hits the cache instantly and barely holds a slot; only genuinely-cold disk loads queue

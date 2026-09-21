@@ -539,7 +539,9 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
     // this plan's primary metric. The kinds already existed; only the two
     // strings were missing.
     if (op == "load")                    return StageKind::LOAD_CHECKPOINT;
-    if (op == "bake")                    return StageKind::BAKE_LORA;
+    // gpu_bake: the SDXL GPU LoRA bake stage. Its per-LoRA LOAD_LORA/BAKE_LORA
+    // rows carry the bake time; this row holds only the remainder.
+    if (op == "bake" || op == "gpu_bake") return StageKind::BAKE_LORA;
     if (op == "esrgan")                  return StageKind::ESRGAN;
     if (op == "finalize")                return StageKind::FINALIZE;
     if (op == "enhance_source")          return StageKind::ENHANCE_SOURCE;

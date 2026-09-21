@@ -303,6 +303,16 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     return next;
 }
 
+void PreparedSdxlModel::set_gpu_bake_plan(std::size_t device_scratch_bytes, std::size_t upload_bytes) {
+    std::lock_guard lock(mu_);
+    gpu_bake_plan_ = {device_scratch_bytes, upload_bytes, true};
+}
+
+PreparedSdxlModel::GpuBakePlan PreparedSdxlModel::gpu_bake_plan() const {
+    std::lock_guard lock(mu_);
+    return gpu_bake_plan_;
+}
+
 std::string PreparedSdxlModel::commitment() const {
     std::lock_guard lock(mu_);
     return commitment_;

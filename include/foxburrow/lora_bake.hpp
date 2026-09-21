@@ -4,7 +4,10 @@
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/model_cache.hpp"
 
+#include <c10/core/Device.h>
+
 #include <memory>
+#include <optional>
 #include <array>
 #include <string>
 #include <utility>
@@ -13,6 +16,13 @@
 namespace foxburrow {
 
 class Weights;
+
+// LoRA bake backend, from `[scheduler] bake_backend` (gpu | cpu, default gpu).
+// Either way the result is the same pooled HOST master in system RAM. gpu:
+// each touched row is merged on the card of an admitted GPU bake stage and
+// copied back into the funded host destination; cpu: rows merge on the
+// bounded cpu_bake lane's worker threads.
+enum class BakeBackend { Gpu, Cpu };
 
 struct HostBakeRowPlan {
     std::string key;
@@ -23,13 +33,35 @@ struct HostBakeComponentPlan {
     std::vector<HostBakeRowPlan> rows;
     std::size_t destination_bytes = 0, scratch_bytes = 0;
     unsigned workers = 1;
+    // Where the rows merge. Fixed at planning, so execution can never run a
+    // plan on the backend it was not funded for.
+    BakeBackend backend = BakeBackend::Cpu;
+    // GPU backend only: the card's peak for the largest touched row (upload +
+    // merge + cast), traced through the executor's own operations.
+    std::size_t device_scratch_bytes = 0;
 };
 struct SdxlHostBakePlan {
     std::array<HostBakeComponentPlan, 3> components;
     std::size_t destination_bytes = 0, peak_bytes = 0;
+    std::size_t device_scratch_bytes = 0;   // max over components (they bake in turn)
 };
+// One component of a GPU bake sequence: its clean weights, kohya prefix, the
+// OpenCLIP-G mapping flag, and the row plan that says which rows it touches.
+struct GpuBakeStep {
+    const Weights* clean = nullptr;
+    std::string prefix;
+    bool clip_g = false;
+    const HostBakeComponentPlan* plan = nullptr;
+};
+// Device workspace of a GPU bake that runs `steps` in order in one stage: the
+// best-fit reuse high-water of the stage's execution pool (declared as the
+// stage's workspace_reuse_bytes), traced through the executor's operations.
+std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack);
+
 HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::string& prefix,
-    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack, bool clip_g);
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack, bool clip_g,
+    BakeBackend backend);
 SdxlHostBakePlan plan_sdxl_host_bake(const SDXLCheckpoint& clean,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack);
 
@@ -51,6 +83,24 @@ SDXLCheckpoint bake_loras_into_weights(
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
     const std::string& stack_signature,
     ModelPool::Preparation& preparation, const SdxlHostBakePlan& plan);
+
+void set_bake_backend(BakeBackend backend);
+BakeBackend bake_backend();
+BakeBackend parse_bake_backend(const std::string& text);
+
+// The card a GPU bake runs on, set by the admitted GPU bake stage for the
+// duration of its run on that stage's thread. A GPU-backend bake with no
+// scope throws: its device scratch was only ever declared by that stage.
+class BakeDeviceScope {
+public:
+    explicit BakeDeviceScope(torch::Device device);
+    ~BakeDeviceScope();
+    BakeDeviceScope(const BakeDeviceScope&) = delete;
+    BakeDeviceScope& operator=(const BakeDeviceScope&) = delete;
+private:
+    std::optional<torch::Device> previous_;
+};
+std::optional<torch::Device> current_bake_device() noexcept;
 
 // Set the per-bake INTER-op worker thread budget. The bounded CPU bake lane divides the cores across N
 // concurrent bakes (floor(cores/N)) so they don't oversubscribe. 0 = auto (min(hardware_concurrency,16)).

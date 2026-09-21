@@ -1455,6 +1455,12 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
         if (!seed->embedded_vae) seed->vae_commitment = seed->verified_vae_source.content_tag();
         recipe = SdxlHostRecipe::describe(*seed, resolved_loras,
             read_cached_payloads(*registry_, seed->base.path, seed->inference_dtype, seed->base.sha256));
+        // GPU backend: the admitted GPU bake stage declares this plan's card
+        // scratch and row uploads. It is metadata from the same host recipe
+        // that funds the baked master, so the two cannot disagree.
+        if (!resolved_loras.empty() && bake_backend() == BakeBackend::Gpu)
+            req.prepared_sdxl->set_gpu_bake_plan(recipe->bake.device_scratch_bytes,
+                                                 recipe->bake.destination_bytes);
         const auto key = sdxl_checkpoint_pool_key(seed->base, seed->inference_dtype, seed->embedded_vae, {});
         const auto limit = ModelCache::system().pool_for(key.type()).capacity_snapshot().limit_bytes;
         if (resolved_loras.empty()

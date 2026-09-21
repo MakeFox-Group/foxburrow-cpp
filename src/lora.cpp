@@ -50,6 +50,10 @@ struct MetaAllocationTraceState {
 namespace {
 using MetaPreparationTrace = MetaAllocationTraceState;
 thread_local std::shared_ptr<MetaPreparationTrace> active_meta_trace;
+// Planning a GPU bake. A host bake reads a CPU factor in place, so its
+// planner credits that view as free; on a card every factor is a real upload
+// and must be charged. Set only by plan_gpu_bake_row.
+thread_local bool resident_bake_planning = false;
 
 class PreparationMetaAllocator final : public c10::Allocator {
     struct Allocation {
@@ -116,7 +120,13 @@ struct MetaTraceScope {
 // storage. Their metadata stand-ins must preserve that aliasing credit.
 torch::Tensor lora_preparation_view_impl(const torch::Tensor& value,
                           torch::Device device, c10::ScalarType dtype) {
-    if (device.type() == c10::DeviceType::Meta && value.device().is_cpu() && value.scalar_type() == dtype) {
+    // Planning a GPU bake: every factor is an upload (or a device-side cast)
+    // on the card, whatever the source device and dtype. A same-dtype
+    // Meta->Meta .to() would be a free no-op, so allocate explicitly.
+    if (resident_bake_planning && device.type() == c10::DeviceType::Meta)
+        return torch::empty(value.sizes(), value.options().device(device).dtype(dtype));
+    if (device.type() == c10::DeviceType::Meta &&
+        value.device().is_cpu() && value.scalar_type() == dtype) {
         auto previous = std::move(active_meta_trace);
         try {
             auto result = torch::empty_strided(value.sizes(), value.strides(), value.options().device(device));
@@ -1001,6 +1011,23 @@ static unsigned bake_threads() {
     return std::max(1u, std::min(hw ? hw : 4u, 16u));
 }
 
+// GPU by default: the host bake measured 28-33 s per stack on maltose against
+// ~0.7 s on the card (owner order 2026-08-16, restored 2026-09-21).
+static std::atomic<int> g_bake_backend{static_cast<int>(BakeBackend::Gpu)};
+void set_bake_backend(BakeBackend backend) {
+    g_bake_backend.store(static_cast<int>(backend), std::memory_order_relaxed);
+}
+BakeBackend bake_backend() {
+    return static_cast<BakeBackend>(g_bake_backend.load(std::memory_order_relaxed));
+}
+BakeBackend parse_bake_backend(const std::string& text) {
+    std::string value;
+    for (char c : text) value.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (value == "gpu") return BakeBackend::Gpu;
+    if (value == "cpu") return BakeBackend::Cpu;
+    throw std::invalid_argument("config: [scheduler] bake_backend must be gpu or cpu, not '" + text + "'");
+}
+
 // ---- Bake phase instrumentation (ALWAYS ON — logged at INFO so a slow / low-core prod bake shows WHERE
 // the time goes). Buckets, summed across the parallel workers per bake_loras_into_weights call:
 //   read    = LoRA-factor materialize (file → RAM → tensor)
@@ -1212,6 +1239,11 @@ static void sanitize_baked_component(const Weights& baked, const Weights& clean,
     for (const auto& key : baked.keys()) {
         const auto* tensor = baked.get(key);
         if (!tensor || !tensor->defined()) continue;
+        // An untouched row IS the clean tensor (shared storage): the bake
+        // cannot have introduced anything into it, so scanning it only burns
+        // the time the whole-bag scan used to cost.
+        if (const auto* original = clean.get(key);
+            original && original->defined() && original->data_ptr() == tensor->data_ptr()) continue;
         const auto dtype = tensor->scalar_type();
         if (dtype != torch::kHalf && dtype != torch::kBFloat16 &&
             dtype != torch::kFloat && dtype != torch::kDouble) continue;
@@ -1567,10 +1599,111 @@ static torch::Tensor bake_host_row(const torch::Tensor& t0, const std::string& k
     return running;
 }
 
+// ---------------------------------------------------------------------------
+// GPU BAKE of one host row (owner order 2026-08-16, restored 2026-09-21): the
+// merge ARITHMETIC runs on a card and the result comes back to host RAM as the
+// same pooled baked master a CPU bake produces. It is bake_host_row with its
+// input already on the card and its output cast back to the row's dtype there;
+// the executor downloads that straight into the funded host destination. The
+// planner runs the same operations on Meta stand-ins with every upload
+// charged (see resident_bake_planning), so the declared device scratch and
+// the real allocations come from one sequence of operations.
+//
+// NON-FINITE TRIAGE runs here, on the card, with sanitize_baked_component's
+// three verdicts: a clean row that was already non-finite is dormant base
+// corruption (tolerated), NaN introduced by the merge throws, and overflow in
+// the downcast clamps to the dtype's range. The three masks are built on every
+// touched row and read with one sync, so the plan charges the same work the
+// card does; only the clamp itself is conditional, and it writes in place.
+struct GpuBakeTriage { int dormant = 0, clamped = 0; };
+static torch::Tensor gpu_bake_row(const torch::Tensor& input, const std::string& key,
+    const std::string& prefix,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
+    bool clip_g, c10::ScalarType dtype, GpuBakeTriage& triage) {
+    auto merged = bake_host_row(input, key, prefix, stack, clip_g);
+    if (!merged.defined()) return {};
+    auto output = merged.to(dtype);
+    // NaN mask as `x != x`: aten::isnan has no Meta kernel, so the planner
+    // could not trace it; `ne` traces and allocates the same bool mask.
+    const auto masks = torch::stack({torch::isfinite(output).all(), torch::isfinite(input).all(),
+                                     merged.ne(merged).any()});
+    if (output.is_meta()) return output;
+    const auto flags = masks.to(torch::kCPU);   // host bytes, outside the device plan
+    const auto* flag = flags.data_ptr<bool>();
+    if (flag[0]) return output;
+    if (!flag[1]) {
+        if (++triage.dormant <= 3)
+            spdlog::warn("[bake] tensor '{}' already contains non-finite clean weights", key);
+        return output;
+    }
+    if (flag[2])
+        throw std::invalid_argument("lora bake produced non-finite weights: tensor '" + key +
+                                    "' -- merge introduced NaN");
+    const double limit = dtype == torch::kHalf ? 65504.0
+        : dtype == torch::kBFloat16 ? 3.3895313892515355e38
+        : static_cast<double>(std::numeric_limits<float>::max());
+    merged.clamp_(-limit, limit);
+    output.copy_(merged);
+    if (++triage.clamped <= 3)
+        spdlog::warn("[bake] tensor '{}' overflowed {}; clamped to finite range", key, c10::toString(dtype));
+    return output;
+}
+
+namespace {
+thread_local std::optional<torch::Device> t_bake_device;
+
+struct ResidentBakePlanningScope {
+    bool previous = resident_bake_planning;
+    ResidentBakePlanningScope() { resident_bake_planning = true; }
+    ~ResidentBakePlanningScope() { resident_bake_planning = previous; }
+};
+
+}  // namespace
+
+// The GPU bake's device workspace: the stage's execution pool reuses freed
+// blocks best-fit and keeps them, so a single row's peak understates it (the
+// first glucose run died at 80 MiB held + a 25 MiB request against a 100 MiB
+// single-row plan). Replay every touched row, in execution order, through
+// one capture-mode trace -- the same model the denoise plans declare as
+// workspace_reuse_bytes -- with every upload charged.
+std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack) {
+    torch::NoGradGuard no_grad;
+    ResidentBakePlanningScope planning;
+    MetaAllocationTraceScope trace(512, /*graph_pool=*/true);
+    GpuBakeTriage triage;
+    for (const auto& step : steps) {
+        if (!step.clean || !step.plan) throw std::logic_error("GPU bake planning step has no component");
+        for (const auto& row : step.plan->rows) {
+            if (!row.touched) continue;
+            const auto& source = *step.clean->get(row.key);
+            auto input = torch::empty(source.sizes(), source.options().device(torch::kMeta));
+            const auto output = gpu_bake_row(input, row.key, step.prefix, stack, step.clip_g,
+                                             source.scalar_type(), triage);
+            if (!output.defined())
+                throw std::logic_error("GPU bake planning diverged from the row plan: " + row.key);
+        }
+    }
+    g_tl_bake = {};
+    return trace.graph_pool_bytes();
+}
+
+BakeDeviceScope::BakeDeviceScope(torch::Device device) : previous_(t_bake_device) {
+    t_bake_device = device;
+}
+BakeDeviceScope::~BakeDeviceScope() { t_bake_device = previous_; }
+std::optional<torch::Device> current_bake_device() noexcept { return t_bake_device; }
+
 HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::string& prefix,
-    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack, bool clip_g) {
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack, bool clip_g,
+    BakeBackend backend) {
     HostBakeComponentPlan plan;
-    plan.workers = bake_threads();
+    plan.backend = backend;
+    // GPU backend: rows merge one at a time on the card and download straight
+    // into the destination, so the host needs no worker scratch; the card
+    // needs the largest single row's upload + merge + cast.
+    const bool gpu = backend == BakeBackend::Gpu;
+    plan.workers = gpu ? 1 : bake_threads();
     auto keys = clean.keys();
     std::sort(keys.begin(), keys.end());
     std::vector<std::size_t> peaks;
@@ -1593,7 +1726,7 @@ HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::
                 throw std::overflow_error("LoRA destination storage overflow");
             plan.destination_bytes += bytes;
         }
-        peaks.push_back(row.scratch_peak);
+        peaks.push_back(gpu ? 0 : row.scratch_peak);
         plan.rows.push_back(std::move(row));
     }
     std::sort(peaks.begin(), peaks.end(), std::greater<>());
@@ -1602,15 +1735,17 @@ HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::
             throw std::overflow_error("LoRA worker storage overflow");
         plan.scratch_bytes += peaks[i];
     }
+    if (gpu) plan.device_scratch_bytes = plan_gpu_bake_workspace({{&clean, prefix, clip_g, &plan}}, stack);
     return plan;
 }
 
 SdxlHostBakePlan plan_sdxl_host_bake(const SDXLCheckpoint& clean,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack) {
     SdxlHostBakePlan plan;
-    plan.components = {plan_host_bake_component(*clean.unet, "lora_unet_", stack, false),
-        plan_host_bake_component(*clean.clip_l, "lora_te1_text_model_", stack, false),
-        plan_host_bake_component(*clean.clip_g, "", stack, true)};
+    const auto backend = bake_backend();
+    plan.components = {plan_host_bake_component(*clean.unet, "lora_unet_", stack, false, backend),
+        plan_host_bake_component(*clean.clip_l, "lora_te1_text_model_", stack, false, backend),
+        plan_host_bake_component(*clean.clip_g, "", stack, true, backend)};
     for (const auto& component : plan.components) {
         if (component.destination_bytes > SIZE_MAX - plan.destination_bytes)
             throw std::overflow_error("SDXL bake destination overflow");
@@ -1619,6 +1754,13 @@ SdxlHostBakePlan plan_sdxl_host_bake(const SDXLCheckpoint& clean,
             throw std::overflow_error("SDXL bake peak overflow");
         plan.peak_bytes = std::max(plan.peak_bytes, plan.destination_bytes + component.scratch_bytes);
     }
+    // One stage bakes all three in turn (bake_loras_into_weights: UNet,
+    // CLIP-L, CLIP-G), so its pool carries blocks across components.
+    if (backend == BakeBackend::Gpu)
+        plan.device_scratch_bytes = plan_gpu_bake_workspace({
+            {clean.unet.get(), "lora_unet_", false, &plan.components[0]},
+            {clean.clip_l.get(), "lora_te1_text_model_", false, &plan.components[1]},
+            {clean.clip_g.get(), "", true, &plan.components[2]}}, stack);
     return plan;
 }
 
@@ -1632,6 +1774,56 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
             throw std::runtime_error("LoRA: cannot allocate admitted destination layout");
     }
     std::vector<torch::Tensor> outputs(plan.rows.size());
+    if (plan.backend == BakeBackend::Gpu) {
+        // GPU BAKE into the host destination. Only rows the plan marked as
+        // touched are uploaded; each is merged and cast on the card, then
+        // copied (synchronously) into its funded host slot. The card's
+        // scratch is the admitted stage's declared plan.device_scratch_bytes.
+        const auto device = current_bake_device();
+        if (!device || !device->is_cuda())
+            throw std::logic_error("GPU LoRA bake ran outside an admitted GPU bake stage");
+        torch::NoGradGuard no_grad;
+        g_tl_bake = {};
+        const auto begin = std::chrono::steady_clock::now();
+        std::size_t touched = 0;
+        GpuBakeTriage triage;
+        for (std::size_t i = 0; i < plan.rows.size(); ++i) {
+            const auto& row = plan.rows[i];
+            const auto& source = *clean.get(row.key);
+            if (!row.touched) { outputs[i] = source; continue; }
+            // Plain pageable copies, NOT the device's pinned staging ring: the
+            // ring is shared with the card's UNet loads, and two concurrent
+            // bakes through it measured 18-23 s against 5-9 s this way.
+            auto merged = gpu_bake_row(source.to(*device), row.key, prefix, stack, clip_g,
+                                       source.scalar_type(), triage);
+            if (!merged.defined())
+                throw std::logic_error("LoRA reconstruction changed from its preparation plan: " + row.key);
+            // A raw byte copy: the row must be dense, and making it so here
+            // would be an allocation the plan never traced.
+            if (!merged.is_contiguous() || merged.sizes() != source.sizes())
+                throw std::logic_error("GPU LoRA bake produced a non-dense row: " + row.key);
+            const auto stage_begin = std::chrono::steady_clock::now();
+            auto destination = baked.allocate_host(source.sizes(), source.scalar_type());
+            destination.copy_(merged);
+            outputs[i] = std::move(destination);
+            stats.stage_ns += ns_elapsed(stage_begin);
+            ++touched;
+        }
+        if (triage.dormant > 3)
+            spdlog::warn("[bake] '{}': {} additional clean tensors contain non-finite values", clean.label(), triage.dormant - 3);
+        if (triage.clamped > 3)
+            spdlog::warn("[bake] '{}': {} additional tensors clamped to finite range", clean.label(), triage.clamped - 3);
+        stats.thread_ns += ns_elapsed(begin);
+        stats.read_ns += g_tl_bake.read_ns;
+        stats.compute_ns += g_tl_bake.compute_ns;
+        stats.touched += touched;
+        g_tl_bake = {};
+        for (std::size_t i = 0; i < plan.rows.size(); ++i) baked.insert(plan.rows[i].key, std::move(outputs[i]));
+        baked.retain_shared_storage(clean);
+        baked.finalize();
+        stats.modules += plan.rows.size();
+        return baked;
+    }
     std::atomic<std::size_t> next{0};
     auto worker = [&] {
         CpuPreparationThreadScope intraop_guard;
@@ -1971,7 +2163,13 @@ SDXLCheckpoint bake_loras_into_weights(
     const auto& unet_plan = plan.components[0];
     const auto& clip_l_plan = plan.components[1];
     const auto& clip_g_plan = plan.components[2];
+    const auto since = [](std::chrono::steady_clock::time_point from) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+    };
+    auto phase = std::chrono::steady_clock::now();
     preparation.reserve(plan.peak_bytes);
+    const double reserve_ms = since(phase);
+    phase = std::chrono::steady_clock::now();
     BakeStats bake_stats;   // phase-timer buckets for THIS bake (folded by the component workers)
     // Copies metadata/flags and SHARES the slice pointers. The three baked
     // components are replaced outright below, so only the VAE stays shared --
@@ -1990,20 +2188,47 @@ SDXLCheckpoint bake_loras_into_weights(
     // (and the scheduler's cross-checkpoint residency credit) FALSE-MATCH the baked
     // module to the clean one (serving the wrong weights / mis-crediting VRAM). The
     // VAE is unbaked, so baked.vae_payload stays valid as copied.
-    sanitize_baked_component(*baked.unet,   *clean.unet,   stack_signature);
-    sanitize_baked_component(*baked.clip_l, *clean.clip_l, stack_signature);
-    sanitize_baked_component(*baked.clip_g, *clean.clip_g, stack_signature);
-    baked.unet_payload   = component_payload(*baked.unet);
-    baked.clip_l_payload = component_payload(*baked.clip_l);
-    baked.clip_g_payload = component_payload(*baked.clip_g);
+    const double merge_ms = since(phase);
+    phase = std::chrono::steady_clock::now();
+    // A GPU bake triaged every merged row on the card (gpu_bake_row) before
+    // it reached host RAM, so the host scan would only re-read the same bytes.
+    if (unet_plan.backend == BakeBackend::Cpu) {
+        sanitize_baked_component(*baked.unet,   *clean.unet,   stack_signature);
+        sanitize_baked_component(*baked.clip_l, *clean.clip_l, stack_signature);
+        sanitize_baked_component(*baked.clip_g, *clean.clip_g, stack_signature);
+    }
+    const double sanitize_ms = since(phase);
+    phase = std::chrono::steady_clock::now();
+    // The baked bytes are a deterministic function of the clean component's
+    // content, the resolved stack (each LoRA's full content hash + exact scale
+    // bits) and the backend that did the arithmetic. Deriving the identity
+    // from those inputs is unique per variant and never equals the clean hash
+    // -- the property this recomputation exists for -- without a SHA-256 pass
+    // over ~6.5 GB per bake (13-14 s, measured on glucose). These payloads
+    // live only in memory; persist_payloads only ever writes clean ones.
+    const auto resolved_sig = resolved_stack_sig(stack);
+    const auto derive = [&](const ComponentPayloadHash& clean_payload, const Weights& component,
+                            const char* name) {
+        if (!clean_payload.valid()) return component_payload(component);
+        return payload_hash_of(std::string("foxburrow-baked-component-v1:") + name + ":" +
+            clean_payload.digest.hex() + ":" + resolved_sig + ":" +
+            (unet_plan.backend == BakeBackend::Gpu ? "gpu" : "cpu"));
+    };
+    baked.unet_payload   = derive(clean.unet_payload,   *baked.unet,   "unet");
+    baked.clip_l_payload = derive(clean.clip_l_payload, *baked.clip_l, "clip_l");
+    baked.clip_g_payload = derive(clean.clip_g_payload, *baked.clip_g, "clip_g");
+    const double payload_ms = since(phase);
+    spdlog::info("lora-bake phases: reserve={:.0f}ms merge={:.0f}ms sanitize={:.0f}ms payload={:.0f}ms",
+                 reserve_ms, merge_ms, sanitize_ms, payload_ms);
     // VAE + metadata/flags/sha256/home_node/source_path: shared/copied verbatim.
     baked.baked_lora_sig = stack_signature;
     baked.resolved_lora_sig = resolved_stack_sig(stack);
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0).count();
+    const auto bake_device = unet_plan.backend == BakeBackend::Gpu ? current_bake_device() : std::nullopt;
     spdlog::info("lora-bake: baked {} LoRA(s) into '{}' on {} ({}) in {:.0f}ms (sig={})",
-                 stack.size(), clean.unet->label(), "cpu", "CPU",
-                 ms, stack_signature);
+                 stack.size(), clean.unet->label(), bake_device ? bake_device->str() : std::string("cpu"),
+                 bake_device ? "GPU -> host RAM" : "CPU", ms, stack_signature);
     // All three components contribute worker and reconstruction timing.
     constexpr double kNsToMs = 1e-6;
     const auto& bs = bake_stats;

@@ -82,7 +82,15 @@ public:
     std::vector<ContentKey> component_keys(
         const std::vector<ModelSubkind>& components) const override;
 
+    // GPU LoRA bake of this attempt's stack, planned by the CPU load stage from
+    // the host recipe: the card's scratch (largest row: upload + merge + cast)
+    // and the bytes of the rows it uploads. The GPU bake stage declares both.
+    struct GpuBakePlan { std::size_t device_scratch_bytes = 0, upload_bytes = 0; bool ready = false; };
+    void set_gpu_bake_plan(std::size_t device_scratch_bytes, std::size_t upload_bytes);
+    GpuBakePlan gpu_bake_plan() const;
+
 private:
+    GpuBakePlan gpu_bake_plan_;
     const std::uint64_t attempt_;
     std::mutex prepare_mu_;
     mutable std::mutex mu_;

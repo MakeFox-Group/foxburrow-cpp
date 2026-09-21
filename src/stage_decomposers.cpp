@@ -40,6 +40,7 @@
 #include <future>
 #include <mutex>
 #include <optional>
+#include "foxburrow/lora_bake.hpp"   // bake_backend / BakeDeviceScope (SDXL GPU LoRA bake stage)
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
@@ -621,11 +622,17 @@ public:
     // the components here would ask admission to protect bytes that do not
     // exist.
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    SdxlLoadPrepStage(JobId jid, SchedulingClass sc, ModelRef m, int /*consumers*/)
-        : Stage(jid, "sdxl_load", sc, std::move(m))
+    // `prepare_inputs` false: the GPU-bake chain's first stage, which only
+    // warms the clean checkpoint and the LoRA masters -- the final weights do
+    // not exist yet, so image/prompt inputs are prepared by a second load
+    // stage ordered after the GPU bake (`after`).
+    SdxlLoadPrepStage(JobId jid, SchedulingClass sc, ModelRef m, int /*consumers*/,
+                      bool prepare_inputs = true, std::optional<OutputRef> after = std::nullopt)
+        : Stage(jid, "sdxl_load", sc, std::move(m)), prepare_inputs_(prepare_inputs)
     {
         // No bus output: downstream preps / text_encode order after us via control `after` edges (the warm
-        // cache is the real handoff). Roots the DAG — no inputs, no `after`.
+        // cache is the real handoff). Roots the DAG unless `after` orders it behind a GPU bake.
+        if (after) declare_after(*after);
     }
     StageRole role() const override { return StageRole::Prep; }   // off-GPU cpu_load lane
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
@@ -642,8 +649,50 @@ public:
         auto req = params_copy_for(*gj, this);
         if (auto* disp = dispatcher_for_generate())
             disp->load_checkpoint_for(req, job_id());
-        if (req.prepared_sdxl)
+        if (prepare_inputs_ && req.prepared_sdxl)
             req.prepared_sdxl->prepare_image_inputs(*gj, req, dispatcher_for_generate()->clip_tokenizer());
+    }
+private:
+    bool prepare_inputs_ = true;
+};
+
+// GPU LoRA bake (bake_backend = gpu). The merge ARITHMETIC runs on this
+// stage's admitted card; the baked checkpoint lands in the host RAM pool as
+// the same master the CPU bake produces, and every later stage loads it from
+// there. Declares the card scratch and row uploads the CPU load stage planned
+// (PreparedSdxlModel::gpu_bake_plan). Host-side preparation stays on CPU
+// stages: the clean checkpoint and LoRA masters are warm before it runs, and
+// image/prompt inputs are prepared after it.
+class SdxlGpuBakeStage : public Stage {
+public:
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    SdxlGpuBakeStage(JobId jid, SchedulingClass sc, ModelRef m, OutputRef after)
+        : Stage(jid, "sdxl_gpu_bake", sc, std::move(m)) { declare_after(after); }
+    // Single-shot GPU work with no resident component of its own.
+    StageRole role() const override { return StageRole::Atomic; }
+    // Consumes nothing (control edges only); a repeat run hits the pooled bake.
+    bool retriable() const override { return true; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&,
+        const std::vector<torch::Tensor>&) const override {
+        const auto req = params_copy_for(*generate_job_for(*this), this);
+        if (!req.prepared_sdxl) throw std::logic_error("SDXL GPU bake has no prepared model identity");
+        const auto bake = req.prepared_sdxl->gpu_bake_plan();
+        if (!bake.ready) throw std::logic_error("SDXL GPU bake resource plan preceded CPU preparation");
+        StageResourcePlan plan;
+        plan.representation = "sdxl-gpu-lora-bake";
+        // Best-fit reuse high-water of the whole bake, like the denoise plans.
+        plan.workspace_reuse_bytes = bake.device_scratch_bytes;
+        plan.initial_h2d_bytes = bake.upload_bytes;
+        plan.complete = true;
+        return {std::move(plan)};
+    }
+    std::size_t footprint_pixels() const override { return 0; }
+    void run(Lane& lane, foxburrow::StageBus&) override {
+        auto gj  = generate_job_for(*this);
+        auto req = params_copy_for(*gj, this);
+        BakeDeviceScope device(lane.card().device());
+        if (auto* disp = dispatcher_for_generate())
+            disp->bake_loras_for(req, job_id());
     }
 };
 
@@ -1651,7 +1700,19 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     };
     const bool baked = !g.params().loras.empty();
     OutputRef prep_ref;
-    if (baked) {
+    if (baked && bake_backend() == BakeBackend::Gpu) {
+        // CPU warm (clean checkpoint + LoRA masters) -> GPU bake into the host
+        // RAM pool -> CPU input preparation. Every GPU stage orders after the
+        // last of these, exactly as it orders after the single CPU bake.
+        const int warm = push(std::make_shared<SdxlLoadPrepStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1, /*prepare_inputs=*/false));
+        const int bake = push(std::make_shared<SdxlGpuBakeStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), OutputRef{warm, kSlotSdxlLoadReady}));
+        const int inputs = push(std::make_shared<SdxlLoadPrepStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1, /*prepare_inputs=*/true,
+            OutputRef{bake, 0}));
+        prep_ref = OutputRef{inputs, kSlotSdxlLoadReady};
+    } else if (baked) {
         const int prep = push(std::make_shared<SdxlBakePrepStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1));
         prep_ref = OutputRef{prep, kSlotSdxlBakeReady};

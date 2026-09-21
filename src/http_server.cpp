@@ -368,7 +368,11 @@ nlohmann::json build_samplers_available_json() {
     return out;
 }
 
-nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
+// `openings` is the frame's one openings evaluation, the same one its slots_v2
+// is built from: two evaluations in one frame disagreed whenever a lane changed
+// state between them (the testset's "grouped seats exceed scalar idle" frames).
+nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
+                                const std::map<int, foxburrow::Dispatcher::Opening>& openings) {
     // `busy` comes from the WORKQUEUE's live stage map, not from
     // TrafficStats::lane_occupancy. That counter is fed by lane_admit(), whose
     // bookkeeping was deleted when the queue moved push -> pull; the only
@@ -444,7 +448,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
         if (foxburrow::conditional_capabilities().count(cap)
             && !dispatcher.capability_enabled_anywhere(cap)) continue;
         auto e = entry(cap, dispatcher.total_for_capability(cap, /*subtract_running=*/false),   // gross: entry() subtracts running itself
-                       dispatcher.max_concurrent_for_capability(cap),
+                       dispatcher.max_concurrent_for_capability(cap, openings),
                        dispatcher.lane_overprovision_budget(cap, true),
                        dispatcher.lane_overprovision_budget(cap, false),
                        dispatcher.lane_queued(cap));
@@ -2652,15 +2656,15 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     out["max_concurrent_caps"] = std::move(cap_caps);
     out["total_caps"]          = std::move(cap_totals);
 
-    // Authoritative per-lane slot table {total, busy, free}. busy = live
-    // admission occupancy; this is the hard admission gate the bot mirrors.
-    out["slots"] = build_slots_json(dispatcher);
-    // ONE openings evaluation per frame: slots_v2 here and readiness (below)
-    // are two views of the same answer. Evaluating twice doubled the planner
-    // and drain-rule cost per frame (the drain rule logs on every evaluation,
-    // so a draining card printed twice), and the two could disagree within a
+    // ONE openings evaluation per frame: slots, slots_v2 and readiness (below)
+    // are views of the same answer. Evaluating twice doubled the planner and
+    // drain-rule cost per frame (the drain rule logs on every evaluation, so a
+    // draining card printed twice), and the views could disagree within a
     // frame when a claim landed between them.
     const auto frame_openings = admission_openings(dispatcher);
+    // Authoritative per-lane slot table {total, busy, free}. busy = live
+    // admission occupancy; this is the hard admission gate the bot mirrors.
+    out["slots"] = build_slots_json(dispatcher, frame_openings);
     out["slots_v2"] = build_slots_v2_json(frame_openings);
     out["scheduler_healthy"] = foxburrow::WorkQueue::instance().accepting();
     out["tag_slots"] = dispatcher.total_for_kind("tag");
@@ -4787,12 +4791,12 @@ void handle_one_request(
                         // so the bot can mirror it immediately on connect,
                         // without waiting for the first status_update tick.
                         // Same shape as status_update's slots.
-                        welcome["slots"] = build_slots_json(dispatcher);
                         // Evaluate the live opening planner once for this frame. It is
                         // stateful (drain policy and reservation accounting), so two
                         // evaluations in one welcome can disagree when a claim lands
                         // between them and needlessly doubles reconnect-time planning.
                         const auto welcome_openings = admission_openings(dispatcher);
+                        welcome["slots"] = build_slots_json(dispatcher, welcome_openings);
                         welcome["slots_v2"] = build_slots_v2_json(welcome_openings);
                         welcome["scheduler_healthy"] = foxburrow::WorkQueue::instance().accepting();
                         welcome["tag_slots"] = dispatcher.total_for_kind("tag");

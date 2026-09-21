@@ -2582,14 +2582,23 @@ bool Dispatcher::capability_enabled_anywhere(const std::string& cap) const {
 std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) const {
     if (cap == "tag" || cap == "tags") return max_concurrent("tag");
     if (cap.empty()) return 0;
+    return max_concurrent_for_capability(cap, slot_openings());
+}
+
+std::size_t Dispatcher::max_concurrent_for_capability(
+    const std::string& cap, const std::map<int, Opening>& openings) const {
+    if (cap == "tag" || cap == "tags") return max_concurrent("tag");
+    if (cap.empty()) return 0;
 
     // Project the authoritative per-card admission promises. This keeps the
     // legacy scalar field aligned with slots_v2 when durable reservations,
     // family/group caps, queued-video drain or accepted-unplaced work removes
     // an opening. Reimplementing any of those gates here caused the historical
-    // /status-versus-welcome capacity divergence.
+    // /status-versus-welcome capacity divergence. A caller that also emits
+    // slots_v2 passes that SAME evaluation, so the two views cannot differ
+    // within one frame.
     std::size_t n = 0;
-    for (const auto& [device, opening] : slot_openings()) {
+    for (const auto& [device, opening] : openings) {
         (void)device;
         if (std::find(opening.caps.begin(), opening.caps.end(), cap)
             != opening.caps.end())

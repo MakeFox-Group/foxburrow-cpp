@@ -637,6 +637,10 @@ public:
     // value the bot can stop dispatching the second hires until the
     // first one frees the sdxl_hires-capable worker.
     std::size_t max_concurrent_for_capability(const std::string& cap) const;
+    // Same projection over an openings evaluation the caller already holds
+    // (a status frame that also emits slots_v2 from it).
+    std::size_t max_concurrent_for_capability(const std::string& cap,
+                                              const std::map<int, Opening>& openings) const;
 
     // Is this capability enabled on ANY card of this burrow, ignoring whether
     // that card is busy right now?

@@ -1735,7 +1735,11 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 const bool flags_complete = migrate ||
                     (row->extras.contains("metadata") &&
                      row->extras.contains("v_pred") && row->extras.contains("ztsnr"));
-                if (classifier_current && parsed_kind &&
+                // An Unknown row must carry the reason its warning prints; one
+                // without it is re-classified from the header, once.
+                const bool reason_complete = !parsed_kind || *parsed_kind != ModelKind::Unknown ||
+                                             row->extras.contains("why");
+                if (classifier_current && parsed_kind && reason_complete &&
                     row->extras.contains("lora_arch") && flags_complete) {
                     const auto flag = [&](const char* k) {
                         const auto it2 = row->extras.find(k);
@@ -1748,10 +1752,14 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     e->status = HashStatus::Ready;
                     cached_ready = true;
                     // Same silent drop as a fresh Unknown, replayed from cache on
-                    // every warm start; the reason was logged when it was classified.
-                    if (e->kind == ModelKind::Unknown)
-                        spdlog::warn("registry: {} is cached as unknown (classifier v{}) and will "
-                                     "NOT be advertised", de.path().string(), kClassifierVersion);
+                    // every warm start -- so it is said on every warm start too,
+                    // with the reason process_entry stored in the row.
+                    if (e->kind == ModelKind::Unknown) {
+                        const auto why = row->extras.find("why");
+                        spdlog::warn("registry: {} is cached as unknown and will NOT be advertised: {}",
+                                     de.path().string(), why != row->extras.end() ? why->second
+                                         : std::string("reason not recorded"));
+                    }
                     // Stamp the upgrade. ONLY on this branch: when the entry
                     // is not fully cached it goes on to process_entry, which
                     // writes a complete v3 row itself, and writing here too
@@ -2131,6 +2139,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         remember_file_content_identity(work.path, *before, work.sha256);
         work.status = HashStatus::Ready;
         auto row = fingerprint_row(work);
+        if (work.kind == ModelKind::Unknown) row.extras["why"] = unknown_reason;
         ModelEntry committed = work;
         auto* cache = cache_for_dir(work.path.parent_path());
         {

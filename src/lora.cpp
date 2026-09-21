@@ -1129,10 +1129,16 @@ static bool bake_module_into(
                 }
             }
         } else if (is_normw) {
+            // Norm affine weight delta: kohya/LyCORIS spell it .w_norm, diff-style
+            // networks (kohya `full`, ComfyUI's LoRA writer) spell it .diff -- the
+            // same additive delta Forge applies. ComfyUI files carry one on every
+            // norm; probing only .w_norm dropped them all without a word.
             for (int ci = 0; ci < nc; ++ci) {
-                if (lsrc.get(cands[ci] + ".w_norm")) {
+                const char* found = lsrc.get(cands[ci] + ".w_norm") ? ".w_norm"
+                                  : lsrc.get(cands[ci] + ".diff")   ? ".diff" : nullptr;
+                if (found) {
                     ensure();
-                    auto D = lora_factor(lsrc, cands[ci] + ".w_norm", running.device(), running.scalar_type());
+                    auto D = lora_factor(lsrc, cands[ci] + found, running.device(), running.scalar_type());
                     if (D.numel() == numel) { running.add_(D.reshape(running.sizes()), ls); touched = true; }
                     break;
                 }
@@ -1421,10 +1427,34 @@ static torch::Tensor bake_host_row(const torch::Tensor& t0, const std::string& k
     const bool lin    = (suffix_eq(key, ".out_proj.weight") ||
                          suffix_eq(key, ".mlp.c_fc.weight") ||
                          suffix_eq(key, ".mlp.c_proj.weight")) && t0.dim() == 2;
-    const bool lnw    = (suffix_eq(key, ".ln_1.weight") || suffix_eq(key, ".ln_2.weight")) && t0.dim() == 1;
-    const bool lnb    = (suffix_eq(key, ".ln_1.bias")   || suffix_eq(key, ".ln_2.bias"))   && t0.dim() == 1;
-    if (!inproj && !lin && !lnw && !lnb) return {};
-    
+    // ln_final and text_projection only feed the POOLED output (last layer ->
+    // ln_final -> EOS row -> @ text_projection), which SDXL conditions on.
+    const bool lnw    = (suffix_eq(key, ".ln_1.weight") || suffix_eq(key, ".ln_2.weight") ||
+                         key == "ln_final.weight") && t0.dim() == 1;
+    const bool lnb    = (suffix_eq(key, ".ln_1.bias")   || suffix_eq(key, ".ln_2.bias") ||
+                         key == "ln_final.bias") && t0.dim() == 1;
+    // HF's text_projection is a Linear, weight [out, in]; OpenCLIP stores the raw
+    // matrix it right-multiplies by, [in, out] -- the TRANSPOSE. Square, so an
+    // untransposed delta would pass every shape check and be silently wrong.
+    const bool proj   = key == "text_projection" && t0.dim() == 2 && t0.size(0) == t0.size(1);
+    // Bias deltas (.diff_b) of the fused in_proj and the plain Linears. Every
+    // diff-style network carries them; this branch visited weights only, so the
+    // bias half of a clip_g diff LoRA never reached the bake.
+    const bool inb    = suffix_eq(key, ".attn.in_proj_bias") && t0.dim() == 1 && t0.size(0) % 3 == 0;
+    const bool linb   = (suffix_eq(key, ".out_proj.bias") ||
+                         suffix_eq(key, ".mlp.c_fc.bias") ||
+                         suffix_eq(key, ".mlp.c_proj.bias")) && t0.dim() == 1;
+    // OpenCLIP's raw positional_embedding [max_pos, hidden] is HF's
+    // embeddings.position_embedding.weight; clip_l reaches its twin through the
+    // generic matrix path, clip_g needs the name mapped.
+    const bool pos    = key == "positional_embedding" && t0.dim() == 2;
+    if (!inproj && !lin && !lnw && !lnb && !inb && !linb && !pos && !proj) return {};
+    // HF infix of a norm row: the resblock layer norms map by suffix, ln_final by name.
+    const auto norm_infix = [&](const char* tail) {
+        return key.rfind("ln_final.", 0) == 0 ? std::string("text_model.final_layer_norm")
+            : clip_g_te2_infix(key.substr(0, key.size() - std::strlen(tail)), nullptr);
+    };
+
     torch::Tensor running;   // f32 accumulator; undefined => untouched (shared)
     auto ensure = [&]() { if (!running.defined()) running = t0.to(torch::kFloat32, false, true); };
     if (inproj) {
@@ -1450,9 +1480,9 @@ static torch::Tensor bake_host_row(const torch::Tensor& t0, const std::string& k
                 }
             }
         }
-    } else if (lin) {
-        const std::string mod = key.substr(0, key.size() - std::strlen(".weight"));
-        const std::string infix = clip_g_te2_infix(mod, nullptr);
+    } else if (lin || pos) {
+        const std::string infix = pos ? std::string("text_model.embeddings.position_embedding")
+            : clip_g_te2_infix(key.substr(0, key.size() - std::strlen(".weight")), nullptr);
         if (!infix.empty())
             for (const auto& [lf, ls] : stack) {
             if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
@@ -1466,36 +1496,73 @@ static torch::Tensor bake_host_row(const torch::Tensor& t0, const std::string& k
                     }
                 }
             }
+    } else if (proj) {
+        const auto base_t = t0.t().contiguous();   // HF orientation, [out, in]
+        for (const auto& [lf, ls] : stack) {
+            if (!lf) continue;
+            const WeightSource lsrc(*lf);
+            for (const auto& c : clip_g_te2_cands("text_projection")) {
+                foxburrow::nn::LinearImpl::LoraRec rec;
+                if (reconstruct_lora(lsrc, c, running.defined() ? running.t().contiguous() : base_t, ls,
+                                     /*allow_factored=*/false, rec, scratch)) {
+                    if (rec.D.defined()) { ensure(); running += rec.scale * rec.D.to(torch::kFloat32).t(); }
+                    break;
+                }
+            }
+        }
     } else if (lnw) {
-        const std::string mod = key.substr(0, key.size() - std::strlen(".weight"));
-        const std::string infix = clip_g_te2_infix(mod, nullptr);
+        const std::string infix = norm_infix(".weight");
         if (!infix.empty())
             for (const auto& [lf, ls] : stack) {
             if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
             const WeightSource lsrc(*lf);
                 for (const auto& c : clip_g_te2_cands(infix)) {
-                    if (lsrc.get(c + ".w_norm")) {
-                        auto D = lora_factor(lsrc, c + ".w_norm", t0.device(), torch::kFloat32);
+                    // .diff is the diff-network spelling of the same delta (see bake_module_into).
+                    const char* found = lsrc.get(c + ".w_norm") ? ".w_norm"
+                                      : lsrc.get(c + ".diff")   ? ".diff" : nullptr;
+                    if (found) {
+                        auto D = lora_factor(lsrc, c + found, t0.device(), torch::kFloat32);
                         if (D.numel() == t0.numel()) { ensure(); running += ls * D.reshape(t0.sizes()); }
                         break;
                     }
                 }
             }
-    } else {  // lnb
-        const std::string mod = key.substr(0, key.size() - std::strlen(".bias"));
-        const std::string infix = clip_g_te2_infix(mod, nullptr);
+    } else if (lnb || linb) {
+        // Norm bias (.b_norm, or .diff_b) and Linear bias (.diff_b): both are a
+        // plain additive vector, as in the is_b arm of bake_module_into.
+        const std::string infix = norm_infix(".bias");
         if (!infix.empty())
             for (const auto& [lf, ls] : stack) {
             if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
             const WeightSource lsrc(*lf);
                 for (const auto& c : clip_g_te2_cands(infix)) {
-                    if (lsrc.get(c + ".b_norm")) {
-                        auto b = lora_factor(lsrc, c + ".b_norm", t0.device(), torch::kFloat32).flatten();
+                    const char* found = lnb && lsrc.get(c + ".b_norm") ? ".b_norm"
+                                      : lsrc.get(c + ".diff_b")         ? ".diff_b" : nullptr;
+                    if (found) {
+                        auto b = lora_factor(lsrc, c + found, t0.device(), torch::kFloat32).flatten();
                         if (b.numel() == t0.numel()) { ensure(); running += ls * b; }
                         break;
                     }
                 }
             }
+    } else {  // inb: fused [3H] in_proj bias, one q/k/v third per HF projection
+        const std::string mod = key.substr(0, key.size() - std::strlen(".in_proj_bias"));
+        const int64_t H = t0.size(0) / 3;
+        for (int qi = 0; qi < 3; ++qi) {
+            const std::string infix = clip_g_te2_infix(mod, qkv[qi]);
+            if (infix.empty()) break;
+            for (const auto& [lf, ls] : stack) {
+            if (!lf) continue;
+            const WeightSource lsrc(*lf);
+                for (const auto& c : clip_g_te2_cands(infix)) {
+                    if (lsrc.get(c + ".diff_b")) {
+                        auto b = lora_factor(lsrc, c + ".diff_b", t0.device(), torch::kFloat32).flatten();
+                        if (b.numel() == H) { ensure(); running.slice(0, qi * H, qi * H + H) += ls * b; }
+                        break;
+                    }
+                }
+            }
+        }
     }
     return running;
 }
@@ -1625,18 +1692,24 @@ std::vector<nn::LinearImpl::LoraRec> reconstruct_host_factors(
             nn::LinearImpl::LoraRec record;
             bool applied = false;
             if (target.kind == LoraFactorKind::Norm) {
-                const bool has_weight = source.get(stem + ".w_norm").has_value();
-                const bool has_bias = source.get(stem + ".b_norm").has_value();
+                // .diff / .diff_b are the diff-network spellings of the same
+                // deltas (see bake_module_into); the kohya names win when both exist.
+                const std::string weight_key = source.get(stem + ".w_norm").has_value() ? stem + ".w_norm"
+                                             : source.get(stem + ".diff").has_value()   ? stem + ".diff" : "";
+                const std::string bias_key = source.get(stem + ".b_norm").has_value() ? stem + ".b_norm"
+                                           : source.get(stem + ".diff_b").has_value() ? stem + ".diff_b" : "";
+                const bool has_weight = !weight_key.empty();
+                const bool has_bias = !bias_key.empty();
                 if (!has_weight && !has_bias) continue;
                 record.scale = scale;
                 if (has_weight) {
-                    auto delta = lora_factor(source, stem + ".w_norm", execution_device, torch::kFloat32);
+                    auto delta = lora_factor(source, weight_key, execution_device, torch::kFloat32);
                     if (delta.numel() != weight.numel())
                         throw std::runtime_error("LoRA norm weight shape disagrees with target: " + stem);
                     record.D = delta.reshape(weight.sizes()).to(dtype);
                 }
                 if (has_bias) {
-                    auto bias = lora_factor(source, stem + ".b_norm", execution_device, torch::kFloat32);
+                    auto bias = lora_factor(source, bias_key, execution_device, torch::kFloat32);
                     if (bias.numel() != weight.numel())
                         throw std::runtime_error("LoRA norm bias shape disagrees with target: " + stem);
                     record.bias_delta = bias.flatten().to(dtype);

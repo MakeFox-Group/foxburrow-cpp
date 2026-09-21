@@ -1,5 +1,6 @@
 #include "foxburrow/lora_master.hpp"
 #include "foxburrow/component_model.hpp"   // capture_file_to_host
+#include "foxburrow/lora_keys.hpp"
 
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model_loader_gate.hpp"
@@ -48,6 +49,11 @@ std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path&
             });
         gate.reset();
         Weights bag = capture_file_to_host(*f, "", "lora:" + name, torch::kBFloat16);
+        // ComfyUI-native SD-family keys -> kohya, once, here. Every applier and
+        // baker downstream then sees the one convention the registry classified
+        // the file under (the same function decides both). A no-op for every
+        // other key layout.
+        bag.rename_keys([](const std::string& key) { return comfy_lora_key_to_kohya(key); });
         // A later cached-only scheduler lookup must never start this RAM walk.
         (void)bag.content_payload();
         const double ms = std::chrono::duration<double, std::milli>(

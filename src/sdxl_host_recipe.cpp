@@ -1,6 +1,7 @@
 #include "foxburrow/sdxl_host_recipe.hpp"
 #include "foxburrow/host_block_source.hpp"
 #include "foxburrow/lora_master.hpp"
+#include "foxburrow/lora_keys.hpp"
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/model_loader_gate.hpp"
@@ -74,6 +75,10 @@ std::shared_ptr<Weights> lora_metadata(const SdxlRecipeLora& input) {
         } else result->insert(name, at::empty(entry->shape, at::TensorOptions()
             .device(at::kMeta).dtype(safetensors_dtype_to_torch(entry->dtype))));
     }
+    // The SAME normalisation lora_master applies to the physical bag. The bake
+    // refuses a row whose touched-ness differs from this plan, so a plan built
+    // on the raw ComfyUI keys would fail every bake of such a LoRA.
+    result->rename_keys([](const std::string& key) { return comfy_lora_key_to_kohya(key); });
     return result;
 }
 void hold_model(ModelSource::PreparationOutput::Quote& quote, const std::shared_ptr<ModelBase>& owner) {

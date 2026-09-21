@@ -2,6 +2,7 @@
 
 #include "foxburrow/checksum.hpp"
 #include "foxburrow/content_digest.hpp"
+#include "foxburrow/lora_keys.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/safetensors_metadata.hpp"
 
@@ -174,7 +175,12 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 // fpcache was ever stamped with an H3 kind, so there is no stale entry to
 // correct. The one box that had already scanned H3 files had its H3 cache
 // entries removed by hand instead.
-static constexpr const char* kClassifierVersion = "5";
+//   "6"  ComfyUI-native SD-family LoRAs (diffusion_model.input_blocks.* /
+//        text_encoders.clip_{l,g}.* with lora_down/lora_up/diff/diff_b) are
+//        normalised to kohya keys and classified as LoRAs. Every one already
+//        scanned was cached as "unknown" and never advertised; six on maltose.
+//        The bump costs one header re-read per cached file on the next start.
+static constexpr const char* kClassifierVersion = "6";
 static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::Unknown, "unknown"}, {ModelKind::SDXLCheckpoint, "sdxl"},
     {ModelKind::SD15Checkpoint, "sd15"}, {ModelKind::LoRA, "lora"},
@@ -226,7 +232,11 @@ bool checkpoint_kind(ModelKind kind) {
 //   LoRA arch (sdxl vs sd15): inferred from cross-attn context_dim — SDXL is
 //                             2048, SD1.5 is 768 — visible in any
 //                             lora_unet_*.attn2.to_k.lora_down.weight shape.
-void classify(const nlohmann::json& header, ModelEntry& out) {
+// ComfyUI-native SD-family LoRA keys (diffusion_model.<sgm root>.* /
+// text_encoders.clip_{l,g}.*) are rewritten to their kohya form first, so they
+// take exactly the kohya path below -- see comfy_lora_key_to_kohya.
+// When the result is Unknown, `unknown_reason` says why, for the scan warning.
+void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknown_reason) {
     bool has_unet_keys = false;
     bool has_lora_keys = false;
     bool has_sdxl_clip_g = false;
@@ -290,8 +300,9 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     bool wan_lora_keys       = false;      // diffusion_model.blocks.N.{self_attn,cross_attn,ffn}.<bare>.lora_*
 
     for (auto it = header.begin(); it != header.end(); ++it) {
-        const std::string& k = it.key();
-        if (k == "__metadata__") continue;
+        if (it.key() == "__metadata__") continue;
+        const auto comfy = comfy_lora_key_to_kohya(it.key());
+        const std::string& k = comfy ? *comfy : it.key();
         if (k == "v_pred")  out.sdxl_v_pred = true;
         if (k == "ztsnr")   out.sdxl_ztsnr = true;
 
@@ -632,6 +643,7 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     if (wan_dit_patch_embed || wan_vae_z48 || umt5_shared_vocab ||
         (wan_lora_keys && !has_unet_keys)) {
         out.kind = ModelKind::Unknown;
+        unknown_reason = "Wan 2.x file (family retired; declined on purpose)";
         return;
     }
 
@@ -721,6 +733,7 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
         out.kind = ModelKind::SDXLCheckpoint;
     } else {
         out.kind = ModelKind::Unknown;
+        unknown_reason = "no supported model or LoRA key layout";
     }
 }
 
@@ -1734,6 +1747,11 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     e->lora_arch = row->extras.at("lora_arch");
                     e->status = HashStatus::Ready;
                     cached_ready = true;
+                    // Same silent drop as a fresh Unknown, replayed from cache on
+                    // every warm start; the reason was logged when it was classified.
+                    if (e->kind == ModelKind::Unknown)
+                        spdlog::warn("registry: {} is cached as unknown (classifier v{}) and will "
+                                     "NOT be advertised", de.path().string(), kClassifierVersion);
                     // Stamp the upgrade. ONLY on this branch: when the entry
                     // is not fully cached it goes on to process_entry, which
                     // writes a complete v3 row itself, and writing here too
@@ -2082,7 +2100,22 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         work.sdxl_ztsnr = false;
         work.lora_arch.clear();
         work.metadata_json.clear();
-        classify(header, work);
+        std::string unknown_reason;
+        classify(header, work, unknown_reason);
+        // An Unknown file is withdrawn from the catalog without an error, so
+        // from the log alone a dropped file looked exactly like a good import.
+        // Say which file, and why.
+        if (work.kind == ModelKind::Unknown) {
+            const auto* first = [&]() -> const std::string* {
+                for (auto it = header.begin(); it != header.end(); ++it)
+                    if (it.key() != "__metadata__") return &it.key();
+                return nullptr;
+            }();
+            spdlog::warn("registry: {} classified as unknown and will NOT be advertised: {} "
+                         "({} tensors, e.g. '{}')", work.path.string(), unknown_reason,
+                         header.size() - (header.contains("__metadata__") ? 1 : 0),
+                         first ? *first : std::string{});
+        }
         if (header.contains("__metadata__") && header["__metadata__"].is_object() &&
             !header["__metadata__"].empty())
             work.metadata_json = header["__metadata__"].dump();

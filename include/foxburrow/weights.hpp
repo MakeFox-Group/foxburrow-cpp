@@ -161,6 +161,12 @@ public:
     void retype_if(const std::function<bool(const std::string&)>& pred,
                    c10::ScalarType to);
 
+    // Rename entries in place, before publication: `fn` returns the new key, or
+    // nullopt to keep the old one. Tensors and storage are untouched. Two
+    // entries landing on one key throw -- keeping either would silently drop
+    // the other. Used to normalise LoRA key conventions once, at capture.
+    void rename_keys(const std::function<std::optional<std::string>(const std::string&)>& fn);
+
     // Loader-internal: freeze. Computes `bytes_`. Subsequent `insert`
     // calls are still mechanically possible but logically a bug.
     void finalize();

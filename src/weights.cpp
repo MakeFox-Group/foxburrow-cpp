@@ -357,6 +357,21 @@ void Weights::insert(std::string stripped_key, torch::Tensor cpu_tensor) {
     params_.emplace(std::move(stripped_key), std::move(cpu_tensor));
 }
 
+void Weights::rename_keys(
+    const std::function<std::optional<std::string>(const std::string&)>& fn) {
+    invalidate_digest();
+    std::unordered_map<std::string, torch::Tensor> renamed;
+    renamed.reserve(params_.size());
+    for (auto& [key, tensor] : params_) {
+        auto next = fn(key);
+        std::string target = next ? std::move(*next) : key;
+        if (!renamed.emplace(target, std::move(tensor)).second)
+            throw std::runtime_error("Weights::rename_keys(" + label_ + "): '" + key +
+                                     "' collides with another entry on '" + target + "'");
+    }
+    params_ = std::move(renamed);
+}
+
 void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
                         c10::ScalarType to) {
     invalidate_digest();

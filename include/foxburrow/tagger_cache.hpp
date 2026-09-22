@@ -13,6 +13,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -122,6 +123,11 @@ public:
     std::vector<std::string> available_names() const;
 
     std::shared_ptr<ModelBase> prepare(const std::string& name);
+    // True when prepare(name) will not read the disk: the master is pooled or
+    // a peer is producing it. Answers from the key this cache last prepared
+    // for the name (the content digest needs the files), so a name never
+    // prepared since boot is cold.
+    bool is_warm(const std::string& name) const;
 
     // Acquire the prepared source's independently placed device copy.
     // Throws if not found.
@@ -138,6 +144,7 @@ private:
     mutable std::shared_mutex meta_mu_;
     std::vector<std::filesystem::path> dirs_;
     std::unordered_set<std::string> pinned_;   // "name|device" keys
+    std::unordered_map<std::string, ContentKey> prepared_keys_;   // name -> last pooled key
 };
 
 TaggerCache& global_tagger_cache();

@@ -361,6 +361,10 @@ std::shared_ptr<ModelBase> TaggerCache::prepare(const std::string& requested) {
     const auto dtype = resolved.kind == "pilot2" ? c10::kHalf : c10::kBFloat16;
     key.hash = component_representation_hash(payload_hash_of(source_digest + ":" +
         (labels ? labels->sha256 : "embedded-labels")), dtype, "tagger");
+    {
+        std::unique_lock lk(meta_mu_);
+        prepared_keys_[name] = key;
+    }
     return ModelCache::system().pool_for(key.type()).get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
         SafetensorsFile::TensorPreparations transforms;
         for (const auto& name : source.keys()) {
@@ -386,6 +390,25 @@ std::shared_ptr<ModelBase> TaggerCache::prepare(const std::string& requested) {
         return std::make_shared<TaggerModel>(key, std::move(blueprint), *file,
             [this, name](int device) { return is_pinned(name, torch::Device(torch::kCUDA, device)); });
     });
+}
+
+bool TaggerCache::is_warm(const std::string& requested) const {
+    std::string name = requested;
+    if (name.empty()) {
+        const auto names = available_names();
+        if (names.empty()) return false;
+        const auto preferred = std::find(names.begin(), names.end(), "JTP-3");
+        name = preferred == names.end() ? names.front() : *preferred;
+    }
+    ContentKey key;
+    {
+        std::shared_lock lk(meta_mu_);
+        const auto found = prepared_keys_.find(name);
+        if (found == prepared_keys_.end()) return false;
+        key = found->second;
+    }
+    auto& pool = ModelCache::system().pool_for(key.type());
+    return static_cast<bool>(pool.get(key)) || pool.producing(key);
 }
 
 std::shared_ptr<Tagger> TaggerCache::get(const std::string& name, torch::Device device,

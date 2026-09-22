@@ -614,8 +614,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // which lane, behind how many. The per-job "waited N ms" line
             // cannot tell a CPU-lane wait from a GPU placement wait.
             if (lane_full_logged_.insert(stage->id()).second)
-                spdlog::info("[prep] {} waits: {} lane full ({}/{} in flight)", stage->id(),
-                             load ? "cpu_load" : "cpu_bake", count.load(), limit);
+                spdlog::info("[prep] {} ({}) waits: {} lane full ({}/{} in flight) deferred={} warm={}",
+                             stage->id(), stage->op_tag(), load ? "cpu_load" : "cpu_bake",
+                             count.load(), limit, deferred.has_value(), stage->prep_is_warm());
             continue;
         }
         lane_full_logged_.erase(stage->id());

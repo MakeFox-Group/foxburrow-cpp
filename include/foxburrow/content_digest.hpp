@@ -46,6 +46,10 @@ struct FileContentIdentity {
 FileContentIdentity file_content_identity(const std::filesystem::path& path);
 // Lookup only: never starts a full hash, for eviction and optional hints.
 std::optional<FileContentIdentity> known_file_content_identity(const std::filesystem::path& path);
+// True while another thread is resolving this file's identity right now: a
+// load of it is in flight, so a probe asking "will I have to read it?" should
+// answer no rather than treat the file as cold.
+bool file_content_identity_in_flight(const std::filesystem::path& path);
 
 // Small text/configuration input, with descriptor validation around the read.
 // Refuse oversized text before allocation (model tensors use SafetensorsFile).

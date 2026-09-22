@@ -303,12 +303,19 @@ bool UpscalerCache::is_warm(const std::string& requested) {
     }
     const auto path = resolve(name);
     if (path.empty()) return false;
+    // "Warm" means this prep will not read the disk itself. A peer that is
+    // hashing or producing the same master right now (the first hires jobs
+    // after a boot arrive together) makes ours a latch wait, not a read;
+    // counting it on the cpu_load lane parked a 67 MB upscaler behind 5 GB
+    // checkpoint reads for 26 s (maltose 2026-09-22 05:09).
+    if (file_content_identity_in_flight(path)) return true;
     const auto known = known_file_content_identity(path);
     if (!known) return false;
     ContentKey key;
     key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler, name};
     key.hash = payload_hash_of(known->sha256 + ":rrdbnet:fp16:channels-last");
-    return static_cast<bool>(ModelCache::system().pool_for(key.type()).get(key));
+    auto& pool = ModelCache::system().pool_for(key.type());
+    return static_cast<bool>(pool.get(key)) || pool.producing(key);
 }
 
 UpscalerSlot UpscalerCache::get_slot(const std::string& name, torch::Device device) {

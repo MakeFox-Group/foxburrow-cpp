@@ -236,6 +236,10 @@ std::shared_ptr<ModelBase> BgremoverCache::prepare(const std::string& requested,
     ContentKey key;
     key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Bgremover, name};
     key.hash = component_representation_hash(payload_hash_of(source.content_tag()), dtype, "birefnet");
+    {
+        std::unique_lock lk(meta_mu_);
+        prepared_keys_[name] = key;
+    }
 
     // §6: produce opens, converts, closes. Filling the host master HERE (inside
     // the producer) rather than on first materialise is what lets ModelPool
@@ -249,6 +253,24 @@ std::shared_ptr<ModelBase> BgremoverCache::prepare(const std::string& requested,
             return m;
         });
     return master;
+}
+
+bool BgremoverCache::is_warm(const std::string& requested) const {
+    std::string name = requested;
+    if (name.empty()) {
+        const auto names = available_names();
+        if (names.empty()) return false;
+        name = names.front();
+    }
+    ContentKey key;
+    {
+        std::shared_lock lk(meta_mu_);
+        const auto found = prepared_keys_.find(name);
+        if (found == prepared_keys_.end()) return false;
+        key = found->second;
+    }
+    auto& pool = ModelCache::system().pool_for(key.type());
+    return static_cast<bool>(pool.get(key)) || pool.producing(key);
 }
 
 std::shared_ptr<LoadedBiRefNet> BgremoverCache::get(const std::string& name,

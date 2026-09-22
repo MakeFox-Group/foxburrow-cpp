@@ -360,6 +360,8 @@ public:
         declare_output({0, 1}); declare_output({1, 1}); declare_output({2, 1});
     }
     StageRole role() const override { return StageRole::Prep; }
+    // A pooled tagger reads nothing: image decode only, no cpu_load slot.
+    bool prep_is_warm() const override { return global_tagger_cache().is_warm(model_ref().label); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();
@@ -525,6 +527,7 @@ public:
         declare_output({0, 1}); declare_output({1, 1});
     }
     StageRole role() const override { return StageRole::Prep; }
+    bool prep_is_warm() const override { return global_bgremover_cache().is_warm(model_ref().label); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();
@@ -624,6 +627,7 @@ public:
         : Stage(target->job_id(), "upscale_load", SchedulingClass::Upscale, target->model_ref()),
           target_(target), image_(std::move(image)) { declare_output({0, 1}); }
     StageRole role() const override { return StageRole::Prep; }
+    bool prep_is_warm() const override { return global_upscaler_cache().is_warm(model_ref().label); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();

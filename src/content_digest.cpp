@@ -142,6 +142,16 @@ std::optional<FileContentIdentity> known_file_content_identity(const std::filesy
     return cell->identity;
 }
 
+bool file_content_identity_in_flight(const std::filesystem::path& path) {
+    std::error_code error;
+    const auto canonical = std::filesystem::canonical(path, error);
+    if (error) return false;
+    const auto cell = file_digests().find(canonical);
+    if (!cell) return false;
+    std::unique_lock lock(cell->mu, std::try_to_lock);
+    return !lock;
+}
+
 std::string read_versioned_text(const std::filesystem::path& path, const FileVersion& version) {
     constexpr off_t kMaxTextBytes = 256 * 1024 * 1024;
     if (version.size < 0 || version.size > kMaxTextBytes)

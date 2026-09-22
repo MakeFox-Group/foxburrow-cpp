@@ -10,6 +10,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -40,6 +41,9 @@ public:
     // CPU preparation resolves and admits the immutable source and transforms.
     std::shared_ptr<ModelBase> prepare(const std::string& name,
                                       c10::ScalarType dtype = c10::kHalf);
+    // True when prepare(name) will not read the disk: pooled, or a peer is
+    // producing it. Keyed by what this cache last prepared for the name.
+    bool is_warm(const std::string& name) const;
 
     // GPU access consumes this stage's prepared owner and returns an owning copy.
     std::shared_ptr<LoadedBiRefNet> get(const std::string& name, torch::Device device,
@@ -56,6 +60,7 @@ private:
     mutable std::shared_mutex meta_mu_;
     std::vector<std::filesystem::path> dirs_;
     std::unordered_set<std::string> pinned_;
+    std::unordered_map<std::string, ContentKey> prepared_keys_;   // name -> last pooled key
 };
 
 BgremoverCache& global_bgremover_cache();

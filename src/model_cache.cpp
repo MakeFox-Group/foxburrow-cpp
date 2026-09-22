@@ -186,6 +186,18 @@ bool ModelPool::fits_locked_(std::size_t incoming, std::size_t credit) const {
 }
 
 bool ModelPool::ticket_eligible_locked_(const std::shared_ptr<HostAdmissionTicket>& ticket) const {
+    // A ticket is a turn for a whole PREPARATION, which makes several
+    // reservations (an SDXL LoRA job reserves once per LoRA's scalars, then
+    // its transaction). Granting the first one marks the ticket fulfilled and
+    // pops it; treating the rest of that same preparation as a newcomer sent
+    // its second reservation to the back of the queue, unwound the first, and
+    // handed the head to the next waiter -- which then did the same. Two
+    // multi-LoRA jobs waiting together livelocked forever, each run granting
+    // one reservation and refusing the next, with gigabytes free and every
+    // later preparation queued behind them (maltose 2026-09-21: nine jobs,
+    // 46 KiB requests refused for 2.4 h against 8 GiB free). A fulfilled
+    // ticket has had its turn: it stays eligible until its scope ends.
+    if (ticket && ticket->fulfilled) return true;
     while (!ledger_->waiters.empty()) {
         const auto first = ledger_->waiters.front().lock();
         if (!first || first->fulfilled) { ledger_->waiters.pop_front(); continue; }

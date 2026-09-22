@@ -176,6 +176,10 @@ inline ErrorClass classify_error(const std::string& s) {
     // user would never see finish. Distinct token, MUST precede the OOM rule.
     if (s.find("card could not seat this stage now") != std::string::npos)
                                                           return ErrorClass::Capacity;
+    // HOST pool full during a GPU stage (the SDXL GPU bake reserving its baked
+    // master): host RAM, not a fault. Same reassignment as the card case.
+    if (s.find("host pool could not seat this stage now") != std::string::npos)
+                                                          return ErrorClass::Capacity;
     // CO-RESIDENCY / per-type-lane-cap reject: the card is FULL of other work
     // right now (another family holds the lanes, or a distinct-pin headroom
     // gate fired), but it will free. Classifying this oom_hard made the bot

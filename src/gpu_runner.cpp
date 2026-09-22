@@ -11,6 +11,7 @@
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/scheduler.hpp"
 #include "foxburrow/events.hpp"       // classify_error / ErrorClass::GpuFault (#66 hardware-fault offline)
+#include "foxburrow/model_cache.hpp"  // HostCapacityUnavailable (host pool full mid-stage)
 #include "foxburrow/shared_module_guard.hpp"   // poison_device at the offline gate
 #include "foxburrow/gpus.hpp"              // lane->ordinal mapping (audit F3)
 #include "foxburrow/torch.hpp"             // R2 terminal: torch_card
@@ -991,6 +992,20 @@ void GpuRunner::loop() {
             // for, and then continues to the next work item. Nothing needs to be
             // terminalised here: WorkQueue::cancel already marked the job
             // Cancelled, and that is what the stage's poll observed.
+        } catch (const foxburrow::HostCapacityUnavailable& e) {
+            // HOST POOL full while a GPU stage needed host RAM it had not
+            // reserved on the CPU lane (the SDXL GPU bake reserves its baked
+            // master's destination during the stage). A Prep stage gets a
+            // deferral for this; a GPU stage has none, and the runner used to
+            // fail the job terminal (maltose 21:56, two jobs). Full host RAM
+            // is capacity: another burrow, or this one a moment later once
+            // evictions land, serves the job fine. No VRAM ladder: destroying
+            // device peers frees no host memory.
+            spdlog::warn("[gpu-{}] host pool full during a GPU stage — bouncing the job as "
+                         "capacity ({})", lane_.index(), e.what());
+            if (auto* sp = &w)
+                fail_execution_members(*sp, std::string("capacity: host pool could not seat this "
+                    "stage now (host RAM full) — reassign to another burrow: ") + e.what());
         } catch (const std::bad_alloc&) {
             // D45: HOST capacity, not VRAM. bad_alloc's what() is
             // "std::bad_alloc" — it matches none of the is_oom() strings, so

@@ -248,6 +248,14 @@ public:
     // override to DECLARE their role explicitly rather than have it inferred from the op-tag string.
     virtual StageRole role() const { return classify_stage(op_tag_); }
 
+    // A Prep stage whose host source is already warm needs no bounded CPU lane
+    // slot: it runs in microseconds and would otherwise queue behind multi-GiB
+    // cold checkpoint loads. maltose 2026-09-21: a hires job's 32 MiB ESRGAN
+    // prep waited 20 s on the 2-wide cpu_load lane behind other jobs' LoRA
+    // warms, three times per job. Default false; Prep subclasses whose
+    // source can be probed cheaply override this.
+    virtual bool prep_is_warm() const { return false; }
+
     // State
     StageState  state()         const { return state_.load(std::memory_order_acquire); }
     // Returns false if REFUSED because the stage is already terminal

@@ -543,26 +543,30 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         const bool load = stage->op_tag().find("_load") != std::string::npos;
         auto& count = load ? load_in_flight_ : bake_in_flight_;
         const auto limit = load ? load_lane_limit_ : bake_lane_limit_;
-        if (count.load(std::memory_order_acquire) >= limit) continue;
+        // The lane bounds concurrent DISK reads. A prep whose source is
+        // already warm reads nothing, so it takes no slot: gating it behind
+        // cold loads only delayed the job (see Stage::prep_is_warm).
+        const bool counted = !(deferred == std::nullopt && stage->prep_is_warm());
+        if (counted && count.load(std::memory_order_acquire) >= limit) continue;
         if (!stage->set_state(StageState::Assigned)) continue;
         if (deferred) {
             std::lock_guard lock(mu_);
             host_deferred_.erase(stage->id());
         }
-        count.fetch_add(1, std::memory_order_acq_rel);
+        if (counted) count.fetch_add(1, std::memory_order_acq_rel);
         try {
-            prep_tasks_.start([this, stage, load, ticket = deferred ? deferred->ticket : nullptr] {
+            prep_tasks_.start([this, stage, load, counted, ticket = deferred ? deferred->ticket : nullptr] {
                 try { run_prep_on_cpu(stage, ticket); }
                 catch (const std::exception& e) {
                     try { WorkQueue::instance().on_stage_failed(stage->id(), e.what()); } catch (...) {}
                 } catch (...) {
                     try { WorkQueue::instance().on_stage_failed(stage->id(), "CPU preparation failed"); } catch (...) {}
                 }
-                (load ? load_in_flight_ : bake_in_flight_).fetch_sub(1, std::memory_order_acq_rel);
+                if (counted) (load ? load_in_flight_ : bake_in_flight_).fetch_sub(1, std::memory_order_acq_rel);
                 wake();
             });
         } catch (const std::exception& e) {
-            count.fetch_sub(1, std::memory_order_acq_rel);
+            if (counted) count.fetch_sub(1, std::memory_order_acq_rel);
             if (deferred) {
                 std::lock_guard lock(mu_);
                 host_deferred_[stage->id()] = *deferred;

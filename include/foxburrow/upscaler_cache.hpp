@@ -59,6 +59,9 @@ public:
 
     // CPU preparation owns the immutable, converted source before GPU placement.
     std::shared_ptr<ModelBase> prepare(const std::string& name);
+    // True when prepare(name) would be a warm pool hit (no disk read). Reads
+    // no tensor bytes; resolves the name and stats the file like prepare().
+    bool is_warm(const std::string& name);
 
     // Get (loading on first use) the RRDBNet for `name` placed on `device`.
     // Per-(device,name) caching; thread-safe.

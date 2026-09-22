@@ -293,6 +293,24 @@ std::shared_ptr<ModelBase> UpscalerCache::prepare(const std::string& requested) 
     return master;
 }
 
+bool UpscalerCache::is_warm(const std::string& requested) {
+    std::string name = requested;
+    if (name.empty()) {
+        const auto names = available_names();
+        if (names.empty()) return false;
+        const auto preferred = std::find(names.begin(), names.end(), "RealESRGAN_x2plus");
+        name = preferred == names.end() ? names.front() : *preferred;
+    }
+    const auto path = resolve(name);
+    if (path.empty()) return false;
+    const auto known = known_file_content_identity(path);
+    if (!known) return false;
+    ContentKey key;
+    key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler, name};
+    key.hash = payload_hash_of(known->sha256 + ":rrdbnet:fp16:channels-last");
+    return static_cast<bool>(ModelCache::system().pool_for(key.type()).get(key));
+}
+
 UpscalerSlot UpscalerCache::get_slot(const std::string& name, torch::Device device) {
     if (!device.is_cuda()) throw std::invalid_argument("upscaler device copy requires CUDA");
     std::shared_ptr<ModelBase> master;

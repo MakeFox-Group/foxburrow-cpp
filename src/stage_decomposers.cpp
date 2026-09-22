@@ -310,6 +310,9 @@ public:
         for (const auto& ref : target->after()) declare_after(ref);
     }
     StageRole role() const override { return StageRole::Prep; }
+    bool prep_is_warm() const override {
+        return global_upscaler_cache().is_warm(model_ref().label);
+    }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override {
@@ -635,6 +638,10 @@ public:
         if (after) declare_after(*after);
     }
     StageRole role() const override { return StageRole::Prep; }   // off-GPU cpu_load lane
+    // Ordered after a GPU bake, this stage re-enters an already published
+    // preparation (checkpoint and bake both pooled) and prepares image and
+    // prompt inputs: no disk read, so no cpu_load slot.
+    bool prep_is_warm() const override { return !after().empty(); }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;

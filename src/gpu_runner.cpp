@@ -1001,8 +1001,8 @@ void GpuRunner::loop() {
             // is capacity: another burrow, or this one a moment later once
             // evictions land, serves the job fine. No VRAM ladder: destroying
             // device peers frees no host memory.
-            spdlog::warn("[gpu-{}] host pool full during a GPU stage — bouncing the job as "
-                         "capacity ({})", lane_.index(), e.what());
+            spdlog::warn("[gpu-{}] host pool full during a GPU stage — bouncing job {} stage {} as "
+                         "capacity ({})", lane_.index(), w->job_id(), w->op_tag(), e.what());
             if (auto* sp = &w)
                 fail_execution_members(*sp, std::string("capacity: host pool could not seat this "
                     "stage now (host RAM full) — reassign to another burrow: ") + e.what());

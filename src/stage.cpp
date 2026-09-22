@@ -96,6 +96,10 @@ EventBus* current_event_bus() {
 
 }  // namespace
 
+StageLoadContext current_stage_load_context() {
+    return {t_load_job_id, t_load_stage_id, t_load_gpu_index, t_load_attempt_id, t_load_active};
+}
+
 void set_stage_load_context(const std::string& job_id, const std::string& stage_id, int gpu_index, std::uint64_t attempt_id) {
     t_load_attempt_id = attempt_id;
     t_load_job_id    = job_id;

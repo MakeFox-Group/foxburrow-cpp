@@ -1487,12 +1487,47 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
         if (!old) {
             if (!seed) throw std::logic_error("SDXL preparation lost resolved metadata");
             *next = *seed;
-            for (const auto& lora : resolved_loras) {
-                auto master = lora_master_handle(lora.source.path, "sdxl", lora.name, cached_only,
-                    cached_only ? std::nullopt : std::optional<FileContentIdentity>{lora.source});
-                if (!master) return std::shared_ptr<PreparedSdxlWeights>{};
-                next->stack.emplace_back(master->bag(), lora.scale);
-                next->lora_masters.push_back(std::move(master));
+            // The stack's masters, read CONCURRENTLY: a cold read is disk +
+            // bf16 cast + a full digest, ~0.7 s per 217 MB file, and a
+            // 10-LoRA stack read one file after another for 7 s (maltose
+            // 2026-09-22 05:08, job 32581685). Each helper attaches to this
+            // thread's host transaction (the credit is thread-local) and load
+            // context (so its LOAD_LORA row bills to this stage); the loader
+            // gate still bounds concurrent disk reads. Cached-only probes
+            // stay inline: they read nothing.
+            std::vector<std::shared_ptr<LoraMasterModel>> masters(resolved_loras.size());
+            if (cached_only || resolved_loras.size() < 2) {
+                for (std::size_t i = 0; i < resolved_loras.size(); ++i) {
+                    const auto& lora = resolved_loras[i];
+                    masters[i] = lora_master_handle(lora.source.path, "sdxl", lora.name, cached_only,
+                        cached_only ? std::nullopt : std::optional<FileContentIdentity>{lora.source});
+                }
+            } else {
+                auto* transaction = ModelPool::current_transaction();
+                const auto load_context = current_stage_load_context();
+                std::vector<std::exception_ptr> failures(resolved_loras.size());
+                std::vector<std::thread> readers;
+                readers.reserve(resolved_loras.size());
+                for (std::size_t i = 0; i < resolved_loras.size(); ++i)
+                    readers.emplace_back([&, i] {
+                        try {
+                            ModelPool::TransactionAttach attach(transaction);
+                            if (load_context.active)
+                                set_stage_load_context(load_context.job_id, load_context.stage_id,
+                                                       load_context.gpu_index, load_context.attempt_id);
+                            const auto& lora = resolved_loras[i];
+                            masters[i] = lora_master_handle(lora.source.path, "sdxl", lora.name, false,
+                                std::optional<FileContentIdentity>{lora.source});
+                        } catch (...) { failures[i] = std::current_exception(); }
+                        if (load_context.active) clear_stage_load_context();
+                    });
+                for (auto& reader : readers) reader.join();
+                for (const auto& failure : failures) if (failure) std::rethrow_exception(failure);
+            }
+            for (std::size_t i = 0; i < resolved_loras.size(); ++i) {
+                if (!masters[i]) return std::shared_ptr<PreparedSdxlWeights>{};
+                next->stack.emplace_back(masters[i]->bag(), resolved_loras[i].scale);
+                next->lora_masters.push_back(std::move(masters[i]));
             }
             next->stack_sig = resolved_stack_sig(next->stack);
             // A warm host bake can outlive the clean checkpoint. Reuse it
@@ -1908,6 +1943,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     } else {
         std::vector<std::pair<std::shared_ptr<const Weights>, float>> loras_resolved;
         std::vector<LoraRequest> loras_kept;
+        std::vector<std::filesystem::path> lora_paths;
         for (const auto& lreq : req.loras) {
             auto le = registry_->find_lora(lreq.name);
             // LoRAs are walked LAST and are the bulk of the tree, so this is
@@ -1945,8 +1981,34 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             // (lora_master's ComponentLoadScope, real duration, model = the
             // single lora name); a pool hit emits nothing. The bake still
             // emits its per-LoRA BAKE_LORA rows where the delta is consumed.
-            loras_resolved.emplace_back(lora_master(le->path, want_arch, lreq.name), lreq.scale);
             loras_kept.push_back(lreq);
+            lora_paths.push_back(le->path);
+        }
+        // Read the stack concurrently (see the SDXL identity path for why);
+        // the loader gate still bounds concurrent disk reads.
+        loras_resolved.resize(loras_kept.size());
+        if (loras_kept.size() < 2) {
+            for (std::size_t i = 0; i < loras_kept.size(); ++i)
+                loras_resolved[i] = {lora_master(lora_paths[i], want_arch, loras_kept[i].name), loras_kept[i].scale};
+        } else {
+            auto* transaction = ModelPool::current_transaction();
+            const auto load_context = current_stage_load_context();
+            std::vector<std::exception_ptr> failures(loras_kept.size());
+            std::vector<std::thread> readers;
+            readers.reserve(loras_kept.size());
+            for (std::size_t i = 0; i < loras_kept.size(); ++i)
+                readers.emplace_back([&, i] {
+                    try {
+                        ModelPool::TransactionAttach attach(transaction);
+                        if (load_context.active)
+                            set_stage_load_context(load_context.job_id, load_context.stage_id,
+                                                   load_context.gpu_index, load_context.attempt_id);
+                        loras_resolved[i] = {lora_master(lora_paths[i], want_arch, loras_kept[i].name), loras_kept[i].scale};
+                    } catch (...) { failures[i] = std::current_exception(); }
+                    if (load_context.active) clear_stage_load_context();
+                });
+            for (auto& reader : readers) reader.join();
+            for (const auto& failure : failures) if (failure) std::rethrow_exception(failure);
         }
         req.loras          = std::move(loras_kept);
         req.resolved_loras = std::move(loras_resolved);

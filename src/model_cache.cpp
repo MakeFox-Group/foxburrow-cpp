@@ -492,6 +492,12 @@ ModelPool::Transaction::Transaction(ModelPool& pool, std::size_t peak_bytes,
                                                      : pool.reserve_host(peak_bytes))) {
     host_transaction = this;
 }
+ModelPool::TransactionAttach::TransactionAttach(Transaction* transaction) : previous_(host_transaction) {
+    host_transaction = transaction;
+}
+ModelPool::TransactionAttach::~TransactionAttach() { host_transaction = previous_; }
+ModelPool::Transaction* ModelPool::current_transaction() noexcept { return host_transaction; }
+
 ModelPool::Transaction::~Transaction() {
     host_transaction = previous_;
     const auto ledger = state_->remaining.ledger_;

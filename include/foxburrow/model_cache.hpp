@@ -240,6 +240,21 @@ public:
         std::shared_ptr<TransactionState> state_;
     };
 
+    // A HELPER THREAD inside the current thread's transaction. The credit is
+    // thread-local; a worker the preparation fans out to (parallel LoRA
+    // master reads) carves from the same promise while this is alive. The
+    // owning thread's Transaction must outlive every attached helper.
+    class TransactionAttach {
+    public:
+        explicit TransactionAttach(Transaction* transaction);
+        ~TransactionAttach();
+        TransactionAttach(const TransactionAttach&) = delete;
+        TransactionAttach& operator=(const TransactionAttach&) = delete;
+    private:
+        Transaction* previous_;
+    };
+    static Transaction* current_transaction() noexcept;
+
     // `incoming` = the key the reservation is making room FOR, forwarded to
     // the evict callback so a victim can be attributed to its displacer.
     [[nodiscard]] HostReservation reserve_host(std::size_t bytes,

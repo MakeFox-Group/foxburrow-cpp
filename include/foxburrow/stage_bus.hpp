@@ -40,6 +40,10 @@ void set_stage_bus_event_bus(EventBus* bus);
 // stage so the stage reports PURE compute. All are no-ops when no context is set.
 void set_stage_load_context(const std::string& job_id, const std::string& stage_id, int gpu_index, std::uint64_t attempt_id);
 void clear_stage_load_context();
+// The calling thread's load context, for a helper thread to adopt with
+// set_stage_load_context so its component rows bill to the same stage.
+struct StageLoadContext { std::string job_id, stage_id; int gpu_index = -1; std::uint64_t attempt_id = 0; bool active = false; };
+StageLoadContext current_stage_load_context();
 // The job the calling thread is running a stage for, "" outside a stage run. Lets a
 // job-agnostic path (prepare_pipeline_for_generate's checkpoint produce) attach a
 // job-lifetime hold to the master it just resolved without threading the id through

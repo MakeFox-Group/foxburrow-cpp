@@ -5,6 +5,8 @@
 #include "foxburrow/vmm_space.hpp"
 
 #include "foxburrow/pinned_staging.hpp"
+#include "foxburrow/size_class.hpp"
+#include "foxburrow/resource_liveness.hpp"
 #include "foxburrow/io_meter.hpp"   // pin/D2H phase accounting
 
 #include <ATen/cuda/CUDAContext.h>
@@ -20,6 +22,7 @@
 #include <future>
 #include <mutex>
 #include <stdexcept>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_set>
 #include <utility>
@@ -191,6 +194,11 @@ std::shared_ptr<HostWeightSlab> HostWeightSlab::make(
         if (page <= 0 || ::posix_memalign(&storage, static_cast<std::size_t>(page), bytes) != 0)
             storage = nullptr;
         slab->p_ = static_cast<std::uint8_t*>(storage);
+        // Huge pages for masters (THP is `madvise` on the fleet): 512x fewer
+        // faults when the slab is first written and fewer TLB misses on every
+        // read after; the GPU bake's download memcpy measured 1.5 GB/s into
+        // a 4 KiB-page slab. Advisory: a refusal changes nothing.
+        if (slab->p_) (void)::madvise(slab->p_, bytes, MADV_HUGEPAGE);
         // Pick the node BEFORE the first touch: the policy decides where the
         // faults land, and a master's pages never move afterwards.
         if (slab->p_) {
@@ -216,6 +224,10 @@ std::shared_ptr<HostWeightSlab> HostWeightSlab::make(
 
 HostWeightSlab::~HostWeightSlab() {
     std::free(p_);
+}
+
+void HostWeightSlab::populate() noexcept {
+    if (p_ && cap_) (void)::madvise(p_, cap_, MADV_POPULATE_WRITE);
 }
 
 void HostWeightSlab::stabilize_numa() noexcept {
@@ -315,6 +327,58 @@ void Weights::for_each_host_alloc(
         const auto* identity = storage.unsafeGetStorageImpl();
         if (seen.insert(identity).second) visit(identity, storage.nbytes(), nullptr);
     }
+}
+
+Weights::DeviceMirror Weights::device_mirror(torch::Device device) const {
+    if (!device.is_cuda()) throw std::invalid_argument("Weights::device_mirror needs a CUDA device");
+    DeviceMirror mirror;
+    torch::NoGradGuard no_grad;
+    // One upload per slab, then views at each tensor's byte offset.
+    std::vector<std::pair<const HostWeightSlab*, torch::Tensor>> uploaded;
+    for (const auto& slab : slabs_) {
+        if (!slab || !slab->used()) continue;
+        auto host = torch::from_blob(slab->data(), {static_cast<std::int64_t>(slab->used())},
+                                     torch::TensorOptions().dtype(torch::kByte));
+        auto bytes = host.to(device);
+        uploaded.emplace_back(slab.get(), bytes);
+        mirror.storage.push_back(bytes);
+    }
+    for (const auto& [key, tensor] : params_) {
+        if (!tensor.defined()) continue;
+        const auto* pointer = static_cast<const std::uint8_t*>(tensor.data_ptr());
+        const HostWeightSlab* owner = nullptr;
+        torch::Tensor bytes;
+        for (const auto& [slab, device_bytes] : uploaded)
+            if (slab->contains(pointer)) { owner = slab; bytes = device_bytes; break; }
+        if (!owner) {
+            auto copy = tensor.to(device);
+            mirror.storage.push_back(copy);
+            mirror.tensors.emplace(key, std::move(copy));
+            continue;
+        }
+        const auto offset = static_cast<std::int64_t>(pointer - owner->data());
+        const auto element = static_cast<std::int64_t>(tensor.element_size());
+        mirror.tensors.emplace(key, bytes.slice(0, offset, offset + tensor.numel() * element)
+            .view(tensor.scalar_type()).as_strided(tensor.sizes(), tensor.strides()));
+    }
+    return mirror;
+}
+
+std::size_t Weights::device_mirror_bytes() const {
+    std::size_t total = 0;
+    std::unordered_set<const void*> seen;
+    for (const auto& slab : slabs_)
+        if (slab && slab->used() && seen.insert(slab.get()).second)
+            total = checked_resource_add(total, aligned_device_tensor_bytes(slab->used()));
+    for (const auto& [key, tensor] : params_) {
+        if (!tensor.defined()) continue;
+        const auto* pointer = tensor.data_ptr();
+        if (std::any_of(slabs_.begin(), slabs_.end(), [&](const auto& slab) {
+                return slab && slab->contains(pointer);
+            })) continue;
+        total = checked_resource_add(total, aligned_device_tensor_bytes(tensor.nbytes()));
+    }
+    return total;
 }
 
 torch::Tensor Weights::stage_host(const torch::Tensor& cpu_tensor,

@@ -34,9 +34,13 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <semaphore>
+#include <functional>
 #include <thread>
 #include <string>
 #include <string_view>
+#include <deque>
+#include <cuda_runtime.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -141,8 +145,18 @@ torch::Tensor lora_preparation_view_impl(const torch::Tensor& value,
     return value.to(device, dtype);
 }
 
+// The GPU bake's resident LoRA stack: host bag -> its device mirror, set for
+// the duration of one bake on the baking thread. A factor found here is a
+// device-side cast (or the mirror tensor itself), never an upload.
+thread_local const std::unordered_map<const Weights*, const Weights::DeviceMirror*>* t_bake_mirrors = nullptr;
+
 torch::Tensor lora_factor(const WeightSource& source, const std::string& key,
                           torch::Device device, c10::ScalarType dtype) {
+    if (t_bake_mirrors && device.is_cuda())
+        if (const auto* host = source.host())
+            if (const auto mirror = t_bake_mirrors->find(host); mirror != t_bake_mirrors->end())
+                if (const auto found = mirror->second->tensors.find(key); found != mirror->second->tensors.end())
+                    return found->second.to(device, dtype);
     return lora_preparation_view_impl(source.materialize(key), device, dtype);
 }
 
@@ -1617,25 +1631,38 @@ static torch::Tensor bake_host_row(const torch::Tensor& t0, const std::string& k
 // touched row and read with one sync, so the plan charges the same work the
 // card does; only the clamp itself is conditional, and it writes in place.
 struct GpuBakeTriage { int dormant = 0, clamped = 0; };
-static torch::Tensor gpu_bake_row(const torch::Tensor& input, const std::string& key,
+// Up to this many finished rows stay on the card while their downloads
+// drain; the device plan charges their output bytes.
+constexpr std::size_t kBakeInFlight = 4;
+
+// One row's merge, ASYNC: every op is enqueued on the current stream and
+// nothing here waits on the card. `masks` holds three device booleans
+// (output finite, input finite, merge produced NaN) for gpu_bake_row_resolve.
+struct GpuBakeRowResult { torch::Tensor output, merged, masks; };
+
+static GpuBakeRowResult gpu_bake_row(const torch::Tensor& input, const std::string& key,
     const std::string& prefix,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
-    bool clip_g, c10::ScalarType dtype, GpuBakeTriage& triage) {
+    bool clip_g, c10::ScalarType dtype) {
     auto merged = bake_host_row(input, key, prefix, stack, clip_g);
     if (!merged.defined()) return {};
     auto output = merged.to(dtype);
     // NaN mask as `x != x`: aten::isnan has no Meta kernel, so the planner
     // could not trace it; `ne` traces and allocates the same bool mask.
-    const auto masks = torch::stack({torch::isfinite(output).all(), torch::isfinite(input).all(),
-                                     merged.ne(merged).any()});
-    if (output.is_meta()) return output;
-    const auto flags = masks.to(torch::kCPU);   // host bytes, outside the device plan
-    const auto* flag = flags.data_ptr<bool>();
-    if (flag[0]) return output;
+    auto masks = torch::stack({torch::isfinite(output).all(), torch::isfinite(input).all(),
+                               merged.ne(merged).any()});
+    return {std::move(output), std::move(merged), std::move(masks)};
+}
+
+// The row's verdict, from its three flags once they are on the host. Returns
+// the tensor to keep: `output`, or a clamped re-cast when it overflowed.
+static torch::Tensor gpu_bake_row_resolve(const GpuBakeRowResult& row, const bool* flag,
+    const std::string& key, c10::ScalarType dtype, GpuBakeTriage& triage) {
+    if (flag[0]) return row.output;
     if (!flag[1]) {
         if (++triage.dormant <= 3)
             spdlog::warn("[bake] tensor '{}' already contains non-finite clean weights", key);
-        return output;
+        return row.output;
     }
     if (flag[2])
         throw std::invalid_argument("lora bake produced non-finite weights: tensor '" + key +
@@ -1643,11 +1670,11 @@ static torch::Tensor gpu_bake_row(const torch::Tensor& input, const std::string&
     const double limit = dtype == torch::kHalf ? 65504.0
         : dtype == torch::kBFloat16 ? 3.3895313892515355e38
         : static_cast<double>(std::numeric_limits<float>::max());
-    merged.clamp_(-limit, limit);
-    output.copy_(merged);
+    row.merged.clamp_(-limit, limit);
+    row.output.copy_(row.merged);
     if (++triage.clamped <= 3)
         spdlog::warn("[bake] tensor '{}' overflowed {}; clamped to finite range", key, c10::toString(dtype));
-    return output;
+    return row.output;
 }
 
 namespace {
@@ -1672,14 +1699,13 @@ std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
     torch::NoGradGuard no_grad;
     ResidentBakePlanningScope planning;
     MetaAllocationTraceScope trace(512, /*graph_pool=*/true);
-    GpuBakeTriage triage;
     // The pool replay is exact for the traced sequence, but the card's
     // best-fit search over hundreds of rows is sensitive to any temporary the
     // Meta replay cannot see (a factor cast that is a no-op on Meta, a
     // library reduction buffer). Maltose 2026-09-21: a 449.5 MiB plan was
     // exceeded by one 50 MiB row. Add the largest single row's own peak as
     // headroom, so one such row can never push the sequence over its plan.
-    std::size_t largest_row = 0;
+    std::size_t largest_row = 0, largest_output = 0;
     for (const auto& step : steps) {
         if (!step.clean || !step.plan) throw std::logic_error("GPU bake planning step has no component");
         for (const auto& row : step.plan->rows) {
@@ -1690,7 +1716,7 @@ std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
             // are outside `live`, so the delta is the row's real high-water.
             auto input = torch::empty(source.sizes(), source.options().device(torch::kMeta));
             const auto output = gpu_bake_row(input, row.key, step.prefix, stack, step.clip_g,
-                                             source.scalar_type(), triage);
+                                             source.scalar_type()).output;
             if (!output.defined())
                 throw std::logic_error("GPU bake planning diverged from the row plan: " + row.key);
             // Headroom for one row: its dense fp32 working copy (the merge
@@ -1699,10 +1725,20 @@ std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
             const auto elements = static_cast<std::size_t>(input.numel());
             largest_row = std::max(largest_row, aligned_device_tensor_bytes(elements * 4) +
                 aligned_device_tensor_bytes(input.nbytes()) + aligned_device_tensor_bytes(output.nbytes()));
+            largest_output = std::max(largest_output, aligned_device_tensor_bytes(output.nbytes()));
         }
     }
     g_tl_bake = {};
-    return trace.graph_pool_bytes() + largest_row;
+    // The pipelined bake keeps the stack's factors resident on the card for
+    // the whole bake (Weights::device_mirror) and holds up to kBakeInFlight
+    // finished rows while their downloads drain.
+    std::size_t mirrors = 0;
+    for (const auto& [bag, scale] : stack) {
+        (void)scale;
+        if (bag) mirrors = checked_resource_add(mirrors, bag->device_mirror_bytes());
+    }
+    return checked_resource_add(trace.graph_pool_bytes(), checked_resource_add(largest_row,
+        checked_resource_add(mirrors, checked_resource_mul(largest_output, kBakeInFlight))));
 }
 
 BakeDeviceScope::BakeDeviceScope(torch::Device device) : previous_(t_bake_device) {
@@ -1783,6 +1819,108 @@ SdxlHostBakePlan plan_sdxl_host_bake(const SDXLCheckpoint& clean,
     return plan;
 }
 
+namespace {
+// Pinned bounce ring for the GPU bake: `slots` upload and `slots` download
+// buffers of one row each, with an event per buffer, plus a flags block.
+// Private to the baking thread (never the card's shared staging ring, which
+// measured slower under concurrent bakes) and kept across bakes, grown when
+// a larger row appears.
+class BakeBounce {
+public:
+    static constexpr std::size_t kSlots = kBakeInFlight;   // one held output per slot
+    ~BakeBounce() { release(); }
+    void ensure(std::size_t row_bytes) {
+        if (row_bytes <= row_bytes_) return;
+        release();
+        row_bytes_ = row_bytes;
+        for (std::size_t i = 0; i < kSlots; ++i) {
+            C10_CUDA_CHECK(cudaHostAlloc(&up_[i], row_bytes_, cudaHostAllocDefault));
+            C10_CUDA_CHECK(cudaHostAlloc(&down_[i], row_bytes_, cudaHostAllocDefault));
+            C10_CUDA_CHECK(cudaEventCreateWithFlags(&up_event_[i], cudaEventDisableTiming));
+            C10_CUDA_CHECK(cudaEventCreateWithFlags(&down_event_[i], cudaEventDisableTiming));
+        }
+    }
+    std::size_t slots() const { return kSlots; }
+    void* up(std::size_t slot) { return up_[slot]; }
+    void* down(std::size_t slot) { return down_[slot]; }
+    void wait_up(std::size_t slot) { C10_CUDA_CHECK(cudaEventSynchronize(up_event_[slot])); }
+    void wait_down(std::size_t slot) { C10_CUDA_CHECK(cudaEventSynchronize(down_event_[slot])); }
+    void copy_up(std::size_t slot, void* device, std::size_t bytes, c10::cuda::CUDAStream stream) {
+        C10_CUDA_CHECK(cudaMemcpyAsync(device, up_[slot], bytes, cudaMemcpyHostToDevice, stream.stream()));
+        C10_CUDA_CHECK(cudaEventRecord(up_event_[slot], stream.stream()));
+    }
+    void copy_down(std::size_t slot, const void* device, std::size_t bytes, c10::cuda::CUDAStream stream) {
+        C10_CUDA_CHECK(cudaMemcpyAsync(down_[slot], device, bytes, cudaMemcpyDeviceToHost, stream.stream()));
+        C10_CUDA_CHECK(cudaEventRecord(down_event_[slot], stream.stream()));
+    }
+    void* flags(std::size_t bytes) {
+        if (bytes > flag_bytes_) {
+            if (flags_) C10_CUDA_CHECK(cudaFreeHost(flags_));
+            flags_ = nullptr;
+            C10_CUDA_CHECK(cudaHostAlloc(&flags_, bytes, cudaHostAllocDefault));
+            flag_bytes_ = bytes;
+        }
+        return flags_;
+    }
+private:
+    void release() {
+        for (std::size_t i = 0; i < kSlots; ++i) {
+            if (up_[i]) { cudaEventSynchronize(up_event_[i]); cudaEventDestroy(up_event_[i]); cudaFreeHost(up_[i]); up_[i] = nullptr; }
+            if (down_[i]) { cudaEventSynchronize(down_event_[i]); cudaEventDestroy(down_event_[i]); cudaFreeHost(down_[i]); down_[i] = nullptr; }
+        }
+        row_bytes_ = 0;
+    }
+    std::size_t row_bytes_ = 0, flag_bytes_ = 0;
+    void* up_[kSlots]{}; void* down_[kSlots]{}; void* flags_ = nullptr;
+    cudaEvent_t up_event_[kSlots]{}; cudaEvent_t down_event_[kSlots]{};
+};
+
+// One row's memcpy split across a few threads: a single core moves ~3-4
+// GB/s here, and a bake copies each row twice.
+void parallel_memcpy(void* dst, const void* src, std::size_t bytes) {
+    constexpr std::size_t kMinSplit = std::size_t{8} << 20, kWorkers = 3;
+    if (bytes < kMinSplit) { std::memcpy(dst, src, bytes); return; }
+    const auto chunk = (bytes + kWorkers - 1) / kWorkers;
+    std::thread helpers[kWorkers - 1];
+    for (std::size_t w = 1; w < kWorkers; ++w) {
+        const auto begin = std::min(bytes, w * chunk), end = std::min(bytes, begin + chunk);
+        helpers[w - 1] = std::thread([=] {
+            std::memcpy(static_cast<std::uint8_t*>(dst) + begin, static_cast<const std::uint8_t*>(src) + begin, end - begin);
+        });
+    }
+    std::memcpy(dst, src, std::min(bytes, chunk));
+    for (auto& helper : helpers) helper.join();
+}
+
+BakeBounce& bake_bounce_for(std::size_t row_bytes) {
+    thread_local BakeBounce bounce;   // one per baking (runner) thread
+    bounce.ensure(std::max<std::size_t>(row_bytes, 1));
+    return bounce;
+}
+}  // namespace
+
+// The stack's device mirrors for one bake, published to lora_factor through
+// t_bake_mirrors for this thread. Uploaded once, all three components read
+// them; freed when the scope ends.
+class GpuBakeMirrorScope {
+public:
+    GpuBakeMirrorScope(const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
+                       torch::Device device) : previous_(t_bake_mirrors) {
+        for (const auto& [bag, scale] : stack) {
+            (void)scale;
+            if (!bag || mirrors_.count(bag.get())) continue;
+            mirrors_.emplace(bag.get(), std::make_unique<Weights::DeviceMirror>(bag->device_mirror(device)));
+        }
+        for (const auto& [bag, mirror] : mirrors_) lookup_.emplace(bag, mirror.get());
+        t_bake_mirrors = &lookup_;
+    }
+    ~GpuBakeMirrorScope() { t_bake_mirrors = previous_; }
+private:
+    const std::unordered_map<const Weights*, const Weights::DeviceMirror*>* previous_;
+    std::unordered_map<const Weights*, std::unique_ptr<Weights::DeviceMirror>> mirrors_;
+    std::unordered_map<const Weights*, const Weights::DeviceMirror*> lookup_;
+};
+
 static Weights bake_host_component(const Weights& clean, const std::string& prefix,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
     bool clip_g, const HostBakeComponentPlan& plan, ModelPool::Preparation& preparation, BakeStats& stats) {
@@ -1794,10 +1932,16 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
     }
     std::vector<torch::Tensor> outputs(plan.rows.size());
     if (plan.backend == BakeBackend::Gpu) {
-        // GPU BAKE into the host destination. Only rows the plan marked as
-        // touched are uploaded; each is merged and cast on the card, then
-        // copied (synchronously) into its funded host slot. The card's
-        // scratch is the admitted stage's declared plan.device_scratch_bytes.
+        // GPU BAKE into the host destination, PIPELINED. The merge maths is a
+        // few hundred ms; the old loop spent ten times that in synchronous
+        // pageable copies (row up, every LoRA factor up, flags down, row down)
+        // with a stream sync per row. Now: the stack's factors are resident on
+        // the card for the bake (t_bake_mirrors, set by the caller), rows go
+        // up and come down through a private pinned bounce ring on the stage's
+        // stream, the download of row i-1 overlaps the merge of row i, and the
+        // NaN flags are read once at the end. The card's scratch is the
+        // admitted stage's plan.device_scratch_bytes, which charges the
+        // mirrors and kBakeInFlight held output rows.
         const auto device = current_bake_device();
         if (!device || !device->is_cuda())
             throw std::logic_error("GPU LoRA bake ran outside an admitted GPU bake stage");
@@ -1806,32 +1950,156 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
         const auto begin = std::chrono::steady_clock::now();
         std::size_t touched = 0;
         GpuBakeTriage triage;
+        const auto stream = c10::cuda::getCurrentCUDAStream(device->index());
+        std::size_t largest = 0;
+        for (const auto& row : plan.rows)
+            if (row.touched) largest = std::max(largest, static_cast<std::size_t>(clean.get(row.key)->nbytes()));
+        auto& bounce = bake_bounce_for(largest);
+        // Pre-fault the destination while the card works; joined before the
+        // bag is finalized.
+        std::thread populate([slabs = baked.storage_slabs()] { for (const auto& slab : slabs) if (slab) slab->populate(); });
+        struct JoinAtExit { std::thread& thread; ~JoinAtExit() { if (thread.joinable()) thread.join(); } } join_populate{populate};
+        // Flags: three bools per row, one pinned block, read after the loop.
+        auto* flags = static_cast<bool*>(bounce.flags(plan.rows.size() * 3));
+        // THREE STAGES ON THREE THREADS. The uploader memcpys rows into the
+        // pinned up slots ahead of this thread; this thread allocates on the
+        // card (allocation must stay inside the stage's execution scope),
+        // enqueues the copies and the merge; the drainer memcpys finished
+        // rows out of the pinned down slots into the bag. Each direction's
+        // critical path is then the slowest stage, not their sum. Per-slot
+        // semaphores hand a slot back and forth; the CUDA events order the
+        // memcpys against the copies in flight.
+        std::vector<std::size_t> order;
         for (std::size_t i = 0; i < plan.rows.size(); ++i) {
+            if (plan.rows[i].touched) order.push_back(i);
+            else outputs[i] = *clean.get(plan.rows[i].key);   // untouched rows share the clean storage
+        }
+        const auto slots = bounce.slots();
+        std::vector<std::binary_semaphore*> up_free, up_ready, down_free, down_ready;
+        std::deque<std::binary_semaphore> semaphores;
+        for (std::size_t k = 0; k < slots; ++k) {
+            up_free.push_back(&semaphores.emplace_back(1)); up_ready.push_back(&semaphores.emplace_back(0));
+            down_free.push_back(&semaphores.emplace_back(1)); down_ready.push_back(&semaphores.emplace_back(0));
+        }
+        std::atomic<bool> abort{false};
+        std::exception_ptr helper_failure;
+        std::mutex failure_mu;
+        const auto fail = [&](std::exception_ptr error) {
+            std::lock_guard lock(failure_mu);
+            if (!helper_failure) helper_failure = std::move(error);
+            abort.store(true, std::memory_order_release);
+            for (std::size_t k = 0; k < slots; ++k) { up_ready[k]->release(); down_ready[k]->release(); up_free[k]->release(); down_free[k]->release(); }
+        };
+        unsigned long long memcpy_up_ns = 0, enqueue_ns = 0, memcpy_down_ns = 0, alloc_ns = 0, wait_ready_ns = 0, wait_free_ns = 0;
+        // Destinations are allocated on this thread (the bag is not thread-safe
+        // for placement), before the drainer needs them.
+        std::vector<torch::Tensor> destinations(order.size());
+        std::thread uploader([&] {
+            try {
+                for (std::size_t n = 0; n < order.size() && !abort.load(std::memory_order_acquire); ++n) {
+                    const auto slot = n % slots;
+                    up_free[slot]->acquire();
+                    if (abort.load(std::memory_order_acquire)) return;
+                    bounce.wait_up(slot);   // the slot's previous upload has left it
+                    const auto& source = *clean.get(plan.rows[order[n]].key);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    parallel_memcpy(bounce.up(slot), source.const_data_ptr(), source.nbytes());
+                    memcpy_up_ns += ns_elapsed(t0);
+                    up_ready[slot]->release();
+                }
+            } catch (...) { fail(std::current_exception()); }
+        });
+        std::thread drainer([&] {
+            try {
+                for (std::size_t n = 0; n < order.size() && !abort.load(std::memory_order_acquire); ++n) {
+                    const auto slot = n % slots;
+                    down_ready[slot]->acquire();
+                    if (abort.load(std::memory_order_acquire)) return;
+                    bounce.wait_down(slot);
+                    auto& destination = destinations[n];
+                    const auto t0 = std::chrono::steady_clock::now();
+                    parallel_memcpy(destination.data_ptr(), bounce.down(slot), destination.nbytes());
+                    memcpy_down_ns += ns_elapsed(t0);
+                    down_free[slot]->release();
+                }
+            } catch (...) { fail(std::current_exception()); }
+        });
+        struct JoinHelpers {
+            std::thread& a; std::thread& b; std::atomic<bool>& abort; const std::function<void(std::exception_ptr)>& fail;
+            ~JoinHelpers() {
+                if (!abort.load(std::memory_order_acquire)) {}
+                if (std::uncaught_exceptions()) fail(std::make_exception_ptr(std::runtime_error("GPU bake aborted")));
+                if (a.joinable()) a.join();
+                if (b.joinable()) b.join();
+            }
+        };
+        const std::function<void(std::exception_ptr)> fail_fn = fail;
+        JoinHelpers join_helpers{uploader, drainer, abort, fail_fn};
+        // Held fp16 outputs: at most kBakeInFlight, freed as their slot is
+        // handed back by the drainer (the plan charges them).
+        std::deque<torch::Tensor> held;
+        for (std::size_t n = 0; n < order.size(); ++n) {
+            const auto i = order[n];
             const auto& row = plan.rows[i];
             const auto& source = *clean.get(row.key);
-            if (!row.touched) { outputs[i] = source; continue; }
-            // Plain pageable copies, NOT the device's pinned staging ring: the
-            // ring is shared with the card's UNet loads, and two concurrent
-            // bakes through it measured 18-23 s against 5-9 s this way.
-            // The upload must be the tensor the planner traced: a dense row of
-            // `source`'s shape. A non-contiguous host row would make .to()
-            // allocate a second, differently sized copy on the card.
+            if (!source.is_contiguous())
+                throw std::logic_error("GPU LoRA bake needs a dense host row: " + row.key);
+            const auto slot = n % slots;
+            auto t0 = std::chrono::steady_clock::now();
+            up_ready[slot]->acquire();
+            wait_ready_ns += ns_elapsed(t0);
+            if (abort.load(std::memory_order_acquire)) break;
+            t0 = std::chrono::steady_clock::now();
+            auto input = at::empty(source.sizes(), source.options().device(*device));
+            alloc_ns += ns_elapsed(t0);
+            bounce.copy_up(slot, input.data_ptr(), source.nbytes(), stream);
+            up_free[slot]->release();
+            t0 = std::chrono::steady_clock::now();
+            auto result = gpu_bake_row(input, row.key, prefix, stack, clip_g, source.scalar_type());
+            enqueue_ns += ns_elapsed(t0);
+            if (!result.output.defined())
+                throw std::logic_error("LoRA reconstruction changed from its preparation plan: " + row.key);
+            if (!result.output.is_contiguous() || result.output.sizes() != source.sizes())
+                throw std::logic_error("GPU LoRA bake produced a non-dense row: " + row.key);
+            C10_CUDA_CHECK(cudaMemcpyAsync(flags + i * 3, result.masks.data_ptr(), 3,
+                                           cudaMemcpyDeviceToHost, stream.stream()));
+            result.masks.reset();
+            result.merged.reset();
+            destinations[n] = baked.allocate_host(source.sizes(), source.scalar_type());
+            outputs[i] = destinations[n];
+            t0 = std::chrono::steady_clock::now();
+            down_free[slot]->acquire();   // the drainer has emptied this slot
+            wait_free_ns += ns_elapsed(t0);
+            if (abort.load(std::memory_order_acquire)) break;
+            // down_free proves the row that last used this slot is drained,
+            // so its output can go; the held set stays at one per slot.
+            if (held.size() >= slots) held.pop_front();
+            bounce.copy_down(slot, result.output.const_data_ptr(), source.nbytes(), stream);
+            held.push_back(std::move(result.output));
+            down_ready[slot]->release();
+            ++touched;
+        }
+        uploader.join();
+        drainer.join();
+        held.clear();
+        if (helper_failure) std::rethrow_exception(helper_failure);
+        C10_CUDA_CHECK(cudaStreamSynchronize(stream.stream()));
+        if (touched)
+            spdlog::info("[gpu-bake] '{}' rows={} memcpy_up={}ms memcpy_down={}ms | main: wait_upload={}ms alloc={}ms enqueue={}ms wait_drain={}ms",
+                         clean.label(), touched, memcpy_up_ns / 1000000, memcpy_down_ns / 1000000,
+                         wait_ready_ns / 1000000, alloc_ns / 1000000, enqueue_ns / 1000000, wait_free_ns / 1000000);
+        // Verdicts. A clamped row is rare: redo it synchronously.
+        for (std::size_t i = 0; i < plan.rows.size(); ++i) {
+            const auto& row = plan.rows[i];
+            if (!row.touched) continue;
+            const bool* flag = flags + i * 3;
+            if (flag[0]) continue;
+            const auto& source = *clean.get(row.key);
             auto input = at::empty(source.sizes(), source.options().device(*device));
             input.copy_(source);
-            auto merged = gpu_bake_row(input, row.key, prefix, stack, clip_g,
-                                       source.scalar_type(), triage);
-            if (!merged.defined())
-                throw std::logic_error("LoRA reconstruction changed from its preparation plan: " + row.key);
-            // A raw byte copy: the row must be dense, and making it so here
-            // would be an allocation the plan never traced.
-            if (!merged.is_contiguous() || merged.sizes() != source.sizes())
-                throw std::logic_error("GPU LoRA bake produced a non-dense row: " + row.key);
-            const auto stage_begin = std::chrono::steady_clock::now();
-            auto destination = baked.allocate_host(source.sizes(), source.scalar_type());
-            destination.copy_(merged);
-            outputs[i] = std::move(destination);
-            stats.stage_ns += ns_elapsed(stage_begin);
-            ++touched;
+            auto redo = gpu_bake_row(input, row.key, prefix, stack, clip_g, source.scalar_type());
+            auto kept = gpu_bake_row_resolve(redo, flag, row.key, source.scalar_type(), triage);
+            outputs[i].copy_(kept);
         }
         if (triage.dormant > 3)
             spdlog::warn("[bake] '{}': {} additional clean tensors contain non-finite values", clean.label(), triage.dormant - 3);
@@ -2200,6 +2468,13 @@ SDXLCheckpoint bake_loras_into_weights(
     // which is correct, and is now a genuine share rather than the tensor-level
     // aliasing copy the inline members used to do.
     SDXLCheckpoint baked = clean;
+    std::optional<GpuBakeMirrorScope> mirrors;
+    if (unet_plan.backend == BakeBackend::Gpu) {
+        const auto device = current_bake_device();
+        if (!device || !device->is_cuda())
+            throw std::logic_error("GPU LoRA bake ran outside an admitted GPU bake stage");
+        mirrors.emplace(stack, *device);
+    }
     baked.unet   = std::make_shared<Weights>(
         bake_host_component(*clean.unet, "lora_unet_", stack, false, unet_plan, preparation, bake_stats));
     baked.clip_l = std::make_shared<Weights>(
@@ -2223,6 +2498,7 @@ SDXLCheckpoint bake_loras_into_weights(
     }
     const double sanitize_ms = since(phase);
     phase = std::chrono::steady_clock::now();
+
     // The baked bytes are a deterministic function of the clean component's
     // content, the resolved stack (each LoRA's full content hash + exact scale
     // bits) and the backend that did the arithmetic. Deriving the identity

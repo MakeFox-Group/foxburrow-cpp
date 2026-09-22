@@ -71,6 +71,10 @@ public:
     // Call after the slab's final contents have been populated and before
     // publication for repeated GPU restores.
     void stabilize_numa() noexcept;
+    // Pre-fault the whole slab (MADV_POPULATE_WRITE) so a producer writing
+    // it row by row never stalls on page faults; run it on a helper thread
+    // while the producer computes. Advisory.
+    void populate() noexcept;
 private:
     HostWeightSlab() = default;
     std::shared_ptr<HostStorageClaim> lifetime_;
@@ -145,6 +149,21 @@ public:
     // Actual allocations, including slab padding and shared external storages.
     // Pool accounting uses these identities rather than this bag's logical bytes.
     void for_each_host_alloc(const HostAllocationVisitor&) const;
+
+    // A DEVICE MIRROR of this bag: every slab uploaded in one copy and each
+    // tensor returned as a view into it (tensors outside a slab are uploaded
+    // on their own). The GPU LoRA bake reads a stack's factors ~20,000 times
+    // per UNet; uploading them one pageable copy at a time was 1.9 s of the
+    // bake. Device bytes = device_mirror_bytes(), which the bake's device
+    // plan must declare. Storage is the caller's for the map's lifetime.
+    struct DeviceMirror {
+        std::unordered_map<std::string, torch::Tensor> tensors;
+        std::vector<torch::Tensor> storage;
+    };
+    [[nodiscard]] DeviceMirror device_mirror(torch::Device device) const;
+    // This bag's own slabs (for populate()).
+    [[nodiscard]] const std::vector<std::shared_ptr<HostWeightSlab>>& storage_slabs() const noexcept { return slabs_; }
+    [[nodiscard]] std::size_t device_mirror_bytes() const;
 
     // CONVERT SELECTED ENTRIES ONCE, AT CAPTURE, instead of on every load.
     //

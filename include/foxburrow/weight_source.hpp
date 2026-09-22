@@ -33,6 +33,8 @@ public:
     WeightSource(const Weights* host, SafetensorsFile* file) : h_(host), f_(file) {}
     explicit WeightSource(const Weights& host) : h_(&host), f_(nullptr) {}
     explicit WeightSource(SafetensorsFile& file) : h_(nullptr), f_(&file) {}
+    // The host master this source reads through, if any (identity only).
+    [[nodiscard]] const Weights* host() const noexcept { return h_; }
 
     // Header facts. Mirrors SafetensorsFile::get's TensorEntry closely enough
     // that `if (auto e = src.get(k)) ... e->dtype / e->shape / e->bytes` reads

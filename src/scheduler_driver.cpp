@@ -547,7 +547,16 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // already warm reads nothing, so it takes no slot: gating it behind
         // cold loads only delayed the job (see Stage::prep_is_warm).
         const bool counted = !(deferred == std::nullopt && stage->prep_is_warm());
-        if (counted && count.load(std::memory_order_acquire) >= limit) continue;
+        if (counted && count.load(std::memory_order_acquire) >= limit) {
+            // Once per stage per lane-full episode: which stage waits, on
+            // which lane, behind how many. The per-job "waited N ms" line
+            // cannot tell a CPU-lane wait from a GPU placement wait.
+            if (lane_full_logged_.insert(stage->id()).second)
+                spdlog::info("[prep] {} waits: {} lane full ({}/{} in flight)", stage->id(),
+                             load ? "cpu_load" : "cpu_bake", count.load(), limit);
+            continue;
+        }
+        lane_full_logged_.erase(stage->id());
         if (!stage->set_state(StageState::Assigned)) continue;
         if (deferred) {
             std::lock_guard lock(mu_);

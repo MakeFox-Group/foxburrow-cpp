@@ -28,6 +28,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace foxburrow {
@@ -160,6 +161,7 @@ private:
         std::function<bool()> transaction_can_admit;
     };
     std::unordered_map<StageId, HostDeferred> host_deferred_;
+    std::unordered_set<StageId> lane_full_logged_;   // tick thread only
     // Pre-first-stage card ownership for queued video attempts. The durable
     // Gpu reservation takes over after the first successful physical claim;
     // this map prevents image admission from reopening during decomposition,

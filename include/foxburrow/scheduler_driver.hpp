@@ -165,6 +165,7 @@ private:
     };
     std::unordered_map<StageId, HostDeferred> host_deferred_;
     std::unordered_set<StageId> lane_full_logged_;   // tick thread only
+    std::unordered_map<StageId, long> stale_logged_;  // tick thread only: last 20 s bucket a [starving] line covered
     // Pre-first-stage card ownership for queued video attempts. The durable
     // Gpu reservation takes over after the first successful physical claim;
     // this map prevents image admission from reopening during decomposition,

@@ -938,6 +938,18 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     ready_pool_.withdraw(original_stage->id());
                     wq.on_stage_failed(original_stage->id(), reason.text);
                 }
+                // A stage that keeps losing placement says why, once per
+                // 20 s of waiting: the stale-pool warning above names the
+                // job but not the reason, which is what a starvation needs.
+                if (reason.transient) {
+                    const auto waited = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - item.enqueued_at).count();
+                    if (waited >= 20 && waited / 20 != stale_logged_[original_stage->id()]) {
+                        stale_logged_[original_stage->id()] = waited / 20;
+                        spdlog::warn("[starving] {} ({}) waited {} s; placement: {}",
+                                     original_stage->id(), original_stage->op_tag(), waited, reason.text);
+                    }
+                }
                 break;
             }
             const int lane = placement->gpu_index;
@@ -1032,6 +1044,15 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                                                Gpus::instance().lane(lane).split_slot(), reason);
             }
             if (!claimed) {
+                {
+                    const auto waited = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - item.enqueued_at).count();
+                    if (waited >= 20 && waited / 20 != stale_logged_[original_stage->id()]) {
+                        stale_logged_[original_stage->id()] = waited / 20;
+                        spdlog::warn("[starving] {} ({}) waited {} s; claim on {} refused: {}",
+                                     original_stage->id(), original_stage->op_tag(), waited, card.device().str(), reason);
+                    }
+                }
                 // Admission and exact memory commitments are physical-card
                 // decisions. Retrying sibling lanes repeats the same refusal
                 // and can starve a different card behind several useless

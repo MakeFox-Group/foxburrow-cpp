@@ -194,7 +194,8 @@ void observe_stage_resource_cost(int cuda_index, const StageResourcePlan& plan,
 double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan);
 double stage_transfer_cost_ms(const Gpu& card, std::size_t bytes);
 double stage_eviction_cost_ms(const Gpu& card, std::size_t bytes,
-    const std::unordered_set<std::uint64_t>& protected_tokens = {});
+    const std::unordered_set<std::uint64_t>& protected_tokens = {},
+    bool stage_pins_released = false);
 
 // The executor installs the already committed plan on its own thread. Loaders
 // and tilers consume it instead of choosing a second mode during allocation.

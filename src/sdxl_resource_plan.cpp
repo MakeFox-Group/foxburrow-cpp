@@ -202,7 +202,13 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             plan.activation_bytes = trace.peak_bytes();
             plan.workspace_reuse_bytes = trace.graph_pool_bytes();
             plan.complete = true;
-            if (!runtime_tuning().stream_always("sdxl_vae")) alternatives.push_back(plan);
+            // SDXL runs RESIDENT. A streamed plan (block-by-block from host
+            // RAM every step) is offered only when the INI opts in with
+            // always_stream: left as a free alternative, value() picked it for
+            // a 4.9 GB UNet on a 32 GB card whenever peers held another UNet
+            // (sucrose 2026-09-21 23:07, 47 s denoise vs ~5 s). Owner: SDXL
+            // must not even be capable of streaming by default.
+            if (!runtime_tuning().stream_always("sdxl_vae")) { alternatives.push_back(plan); if (batch == 1) break; continue; }
             const auto* dispatcher = dispatcher_for_generate();
             const int forced_depth = runtime_tuning().prefetch_depth_override;
             const int maximum_depth = forced_depth > 0 ? forced_depth
@@ -469,7 +475,8 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
     plan.workspace_reuse_bytes = trace.memory.graph_pool_bytes();
     plan.complete = prepared.baked || prepared.stack.empty();
     std::vector<StageResourcePlan> alternatives;
-    if (!runtime_tuning().stream_always("sdxl_clip")) alternatives.push_back(plan);
+    // Resident unless the INI opts in to streaming (see the VAE note above).
+    if (!runtime_tuning().stream_always("sdxl_clip")) { alternatives.push_back(plan); return alternatives; }
     ModuleLayout left, right;
     {
         ShapeModuleConstructionScope shape;
@@ -588,7 +595,9 @@ static std::vector<StageResourcePlan> build_sdxl_denoise_resource_plans(
                 convolution_repack_bytes);
             alternatives.push_back(std::move(resident));
         }
-        if (!unsupported_stream_representation && maximum_block) {
+        // Streamed UNet only when the INI opts in: offered freely, value()
+        // chose it whenever peers pinned another UNet (sucrose 23:07, 47 s).
+        if (force_streamed && !unsupported_stream_representation && maximum_block) {
             const auto* dispatcher = dispatcher_for_generate();
             const int maximum_depth = runtime_tuning().prefetch_depth_override > 0
                 ? runtime_tuning().prefetch_depth_override

@@ -278,14 +278,17 @@ double stage_transfer_cost_ms(const Gpu& card, std::size_t bytes) {
 }
 
 double stage_eviction_cost_ms(const Gpu& card, std::size_t bytes,
-    const std::unordered_set<std::uint64_t>& protected_tokens) {
+    const std::unordered_set<std::uint64_t>& protected_tokens, bool stage_pins_released) {
     if (!bytes) return 0.0;
     struct Option { std::size_t bytes; double cost; };
     std::vector<Option> frontier{{0, 0.0}};
     const double now_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     for (const auto& row : card.residency_snapshot()) {
-        if (!row.bytes || row.pinned || row.policy_pinned || protected_tokens.count(row.token))
+        // A stage pin is skipped unless the caller prices the moment after
+        // every running peer has finished (see select_stage_resource_plan).
+        if (!row.bytes || row.policy_pinned || protected_tokens.count(row.token)
+            || (row.pinned && !stage_pins_released))
             continue;
         const double reload = stage_transfer_cost_ms(card, row.bytes);
         const double demand = broker_instance().heat_bias_ms(row.label, now_ms, false);
@@ -468,6 +471,25 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
             const auto deficit = projected.deficit_bytes > mandatory_bytes
                 ? projected.deficit_bytes - mandatory_bytes : 0;
             auto evict_cost = stage_eviction_cost_ms(card, deficit, protected_here);
+            // STAGE PINS ARE TEMPORARY. A row a running peer has pinned is not
+            // evictable now, but once every peer has finished (the last
+            // completion candidate) every stage pin is released and the row
+            // is ordinary evictable weight. Pricing it as unevictable made the
+            // resident plan INFINITE whenever peers held another model, and
+            // the selector fell through to a streamed alternative it should
+            // never prefer (sucrose 2026-09-21 23:07: a 4.9 GB SDXL UNet on a
+            // 32 GB card streamed for 47 s while two lanes ran another UNet).
+            // Policy pins (tagger pools) are permanent and stay excluded.
+            if (!std::isfinite(evict_cost) && deficit && future == peers.size() && !peers.empty()) {
+                std::unordered_set<std::uint64_t> after_peers = protected_tokens;
+                for (const auto& row : residency)
+                    if (row.policy_pinned) after_peers.insert(row.token);
+                for (const auto& key : plan.retained_components)
+                    for (const auto& row : residency)
+                        if (key.valid() && row.payload.valid() && row.payload == key.hash) after_peers.insert(row.token);
+                evict_cost = stage_eviction_cost_ms(card, deficit, after_peers,
+                                                    /*stage_pins_released=*/true);
+            }
             // A released execution can remain physically charged until its CUDA
             // fence retires. Those bytes are reclaimable by the claim path's one
             // bounded settle, but they are not resident rows and therefore cannot

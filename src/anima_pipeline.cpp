@@ -1674,6 +1674,11 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
         const bool force_streamed = (denoise && runtime_tuning().stream_always("anima_dit")) ||
             (vae_needed && runtime_tuning().stream_always("anima_vae"));
         if (!force_streamed) alternatives.push_back(*plan);
+        // Streamed alternatives only when the INI opts in (always_stream):
+        // offered freely, the selector took them whenever the resident plan's
+        // eviction was priced infinite by peers' pins (owner: image families
+        // run resident; streaming is not a fallback).
+        if (!force_streamed) return alternatives;
         if (vae_needed) {
             if (!plan->forward_count) throw std::logic_error("Anima VAE metadata executed no tile forwards");
             const int forced_depth = runtime_tuning().prefetch_depth_override;

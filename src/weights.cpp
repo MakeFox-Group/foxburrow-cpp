@@ -334,76 +334,113 @@ Weights::DeviceMirror Weights::device_mirror(torch::Device device,
     if (!device.is_cuda()) throw std::invalid_argument("Weights::device_mirror needs a CUDA device");
     DeviceMirror mirror;
     torch::NoGradGuard no_grad;
-    // One upload per slab, then views at each tensor's byte offset. With a
-    // cast, the slab's bytes are reinterpreted as the bag's dtype and
-    // converted in one kernel; tensors of that dtype are views into the
-    // converted copy (other regions of it are dead space), the rest fall
-    // back to their own upload.
-    struct Uploaded { const HostWeightSlab* slab; torch::Tensor raw, converted; };
-    std::vector<Uploaded> uploaded;
+    // Two shapes of bag. Slab-backed (checkpoint components): each slab is
+    // uploaded in one copy and every tensor becomes a view at its byte
+    // offset. Tensor-per-allocation (LoRA masters): the dense tensors of
+    // the bag's dtype are PACKED into one host buffer first, uploaded once,
+    // cast once on the card, and viewed -- never per tensor: ~2,000 tensors
+    // per LoRA, and a per-tensor host cast spins up the OpenMP team each
+    // time (68 s for a 10-LoRA stack on glucose, 2026-09-22 08:21).
     const bool convert = cast && at::isFloatingType(dtype_) && *cast != dtype_;
-    for (const auto& slab : slabs_) {
-        if (!slab || !slab->used()) continue;
-        auto host = torch::from_blob(slab->data(), {static_cast<std::int64_t>(slab->used())},
-                                     torch::TensorOptions().dtype(torch::kByte));
-        auto raw = host.to(device);
+    const auto element = static_cast<std::int64_t>(c10::elementSize(dtype_));
+    const auto make_views = [&](const torch::Tensor& raw, const torch::Tensor& converted,
+                                const std::vector<std::pair<std::string, std::int64_t>>& placed) {
+        for (const auto& [key, offset] : placed) {
+            const auto& tensor = params_.at(key);
+            if (converted.defined())
+                mirror.tensors.emplace(key, converted.slice(0, offset / element, offset / element + tensor.numel())
+                    .as_strided(tensor.sizes(), tensor.strides()));
+            else
+                mirror.tensors.emplace(key, raw.slice(0, offset, offset + tensor.numel() * element)
+                    .view(tensor.scalar_type()).as_strided(tensor.sizes(), tensor.strides()));
+        }
+    };
+    const auto upload = [&](const torch::Tensor& host_bytes) {
+        auto raw = host_bytes.to(device);
         torch::Tensor converted;
         if (convert) {
-            const auto element = static_cast<std::int64_t>(c10::elementSize(dtype_));
             converted = raw.slice(0, 0, (raw.numel() / element) * element).view(dtype_).to(*cast);
             mirror.storage.push_back(converted);
+            raw = torch::Tensor();   // the fp16 copy is not needed once cast
+        } else mirror.storage.push_back(raw);
+        return std::pair{raw, converted};
+    };
+    std::unordered_set<std::string> done;
+    // Slabs.
+    for (const auto& slab : slabs_) {
+        if (!slab || !slab->used()) continue;
+        std::vector<std::pair<std::string, std::int64_t>> placed;
+        for (const auto& [key, tensor] : params_) {
+            if (!tensor.defined() || done.count(key)) continue;
+            const auto* pointer = static_cast<const std::uint8_t*>(tensor.data_ptr());
+            if (!slab->contains(pointer)) continue;
+            if (convert && tensor.scalar_type() != dtype_) continue;   // uploaded on its own below
+            placed.emplace_back(key, static_cast<std::int64_t>(pointer - slab->data()));
+            done.insert(key);
         }
-        mirror.storage.push_back(raw);
-        uploaded.push_back({slab.get(), raw, converted});
+        if (placed.empty()) continue;
+        auto host = torch::from_blob(slab->data(), {static_cast<std::int64_t>(slab->used())},
+                                     torch::TensorOptions().dtype(torch::kByte));
+        const auto [raw, converted] = upload(host);
+        make_views(raw, converted, placed);
     }
+    // Loose tensors of the bag's dtype, packed.
+    {
+        std::vector<std::pair<std::string, std::int64_t>> placed;
+        std::int64_t total = 0;
+        for (const auto& [key, tensor] : params_) {
+            if (!tensor.defined() || done.count(key)) continue;
+            if (tensor.scalar_type() != dtype_ || !tensor.is_contiguous()) continue;
+            placed.emplace_back(key, total);
+            total += ((tensor.nbytes() + 255) / 256) * 256;
+            done.insert(key);
+        }
+        if (!placed.empty()) {
+            auto host = torch::empty({total}, torch::TensorOptions().dtype(torch::kByte));
+            auto* base = static_cast<std::uint8_t*>(host.data_ptr());
+            for (const auto& [key, offset] : placed) {
+                const auto& tensor = params_.at(key);
+                std::memcpy(base + offset, tensor.const_data_ptr(), tensor.nbytes());
+            }
+            const auto [raw, converted] = upload(host);
+            make_views(raw, converted, placed);
+        }
+    }
+    // Everything else, one at a time.
     for (const auto& [key, tensor] : params_) {
-        if (!tensor.defined()) continue;
-        const auto* pointer = static_cast<const std::uint8_t*>(tensor.data_ptr());
-        const Uploaded* owner = nullptr;
-        for (const auto& candidate : uploaded)
-            if (candidate.slab->contains(pointer)) { owner = &candidate; break; }
-        const bool wants_cast = convert && tensor.scalar_type() == dtype_;
-        if (!owner) {
-            auto copy = wants_cast ? tensor.to(device, *cast) : tensor.to(device);
-            mirror.storage.push_back(copy);
-            mirror.tensors.emplace(key, std::move(copy));
-            continue;
-        }
-        const auto offset = static_cast<std::int64_t>(pointer - owner->slab->data());
-        const auto element = static_cast<std::int64_t>(tensor.element_size());
-        if (wants_cast) {
-            const auto start = offset / element;
-            mirror.tensors.emplace(key, owner->converted.slice(0, start, start + tensor.numel())
-                .as_strided(tensor.sizes(), tensor.strides()));
-        } else {
-            mirror.tensors.emplace(key, owner->raw.slice(0, offset, offset + tensor.numel() * element)
-                .view(tensor.scalar_type()).as_strided(tensor.sizes(), tensor.strides()));
-        }
+        if (!tensor.defined() || done.count(key)) continue;
+        auto copy = convert && at::isFloatingType(tensor.scalar_type()) ? tensor.to(device, *cast) : tensor.to(device);
+        mirror.storage.push_back(copy);
+        mirror.tensors.emplace(key, std::move(copy));
     }
     return mirror;
 }
 
 std::size_t Weights::device_mirror_bytes(std::optional<c10::ScalarType> cast) const {
+    // Peak: the raw upload and, with a cast, the converted copy both exist
+    // until the raw one is dropped; charge both.
     std::size_t total = 0;
     std::unordered_set<const void*> seen;
     const bool convert = cast && at::isFloatingType(dtype_) && *cast != dtype_;
-    const auto ratio = convert ? c10::elementSize(*cast) : 0;
+    const auto charge = [&](std::size_t raw_bytes, bool casts) {
+        total = checked_resource_add(total, aligned_device_tensor_bytes(raw_bytes));
+        if (casts) total = checked_resource_add(total, aligned_device_tensor_bytes(
+            (raw_bytes / c10::elementSize(dtype_)) * c10::elementSize(*cast)));
+    };
     for (const auto& slab : slabs_)
-        if (slab && slab->used() && seen.insert(slab.get()).second) {
-            total = checked_resource_add(total, aligned_device_tensor_bytes(slab->used()));
-            if (convert) total = checked_resource_add(total, aligned_device_tensor_bytes(
-                (slab->used() / c10::elementSize(dtype_)) * ratio));
-        }
+        if (slab && slab->used() && seen.insert(slab.get()).second) charge(slab->used(), convert);
+    std::size_t packed = 0;
     for (const auto& [key, tensor] : params_) {
         if (!tensor.defined()) continue;
         const auto* pointer = tensor.data_ptr();
         if (std::any_of(slabs_.begin(), slabs_.end(), [&](const auto& slab) {
                 return slab && slab->contains(pointer);
             })) continue;
-        const auto bytes = convert && tensor.scalar_type() == dtype_
-            ? static_cast<std::size_t>(tensor.numel()) * ratio : static_cast<std::size_t>(tensor.nbytes());
-        total = checked_resource_add(total, aligned_device_tensor_bytes(bytes));
+        if (tensor.scalar_type() == dtype_ && tensor.is_contiguous())
+            packed += ((tensor.nbytes() + 255) / 256) * 256;
+        else charge(tensor.nbytes(), convert && at::isFloatingType(tensor.scalar_type()));
     }
+    if (packed) charge(packed, convert);
     return total;
 }
 

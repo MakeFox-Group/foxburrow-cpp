@@ -2483,7 +2483,9 @@ SDXLCheckpoint bake_loras_into_weights(
         const auto device = current_bake_device();
         if (!device || !device->is_cuda())
             throw std::logic_error("GPU LoRA bake ran outside an admitted GPU bake stage");
+        const auto mirror_begin = std::chrono::steady_clock::now();
         mirrors.emplace(stack, *device);
+        spdlog::info("[gpu-bake] mirrored {} LoRA bag(s) to {} in {:.0f}ms", stack.size(), device->str(), since(mirror_begin));
     }
     baked.unet   = std::make_shared<Weights>(
         bake_host_component(*clean.unet, "lora_unet_", stack, false, unet_plan, preparation, bake_stats));

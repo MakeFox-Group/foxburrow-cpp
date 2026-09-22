@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/content_digest.hpp"
+#include "foxburrow/model_cache.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/stage_model_identity.hpp"
 #include "foxburrow/tokenization.hpp"
@@ -88,9 +89,16 @@ public:
     struct GpuBakePlan { std::size_t device_scratch_bytes = 0, upload_bytes = 0; bool ready = false; };
     void set_gpu_bake_plan(std::size_t device_scratch_bytes, std::size_t upload_bytes);
     GpuBakePlan gpu_bake_plan() const;
+    // Host RAM the CPU warm stage funded for the baked master (and the bake's
+    // scratch), held across the gap until the GPU bake stage spends it. A
+    // full pool defers the warm stage on its cpu_load lane, never a card. The
+    // fund dies with this attempt if the job never reaches its bake.
+    void set_gpu_bake_fund(std::shared_ptr<ModelPool::HostReservation> fund);
+    std::shared_ptr<ModelPool::HostReservation> take_gpu_bake_fund();
 
 private:
     GpuBakePlan gpu_bake_plan_;
+    std::shared_ptr<ModelPool::HostReservation> gpu_bake_fund_;
     const std::uint64_t attempt_;
     std::mutex prepare_mu_;
     mutable std::mutex mu_;

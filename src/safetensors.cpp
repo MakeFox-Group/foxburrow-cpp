@@ -221,7 +221,8 @@ std::shared_ptr<ModelBase> ModelSource::prepare(const ModelRef& role,
 
 std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
     const std::vector<PreparationRequest>& requests, const ModelRef& role, AdmissionCheck* admission,
-    const std::vector<PreparationOutput>& outputs, const std::function<void()>& continuation) {
+    const std::vector<PreparationOutput>& outputs, const std::function<void()>& continuation,
+    std::shared_ptr<ModelPool::HostReservation> fund) {
     struct Request {
         ModelSource source;
         SafetensorsFile::TensorPreparations tensors;
@@ -357,7 +358,8 @@ std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
         // These holds survive reservation and publication. An eviction cannot
         // remove the source bytes on which the exact missing-peak quote relies.
         const auto retained = snapshot();
-        ModelPool::Transaction transaction(pool, retained.bytes);
+        // A fund is spent by the first attempt; a retry reserves afresh.
+        ModelPool::Transaction transaction(pool, retained.bytes, std::move(fund));
         std::vector<std::shared_ptr<ModelBase>> owners;
         owners.reserve(planned.size());
         for (std::size_t i = 0; i < planned.size(); ++i) {

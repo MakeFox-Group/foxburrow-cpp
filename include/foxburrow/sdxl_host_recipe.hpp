@@ -31,6 +31,10 @@ struct SdxlHostRecipe {
     std::vector<ModelSource::PreparationRequest> external_sources() const;
     ModelSource::PreparationOutput output(SdxlHostReadOptions read_options) const;
     std::size_t minimum_full_peak() const;
+    // Peak of the derived producers (bake, VAE conversion, fp8) once every
+    // source is resident: the transaction reserve_derived opens, and the fund
+    // the GPU bake's CPU warm stage holds for it.
+    std::size_t derived_peak() const;
 };
 
 } // namespace foxburrow

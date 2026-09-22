@@ -228,8 +228,7 @@ std::size_t SdxlHostRecipe::minimum_full_peak() const {
     for (const auto& lora : loras) if (seen.insert(lora.source.sha256).second)
         sources = checked_resource_add(sources,
             SafetensorsFile::open_header_selected(lora.source.path, {""}, lora.source.version)->selected_storage_bytes({""}));
-    const auto derived = std::max(bake.peak_bytes, checked_resource_add(bake.destination_bytes,
-        checked_resource_add(vae_conversion_bytes, checked_resource_add(fp8.destination_bytes, fp8.scratch_bytes))));
+    const auto derived = derived_peak();
     bool needs_read_window = false;
     for (const auto& name : header->keys()) {
         const bool selected = std::any_of(prefixes.begin(), prefixes.begin() + (seed.embedded_vae ? 4 : 3),
@@ -240,6 +239,11 @@ std::size_t SdxlHostRecipe::minimum_full_peak() const {
     }
     return checked_resource_add(sources, std::max(derived,
         needs_read_window ? HostWeightSlab::aligned_bytes(1) : std::size_t{0}));
+}
+
+std::size_t SdxlHostRecipe::derived_peak() const {
+    return std::max(bake.peak_bytes, checked_resource_add(bake.destination_bytes,
+        checked_resource_add(vae_conversion_bytes, checked_resource_add(fp8.destination_bytes, fp8.scratch_bytes))));
 }
 
 ModelSource::PreparationOutput SdxlHostRecipe::output(SdxlHostReadOptions options) const {

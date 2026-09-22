@@ -5,6 +5,7 @@
 #include "foxburrow/versioned_file_cache.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/content_key.hpp"
+#include "foxburrow/model_cache.hpp"
 
 #include <filesystem>
 #include <functional>
@@ -157,7 +158,9 @@ public:
         const std::vector<PreparationRequest>& requests, const ModelRef& role,
         AdmissionCheck* admission = nullptr,
         const std::vector<PreparationOutput>& outputs = {},
-        const std::function<void()>& continuation = {});
+        const std::function<void()>& continuation = {},
+        // Credit an earlier stage funded for this batch (ModelPool::top_up).
+        std::shared_ptr<ModelPool::HostReservation> fund = {});
 
 
 

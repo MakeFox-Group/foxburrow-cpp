@@ -1575,6 +1575,18 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                         return state != JobState::Done && state != JobState::Failed && state != JobState::Cancelled;
                     });
             }
+        } else if (!cached_only && !next->stack.empty() && bake_backend() == BakeBackend::Gpu) {
+            // The GPU bake's CPU warm stage. Its compound transaction quoted
+            // the bake (sources + derived peak) and, on a full pool, deferred
+            // this stage on its cpu_load lane. Keep that bake credit past the
+            // transaction: carved here, it stays pending in the pool until the
+            // GPU bake stage spends it, so the gap between the two stages can
+            // no longer fill the pool and bounce the job off a card.
+            if (!recipe) throw std::logic_error("SDXL GPU bake warm stage has no compound metadata plan");
+            const auto key = pool_key(next->base, next->stack_sig);
+            auto& pool = ModelCache::system().pool_for(key.type());
+            req.prepared_sdxl->set_gpu_bake_fund(std::make_shared<ModelPool::HostReservation>(
+                pool.reserve_host(recipe->derived_peak(), &key)));
         }
         if (require_bake && !next->baked && !next->stack.empty()) {
             const auto key = pool_key(next->base, next->stack_sig);
@@ -1652,12 +1664,14 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             try {
                 const auto sources = recipe->external_sources();
                 const auto outputs = std::vector<ModelSource::PreparationOutput>{recipe->output(read_options)};
+                // The GPU bake stage spends the credit its CPU warm stage
+                // funded (one shot: a retry after that reserves afresh).
                 (void)ModelSource::prepare_batch(sources,
                     ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, seed->vae_label}, nullptr, outputs, [&] {
                         executing = true;
                         require_live();
                         result = prepare();
-                    });
+                    }, require_bake ? req.prepared_sdxl->take_gpu_bake_fund() : nullptr);
                 break;
             } catch (const HostCapacityUnavailable&) {
                 if (executing || choice + 1 == reads.size()) throw;

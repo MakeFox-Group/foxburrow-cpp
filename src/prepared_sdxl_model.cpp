@@ -313,6 +313,20 @@ PreparedSdxlModel::GpuBakePlan PreparedSdxlModel::gpu_bake_plan() const {
     return gpu_bake_plan_;
 }
 
+void PreparedSdxlModel::set_gpu_bake_fund(std::shared_ptr<ModelPool::HostReservation> fund) {
+    std::shared_ptr<ModelPool::HostReservation> previous;
+    {
+        std::lock_guard lock(mu_);
+        previous = std::exchange(gpu_bake_fund_, std::move(fund));
+    }
+    // A replaced fund releases outside mu_ (its retirement takes the pool ledger).
+}
+
+std::shared_ptr<ModelPool::HostReservation> PreparedSdxlModel::take_gpu_bake_fund() {
+    std::lock_guard lock(mu_);
+    return std::exchange(gpu_bake_fund_, nullptr);
+}
+
 std::string PreparedSdxlModel::commitment() const {
     std::lock_guard lock(mu_);
     return commitment_;

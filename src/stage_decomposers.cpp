@@ -668,7 +668,9 @@ private:
 // the same master the CPU bake produces, and every later stage loads it from
 // there. Declares the card scratch and row uploads the CPU load stage planned
 // (PreparedSdxlModel::gpu_bake_plan). Host-side preparation stays on CPU
-// stages: the clean checkpoint and LoRA masters are warm before it runs, and
+// stages: the clean checkpoint and LoRA masters are warm before it runs, the
+// baked master's host RAM is already funded by that warm stage (a full pool
+// defers there, on the cpu_load lane, never here holding a card), and
 // image/prompt inputs are prepared after it.
 class SdxlGpuBakeStage : public Stage {
 public:

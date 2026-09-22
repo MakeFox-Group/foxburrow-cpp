@@ -227,6 +227,10 @@ public:
     class Transaction {
     public:
         Transaction(ModelPool& pool, std::size_t peak_bytes);
+        // Spend a promise funded earlier (see top_up): the credit becomes this
+        // transaction's remaining, grown to `peak_bytes` when it is short. A
+        // null fund is the plain constructor.
+        Transaction(ModelPool& pool, std::size_t peak_bytes, std::shared_ptr<HostReservation> fund);
         ~Transaction();
         Transaction(const Transaction&) = delete;
         Transaction& operator=(const Transaction&) = delete;
@@ -240,6 +244,18 @@ public:
     // the evict callback so a victim can be attributed to its displacer.
     [[nodiscard]] HostReservation reserve_host(std::size_t bytes,
                                                const ContentKey* incoming = nullptr);
+    // A FUND: a reservation one thread makes for work another thread does
+    // later. The SDXL GPU bake's CPU warm stage carves its bake peak out of
+    // its own compound transaction and keeps it past that transaction's end,
+    // so the pool cannot fill up in the gap before the GPU bake stage runs
+    // (that gap is where 18 maltose jobs bounced on 2026-09-21). Crediting the
+    // fund back into a transaction needs a promise at least `total_bytes`
+    // large: a short one is grown in place, the delta admitted like a fresh
+    // reserve_host (evict-to-fit, ticket turn, HostCapacityUnavailable). A
+    // fund already large enough is returned unchanged; an empty one is a
+    // plain reserve_host. Never call this holding the pool mutex.
+    [[nodiscard]] HostReservation top_up(HostReservation credit, std::size_t total_bytes,
+                                         const ContentKey* incoming = nullptr);
     // Adopt a transport allocation that physically exists before job
     // admission. Reclaim idle cache entries where possible, then record the
     // actual allocation even if active owners temporarily leave the domain
@@ -361,6 +377,8 @@ private:
     [[nodiscard]] std::size_t additional_bytes_locked_(const ModelBase&) const;
     [[nodiscard]] bool fits_locked_(std::size_t incoming,
                                     std::size_t reservation_credit = 0) const;
+    void admit_pending_locked_(std::size_t bytes, std::unique_lock<std::mutex>&,
+                               const ContentKey* incoming);
     struct TransactionState {
         explicit TransactionState(HostReservation credit)
             : parent(credit.transaction_), remaining(std::move(credit)) {}

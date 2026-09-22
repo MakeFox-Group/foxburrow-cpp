@@ -485,6 +485,13 @@ ModelPool::Transaction::Transaction(ModelPool& pool, std::size_t peak_bytes)
     : previous_(host_transaction), state_(std::make_shared<TransactionState>(pool.reserve_host(peak_bytes))) {
     host_transaction = this;
 }
+ModelPool::Transaction::Transaction(ModelPool& pool, std::size_t peak_bytes,
+                                    std::shared_ptr<HostReservation> fund)
+    : previous_(host_transaction),
+      state_(std::make_shared<TransactionState>(fund ? pool.top_up(std::move(*fund), peak_bytes)
+                                                     : pool.reserve_host(peak_bytes))) {
+    host_transaction = this;
+}
 ModelPool::Transaction::~Transaction() {
     host_transaction = previous_;
     const auto ledger = state_->remaining.ledger_;
@@ -518,6 +525,42 @@ ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes,
         child.transaction_ = host_transaction->state_;
         return child;
     }
+    admit_pending_locked_(bytes, lock, incoming);
+    return HostReservation{ledger_, account_, bytes};
+}
+
+ModelPool::HostReservation ModelPool::top_up(HostReservation credit, std::size_t total_bytes,
+                                             const ContentKey* incoming) {
+    if (!credit.ledger_) return reserve_host(total_bytes, incoming);
+    if (credit.ledger_ != ledger_) throw std::logic_error("host fund crossed physical domains");
+    if (credit.identity_) throw std::logic_error("a bound host allocation is not a fund");
+    if (host_transaction) throw std::logic_error("host fund topped up inside a transaction");
+    // The promise now answers to the domain (its funding transaction is over),
+    // and later to whichever transaction adopts it as remaining credit.
+    credit.transaction_.reset();
+    std::unique_lock lock(mu_);
+    // Re-attribute to this pool's account, as a nested reserve_host would:
+    // the physical pending total is unchanged.
+    if (credit.account_ != account_) {
+        const auto attributed = checked_host_sum(account_->pending, credit.bytes_);
+        assert(credit.account_->pending >= credit.bytes_);
+        credit.account_->pending -= credit.bytes_;
+        account_->pending = attributed;
+        credit.account_ = account_;
+    }
+    if (credit.bytes_ >= total_bytes) return credit;
+    const auto delta = total_bytes - credit.bytes_;
+    admit_pending_locked_(delta, lock, incoming);
+    credit.bytes_ = total_bytes;
+    return credit;
+}
+
+// Top-level admission of `bytes` of pending credit: evict idle storage to
+// fit, honour the deferred-ticket queue, else throw HostCapacityUnavailable.
+// Charges pending_ on success. `lock` holds mu_ and may be released for
+// device release inside evict_to_fit_.
+void ModelPool::admit_pending_locked_(std::size_t bytes, std::unique_lock<std::mutex>& lock,
+                                      const ContentKey* incoming) {
     if (bytes > ledger_->limit_bytes)
         throw std::length_error("host preparation peak exceeds total configured capacity: pool=" + id_ +
             " requested=" + std::to_string(bytes) + " limit=" + std::to_string(ledger_->limit_bytes) +
@@ -541,7 +584,6 @@ ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes,
     pending_ = pending;
     account_->pending = pool_pending;
     if (ticket) ticket->fulfilled = true;
-    return HostReservation{ledger_, account_, bytes};
 }
 
 std::shared_ptr<HostStorageClaim> ModelPool::adopt_existing_host(

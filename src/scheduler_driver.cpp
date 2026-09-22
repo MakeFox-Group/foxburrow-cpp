@@ -499,6 +499,66 @@ std::string stage_policy_family(const Job& job, const Stage& stage) {
 }
 }
 
+// THE TICK IS ONE THREAD; THE PLANS ARE NOT. Placement walks the ready pool
+// in urgency order and, per stage, builds an exact resource plan on every
+// candidate card. A plan's first build for a (stage, card, geometry) is a
+// Meta replay that prepares that card's cuDNN convolution plans -- ~720 ms
+// for a VAE encode at a new size, ~130 ms for a denoise -- and the later
+// stages in the same pass wait for every earlier one's builds. With nine
+// cards and a dozen ready stages that was 10-30 s between a job's stages
+// while cards sat idle (maltose 2026-09-22 00:44: 32 s from DIT_SAMPLE to a
+// 0.4 s VAE decode). Score_and_pick already replays one stage's cards in
+// parallel; this replays ALL ready stages' cards in parallel first, so the
+// serial decision pass only reads caches. Errors are swallowed here: place()
+// rebuilds and owns them.
+void SchedulerDriver::prewarm_resource_plans(const std::vector<PooledStage>& pending) {
+    struct Task { std::shared_ptr<Stage> stage; int lane; std::vector<torch::Tensor> inputs; };
+    std::vector<Task> tasks;
+    auto& wq = WorkQueue::instance();
+    auto& gpus = Gpus::instance();
+    for (const auto& item : pending) {
+        const auto& stage = item.stage;
+        if (!stage || item.status != ClaimStatus::Pooled || stage->state() != StageState::Ready) continue;
+        const auto owner = wq.get_job_for_stage(stage->id());
+        if (!owner || terminal_job(owner)) continue;
+        const auto pin = owner->pinned_gpu();
+        std::vector<torch::Tensor> inputs;
+        try { inputs = stage->retained_inputs(bus_); } catch (...) { continue; }
+        for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
+            const int lane = static_cast<int>(lane_index);
+            if (pin && *pin != lane) continue;
+            const auto& card = gpus.lane(lane).card();
+            if (card.power_status() != Gpu::Power::Online || card.defragging()) continue;
+            if (stage->oom_devices().count(card.cuda_index())) continue;
+            if (!gpu_stage_allowed(lane, *stage)) continue;
+            tasks.push_back({stage, lane, inputs});
+        }
+    }
+    if (tasks.size() < 2) return;
+    const auto started = std::chrono::steady_clock::now();
+    std::atomic<std::size_t> next{0};
+    const auto worker = [&] {
+        for (std::size_t index = next.fetch_add(1); index < tasks.size(); index = next.fetch_add(1)) {
+            auto& task = tasks[index];
+            try {
+                (void)task.stage->resource_plans_for_inputs(gpus.lane(task.lane).card(), task.inputs);
+            } catch (...) {}
+        }
+    };
+    const auto threads = std::min<std::size_t>(tasks.size(),
+        std::max<std::size_t>(2, std::thread::hardware_concurrency()));
+    std::vector<std::thread> workers;
+    workers.reserve(threads - 1);
+    for (std::size_t index = 1; index < threads; ++index) workers.emplace_back(worker);
+    worker();
+    for (auto& thread : workers) thread.join();
+    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    if (elapsed > 250.0)
+        spdlog::info("[plan-prewarm] stages={} tasks={} threads={} elapsed_ms={:.0f}",
+                     pending.size(), tasks.size(), threads, elapsed);
+}
+
+
 void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     {
         std::lock_guard lock(mu_);
@@ -586,6 +646,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     }
 
     auto pending = ready_pool_.all_claimable();
+    prewarm_resource_plans(pending);
     const auto now = std::chrono::steady_clock::now();
     // Urgency is applied to every stage, including tails and auxiliary work.
     // Stable ordering preserves FIFO when urgency ties.

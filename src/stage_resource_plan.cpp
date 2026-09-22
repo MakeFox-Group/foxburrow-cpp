@@ -79,15 +79,21 @@ std::vector<StageResourcePlan> Stage::resource_plans(
 
 std::vector<StageResourcePlan> Stage::cached_resource_plans(const std::string& key,
     const std::function<std::vector<StageResourcePlan>()>& builder) const {
-    std::lock_guard lock(resource_cache_mu_);
-    if (const auto found = resource_cache_.find(key); found != resource_cache_.end())
-        return found->second;
+    // The builder runs OUTSIDE the lock: placement replays one stage on every
+    // candidate card in parallel (Scheduler::score_and_pick), and each card
+    // is its own key. Two threads racing the same key both build and the
+    // first insert wins; the loser's plans are identical metadata.
+    {
+        std::lock_guard lock(resource_cache_mu_);
+        if (const auto found = resource_cache_.find(key); found != resource_cache_.end())
+            return found->second;
+    }
     auto plans = builder();
     for (const auto& plan : plans)
         if (!plan.prepared_models.empty())
             throw std::logic_error("resource metadata cache cannot retain prepared host weights");
-    resource_cache_.emplace(key, plans);
-    return plans;
+    std::lock_guard lock(resource_cache_mu_);
+    return resource_cache_.try_emplace(key, std::move(plans)).first->second;
 }
 
 std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(

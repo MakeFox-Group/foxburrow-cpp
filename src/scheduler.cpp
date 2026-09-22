@@ -19,6 +19,8 @@
 #include "foxburrow/traffic_stats.hpp"
 #include <chrono>
 #include <cmath>
+#include <exception>
+#include <thread>
 #include <limits>
 
 namespace foxburrow {
@@ -560,6 +562,52 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // emergent from the value() spill_self term.
 
     bool deferred_busy = false;              // one-task-per-GPU occupancy: a busy-skip => transient defer
+
+    // REPLAY EVERY CANDIDATE CARD AT ONCE. selection_for() is lazy and the
+    // loop below asks it one card at a time on the single scheduler thread.
+    // A stage's first plan on a card is a Meta replay that prepares cuDNN
+    // convolution plans for THAT device -- ~720 ms for a VAE encode at a new
+    // geometry -- and maltose has nine cards: 7.5 s of tick time for a 0.2 s
+    // stage while eight lanes sat idle (job 32576324, 2026-09-22 01:10).
+    // Nothing in the replay depends on another card; the per-card caches,
+    // priors and thread-local scopes were already exercised across threads
+    // by admission on the runner threads. One thread per candidate card,
+    // joined here; the loop then finds every selection memoised.
+    if (sch.plans_for) {
+        std::vector<int> candidates;
+        for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
+            const int lane = static_cast<int>(i);
+            if (sch.pinned_gpu && lane != *sch.pinned_gpu) continue;
+            const auto& g = gpus.lane(lane).card();
+            if (g.power_status() != Gpu::Power::Online || g.defragging()) continue;
+            if (!sch.blocked_gpus.empty() && sch.blocked_gpus.count(lane) > 0) continue;
+            if (!gpu_op_allowed(lane, sch.op_tag) || !models_allowed(lane)) continue;
+            if (!g.accepts_job_family(sch.model_ref.family, sch.job_id, sch.attempt_id)) continue;
+            if (!card_allows_edge(lane)) continue;
+            candidates.push_back(lane);
+        }
+        if (candidates.size() > 1) {
+            std::vector<std::optional<StagePlanSelection>> results(candidates.size());
+            std::vector<std::exception_ptr> failures(candidates.size());
+            std::vector<std::thread> workers;
+            workers.reserve(candidates.size() - 1);
+            const auto build = [&](std::size_t index) {
+                try {
+                    const int lane = candidates[index];
+                    results[index] = select_stage_resource_plan(gpus.lane(lane).card(),
+                        sch.plans_for(gpus.lane(lane).card()), gpus.lane(lane).split_slot(), {}, false,
+                        sch.component_demand.get(), sch.stage_id);
+                } catch (...) { failures[index] = std::current_exception(); }
+            };
+            for (std::size_t index = 1; index < candidates.size(); ++index)
+                workers.emplace_back(build, index);
+            build(0);
+            for (auto& worker : workers) worker.join();
+            for (const auto& failure : failures) if (failure) std::rethrow_exception(failure);
+            for (std::size_t index = 0; index < candidates.size(); ++index)
+                selected_plans.emplace(candidates[index], std::move(results[index]));
+        }
+    }
 
     // audit (accepted-by-design race): this loop samples available_bytes()/snapshot()/busy_status()/
     // pending_work() at different instants on the driver thread while runner threads mutate residency/

@@ -46,6 +46,11 @@ namespace foxburrow {
 
 namespace {
 
+// A selected open reads the gap between two selected tensors when it is at
+// most this, as one sequential read, instead of seeking. Shared by the funded
+// layout (selected_storage_bytes) and the read, which must be one computation.
+constexpr std::size_t kSelectedBridgeGap = 16u << 20;
+
 class PreparedFileModel final : public Model<SafetensorsFile> {
 public:
     PreparedFileModel(ContentKey key, std::shared_ptr<SafetensorsFile> file)
@@ -382,8 +387,10 @@ std::size_t SafetensorsFile::selected_storage_bytes(const std::vector<std::strin
     });
     std::size_t bytes = 0, end = 0;
     bool first = true;
+    // Same gap-bridging rule as the selected read below (kSelectedBridgeGap):
+    // the funded layout and the read layout must be one computation.
     for (const auto* entry : entries) {
-        if (first || entry->data_offset > end) {
+        if (first || entry->data_offset > end + kSelectedBridgeGap) {
             if (bytes > SIZE_MAX - 63) throw std::overflow_error("selected tensor alignment overflow");
             bytes = (bytes + 63) & ~std::size_t(63);
             end = entry->data_offset;
@@ -924,9 +931,15 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         std::sort(offsets.begin(), offsets.end(), [](const auto& a, const auto& b) {
             return a.second < b.second;
         });
+        // Bridge small gaps: one sequential read over a gap costs far less
+        // than a second seek. A LoRA's .alpha scalars are 4 bytes each,
+        // scattered between every layer -- read strictly per tensor, one
+        // 600-layer LoRA was ~600 preads at ~10 ms on maltose's disks, 6 s
+        // per LoRA per job (368k such reads in 10 min on 2026-09-21, 99% of
+        // the burrow's disk time). Anything within a read chunk is bridged.
         for (auto& [entry, source] : offsets) {
             if (entry->bytes == 0) continue;
-            if (ranges.empty() || source > ranges.back().source + ranges.back().bytes) {
+            if (ranges.empty() || source > ranges.back().source + ranges.back().bytes + kSelectedBridgeGap) {
                 if (storage_bytes > SIZE_MAX - 63)
                     throw std::overflow_error("selected tensor storage alignment overflow");
                 storage_bytes = (storage_bytes + 63) & ~std::size_t(63);

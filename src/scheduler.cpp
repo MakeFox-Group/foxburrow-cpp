@@ -544,6 +544,26 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     auto card_fits = [&](int idx) -> bool {
         return card_allows_edge(idx) && card_vram_feasible(idx);
     };
+    // STRUCTURAL vs TRANSIENT. "No admissible plan" on a card means one of
+    // two very different things: every occupant is busy right now (wait), or
+    // no complete plan of this stage fits the card's whole arena at all
+    // (never). The exact-plan gate replaced the old pixel ceiling and
+    // reported both as transient, so a 1536x1536 -> 2048 Anima job whose VAE
+    // decode fits no 12 GB card sat Ready on maltose for 54 min across eight
+    // bot resubmits (32589044, 2026-09-22 10:08) while sucrose's 32 GB card
+    // would have run it in 20 s. A card is structurally able when some
+    // complete alternative fits its arena; if no gate-passing card is, the
+    // reject is final here and carries the reroute token.
+    auto card_structurally_fits = [&](int idx) -> bool {
+        if (!sch.plans_for) return true;
+        const auto& card = gpus.lane(idx).card();
+        const auto capacity = card.arena_total_vram();
+        if (capacity == 0) return true;
+        for (const auto& plan : sch.plans_for(card))
+            if (plan.complete && plan.total_bytes() <= capacity) return true;
+        return false;
+    };
+    int structural_misses = 0, structural_fits = 0, structural_miss_lane = -1;
 
     // IDLE-FIRST HARD FILTER. Per direction "Weighting alone should never
     // cause a GPU to not accept a job — the scheduler picks WHICH GPU,
@@ -662,12 +682,16 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
 
         if (!card_fits(static_cast<int>(i))) {
             const bool allowed_edge = card_allows_edge(static_cast<int>(i));
-            if (allowed_edge) deferred_busy = true;
+            const bool structural = allowed_edge && card_structurally_fits(static_cast<int>(i));
+            if (structural) { deferred_busy = true; ++structural_fits; }
+            else if (allowed_edge) { ++structural_misses; structural_miss_lane = static_cast<int>(i); }
             last_reason = lane_tag(gpus, static_cast<int>(i))
-                        + (allowed_edge ? " has no complete currently admissible execution plan"
-                                        : " exceeds configured output edge");
+                        + (!allowed_edge ? " exceeds configured output edge"
+                           : structural ? " has no complete currently admissible execution plan"
+                                        : " has no complete execution plan that fits its arena");
             continue;
         }
+        ++structural_fits;
 
         // One stage executes per lane; sibling lanes on the same card run
         // concurrently under their combined physical memory commitments.
@@ -886,6 +910,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     }
 
     if (best.gpu_index < 0) {
+        if (structural_misses > 0 && structural_fits == 0 && !deferred_busy)
+            return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(structural_miss_lane).card().cuda_index())
+                                + " (resolution too large for this GPU): no complete execution plan fits any card's arena on this burrow",
+                                /*transient=*/false};
         return RejectReason{last_reason, /*transient=*/deferred_busy};
     }
 

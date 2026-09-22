@@ -1585,8 +1585,14 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             if (!recipe) throw std::logic_error("SDXL GPU bake warm stage has no compound metadata plan");
             const auto key = pool_key(next->base, next->stack_sig);
             auto& pool = ModelCache::system().pool_for(key.type());
+            // Hold the inputs too: a source evicted in the gap would make the
+            // GPU stage's quote exceed the fund, and growing it in a full
+            // domain bounces the job (sucrose 2026-09-22 03:34).
+            std::vector<std::shared_ptr<ModelBase>> sources{next->checkpoint_master};
+            for (const auto& master : next->lora_masters) sources.push_back(master);
+            if (next->external_vae_master) sources.push_back(next->external_vae_master);
             req.prepared_sdxl->set_gpu_bake_fund(std::make_shared<ModelPool::HostReservation>(
-                pool.reserve_host(recipe->derived_peak(), &key)));
+                pool.reserve_host(recipe->derived_peak(), &key)), std::move(sources));
         }
         if (require_bake && !next->baked && !next->stack.empty()) {
             const auto key = pool_key(next->base, next->stack_sig);
@@ -1652,6 +1658,11 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
         const auto threads = std::min(workers, static_cast<unsigned>(std::clamp(runtime_tuning().safetensors_read_threads, 1, 64)));
         const auto window = static_cast<std::size_t>(std::clamp(runtime_tuning().safetensors_read_chunk_mib, 1, 256)) << 20;
         const std::array<SdxlHostReadOptions, 3> reads{{{threads, window}, {1, window}, {1, HostWeightSlab::aligned_bytes(1)}}};
+        // The GPU bake stage spends the credit its CPU warm stage funded (one
+        // shot: a retry after that reserves afresh) and keeps that stage's
+        // source holds alive until this preparation has quoted and run.
+        auto funded = require_bake ? req.prepared_sdxl->take_gpu_bake_fund()
+                                   : PreparedSdxlModel::GpuBakeFund{};
         for (std::size_t choice = 0; choice < reads.size(); ++choice) {
             require_live();
             read_options = reads[choice];
@@ -1664,14 +1675,12 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             try {
                 const auto sources = recipe->external_sources();
                 const auto outputs = std::vector<ModelSource::PreparationOutput>{recipe->output(read_options)};
-                // The GPU bake stage spends the credit its CPU warm stage
-                // funded (one shot: a retry after that reserves afresh).
                 (void)ModelSource::prepare_batch(sources,
                     ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, seed->vae_label}, nullptr, outputs, [&] {
                         executing = true;
                         require_live();
                         result = prepare();
-                    }, require_bake ? req.prepared_sdxl->take_gpu_bake_fund() : nullptr);
+                    }, std::move(funded.fund));
                 break;
             } catch (const HostCapacityUnavailable&) {
                 if (executing || choice + 1 == reads.size()) throw;

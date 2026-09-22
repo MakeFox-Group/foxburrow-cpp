@@ -93,12 +93,22 @@ public:
     // scratch), held across the gap until the GPU bake stage spends it. A
     // full pool defers the warm stage on its cpu_load lane, never a card. The
     // fund dies with this attempt if the job never reaches its bake.
-    void set_gpu_bake_fund(std::shared_ptr<ModelPool::HostReservation> fund);
-    std::shared_ptr<ModelPool::HostReservation> take_gpu_bake_fund();
+    // The fund pays for the bake's OUTPUT; `sources` are its inputs (clean
+    // checkpoint, LoRA masters, external VAE), held so a thrashing pool
+    // cannot evict them in the gap -- a missing source makes the GPU stage's
+    // quote larger than the fund, and that growth is what bounced sucrose
+    // 2026-09-22 03:34 (requested 3.96 GB in a full domain).
+    struct GpuBakeFund {
+        std::shared_ptr<ModelPool::HostReservation> fund;
+        std::vector<std::shared_ptr<ModelBase>> sources;
+    };
+    void set_gpu_bake_fund(std::shared_ptr<ModelPool::HostReservation> fund,
+                           std::vector<std::shared_ptr<ModelBase>> sources);
+    GpuBakeFund take_gpu_bake_fund();
 
 private:
     GpuBakePlan gpu_bake_plan_;
-    std::shared_ptr<ModelPool::HostReservation> gpu_bake_fund_;
+    GpuBakeFund gpu_bake_fund_;
     const std::uint64_t attempt_;
     std::mutex prepare_mu_;
     mutable std::mutex mu_;

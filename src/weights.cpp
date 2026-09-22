@@ -191,6 +191,19 @@ std::shared_ptr<HostWeightSlab> HostWeightSlab::make(
         if (page <= 0 || ::posix_memalign(&storage, static_cast<std::size_t>(page), bytes) != 0)
             storage = nullptr;
         slab->p_ = static_cast<std::uint8_t*>(storage);
+        // Pick the node BEFORE the first touch: the policy decides where the
+        // faults land, and a master's pages never move afterwards.
+        if (slab->p_) {
+            int node = -1;
+            if (numa::place_untouched_pages(slab->p_, bytes, &node)) {
+                slab->numa_stabilized_.store(true, std::memory_order_release);
+                static std::atomic<std::uint64_t> placed{0};
+                const auto occurrence = placed.fetch_add(1, std::memory_order_relaxed);
+                if (occurrence < 16 || (occurrence & 0xffU) == 0)
+                    spdlog::info("host slab {} MiB preferred on NUMA node {} (occurrence {})",
+                                 bytes >> 20, node, occurrence + 1);
+            }
+        }
     } else {
         slab->p_ = static_cast<std::uint8_t*>(std::aligned_alloc(kSlabAlign, bytes));
     }

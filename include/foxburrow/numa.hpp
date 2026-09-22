@@ -95,6 +95,18 @@ std::size_t total_node_memory_bytes();
 // policied; callers retain correct ordinary pageable storage in that case.
 bool stabilize_immutable_pages(void* address, std::size_t bytes) noexcept;
 
+// Choose the node for a NOT-YET-TOUCHED page-aligned range: MPOL_PREFERRED on
+// the node with the largest free fraction of its own capacity, so masters fill
+// every node in proportion to its size instead of the faulting thread's local
+// node first. maltose 2026-09-22: local-first put 583 GB on a 516 GB node 0
+// while node 1 sat at 206 GB free, and the kernel killed the daemon.
+// PREFERRED falls back when its node is full, so it can never OOM on one node.
+// Also excludes the range from automatic NUMA balancing, like
+// stabilize_immutable_pages, which a placed range no longer needs. Returns
+// false when NUMA is absent or the range cannot be policied; `chosen` gets
+// the node on success.
+bool place_untouched_pages(void* address, std::size_t bytes, int* chosen = nullptr) noexcept;
+
 // The active node with the largest free FRACTION OF ITS OWN CAPACITY, or -1 if
 // that can't be told. Not "most free bytes": that converges on equal ABSOLUTE
 // headroom, which is a non-proportional split when nodes differ in size.

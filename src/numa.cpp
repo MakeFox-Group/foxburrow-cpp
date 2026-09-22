@@ -209,6 +209,32 @@ bool stabilize_immutable_pages(void* address, std::size_t bytes) noexcept {
                      static_cast<unsigned long>(count) + 1, 0U) == 0;
 }
 
+bool place_untouched_pages(void* address, std::size_t bytes, int* chosen) noexcept {
+    if (chosen) *chosen = -1;
+    if (!address || !bytes) return false;
+    const auto nodes = active_nodes();
+    if (nodes.size() < 2) return false;
+    const long page = ::sysconf(_SC_PAGESIZE);
+    if (page <= 0 || reinterpret_cast<std::uintptr_t>(address) % static_cast<std::size_t>(page))
+        return false;
+    const int count = num_nodes();
+    const int node = roomiest_node();
+    if (count <= 0 || node < 0) return false;
+    constexpr auto word_bits = sizeof(unsigned long) * 8;
+    std::vector<unsigned long> mask((static_cast<std::size_t>(count) + word_bits - 1) / word_bits);
+    mask[static_cast<std::size_t>(node) / word_bits] |= 1UL << (static_cast<std::size_t>(node) % word_bits);
+    // MPOL_PREFERRED, never MPOL_BIND: a preferred node that runs out falls
+    // back to the others instead of reclaiming, compacting and finally
+    // OOM-killing against pinned pages. The range still carries an explicit
+    // policy, so automatic NUMA balancing leaves it alone (no MPOL_F_MOF).
+    // maxnode: see stabilize_immutable_pages.
+    if (::syscall(SYS_mbind, address, bytes, MPOL_PREFERRED, mask.data(),
+                  static_cast<unsigned long>(count) + 1, 0U) != 0)
+        return false;
+    if (chosen) *chosen = node;
+    return true;
+}
+
 // Largest free FRACTION OF ITS OWN CAPACITY, not largest absolute free bytes.
 // "Most free bytes" converges on EQUAL ABSOLUTE HEADROOM, which on a box whose
 // nodes differ in size is by construction a non-proportional split.

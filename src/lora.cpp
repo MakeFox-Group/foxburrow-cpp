@@ -7,6 +7,7 @@
 #include "foxburrow/thread_guard.hpp"
 #include "foxburrow/cpu_preparation_scope.hpp"
 #include "foxburrow/lora_bake.hpp"
+#include "foxburrow/size_class.hpp"   // aligned_device_tensor_bytes (GPU bake plan headroom)
 #include "foxburrow/pipeline.hpp"
 
 #include "foxburrow/gpus.hpp"        // arena-true available_bytes for the bake budget
@@ -1672,20 +1673,36 @@ std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
     ResidentBakePlanningScope planning;
     MetaAllocationTraceScope trace(512, /*graph_pool=*/true);
     GpuBakeTriage triage;
+    // The pool replay is exact for the traced sequence, but the card's
+    // best-fit search over hundreds of rows is sensitive to any temporary the
+    // Meta replay cannot see (a factor cast that is a no-op on Meta, a
+    // library reduction buffer). Maltose 2026-09-21: a 449.5 MiB plan was
+    // exceeded by one 50 MiB row. Add the largest single row's own peak as
+    // headroom, so one such row can never push the sequence over its plan.
+    std::size_t largest_row = 0;
     for (const auto& step : steps) {
         if (!step.clean || !step.plan) throw std::logic_error("GPU bake planning step has no component");
         for (const auto& row : step.plan->rows) {
             if (!row.touched) continue;
             const auto& source = *step.clean->get(row.key);
+            // The sequence figure: this row through the shared pool. Its own
+            // peak comes from the pool's live delta; the pool's free slots
+            // are outside `live`, so the delta is the row's real high-water.
             auto input = torch::empty(source.sizes(), source.options().device(torch::kMeta));
             const auto output = gpu_bake_row(input, row.key, step.prefix, stack, step.clip_g,
                                              source.scalar_type(), triage);
             if (!output.defined())
                 throw std::logic_error("GPU bake planning diverged from the row plan: " + row.key);
+            // Headroom for one row: its dense fp32 working copy (the merge
+            // upcasts) plus its input and output, which bounds any single
+            // temporary the replay cannot see for that row.
+            const auto elements = static_cast<std::size_t>(input.numel());
+            largest_row = std::max(largest_row, aligned_device_tensor_bytes(elements * 4) +
+                aligned_device_tensor_bytes(input.nbytes()) + aligned_device_tensor_bytes(output.nbytes()));
         }
     }
     g_tl_bake = {};
-    return trace.graph_pool_bytes();
+    return trace.graph_pool_bytes() + largest_row;
 }
 
 BakeDeviceScope::BakeDeviceScope(torch::Device device) : previous_(t_bake_device) {
@@ -1796,7 +1813,12 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
             // Plain pageable copies, NOT the device's pinned staging ring: the
             // ring is shared with the card's UNet loads, and two concurrent
             // bakes through it measured 18-23 s against 5-9 s this way.
-            auto merged = gpu_bake_row(source.to(*device), row.key, prefix, stack, clip_g,
+            // The upload must be the tensor the planner traced: a dense row of
+            // `source`'s shape. A non-contiguous host row would make .to()
+            // allocate a second, differently sized copy on the card.
+            auto input = at::empty(source.sizes(), source.options().device(*device));
+            input.copy_(source);
+            auto merged = gpu_bake_row(input, row.key, prefix, stack, clip_g,
                                        source.scalar_type(), triage);
             if (!merged.defined())
                 throw std::logic_error("LoRA reconstruction changed from its preparation plan: " + row.key);

@@ -198,8 +198,15 @@ bool stabilize_immutable_pages(void* address, std::size_t bytes) noexcept {
     // MPOL_F_NUMA_BALANCING is supplied. All active nodes remain legal, so this
     // freezes no placement choice and performs no migration; it preserves the
     // pages where the funded preparation first touched them.
+    //
+    // maxnode is NOT the bit count. The kernel's get_nodes() decrements it
+    // before masking, so `count` (2 on maltose) kept only bit 0: every master
+    // was MPOL_BIND to node 0 alone, strict, no fallback, and on 2026-09-22
+    // maltose was OOM-killed (CONSTRAINT_MEMORY_POLICY, nodemask=0) with 583 GB
+    // anon on a 755 GB box and 206 GB free on node 1. libnuma passes
+    // highest_node + 2 for the same reason.
     return ::syscall(SYS_mbind, address, bytes, MPOL_BIND, mask.data(),
-                     static_cast<unsigned long>(count), 0U) == 0;
+                     static_cast<unsigned long>(count) + 1, 0U) == 0;
 }
 
 // Largest free FRACTION OF ITS OWN CAPACITY, not largest absolute free bytes.

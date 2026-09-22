@@ -524,6 +524,7 @@ void SchedulerDriver::prewarm_resource_plans(const std::vector<PooledStage>& pen
         const auto pin = owner->pinned_gpu();
         std::vector<torch::Tensor> inputs;
         try { inputs = stage->retained_inputs(bus_); } catch (...) { continue; }
+        std::unordered_set<int> seen_cards;   // the caches key on the card, not the lane
         for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
             const int lane = static_cast<int>(lane_index);
             if (pin && *pin != lane) continue;
@@ -531,6 +532,7 @@ void SchedulerDriver::prewarm_resource_plans(const std::vector<PooledStage>& pen
             if (card.power_status() != Gpu::Power::Online || card.defragging()) continue;
             if (stage->oom_devices().count(card.cuda_index())) continue;
             if (!gpu_stage_allowed(lane, *stage)) continue;
+            if (!seen_cards.insert(card.cuda_index()).second) continue;
             tasks.push_back({stage, lane, inputs});
         }
     }

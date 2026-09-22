@@ -5,6 +5,7 @@
 #include <sched.h>
 #include <pthread.h>
 #include <linux/mempolicy.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -223,6 +224,12 @@ bool place_untouched_pages(void* address, std::size_t bytes, int* chosen) noexce
     constexpr auto word_bits = sizeof(unsigned long) * 8;
     std::vector<unsigned long> mask((static_cast<std::size_t>(count) + word_bits - 1) / word_bits);
     mask[static_cast<std::size_t>(node) / word_bits] |= 1UL << (static_cast<std::size_t>(node) % word_bits);
+    // jemalloc recycles large extents within its decay window, so the range
+    // may still be resident on whatever node its previous owner faulted it
+    // on -- and a policy never moves existing pages. Drop them first: the
+    // caller owns nothing in this memory yet, and a zap is far cheaper than
+    // migrating pages nobody wants.
+    if (::madvise(address, bytes, MADV_DONTNEED) != 0) return false;
     // MPOL_PREFERRED, never MPOL_BIND: a preferred node that runs out falls
     // back to the others instead of reclaiming, compacting and finally
     // OOM-killing against pinned pages. The range still carries an explicit

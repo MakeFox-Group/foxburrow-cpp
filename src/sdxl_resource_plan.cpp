@@ -25,6 +25,7 @@
 #include <ATen/Context.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <functional>
@@ -525,13 +526,20 @@ static std::vector<StageResourcePlan> build_sdxl_denoise_resource_plans(
             : make_sdxl_unet_shape(*prepared.unet_representation,
                 prepared.inference_dtype, prepared.unet_tuning);
         StageResourcePlan plan;
-        plan.representation = "sdxl-unet:" + prepared.unet_key.hash.digest.hex()
+        const auto layout = sdxl_unet_layout(model);
+        // ARCHITECTURE identity (the layout hash: tensor names, shapes and
+        // dtypes), not the weights' content hash. The representation keys the
+        // learned compute priors (compute_fit_key) and the template cache;
+        // every SDXL UNet of one layout runs the same kernels on the same
+        // shapes, so a content hash only made each checkpoint and each baked
+        // LoRA stack learn its timing and rebuild its plan from scratch.
+        plan.representation = "sdxl-unet-layout:" + std::to_string(layout.hash)
             + ":attention-tile=" + std::to_string(query_tile)
             + ":batch=" + std::to_string(batch_width);
         plan.tile_batch = batch_width;
         plan.attention_query_tile = query_tile;
         plan.retained_components = {prepared.unet_key};
-        plan.resident_weights_bytes = sdxl_unet_layout(model).bytes;
+        plan.resident_weights_bytes = layout.bytes;
         const auto convolution_repack_bytes = sdxl_unet_convolution_repack_bytes(model);
         std::size_t maximum_block = 0;
         bool unsupported_stream_representation = false;
@@ -677,7 +685,21 @@ std::string sdxl_denoise_template_key(const PreparedSdxlWeights& prepared,
     key.scalar(runtime_tuning().prefetch_depth_override);
     const auto* dispatcher = dispatcher_for_generate();
     key.scalar(dispatcher ? dispatcher->defaults().prefetch_depth : 1);
-    key.text(prepared.unet_key.hash.digest.hex());
+    // ARCHITECTURE, not bytes. The plan is a replay over tensor SHAPES; every
+    // SDXL UNet of one layout (names, shapes, dtypes) produces the identical
+    // plan whatever checkpoint or baked LoRA stack fills it. Keying on the
+    // content hash (which carries the bake signature) missed on every new
+    // stack: maltose 2026-09-21 built 1,590 plans for 310 reuses at 133 ms
+    // each, per candidate card, on the single scheduler thread -- the
+    // 15-20 s gaps between a LoRA job's stages. The UNet's layout hash is
+    // what the arena's slot fill keys on too (begin_weight_fill).
+    {
+        auto shape = prepared.unet_blocks ? make_sdxl_unet_shape(*prepared.unet_blocks,
+                prepared.inference_dtype, prepared.unet_tuning)
+            : make_sdxl_unet_shape(*prepared.unet_representation,
+                prepared.inference_dtype, prepared.unet_tuning);
+        key.scalar(sdxl_unet_layout(shape).hash);
+    }
     key.scalar(prepared.inference_dtype);
     key.scalar(prepared.checkpoint->v_pred); key.scalar(prepared.checkpoint->ztsnr);
     const auto& tuning = prepared.unet_tuning;
@@ -709,9 +731,13 @@ std::string sdxl_denoise_template_key(const PreparedSdxlWeights& prepared,
     }
     std::sort(prompts.begin(), prompts.end());
     key.scalar(prompts.size());
+    // The prompt TEXT is not a shape. What the graph sees is the chunk count
+    // and the encoded tensors' shapes, both kept; two prompts that encode to
+    // the same shapes replay the same plan. (Prompts are sorted by text above
+    // only to make the ordering deterministic.)
     for (const auto& text : prompts) {
         const auto& encoded = conditioning.by_text.at(text);
-        key.text(text); key.scalar(encoded.num_chunks);
+        key.scalar(encoded.num_chunks);
         key.tensor(encoded.sequence); key.tensor(encoded.pooled);
     }
     return std::move(key.bytes);
@@ -785,6 +811,39 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         }
     }
     auto plans = *entry->ready.get();
+    // SHAPE-EQUIVALENCE GUARD. The key claims two jobs share a plan; every
+    // 64th reuse rebuilds and compares the byte figures the allocator will
+    // enforce. A mismatch means the key is too loose: log it loudly and use
+    // the fresh build, so a wrong key costs a warning, never an overrun.
+    if (!producer) {
+        static std::atomic<std::uint32_t> reuse_counter{0};
+        if (reuse_counter.fetch_add(1, std::memory_order_relaxed) % 64 == 0) {
+            const auto fresh = build();
+            const auto same_bytes = [](const StageResourcePlan& a, const StageResourcePlan& b) {
+                return a.representation == b.representation && a.durable_bytes() == b.durable_bytes()
+                    && a.workspace_bytes() == b.workspace_bytes() && a.h2d_bytes() == b.h2d_bytes()
+                    && a.output_bytes == b.output_bytes && a.activation_bytes == b.activation_bytes;
+            };
+            bool equal = fresh.size() == plans.size();
+            std::string diff;
+            for (std::size_t i = 0; equal && i < plans.size(); ++i) {
+                equal = same_bytes(plans[i], fresh[i]);
+                if (!equal) {
+                    const auto& a = plans[i]; const auto& b = fresh[i];
+                    diff = fmt::format("alt {} cached/fresh durable={}/{} workspace={}/{} h2d={}/{} output={}/{} activation={}/{} rep='{}'/'{}'",
+                        i, a.durable_bytes(), b.durable_bytes(), a.workspace_bytes(), b.workspace_bytes(),
+                        a.h2d_bytes(), b.h2d_bytes(), a.output_bytes, b.output_bytes,
+                        a.activation_bytes, b.activation_bytes, a.representation, b.representation);
+                }
+            }
+            if (!equal) {
+                spdlog::error("[resource-template] family=sdxl op={} cuda={}: cached plan differs from a "
+                              "fresh build (key too loose) -- using the fresh plan; cached={} fresh={} alternatives; {}",
+                              hires ? "denoise_hires" : "denoise_base", card.cuda_index(), plans.size(), fresh.size(), diff);
+                plans = fresh;
+            }
+        }
+    }
     for (auto& plan : plans)
         plan.retained_components = {plan.streamed ? sdxl_unet_streamed_key(prepared.unet_key) : prepared.unet_key};
     const double elapsed = std::chrono::duration<double, std::milli>(

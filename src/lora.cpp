@@ -1735,7 +1735,7 @@ std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
     std::size_t mirrors = 0;
     for (const auto& [bag, scale] : stack) {
         (void)scale;
-        if (bag) mirrors = checked_resource_add(mirrors, bag->device_mirror_bytes());
+        if (bag) mirrors = checked_resource_add(mirrors, bag->device_mirror_bytes(torch::kFloat32));
     }
     return checked_resource_add(trace.graph_pool_bytes(), checked_resource_add(largest_row,
         checked_resource_add(mirrors, checked_resource_mul(largest_output, kBakeInFlight))));
@@ -1909,7 +1909,9 @@ public:
         for (const auto& [bag, scale] : stack) {
             (void)scale;
             if (!bag || mirrors_.count(bag.get())) continue;
-            mirrors_.emplace(bag.get(), std::make_unique<Weights::DeviceMirror>(bag->device_mirror(device)));
+            // The merge runs in fp32 (bake_module_into's ensure()); factors
+            // arrive already cast so lora_factor is a view, not two kernels.
+            mirrors_.emplace(bag.get(), std::make_unique<Weights::DeviceMirror>(bag->device_mirror(device, torch::kFloat32)));
         }
         for (const auto& [bag, mirror] : mirrors_) lookup_.emplace(bag, mirror.get());
         t_bake_mirrors = &lookup_;
@@ -1988,7 +1990,11 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
             std::lock_guard lock(failure_mu);
             if (!helper_failure) helper_failure = std::move(error);
             abort.store(true, std::memory_order_release);
-            for (std::size_t k = 0; k < slots; ++k) { up_ready[k]->release(); down_ready[k]->release(); up_free[k]->release(); down_free[k]->release(); }
+            // Wake every waiter without over-releasing: a binary semaphore
+            // already at 1 must not be released again (UB), so take-then-give
+            // leaves each one at exactly 1.
+            const auto wake = [](std::binary_semaphore* semaphore) { (void)semaphore->try_acquire(); semaphore->release(); };
+            for (std::size_t k = 0; k < slots; ++k) { wake(up_ready[k]); wake(down_ready[k]); wake(up_free[k]); wake(down_free[k]); }
         };
         unsigned long long memcpy_up_ns = 0, enqueue_ns = 0, memcpy_down_ns = 0, alloc_ns = 0, wait_ready_ns = 0, wait_free_ns = 0;
         // Destinations are allocated on this thread (the bag is not thread-safe
@@ -2025,16 +2031,19 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
             } catch (...) { fail(std::current_exception()); }
         });
         struct JoinHelpers {
-            std::thread& a; std::thread& b; std::atomic<bool>& abort; const std::function<void(std::exception_ptr)>& fail;
+            std::thread& a; std::thread& b; const std::function<void(std::exception_ptr)>& fail;
+            const int uncaught_at_entry = std::uncaught_exceptions();
             ~JoinHelpers() {
-                if (!abort.load(std::memory_order_acquire)) {}
-                if (std::uncaught_exceptions()) fail(std::make_exception_ptr(std::runtime_error("GPU bake aborted")));
+                // Unwinding THIS scope (not an enclosing handler's exception):
+                // release the helpers so they can be joined.
+                if (std::uncaught_exceptions() > uncaught_at_entry)
+                    fail(std::make_exception_ptr(std::runtime_error("GPU bake aborted")));
                 if (a.joinable()) a.join();
                 if (b.joinable()) b.join();
             }
         };
         const std::function<void(std::exception_ptr)> fail_fn = fail;
-        JoinHelpers join_helpers{uploader, drainer, abort, fail_fn};
+        JoinHelpers join_helpers{uploader, drainer, fail_fn};
         // Held fp16 outputs: at most kBakeInFlight, freed as their slot is
         // handed back by the drainer (the plan charges them).
         std::deque<torch::Tensor> held;
@@ -2081,9 +2090,10 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
         }
         uploader.join();
         drainer.join();
+        // Every enqueued copy has landed before any held output is freed.
+        C10_CUDA_CHECK(cudaStreamSynchronize(stream.stream()));
         held.clear();
         if (helper_failure) std::rethrow_exception(helper_failure);
-        C10_CUDA_CHECK(cudaStreamSynchronize(stream.stream()));
         if (touched)
             spdlog::info("[gpu-bake] '{}' rows={} memcpy_up={}ms memcpy_down={}ms | main: wait_upload={}ms alloc={}ms enqueue={}ms wait_drain={}ms",
                          clean.label(), touched, memcpy_up_ns / 1000000, memcpy_down_ns / 1000000,

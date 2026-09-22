@@ -160,10 +160,15 @@ public:
         std::unordered_map<std::string, torch::Tensor> tensors;
         std::vector<torch::Tensor> storage;
     };
-    [[nodiscard]] DeviceMirror device_mirror(torch::Device device) const;
+    // `cast`: floating tensors are converted to this dtype on the card, one
+    // kernel per slab, so a reader needing that dtype does no per-tensor
+    // cast (the GPU bake merges in fp32; ~20,000 small casts per bake were
+    // its CPU wall on maltose). Charged at raw + cast bytes.
+    [[nodiscard]] DeviceMirror device_mirror(torch::Device device,
+                                             std::optional<c10::ScalarType> cast = std::nullopt) const;
     // This bag's own slabs (for populate()).
     [[nodiscard]] const std::vector<std::shared_ptr<HostWeightSlab>>& storage_slabs() const noexcept { return slabs_; }
-    [[nodiscard]] std::size_t device_mirror_bytes() const;
+    [[nodiscard]] std::size_t device_mirror_bytes(std::optional<c10::ScalarType> cast = std::nullopt) const;
 
     // CONVERT SELECTED ENTRIES ONCE, AT CAPTURE, instead of on every load.
     //

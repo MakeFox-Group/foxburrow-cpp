@@ -241,6 +241,13 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             auto request = owner->params();
             request.prepared_host = prepared;
             request.resolved_loras = prepared->loras;
+            // The image stages' plans replay the VAE encode over the CPU-
+            // prepared pixels, exactly as execution does (params_copy_for).
+            // Planning without them threw "Anima image GPU stage has no
+            // CPU-prepared inputs" for EVERY Anima img2img: 0 of 29 finished
+            // across the fleet on 2026-09-22.
+            if (const auto storage = stage.retain_host_preparation())
+                request.prepared_anima_image = storage->anima_image;
             return AnimaPipeline::resource_plans(stage, card, inputs, request, width, height);
         }
         StageResourcePlan pending;

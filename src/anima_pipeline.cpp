@@ -1677,8 +1677,12 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
         // Streamed alternatives only when the INI opts in (always_stream):
         // offered freely, the selector took them whenever the resident plan's
         // eviction was priced infinite by peers' pins (owner: image families
-        // run resident; streaming is not a fallback).
-        if (!force_streamed) return alternatives;
+        // run resident; streaming is not a fallback). Skip only THIS
+        // candidate's streamed variants: the tile/batch loop must go on.
+        // b3046a1c returned here, which kept only the first (untiled) plan
+        // -- a 2048 hires VAE encode then fit no 12 GB card and every large
+        // Anima hires job failed on maltose (16-24 a day before 09-21, 0 after).
+        if (!force_streamed) { if (batch == 1) break; continue; }
         if (vae_needed) {
             if (!plan->forward_count) throw std::logic_error("Anima VAE metadata executed no tile forwards");
             const int forced_depth = runtime_tuning().prefetch_depth_override;

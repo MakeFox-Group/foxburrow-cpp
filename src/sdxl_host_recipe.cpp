@@ -14,6 +14,7 @@
 #include <thread>
 #include <unordered_set>
 #include <unordered_map>
+#include <deque>
 #include <mutex>
 #include <future>
 #include <chrono>
@@ -48,31 +49,77 @@ ContentKey promise_key(const SdxlHostRecipe& recipe) {
     key.hash = payload_hash_of(digest.finish());
     return key;
 }
+// A LoRA's scalar tensors (.alpha / .on_input), keyed by the file's content
+// digest. The plan needs them; the rest of the file is shapes only.
+using LoraScalars = std::vector<std::pair<std::string, torch::Tensor>>;
+
+// Scalars for `input`, WITHOUT reading the file whenever possible. The recipe
+// is described in the CPU warm stage and again in the GPU bake stage, per job.
+// Reading the scalars from disk each time was 600 tiny preads per LoRA until
+// the selected-read bridge (2026-09-21); after it, each read spanned and
+// FUNDED the whole file -- 217 MiB reserved in the host pool to fetch 2 KiB
+// -- and on a full pool that reservation bounced the GPU bake off its card:
+// 1,407 bounces on maltose in 24 h (2026-09-23), requested=227829760 each.
+// Order: the resident master (always present at the bake: its warm stage
+// holds it), then a process-lifetime scalar cache, then the disk once.
+LoraScalars lora_scalars(const SdxlRecipeLora& input, const SafetensorsFile& header,
+                         const std::vector<std::string>& names) {
+    LoraScalars result;
+    if (names.empty()) return result;
+    // 1. Resident master: its keys are already normalised (comfy -> kohya).
+    const auto key = lora_key(input);
+    auto& pool = ModelCache::system().pool_for(key.type());
+    if (const auto owner = std::dynamic_pointer_cast<LoraMasterModel>(pool.get(key))) {
+        const auto& bag = *owner->bag();
+        for (const auto& name : names) {
+            const auto renamed = comfy_lora_key_to_kohya(name);   // nullopt: key unchanged
+            const auto* tensor = bag.get(renamed ? *renamed : name);
+            if (!tensor) { result.clear(); break; }
+            result.emplace_back(name, tensor->to(torch::kCPU).clone());
+        }
+        if (!result.empty()) return result;
+    }
+    // 2. Cache by content digest.
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::shared_ptr<const LoraScalars>> cache;
+    static std::deque<std::string> order;
+    constexpr std::size_t kMaxFiles = 8192;   // ~600 scalars each: a few MiB in all
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = cache.find(input.source.sha256); found != cache.end()) return *found->second;
+    }
+    // 3. Disk, once per file.
+    std::optional<ModelLoaderGate::Token> disk;
+    auto file = SafetensorsFile::open_selected(input.source.path, names, input.source.version,
+        [&](const SafetensorsFile&, std::size_t bytes) {
+            auto funded = std::make_shared<ModelPool::HostReservation>(pool.reserve_host(bytes));
+            disk.emplace(model_loader_gate().acquire());
+            return funded;
+        });
+    for (const auto& name : names) result.emplace_back(name, file->materialize(name).clone());
+    (void)header;
+    std::lock_guard lock(mutex);
+    if (cache.emplace(input.source.sha256, std::make_shared<const LoraScalars>(result)).second) {
+        order.push_back(input.source.sha256);
+        while (order.size() > kMaxFiles) { cache.erase(order.front()); order.pop_front(); }
+    }
+    return result;
+}
+
 std::shared_ptr<Weights> lora_metadata(const SdxlRecipeLora& input) {
     auto header = SafetensorsFile::open_header_selected(input.source.path, {""}, input.source.version);
     std::vector<std::string> scalars;
     for (const auto& name : header->keys())
         if (name.ends_with(".alpha") || name.ends_with(".on_input")) scalars.push_back(name);
-    auto key = lora_key(input);
-    auto& pool = ModelCache::system().pool_for(key.type());
-    std::shared_ptr<SafetensorsFile> scalar_file;
-    if (!scalars.empty()) {
-        std::optional<ModelLoaderGate::Token> disk;
-        scalar_file = SafetensorsFile::open_selected(input.source.path, scalars, input.source.version,
-            [&](const SafetensorsFile&, std::size_t bytes) {
-                auto funded = std::make_shared<ModelPool::HostReservation>(pool.reserve_host(bytes));
-                disk.emplace(model_loader_gate().acquire());
-                return funded;
-            });
-    }
+    const auto values = lora_scalars(input, *header, scalars);
+    std::unordered_map<std::string, const torch::Tensor*> by_name;
+    for (const auto& [name, tensor] : values) by_name.emplace(name, &tensor);
     auto result = std::make_shared<Weights>(input.name, "", c10::kBFloat16, header->home_node());
     for (const auto& name : header->keys()) {
         const auto entry = header->get(name);
-        if (name.ends_with(".alpha") || name.ends_with(".on_input")) {
-            auto tensor = scalar_file->materialize(name);
-            result->retain_storage(scalar_file->storage_for(tensor.const_data_ptr()));
-            result->insert(name, std::move(tensor));
-        } else result->insert(name, at::empty(entry->shape, at::TensorOptions()
+        if (const auto found = by_name.find(name); found != by_name.end())
+            result->insert(name, *found->second);
+        else result->insert(name, at::empty(entry->shape, at::TensorOptions()
             .device(at::kMeta).dtype(safetensors_dtype_to_torch(entry->dtype))));
     }
     // The SAME normalisation lora_master applies to the physical bag. The bake

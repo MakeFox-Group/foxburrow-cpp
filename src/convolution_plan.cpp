@@ -19,6 +19,7 @@
 #include <atomic>
 #include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <sstream>
@@ -211,12 +212,28 @@ Descriptor tensor_descriptor(std::vector<std::int64_t> shape,
     return descriptor;
 }
 
-Descriptor device_properties(int device) {
-    Descriptor descriptor(CUDNN_BACKEND_DEVICEPROP_DESCRIPTOR);
-    const auto index = static_cast<std::int32_t>(device);
-    descriptor.set(CUDNN_ATTR_DEVICEPROP_DEVICE_ID, CUDNN_TYPE_INT32, 1, &index);
-    descriptor.finalize();
-    return descriptor;
+// ONE per device, for the life of the process. Finalizing a DEVICEPROP
+// descriptor makes cuDNN load a CUDA module (cuModuleLoadData from
+// DeviceProperty::finalize_internal) that is never unloaded. Built per plan
+// preparation and per (plan, thread) deserialization, that was ~10,000 new
+// modules an hour on glucose's video cards: 101,127 modules on cuda:0 after
+// 3.5 h, then cuModuleGetFunction OUT_OF_MEMORY, cuBLAS launches refused
+// (54 KiB dynamic smem), CUBLAS_STATUS_INTERNAL_ERROR on every job and a
+// restart-required exit (2026-09-22 18:46 and 2026-09-23 01:33). A finalized
+// descriptor is immutable; it is only read as an attribute.
+const Descriptor& device_properties(int device) {
+    static std::mutex mutex;
+    static std::map<int, std::unique_ptr<Descriptor>> cache;
+    std::lock_guard lock(mutex);
+    auto& slot = cache[device];
+    if (!slot) {
+        auto descriptor = std::make_unique<Descriptor>(CUDNN_BACKEND_DEVICEPROP_DESCRIPTOR);
+        const auto index = static_cast<std::int32_t>(device);
+        descriptor->set(CUDNN_ATTR_DEVICEPROP_DEVICE_ID, CUDNN_TYPE_INT32, 1, &index);
+        descriptor->finalize();
+        slot = std::move(descriptor);
+    }
+    return *slot;
 }
 
 bool sm120_convolution_errata(int device) {
@@ -284,7 +301,7 @@ std::string serialize(const Descriptor& plan) {
 }
 
 Descriptor deserialize(int device, const std::string& json) {
-    auto properties = device_properties(device);
+    const auto& properties = device_properties(device);
     Descriptor plan(CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
     plan.descriptor(CUDNN_ATTR_EXECUTION_PLAN_DEVICEPROP, properties);
     plan.set(CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION, CUDNN_TYPE_CHAR,
@@ -458,7 +475,7 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
         Descriptor graph(CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR);
         graph.descriptor(CUDNN_ATTR_OPERATIONGRAPH_OPS, operation);
         graph.finalize();
-        auto properties = device_properties(device);
+        const auto& properties = device_properties(device);
         std::shared_ptr<const ConvolutionPlan> answer;
         const bool exclude_sm120_engines = sm120_convolution_errata(device);
         // Preserve ordinary non-benchmark ATen convolution selection: instant

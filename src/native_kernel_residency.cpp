@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <fstream>
 #include <cstring>
 #include <mutex>
@@ -62,6 +63,10 @@ struct Registry {
     std::uint64_t next_serial = 1;
     std::uint64_t last_reported_serial = 0;
     std::uint64_t module_unloads = 0, library_unloads = 0;
+    // Module-producing calls by CUPTI callback id: a module count that grows
+    // without bound has to say which API is minting them.
+    std::map<CUpti_CallbackId, std::uint64_t> module_sources;
+    std::uint64_t traced_loaders = 0;
     CUpti_SubscriberHandle subscriber = nullptr;
     std::atomic<bool> incomplete{false};
     // Public allocation APIs only. Arena VMM commits and kernel launches do
@@ -496,8 +501,22 @@ void CUPTIAPI module_event(void* userdata, CUpti_CallbackDomain domain,
             state.libraries.emplace(library, state.next_serial++);
         if (module) {
             const auto found = state.modules.find(module);
-            if (found == state.modules.end())
+            if (found == state.modules.end()) {
                 state.modules.emplace(module, Registry::NativeModule{call.context, library, state.next_serial++});
+                ++state.module_sources[id];
+                // Name the first few runtime (non-library) loaders once the
+                // boot inventory is sealed: backtrace only, no CUDA calls.
+                if (!library && state.modules.size() > 2000 && state.traced_loaders < 4) {
+                    ++state.traced_loaders;
+                    void* frames[40];
+                    const int depth = ::backtrace(frames, 40);
+                    char** names = ::backtrace_symbols(frames, depth);
+                    std::string text;
+                    for (int f = 0; names && f < depth; ++f) { text += "\n    "; text += names[f]; }
+                    std::free(names);
+                    spdlog::warn("[native-code] runtime module load cbid={} module#{}:{}", id, state.modules.size(), text);
+                }
+            }
             else if (library) found->second.library = library;
         }
     } catch (...) {
@@ -633,6 +652,9 @@ void report_native_module_inventory() noexcept try {
             if (info.serial > state.last_reported_serial) ++where->second.recent;
         }
         state.last_reported_serial = sequence;
+        std::string sources;
+        for (const auto& [cbid, count] : state.module_sources) sources += " cbid" + std::to_string(cbid) + "=" + std::to_string(count);
+        spdlog::info("[native-code] module sources:{}", sources);
     }
     spdlog::info("[native-code] inventory sequence={} libraries={} new-libraries={} modules={} "
                  "module-unloads={} library-unloads={} incomplete={}",

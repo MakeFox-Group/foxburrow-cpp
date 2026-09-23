@@ -95,6 +95,22 @@ TenantId CardResidency::adopt(ComponentTenancy e) {
     auto* arena = fb::FbCudaAllocator::instance().arena(device_);
     auto allocations = arena ? arena->resource_allocations(tenant)
                              : std::vector<fb::VmmSpace::SharedAllocation>{};
+    // ONE COPY. A tenant can own two live copies at once -- its slot and a
+    // band-path load from a refused slot commit, the older still held by a
+    // lane's module. Every span carries the tenant name, so the snapshot
+    // held both, and a stage retaining this component was credited it twice:
+    // glucose 2026-09-23 02:43-02:56, shared=469 MiB for a 235 MiB CLIP-L,
+    // the CLIP-G load then overran the plan and every waiIllustrious text
+    // encode on cuda:0 failed. Keep the newest spans (ids are monotonic, a
+    // copy is minted during its own load) up to this component's bytes.
+    if (e.bytes && allocations.size() > 1) {
+        std::sort(allocations.begin(), allocations.end(),
+                  [](const auto& a, const auto& b) { return a.id > b.id; });
+        std::size_t kept = 0, covered = 0;
+        while (kept < allocations.size() && covered < e.bytes)
+            covered += allocations[kept++].bytes;
+        allocations.resize(kept);
+    }
 
     bool fresh = false;
     TenantId out = kNoTenant;

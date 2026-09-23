@@ -2457,7 +2457,7 @@ VmmSpace::resource_allocations(const std::string& resource) const {
     for (const auto& [base, span] : funded_spans_) {
         if (span.resource != resource || vacant_spans_.count(base) ||
             !live_spans_.count(base)) continue;
-        result.push_back({base, span.id});
+        result.push_back({base, span.id, span.bytes});
     }
     return result;
 }

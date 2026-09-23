@@ -270,6 +270,7 @@ public:
     struct SharedAllocation {
         std::uintptr_t base = 0;
         std::uint64_t id = 0;
+        std::size_t bytes = 0;   // span size, for choosing one copy (residency adopt)
     };
     // Capture identities at resident publication. Logical release removes only
     // future sharing eligibility; physical funding survives stream retirement.

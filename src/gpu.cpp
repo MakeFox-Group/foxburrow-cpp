@@ -1224,11 +1224,22 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             // Capacity credit requires exact allocation generations and an
             // active resident hold; a snapshot alone never grants that credit.
             auto resident_hold = std::make_shared<TenancyPins>(pin(tokens));
+            // ONE resident copy per component. The plan's durable budget holds
+            // each retained component once; two rows with the same payload
+            // (a slot copy and a band copy of one CLIP-L, left by an earlier
+            // refused slot commit) both credited as shared subtracted the
+            // component twice. glucose 2026-09-23 02:43-02:56: shared=469 MiB
+            // for a 235 MiB CLIP-L, the CLIP-G load then exceeded what was
+            // left, and every waiIllustrious job on cuda:0 failed its text
+            // encode as param_invalid.
             std::vector<fb::VmmSpace::SharedAllocation> shared;
+            std::unordered_set<std::size_t> credited_keys;
             for (const auto& row : residency_snapshot()) {
                 if (!resident_hold->holds(row.token) || !row.payload.valid()) continue;
-                for (const auto& key : keys) {
+                for (std::size_t k = 0; k < keys.size(); ++k) {
+                    const auto& key = keys[k];
                     if (!key.valid() || key.hash != row.payload) continue;
+                    if (!credited_keys.insert(k).second) break;
                     const auto allocations = residency_of(device().index()).allocation_refs(row.token, row.payload);
                     shared.insert(shared.end(), allocations.begin(), allocations.end());
                     break;

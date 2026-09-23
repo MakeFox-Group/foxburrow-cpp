@@ -180,6 +180,12 @@ inline ErrorClass classify_error(const std::string& s) {
     // master): host RAM, not a fault. Same reassignment as the card case.
     if (s.find("host pool could not seat this stage now") != std::string::npos)
                                                           return ErrorClass::Capacity;
+    // A stage that outgrew its committed resource plan is a burrow planning
+    // defect, never a property of the request. It read as param_invalid
+    // (it names "device"), terminal at the user: glucose 2026-09-23, eight
+    // waiIllustrious jobs from one user failed this way in 13 min. Reroute.
+    if (s.find("exceeds its committed resource plan") != std::string::npos)
+                                                          return ErrorClass::Capacity;
     // CO-RESIDENCY / per-type-lane-cap reject: the card is FULL of other work
     // right now (another family holds the lanes, or a distinct-pin headroom
     // gate fired), but it will free. Classifying this oom_hard made the bot

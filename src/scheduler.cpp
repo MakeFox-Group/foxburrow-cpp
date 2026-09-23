@@ -559,9 +559,19 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         const auto& card = gpus.lane(idx).card();
         const auto capacity = card.arena_total_vram();
         if (capacity == 0) return true;
-        for (const auto& plan : sch.plans_for(card))
-            if (plan.complete && plan.total_bytes() <= capacity) return true;
-        return false;
+        // Only a COMPLETE plan can prove "never": a stage whose preparation
+        // has not published yet (an ESRGAN before its upscaler source, any
+        // family before its host metadata) offers no complete alternative,
+        // and that means "not plannable yet". Reading it as too large
+        // rerouted 67 hires jobs on 2026-09-22/23 that maltose then ran --
+        // one bounced five times and took 325 s.
+        bool any_complete = false;
+        for (const auto& plan : sch.plans_for(card)) {
+            if (!plan.complete) continue;
+            any_complete = true;
+            if (plan.total_bytes() <= capacity) return true;
+        }
+        return !any_complete;
     };
     int structural_misses = 0, structural_fits = 0, structural_miss_lane = -1;
 

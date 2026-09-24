@@ -10,6 +10,7 @@
 #include "foxburrow/io_meter.hpp"   // pin/D2H phase accounting
 
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <optional>
 #include <cuda_runtime.h>
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <sys/mman.h>
@@ -331,7 +333,8 @@ void Weights::for_each_host_alloc(
 }
 
 Weights::DeviceMirror Weights::device_mirror(torch::Device device,
-                                             std::optional<c10::ScalarType> cast) const {
+                                             std::optional<c10::ScalarType> cast,
+                                             const HostAccount& account) const {
     if (!device.is_cuda()) throw std::invalid_argument("Weights::device_mirror needs a CUDA device");
     DeviceMirror mirror;
     torch::NoGradGuard no_grad;
@@ -385,26 +388,44 @@ Weights::DeviceMirror Weights::device_mirror(torch::Device device,
         const auto [raw, converted] = upload(host);
         make_views(raw, converted, placed);
     }
-    // Loose tensors of the bag's dtype, packed.
+    // Loose tensors, packed ONE GROUP PER DTYPE: masters mix dtypes (a bf16
+    // bag can carry fp32 tensors), and anything not packed falls to the
+    // per-tensor path below -- ~1.5 s per LoRA against ~0.17 s packed.
+    // Each group: one host buffer (charged via `account` while it lives),
+    // one upload, one cast kernel on the card, then views.
     {
-        std::vector<std::pair<std::string, std::int64_t>> placed;
-        std::int64_t total = 0;
+        std::map<c10::ScalarType, std::vector<std::pair<std::string, std::int64_t>>> groups;
+        std::map<c10::ScalarType, std::int64_t> totals;
         for (const auto& [key, tensor] : params_) {
-            if (!tensor.defined() || done.count(key)) continue;
-            if (tensor.scalar_type() != dtype_ || !tensor.is_contiguous()) continue;
-            placed.emplace_back(key, total);
+            if (!tensor.defined() || done.count(key) || !tensor.is_contiguous()) continue;
+            auto& total = totals[tensor.scalar_type()];
+            groups[tensor.scalar_type()].emplace_back(key, total);
             total += ((tensor.nbytes() + 255) / 256) * 256;
             done.insert(key);
         }
-        if (!placed.empty()) {
+        for (const auto& [group_dtype, placed] : groups) {
+            const auto total = totals.at(group_dtype);
+            const auto group_element = static_cast<std::int64_t>(c10::elementSize(group_dtype));
             auto host = torch::empty({total}, torch::TensorOptions().dtype(torch::kByte));
+            std::shared_ptr<HostStorageClaim> funded;
+            if (account) funded = account(static_cast<std::size_t>(total), host.data_ptr());
             auto* base = static_cast<std::uint8_t*>(host.data_ptr());
             for (const auto& [key, offset] : placed) {
                 const auto& tensor = params_.at(key);
                 std::memcpy(base + offset, tensor.const_data_ptr(), tensor.nbytes());
             }
-            const auto [raw, converted] = upload(host);
-            make_views(raw, converted, placed);
+            auto raw = host.to(device);   // synchronous from pageable: host is free after this
+            funded.reset();
+            host = torch::Tensor();
+            const bool group_cast = cast && at::isFloatingType(group_dtype) && *cast != group_dtype;
+            torch::Tensor typed = raw.slice(0, 0, (raw.numel() / group_element) * group_element).view(group_dtype);
+            if (group_cast) typed = typed.to(*cast);
+            mirror.storage.push_back(typed);
+            for (const auto& [key, offset] : placed) {
+                const auto& tensor = params_.at(key);
+                mirror.tensors.emplace(key, typed.slice(0, offset / group_element, offset / group_element + tensor.numel())
+                    .as_strided(tensor.sizes(), tensor.strides()));
+            }
         }
     }
     // Everything else, one at a time.
@@ -430,18 +451,30 @@ std::size_t Weights::device_mirror_bytes(std::optional<c10::ScalarType> cast) co
     };
     for (const auto& slab : slabs_)
         if (slab && slab->used() && seen.insert(slab.get()).second) charge(slab->used(), convert);
-    std::size_t packed = 0;
+    // Loose tensors: one packed group per dtype, uploaded (raw) and, for a
+    // floating group that differs from `cast`, converted -- both live at the
+    // group's peak.
+    std::map<c10::ScalarType, std::pair<std::size_t, std::size_t>> groups;   // bytes, elements
     for (const auto& [key, tensor] : params_) {
         if (!tensor.defined()) continue;
         const auto* pointer = tensor.data_ptr();
         if (std::any_of(slabs_.begin(), slabs_.end(), [&](const auto& slab) {
                 return slab && slab->contains(pointer);
             })) continue;
-        if (tensor.scalar_type() == dtype_ && tensor.is_contiguous())
-            packed += ((tensor.nbytes() + 255) / 256) * 256;
-        else charge(tensor.nbytes(), convert && at::isFloatingType(tensor.scalar_type()));
+        if (!tensor.is_contiguous()) {
+            charge(tensor.nbytes(), convert && at::isFloatingType(tensor.scalar_type()));
+            continue;
+        }
+        auto& group = groups[tensor.scalar_type()];
+        group.first += ((tensor.nbytes() + 255) / 256) * 256;
+        group.second += static_cast<std::size_t>(tensor.numel());
     }
-    if (packed) charge(packed, convert);
+    for (const auto& [group_dtype, group] : groups) {
+        total = checked_resource_add(total, aligned_device_tensor_bytes(group.first));
+        if (cast && at::isFloatingType(group_dtype) && *cast != group_dtype)
+            total = checked_resource_add(total, aligned_device_tensor_bytes(group.first
+                / c10::elementSize(group_dtype) * c10::elementSize(*cast)));
+    }
     return total;
 }
 

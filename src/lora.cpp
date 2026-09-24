@@ -1835,7 +1835,9 @@ public:
         row_bytes_ = row_bytes;
         for (std::size_t i = 0; i < kSlots; ++i) {
             C10_CUDA_CHECK(cudaHostAlloc(&up_[i], row_bytes_, cudaHostAllocDefault));
+            claims_.push_back(charge(up_[i], row_bytes_));
             C10_CUDA_CHECK(cudaHostAlloc(&down_[i], row_bytes_, cudaHostAllocDefault));
+            claims_.push_back(charge(down_[i], row_bytes_));
             C10_CUDA_CHECK(cudaEventCreateWithFlags(&up_event_[i], cudaEventDisableTiming));
             C10_CUDA_CHECK(cudaEventCreateWithFlags(&down_event_[i], cudaEventDisableTiming));
         }
@@ -1855,21 +1857,35 @@ public:
     }
     void* flags(std::size_t bytes) {
         if (bytes > flag_bytes_) {
+            flag_claim_.reset();
             if (flags_) C10_CUDA_CHECK(cudaFreeHost(flags_));
             flags_ = nullptr;
             C10_CUDA_CHECK(cudaHostAlloc(&flags_, bytes, cudaHostAllocDefault));
             flag_bytes_ = bytes;
+            flag_claim_ = charge(flags_, bytes);
         }
         return flags_;
     }
 private:
+    // PINNED MEMORY IS HOST MEMORY. Each buffer is charged to the SDXL bake
+    // pool's physical domain for as long as it exists (on maltose that is the
+    // dedicated [cache-3]): pinned pages can be neither reclaimed nor moved,
+    // and uncounted they let the pools plan RAM that was not there -- up to
+    // ~200 MB per runner thread, ~1.8 GB on a nine-card burrow.
+    static std::shared_ptr<HostStorageClaim> charge(void* pointer, std::size_t bytes) {
+        return ModelCache::system().pool_for(ModelType{ModelFamily::SDXL, ModelRole::Bake})
+            .adopt_existing_host(bytes, pointer);
+    }
     void release() {
+        claims_.clear();   // before the buffers go: a claim names its allocation
         for (std::size_t i = 0; i < kSlots; ++i) {
             if (up_[i]) { cudaEventSynchronize(up_event_[i]); cudaEventDestroy(up_event_[i]); cudaFreeHost(up_[i]); up_[i] = nullptr; }
             if (down_[i]) { cudaEventSynchronize(down_event_[i]); cudaEventDestroy(down_event_[i]); cudaFreeHost(down_[i]); down_[i] = nullptr; }
         }
         row_bytes_ = 0;
     }
+    std::vector<std::shared_ptr<HostStorageClaim>> claims_;
+    std::shared_ptr<HostStorageClaim> flag_claim_;
     std::size_t row_bytes_ = 0, flag_bytes_ = 0;
     void* up_[kSlots]{}; void* down_[kSlots]{}; void* flags_ = nullptr;
     cudaEvent_t up_event_[kSlots]{}; cudaEvent_t down_event_[kSlots]{};
@@ -1911,7 +1927,14 @@ public:
             if (!bag || mirrors_.count(bag.get())) continue;
             // The merge runs in fp32 (bake_module_into's ensure()); factors
             // arrive already cast so lora_factor is a view, not two kernels.
-            mirrors_.emplace(bag.get(), std::make_unique<Weights::DeviceMirror>(bag->device_mirror(device, torch::kFloat32)));
+            // The pack buffer is charged to the SDXL bake pool (LoRAs and
+            // bakes share it: [cache-3] on maltose) while it exists.
+            const Weights::HostAccount account = [](std::size_t bytes, const void* pointer) {
+                return ModelCache::system().pool_for(ModelType{ModelFamily::SDXL, ModelRole::Bake})
+                    .adopt_existing_host(bytes, pointer);
+            };
+            mirrors_.emplace(bag.get(), std::make_unique<Weights::DeviceMirror>(
+                bag->device_mirror(device, torch::kFloat32, account)));
         }
         for (const auto& [bag, mirror] : mirrors_) lookup_.emplace(bag, mirror.get());
         t_bake_mirrors = &lookup_;

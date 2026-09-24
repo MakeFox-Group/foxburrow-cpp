@@ -164,8 +164,13 @@ public:
     // kernel per slab, so a reader needing that dtype does no per-tensor
     // cast (the GPU bake merges in fp32; ~20,000 small casts per bake were
     // its CPU wall on maltose). Charged at raw + cast bytes.
+    // `account` charges the transient host packing buffer (loose-tensor
+    // bags) to a host pool for as long as it exists; the claim is released
+    // when the upload has finished with it.
+    using HostAccount = std::function<std::shared_ptr<HostStorageClaim>(std::size_t, const void*)>;
     [[nodiscard]] DeviceMirror device_mirror(torch::Device device,
-                                             std::optional<c10::ScalarType> cast = std::nullopt) const;
+                                             std::optional<c10::ScalarType> cast = std::nullopt,
+                                             const HostAccount& account = {}) const;
     // This bag's own slabs (for populate()).
     [[nodiscard]] const std::vector<std::shared_ptr<HostWeightSlab>>& storage_slabs() const noexcept { return slabs_; }
     [[nodiscard]] std::size_t device_mirror_bytes(std::optional<c10::ScalarType> cast = std::nullopt) const;

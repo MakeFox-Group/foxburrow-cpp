@@ -1828,7 +1828,10 @@ void Dispatcher::wire_pool_eviction() {
         pool->set_priority_lookup([baked_priority, type_policy](ModelType type) -> double {
             if (const auto policy = type_policy.find(type.name()); policy != type_policy.end())
                 return policy->second.evict_priority;
-            return type.role == ModelRole::Bake ? baked_priority : 1.0;
+            // LoRA masters live as briefly as the bakes built from them
+            // (owner 2026-09-23): same low retention weight, so a shared pool
+            // drops them before any clean checkpoint.
+            return type.role == ModelRole::Bake || type.role == ModelRole::Lora ? baked_priority : 1.0;
         });
 }
 

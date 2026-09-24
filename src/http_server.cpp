@@ -3666,8 +3666,23 @@ GenerateParams parse_generate_query(
         get_or<float>(q, "regional_base_ratio", 0.2f), 0.0f, 1.0f);
     {
         auto s = get_or<std::string>(q, "sampler", "");
-        if (!s.empty()) g.sampler = std::move(s);
         auto sch = get_or<std::string>(q, "scheduler", "");
+        // A1111 spells the schedule into the sampler name ("DPM++ 2M Karras").
+        // When the whole string is not a sampler but its last word is a
+        // scheduler, split it; an explicit scheduler field still wins.
+        // Rejected as an invalid sampler, three Telegram jobs failed terminal
+        // on 2026-09-23.
+        if (!s.empty() && !parse_sampler(s)) {
+            const auto space = s.find_last_of(' ');
+            if (space != std::string::npos) {
+                const auto head = s.substr(0, space), tail = s.substr(space + 1);
+                if (parse_sampler(head) && parse_scheduler(tail)) {
+                    s = head;
+                    if (sch.empty()) sch = tail;
+                }
+            }
+        }
+        if (!s.empty()) g.sampler = std::move(s);
         if (!sch.empty()) g.scheduler = std::move(sch);
     }
 

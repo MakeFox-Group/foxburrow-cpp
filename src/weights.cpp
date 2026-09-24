@@ -194,11 +194,12 @@ std::shared_ptr<HostWeightSlab> HostWeightSlab::make(
         if (page <= 0 || ::posix_memalign(&storage, static_cast<std::size_t>(page), bytes) != 0)
             storage = nullptr;
         slab->p_ = static_cast<std::uint8_t*>(storage);
-        // Huge pages for masters (THP is `madvise` on the fleet): 512x fewer
-        // faults when the slab is first written and fewer TLB misses on every
-        // read after; the GPU bake's download memcpy measured 1.5 GB/s into
-        // a 4 KiB-page slab. Advisory: a refusal changes nothing.
-        if (slab->p_) (void)::madvise(slab->p_, bytes, MADV_HUGEPAGE);
+        // NO MADV_HUGEPAGE. The fleet's THP defrag mode is `madvise`, so every
+        // fault in an madvised range compacts memory synchronously. On a box
+        // running near its pool limit that compaction almost never succeeds:
+        // sucrose 2026-09-23, 803k compaction stalls, 99.4% failed, memory
+        // PSI full=51%, host memcpy at 120 MB/s and a 91 s LoRA bake. The
+        // bake pre-faults its destination instead (HostWeightSlab::populate).
         // Pick the node BEFORE the first touch: the policy decides where the
         // faults land, and a master's pages never move afterwards.
         if (slab->p_) {

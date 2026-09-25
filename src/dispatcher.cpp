@@ -1458,6 +1458,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
         // GPU backend: the admitted GPU bake stage declares this plan's card
         // scratch and row uploads. It is metadata from the same host recipe
         // that funds the baked master, so the two cannot disagree.
+        static_assert(kBakeMirrorModes == std::tuple_size_v<decltype(PreparedSdxlModel::GpuBakePlan::device_scratch_bytes)>);
         if (!resolved_loras.empty() && bake_backend() == BakeBackend::Gpu)
             req.prepared_sdxl->set_gpu_bake_plan(recipe->bake.device_scratch_bytes,
                                                  recipe->bake.destination_bytes);

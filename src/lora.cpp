@@ -157,6 +157,8 @@ thread_local const std::unordered_map<const Weights*, const Weights::DeviceMirro
 // every factor as an upload made the traced pool a different sequence from
 // the card's, and a best-fit replay of the wrong sequence is not a bound.
 thread_local const std::unordered_set<const Weights*>* t_plan_mirrors = nullptr;
+// The cast those mirrors are built with (BakeMirror::Fp32: fp32; Native: none).
+thread_local std::optional<c10::ScalarType> t_plan_mirror_cast;
 
 // A Meta tensor that the active trace does not charge.
 torch::Tensor untraced_meta_empty(at::IntArrayRef sizes, c10::ScalarType dtype) {
@@ -175,7 +177,7 @@ torch::Tensor lora_factor(const WeightSource& source, const std::string& key,
                           torch::Device device, c10::ScalarType dtype) {
     if (t_plan_mirrors && resident_bake_planning && device.type() == c10::DeviceType::Meta)
         if (const auto* host = source.host(); host && t_plan_mirrors->count(host))
-            if (const auto mirrored = host->device_mirror_dtype(key, torch::kFloat32)) {
+            if (const auto mirrored = host->device_mirror_dtype(key, t_plan_mirror_cast)) {
                 const auto sizes = host->get(key)->sizes();
                 return *mirrored == dtype ? untraced_meta_empty(sizes, dtype)
                     : torch::empty(sizes, torch::TensorOptions().device(torch::kMeta).dtype(dtype));
@@ -1723,7 +1725,7 @@ struct ResidentBakePlanningScope {
 // one capture-mode trace -- the same model the denoise plans declare as
 // workspace_reuse_bytes -- with every upload charged.
 std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
-    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack) {
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack, BakeMirror mirror) {
     torch::NoGradGuard no_grad;
     ResidentBakePlanningScope planning;
     MetaAllocationTraceScope trace(512, /*graph_pool=*/true);
@@ -1744,16 +1746,26 @@ std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
     // once and added kBakeInFlight outputs as a flat sum, so its best-fit
     // choices reused blocks the card was still holding; one LoRA overran a
     // 980.6 MiB plan by 323 KiB on every card, every retry.
+    //
+    // BakeMirror::None holds no mirror: every factor is an upload, which the
+    // planner already prices that way when no mirror set is published.
     std::unordered_set<const Weights*> mirrored;
-    for (const auto& [bag, scale] : stack) {
-        (void)scale;
-        if (bag) mirrored.insert(bag.get());
-    }
+    if (mirror != BakeMirror::None)
+        for (const auto& [bag, scale] : stack) {
+            (void)scale;
+            if (bag) mirrored.insert(bag.get());
+        }
+    const std::optional<c10::ScalarType> cast =
+        mirror == BakeMirror::Fp32 ? std::optional<c10::ScalarType>(torch::kFloat32) : std::nullopt;
     struct PlanMirrorsScope {
         const std::unordered_set<const Weights*>* previous = t_plan_mirrors;
-        explicit PlanMirrorsScope(const std::unordered_set<const Weights*>& bags) { t_plan_mirrors = &bags; }
-        ~PlanMirrorsScope() { t_plan_mirrors = previous; }
-    } plan_mirrors{mirrored};
+        std::optional<c10::ScalarType> previous_cast = t_plan_mirror_cast;
+        PlanMirrorsScope(const std::unordered_set<const Weights*>* bags, std::optional<c10::ScalarType> cast) {
+            t_plan_mirrors = bags;
+            t_plan_mirror_cast = cast;
+        }
+        ~PlanMirrorsScope() { t_plan_mirrors = previous; t_plan_mirror_cast = previous_cast; }
+    } plan_mirrors{mirror == BakeMirror::None ? nullptr : &mirrored, cast};
     std::size_t largest_row = 0;
     for (const auto& step : steps) {
         if (!step.clean || !step.plan) throw std::logic_error("GPU bake planning step has no component");
@@ -1782,15 +1794,21 @@ std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
     // the whole bake (Weights::device_mirror); the held outputs are in the
     // trace above.
     std::size_t mirrors = 0;
-    for (const auto* bag : mirrored) mirrors = checked_resource_add(mirrors, bag->device_mirror_bytes(torch::kFloat32));
+    for (const auto* bag : mirrored) mirrors = checked_resource_add(mirrors, bag->device_mirror_bytes(cast));
     return checked_resource_add(trace.graph_pool_bytes(), checked_resource_add(largest_row, mirrors));
 }
 
-BakeDeviceScope::BakeDeviceScope(torch::Device device) : previous_(t_bake_device) {
-    t_bake_device = device;
+namespace {
+thread_local BakeMirror t_bake_mirror = BakeMirror::Fp32;
 }
-BakeDeviceScope::~BakeDeviceScope() { t_bake_device = previous_; }
+BakeDeviceScope::BakeDeviceScope(torch::Device device, BakeMirror mirror)
+    : previous_(t_bake_device), previous_mirror_(t_bake_mirror) {
+    t_bake_device = device;
+    t_bake_mirror = mirror;
+}
+BakeDeviceScope::~BakeDeviceScope() { t_bake_device = previous_; t_bake_mirror = previous_mirror_; }
 std::optional<torch::Device> current_bake_device() noexcept { return t_bake_device; }
+BakeMirror current_bake_mirror() noexcept { return t_bake_mirror; }
 
 HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::string& prefix,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack, bool clip_g,
@@ -1856,11 +1874,14 @@ SdxlHostBakePlan plan_sdxl_host_bake(const SDXLCheckpoint& clean,
     }
     // One stage bakes all three in turn (bake_loras_into_weights: UNet,
     // CLIP-L, CLIP-G), so its pool carries blocks across components.
-    if (backend == BakeBackend::Gpu)
-        plan.device_scratch_bytes = plan_gpu_bake_workspace({
+    if (backend == BakeBackend::Gpu) {
+        const std::vector<GpuBakeStep> steps{
             {clean.unet.get(), "lora_unet_", false, &plan.components[0]},
             {clean.clip_l.get(), "lora_te1_text_model_", false, &plan.components[1]},
-            {clean.clip_g.get(), "", true, &plan.components[2]}}, stack);
+            {clean.clip_g.get(), "", true, &plan.components[2]}};
+        for (std::size_t mode = 0; mode < kBakeMirrorModes; ++mode)
+            plan.device_scratch_bytes[mode] = plan_gpu_bake_workspace(steps, stack, static_cast<BakeMirror>(mode));
+    }
     return plan;
 }
 
@@ -1966,7 +1987,7 @@ BakeBounce& bake_bounce_for(std::size_t row_bytes) {
 class GpuBakeMirrorScope {
 public:
     GpuBakeMirrorScope(const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
-                       torch::Device device) : previous_(t_bake_mirrors) {
+                       torch::Device device, std::optional<c10::ScalarType> cast) : previous_(t_bake_mirrors) {
         for (const auto& [bag, scale] : stack) {
             (void)scale;
             if (!bag || mirrors_.count(bag.get())) continue;
@@ -1979,7 +2000,7 @@ public:
                     .adopt_existing_host(bytes, pointer);
             };
             mirrors_.emplace(bag.get(), std::make_unique<Weights::DeviceMirror>(
-                bag->device_mirror(device, torch::kFloat32, account)));
+                bag->device_mirror(device, cast, account)));
         }
         for (const auto& [bag, mirror] : mirrors_) lookup_.emplace(bag, mirror.get());
         t_bake_mirrors = &lookup_;
@@ -2551,9 +2572,18 @@ SDXLCheckpoint bake_loras_into_weights(
         const auto device = current_bake_device();
         if (!device || !device->is_cuda())
             throw std::logic_error("GPU LoRA bake ran outside an admitted GPU bake stage");
-        const auto mirror_begin = std::chrono::steady_clock::now();
-        mirrors.emplace(stack, *device);
-        spdlog::info("[gpu-bake] mirrored {} LoRA bag(s) to {} in {:.0f}ms", stack.size(), device->str(), since(mirror_begin));
+        // The mirror mode is the one the admitted plan declared and funded.
+        const auto mode = current_bake_mirror();
+        if (mode != BakeMirror::None) {
+            const auto mirror_begin = std::chrono::steady_clock::now();
+            mirrors.emplace(stack, *device, mode == BakeMirror::Fp32
+                ? std::optional<c10::ScalarType>(torch::kFloat32) : std::nullopt);
+            spdlog::info("[gpu-bake] mirrored {} LoRA bag(s) to {} ({}) in {:.0f}ms", stack.size(), device->str(),
+                         mode == BakeMirror::Fp32 ? "fp32" : "native", since(mirror_begin));
+        } else {
+            spdlog::info("[gpu-bake] {} LoRA bag(s) on {} without a mirror (card too small for one)",
+                         stack.size(), device->str());
+        }
     }
     baked.unet   = std::make_shared<Weights>(
         bake_host_component(*clean.unet, "lora_unet_", stack, false, unet_plan, preparation, bake_stats));

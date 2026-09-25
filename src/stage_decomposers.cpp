@@ -681,33 +681,62 @@ public:
     StageRole role() const override { return StageRole::Atomic; }
     // Consumes nothing (control edges only); a repeat run hits the pooled bake.
     bool retriable() const override { return true; }
-    std::vector<StageResourcePlan> resource_plans(const Gpu&,
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         const auto req = params_copy_for(*generate_job_for(*this), this);
         if (!req.prepared_sdxl) throw std::logic_error("SDXL GPU bake has no prepared model identity");
         const auto bake = req.prepared_sdxl->gpu_bake_plan();
         if (!bake.ready) throw std::logic_error("SDXL GPU bake resource plan preceded CPU preparation");
         StageResourcePlan plan;
-        plan.representation = "sdxl-gpu-lora-bake";
+        plan.representation = kRepresentations[0];
         plan.complete = true;
         // The CPU warm stage already published a baked master found warm in
         // the pool: run() only re-enters that published result, touching no
         // device memory, so declare none rather than quote a merge.
         if (const auto prepared = req.prepared_sdxl->snapshot(); prepared && prepared->baked)
             return {std::move(plan)};
-        // Best-fit reuse high-water of the whole bake, like the denoise plans.
-        plan.workspace_reuse_bytes = bake.device_scratch_bytes;
-        plan.initial_h2d_bytes = bake.upload_bytes;
-        return {std::move(plan)};
+        // Best-fit reuse high-water of the whole bake, like the denoise plans,
+        // once per mirror mode in preference order: a large stack whose fp32
+        // mirror only the biggest card holds still runs on the others
+        // (maltose 2026-09-25: a 15.6 GiB 7-LoRA bake waited 16 s for the one
+        // 3090 Ti while 8 of 9 lanes were idle).
+        //
+        // A smaller mode is offered ONLY when every larger one cannot fit this
+        // card at all (the scheduler's structural test). The modes declare
+        // the same transfer, so the selector would otherwise pick the smallest
+        // workspace on any busy card for its lower eviction cost, and a
+        // mirrorless bake is 3-5x slower (glucose: 11-15 s against ~3 s).
+        const auto capacity = card.arena_total_vram();
+        std::vector<StageResourcePlan> plans;
+        for (std::size_t mode = 0; mode < kBakeMirrorModes; ++mode) {
+            auto alternative = plan;
+            alternative.representation = kRepresentations[mode];
+            alternative.workspace_reuse_bytes = bake.device_scratch_bytes[mode];
+            alternative.initial_h2d_bytes = bake.upload_bytes;
+            const bool fits = capacity == 0 || alternative.total_bytes() <= capacity;
+            if (fits || mode + 1 == kBakeMirrorModes) {
+                plans.push_back(std::move(alternative));
+                break;
+            }
+        }
+        return plans;
     }
     std::size_t footprint_pixels() const override { return 0; }
     void run(Lane& lane, foxburrow::StageBus&) override {
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
-        BakeDeviceScope device(lane.card().device());
+        // The mirror mode is the one the admitted plan funded.
+        auto mirror = BakeMirror::Fp32;
+        if (const auto admitted = StageResourcePlanScope::current())
+            for (std::size_t mode = 0; mode < kBakeMirrorModes; ++mode)
+                if (admitted->representation == kRepresentations[mode]) mirror = static_cast<BakeMirror>(mode);
+        BakeDeviceScope device(lane.card().device(), mirror);
         if (auto* disp = dispatcher_for_generate())
             disp->bake_loras_for(req, job_id());
     }
+private:
+    static constexpr const char* kRepresentations[kBakeMirrorModes] = {
+        "sdxl-gpu-lora-bake", "sdxl-gpu-lora-bake:native-mirror", "sdxl-gpu-lora-bake:no-mirror"};
 };
 
 class SdxlTextEncodeStage : public Stage {

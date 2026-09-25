@@ -94,8 +94,9 @@ public:
     // GPU LoRA bake of this attempt's stack, planned by the CPU load stage from
     // the host recipe: the card's scratch (largest row: upload + merge + cast)
     // and the bytes of the rows it uploads. The GPU bake stage declares both.
-    struct GpuBakePlan { std::size_t device_scratch_bytes = 0, upload_bytes = 0; bool ready = false; };
-    void set_gpu_bake_plan(std::size_t device_scratch_bytes, std::size_t upload_bytes);
+    // device_scratch_bytes is per BakeMirror mode (lora_bake.hpp), in order.
+    struct GpuBakePlan { std::array<std::size_t, 3> device_scratch_bytes{}; std::size_t upload_bytes = 0; bool ready = false; };
+    void set_gpu_bake_plan(const std::array<std::size_t, 3>& device_scratch_bytes, std::size_t upload_bytes);
     GpuBakePlan gpu_bake_plan() const;
     // Host RAM the CPU warm stage funded for the baked master (and the bake's
     // scratch), held across the gap until the GPU bake stage spends it. A

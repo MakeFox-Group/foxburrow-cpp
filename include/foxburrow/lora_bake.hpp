@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <array>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,6 +24,16 @@ class Weights;
 // copied back into the funded host destination; cpu: rows merge on the
 // bounded cpu_bake lane's worker threads.
 enum class BakeBackend { Gpu, Cpu };
+
+// Where a GPU bake keeps the LoRA stack's factors while it merges. Fp32: one
+// device mirror already cast to fp32 (fastest; about twice the LoRA bytes).
+// Native: a mirror in the files' own dtype, each factor cast as it is read
+// (about half the resident bytes). None: every factor uploaded from host RAM
+// as it is read (smallest; slowest). The stage offers them in this order and
+// runs the first its card can hold, so a large stack is not confined to the
+// few cards that fit an fp32 mirror.
+enum class BakeMirror : std::uint8_t { Fp32 = 0, Native = 1, None = 2 };
+constexpr std::size_t kBakeMirrorModes = 3;
 
 struct HostBakeRowPlan {
     std::string key;
@@ -41,8 +52,9 @@ struct HostBakeComponentPlan {
 struct SdxlHostBakePlan {
     std::array<HostBakeComponentPlan, 3> components;
     std::size_t destination_bytes = 0, peak_bytes = 0;
-    // GPU backend: one capture-mode trace across the components in bake order.
-    std::size_t device_scratch_bytes = 0;
+    // GPU backend: one capture-mode trace across the components in bake order,
+    // per BakeMirror mode (indexed by its value).
+    std::array<std::size_t, kBakeMirrorModes> device_scratch_bytes{};
 };
 // One component of a GPU bake sequence: its clean weights, kohya prefix, the
 // OpenCLIP-G mapping flag, and the row plan that says which rows it touches.
@@ -56,7 +68,7 @@ struct GpuBakeStep {
 // best-fit reuse high-water of the stage's execution pool (declared as the
 // stage's workspace_reuse_bytes), traced through the executor's operations.
 std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
-    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack);
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack, BakeMirror mirror);
 
 HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::string& prefix,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack, bool clip_g,
@@ -90,16 +102,19 @@ BakeBackend parse_bake_backend(const std::string& text);
 // The card a GPU bake runs on, set by the admitted GPU bake stage for the
 // duration of its run on that stage's thread. A GPU-backend bake with no
 // scope throws: its device scratch was only ever declared by that stage.
+// The mirror mode is the one the stage's admitted plan declared.
 class BakeDeviceScope {
 public:
-    explicit BakeDeviceScope(torch::Device device);
+    explicit BakeDeviceScope(torch::Device device, BakeMirror mirror = BakeMirror::Fp32);
     ~BakeDeviceScope();
     BakeDeviceScope(const BakeDeviceScope&) = delete;
     BakeDeviceScope& operator=(const BakeDeviceScope&) = delete;
 private:
     std::optional<torch::Device> previous_;
+    BakeMirror previous_mirror_;
 };
 std::optional<torch::Device> current_bake_device() noexcept;
+BakeMirror current_bake_mirror() noexcept;
 
 // Set the per-bake INTER-op worker thread budget. The bounded CPU bake lane divides the cores across N
 // concurrent bakes (floor(cores/N)) so they don't oversubscribe. 0 = auto (min(hardware_concurrency,16)).

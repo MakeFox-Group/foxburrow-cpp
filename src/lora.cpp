@@ -40,6 +40,7 @@
 #include <string>
 #include <string_view>
 #include <deque>
+#include <unordered_set>
 #include <cuda_runtime.h>
 #include <unordered_map>
 #include <utility>
@@ -149,9 +150,36 @@ torch::Tensor lora_preparation_view_impl(const torch::Tensor& value,
 // the duration of one bake on the baking thread. A factor found here is a
 // device-side cast (or the mirror tensor itself), never an upload.
 thread_local const std::unordered_map<const Weights*, const Weights::DeviceMirror*>* t_bake_mirrors = nullptr;
+// Planning a GPU bake: the bags whose device mirrors the bake will hold. The
+// plan charges the mirrors as their own term, so a factor read from one is
+// priced as the executor pays it -- a free view when the mirror already has
+// the requested dtype, a cast otherwise -- never as a second upload. Pricing
+// every factor as an upload made the traced pool a different sequence from
+// the card's, and a best-fit replay of the wrong sequence is not a bound.
+thread_local const std::unordered_set<const Weights*>* t_plan_mirrors = nullptr;
+
+// A Meta tensor that the active trace does not charge.
+torch::Tensor untraced_meta_empty(at::IntArrayRef sizes, c10::ScalarType dtype) {
+    auto previous = std::move(active_meta_trace);
+    try {
+        auto result = torch::empty(sizes, torch::TensorOptions().device(torch::kMeta).dtype(dtype));
+        active_meta_trace = std::move(previous);
+        return result;
+    } catch (...) {
+        active_meta_trace = std::move(previous);
+        throw;
+    }
+}
 
 torch::Tensor lora_factor(const WeightSource& source, const std::string& key,
                           torch::Device device, c10::ScalarType dtype) {
+    if (t_plan_mirrors && resident_bake_planning && device.type() == c10::DeviceType::Meta)
+        if (const auto* host = source.host(); host && t_plan_mirrors->count(host))
+            if (const auto mirrored = host->device_mirror_dtype(key, torch::kFloat32)) {
+                const auto sizes = host->get(key)->sizes();
+                return *mirrored == dtype ? untraced_meta_empty(sizes, dtype)
+                    : torch::empty(sizes, torch::TensorOptions().device(torch::kMeta).dtype(dtype));
+            }
     if (t_bake_mirrors && device.is_cuda())
         if (const auto* host = source.host())
             if (const auto mirror = t_bake_mirrors->find(host); mirror != t_bake_mirrors->end())
@@ -1705,40 +1733,55 @@ std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
     // library reduction buffer). Maltose 2026-09-21: a 449.5 MiB plan was
     // exceeded by one 50 MiB row. Add the largest single row's own peak as
     // headroom, so one such row can never push the sequence over its plan.
-    std::size_t largest_row = 0, largest_output = 0;
+    //
+    // THE SAME LIFETIMES AS bake_host_component's GPU loop, statement for
+    // statement: the row's input lives to the end of its iteration, its masks
+    // and fp32 working copy are dropped after the merge, and its output joins
+    // the held set (the oldest leaves only AFTER the next merge) until the
+    // component ends. Maltose 2026-09-24: the replay freed every output at
+    // once and added kBakeInFlight outputs as a flat sum, so its best-fit
+    // choices reused blocks the card was still holding; one LoRA overran a
+    // 980.6 MiB plan by 323 KiB on every card, every retry.
+    std::unordered_set<const Weights*> mirrored;
+    for (const auto& [bag, scale] : stack) {
+        (void)scale;
+        if (bag) mirrored.insert(bag.get());
+    }
+    struct PlanMirrorsScope {
+        const std::unordered_set<const Weights*>* previous = t_plan_mirrors;
+        explicit PlanMirrorsScope(const std::unordered_set<const Weights*>& bags) { t_plan_mirrors = &bags; }
+        ~PlanMirrorsScope() { t_plan_mirrors = previous; }
+    } plan_mirrors{mirrored};
+    std::size_t largest_row = 0;
     for (const auto& step : steps) {
         if (!step.clean || !step.plan) throw std::logic_error("GPU bake planning step has no component");
+        std::deque<torch::Tensor> held;
         for (const auto& row : step.plan->rows) {
             if (!row.touched) continue;
             const auto& source = *step.clean->get(row.key);
-            // The sequence figure: this row through the shared pool. Its own
-            // peak comes from the pool's live delta; the pool's free slots
-            // are outside `live`, so the delta is the row's real high-water.
             auto input = torch::empty(source.sizes(), source.options().device(torch::kMeta));
-            const auto output = gpu_bake_row(input, row.key, step.prefix, stack, step.clip_g,
-                                             source.scalar_type()).output;
-            if (!output.defined())
+            auto result = gpu_bake_row(input, row.key, step.prefix, stack, step.clip_g, source.scalar_type());
+            if (!result.output.defined())
                 throw std::logic_error("GPU bake planning diverged from the row plan: " + row.key);
+            result.masks.reset();
+            result.merged.reset();
+            if (held.size() >= kBakeInFlight) held.pop_front();
             // Headroom for one row: its dense fp32 working copy (the merge
             // upcasts) plus its input and output, which bounds any single
             // temporary the replay cannot see for that row.
             const auto elements = static_cast<std::size_t>(input.numel());
             largest_row = std::max(largest_row, aligned_device_tensor_bytes(elements * 4) +
-                aligned_device_tensor_bytes(input.nbytes()) + aligned_device_tensor_bytes(output.nbytes()));
-            largest_output = std::max(largest_output, aligned_device_tensor_bytes(output.nbytes()));
+                aligned_device_tensor_bytes(input.nbytes()) + aligned_device_tensor_bytes(result.output.nbytes()));
+            held.push_back(std::move(result.output));
         }
     }
     g_tl_bake = {};
     // The pipelined bake keeps the stack's factors resident on the card for
-    // the whole bake (Weights::device_mirror) and holds up to kBakeInFlight
-    // finished rows while their downloads drain.
+    // the whole bake (Weights::device_mirror); the held outputs are in the
+    // trace above.
     std::size_t mirrors = 0;
-    for (const auto& [bag, scale] : stack) {
-        (void)scale;
-        if (bag) mirrors = checked_resource_add(mirrors, bag->device_mirror_bytes(torch::kFloat32));
-    }
-    return checked_resource_add(trace.graph_pool_bytes(), checked_resource_add(largest_row,
-        checked_resource_add(mirrors, checked_resource_mul(largest_output, kBakeInFlight))));
+    for (const auto* bag : mirrored) mirrors = checked_resource_add(mirrors, bag->device_mirror_bytes(torch::kFloat32));
+    return checked_resource_add(trace.graph_pool_bytes(), checked_resource_add(largest_row, mirrors));
 }
 
 BakeDeviceScope::BakeDeviceScope(torch::Device device) : previous_(t_bake_device) {

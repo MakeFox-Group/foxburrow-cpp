@@ -438,6 +438,25 @@ Weights::DeviceMirror Weights::device_mirror(torch::Device device,
     return mirror;
 }
 
+std::optional<c10::ScalarType> Weights::device_mirror_dtype(const std::string& key,
+                                                            std::optional<c10::ScalarType> cast) const {
+    const auto found = params_.find(key);
+    if (found == params_.end() || !found->second.defined()) return std::nullopt;
+    const auto& tensor = found->second;
+    const auto type = tensor.scalar_type();
+    const bool convert = cast && at::isFloatingType(dtype_) && *cast != dtype_;
+    const auto* pointer = static_cast<const std::uint8_t*>(tensor.data_ptr());
+    for (const auto& slab : slabs_)
+        if (slab && slab->used() && slab->contains(pointer)) {
+            if (!convert) return type;               // raw slab view
+            if (type == dtype_) return *cast;        // slab cast
+            break;                                   // uploaded on its own below
+        }
+    if (tensor.is_contiguous())                      // packed dtype group
+        return cast && at::isFloatingType(type) && *cast != type ? *cast : type;
+    return convert && at::isFloatingType(type) ? *cast : type;   // one at a time
+}
+
 std::size_t Weights::device_mirror_bytes(std::optional<c10::ScalarType> cast) const {
     // Peak: the raw upload and, with a cast, the converted copy both exist
     // until the raw one is dropped; charge both.

@@ -174,6 +174,11 @@ public:
     // This bag's own slabs (for populate()).
     [[nodiscard]] const std::vector<std::shared_ptr<HostWeightSlab>>& storage_slabs() const noexcept { return slabs_; }
     [[nodiscard]] std::size_t device_mirror_bytes(std::optional<c10::ScalarType> cast = std::nullopt) const;
+    // The dtype device_mirror(cast) holds `key` in (nullopt: not mirrored),
+    // by the same slab / packed-group / per-tensor rules, so a planner can
+    // price a read of the mirror as the executor pays it.
+    [[nodiscard]] std::optional<c10::ScalarType> device_mirror_dtype(const std::string& key,
+        std::optional<c10::ScalarType> cast = std::nullopt) const;
 
     // CONVERT SELECTED ENTRIES ONCE, AT CAPTURE, instead of on every load.
     //

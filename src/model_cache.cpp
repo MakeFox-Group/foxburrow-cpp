@@ -153,6 +153,10 @@ std::size_t ModelPool::pool_resident_bytes_locked_() const {
     return bytes;
 }
 
+bool ModelPool::over_target_locked_() const {
+    return checked_host_sum(pool_resident_bytes_locked_(), account_->pending) > max_bytes_;
+}
+
 std::size_t ModelPool::additional_bytes_locked_(const ModelBase& incoming) const {
     std::unordered_set<const void*> seen;
     for (const auto& [identity, allocation] : allocations_) seen.insert(identity);
@@ -258,12 +262,21 @@ bool ModelPool::can_admit(std::size_t bytes, const Protect& protect,
     std::vector<Gpu*> cards;
     if (Gpus::initialised()) cards = Gpus::instance().all();
     std::unordered_set<const void*> pinned(required_allocations.begin(), required_allocations.end());
-    std::vector<const ModelBase*> evictable_entries;
+    std::vector<std::pair<const ModelPool*, const ModelBase*>> evictable_entries;
+    // A forecast may reclaim another pool's excess over its target (see
+    // evict_to_fit_), and no more than that excess.
+    std::unordered_map<const ModelPool*, std::size_t> excess;
+    if (forecast)
+        for (const auto* pool : ledger_->pools) {
+            if (pool == this || pool->forever_) continue;
+            const auto held = checked_host_sum(pool->pool_resident_bytes_locked_(), pool->account_->pending);
+            if (held > pool->max_bytes_) excess[pool] = held - pool->max_bytes_;
+        }
     for (const auto* pool : ledger_->pools)
         for (const auto& [key, entry] : pool->map_) {
             if (!entry.model) continue;
             bool held = entry.retiring || entry.model.use_count() > 1 ||
-                (forecast && (pool != this || pool->forever_ || protect(key)));
+                (forecast && (pool->forever_ || (pool != this && !excess.count(pool)) || protect(key)));
             if (!held) for (auto* card : cards) {
                 if (!card) continue;
                 const auto token = entry.model->device_token_on(*card);
@@ -275,21 +288,34 @@ bool ModelPool::can_admit(std::size_t bytes, const Protect& protect,
             if (held) entry.model->for_each_host_alloc([&](const void* p, std::size_t, const void*) {
                 if (p) pinned.insert(p);
             });
-            else if (entry.model->host_bytes()) evictable_entries.push_back(entry.model.get());
+            else if (entry.model->host_bytes()) evictable_entries.emplace_back(pool, entry.model.get());
         }
-    std::size_t evictable = 0;
+    std::size_t evictable = 0, reclaimed = 0;   // own pool / other pools' excess
+    std::unordered_map<const ModelPool*, std::size_t> taken;
     std::unordered_set<const void*> seen;
-    for (const auto* model : evictable_entries)
+    for (const auto& [pool, model] : evictable_entries)
         model->for_each_host_alloc([&](const void* p, std::size_t bytes, const void*) {
             if (!p || pinned.count(p) || !seen.insert(p).second) return;
+            if (forecast && pool != this) {
+                // Whole bytes up to the pool's excess, never its target share.
+                auto& got = taken[pool];
+                const auto room = excess.at(pool) - std::min(excess.at(pool), got);
+                const auto counted = std::min(bytes, room);
+                got += counted;
+                reclaimed = checked_host_sum(reclaimed, counted);
+                return;
+            }
             if (forecast) {
                 const auto funded = allocations_.find(p);
                 if (funded != allocations_.end() && funded->second.account != account_) return;
             }
             evictable = checked_host_sum(evictable, bytes);
         });
+    // Another pool's reclaimed excess frees domain capacity, not this pool's
+    // own retention share.
     const auto retained = resident > evictable ? resident - evictable : 0;
-    const auto global_retained = global_resident > evictable ? global_resident - evictable : 0;
+    const auto freed = checked_host_sum(evictable, reclaimed);
+    const auto global_retained = global_resident > freed ? global_resident - freed : 0;
     return fits(retained, pending, limit) && fits(global_retained, pending_, ledger_->limit_bytes);
 }
 
@@ -311,9 +337,12 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
     std::vector<Candidate> candidates;
     const bool forecast = host_preparation_scope && host_preparation_scope->forecast_;
     for (auto* pool : ledger_->pools) {
-        if (forecast && (pool != this || pool->forever_)) continue;
-        const bool over_target = checked_host_sum(pool->pool_resident_bytes_locked_(), pool->account_->pending)
-            > pool->max_bytes_;
+        const bool over_target = pool->over_target_locked_();
+        // A forecast reshapes its own pool, and may also take back what
+        // another pool BORROWED beyond its target (never its target share):
+        // accepted preparation may grow a pool past its target while the
+        // domain has room, and nothing else ever returns that room.
+        if (forecast && (pool->forever_ || (pool != this && !over_target))) continue;
         std::size_t age_rank = pool->lru_.size();
         for (const auto& key : pool->lru_) {
             const auto age = age_rank--;
@@ -337,6 +366,8 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
         if (fits_locked_(prepared ? additional_bytes_locked_(*prepared) : incoming, credit)) break;
         if (forecast && host_preparation_scope->protect_ &&
             host_preparation_scope->protect_(candidate.key)) continue;
+        // Another pool's entries serve a forecast only down to that pool's target.
+        if (forecast && candidate.pool != this && !candidate.pool->over_target_locked_()) continue;
         // All pools use this lock. Retirement revalidates current holders and
         // keeps storage charged until actual destruction after dropping it.
         (void)candidate.pool->retire_locked_(candidate.key, lock, keep);

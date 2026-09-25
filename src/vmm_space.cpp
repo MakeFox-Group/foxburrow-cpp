@@ -2515,14 +2515,44 @@ std::size_t VmmSpace::execution_held_locked_(const ExecutionClaim* candidate,
 }
 
 bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
-                                      ExecutionKind kind, std::size_t bytes) const noexcept {
+                                      ExecutionKind kind, std::size_t bytes) noexcept {
     if (abandoned() || execution_held_locked_() > budget()) return false;
     if (!owner) return true; // The selected span is checked before its mapping can begin.
     const auto found = execution_claims_.find(*owner);
     if (found == execution_claims_.end() || found->second.owner != owner) return false;
-    const auto remaining = execution_remaining_locked_(found->second);
+    auto& claim = found->second;
+    const auto remaining = execution_remaining_locked_(claim);
     const auto index = static_cast<std::size_t>(kind);
     if (bytes <= remaining.bytes[index]) return true;
+    // OVERDRAFT. A stage that outgrows its plan is a planner defect, but the
+    // plan is a promise to the OTHER tenants of this card, not a ceiling for
+    // its own sake: grow the claim when the card still honours every other
+    // commitment (the same held-vs-budget test admission uses), and refuse
+    // only when it cannot. Refusing a stage on a mostly idle card made the
+    // job fail identically on every card and every retry (maltose
+    // 2026-09-24: a GPU bake 323 KiB over its plan, ~15 retries per job),
+    // since a retry rebuilds the same plan. Evicting others cannot help an
+    // over-plan refusal either; the allocator's ladder skips it.
+    const auto grow = align_up_(bytes - remaining.bytes[index], gran_);
+    if (grow >= bytes - remaining.bytes[index] && claim.budget.bytes[index] <= SIZE_MAX - grow) {
+        claim.budget.bytes[index] += grow;
+        if (execution_held_locked_() <= budget()) {
+            const bool first = claim.overdraft == 0;
+            claim.overdraft += grow;
+            ++claim.overdraft_allocations;
+            if (first) {
+                try {
+                    spdlog::warn("[execution-overdraft] dev={} owner={} kind={} requested={} remaining={} "
+                                 "plan={} granted={} -- the stage outgrew its resource plan; the card "
+                                 "had room, so it runs (planner defect to fix)",
+                        device_, *owner, index, bytes, remaining.bytes[index],
+                        claim.budget.bytes[index] - grow, grow);
+                } catch (...) {}
+            }
+            return true;
+        }
+        claim.budget.bytes[index] -= grow;
+    }
     try {
         const auto usage = execution_usage_.find(*owner);
         const auto used = usage == execution_usage_.end() ? 0 : usage->second.bytes[index];
@@ -2660,6 +2690,13 @@ bool VmmSpace::claim_execution(std::shared_ptr<const std::string> owner, Executi
 
 void VmmSpace::release_execution(const std::string& owner) noexcept {
     std::lock_guard lock(mu_);
+    if (const auto found = execution_claims_.find(owner);
+        found != execution_claims_.end() && found->second.overdraft) {
+        try {
+            spdlog::warn("[execution-overdraft] dev={} owner={} finished {} byte(s) over plan across {} allocation(s)",
+                device_, owner, found->second.overdraft, found->second.overdraft_allocations);
+        } catch (...) {}
+    }
     execution_claims_.erase(owner);
     if (auto usage = execution_usage_.find(owner);
         usage != execution_usage_.end() && !usage->second.total()) execution_usage_.erase(usage);

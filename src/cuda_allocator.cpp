@@ -463,7 +463,8 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     // never short of memory (round-9 audit).
     if (reason == VmmSpace::Reason::execution_plan)
         TORCH_CHECK(false, "stage allocation exceeds its committed resource plan on device ",
-                    dev, " (requested ", n, " bytes); execution must be replanned");
+                    dev, " (requested ", n, " bytes) and the card cannot fund the overdraft "
+                    "after reclaim; execution must be replanned");
     oom_counter.fetch_add(1, std::memory_order_relaxed);
     std::size_t fr = 0, tot = 0;
     if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { fr = 0; cudaGetLastError(); }

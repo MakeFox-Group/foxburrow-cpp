@@ -953,6 +953,9 @@ private:
         std::shared_ptr<const std::string> owner;
         ExecutionBudget budget{}, shared{}, shared_owned{};
         std::set<std::uint64_t> shared_ids;
+        // Bytes granted beyond the plan (execution_fits_locked_'s overdraft),
+        // and how many allocations needed them.
+        std::size_t overdraft = 0, overdraft_allocations = 0;
     };
     struct FundedSpan {
         std::uint64_t id;
@@ -975,7 +978,7 @@ private:
     bool prepare_execution_claim_locked_(ExecutionClaim& claim,
         const std::vector<SharedAllocation>& resources) const;
     [[nodiscard]] bool execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
-                                            ExecutionKind kind, std::size_t bytes) const noexcept;
+                                            ExecutionKind kind, std::size_t bytes) noexcept;
     bool fund_span_locked_(Span span, const std::string& resource,
                            std::optional<ExecutionKind> kind = std::nullopt) noexcept;
     void refund_span_locked_(std::uintptr_t base) noexcept;

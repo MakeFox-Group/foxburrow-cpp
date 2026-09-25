@@ -3124,8 +3124,12 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // serve() dropped mu_ around space_.alloc, and abandon() can win that
     // window; a reap after it records vacate events on the dead context
     // (reap_free_slots() documents this exact contract).
-    if (retriable(got.fail) && got.reason != VmmSpace::Reason::execution_plan &&
-        !abandoned_.load(std::memory_order_relaxed)) {
+    //
+    // execution_plan is reaped too: a stage over its plan is granted an
+    // overdraft whenever the card still honours every other commitment
+    // (VmmSpace::execution_fits_locked_), so a refusal there means the card
+    // is short, and reaping tenantless slots returns their funding.
+    if (retriable(got.fail) && !abandoned_.load(std::memory_order_relaxed)) {
         if (reap_free_slots_locked_() > 0) got = serve();
     }
 

@@ -1424,6 +1424,61 @@ bool case21(int dev) {
     return borrowed.span.has_value();
 }
 
+// A stage over its plan is granted an overdraft while the card still honours
+// every other commitment, and refused -- with its claim unchanged -- only
+// when the card cannot fund it.
+bool caseOD(int dev) {
+    std::printf("case OD: over-plan allocation overdrafts when the card has room\n");
+    RT(cudaSetDevice(dev));
+    const std::size_t mib = std::size_t(1) << 20;
+    fb::VmmSpace sp;
+    if (!sp.init(dev, 256 * mib, 1).ok) return false;
+    bool ok = true;
+    {
+        const auto owner = std::make_shared<const std::string>("overdraft-room");
+        fb::VmmSpace::ExecutionBudget budget;
+        budget.bytes[1] = 16 * mib;
+        check(sp.claim_execution(owner, budget, {}), "small workspace plan admitted");
+        fb::ExecutionScope execution(owner);
+        const auto within = sp.alloc(8 * mib, fb::VmmSpace::Band::workspace);
+        const auto over = sp.alloc(64 * mib, fb::VmmSpace::Band::workspace);
+        check(within.span.has_value(), "allocation inside the plan served");
+        check(over.span.has_value(), "allocation beyond the plan served from free card capacity");
+        ok &= within.span.has_value() && over.span.has_value();
+        if (over.span) {
+            RT(cudaMemset(reinterpret_cast<void*>(over.span->base), 0x5a, 64 * mib));
+            RT(cudaDeviceSynchronize());
+            sp.release_span(*over.span);
+        }
+        if (within.span) sp.release_span(*within.span);
+        sp.release_execution(*owner);
+    }
+    {
+        // Another tenant holds most of the card: the overdraft must be refused
+        // and must not leave the claim grown.
+        const auto hog = sp.alloc(200 * mib, fb::VmmSpace::Band::durable);
+        check(hog.span.has_value(), "hog allocation");
+        const auto owner = std::make_shared<const std::string>("overdraft-full");
+        fb::VmmSpace::ExecutionBudget budget;
+        budget.bytes[1] = 16 * mib;
+        check(sp.claim_execution(owner, budget, {}), "small workspace plan admitted beside the hog");
+        fb::ExecutionScope execution(owner);
+        const auto over = sp.alloc(96 * mib, fb::VmmSpace::Band::workspace);
+        check(!over.span && over.reason == fb::VmmSpace::Reason::execution_plan,
+              "overdraft refused when the card cannot fund it");
+        ok &= !over.span.has_value();
+        if (over.span) sp.release_span(*over.span);
+        const auto fits = sp.alloc(16 * mib, fb::VmmSpace::Band::workspace);
+        check(fits.span.has_value(), "refused overdraft left the plan intact");
+        if (fits.span) sp.release_span(*fits.span);
+        sp.release_execution(*owner);
+        if (hog.span) sp.release_span(*hog.span);
+    }
+    sp.empty_cache();
+    check(sp.stats().physical == 0, "overdraft backing fully released");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1481,6 +1536,7 @@ int main(int argc, char** argv) {
         ok &= case19(dev);
         ok &= case20(dev);
         ok &= case21(dev);
+        ok &= caseOD(dev);
     }
     if (!ok || g_failures.load() != 0) {
         std::printf("\nSUITE RESULT: FAIL (%d check(s))\n", g_failures.load());

@@ -218,6 +218,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     std::ostringstream key;
     key << std::setprecision(std::numeric_limits<double>::max_digits10);
     key << stage.op_tag() << ':' << card.cuda_index() << ':' << static_cast<int>(dtype) << ':' << workspace;
+    // The short-video resident-only choice depends on the card's arena size.
+    key << ':' << card.arena_total_vram();
     key << ':' << std::quoted(stage.model_ref().label);
     key << ':' << prepared->request_signature << ':' << geometry.width << ':' << geometry.height
         << ':' << geometry.frames << ':' << geometry.output_frames << ':' << geometry.fps

@@ -316,6 +316,13 @@ void Dispatcher::warm_pinned_models() {
     }
 }
 
+std::set<int> Dispatcher::devices_allowing_op(const std::string& op_tag) const {
+    std::set<int> out;
+    for (const auto& w : workers_)
+        if (w->device.is_cuda() && gpu_allows_op(w->gpu, op_tag)) out.insert(w->device.index());
+    return out;
+}
+
 std::set<int> Dispatcher::devices_with_pinned_tagger() const {
     std::set<int> out;
     std::set<std::string> taggers;

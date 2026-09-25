@@ -1944,6 +1944,8 @@ int main(int argc, char** argv) {
         // Cards whose pool/weights bands must hold a pinned tagger — see the
         // carve_all floors. The dispatcher knows which pins name a tagger.
         req.tagger_devices = dispatcher.devices_with_pinned_tagger();
+        // The hires floor applies only where hires may run.
+        req.hires_devices = dispatcher.devices_allowing_op("sdxl_denoise_hires");
 
         // Pin cacheInfo to a CONSTANT before the first conv runs.
         //

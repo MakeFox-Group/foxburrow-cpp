@@ -304,6 +304,9 @@ public:
     // never spills to the middle, so an undersized pool band would silently
     // send the retained MemPool back to stock.
     std::set<int> devices_with_pinned_tagger() const;
+    // CUDA devices whose op policy (allow_ops / deny_ops / deny_capabilities)
+    // permits `op_tag`.
+    std::set<int> devices_allowing_op(const std::string& op_tag) const;
 
     // The model groups the ModelRegistry does not index — upscalers, taggers,
     // bgremovers, vlms, standalone_vaes. Each is discovered from its own global

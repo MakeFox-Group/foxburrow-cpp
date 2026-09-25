@@ -651,6 +651,11 @@ public:
         // outside the arena) and their weights band must hold the tagger's
         // weights. Filled by main from the dispatcher's workers.
         std::set<int> tagger_devices;
+        // Devices whose op policy permits the SDXL hires stage. The hires-floor
+        // verdict judges only these: a card that may never run hires (a
+        // tag/upscale-only burrow) has no floor to fall under. nullopt: every
+        // carved card is judged.
+        std::optional<std::set<int>> hires_devices;
         // Middle soft class regions (big/medium transient split, the video
         // tuning). Previously keyed off weights_band != 0 as a video-card
         // proxy; explicit now, so a tagger card can pin its weights band

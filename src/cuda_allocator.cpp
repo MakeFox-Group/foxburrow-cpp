@@ -1720,7 +1720,9 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
         // on the 5080, nothing was ever wrong, and the line inflated the error
         // count on every audit of the host. A small card next to a large one
         // is an ordinary mixed burrow, not a misconfiguration.
-        if (budget < kHiresFloor) {
+        if (per_device.hires_devices && !per_device.hires_devices->count(dev)) {
+            // Policy forbids hires on this card; its size is not a verdict.
+        } else if (budget < kHiresFloor) {
             hires_short.push_back({dev, tot, budget, measured_ctx, fence_floor});
         } else {
             hires_ok = true;

@@ -381,9 +381,6 @@ private:
     ModelPool(PoolId id, std::size_t size_bytes, bool forever,
               std::shared_ptr<HostLedger> domain);
     [[nodiscard]] std::size_t pool_resident_bytes_locked_() const;
-    // Resident plus pending beyond this pool's retention target: capacity it
-    // borrowed from the domain, which a forecast may take back.
-    [[nodiscard]] bool over_target_locked_() const;
     [[nodiscard]] bool ticket_eligible_locked_(const std::shared_ptr<HostAdmissionTicket>&) const;
     [[nodiscard]] std::shared_ptr<HostAdmissionTicket> deferred_ticket_locked_();
     // Keep reservation credit charged while eviction temporarily releases mu_.

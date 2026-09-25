@@ -176,4 +176,8 @@ struct ModelTypeHash {
     }
 };
 
+// A label minted for a baked (LoRA-fused) derivative: SDXL's
+// "<stem>#bake=<16 hex>" or the Anima/LTX DiT's "<stem>#lora:<name>@<scale>".
+[[nodiscard]] bool is_bake_label(std::string_view label) noexcept;
+
 }  // namespace foxburrow

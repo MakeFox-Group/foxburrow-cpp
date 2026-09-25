@@ -2,6 +2,8 @@
 
 #include "foxburrow/model.hpp"
 
+#include <algorithm>
+
 namespace foxburrow {
 
 ModelType ModelType::of(ModelFamily family, ModelSubkind subkind) noexcept {
@@ -66,9 +68,34 @@ ModelType ModelType::of(const ModelRef& ref) noexcept {
     // of 506. Bake-derived entries were ranked as under-target checkpoint
     // entries, clean checkpoints were evicted in their place, and every map
     // warm re-read one (2,899 reads in a day). Same bake label, same role.
-    if (type.role == ModelRole::Checkpoint && ref.label.find("#bake=") != std::string::npos)
+    //
+    // Two minted spellings, both matched only in the exact shape their
+    // builders produce, at the END of the label, so a file stem that merely
+    // contains the text is not reclassified:
+    //   SDXL        "<stem>#bake=<16 hex>"             (baked_label)
+    //   Anima, LTX  "<stem>#lora:<name>@<scale>..."    (the LoRA-fused DiT)
+    if (type.role == ModelRole::Checkpoint && is_bake_label(ref.label))
         return {ref.family, ModelRole::Bake};
     return type;
+}
+
+bool is_bake_label(std::string_view label) noexcept {
+    constexpr std::string_view bake = "#bake=";
+    if (label.size() > bake.size() + 16 &&
+        label.substr(label.size() - 16 - bake.size(), bake.size()) == bake &&
+        std::all_of(label.end() - 16, label.end(), [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        }))
+        return true;
+    // "#lora:<name>@<scale>": the last segment ends in "@" + std::to_string(float).
+    const auto lora = label.rfind("#lora:");
+    if (lora == std::string_view::npos || lora == 0) return false;
+    const auto at = label.rfind('@');
+    if (at == std::string_view::npos || at < lora + 6) return false;
+    const auto scale = label.substr(at + 1);
+    return !scale.empty() && std::all_of(scale.begin(), scale.end(), [](char c) {
+        return (c >= '0' && c <= '9') || c == '.' || c == '-';
+    });
 }
 
 }  // namespace foxburrow

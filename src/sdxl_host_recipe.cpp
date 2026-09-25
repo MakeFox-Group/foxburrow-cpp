@@ -385,7 +385,8 @@ ModelSource::PreparationOutput SdxlHostRecipe::output(SdxlHostReadOptions option
         }
         std::shared_ptr<ModelBase> fp8;
         if (!recipe.seed.unet_blocks && (!recipe.bake.destination_bytes || baked) && payloads[0].valid())
-            fp8 = find_sdxl_fp8_host(unet_content_key(payloads[0], {}, recipe.seed.inference_dtype, recipe.seed.label),
+            fp8 = find_sdxl_fp8_host(unet_content_key(payloads[0], {}, recipe.seed.inference_dtype,
+                                                      sdxl_unet_host_label(recipe.seed)),
                 recipe.seed.unet_tuning);
         if (fp8) hold_model(quote, fp8);
         else if (!recipe.seed.unet_blocks) add(recipe.fp8.destination_bytes, recipe.fp8.scratch_bytes);

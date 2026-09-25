@@ -170,7 +170,7 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
         if (transaction) throw std::logic_error("SDXL derived preparation reserved twice");
         if (!bake_destination && !prepared.unet_blocks) {
             const auto base = unet_content_key(prepared.checkpoint->unet_payload, {},
-                prepared.inference_dtype, prepared.label);
+                prepared.inference_dtype, sdxl_unet_host_label(prepared));
             prepared.unet_representation_owner = find_sdxl_fp8_host(base, prepared.unet_tuning);
         }
         if (!prepared.unet_representation_owner && !prepared.unet_blocks)
@@ -241,9 +241,10 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
         throw std::logic_error("prepared SDXL attempt changed content");
     if (!cached_only && next->metadata_ready && (next->baked || next->stack.empty())) {
         prepare_sdxl_vae_host(*next);
-        const auto base = unet_content_key(next->checkpoint->unet_payload, {}, next->inference_dtype, next->label);
+        const auto host_label = sdxl_unet_host_label(*next);
+        const auto base = unet_content_key(next->checkpoint->unet_payload, {}, next->inference_dtype, host_label);
         if (!next->unet_blocks) {
-            next->unet_representation_owner = prepare_sdxl_fp8_host(base, next->label,
+            next->unet_representation_owner = prepare_sdxl_fp8_host(base, host_label,
                 next->inference_dtype, *next->checkpoint->unet, next->unet_tuning,
                 fp8_plan);
             if (auto promoted = std::dynamic_pointer_cast<LoraMasterModel>(next->unet_representation_owner))

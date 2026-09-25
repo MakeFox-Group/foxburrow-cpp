@@ -64,6 +64,14 @@ struct PreparedSdxlWeights {
     SdxlTuning unet_tuning;
 };
 
+// The label of this checkpoint's UNet host representations (fp8 forms). A
+// baked stack carries the bake label, so ModelType::of routes them to the
+// bake pool like the baked components they are derived from; a clean one
+// keeps its stem. Every producer and probe of those keys uses this.
+inline std::string sdxl_unet_host_label(const PreparedSdxlWeights& weights) {
+    return baked_label(weights.label, weights.stack_sig);
+}
+
 // Metadata survives for scheduling/diagnostics; all weight ownership belongs to
 // Job::add_hold and disappears at terminal transition (apart from active users).
 class PreparedSdxlModel final : public StageModelIdentity {

@@ -384,9 +384,14 @@ ModelSource::PreparationOutput SdxlHostRecipe::output(SdxlHostReadOptions option
             else add(recipe.vae_conversion_bytes);
         }
         std::shared_ptr<ModelBase> fp8;
+        // The producer names a baked checkpoint's fp8 form with the bake label
+        // (sdxl_unet_host_label on the prepared weights). The recipe's seed
+        // never carries a stack (describe() rejects one), so the stack that
+        // keyed `baked` above supplies the same signature here.
+        const auto fp8_label = baked ? baked_label(recipe.seed.label, resolved_stack_sig(warm_stack))
+                                     : recipe.seed.label;
         if (!recipe.seed.unet_blocks && (!recipe.bake.destination_bytes || baked) && payloads[0].valid())
-            fp8 = find_sdxl_fp8_host(unet_content_key(payloads[0], {}, recipe.seed.inference_dtype,
-                                                      sdxl_unet_host_label(recipe.seed)),
+            fp8 = find_sdxl_fp8_host(unet_content_key(payloads[0], {}, recipe.seed.inference_dtype, fp8_label),
                 recipe.seed.unet_tuning);
         if (fp8) hold_model(quote, fp8);
         else if (!recipe.seed.unet_blocks) add(recipe.fp8.destination_bytes, recipe.fp8.scratch_bytes);

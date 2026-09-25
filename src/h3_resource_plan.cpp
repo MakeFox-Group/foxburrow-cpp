@@ -390,8 +390,18 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             for (const auto& layer : *model->llm->layers) { Storage block; block.module(*layer); blocks.push_back(std::move(block)); }
             const auto output = model->encode(*cpu.text);
             finish_trace(plan, trace, {output.states, output.tags});
+            // A short video keeps the encoder resident -- but only when it CAN
+            // be resident. Streaming is for when it is required, and a text
+            // encoder larger than the card requires it at any length: the bf16
+            // 32B encoder (HIGH quality) is ~64 GiB, so every 5 s HIGH job
+            // offered only this resident plan, no card could hold it, and the
+            // scheduler refused the job as structurally too large while the
+            // same request at 10 s ran streamed (sucrose/glucose 2026-09-22..25:
+            // five image-to-video HIGH jobs retried to cancellation). Same
+            // capacity test the scheduler's structural check applies.
             const bool short_video = geometry.output_frames <= geometry.fps * 5 + 1;
-            if (short_video) {
+            const auto capacity = card.arena_total_vram();
+            if (short_video && (capacity == 0 || plan.total_bytes() <= capacity)) {
                 plan.initial_h2d_bytes = plan.resident_weights_bytes;
                 identify(plan, stage, *prepared, ModelSubkind::H3Text, dtype);
                 return std::vector<StageResourcePlan>{std::move(plan)};
@@ -545,8 +555,11 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                     return model->forward(v, a, condition, text, pack, rope, sigma, shift_v, shift_v / 4.0);
                 });
             finish_trace(plan, trace, {output.first, output.second});
+            // As for the text encoder: resident-only for a short video only
+            // when a resident DiT fits this card at all.
             const bool short_video = geometry.output_frames <= geometry.fps * 5 + 1;
-            if (short_video) {
+            const auto capacity = card.arena_total_vram();
+            if (short_video && (capacity == 0 || plan.total_bytes() <= capacity)) {
                 plan.initial_h2d_bytes = plan.resident_weights_bytes;
                 identify(plan, stage, *prepared, ModelSubkind::H3Dit, dtype);
                 return std::vector<StageResourcePlan>{std::move(plan)};

@@ -154,6 +154,10 @@ public:
         const std::shared_ptr<HostAdmissionTicket>& ticket = {},
         const std::vector<const void*>& required_allocations = {}) const;
     [[nodiscard]] HostCapacitySnapshot capacity_snapshot() const;
+    // Sizes of the allocations charged to this pool that no pool entry names:
+    // storage still alive after its entry left (a holder outside the pool),
+    // or adopted buffers that were never an entry. Diagnostics only.
+    [[nodiscard]] std::vector<std::size_t> detached_allocation_sizes() const;
 
     // Non-blocking "is a produce for this key in flight right now" probe. get()
     // cannot tell absent from being-produced, and a claim-time probe must never

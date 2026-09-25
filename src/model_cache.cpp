@@ -153,6 +153,22 @@ std::size_t ModelPool::pool_resident_bytes_locked_() const {
     return bytes;
 }
 
+std::vector<std::size_t> ModelPool::detached_allocation_sizes() const {
+    std::lock_guard lock(mu_);
+    std::unordered_set<const void*> named;
+    for (const auto* pool : ledger_->pools)
+        for (const auto& [key, entry] : pool->map_) {
+            if (!entry.model) continue;
+            entry.model->for_each_host_alloc([&](const void* p, std::size_t, const void*) {
+                if (p) named.insert(p);
+            });
+        }
+    std::vector<std::size_t> sizes;
+    for (const auto& [identity, allocation] : allocations_)
+        if (allocation.account == account_ && !named.count(identity)) sizes.push_back(allocation.bytes);
+    return sizes;
+}
+
 std::size_t ModelPool::additional_bytes_locked_(const ModelBase& incoming) const {
     std::unordered_set<const void*> seen;
     for (const auto& [identity, allocation] : allocations_) seen.insert(identity);

@@ -6314,6 +6314,33 @@ void handle_one_request(
                         j["domain_resident_bytes"] = capacity.resident_bytes;
                         j["domain_pending_bytes"] = capacity.pending_bytes;
                         j["entry_count"]    = p->entry_count();
+                        {
+                            // Storage charged here that no entry names, by size
+                            // band: who is keeping evicted storage alive shows up
+                            // as the band it lands in.
+                            auto sizes = p->detached_allocation_sizes();
+                            std::sort(sizes.begin(), sizes.end(), std::greater<>());
+                            std::size_t total = 0;
+                            std::map<std::string, std::pair<std::size_t, std::size_t>> bands;
+                            for (const auto n : sizes) {
+                                total += n;
+                                const auto mib = n >> 20;
+                                const char* band = mib < 64 ? "<64MiB" : mib < 512 ? "64-512MiB"
+                                    : mib < 2048 ? "512MiB-2GiB" : mib < 8192 ? "2-8GiB" : ">=8GiB";
+                                auto& b = bands[band];
+                                ++b.first;
+                                b.second += n;
+                            }
+                            nlohmann::json d;
+                            d["count"] = sizes.size();
+                            d["bytes"] = total;
+                            for (const auto& [band, cb] : bands)
+                                d["bands"][band] = {{"count", cb.first}, {"bytes", cb.second}};
+                            nlohmann::json top = nlohmann::json::array();
+                            for (std::size_t i = 0; i < sizes.size() && i < 12; ++i) top.push_back(sizes[i]);
+                            d["largest"] = std::move(top);
+                            j["detached"] = std::move(d);
+                        }
                         nlohmann::json ents = nlohmann::json::array();
                         for (const auto& e : p->entries()) {
                             ents.push_back({

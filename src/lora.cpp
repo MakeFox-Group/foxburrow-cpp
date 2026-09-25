@@ -1738,7 +1738,9 @@ std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
     // statement: the row's input lives to the end of its iteration, its masks
     // and fp32 working copy are dropped after the merge, and its output joins
     // the held set (the oldest leaves only AFTER the next merge) until the
-    // component ends. Maltose 2026-09-24: the replay freed every output at
+    // component ends. The rare post-loop clamp redo runs after the held set
+    // is cleared and holds one row at a time; the largest_row headroom
+    // covers it, not this replay. Maltose 2026-09-24: the replay freed every output at
     // once and added kBakeInFlight outputs as a flat sum, so its best-fit
     // choices reused blocks the card was still holding; one LoRA overran a
     // 980.6 MiB plan by 323 KiB on every card, every retry.

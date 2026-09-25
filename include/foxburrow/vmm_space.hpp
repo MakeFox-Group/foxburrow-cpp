@@ -981,6 +981,9 @@ private:
                                             ExecutionKind kind, std::size_t bytes) const noexcept;
     bool fund_span_locked_(Span span, const std::string& resource,
                            std::optional<ExecutionKind> kind = std::nullopt) noexcept;
+    // Records `bytes` charged against `planned` remaining plan (bytes > planned).
+    void note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, std::size_t bytes,
+                                std::size_t planned) noexcept;
     void refund_span_locked_(std::uintptr_t base) noexcept;
     void refund_settled_span_locked_(Span span) noexcept;
 

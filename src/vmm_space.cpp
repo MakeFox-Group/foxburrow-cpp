@@ -2586,22 +2586,26 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
             refund_span_locked_(span.base);
             return false;
         }
-        if (claim && span.bytes > planned) {
-            // Funded beyond the plan. Recorded only now that it is charged.
-            const bool first = claim->overdraft == 0;
-            claim->overdraft += span.bytes - planned;
-            ++claim->overdraft_allocations;
-            if (first) {
-                try {
-                    spdlog::warn("[execution-overdraft] dev={} owner={} kind={} requested={} plan_remaining={} "
-                                 "plan={} -- the stage outgrew its resource plan and the card had room; "
-                                 "funded beyond the plan (planner defect to fix)",
-                        device_, *owner, index, span.bytes, planned, claim->budget.bytes[index]);
-                } catch (...) {}
-            }
-        }
+        // Recorded only now that it is charged.
+        if (claim && span.bytes > planned) note_overdraft_locked_(*claim, index, span.bytes, planned);
         return true;
     } catch (...) { return false; }
+}
+
+void VmmSpace::note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, std::size_t bytes,
+                                      std::size_t planned) noexcept {
+    const bool first = claim.overdraft == 0;
+    claim.overdraft += bytes - planned;
+    ++claim.overdraft_allocations;
+    if (!first) return;
+    try {
+        static constexpr const char* kKinds[] = {"durable", "workspace", "external"};
+        spdlog::warn("[execution-overdraft] dev={} owner={} kind={} requested={} plan_remaining={} "
+                     "plan={} -- the stage outgrew its resource plan and the card had room; "
+                     "funded beyond the plan (planner defect to fix)",
+            device_, claim.owner ? *claim.owner : std::string{}, kind < 3 ? kKinds[kind] : "?",
+            bytes, planned, claim.budget.bytes[kind]);
+    } catch (...) {}
 }
 
 void VmmSpace::refund_span_locked_(std::uintptr_t base) noexcept {
@@ -2815,6 +2819,7 @@ std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner,
         const auto active = execution_claims_.find(execution);
         if (active == execution_claims_.end() ||
             !execution_fits_locked_(active->second.owner, ExecutionKind::external, charge)) return 0;
+        const auto planned = execution_remaining_locked_(active->second).bytes[2];
         auto& usage = execution_usage_[execution];
         if (next_external_id_ == UINT64_MAX)
             throw std::overflow_error("external allocation identity exhausted");
@@ -2822,6 +2827,7 @@ std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner,
         external_allocations_.emplace(id, ExternalAllocation{id, charge, std::move(owner), std::move(execution)});
         usage.bytes[2] += charge;
         external_bytes_.store(external + charge, std::memory_order_relaxed);
+        if (charge > planned) note_overdraft_locked_(active->second, 2, charge, planned);
     }
     // Publishing the debit FIRST prevents a parallel VMM commit from taking
     // back the capacity we are about to return to the driver. Existing uses

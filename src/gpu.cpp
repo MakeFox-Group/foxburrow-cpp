@@ -1356,9 +1356,19 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
 }
 
 bool Gpu::validate_stage_capacity(const std::string& stage, std::size_t bytes) const {
-    std::lock_guard lock(stage_claim_mu_);
-    const auto found = stage_claims_.find(stage);
-    return found != stage_claims_.end() && bytes <= found->second.budget.total();
+    std::size_t planned = 0;
+    {
+        std::lock_guard lock(stage_claim_mu_);
+        const auto found = stage_claims_.find(stage);
+        if (found == stage_claims_.end()) return false;
+        planned = found->second.budget.total();
+    }
+    if (bytes <= planned) return true;
+    // The same overdraft rule the allocator applies (VmmSpace::
+    // execution_fits_locked_): beyond its plan, a stage may use what the
+    // card has left after every commitment, its own unspent plan included.
+    // The arena is asked outside stage_claim_mu_, which never nests over it.
+    return bytes - planned <= stage_claim_headroom();
 }
 
 std::shared_ptr<const std::string> Gpu::stage_execution_owner(const std::string& stage) const {

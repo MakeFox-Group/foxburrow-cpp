@@ -2515,44 +2515,32 @@ std::size_t VmmSpace::execution_held_locked_(const ExecutionClaim* candidate,
 }
 
 bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
-                                      ExecutionKind kind, std::size_t bytes) noexcept {
-    if (abandoned() || execution_held_locked_() > budget()) return false;
+                                      ExecutionKind kind, std::size_t bytes) const noexcept {
+    const auto held = execution_held_locked_();
+    if (abandoned() || held > budget()) return false;
     if (!owner) return true; // The selected span is checked before its mapping can begin.
     const auto found = execution_claims_.find(*owner);
     if (found == execution_claims_.end() || found->second.owner != owner) return false;
-    auto& claim = found->second;
-    const auto remaining = execution_remaining_locked_(claim);
+    const auto remaining = execution_remaining_locked_(found->second);
     const auto index = static_cast<std::size_t>(kind);
     if (bytes <= remaining.bytes[index]) return true;
     // OVERDRAFT. A stage that outgrows its plan is a planner defect, but the
     // plan is a promise to the OTHER tenants of this card, not a ceiling for
-    // its own sake: grow the claim when the card still honours every other
-    // commitment (the same held-vs-budget test admission uses), and refuse
-    // only when it cannot. Refusing a stage on a mostly idle card made the
-    // job fail identically on every card and every retry (maltose
-    // 2026-09-24: a GPU bake 323 KiB over its plan, ~15 retries per job),
-    // since a retry rebuilds the same plan. Evicting others cannot help an
-    // over-plan refusal either; the allocator's ladder skips it.
-    const auto grow = align_up_(bytes - remaining.bytes[index], gran_);
-    if (grow >= bytes - remaining.bytes[index] && claim.budget.bytes[index] <= SIZE_MAX - grow) {
-        claim.budget.bytes[index] += grow;
-        if (execution_held_locked_() <= budget()) {
-            const bool first = claim.overdraft == 0;
-            claim.overdraft += grow;
-            ++claim.overdraft_allocations;
-            if (first) {
-                try {
-                    spdlog::warn("[execution-overdraft] dev={} owner={} kind={} requested={} remaining={} "
-                                 "plan={} granted={} -- the stage outgrew its resource plan; the card "
-                                 "had room, so it runs (planner defect to fix)",
-                        device_, *owner, index, bytes, remaining.bytes[index],
-                        claim.budget.bytes[index] - grow, grow);
-                } catch (...) {}
-            }
-            return true;
-        }
-        claim.budget.bytes[index] -= grow;
-    }
+    // its own sake: admit the excess when the card still honours every other
+    // commitment, and refuse only when it cannot. Refusing a stage on a
+    // mostly idle card made the job fail identically on every card and every
+    // retry (maltose 2026-09-24: a GPU bake 323 KiB over its plan, ~15
+    // retries per job), since a retry rebuilds the same plan.
+    //
+    // THE CLAIM IS NOT GROWN. Funding charges real usage; once usage passes
+    // the plan the claim's remaining clamps at zero, so execution_held counts
+    // exactly the funded bytes plus every OTHER claim's unspent commitment.
+    // Funding the excess raises held by at most (bytes - remaining), and
+    // fund_span_locked_ rechecks the exact figure, with this VA's edge
+    // granules, under the same mutex -- so nothing speculative survives a
+    // failed allocation (the first form grew the budget here and leaked it
+    // into admission whenever the caller failed afterwards).
+    if (bytes - remaining.bytes[index] <= budget() - held) return true;
     try {
         const auto usage = execution_usage_.find(*owner);
         const auto used = usage == execution_usage_.end() ? 0 : usage->second.bytes[index];
@@ -2571,6 +2559,16 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
     const auto index = static_cast<std::size_t>(kind);
     try {
         const auto& owner = ExecutionScope::current();
+        // The owner's plan headroom before this charge, for the overdraft
+        // record (execution_fits_locked_ admits the excess).
+        ExecutionClaim* claim = nullptr;
+        std::size_t planned = SIZE_MAX;
+        if (owner)
+            if (const auto found = execution_claims_.find(*owner);
+                found != execution_claims_.end() && found->second.owner == owner) {
+                claim = &found->second;
+                planned = execution_remaining_locked_(*claim).bytes[index];
+            }
         auto& usage = execution_usage_[owner ? *owner : std::string{}];
         const auto [entry, inserted] = funded_spans_.emplace(span.base,
             FundedSpan{++next_span_id_, span.bytes, owner, resource, kind});
@@ -2584,9 +2582,25 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
         }
         // Recheck the actual selected VA, including its edge granules, while
         // the same mutex still excludes every other admission/allocation.
-        if (execution_held_locked_() <= budget()) return true;
-        refund_span_locked_(span.base);
-        return false;
+        if (execution_held_locked_() > budget()) {
+            refund_span_locked_(span.base);
+            return false;
+        }
+        if (claim && span.bytes > planned) {
+            // Funded beyond the plan. Recorded only now that it is charged.
+            const bool first = claim->overdraft == 0;
+            claim->overdraft += span.bytes - planned;
+            ++claim->overdraft_allocations;
+            if (first) {
+                try {
+                    spdlog::warn("[execution-overdraft] dev={} owner={} kind={} requested={} plan_remaining={} "
+                                 "plan={} -- the stage outgrew its resource plan and the card had room; "
+                                 "funded beyond the plan (planner defect to fix)",
+                        device_, *owner, index, span.bytes, planned, claim->budget.bytes[index]);
+                } catch (...) {}
+            }
+        }
+        return true;
     } catch (...) { return false; }
 }
 

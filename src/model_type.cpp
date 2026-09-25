@@ -55,7 +55,20 @@ ModelType ModelType::of(ModelFamily family, ModelSubkind subkind) noexcept {
 }
 
 ModelType ModelType::of(const ModelRef& ref) noexcept {
-    return of(ref.family, ref.subkind);
+    const auto type = of(ref.family, ref.subkind);
+    // A BAKE'S COMPONENTS ARE BAKE STORAGE. The component masters and derived
+    // representations of a baked checkpoint (its UNet/CLIP slices, prepared
+    // UNet forms) carry the synthetic "<stem>#bake=<hex>" label with a
+    // component subkind, which the switch above maps to Checkpoint. They were
+    // entries of the CHECKPOINT pool while their bytes were funded by the bake
+    // preparation: maltose 2026-09-25 charged ~300 GiB to [cache-3] (target
+    // 30 GiB, 12 entries of its own) while [cache-1] saw its share as 230 GiB
+    // of 506. Bake-derived entries were ranked as under-target checkpoint
+    // entries, clean checkpoints were evicted in their place, and every map
+    // warm re-read one (2,899 reads in a day). Same bake label, same role.
+    if (type.role == ModelRole::Checkpoint && ref.label.find("#bake=") != std::string::npos)
+        return {ref.family, ModelRole::Bake};
+    return type;
 }
 
 }  // namespace foxburrow

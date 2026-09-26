@@ -1,5 +1,6 @@
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/lora.hpp"
+#include "foxburrow/lora_linear_attach.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/cuda_arena.hpp"
@@ -913,6 +914,113 @@ int build_module_cands(const std::string& prefix, const std::string& mod_name,
 torch::Tensor lora_preparation_view(const torch::Tensor& source,
                                     torch::Device device, c10::ScalarType dtype) {
     return lora_preparation_view_impl(source, device, dtype);
+}
+
+namespace {
+// Adapter tensor suffixes, longest first so ".a1.weight" is never read as
+// ".weight". A key ending in one of these names a module stem.
+constexpr const char* kAdapterSuffixes[] = {
+    ".lora_linear_layer.up.weight", ".lora_linear_layer.down.weight",
+    ".lora_A.default.weight", ".lora_B.default.weight",
+    ".lora_magnitude_vector.weight", ".lora_magnitude_vector",
+    ".lora_up.weight", ".lora_down.weight", ".lora_mid.weight",
+    ".lora.up.weight", ".lora.down.weight", "_lora.up.weight", "_lora.down.weight",
+    ".lora_B.weight", ".lora_A.weight",
+    ".hada_w1_a", ".hada_w1_b", ".hada_w2_a", ".hada_w2_b", ".hada_t1", ".hada_t2",
+    ".lokr_w1_a", ".lokr_w1_b", ".lokr_w2_a", ".lokr_w2_b", ".lokr_w1", ".lokr_w2", ".lokr_t1", ".lokr_t2",
+    ".a1.weight", ".a2.weight", ".b1.weight", ".b2.weight",
+    ".oft_blocks", ".oft_diag", ".rescale", ".dora_scale",
+    ".diff_b", ".diff", ".on_input", ".w_norm", ".b_norm", ".alpha", ".weight",
+};
+}  // namespace
+
+std::vector<std::string> lora_module_stems(const WeightSource& lora) {
+    std::vector<std::string> stems;
+    std::unordered_set<std::string> seen;
+    for (const auto& key : lora.keys()) {
+        std::string stem = key;
+        for (const char* suffix : kAdapterSuffixes)
+            if (suffix_eq(key, suffix)) { stem = key.substr(0, key.size() - std::strlen(suffix)); break; }
+        if (seen.insert(stem).second) stems.push_back(std::move(stem));
+    }
+    return stems;
+}
+
+bool lora_stem_needs_base(const WeightSource& lora, const std::string& stem) {
+    const auto has = [&](const char* suffix) { return static_cast<bool>(lora.get(stem + suffix)); };
+    // A plain LoRA/LoHa/LoKr/diff delta is independent of W; everything that
+    // rescales, rotates or replaces W is not.
+    return has(".dora_scale") || has(".lora_magnitude_vector") || has(".lora_magnitude_vector.weight") ||
+           has(".a1.weight") || has(".oft_blocks") || has(".oft_diag") || has(".weight");
+}
+
+bool reconstruct_lora_delta(const WeightSource& lora, const std::string& stem,
+                            const std::vector<int64_t>& shape, c10::ScalarType dtype,
+                            torch::Device device, float scale, const torch::Tensor& base_fp32,
+                            torch::Tensor& delta, torch::Tensor& bias_delta, float& delta_scale) {
+    torch::NoGradGuard no_grad;
+    if (lora_stem_needs_base(lora, stem) && !base_fp32.defined()) return false;
+    // The target carries shape, dtype and device; its VALUES are read only
+    // through base_weight(), which the base-dependent types use.
+    const auto target = base_fp32.defined()
+        ? base_fp32.to(device, dtype)
+        : torch::empty(shape, torch::TensorOptions().dtype(dtype).device(device));
+    if (target.sizes() != at::IntArrayRef(shape)) return false;
+    nn::LinearImpl::LoraRec rec;
+    std::size_t ignored = 0;
+    const auto base = [&] { return base_fp32.to(device, torch::kFloat32); };
+    if (!reconstruct_lora(lora, stem, target, scale, /*allow_factored=*/false, rec, ignored,
+                          device, base_fp32.defined() ? std::function<torch::Tensor()>(base)
+                                                      : std::function<torch::Tensor()>{}))
+        return false;
+    delta = rec.D;
+    bias_delta = rec.bias_delta;
+    delta_scale = rec.scale;
+    return delta.defined() || bias_delta.defined();
+}
+
+int apply_full_delta_loras(const WeightSource& f, float scale, torch::Device device,
+                           c10::ScalarType dtype, const std::unordered_set<std::string>& plain_stems,
+                           const std::function<nn::Linear*(const std::string&)>& resolve,
+                           const char* tag, int& unmatched) {
+    torch::NoGradGuard no_grad;
+    int applied = 0, needs_base = 0, unrecognised = 0;
+    std::string first_needs_base, first_unrecognised;
+    for (const auto& stem : lora_module_stems(f)) {
+        if (plain_stems.count(stem)) continue;
+        nn::Linear* holder = resolve(stem);
+        if (!holder) { ++unmatched; continue; }
+        auto& linear = **holder;
+        const std::vector<int64_t> shape{linear.out_features_, linear.in_features_};
+        torch::Tensor base;
+        if (lora_stem_needs_base(f, stem)) {
+            base = linear.true_weight_fp32();
+            if (!base.defined()) {
+                if (!needs_base++) first_needs_base = stem;
+                continue;
+            }
+        }
+        torch::Tensor delta, bias_delta;
+        float delta_scale = 1.0f;
+        if (!reconstruct_lora_delta(f, stem, shape, dtype, device, scale, base, delta, bias_delta, delta_scale)) {
+            if (!unrecognised++) first_unrecognised = stem;
+            continue;
+        }
+        nn::LinearImpl::LoraRec rec;
+        rec.D = delta;
+        rec.bias_delta = bias_delta;
+        rec.scale = delta_scale;
+        linear.loras.push_back(std::move(rec));
+        ++applied;
+    }
+    if (needs_base)
+        spdlog::warn("[{}] LoRA: {} module(s) use an adapter that depends on the base weight "
+                     "(DoRA/GLoRA/OFT/IA3/full), which this model stores rotated or 4-bit "
+                     "quantised; skipped (first: {})", tag, needs_base, first_needs_base);
+    if (unrecognised)
+        spdlog::warn("[{}] LoRA: {} module(s) carry no adapter this build recognises or do not "
+                     "fit their layer; skipped (first: {})", tag, unrecognised, first_unrecognised);
+    return applied;
 }
 
 MetaAllocationTraceScope::MetaAllocationTraceScope(std::size_t alignment, bool graph_pool)

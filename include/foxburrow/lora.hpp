@@ -19,6 +19,23 @@ namespace foxburrow {
 // Install before worker startup; metadata traces never allocate tensor payloads.
 void initialize_lora_preparation_planner();
 
+// Every module stem a LoRA file carries, from its tensor names with the known
+// adapter suffixes (LoRA/LoCon, LoHa, LoKr, GLoRA, OFT/BOFT, IA3, full/diff,
+// DoRA, norm) stripped. A name with no known suffix is its own stem.
+std::vector<std::string> lora_module_stems(const WeightSource& lora);
+// Whether `stem`'s adapter type computes its delta from the module's base
+// weight (DoRA, GLoRA, OFT/BOFT, IA3, full replacement).
+bool lora_stem_needs_base(const WeightSource& lora, const std::string& stem);
+// Any adapter type on `stem` as a full weight delta for a module of `shape`,
+// in `dtype` on `device`: rec.D (and rec.bias_delta for diff_b) with
+// rec.scale. `base_fp32` is the module's TRUE weight, needed only when
+// lora_stem_needs_base; pass an undefined tensor otherwise. Returns false
+// when the stem carries no recognised adapter or does not fit the shape.
+bool reconstruct_lora_delta(const WeightSource& lora, const std::string& stem,
+                            const std::vector<int64_t>& shape, c10::ScalarType dtype,
+                            torch::Device device, float scale, const torch::Tensor& base_fp32,
+                            torch::Tensor& delta, torch::Tensor& bias_delta, float& delta_scale);
+
 enum class LoraFactorKind { Linear, Conv, Norm, FusedQkv };
 
 // A family can describe packed or renamed weights without expanding them.

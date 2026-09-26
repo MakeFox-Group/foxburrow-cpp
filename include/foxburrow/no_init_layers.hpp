@@ -933,6 +933,30 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // The weights have been through e4m3 rounding, so this card's output matches the
     // fp8 cards' rather than a pristine bf16 load. That is the intended trade: one set
     // of weights, one behaviour, across the fleet.
+    // The layer's TRUE dense weight in fp32, for LoRA types whose delta depends
+    // on W (DoRA, GLoRA, OFT/BOFT, IA3, full replacement). Undefined when the
+    // stored form is a TRANSFORMED weight -- Hadamard-rotated int8 (ConvRot),
+    // w4a8, nvfp4, or AWQ pre-scaled: dequantising those yields the rotated or
+    // prescaled matrix, not W, and a delta computed from it would be wrong.
+    // Also undefined when the layer holds no resident weight (streamed).
+    torch::Tensor true_weight_fp32() const {
+        torch::NoGradGuard ng;
+        if (pre_quant_scale.defined() && pre_quant_scale.numel()) return {};
+        if ((w4a8_ && weight_w4.defined() && weight_w4.numel()) ||
+            (int8_convrot_ && weight_int8.defined() && weight_int8.numel()) ||
+            (weight_fp4.defined() && weight_fp4.numel())) return {};
+        if (fp8_gemm_ && weight_fp8.defined() && weight_fp8.numel()) {
+            auto w = weight_fp8.to(torch::kFloat32);
+            w.mul_(weight_scale.reshape({1}).to(torch::kFloat32));
+            if (weight_scale_res.defined() && weight_scale_res.numel() > 0)
+                w.mul_(weight_scale_res.to(torch::kFloat32).reshape({-1, 1}));
+            return w;
+        }
+        if (weight.defined() && weight.numel() && at::isFloatingType(weight.scalar_type()))
+            return weight.to(torch::kFloat32);
+        return {};
+    }
+
     void expand_fp8_to_dense(c10::ScalarType dt) {
         if (!fp8_gemm_ || !weight_fp8.defined() || weight_fp8.numel() == 0) return;
         torch::NoGradGuard ng;

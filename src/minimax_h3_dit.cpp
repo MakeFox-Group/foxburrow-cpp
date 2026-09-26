@@ -2,6 +2,7 @@
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
+#include "foxburrow/lora_linear_attach.hpp"   // LyCORIS / full-delta adapters
 #include "foxburrow/fused_norm.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
@@ -1674,11 +1675,16 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
     }
 
     int applied = 0, unmatched = 0, skipped = 0;
+    std::unordered_set<std::string> plain_stems;
     for (const auto& key : f.keys()) {
         const std::string base = h3_lora_base(key);
         if (base.empty()) continue;
         auto up = h3_find_up(f, base);
         if (!up) continue;
+        // A DoRA magnitude makes the delta depend on W: the full-delta pass
+        // below owns it (and names why it cannot run on a rotated layer).
+        if (lora_stem_needs_base(f, base) && !adaln_map.count(h3_canon(base))) continue;
+        plain_stems.insert(base);
 
         // adaLN first: its keys would never match the at-output map anyway, but
         // routing them explicitly keeps `unmatched` meaningful.
@@ -1753,10 +1759,21 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
         ++applied;
     }
 
+    // Every other adapter type (LyCORIS LoHa/LoKr/GLoRA/OFT/BOFT/IA3/full,
+    // DoRA, LoCon/Tucker) attaches as a full-delta record. adaLN adapters are
+    // low-rank curve adapters only, so their stems never reach this pass.
+    const int lyco = apply_full_delta_loras(f, scale, device, dtype, plain_stems,
+        [&](const std::string& stem) -> nn::Linear* {
+            if (adaln_map.count(h3_canon(stem))) return nullptr;
+            auto it = map.find(h3_canon(stem));
+            return it == map.end() ? nullptr : it->second;
+        }, "minimax-h3", unmatched);
+    applied += lyco;
+
     if (adaln_hits > 0) adaln_curve_grid_ = adaln_curve_grid;
-    spdlog::info("[minimax-h3] LoRA: {} modules attached ({} adaLN curve-mode), "
+    spdlog::info("[minimax-h3] LoRA: {} modules attached ({} adaLN curve-mode, {} full-delta), "
                  "{} unmatched, {} skipped (scale {:.3f})",
-                 applied, adaln_hits, unmatched, skipped, scale);
+                 applied, adaln_hits, lyco, unmatched, skipped, scale);
     if (adaln_hits == 0)
         spdlog::warn("[minimax-h3] LoRA carries NO adaLN adapters. A step-distilled "
                      "LoRA co-adapts its backbone and modulation; applying only the "

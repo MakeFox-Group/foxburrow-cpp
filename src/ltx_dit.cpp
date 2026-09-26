@@ -3,6 +3,7 @@
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/ltx_dit.hpp"
+#include "foxburrow/lora_linear_attach.hpp"   // LyCORIS / full-delta adapters
 
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
@@ -1924,11 +1925,16 @@ int LtxDiTImpl::apply_lora(const WeightSource& f, float scale, torch::Device dev
     }
 
     int applied = 0, unmatched = 0;
+    std::unordered_set<std::string> plain_stems;
     for (const auto& key : f.keys()) {
         const std::string base = lora_base(key);
         if (base.empty()) continue;
         auto up = find_up(f, base);
         if (!up) continue;
+        // A DoRA magnitude makes the delta depend on W: the full-delta pass
+        // below applies it, never this low-rank attach.
+        if (lora_stem_needs_base(f, base)) continue;
+        plain_stems.insert(base);
 
         auto it = map.find(canon(base));
         if (it == map.end()) { ++unmatched; continue; }
@@ -1957,7 +1963,17 @@ int LtxDiTImpl::apply_lora(const WeightSource& f, float scale, torch::Device dev
         ++applied;
     }
 
-    spdlog::info("[ltx-dit] LoRA: {} modules attached, {} unmatched keys", applied, unmatched);
+    // Every other adapter type (LyCORIS LoHa/LoKr/GLoRA/OFT/BOFT/IA3/full,
+    // DoRA, and LoCon/Tucker) attaches as a full-delta record.
+    const int lyco = apply_full_delta_loras(f, scale, device, dtype, plain_stems,
+        [&](const std::string& stem) -> nn::Linear* {
+            auto it = map.find(canon(stem));
+            return it == map.end() ? nullptr : it->second;
+        }, "ltx-dit", unmatched);
+    applied += lyco;
+
+    spdlog::info("[ltx-dit] LoRA: {} modules attached ({} full-delta), {} unmatched keys",
+                 applied, lyco, unmatched);
     if (applied == 0)
         spdlog::warn("[ltx-dit] LoRA matched NOTHING — check the key convention");
     return applied;

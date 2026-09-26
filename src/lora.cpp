@@ -518,30 +518,43 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
         return lora.materialize(k).item<float>();
     };
 
-    // Forge weight_decompose (DoRA). `add` = α·Δ reshaped to W. Output axis uses
-    // the ORIGINAL weight norm; input axis uses (W+αΔ). eps = finfo(f32).eps.
+    // ComfyUI weight_adapter/base.py weight_decompose (DoRA), any rank (Linear
+    // and Conv). `add` = α·Δ reshaped to W. The AXIS is read off the scale's
+    // own first dimension, unflattened: [out,1(,1,1)] (or PEFT's [out]) is the
+    // output axis, [1,in(,1,1)] the input axis. Deciding it from the
+    // flattened length, as this did, called an input-axis scale on any
+    // SQUARE layer (every attention q/k/v/out) an output-axis one. Output
+    // axis uses the ORIGINAL weight's norm, input axis (W+αΔ)'s.
+    // eps = finfo(f32).eps.
     auto dora_delta = [&](const torch::Tensor& Wf, const torch::Tensor& add,
                           const torch::Tensor& draw) -> torch::Tensor {
         auto WAD = Wf + add;
-        auto ds  = draw.to(torch::kFloat32).flatten();
+        auto ds  = draw.to(torch::kFloat32);
         constexpr double eps = 1.1920929e-07;
+        std::vector<int64_t> ones(static_cast<std::size_t>(WAD.dim()), 1);
         if (ds.size(0) == WAD.size(0)) {
-            auto wn = Wf.reshape({Wf.size(0), -1}).norm(2, 1, true) + eps;
-            return WAD * (ds.reshape({-1, 1}) / wn) - Wf;
+            auto shape = ones; shape[0] = WAD.size(0);
+            auto wn = Wf.reshape({Wf.size(0), -1}).norm(2, 1, true).reshape(shape) + eps;
+            return WAD * (ds.reshape(shape) / wn) - Wf;
         }
-        auto wn = WAD.transpose(0, 1).reshape({WAD.size(1), -1})
-                      .norm(2, 1, true).transpose(0, 1) + eps;
-        return WAD * (ds.reshape({1, -1}) / wn) - Wf;
+        auto shape = ones; shape[1] = WAD.size(1);
+        auto wn = WAD.transpose(0, 1).reshape({WAD.size(1), -1}).norm(2, 1, true)
+                      .reshape(shape) + eps;
+        return WAD * (ds.reshape(shape) / wn) - Wf;
     };
-    // Finalize a reconstructed full delta `Dm` (pre-alpha, pre-strength). If a
-    // `.dora_scale` is present (Forge applies DoRA on top of every type), route
+    // The DoRA magnitude of this stem, in any spelling (LyCORIS/kohya
+    // `.dora_scale`, PEFT `.lora_magnitude_vector[.weight]`).
+    std::string dora_key;
+    for (const char* d : {".dora_scale", ".lora_magnitude_vector", ".lora_magnitude_vector.weight"})
+        if (has(stem + d)) { dora_key = stem + d; break; }
+    // Finalize a reconstructed full delta `Dm` (pre-alpha, pre-strength). With a
+    // DoRA magnitude (applied on top of every type, as ComfyUI does) route
     // through weight_decompose; else additive with scale*aor.
     auto finalize = [&](torch::Tensor Dm, float aor) -> bool {
         if (Dm.numel() != target.numel()) return false;
-        if (has(stem + ".dora_scale") && is2d) {
+        if (!dora_key.empty()) {
             auto Wf = base_weight().to(torch::kFloat32);
-            rec.D = dora_delta(Wf, Dm.reshape(target.sizes()) * aor,
-                               mat(stem + ".dora_scale")).to(run_dtype);
+            rec.D = dora_delta(Wf, Dm.reshape(target.sizes()) * aor, mat(dora_key)).to(run_dtype);
             rec.scale = scale;
         } else {
             rec.D = Dm.reshape(target.sizes()).to(run_dtype);
@@ -569,10 +582,6 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
         if (!up_k.empty()) {
             const std::string mid_k = has(stem + ".lora_mid.weight")
                                     ? stem + ".lora_mid.weight" : "";
-            std::string dora_k;
-            for (const char* d : {".dora_scale", ".lora_magnitude_vector",
-                                  ".lora_magnitude_vector.weight"})
-                if (has(stem + d)) { dora_k = stem + d; break; }
             auto down = mat(down_k);
             auto up   = mat(up_k);
             float aor = 1.0f;
@@ -581,20 +590,9 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
                 const float rank = static_cast<float>(down.size(0));
                 if (rank > 0.0f) aor = a / rank;
             }
-            // DoRA → full delta via weight_decompose.
-            if (!dora_k.empty() && is2d) {
-                auto UD = at::mm(up.flatten(1), down.flatten(1));
-                if (UD.numel() == target.numel()) {
-                    auto Wf = base_weight().to(torch::kFloat32);
-                    rec.D = dora_delta(Wf, UD.reshape(target.sizes()) * aor,
-                                       mat(dora_k)).to(run_dtype);
-                    rec.scale = scale;
-                    lora_bytes += rec.D.numel()*rec.D.element_size();
-                    return true;
-                }
-            }
-            // Cheap factored A/B (no mid, no dora, shapes match, caller permits).
-            if (allow_factored && is2d && mid_k.empty() &&
+            // Cheap factored A/B (no mid, no DoRA, shapes match, caller permits).
+            // DoRA, any rank, takes the full-delta path below through finalize.
+            if (allow_factored && is2d && mid_k.empty() && dora_key.empty() &&
                 down.dim() == 2 && up.dim() == 2 &&
                 up.size(0) == target.size(0) && down.size(1) == target.size(1) &&
                 up.size(1) == down.size(0)) {
@@ -665,99 +663,154 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
         return finalize(at::kron(w1, w2), aor);
     }
 
-    // ---- GLora, both LyCORIS layouts. 2-D only ----
-    // NEW (a1 [in,r], a2 [r,in], b1 [out,r], b2 [r,in]):
-    //     D = (W @ a1) @ a2 + b1 @ b2
-    // OLD (a1 [r,in], a2 [in,r], b1 [r,in], b2 [out,r]) -- what lycoris.kohya
-    // "algo": "glora" writes today, and what ComfyUI's weight_adapter/glora.py
-    // calls old_glora:
-    //     D = (W @ a2) @ a1 + b2 @ b1
-    // Only the NEW form was implemented, so every module of an OLD-layout file
-    // hit at::mm(W [768x768], a1 [24x768]) and threw "mat1 and mat2 shapes
-    // cannot be multiplied" out of encode_prompts_only -- four of one user's
-    // jobs on 2026-09-08 with haiz-illustriousXL_v01_V1-CAME (rank 24). The
-    // layout is read off a1: its INPUT axis is the one matching W's, and the
-    // other is the rank. A file matching neither is skipped, not thrown on.
+    // ---- GLoRA, both LyCORIS layouts, Linear and Conv (ComfyUI glora.py) ----
+    // NEW (a1 [in,r], a2 [r,in], b1 [out,r], b2 [r,in·k]):
+    //     D = (W ×_in a1) ×_in a2 + b1 @ b2       (×_in: over the input-channel axis)
+    // OLD (a1 [r,in·k], a2 [in·k,r], b1 [r,in·k], b2 [out,r]) -- what
+    // lycoris.kohya "algo": "glora" writes, ComfyUI's old_glora:
+    //     D = (W.flatten(1) @ a2) @ a1 + b2 @ b1
+    // The layout is decided exactly as ComfyUI does, from the factors' mutual
+    // shapes (the 2026-09-08 fix read it off a1 alone and was 2-D only; the
+    // square-weight tiebreak below is ComfyUI's). A file matching neither is
+    // skipped with a named reason, never thrown on.
     if (has(stem + ".a1.weight") && has(stem + ".b1.weight")) {
-        if (!is2d) return false;
         auto a1 = mat(stem + ".a1.weight").flatten(1);
         auto a2 = mat(stem + ".a2.weight").flatten(1);
         auto b1 = mat(stem + ".b1.weight").flatten(1);
         auto b2 = mat(stem + ".b2.weight").flatten(1);
-        const int64_t in_dim = target.size(1), out_dim = target.size(0);
-        const bool old_layout = a1.dim() == 2 && a1.size(1) == in_dim && a1.size(0) != in_dim;
-        const bool new_layout = a1.dim() == 2 && a1.size(0) == in_dim;
-        if (!old_layout && !new_layout) {
-            spdlog::warn("lora: {}: GLoRA a1 {}x{} matches neither layout for a {}x{} weight — module skipped",
-                         stem, a1.size(0), a1.size(1), out_dim, in_dim);
-            return false;
+        bool old_layout = false, new_layout = false;
+        int64_t rank = 0;
+        if (b2.size(1) == b1.size(0) && b1.size(0) == a1.size(0) && a1.size(0) == a2.size(1)) {
+            old_layout = true;
+            rank = a1.size(0);
         }
-        const int64_t rank = old_layout ? a1.size(0) : a2.size(0);
-        // Every factor must agree with the layout before any mm, so a malformed
-        // file degrades to a skipped module with a named reason, never a throw.
-        const bool shapes_ok = old_layout
-            ? (a2.size(0) == in_dim && a2.size(1) == rank &&
-               b1.size(0) == rank && b1.size(1) == in_dim &&
-               b2.size(0) == out_dim && b2.size(1) == rank)
-            : (a1.size(1) == rank && a2.size(1) == in_dim &&
-               b1.size(0) == out_dim && b1.size(1) == rank &&
-               b2.size(0) == rank && b2.size(1) == in_dim);
-        if (!shapes_ok) {
-            spdlog::warn("lora: {}: GLoRA factors disagree ({} layout: a1 {}x{} a2 {}x{} b1 {}x{} b2 {}x{} for a {}x{} weight) — module skipped",
-                         stem, old_layout ? "old" : "new",
+        if (b2.size(0) == b1.size(1) && b1.size(1) == a1.size(1) && a1.size(1) == a2.size(0)) {
+            if (!(old_layout && a2.size(0) == target.size(0) && target.size(0) == target.size(1))) {
+                old_layout = false;
+                new_layout = true;
+                rank = a2.size(0);
+            }
+        }
+        auto Wf = base_weight().to(torch::kFloat32);
+        torch::Tensor Dm;
+        const auto shape_error = [&](const char* layout) {
+            spdlog::warn("lora: {}: GLoRA factors do not fit a {} weight ({} layout: a1 {}x{} a2 {}x{} "
+                         "b1 {}x{} b2 {}x{}) — module skipped", stem, c10::str(target.sizes()), layout,
                          a1.size(0), a1.size(1), a2.size(0), a2.size(1),
-                         b1.size(0), b1.size(1), b2.size(0), b2.size(1), out_dim, in_dim);
+                         b1.size(0), b1.size(1), b2.size(0), b2.size(1));
             return false;
+        };
+        if (old_layout) {
+            auto W2 = Wf.flatten(1);
+            if (W2.size(1) != a2.size(0) || a1.size(1) != W2.size(1) || b2.size(0) != Wf.size(0))
+                return shape_error("old");
+            Dm = at::mm(at::mm(W2, a2), a1) + at::mm(b2, b1);
+        } else if (new_layout) {
+            if (Wf.size(1) != a1.size(0) || a2.size(1) != Wf.size(1) || b1.size(0) != Wf.size(0))
+                return shape_error("new");
+            auto lead = Wf.dim() > 2
+                ? at::einsum("oi...,ij->oj...", {at::einsum("oi...,ij->oj...", {Wf, a1}), a2})
+                : at::mm(at::mm(Wf, a1), a2);
+            Dm = lead.reshape(target.sizes()) + at::mm(b1, b2).reshape(target.sizes());
+        } else {
+            return shape_error("unrecognised");
         }
         float aor = 1.0f;
         if (has(stem + ".alpha")) {
             float a = host_scalar(stem + ".alpha");
             if (rank > 0) aor = a / static_cast<float>(rank);
         }
-        auto Wf = base_weight().to(torch::kFloat32);
-        if (old_layout)
-            return finalize(at::mm(at::mm(Wf, a2), a1) + at::mm(b2, b1), aor);
-        return finalize(at::mm(at::mm(Wf, a1), a2) + at::mm(b1, b2), aor);
+        return finalize(Dm, aor);
     }
 
-    // ---- OFT (A1111 network_oft.py): oft_diag (is_R) / oft_blocks (Cayley) ----
+    // ---- OFT / BOFT: oft_blocks (Cayley) / oft_diag (R stored directly) ----
+    // Two OFT dialects share the key `oft_blocks`, told apart by the stem's
+    // prefix, which is how each trainer names its modules:
+    //   kohya sd-scripts networks/oft.py ("oft_unet_*"): constraint =
+    //     alpha·out_dim, Q scaled by (min(|Q|,c)+1e-8)/(|Q|+1e-8).
+    //   LyCORIS / ComfyUI weight_adapter/oft.py ("lora_unet_*"): constraint =
+    //     alpha itself, Q scaled by alpha/|Q| when |Q|+1e-8 exceeds it.
+    // A 4-D oft_blocks [stages, blocks, b, b] is BOFT (butterfly), merged as
+    // ComfyUI's boft.py does. `rescale` multiplies the rotated weight as the
+    // LyCORIS modules do (ComfyUI's OFT loads it and never applies it).
     if (has(stem + ".oft_blocks") || has(stem + ".oft_diag")) {
         const bool is_R = !has(stem + ".oft_blocks");
         auto oft = mat(is_R ? stem + ".oft_diag" : stem + ".oft_blocks");
         const int64_t out_dim = target.size(0);
-        if (oft.dim() == 3 && oft.size(1) == oft.size(2) &&
-            oft.size(0) * oft.size(1) == out_dim) {
-            const int64_t n = oft.size(0), m = oft.size(1);
-            torch::Tensor R;
-            if (is_R) {
-                R = oft;
-            } else {
-                auto Q = oft - oft.transpose(-1, -2);
-                if (has(stem + ".alpha")) {
-                    float a = host_scalar(stem + ".alpha");
-                    float constraint = a * static_cast<float>(out_dim);
+        const bool kohya = stem.rfind("oft_", 0) == 0;
+        const auto cayley = [&](torch::Tensor blocks) {
+            auto Q = blocks - blocks.transpose(-1, -2);
+            if (has(stem + ".alpha")) {
+                const float a = host_scalar(stem + ".alpha");
+                if (kohya) {
+                    const float constraint = a * static_cast<float>(out_dim);
                     if (constraint != 0.0f) {
                         auto norm = Q.norm();
                         Q = Q * ((norm.clamp_max(constraint) + 1e-8f) / (norm + 1e-8f));
                     }
+                } else if (a > 0.0f) {
+                    const float norm = Q.norm().item<float>() + 1e-8f;
+                    if (norm > a) Q = Q * (a / norm);
                 }
-                auto I = torch::eye(m, Q.options());
-                R = at::matmul(I + Q, at::linalg_inv(I - Q));
             }
-            auto Wf = base_weight().to(torch::kFloat32);
+            auto I = torch::eye(blocks.size(-1), Q.options());
+            return at::matmul(I + Q, at::linalg_inv(I - Q));
+        };
+        const auto apply_rescale = [&](torch::Tensor merged) {
+            if (!has(stem + ".rescale")) return merged;
+            auto rs = mat(stem + ".rescale").flatten();
+            if (rs.size(0) != out_dim) return merged;
+            std::vector<int64_t> shp(target.dim(), 1);
+            shp[0] = rs.size(0);
+            return merged * rs.reshape(shp);
+        };
+        auto Wf = base_weight().to(torch::kFloat32);
+        if (!is_R && oft.dim() == 4 && oft.size(2) == oft.size(3) && oft.size(2) % 2 == 0 &&
+            oft.size(1) * oft.size(2) == out_dim) {
+            // BOFT. The stages are applied in sequence with the strength
+            // interpolated INTO each one and the difference scaled again, so
+            // the delta is not linear in strength: it is built at `scale` and
+            // carried with rec.scale = 1.
+            const int64_t stages = oft.size(0), b = oft.size(2), rb = b / 2;
+            auto R = cayley(oft);
+            auto I = torch::eye(b, R.options());
+            auto inp = Wf;
+            for (int64_t i = 0; i < stages; ++i) {
+                auto bi = R[i];
+                if (scale != 1.0f) bi = bi * scale + (1.0f - scale) * I;
+                const int64_t k = (int64_t{1} << i) * rb;
+                inp = inp.unflatten(0, {-1, 2, k}).transpose(1, 2).flatten(0, 2).unflatten(0, {-1, b});
+                inp = at::einsum("bij,bj...->bi...", {bi, inp});
+                inp = inp.flatten(0, 1).unflatten(0, {-1, k, 2}).transpose(1, 2).flatten(0, 2);
+            }
+            inp = apply_rescale(inp);
+            if (!dora_key.empty()) {
+                rec.D = dora_delta(Wf, inp - Wf, mat(dora_key)).to(run_dtype);
+                rec.scale = scale;
+            } else {
+                rec.D = ((inp - Wf) * scale).to(run_dtype);
+                rec.scale = 1.0f;
+            }
+            lora_bytes += rec.D.numel()*rec.D.element_size();
+            return true;
+        }
+        if (oft.dim() == 3 && oft.size(1) == oft.size(2) &&
+            oft.size(0) * oft.size(1) == out_dim) {
+            const int64_t n = oft.size(0), m = oft.size(1);
+            auto R = is_R ? oft : cayley(oft);
             auto Wb = Wf.reshape({n, m, -1});
-            auto merged = at::einsum("knm,knd->kmd", {R, Wb}).reshape(target.sizes());
-            if (has(stem + ".rescale")) {
-                auto rs = mat(stem + ".rescale").flatten();
-                std::vector<int64_t> shp(target.dim(), 1);
-                shp[0] = rs.size(0);
-                merged = merged * rs.reshape(shp);
+            auto merged = apply_rescale(at::einsum("knm,knd->kmd", {R, Wb}).reshape(target.sizes()));
+            if (!dora_key.empty()) {
+                rec.D = dora_delta(Wf, merged - Wf, mat(dora_key)).to(run_dtype);
+            } else {
+                rec.D = (merged - Wf).to(run_dtype);
             }
-            rec.D = (merged - Wf).to(run_dtype);
             rec.scale = scale;
             lora_bytes += rec.D.numel()*rec.D.element_size();
             return true;
         }
+        spdlog::warn("lora: {}: OFT blocks {} do not partition a {} weight — module skipped",
+                     stem, c10::str(oft.sizes()), c10::str(target.sizes()));
         return false;
     }
 
@@ -841,6 +894,9 @@ int build_module_cands(const std::string& prefix, const std::string& mod_name,
         diffusers_idx = ncand; cands[ncand++] = std::move(*d);
     }
     if (prefix == "lora_unet_") {
+        // kohya sd-scripts OFT (networks/oft.py) names its UNet modules
+        // "oft_unet_*"; without this spelling a kohya OFT file matched nothing.
+        cands[ncand++] = "oft_unet_" + sgm_stem.substr(std::strlen("lora_unet_"));
         cands[ncand++] = "diffusion_model." + mod_name;
         if (auto dd = diffusers_dotted_for(mod_name)) {
             cands[ncand++] = "unet." + *dd;

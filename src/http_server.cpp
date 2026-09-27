@@ -4899,7 +4899,9 @@ void handle_one_request(
                         // bot may gate on buys nothing.
                         {
                             nlohmann::json feats = nlohmann::json::array(
-                                {"cache_map", "host_full", "host_cache", "readiness", "result_rest_v1", "epoch_cancel_v1"});
+                                {"cache_map", "host_full", "host_cache", "readiness", "result_rest_v1", "epoch_cancel_v1",
+                                 // <lora:sha256=HEX:w> resolves by content (validate_models_ready).
+                                 "lora_sha256"});
                             // hint / cold_model only where a hint read can
                             // actually START: a warm never takes the loader
                             // gate's last permit (accepted work never waits

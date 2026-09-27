@@ -2077,7 +2077,15 @@ void report_unapplied_lora_modules(
         if (!bag) continue;
         {
             std::lock_guard lock(mutex);
-            if (!checked.insert(bag->label() + '\n' + checkpoint).second) continue;
+            // Bounded: one entry per LoRA x checkpoint pair ever baked would grow for the life
+            // of the daemon. Past the cap, start over; the cost is one repeated warning per pair.
+            // NUL separates the two names: neither a label nor a file stem can contain it.
+            constexpr std::size_t kMaxChecked = 65536;
+            if (checked.size() >= kMaxChecked) checked.clear();
+            std::string key = bag->label();
+            key.push_back('\0');
+            key += checkpoint;
+            if (!checked.insert(std::move(key)).second) continue;
         }
         std::unordered_set<std::string> used;
         bool scalar = false;

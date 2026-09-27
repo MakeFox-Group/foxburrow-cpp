@@ -1681,14 +1681,18 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
         if (base.empty()) continue;
         auto up = h3_find_up(f, base);
         if (!up) continue;
-        // A DoRA magnitude makes the delta depend on W: the full-delta pass
-        // below owns it (and names why it cannot run on a rotated layer).
-        if (lora_stem_needs_base(f, base) && !adaln_map.count(h3_canon(base))) continue;
-        plain_stems.insert(base);
+        const bool extra_terms = lora_stem_needs_base(f, base) || f.get(base + ".lora_mid.weight");
 
         // adaLN first: its keys would never match the at-output map anyway, but
-        // routing them explicitly keeps `unmatched` meaningful.
+        // routing them explicitly keeps `unmatched` meaningful. An adaLN
+        // adapter is evaluated as a low-rank CURVE; a DoRA magnitude or Tucker
+        // mid on it has no curve form, so it is named and not applied.
         if (auto ait = adaln_map.find(h3_canon(base)); ait != adaln_map.end()) {
+            plain_stems.insert(base);
+            if (extra_terms)
+                spdlog::warn("[minimax-h3] lora {}: adaLN adapter carries a DoRA magnitude or "
+                             "Tucker mid, which curve mode cannot apply; using its low-rank "
+                             "factors only", base);
             if (!adaln_curve_grid.defined() || adaln_curve_grid.numel() == 0) {
                 spdlog::warn("[minimax-h3] lora {}: adaLN adapter present but no "
                              "silu(t_emb) curve grid is loaded; SKIPPED. The pruned "
@@ -1716,31 +1720,25 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
             continue;
         }
 
+        // A DoRA magnitude makes the delta depend on W, and a Tucker mid is a
+        // third factor: the full-delta pass below owns both (and names why a
+        // base-dependent one cannot run on a rotated layer).
+        if (extra_terms) continue;
+
         auto it = map.find(h3_canon(base));
-        if (it == map.end()) { ++unmatched; continue; }
+        if (it == map.end()) { plain_stems.insert(base); ++unmatched; continue; }
 
         auto A = transfer_prepared_tensor(f.materialize(key).to(dtype), device);      // [r, in]
         auto B = transfer_prepared_tensor(f.materialize(*up).to(dtype), device);      // [out, r]
-        if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1)) {
-            spdlog::warn("[minimax-h3] lora {}: rank mismatch (A {}x{}, B {}x{}); skipped",
-                         base, A.size(0), A.dim() > 1 ? A.size(1) : 0,
-                         B.size(0), B.dim() > 1 ? B.size(1) : 0);
-            ++skipped;
-            continue;
-        }
-
         nn::Linear& lin = *it->second;
         // Shape gate. At-output LoRA adds into the GEMM's result, so a B whose
         // rows do not match the layer's output width would either throw deep in
-        // the forward or, worse, broadcast. Checking here names the offending
-        // tensor instead.
-        const int64_t out_w = lin->out_features_;
-        if (B.size(0) != out_w) {
-            spdlog::warn("[minimax-h3] lora {}: B has {} rows but the layer emits {}; skipped",
-                         base, B.size(0), out_w);
-            ++skipped;
-            continue;
-        }
+        // the forward or, worse, broadcast. Factors that do not fit the
+        // low-rank form are NOT marked plain: the full-delta pass reconstructs
+        // them against the layer's shape, and names them if it cannot.
+        if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1) ||
+            B.size(0) != lin->out_features_) continue;
+        plain_stems.insert(base);
 
         // alpha/rank is the conventional extra factor. These turbo files declare
         // "W_eff = W + lora_B @ lora_A" in their metadata and ship no alpha, so

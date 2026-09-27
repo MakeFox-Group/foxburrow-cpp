@@ -1931,21 +1931,20 @@ int LtxDiTImpl::apply_lora(const WeightSource& f, float scale, torch::Device dev
         if (base.empty()) continue;
         auto up = find_up(f, base);
         if (!up) continue;
-        // A DoRA magnitude makes the delta depend on W: the full-delta pass
-        // below applies it, never this low-rank attach.
-        if (lora_stem_needs_base(f, base)) continue;
-        plain_stems.insert(base);
+        // A DoRA magnitude makes the delta depend on W, and a Tucker mid
+        // factor is a third term: the full-delta pass below applies both,
+        // never this low-rank attach.
+        if (lora_stem_needs_base(f, base) || f.get(base + ".lora_mid.weight")) continue;
 
         auto it = map.find(canon(base));
-        if (it == map.end()) { ++unmatched; continue; }
+        if (it == map.end()) { plain_stems.insert(base); ++unmatched; continue; }
 
         auto A = transfer_prepared_tensor(f.materialize(key), device).to(dtype);        // [r, in]
         auto B = transfer_prepared_tensor(f.materialize(*up), device).to(dtype);        // [out, r]
-        if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1)) {
-            spdlog::warn("[ltx-dit] lora {}: A dim {} B dim {} rank mismatch; skipped",
-                         base, A.dim(), B.dim());
-            continue;
-        }
+        // Factors that do not fit the low-rank form are NOT marked plain: the
+        // full-delta pass reconstructs them (and names them if it cannot).
+        if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1)) continue;
+        plain_stems.insert(base);
 
         // alpha/rank is the conventional extra factor; absent means 1.
         float s = scale;

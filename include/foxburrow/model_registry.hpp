@@ -275,6 +275,10 @@ public:
     // that, and the caller can choose to await_ready().
     std::optional<ModelEntry> find_checkpoint(std::string_view name) const;
     std::optional<ModelEntry> find_lora(std::string_view name) const;
+    // A LoRA by its full-file sha256 (64 hex, any case), whatever its file is
+    // called. The bot addresses LoRAs this way so a rename, or a burrow that
+    // missed one while offline, never changes what a job resolves to.
+    std::optional<ModelEntry> find_lora_by_sha256(std::string_view sha256) const;
 
     // Has the background walk finished every tier?
     //

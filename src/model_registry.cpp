@@ -2197,6 +2197,19 @@ std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name) const 
     return *it->second;
 }
 
+std::optional<ModelEntry> ModelRegistry::find_lora_by_sha256(std::string_view sha256) const {
+    const std::string h = to_lower(std::string(sha256));
+    std::shared_lock lock(mu_);
+    if (auto it = by_sha256_.find(h); it != by_sha256_.end() && it->second->kind == ModelKind::LoRA)
+        return *it->second;
+    // by_sha256_ holds one entry per hash, and removing that entry does not
+    // re-point it at another file with the same bytes. Scan the LoRAs on a
+    // miss; the bot only sends hashes this burrow advertised, so misses are rare.
+    for (const auto& [lname, e] : lora_by_lname_)
+        if (e->sha256 == h) return *e;
+    return std::nullopt;
+}
+
 bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
                                   const std::filesystem::path& new_full)
 {

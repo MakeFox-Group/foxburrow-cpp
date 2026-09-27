@@ -1096,8 +1096,10 @@ private:
 nlohmann::json entry_to_json(const ModelEntry& e);
 nlohmann::json entry_to_slim_json(const ModelEntry& e);
 nlohmann::json entry_to_slim_json(const ModelIdentity& e);
+// Prefix of a content-addressed LoRA reference: <lora:sha256=HEX:w>.
+inline constexpr std::string_view kLoraShaPrefix = "sha256=";
 std::optional<std::string> validate_models_ready(
-    ModelRegistry& reg, const GenerateParams& p);
+    ModelRegistry& reg, GenerateParams& p);
 GenerateParams parse_generate_query(
     const std::unordered_map<std::string, std::string>& q);
 
@@ -3759,8 +3761,11 @@ GenerateParams parse_generate_query(
 // name maps are populated at hash completion), so a Pending/Hashing/unknown
 // reference simply misses — exactly what we want to reject here. An empty model
 // is allowed: the dispatcher resolves it to the first Ready checkpoint.
+//
+// Also rewrites each <lora:sha256=HEX> reference to that file's current name,
+// which is why `p` is not const: every submit path calls this before queuing.
 std::optional<std::string> validate_models_ready(
-    ModelRegistry& reg, const GenerateParams& p)
+    ModelRegistry& reg, GenerateParams& p)
 {
     if (!p.model.empty()) {
         auto c = reg.find_checkpoint(p.model);
@@ -3769,8 +3774,22 @@ std::optional<std::string> validate_models_ready(
                    "' is not available (unknown or not finished hashing)";
         }
     }
-    for (const auto& l : p.loras) {
+    for (auto& l : p.loras) {
         if (l.name.empty()) continue;
+        // <lora:sha256=HEX:w> addresses the file by content. Swap in the
+        // entry's current name here, once, so every later stage (plans, bake
+        // keys, labels, logs) sees an ordinary name and a renamed file still
+        // resolves.
+        if (l.name.size() > kLoraShaPrefix.size() &&
+            std::equal(kLoraShaPrefix.begin(), kLoraShaPrefix.end(), l.name.begin(),
+                       [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); })) {
+            const std::string_view hex = std::string_view(l.name).substr(kLoraShaPrefix.size());
+            auto byhash = reg.find_lora_by_sha256(hex);
+            if (!byhash || byhash->status != HashStatus::Ready)
+                return "lora 'sha256=" + std::string(hex) + "' is not available on this burrow";
+            l.name = byhash->name;
+            continue;
+        }
         auto m = reg.find_lora(l.name);
         if (!m || m->status != HashStatus::Ready) {
             return "lora '" + l.name +

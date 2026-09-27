@@ -502,8 +502,17 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 if (keys.size() != 1) throw std::logic_error("H3 adaLN grid must contain one tensor");
                 grid = file->materialize_ready(keys.front(), torch::kFloat32).to(meta);
             }
-            for (const auto& [factors, scale] : prepared->loras)
-                model->apply_lora(WeightSource(*factors), scale, meta, dtype, grid);
+            {
+                // The kept LoRA records are counted below with the module;
+                // what attaching them costs on the way -- factor uploads and
+                // a full-delta adapter's fp32 reconstruction -- is load
+                // workspace, measured here (the LTX plan does the same).
+                MetaAllocationTraceScope lora_trace(512);
+                for (const auto& [factors, scale] : prepared->loras)
+                    model->apply_lora(WeightSource(*factors), scale, meta, dtype, grid);
+                plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes,
+                    lora_trace.peak_bytes() - lora_trace.live_bytes());
+            }
             Storage resident; resident.module(*model); resident.add("adaln_curve_grid", model->adaln_curve_grid_);
             std::vector<Storage> blocks;
             for (std::size_t i = 0; i < model->blocks_.size(); ++i) {

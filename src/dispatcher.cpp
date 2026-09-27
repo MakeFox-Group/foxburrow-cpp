@@ -2255,7 +2255,14 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
             const auto entry = source->get(key);
             if (!entry) throw std::logic_error("prepared source lost a header entry");
             const auto dtype = safetensors_dtype_to_torch(entry->dtype);
-            if (prepared.family == ModelFamily::MinimaxH3) {
+            if (prepared.family == ModelFamily::MinimaxH3 && source == &prepared.bundle.h3_adaln_curve_grid) {
+                // The adaLN curve grid is read at FP32 by both the planner and
+                // the loader (materialize_ready(kFloat32)). Mapped as DiT
+                // weights it was prepared at bf16, and every H3 job carrying
+                // a LoRA failed planning with "tensor conversion was not
+                // prepared before execution: ...h3_silu_temb_grid...".
+                conversions.emplace_back(key, torch::kFloat32);
+            } else if (prepared.family == ModelFamily::MinimaxH3) {
                 const auto component = source == &prepared.bundle.text_encoder ? ModelSubkind::H3Text :
                     source == &prepared.bundle.vae ? ModelSubkind::H3VideoVae :
                     source == &prepared.bundle.audio_vae ? ModelSubkind::H3AudioVae : ModelSubkind::H3Dit;

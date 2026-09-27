@@ -1010,13 +1010,31 @@ int apply_full_delta_loras(const WeightSource& f, float scale, torch::Device dev
         }
         torch::Tensor delta, bias_delta;
         float delta_scale = 1.0f;
-        if (!reconstruct_lora_delta(f, stem, shape, dtype, device, scale, base, delta, bias_delta, delta_scale)) {
-            if (!unrecognised++) first_unrecognised = stem;
-            continue;
+        {
+            // The reconstruction's fp32 temporaries (a LoHa's two factor
+            // products are 3x the kept delta) are load WORKSPACE, planned as
+            // transient_load_bytes; only the kept delta is weight storage.
+            // Under the load's Weights lifetime they overran the durable plan
+            // by the whole reconstruction (H3, glucose 2026-09-26).
+            fb::LifetimeScope conversion(fb::Lifetime::Workspace);
+            if (!reconstruct_lora_delta(f, stem, shape, dtype, device, scale, base, delta, bias_delta, delta_scale)) {
+                if (!unrecognised++) first_unrecognised = stem;
+                continue;
+            }
         }
+        const auto keep = [](const torch::Tensor& value) {
+            if (!value.defined()) return value;
+            torch::Tensor stored;
+            {
+                fb::LifetimeScope final_storage(fb::Lifetime::Weights);
+                stored = torch::empty_like(value);
+            }
+            stored.copy_(value);
+            return stored;
+        };
         nn::LinearImpl::LoraRec rec;
-        rec.D = delta;
-        rec.bias_delta = bias_delta;
+        rec.D = keep(delta);
+        rec.bias_delta = keep(bias_delta);
         rec.scale = delta_scale;
         linear.loras.push_back(std::move(rec));
         ++applied;

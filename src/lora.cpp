@@ -875,7 +875,10 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
                 lora_bytes += rec.D.numel()*rec.D.element_size();
                 return true;
             }
-        } else if (v.size(0) == target.numel()) {
+        }
+        // A flagged vector that fits neither axis it names is not IA³; a
+        // whole weight's worth of elements is still a full replacement.
+        if (v.size(0) == target.numel()) {
             // Full-replacement weight: D = W_new - W (additive delta form).
             auto Wf    = base_weight().to(torch::kFloat32);
             auto W_new = v.reshape(target.sizes());
@@ -2116,7 +2119,7 @@ SdxlHostBakePlan plan_sdxl_host_bake(const SDXLCheckpoint& clean,
             plan_host_bake_component(*clean.clip_l, "lora_te1_text_model_", stack, false, backend),
             plan_host_bake_component(*clean.clip_g, "", stack, true, backend)};
     }
-    report_unapplied_lora_modules(stack, read, clean.unet ? clean.unet->label() : std::string{});
+    report_unapplied_lora_modules(stack, read, clean.unet->label());
     for (const auto& component : plan.components) {
         if (component.destination_bytes > SIZE_MAX - plan.destination_bytes)
             throw std::overflow_error("SDXL bake destination overflow");

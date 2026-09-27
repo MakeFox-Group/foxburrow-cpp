@@ -41,6 +41,7 @@
 #include <string>
 #include <string_view>
 #include <deque>
+#include <set>
 #include <unordered_set>
 #include <cuda_runtime.h>
 #include <unordered_map>
@@ -160,6 +161,9 @@ thread_local const std::unordered_map<const Weights*, const Weights::DeviceMirro
 thread_local const std::unordered_set<const Weights*>* t_plan_mirrors = nullptr;
 // The cast those mirrors are built with (BakeMirror::Fp32: fp32; Native: none).
 thread_local std::optional<c10::ScalarType> t_plan_mirror_cast;
+// Planning an SDXL bake: every LoRA tensor a module merge read, per bag, so
+// the planner can name the LoRA modules that matched no weight at all.
+thread_local std::unordered_map<const Weights*, std::unordered_set<std::string>>* t_read_factors = nullptr;
 
 // A Meta tensor that the active trace does not charge.
 torch::Tensor untraced_meta_empty(at::IntArrayRef sizes, c10::ScalarType dtype) {
@@ -176,6 +180,8 @@ torch::Tensor untraced_meta_empty(at::IntArrayRef sizes, c10::ScalarType dtype) 
 
 torch::Tensor lora_factor(const WeightSource& source, const std::string& key,
                           torch::Device device, c10::ScalarType dtype) {
+    if (t_read_factors)
+        if (const auto* host = source.host()) (*t_read_factors)[host].insert(key);
     if (t_plan_mirrors && resident_bake_planning && device.type() == c10::DeviceType::Meta)
         if (const auto* host = source.host(); host && t_plan_mirrors->count(host))
             if (const auto mirrored = host->device_mirror_dtype(key, t_plan_mirror_cast)) {
@@ -519,14 +525,18 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
         return lora.materialize(k).item<float>();
     };
 
-    // ComfyUI weight_adapter/base.py weight_decompose (DoRA), any rank (Linear
-    // and Conv). `add` = α·Δ reshaped to W. The AXIS is read off the scale's
-    // own first dimension, unflattened: [out,1(,1,1)] (or PEFT's [out]) is the
-    // output axis, [1,in(,1,1)] the input axis. Deciding it from the
-    // flattened length, as this did, called an input-axis scale on any
-    // SQUARE layer (every attention q/k/v/out) an output-axis one. Output
-    // axis uses the ORIGINAL weight's norm, input axis (W+αΔ)'s.
-    // eps = finfo(f32).eps.
+    // DoRA (weight decompose), any rank, Linear and Conv:
+    //     W' = m ⊙ (W + αΔ) / ‖W + αΔ‖
+    // the norm of the MERGED weight per output row or per input column -- the
+    // trainer's form (LyCORIS functional/general.py _weight_decompose, PEFT,
+    // the DoRA paper). ComfyUI takes the output-axis norm from the ORIGINAL W,
+    // and so did this until 2026-09-26. The strength interpolates the merged
+    // weight, W + s·(W' - W) (rec.scale = s), as ComfyUI and A1111 do; at s=1
+    // every implementation agrees. The AXIS is read off the magnitude's own
+    // first dimension, unflattened: [out,1(,1,1)] (or PEFT's [out]) is the
+    // output axis, [1,in(,1,1)] the input axis. Deciding it from the flattened
+    // length called an input-axis magnitude on any SQUARE layer (every
+    // attention q/k/v/out) an output-axis one. eps = finfo(f32).eps.
     auto dora_delta = [&](const torch::Tensor& Wf, const torch::Tensor& add,
                           const torch::Tensor& draw) -> torch::Tensor {
         auto WAD = Wf + add;
@@ -535,7 +545,7 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
         std::vector<int64_t> ones(static_cast<std::size_t>(WAD.dim()), 1);
         if (ds.size(0) == WAD.size(0)) {
             auto shape = ones; shape[0] = WAD.size(0);
-            auto wn = Wf.reshape({Wf.size(0), -1}).norm(2, 1, true).reshape(shape) + eps;
+            auto wn = WAD.reshape({WAD.size(0), -1}).norm(2, 1, true).reshape(shape) + eps;
             return WAD * (ds.reshape(shape) / wn) - Wf;
         }
         auto shape = ones; shape[1] = WAD.size(1);
@@ -725,53 +735,59 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
     }
 
     // ---- OFT / BOFT: oft_blocks (Cayley) / oft_diag (R stored directly) ----
-    // Two OFT dialects share the key `oft_blocks`, told apart by the stem's
-    // prefix, which is how each trainer names its modules:
-    //   kohya sd-scripts networks/oft.py ("oft_unet_*"): constraint =
-    //     alpha·out_dim, Q scaled by (min(|Q|,c)+1e-8)/(|Q|+1e-8).
-    //   LyCORIS / ComfyUI weight_adapter/oft.py ("lora_unet_*"): constraint =
-    //     alpha itself, Q scaled by alpha/|Q| when |Q|+1e-8 exceeds it.
-    // A 4-D oft_blocks [stages, blocks, b, b] is BOFT (butterfly), merged as
-    // ComfyUI's boft.py does. `rescale` multiplies the rotated weight as the
-    // LyCORIS modules do (ComfyUI's OFT loads it and never applies it).
+    // Semantics are the TRAINER's (LyCORIS lycoris/functional/{diag_oft,boft}.py
+    // and kohya sd-scripts networks/oft.py agree): constraint = alpha·out_dim,
+    // Q scaled by c/(|Q|+1e-8) once |Q|+1e-8 exceeds it. ComfyUI's port
+    // departs from the trainer in three places this does not follow: it clamps
+    // at raw alpha, ignores OFT's `rescale`, and scales BOFT's delta by the
+    // strength a second time after folding it into every stage.
+    //   OFT : W' = rescale ⊙ ((s·R + (1-s)·I)·W)          blocks on the out axis
+    //   BOFT: W' = butterfly_s(W) ⊙ rescale, each stage R_i -> s·R_i + (1-s)·I
+    // Both deltas are built AT the strength (rec.scale = 1): with a rescale,
+    // neither is linear in s. kohya's module stems are "oft_unet_*"
+    // (build_module_cands), LyCORIS's the ordinary "lora_unet_*".
     if (has(stem + ".oft_blocks") || has(stem + ".oft_diag")) {
         const bool is_R = !has(stem + ".oft_blocks");
         auto oft = mat(is_R ? stem + ".oft_diag" : stem + ".oft_blocks");
         const int64_t out_dim = target.size(0);
-        const bool kohya = stem.rfind("oft_", 0) == 0;
         const auto cayley = [&](torch::Tensor blocks) {
             auto Q = blocks - blocks.transpose(-1, -2);
             if (has(stem + ".alpha")) {
-                const float a = host_scalar(stem + ".alpha");
-                if (kohya) {
-                    const float constraint = a * static_cast<float>(out_dim);
-                    if (constraint != 0.0f) {
-                        auto norm = Q.norm();
-                        Q = Q * ((norm.clamp_max(constraint) + 1e-8f) / (norm + 1e-8f));
-                    }
-                } else if (a > 0.0f) {
+                const float constraint = host_scalar(stem + ".alpha") * static_cast<float>(out_dim);
+                if (constraint > 0.0f) {
                     const float norm = Q.norm().item<float>() + 1e-8f;
-                    if (norm > a) Q = Q * (a / norm);
+                    if (norm > constraint) Q = Q * (constraint / norm);
                 }
             }
             auto I = torch::eye(blocks.size(-1), Q.options());
             return at::matmul(I + Q, at::linalg_inv(I - Q));
         };
-        const auto apply_rescale = [&](torch::Tensor merged) {
-            if (!has(stem + ".rescale")) return merged;
-            auto rs = mat(stem + ".rescale").flatten();
-            if (rs.size(0) != out_dim) return merged;
-            std::vector<int64_t> shp(target.dim(), 1);
-            shp[0] = rs.size(0);
-            return merged * rs.reshape(shp);
-        };
+        std::vector<int64_t> row_shape(static_cast<std::size_t>(target.dim()), 1);
+        row_shape[0] = out_dim;
+        torch::Tensor rescale;
+        if (has(stem + ".rescale")) {
+            rescale = mat(stem + ".rescale").flatten();
+            if (rescale.size(0) != out_dim) {
+                spdlog::warn("lora: {}: OFT rescale has {} entries for {} output rows — module skipped",
+                             stem, rescale.size(0), out_dim);
+                return false;
+            }
+            rescale = rescale.reshape(row_shape);
+        }
         auto Wf = base_weight().to(torch::kFloat32);
+        const auto emit = [&](torch::Tensor merged) {
+            if (rescale.defined()) merged = merged * rescale;
+            if (!dora_key.empty()) {
+                rec.D = dora_delta(Wf, merged - Wf, mat(dora_key)).to(run_dtype);
+            } else {
+                rec.D = (merged - Wf).to(run_dtype);
+            }
+            rec.scale = 1.0f;
+            lora_bytes += rec.D.numel()*rec.D.element_size();
+            return true;
+        };
         if (!is_R && oft.dim() == 4 && oft.size(2) == oft.size(3) && oft.size(2) % 2 == 0 &&
             oft.size(1) * oft.size(2) == out_dim) {
-            // BOFT. The stages are applied in sequence with the strength
-            // interpolated INTO each one and the difference scaled again, so
-            // the delta is not linear in strength: it is built at `scale` and
-            // carried with rec.scale = 1.
             const int64_t stages = oft.size(0), b = oft.size(2), rb = b / 2;
             auto R = cayley(oft);
             auto I = torch::eye(b, R.options());
@@ -780,35 +796,25 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
                 auto bi = R[i];
                 if (scale != 1.0f) bi = bi * scale + (1.0f - scale) * I;
                 const int64_t k = (int64_t{1} << i) * rb;
+                if (out_dim % (2 * k) != 0) {
+                    spdlog::warn("lora: {}: BOFT stage {} needs {} to divide {} output rows — module skipped",
+                                 stem, i, 2 * k, out_dim);
+                    return false;
+                }
                 inp = inp.unflatten(0, {-1, 2, k}).transpose(1, 2).flatten(0, 2).unflatten(0, {-1, b});
                 inp = at::einsum("bij,bj...->bi...", {bi, inp});
                 inp = inp.flatten(0, 1).unflatten(0, {-1, k, 2}).transpose(1, 2).flatten(0, 2);
             }
-            inp = apply_rescale(inp);
-            if (!dora_key.empty()) {
-                rec.D = dora_delta(Wf, inp - Wf, mat(dora_key)).to(run_dtype);
-                rec.scale = scale;
-            } else {
-                rec.D = ((inp - Wf) * scale).to(run_dtype);
-                rec.scale = 1.0f;
-            }
-            lora_bytes += rec.D.numel()*rec.D.element_size();
-            return true;
+            return emit(inp);
         }
         if (oft.dim() == 3 && oft.size(1) == oft.size(2) &&
             oft.size(0) * oft.size(1) == out_dim) {
             const int64_t n = oft.size(0), m = oft.size(1);
             auto R = is_R ? oft : cayley(oft);
+            auto I = torch::eye(m, R.options());
+            auto Rs = R * scale + (1.0f - scale) * I;
             auto Wb = Wf.reshape({n, m, -1});
-            auto merged = apply_rescale(at::einsum("knm,knd->kmd", {R, Wb}).reshape(target.sizes()));
-            if (!dora_key.empty()) {
-                rec.D = dora_delta(Wf, merged - Wf, mat(dora_key)).to(run_dtype);
-            } else {
-                rec.D = (merged - Wf).to(run_dtype);
-            }
-            rec.scale = scale;
-            lora_bytes += rec.D.numel()*rec.D.element_size();
-            return true;
+            return emit(at::einsum("knm,knd->kmd", {Rs, Wb}).reshape(target.sizes()));
         }
         spdlog::warn("lora: {}: OFT blocks {} do not partition a {} weight — module skipped",
                      stem, c10::str(oft.sizes()), c10::str(target.sizes()));
@@ -835,30 +841,30 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
         return applied;
     }
 
-    // ---- IA³: W' = W ⊙ v → D = W ⊙ (v-1). 2-D only ----
-    // A true IA³ `.weight` is a per-channel *vector* (numel == one target dim),
-    // OR is accompanied by an `.on_input` flag. A bare 2-D `.weight` whose numel
-    // equals target.numel() is NOT IA³ — it's a full-replacement weight, handled
-    // below. Only enter this branch for the genuine IA³ shape so we don't
-    // misclassify (and drop) a full-replacement LoRA.
+    // ---- IA³ (LyCORIS modules/ia3.py): D = W ⊙ v along one channel axis ----
+    // The LyCORIS module initialises v at ZERO and merges W·(1 + v·m), so the
+    // delta is W ⊙ v -- not W ⊙ (v-1), which this computed: every trained
+    // IA³ layer merged as W + (≈-W), i.e. zeroed at strength 1. v is [out]
+    // or [in] for Linear, [1,out|in,1,1] for Conv; `on_input` picks the
+    // axis (absent: the one the vector's length matches, output first, as
+    // train_on_input defaults off). A `.weight` holding a whole weight's
+    // worth of elements is NOT IA³ but a full replacement, handled below.
     if (has(stem + ".weight")) {
         auto v = mat(stem + ".weight").flatten();
         const bool has_on_input = has(stem + ".on_input");
-        const bool is_ia3_vec =
-            is2d && (has_on_input ||
-                     v.size(0) == target.size(0) ||
-                     v.size(0) == target.size(1)) &&
+        const int64_t out_dim = target.size(0);
+        const int64_t in_dim = target.dim() > 1 ? target.size(1) : 0;
+        const bool is_ia3_vec = target.dim() >= 2 &&
+            (has_on_input || v.size(0) == out_dim || v.size(0) == in_dim) &&
             v.size(0) != target.numel();
         if (is_ia3_vec) {
-            bool on_input = false;
-            if (has_on_input)
-                on_input = host_scalar(stem + ".on_input") != 0.0f;
-            if ((on_input  && v.size(0) == target.size(1)) ||
-                (!on_input && v.size(0) == target.size(0))) {
-                auto Wf  = base_weight().to(torch::kFloat32);
-                auto vm1 = (v - 1.0).to(torch::kFloat32);
-                rec.D = (on_input ? (Wf * vm1.reshape({1, -1}))
-                                  : (Wf * vm1.reshape({-1, 1}))).to(run_dtype);
+            bool on_input = has_on_input ? host_scalar(stem + ".on_input") != 0.0f
+                                         : v.size(0) != out_dim;
+            if ((on_input && v.size(0) == in_dim) || (!on_input && v.size(0) == out_dim)) {
+                std::vector<int64_t> shape(static_cast<std::size_t>(target.dim()), 1);
+                shape[on_input ? 1 : 0] = v.size(0);
+                auto Wf = base_weight().to(torch::kFloat32);
+                rec.D = (Wf * v.to(torch::kFloat32).reshape(shape)).to(run_dtype);
                 rec.scale = scale;
                 lora_bytes += rec.D.numel()*rec.D.element_size();
                 return true;
@@ -2021,13 +2027,68 @@ HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::
     return plan;
 }
 
+namespace {
+// Warn, once per LoRA per process, about the module stems a bake plan never
+// read. Stems whose only tensors are scalars (alpha) are not modules.
+void report_unapplied_lora_modules(
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
+    const std::unordered_map<const Weights*, std::unordered_set<std::string>>& read) {
+    static std::mutex mutex;
+    static std::unordered_set<std::string> checked;
+    const auto stem_of = [](const std::string& key, bool& scalar) {
+        scalar = suffix_eq(key, ".alpha") || suffix_eq(key, ".on_input");
+        for (const char* suffix : kAdapterSuffixes)
+            if (suffix_eq(key, suffix)) return key.substr(0, key.size() - std::strlen(suffix));
+        return key;
+    };
+    for (const auto& [bag, scale] : stack) {
+        (void)scale;
+        if (!bag) continue;
+        {
+            std::lock_guard lock(mutex);
+            if (!checked.insert(bag->label()).second) continue;   // once per LoRA
+        }
+        std::unordered_set<std::string> used;
+        bool scalar = false;
+        if (const auto found = read.find(bag.get()); found != read.end())
+            for (const auto& key : found->second) used.insert(stem_of(key, scalar));
+        // A module is a stem with at least one non-scalar tensor; a lone alpha
+        // or on_input is not something that could have been applied.
+        std::set<std::string> modules;
+        for (const auto& key : bag->keys()) {
+            auto stem = stem_of(key, scalar);
+            if (!scalar) modules.insert(std::move(stem));
+        }
+        std::vector<std::string> missing;
+        for (const auto& stem : modules)
+            if (!used.count(stem)) missing.push_back(stem);
+        if (missing.empty()) continue;
+        spdlog::warn("[lora] '{}': {} of {} module(s) matched no weight of this checkpoint and were "
+                     "not applied (e.g. {}{}{})", bag->label(), missing.size(), modules.size(), missing[0],
+                     missing.size() > 1 ? ", " + missing[1] : "", missing.size() > 2 ? ", ..." : "");
+    }
+}
+}  // namespace
+
 SdxlHostBakePlan plan_sdxl_host_bake(const SDXLCheckpoint& clean,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack) {
     SdxlHostBakePlan plan;
     const auto backend = bake_backend();
-    plan.components = {plan_host_bake_component(*clean.unet, "lora_unet_", stack, false, backend),
-        plan_host_bake_component(*clean.clip_l, "lora_te1_text_model_", stack, false, backend),
-        plan_host_bake_component(*clean.clip_g, "", stack, true, backend)};
+    // The row plans replay every merge, so they also say which LoRA modules
+    // found a weight: a module no row read is a format or naming this build
+    // does not apply, and it silently weakened the LoRA until now.
+    std::unordered_map<const Weights*, std::unordered_set<std::string>> read;
+    {
+        struct ReadScope {
+            decltype(t_read_factors) previous = t_read_factors;
+            explicit ReadScope(decltype(t_read_factors) target) { t_read_factors = target; }
+            ~ReadScope() { t_read_factors = previous; }
+        } scope{&read};
+        plan.components = {plan_host_bake_component(*clean.unet, "lora_unet_", stack, false, backend),
+            plan_host_bake_component(*clean.clip_l, "lora_te1_text_model_", stack, false, backend),
+            plan_host_bake_component(*clean.clip_g, "", stack, true, backend)};
+    }
+    report_unapplied_lora_modules(stack, read);
     for (const auto& component : plan.components) {
         if (component.destination_bytes > SIZE_MAX - plan.destination_bytes)
             throw std::overflow_error("SDXL bake destination overflow");

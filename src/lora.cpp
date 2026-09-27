@@ -671,7 +671,9 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
             float a = host_scalar(stem + ".alpha");
             aor = a / static_cast<float>(dim);
         }
-        return finalize(at::kron(w1, w2), aor);
+        // kron views its operands: a Tucker w2 comes out of einsum
+        // non-contiguous and threw "view size is not compatible" (lycoris_check).
+        return finalize(at::kron(w1.contiguous(), w2.contiguous()), aor);
     }
 
     // ---- GLoRA, both LyCORIS layouts, Linear and Conv (ComfyUI glora.py) ----

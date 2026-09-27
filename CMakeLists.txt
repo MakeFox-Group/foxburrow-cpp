@@ -644,6 +644,17 @@ target_link_libraries(st_read_check PRIVATE
     Threads::Threads
 )
 
+# lycoris_check — every LoRA adapter type (LoRA/LoCon/Tucker, LoHa, LoKr,
+# GLoRA, OFT, BOFT, IA3, full/diff, DoRA on each) reconstructed by the shared
+# reconstruct_lora path and compared with an independent float64 reference
+# written by tools/testset/lycoris_cases.py. Host-only.
+add_executable(lycoris_check EXCLUDE_FROM_ALL tools/lycoris_check.cpp)
+target_link_libraries(lycoris_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 # ledger_check — acceptance for the Ledger core (redesign P1). HOST-ONLY: the
 # core is pure address arithmetic, no CUDA context, no files. Default target
 # for the same reason as layout_check: a test that must be asked for is a test

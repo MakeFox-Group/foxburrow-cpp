@@ -849,16 +849,20 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
     // IA³ layer merged as W + (≈-W), i.e. zeroed at strength 1. v is [out]
     // or [in] for Linear, [1,out|in,1,1] for Conv; `on_input` picks the
     // axis (absent: the one the vector's length matches, output first, as
-    // train_on_input defaults off). A `.weight` holding a whole weight's
-    // worth of elements is NOT IA³ but a full replacement, handled below.
+    // train_on_input defaults off). The LyCORIS module always saves its
+    // `on_input` buffer, so a stem carrying one IS IA³ whatever its sizes --
+    // on a layer with one output row its [in] vector has the whole weight's
+    // element count, and a size test alone would call it a full replacement.
+    // Without the flag, a `.weight` holding a whole weight's worth of
+    // elements is a full replacement (handled below) and a vector matching
+    // one channel axis is IA³.
     if (has(stem + ".weight")) {
         auto v = mat(stem + ".weight").flatten();
         const bool has_on_input = has(stem + ".on_input");
         const int64_t out_dim = target.size(0);
         const int64_t in_dim = target.dim() > 1 ? target.size(1) : 0;
         const bool is_ia3_vec = target.dim() >= 2 &&
-            (has_on_input || v.size(0) == out_dim || v.size(0) == in_dim) &&
-            v.size(0) != target.numel();
+            (has_on_input || ((v.size(0) == out_dim || v.size(0) == in_dim) && v.size(0) != target.numel()));
         if (is_ia3_vec) {
             bool on_input = has_on_input ? host_scalar(stem + ".on_input") != 0.0f
                                          : v.size(0) != out_dim;
@@ -2048,11 +2052,15 @@ HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::
 }
 
 namespace {
-// Warn, once per LoRA per process, about the module stems a bake plan never
-// read. Stems whose only tensors are scalars (alpha) are not modules.
+// Warn, once per (LoRA, checkpoint) per process, about the module stems a bake
+// plan never read: which modules match depends on the checkpoint's components
+// (a CLIP-G, a text_projection), so a LoRA checked against one checkpoint is
+// checked again against another. Stems whose only tensors are scalars
+// (alpha, on_input) are not modules.
 void report_unapplied_lora_modules(
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
-    const std::unordered_map<const Weights*, std::unordered_set<std::string>>& read) {
+    const std::unordered_map<const Weights*, std::unordered_set<std::string>>& read,
+    const std::string& checkpoint) {
     static std::mutex mutex;
     static std::unordered_set<std::string> checked;
     const auto stem_of = [](const std::string& key, bool& scalar) {
@@ -2066,7 +2074,7 @@ void report_unapplied_lora_modules(
         if (!bag) continue;
         {
             std::lock_guard lock(mutex);
-            if (!checked.insert(bag->label()).second) continue;   // once per LoRA
+            if (!checked.insert(bag->label() + '\n' + checkpoint).second) continue;
         }
         std::unordered_set<std::string> used;
         bool scalar = false;
@@ -2083,8 +2091,8 @@ void report_unapplied_lora_modules(
         for (const auto& stem : modules)
             if (!used.count(stem)) missing.push_back(stem);
         if (missing.empty()) continue;
-        spdlog::warn("[lora] '{}': {} of {} module(s) matched no weight of this checkpoint and were "
-                     "not applied (e.g. {}{}{})", bag->label(), missing.size(), modules.size(), missing[0],
+        spdlog::warn("[lora] '{}': {} of {} module(s) matched no weight of '{}' and were "
+                     "not applied (e.g. {}{}{})", bag->label(), missing.size(), modules.size(), checkpoint, missing[0],
                      missing.size() > 1 ? ", " + missing[1] : "", missing.size() > 2 ? ", ..." : "");
     }
 }
@@ -2108,7 +2116,7 @@ SdxlHostBakePlan plan_sdxl_host_bake(const SDXLCheckpoint& clean,
             plan_host_bake_component(*clean.clip_l, "lora_te1_text_model_", stack, false, backend),
             plan_host_bake_component(*clean.clip_g, "", stack, true, backend)};
     }
-    report_unapplied_lora_modules(stack, read);
+    report_unapplied_lora_modules(stack, read, clean.unet ? clean.unet->label() : std::string{});
     for (const auto& component : plan.components) {
         if (component.destination_bytes > SIZE_MAX - plan.destination_bytes)
             throw std::overflow_error("SDXL bake destination overflow");

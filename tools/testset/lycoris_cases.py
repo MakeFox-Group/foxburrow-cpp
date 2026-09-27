@@ -166,6 +166,30 @@ for s in (1.0, 0.6):
     lead = np.einsum("oi...,ij->oj...", np.einsum("oi...,ij->oj...", W, a1), a2)
     case(st, W, s, s * (alpha / R) * (lead + (b1 @ b2).reshape(W.shape)))
 
+    # GLoRA on a SQUARE weight, both layouts: every factor-shape test passes
+    # for both, and ComfyUI's tiebreak (old kept iff a2 rows == W rows on a
+    # square W) is what decides.
+    S2 = 48
+    W = rand(S2, S2, scale=0.05); a1, a2, b1, b2 = rand(R, S2, scale=0.2), rand(S2, R, scale=0.2), rand(R, S2, scale=0.2), rand(S2, R, scale=0.2)
+    st = "lora_unet_glora_old_square" + tag
+    for n, v in (("a1", a1), ("a2", a2), ("b1", b1), ("b2", b2)):
+        put(st + "." + n + ".weight", v)
+    put(st + ".alpha", alpha)
+    case(st, W, s, s * (alpha / R) * ((W @ a2) @ a1 + b2 @ b1))
+    W = rand(S2, S2, scale=0.05); a1, a2, b1, b2 = rand(S2, R, scale=0.2), rand(R, S2, scale=0.2), rand(S2, R, scale=0.2), rand(R, S2, scale=0.2)
+    st = "lora_unet_glora_new_square" + tag
+    for n, v in (("a1", a1), ("a2", a2), ("b1", b1), ("b2", b2)):
+        put(st + "." + n + ".weight", v)
+    put(st + ".alpha", alpha)
+    case(st, W, s, s * (alpha / R) * ((W @ a1) @ a2 + b1 @ b2))
+
+    # IA3 on a one-output-row layer: its [in] vector has the whole weight's
+    # element count, so only the on_input flag says it is IA3.
+    W = rand(1, I, scale=0.05); v = rand(I, scale=0.3)
+    st = "lora_unet_ia3_one_row" + tag
+    put(st + ".weight", v); put(st + ".on_input", np.float32(1))
+    case(st, W, s, s * W * v[None, :])
+
     # OFT: LyCORIS stem with clamp + rescale, kohya stem, conv
     for name, prefix, shape, rescaled in (("oft", "lora_unet_", (O, I), True),
                                           ("oftk", "oft_unet_", (O, I), False),

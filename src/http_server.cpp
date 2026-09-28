@@ -41,6 +41,7 @@
 #include <boost/beast/websocket.hpp>
 #include "foxburrow/socket_deadline.hpp"
 #include <boost/asio/executor_work_guard.hpp>
+#include <sys/stat.h>   // /loras/<name>/file: fstat for the streamed length
 #include "foxburrow/inbound_frame_budget.hpp"
 #include "foxburrow/outbound_frame_budget.hpp"
 #include "foxburrow/delivery_token.hpp"
@@ -5210,10 +5211,15 @@ void handle_one_request(
                         if (ec || !req.keep_alive()) break;
                         continue;
                     }
-                    beast::error_code oec;
-                    http::file_body::value_type fbody;
-                    fbody.open(entry->path.c_str(), beast::file_mode::scan, oec);
-                    if (oec) {
+                    // Streamed in 4 MiB reads, not beast::file_body: its 4 KiB reads
+                    // are pathological on the ZFS LoRA datasets once read-ahead
+                    // stops near EOF — maltose served a 373 MB file in 12 s (the
+                    // last 1% took 11 s) where 1 MiB reads of the same file take
+                    // 0.23 s. Each chunk write gets its own socket deadline.
+                    const int fd = ::open(entry->path.c_str(), O_RDONLY | O_CLOEXEC);
+                    struct stat st{};
+                    if (fd < 0 || ::fstat(fd, &st) != 0) {
+                        if (fd >= 0) ::close(fd);
                         auto r = make_error_response(req.version(), req.keep_alive(),
                             http::status::internal_server_error,
                             "cannot open lora file", "io");
@@ -5221,17 +5227,41 @@ void handle_one_request(
                         if (ec || !req.keep_alive()) break;
                         continue;
                     }
-                    http::response<http::file_body> res{std::piecewise_construct,
-                        std::make_tuple(std::move(fbody)),
-                        std::make_tuple(http::status::ok, req.version())};
+                    ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+                    const std::uint64_t size = static_cast<std::uint64_t>(st.st_size);
+                    http::response<http::empty_body> res{http::status::ok, req.version()};
                     res.set(http::field::server, "foxburrow-cpp/0.1");
                     res.set(http::field::content_type, "application/octet-stream");
                     res.set(http::field::content_disposition,
                             "attachment; filename=\"" + name + ".safetensors\"");
                     res.keep_alive(req.keep_alive());
-                    res.prepare_payload();
-                    write_http(socket, res, ec);
-                    if (ec || !req.keep_alive()) break;
+                    res.content_length(size);
+                    http::response_serializer<http::empty_body> sr{res};
+                    {
+                        foxburrow::SocketDeadline deadline(socket, std::chrono::seconds(kSocketIoTimeoutSeconds));
+                        http::write_header(socket, sr, ec);
+                    }
+                    bool io_ok = !ec;
+                    if (io_ok) {
+                        constexpr std::size_t kChunk = 4u << 20;
+                        std::vector<char> chunk(kChunk);
+                        std::uint64_t off = 0;
+                        while (off < size) {
+                            const std::size_t want = static_cast<std::size_t>(
+                                std::min<std::uint64_t>(kChunk, size - off));
+                            const ssize_t got = ::pread(fd, chunk.data(), want, static_cast<off_t>(off));
+                            if (got < 0 && errno == EINTR) continue;
+                            if (got <= 0) { io_ok = false; break; }   // shrank or I/O error: the length is already promised, so drop the connection
+                            {
+                                foxburrow::SocketDeadline deadline(socket, std::chrono::seconds(kSocketIoTimeoutSeconds));
+                                asio::write(socket, asio::buffer(chunk.data(), static_cast<std::size_t>(got)), ec);
+                            }
+                            if (ec) { io_ok = false; break; }
+                            off += static_cast<std::uint64_t>(got);
+                        }
+                    }
+                    ::close(fd);
+                    if (!io_ok || !req.keep_alive()) break;
                     continue;
                 }
             }

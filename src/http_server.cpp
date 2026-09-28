@@ -5215,11 +5215,20 @@ void handle_one_request(
                     // are pathological on the ZFS LoRA datasets once read-ahead
                     // stops near EOF — maltose served a 373 MB file in 12 s (the
                     // last 1% took 11 s) where 1 MiB reads of the same file take
-                    // 0.23 s. Each chunk write gets its own socket deadline.
-                    const int fd = ::open(entry->path.c_str(), O_RDONLY | O_CLOEXEC);
+                    // 0.23 s. Each chunk write gets its own socket deadline: a peer that
+                    // stops reading for 30 s is cut off. (One deadline over the whole
+                    // response, as write_http gives, would kill every healthy transfer
+                    // of a large LoRA: 10 GB does not move in 30 s.)
+                    // Owned: closed on EVERY exit, including a throw (SocketDeadline's ctor
+                    // throws when it cannot dup the socket; allocation can throw) — a leak
+                    // there would feed the very fd exhaustion that caused it.
+                    struct FdGuard {
+                        int fd;
+                        ~FdGuard() { if (fd >= 0) ::close(fd); }
+                    } file{::open(entry->path.c_str(), O_RDONLY | O_CLOEXEC)};
+                    const int fd = file.fd;
                     struct stat st{};
                     if (fd < 0 || ::fstat(fd, &st) != 0) {
-                        if (fd >= 0) ::close(fd);
                         auto r = make_error_response(req.version(), req.keep_alive(),
                             http::status::internal_server_error,
                             "cannot open lora file", "io");
@@ -5260,7 +5269,6 @@ void handle_one_request(
                             off += static_cast<std::uint64_t>(got);
                         }
                     }
-                    ::close(fd);
                     if (!io_ok || !req.keep_alive()) break;
                     continue;
                 }

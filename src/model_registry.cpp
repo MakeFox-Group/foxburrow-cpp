@@ -405,10 +405,13 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
         }
 
         // ---- Anima (Cosmos-Predict2-2B) signatures ----
-        // The in-DiT llm_adapter is unique to Anima and rides under the
-        // model.diffusion_model. prefix (so the DiT must be classified BEFORE
-        // the SDXL has_unet_keys fallback).
-        if (k.rfind("model.diffusion_model.llm_adapter.", 0) == 0) {
+        // The in-DiT llm_adapter is unique to Anima. ComfyUI checkpoints carry
+        // it under model.diffusion_model. (so the DiT must be classified BEFORE
+        // the SDXL has_unet_keys fallback); the trainer's native export uses
+        // net. instead. Adding net. needs no classifier-version bump: no file
+        // with that prefix had been scanned anywhere before it was recognised.
+        if (k.rfind("model.diffusion_model.llm_adapter.", 0) == 0 ||
+            k.rfind("net.llm_adapter.", 0) == 0) {
             anima_dit_llm_adapter = true;
         }
         // Qwen-Image VAE (= Wan 2.1) has bare-key conv1/conv2 at the root — no

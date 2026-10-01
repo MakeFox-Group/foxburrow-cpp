@@ -108,7 +108,7 @@ enum class ModelKind {
     Flux2VAE,          // BFL AutoEncoder (z_channels=32 + BN normalize)
     Flux2TextEncoder,  // Qwen3-8B (hidden=4096, layers=36)
     // Anima (Cosmos-Predict2-2B) split files:
-    AnimaDiT,          // MiniTrainDIT + llm_adapter (model.diffusion_model.*, has llm_adapter.*)
+    AnimaDiT,          // MiniTrainDIT + llm_adapter (model.diffusion_model.* or net.*, has llm_adapter.*)
     AnimaVAE,          // Qwen-Image VAE (= Wan 2.1; conv1/conv2 + encoder/decoder, 16-ch)
     AnimaTextEncoder,  // Qwen3-0.6B (hidden=1024, layers=28)
     // WanDiT / WanVAE / WanTextEncoder are REMOVED with the family (plan 0.7).

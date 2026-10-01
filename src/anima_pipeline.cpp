@@ -384,6 +384,21 @@ ContentKey anima_dit_host_key(const PreparedGenerateHost& prepared, c10::ScalarT
                         ":" + stack_signature)};
     return key;
 }
+
+// Checkpoint tensor name -> AnimaDiT module name, or nullopt for a tensor the
+// module does not own. ComfyUI checkpoints store the DiT under
+// `model.diffusion_model.`; the trainer's native export stores it under `net.`
+// and also serialises the RoPE embedder's constant buffers (pos_embedder.seq /
+// dim_spatial_range / dim_temporal_range), which the module recomputes.
+std::optional<std::string> anima_dit_module_name(const std::string& name) {
+    for (const std::string_view prefix : {"model.diffusion_model.", "net."}) {
+        if (!name.starts_with(prefix)) continue;
+        auto stripped = name.substr(prefix.size());
+        if (stripped.starts_with("pos_embedder.")) return std::nullopt;
+        return stripped;
+    }
+    return std::nullopt;
+}
 } // namespace
 
 AnimaDitHostPlan plan_anima_dit_weights(const PreparedGenerateHost& prepared, c10::ScalarType dtype) {
@@ -392,13 +407,13 @@ AnimaDitHostPlan plan_anima_dit_weights(const PreparedGenerateHost& prepared, c1
     if (prepared.loras.empty()) return plan;
     const auto* file = &prepared.bundle.primary.header();
     Weights metadata(prepared.label, "", dtype, file->home_node());
-    const std::string prefix = "model.diffusion_model.";
     for (const auto& name : file->keys()) {
-        if (!name.starts_with(prefix)) continue;
+        const auto module_name = anima_dit_module_name(name);
+        if (!module_name) continue;
         const auto entry = file->get(name);
         const auto stored = safetensors_dtype_to_torch(entry->dtype);
         const auto representation = c10::isFloatingType(stored) ? dtype : stored;
-        metadata.insert(name.substr(prefix.size()), torch::empty(entry->shape,
+        metadata.insert(*module_name, torch::empty(entry->shape,
             torch::TensorOptions().device(torch::kMeta).dtype(representation)));
     }
     // CPU until Anima's DiT preparation is split around a GPU bake stage: this
@@ -419,13 +434,13 @@ std::shared_ptr<PreparedAnimaWeights> prepare_anima_dit_weights(
         const auto file = source.read();
         Weights clean(prepared.label, "", dtype, file->home_node());
         clean.set_storage_allocator(file->storage_allocator());
-        const std::string prefix = "model.diffusion_model.";
         for (const auto& name : file->keys()) {
-            if (!name.starts_with(prefix)) continue;
+            const auto module_name = anima_dit_module_name(name);
+            if (!module_name) continue;
             const auto stored = safetensors_dtype_to_torch(file->get(name)->dtype);
             auto value = file->materialize_ready(name, c10::isFloatingType(stored) ? dtype : stored);
             clean.retain_storage(file->storage_for(value.const_data_ptr()));
-            clean.insert(name.substr(prefix.size()), std::move(value));
+            clean.insert(*module_name, std::move(value));
         }
         std::vector<const void*> protected_sources;
         const auto protect = [&](const Weights& weights) {

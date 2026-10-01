@@ -63,7 +63,7 @@ class  QwenImageVAEImpl;  struct QwenImageVAE;
 // BOTH). Rectified-flow sampling with CFG (shift=3.0, multiplier=1.0).
 //
 // Bundle layout (same slots as Z-Image / Flux2):
-//   primary      → Anima DiT safetensors           (prefix model.diffusion_model.)
+//   primary      → Anima DiT safetensors           (prefix model.diffusion_model. or net.)
 //   vae          → Qwen-Image VAE safetensors       (bare keys)
 //   text_encoder → Qwen3-0.6B safetensors           (prefix model.)
 //

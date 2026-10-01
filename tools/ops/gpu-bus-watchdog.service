@@ -1,0 +1,11 @@
+[Unit]
+Description=Reboot the host when an NVIDIA GPU falls off the PCIe bus (Xid 79)
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/gpu-bus-watchdog.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

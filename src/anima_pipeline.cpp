@@ -74,6 +74,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <optional>
@@ -387,17 +388,120 @@ ContentKey anima_dit_host_key(const PreparedGenerateHost& prepared, c10::ScalarT
 
 // Checkpoint tensor name -> AnimaDiT module name, or nullopt for a tensor the
 // module does not own. ComfyUI checkpoints store the DiT under
-// `model.diffusion_model.`; the trainer's native export stores it under `net.`
-// and also serialises the RoPE embedder's constant buffers (pos_embedder.seq /
+// `model.diffusion_model.`, prefix-stripped ComfyUI saves use bare module
+// names, and the trainer's native export stores it under `net.`. Some files
+// also serialise the RoPE embedder's constant buffers (pos_embedder.seq /
 // dim_spatial_range / dim_temporal_range), which the module recomputes.
 std::optional<std::string> anima_dit_module_name(const std::string& name) {
-    for (const std::string_view prefix : {"model.diffusion_model.", "net."}) {
-        if (!name.starts_with(prefix)) continue;
-        auto stripped = name.substr(prefix.size());
-        if (stripped.starts_with("pos_embedder.")) return std::nullopt;
-        return stripped;
+    std::string stripped;
+    for (const std::string_view prefix : {"model.diffusion_model.", "net."})
+        if (name.starts_with(prefix)) { stripped = name.substr(prefix.size()); break; }
+    if (stripped.empty()) {
+        // Bare keys: only the DiT's own roots, so a bundled text encoder or VAE
+        // in some other layout can never be mistaken for DiT weights.
+        for (const std::string_view root : {"blocks.", "x_embedder.", "t_embedder.", "t_embedding_norm.",
+                                            "final_layer.", "llm_adapter.", "pos_embedder."})
+            if (name.starts_with(root)) { stripped = name; break; }
+        if (stripped.empty()) return std::nullopt;
+    }
+    if (stripped.starts_with("pos_embedder.")) return std::nullopt;
+    return stripped;
+}
+
+// Leading decimal index of `rest` when it is followed by `separator`, with the
+// number of characters it occupies.
+struct LeadingIndex { int value; std::size_t digits; };
+std::optional<LeadingIndex> leading_index(std::string_view rest, char separator) {
+    int value = 0;
+    std::size_t digits = 0;
+    while (digits < rest.size() && digits < 6 && rest[digits] >= '0' && rest[digits] <= '9')
+        value = value * 10 + (rest[digits++] - '0');
+    if (digits == 0 || digits >= rest.size() || rest[digits] != separator) return std::nullopt;
+    return LeadingIndex{value, digits};
+}
+
+// Transformer depth of an Anima DiT from its module names. The base model has
+// 28 blocks; depth-expanded variants (Anima-2.9B: 40) change nothing else.
+int anima_dit_block_count(const std::vector<std::string>& module_names) {
+    int count = 0;
+    for (const auto& name : module_names) {
+        if (!name.starts_with("blocks.")) continue;
+        if (const auto index = leading_index(std::string_view(name).substr(7), '.'))
+            count = std::max(count, index->value + 1);
+    }
+    if (count == 0) throw std::runtime_error("Anima DiT has no transformer blocks");
+    return count;
+}
+
+int anima_dit_block_count(const Weights& weights) {
+    return anima_dit_block_count(weights.keys());
+}
+
+// Anima-2.9B grew the 28-block base to 40 by inserting a copy after every few
+// blocks; the originals keep their order in the remaining slots. Positions are
+// the release's expand_manifest.json (Gazingstars123/Anima-2.9B).
+constexpr int kAnimaBaseBlocks = 28;
+constexpr int kAnima29BBlocks = 40;
+constexpr std::array<int, 12> kAnima29BInsertedPositions = {2, 5, 8, 11, 14, 17, 21, 24, 27, 30, 33, 36};
+
+int anima_29b_position_of_base_block(int base_index) {
+    int position = 0;
+    for (int seen = -1;; ++position) {
+        if (std::find(kAnima29BInsertedPositions.begin(), kAnima29BInsertedPositions.end(), position) !=
+            kAnima29BInsertedPositions.end())
+            continue;
+        if (++seen == base_index) return position;
+    }
+}
+
+// A LoRA key's DiT block index, in either spelling Anima LoRAs use, split into
+// the text before and after the index. llm_adapter blocks are a separate
+// module and never match.
+struct AnimaLoraBlockKey { int index; std::string head; std::string tail; };
+std::optional<AnimaLoraBlockKey> anima_lora_block_key(const std::string& key) {
+    for (const auto& [prefix, separator] : {std::pair<std::string_view, char>{"lora_unet_blocks_", '_'},
+                                            std::pair<std::string_view, char>{"diffusion_model.blocks.", '.'}}) {
+        if (!key.starts_with(prefix)) continue;
+        const std::string_view rest = std::string_view(key).substr(prefix.size());
+        const auto index = leading_index(rest, separator);
+        if (!index) return std::nullopt;
+        return AnimaLoraBlockKey{index->value, std::string(prefix), std::string(rest.substr(index->digits))};
     }
     return std::nullopt;
+}
+
+// A LoRA trained on the 28-block base names original block indices. Applied
+// by index to a 40-block model it would land on the wrong layers, so it is
+// re-addressed onto the originals' new positions. The renamed bag aliases the
+// master's tensors and storage; nothing is copied. A LoRA that already reaches
+// past block 27 was trained on the expanded layout and is used as-is.
+std::shared_ptr<const Weights> anima_lora_for_blocks(const std::shared_ptr<const Weights>& lora, int dit_blocks) {
+    if (dit_blocks != kAnima29BBlocks) return lora;
+    int highest = -1;
+    const auto keys = lora->keys();
+    for (const auto& key : keys)
+        if (const auto block = anima_lora_block_key(key)) highest = std::max(highest, block->index);
+    if (highest < 0 || highest >= kAnimaBaseBlocks) return lora;
+    auto remapped = std::make_shared<Weights>(lora->label() + "#anima-40", lora->prefix(), lora->dtype(),
+                                              lora->home_node());
+    for (const auto& key : keys) {
+        std::string target = key;
+        if (const auto block = anima_lora_block_key(key))
+            target = block->head + std::to_string(anima_29b_position_of_base_block(block->index)) + block->tail;
+        remapped->insert(std::move(target), *lora->get(key));
+    }
+    remapped->retain_shared_storage(*lora);
+    remapped->finalize();
+    spdlog::info("[anima-lora] '{}' targets the 28-block base; re-addressed onto the 40-block layout",
+                 lora->label());
+    return remapped;
+}
+
+std::vector<std::pair<std::shared_ptr<const Weights>, float>> anima_dit_loras(
+    const PreparedGenerateHost& prepared, int dit_blocks) {
+    auto loras = prepared.loras;
+    for (auto& [master, scale] : loras) { (void)scale; master = anima_lora_for_blocks(master, dit_blocks); }
+    return loras;
 }
 } // namespace
 
@@ -419,7 +523,8 @@ AnimaDitHostPlan plan_anima_dit_weights(const PreparedGenerateHost& prepared, c1
     // CPU until Anima's DiT preparation is split around a GPU bake stage: this
     // bake runs inside the shared generic host preparation, which never holds
     // an admitted card to merge on.
-    plan.bake = plan_host_bake_component(metadata, "lora_unet_", prepared.loras, false, BakeBackend::Cpu);
+    plan.bake = plan_host_bake_component(metadata, "lora_unet_",
+        anima_dit_loras(prepared, anima_dit_block_count(metadata)), false, BakeBackend::Cpu);
     return plan;
 }
 
@@ -442,6 +547,7 @@ std::shared_ptr<PreparedAnimaWeights> prepare_anima_dit_weights(
             clean.retain_storage(file->storage_for(value.const_data_ptr()));
             clean.insert(*module_name, std::move(value));
         }
+        const auto loras = anima_dit_loras(prepared, anima_dit_block_count(clean));
         std::vector<const void*> protected_sources;
         const auto protect = [&](const Weights& weights) {
             weights.for_each_host_alloc([&](const void* allocation, std::size_t, const void*) {
@@ -449,10 +555,10 @@ std::shared_ptr<PreparedAnimaWeights> prepare_anima_dit_weights(
             });
         };
         protect(clean);
-        for (const auto& [master, scale] : prepared.loras) { (void)scale; protect(*master); }
+        for (const auto& [master, scale] : loras) { (void)scale; protect(*master); }
         preparation.protect(protected_sources);
-        if (!prepared.loras.empty())
-            clean = bake_loras_into_component(clean, prepared.loras, "lora_unet_", preparation, plan.bake);
+        if (!loras.empty())
+            clean = bake_loras_into_component(clean, loras, "lora_unet_", preparation, plan.bake);
         else
             // Clean preparation only aliases the protected source storage;
             // no additional tensor allocation is required for publication.
@@ -501,7 +607,7 @@ AnimaDiT& AnimaPipeline::load_dit(
         [streamed](AnimaDiT& model, torch::Device dev, c10::ScalarType dtype, const std::shared_ptr<const Weights>& weights) {
             if (!weights) throw std::logic_error("Anima DiT lost its prepared master");
             ShapeModuleConstructionScope shape;
-            model = AnimaDiT();
+            model = AnimaDiT(2048, anima_dit_block_count(*weights));
             if (!streamed) {
                 const auto loaded = restore_module_from_host(*model, *weights, dev, dtype);
                 if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
@@ -1573,7 +1679,7 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
         {
             ShapeModuleConstructionScope shape;
             if (denoise) {
-                pipeline.impl_->dit = AnimaDiT();
+                pipeline.impl_->dit = AnimaDiT(2048, anima_dit_block_count(weights->weights));
                 pipeline.impl_->dit->to(torch::kMeta, compute_dtype);
                 pipeline.impl_->dit_loaded = true;
                 pipeline.impl_->dit_lora_sig = resolved_stack_sig(request.resolved_loras);

@@ -116,9 +116,10 @@ public:
     // module's SHAPE without the file. LoadFn cannot: it builds structure and
     // fills weights in one opaque call. Rather than split all 17 loaders at
     // once, a family opts in by passing this -- usually one line, e.g.
-    // `[](AnimaDiT& m, torch::Device, c10::ScalarType){ m = AnimaDiT(); }` for a
-    // fixed architecture, or a config-capturing lambda where the shape comes
-    // from the checkpoint (LTX reads dim/layers/heads from its metadata).
+    // `[](QwenImageVAE& m, torch::Device, c10::ScalarType){ m = QwenImageVAE(); }`
+    // for a fixed architecture, or a config-capturing lambda where the shape
+    // comes from the checkpoint (LTX reads dim/layers/heads from its metadata;
+    // the Anima DiT's block count comes from its weights).
     //
     // Absent => that family keeps today's behaviour exactly: LoadFn every time,
     // no master, host_bytes() 0. So conversion is incremental and a family that

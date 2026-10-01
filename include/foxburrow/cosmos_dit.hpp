@@ -196,6 +196,9 @@ TORCH_MODULE(LLMAdapter);
 
 // ---------- Full Anima DiT ----------
 struct AnimaDiTImpl : torch::nn::Module {
+    // Loaders pass num_blocks from the checkpoint: 28 for the base, 40 for
+    // Anima-2.9B. The defaults exist only because the generic component cache
+    // default-constructs its module holder before loading.
     AnimaDiTImpl(int model_channels = 2048,
                  int num_blocks = 28,
                  int num_heads = 16,

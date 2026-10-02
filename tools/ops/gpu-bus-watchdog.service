@@ -1,5 +1,9 @@
 [Unit]
 Description=Reboot the host on any sign that an NVIDIA GPU fell off the PCIe bus or the driver gave up on it
+# Start once the driver is up, so nvidia-smi cannot fail merely because the
+# module has not loaded yet. Ordering only: if persistenced itself fails (a
+# GPU dead at boot), the watchdog still starts and acts on it.
+After=nvidia-persistenced.service
 
 [Service]
 Type=simple

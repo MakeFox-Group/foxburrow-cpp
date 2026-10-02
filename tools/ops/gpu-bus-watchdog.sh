@@ -19,21 +19,28 @@
 #   4. AER: the fatal or non-fatal uncorrectable error total of the GPU or of
 #      its upstream port rose above its value at start.
 #
+#  NVML (`nvidia-smi -L`, ~10 ms with persistence mode on):
+#   5. nvidia-smi exits non-zero, reports "Unable to determine the device
+#      handle" / "Unknown Error" / "No devices were found" / that it cannot
+#      talk to the driver, lists fewer GPUs than the PCI bus holds, or hangs
+#      past NVSMI_TIMEOUT_SECONDS. The unit starts after nvidia-persistenced,
+#      so a driver that has not loaded yet at boot is never mistaken for this.
+#
 #  Driver (this boot's kernel log, from the journal; kernel transport and kern
 #  facility only, so no userspace write to /dev/kmsg can match. Not the ring
 #  buffer: the driver floods it with thousands of follow-up lines that push the
 #  first ones out within seconds -- that is how sucrose's fall at 2026-10-01
 #  20:54 went unseen for nine hours. Each poll scans the whole boot, ~20 ms):
-#   5. Xid 79 (fallen off the bus), 119 or 120 (GSP timeout / error).
-#   6. Xid 154 setting the recovery action to OS Reboot or Node Reboot.
-#   7. "GPU has fallen off the bus", "requiring os reboot to recover",
+#   6. Xid 79 (fallen off the bus), 119 or 120 (GSP timeout / error).
+#   7. Xid 154 setting the recovery action to OS Reboot or Node Reboot.
+#   8. "GPU has fallen off the bus", "requiring os reboot to recover",
 #      NV_ERR_GPU_IS_LOST, "Check whether GPU is present on the bus", a GSP or
 #      LibOS heartbeat timeout, "Consistently Bad TimeLo value ffffffff".
 #   ("refcntRequestReference_IMPL: Failed to enter state" is NOT a signal: the
 #   driver prints it on every boot, healthy ones included.)
 #
 #  Userspace (--burrow-log FILE, lines written after the watchdog started):
-#   8. cuInit returned CUDA_ERROR_UNKNOWN (999), or "no CUDA devices available".
+#   9. cuInit returned CUDA_ERROR_UNKNOWN (999), or "no CUDA devices available".
 #
 # On a signal: log it, sync (bounded, so a hung disk cannot block the reset),
 # then reboot immediately through sysrq.
@@ -50,6 +57,7 @@ set -u
 POLL_SECONDS=5
 SYNC_TIMEOUT_SECONDS=20
 READ_TIMEOUT_SECONDS=2
+NVSMI_TIMEOUT_SECONDS=15
 KERNEL_PATTERN='NVRM: (Xid \(PCI:[0-9A-Fa-f:.]+\): (79|119|120), |Xid \(PCI:[0-9A-Fa-f:.]+\): 154, GPU recovery action changed from .* to 0x[0-9A-Fa-f]+ \((OS|Node) Reboot\)|.*GPU has fallen off the bus|.*requiring os reboot to recover|.*NV_ERR_GPU_IS_LOST|.*Check whether GPU is present on the bus|.*(GSP RM|LibOS) heartbeat timed out|.*Consistently Bad TimeLo value ffffffff)'
 BURROW_PATTERN='Returning 999 \(CUDA_ERROR_UNKNOWN\) from cuInit|no CUDA devices available'
 
@@ -140,6 +148,20 @@ check_signals() {
             done
         done
     done
+    if [ "${#GPUS[@]}" -gt 0 ]; then
+        local out rc listed
+        out=$(timeout "$NVSMI_TIMEOUT_SECONDS" nvidia-smi -L 2>&1); rc=$?
+        if [ "$rc" = 124 ]; then
+            SIGNAL="nvidia-smi -L hung for ${NVSMI_TIMEOUT_SECONDS}s"; return
+        fi
+        hit=$(grep -m1 -iE "Unable to determine the device handle|Unknown Error|No devices were found|couldn't communicate with the NVIDIA driver" <<< "$out")
+        if [ -n "$hit" ]; then SIGNAL="nvidia-smi: '$hit'"; return; fi
+        if [ "$rc" != 0 ]; then SIGNAL="nvidia-smi -L exited $rc: '$(head -1 <<< "$out")'"; return; fi
+        listed=$(grep -c '^GPU [0-9]' <<< "$out")
+        if [ "$listed" -lt "${#GPUS[@]}" ]; then
+            SIGNAL="nvidia-smi lists $listed of ${#GPUS[@]} GPUs"; return
+        fi
+    fi
     hit=$(journalctl -k -b 0 SYSLOG_FACILITY=0 --no-pager -q -o cat 2>/dev/null | kernel_match)
     if [ -n "$hit" ]; then SIGNAL="kernel: '$hit'"; return; fi
     if [ -n "$BURROW_LOG" ] && [ -f "$BURROW_LOG" ]; then
@@ -151,7 +173,7 @@ check_signals() {
     fi
 }
 
-describe="config space, link and AER of: ${GPUS[*]:-none}; kernel log${BURROW_LOG:+; burrow log $BURROW_LOG}"
+describe="config space, link and AER of: ${GPUS[*]:-none}; nvidia-smi -L; kernel log${BURROW_LOG:+; burrow log $BURROW_LOG}"
 
 if [ "$CHECK_ONCE" = 1 ]; then
     echo "checks: $describe"

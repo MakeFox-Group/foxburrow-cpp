@@ -170,8 +170,28 @@ std::vector<double> make_beta57_sigmas(int steps) {
     return sig;
 }
 
+// Karras schedule (k-diffusion get_sigmas_karras, rho=7) over this model's flow
+// sigma range, as ComfyUI's "karras" scheduler computes it for
+// ModelSamplingDiscreteFlow(shift=3): sigma_max = 1.0 and sigma_min = the shifted
+// first of its 1000 timesteps. Spends more of the steps at low noise.
+std::vector<double> make_karras_sigmas(int steps) {
+    const double rho = 7.0;
+    const double sigma_max = 1.0;
+    const double sigma_min = time_snr_shift(3.0, 1.0 / 1000.0);
+    const double max_inv = std::pow(sigma_max, 1.0 / rho);
+    const double min_inv = std::pow(sigma_min, 1.0 / rho);
+    std::vector<double> sig;
+    sig.reserve(steps + 1);
+    for (int i = 0; i < steps; ++i) {
+        const double ramp = steps > 1 ? static_cast<double>(i) / (steps - 1) : 0.0;
+        sig.push_back(std::pow(max_inv + ramp * (min_inv - max_inv), rho));
+    }
+    sig.push_back(0.0);
+    return sig;
+}
+
 // The rectified-flow sigma trajectory the DiT sampling walks, honoring `scheduler`
-// (beta57 vs default) AND — for img2img/hires — truncated to start partway down the
+// (default, beta57 or karras) AND — for img2img/hires — truncated to start partway down the
 // schedule per `strength`. Both the init-latent mix (which needs sigma_start) and the
 // sampler (which walks the whole vector) call this so they agree by construction.
 // `truncate=false` returns the full [steps+1] schedule; truncate keeps the low-noise
@@ -196,7 +216,9 @@ std::vector<double> build_anima_schedule_core(const std::string& scheduler, int 
     for (char c : scheduler)
         if (c != ' ' && c != '-' && c != '_')
             sched_norm += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    auto sig = (sched_norm == "beta57") ? make_beta57_sigmas(steps) : make_sigmas(steps);
+    auto sig = sched_norm == "beta57" ? make_beta57_sigmas(steps)
+             : sched_norm == "karras" ? make_karras_sigmas(steps)
+             : make_sigmas(steps);
     if (truncate) {
         const float s = std::clamp(strength, 0.0f, 1.0f);
         const int   N = static_cast<int>(sig.size());   // steps + 1

@@ -293,23 +293,25 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
         };
         m["sdxl"] = sdxl;
         m["sd15"] = sdxl;
-        // Anima (flow-match DiT). Only the DETERMINISTIC k-diffusion samplers are
-        // convention-independent and correct here (they use just denoised + sigmas).
-        // The ancestral/SDE variants need the rectified-flow noise scaling
-        // (alpha = 1 - sigma) — NOT ported yet — so they are NOT offered; Euler A
-        // maps to Euler in the pipeline. The sigma schedule is the family's fixed
-        // rectified-flow schedule (not user-selectable), so scheduler = "".
-        // Each offered with the default rectified-flow schedule and the beta57
-        // schedule (Beta(0.5,0.7), the model author's recommended painterly curve).
+        // Anima (flow-match DiT). Euler a and ER SDE use the rectified-flow
+        // ancestral/SDE noise scaling (alpha = 1 - sigma) in the pipeline. Each
+        // sampler is offered with three sigma schedules over the flow range: the
+        // default (SGM-uniform, ""), beta57 (Beta(0.5,0.7), the model author's
+        // recommended painterly curve) and karras (rho=7, ComfyUI's karras
+        // scheduler on a flow model).
         const std::vector<SamplerOption> anima = {
             {"er_sde",   "",       "ER SDE",            false},
             {"er_sde",   "beta57", "ER SDE (beta57)",   false},
+            {"er_sde",   "karras", "ER SDE Karras",     false},
             {"euler",    "",       "Euler",             false},
             {"euler",    "beta57", "Euler (beta57)",    false},
+            {"euler",    "karras", "Euler Karras",      false},
             {"euler_a",  "",       "Euler a",           false},
             {"euler_a",  "beta57", "Euler a (beta57)",  false},
+            {"euler_a",  "karras", "Euler a Karras",    false},
             {"dpmpp_2m", "",       "DPM++ 2M",          false},
             {"dpmpp_2m", "beta57", "DPM++ 2M (beta57)", false},
+            {"dpmpp_2m", "karras", "DPM++ 2M Karras",   false},
             // Heun (and any predictor-corrector / 2-eval-per-step sampler) is DISABLED for Anima:
             // it calls the model twice per step, which FBCache (a per-step block cache, default-on
             // for Anima) can't track — the mismatched predictor/corrector states diverge to a black

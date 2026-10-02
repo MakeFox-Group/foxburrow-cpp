@@ -284,6 +284,8 @@ find_package(nlohmann_json REQUIRED)
 find_package(Threads REQUIRED)
 find_package(PNG REQUIRED)
 find_package(OpenSSL REQUIRED)
+# ICU: Unicode regex (\p{L}, lookahead) and NFC for the Qwen3 pre-tokenizer.
+find_package(ICU REQUIRED COMPONENTS uc i18n)
 
 # Override the system allocator with jemalloc. With 100+ threads (hashers,
 # loaders, OpenMP) churning model-tensor allocations, glibc malloc's per-arena
@@ -532,6 +534,8 @@ target_link_libraries(foxburrow_core PUBLIC
     nlohmann_json::nlohmann_json
     OpenSSL::Crypto
     PNG::PNG
+    ICU::uc
+    ICU::i18n
     ${FDK_AAC_LIBRARY}
     spdlog::spdlog_header_only
     # NVML — thermal/power throttle probe. Linked dynamically because
@@ -878,3 +882,6 @@ target_link_libraries(geglu_check PRIVATE foxburrow_core Threads::Threads)
 
 add_executable(ltx_temporal_check EXCLUDE_FROM_ALL tests/ltx_temporal_check.cpp)
 target_link_libraries(ltx_temporal_check PRIVATE foxburrow_core Threads::Threads)
+
+add_executable(anima_tok_check EXCLUDE_FROM_ALL tools/anima_tok_check.cpp)
+target_link_libraries(anima_tok_check PRIVATE foxburrow_core Threads::Threads)

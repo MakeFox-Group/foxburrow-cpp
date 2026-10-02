@@ -2,6 +2,9 @@
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <unicode/normalizer2.h>
+#include <unicode/uchar.h>
+#include <unicode/unistr.h>
 
 #include <algorithm>
 #include <fstream>
@@ -55,29 +58,38 @@ inline bool is_ascii_ws(char ch) {
 // The Metaspace replacement character U+2581 ("▁"), as UTF-8 bytes.
 static const std::string kMeta = "\xE2\x96\x81";
 
-std::string T5Tokenizer::normalize_and_metaspace(const std::string& text) {
-    // BEST-EFFORT normalization. The shipped normalizer is
+// SentencePiece's nmt_nfkc, the rule set T5's Precompiled charsmap encodes:
+// NFKC, every whitespace code point (including tab, newline and the Unicode
+// space separators) folded to U+0020, and other control and format characters
+// (zero-width space, BOM, ...) removed.
+std::string T5Tokenizer::nmt_nfkc(const std::string& text) {
+    UErrorCode status = U_ZERO_ERROR;
+    const auto* nfkc = icu::Normalizer2::getNFKCInstance(status);
+    if (U_FAILURE(status)) throw std::runtime_error(std::string("t5 NFKC normalizer: ") + u_errorName(status));
+    const auto folded = nfkc->normalize(icu::UnicodeString::fromUTF8(text), status);
+    if (U_FAILURE(status)) throw std::runtime_error(std::string("t5 NFKC normalize: ") + u_errorName(status));
+    icu::UnicodeString cleaned;
+    for (int32_t i = 0; i < folded.length();) {
+        const UChar32 cp = folded.char32At(i);
+        i += U16_LENGTH(cp);
+        const auto type = u_charType(cp);
+        if (u_isUWhiteSpace(cp)) cleaned.append(static_cast<UChar32>(0x20));
+        else if (type != U_CONTROL_CHAR && type != U_FORMAT_CHAR) cleaned.append(cp);
+    }
+    std::string out;
+    cleaned.toUTF8String(out);
+    return out;
+}
+
+std::string T5Tokenizer::normalize_and_metaspace(const std::string& raw) {
+    // The shipped normalizer is
     //   Sequence[ Precompiled(charsmap), Strip(right), Replace(/ {2,}/ -> "▁") ]
-    // followed by the Metaspace pre-tokenizer. We reproduce every node EXCEPT the
-    // Precompiled SentencePiece charsmap:
-    //
-    //   * Precompiled(charsmap)  -> SKIPPED. That map is the NFKC-ish Unicode fold
-    //     (full-width forms, compatibility chars, combining sequences, exotic
-    //     spaces, control-char stripping). Implementing it needs the ~250 KB
-    //     precompiled blob and is out of scope. It is APPROXIMATED AS IDENTITY:
-    //       - we do NOT lowercase (T5 is cased),
-    //       - ASCII is left unchanged,
-    //     so ASCII / Danbooru-tag / typical English prompts match HF exactly;
-    //     exotic Unicode input may diverge from HF `T5TokenizerFast`.
-    //
-    //   * Strip(right) + Replace(/ {2,}/ -> "▁") + Metaspace(space -> "▁"):
-    //     these three fold into one pass — every maximal run of ASCII whitespace
-    //     collapses to a single "▁", trailing whitespace is dropped, and a single
-    //     leading "▁" is guaranteed (Metaspace add_prefix_space,
-    //     prepend_scheme="first"). Note SentencePiece's charsmap +
-    //     remove_extra_whitespaces normalizes tab/newline to space, so we treat
-    //     ALL ascii whitespace (not just U+0020) as a space here; this handles
-    //     multi-line prompts gracefully.
+    // followed by the Metaspace pre-tokenizer (add_prefix_space,
+    // prepend_scheme="first"). Precompiled is nmt_nfkc above. The other three
+    // fold into one pass: every maximal whitespace run collapses to a single
+    // "▁", trailing whitespace is dropped, and one leading "▁" is guaranteed —
+    // except for text that is empty after stripping, which stays empty.
+    const std::string text = nmt_nfkc(raw);
     std::string out;
     out.reserve(text.size() + kMeta.size());
     bool pending_ws = false;
@@ -93,6 +105,7 @@ std::string T5Tokenizer::normalize_and_metaspace(const std::string& text) {
         out.push_back(ch);
         pending_ws = false;
     }
+    if (out.empty()) return out;
     // Metaspace prepend (add_prefix_space, prepend_scheme="first"): ensure the
     // string begins with exactly one "▁".
     if (out.compare(0, kMeta.size(), kMeta) != 0) out = kMeta + out;
@@ -223,6 +236,11 @@ std::vector<std::int64_t> T5Tokenizer::encode(const std::string& text) const {
         i = prev;
     }
     std::reverse(ids.begin(), ids.end());
+    // Hugging Face's Unigram model fuses a run of unknown code points into a
+    // single <unk> (fuse_unk, on by default).
+    ids.erase(std::unique(ids.begin(), ids.end(),
+                          [&](std::int64_t a, std::int64_t b) { return a == unk_id_ && b == unk_id_; }),
+              ids.end());
 
     if (add_eos) ids.push_back(eos_id());  // trailing </s>
     return ids;

@@ -56,8 +56,10 @@ private:
         float        score;  // Unigram log-probability
     };
 
-    // Best-effort SentencePiece normalization + Metaspace -> the UTF-8 string the
-    // Viterbi lattice runs on. See the .cpp for exactly what is / isn't done.
+    // SentencePiece nmt_nfkc normalization (the Precompiled charsmap's rules).
+    static std::string nmt_nfkc(const std::string& text);
+    // The full normalizer + Metaspace -> the UTF-8 string the Viterbi lattice
+    // runs on.
     static std::string normalize_and_metaspace(const std::string& text);
 
     // NORMAL pieces only, keyed by the raw UTF-8 piece string (U+2581 for space).

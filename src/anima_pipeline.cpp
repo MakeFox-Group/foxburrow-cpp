@@ -777,12 +777,21 @@ std::shared_ptr<const PreparedAnimaText> prepare_anima_text(
     std::unordered_map<std::string, std::size_t> indices;
     const auto add = [&](const std::string& prompt) {
         if (const auto found = indices.find(prompt); found != indices.end()) return found->second;
+        // ComfyUI AnimaTokenizer parity: both streams tokenize each weighted
+        // segment on its own (so "a (fox:1.3)" is "a " then "fox", not "a fox"),
+        // skip empty segments, and pad to min_length 1 — Qwen3 with its pad
+        // token 151643, T5 by its trailing end token. Qwen weights are always
+        // 1.0; T5 carries the emphasis weight. BREAK separates like a space.
+        constexpr std::int64_t kQwenPad = 151643;
         PreparedAnimaPrompt tokens;
         tokens.text = prompt;
-        std::string clean;
         for (const auto& fragment : parse_attention(prompt)) {
-            if (fragment.text == "BREAK") { clean += ' '; continue; }
-            clean += fragment.text;
+            if (fragment.text.empty()) continue;
+            if (fragment.text == "BREAK") {
+                for (const auto id : qwen.encode(" ")) tokens.qwen_ids.push_back(id);
+                continue;
+            }
+            for (const auto id : qwen.encode(fragment.text)) tokens.qwen_ids.push_back(id);
             auto ids = t5.encode(fragment.text);
             if (!ids.empty() && ids.back() == t5.eos_id()) ids.pop_back();
             for (const auto id : ids) {
@@ -790,9 +799,9 @@ std::shared_ptr<const PreparedAnimaText> prepare_anima_text(
                 tokens.t5_weights.push_back(fragment.weight);
             }
         }
+        if (tokens.qwen_ids.empty()) tokens.qwen_ids.push_back(kQwenPad);
         tokens.t5_ids.push_back(t5.eos_id());
         tokens.t5_weights.push_back(1.0f);
-        tokens.qwen_ids = qwen.encode(clean);
         tokens.qwen_offset = result->qwen_tokens;
         tokens.t5_offset = result->t5_tokens;
         if (tokens.qwen_ids.size() > static_cast<std::size_t>(INT64_MAX - result->qwen_tokens) ||
@@ -852,9 +861,9 @@ AnimaPipeline::SingleCond AnimaPipeline::encode_one(const PreparedAnimaPrompt& p
         {1, static_cast<std::int64_t>(prompt.t5_ids.size())}, torch::TensorOptions().dtype(torch::kInt64));
     const auto weights = torch::from_blob(const_cast<float*>(prompt.t5_weights.data()),
         {1, static_cast<std::int64_t>(prompt.t5_weights.size())}, torch::TensorOptions().dtype(torch::kFloat32));
-    auto hidden = prompt.qwen_ids.empty()
-        ? torch::empty({1, 0, 1024}, torch::TensorOptions().device(impl_->device).dtype(impl_->dtype))
-        : q->norm->forward(q->encode_penultimate(transfer_prepared_tensor(qids, impl_->device)));
+    if (prompt.qwen_ids.empty())
+        throw std::logic_error("Anima prompt has no Qwen3 tokens; prepare_anima_text pads to one");
+    auto hidden = q->norm->forward(q->encode_penultimate(transfer_prepared_tensor(qids, impl_->device)));
     return {std::move(hidden), transfer_prepared_tensor(tids, impl_->device), transfer_prepared_tensor(weights, impl_->device)};
 }
 

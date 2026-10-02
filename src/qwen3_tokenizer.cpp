@@ -3,12 +3,60 @@
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <unicode/normalizer2.h>
+#include <unicode/regex.h>
+#include <unicode/unistr.h>
 
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 
 namespace foxburrow {
+
+namespace {
+// Hugging Face Qwen2/Qwen3 pre-tokenization, as tokenizer.json declares it: an
+// NFC normalizer, then a Split on this regex with "Isolated" behaviour (every
+// match, and any unmatched gap, is its own piece). Each piece is then
+// byte-level mapped and BPE-merged on its own. \p{L}/\p{N} and the (?!\S)
+// lookahead need a Unicode regex engine, hence ICU.
+std::vector<std::string> qwen_pretokenize(const std::string& text) {
+    static const std::unique_ptr<icu::RegexPattern> pattern = [] {
+        UErrorCode status = U_ZERO_ERROR;
+        std::unique_ptr<icu::RegexPattern> p(icu::RegexPattern::compile(
+            icu::UnicodeString::fromUTF8(
+                R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)"),
+            0, status));
+        if (U_FAILURE(status)) throw std::runtime_error(std::string("qwen3 pre-tokenizer regex: ") + u_errorName(status));
+        return p;
+    }();
+    UErrorCode status = U_ZERO_ERROR;
+    const auto* nfc = icu::Normalizer2::getNFCInstance(status);
+    if (U_FAILURE(status)) throw std::runtime_error(std::string("qwen3 NFC normalizer: ") + u_errorName(status));
+    const auto normalized = nfc->normalize(icu::UnicodeString::fromUTF8(text), status);
+    if (U_FAILURE(status)) throw std::runtime_error(std::string("qwen3 NFC normalize: ") + u_errorName(status));
+
+    std::unique_ptr<icu::RegexMatcher> matcher(pattern->matcher(normalized, status));
+    if (U_FAILURE(status)) throw std::runtime_error(std::string("qwen3 pre-tokenizer matcher: ") + u_errorName(status));
+    std::vector<std::string> pieces;
+    const auto piece = [&](int32_t begin, int32_t end) {
+        std::string utf8;
+        normalized.tempSubStringBetween(begin, end).toUTF8String(utf8);
+        pieces.push_back(std::move(utf8));
+    };
+    int32_t last = 0;
+    while (matcher->find(status)) {
+        const int32_t begin = matcher->start(status), end = matcher->end(status);
+        if (U_FAILURE(status)) throw std::runtime_error(std::string("qwen3 pre-tokenizer match: ") + u_errorName(status));
+        if (begin > last) piece(last, begin);
+        if (end > begin) piece(begin, end);
+        last = end;
+    }
+    if (U_FAILURE(status)) throw std::runtime_error(std::string("qwen3 pre-tokenizer scan: ") + u_errorName(status));
+    if (last < normalized.length()) piece(last, normalized.length());
+    return pieces;
+}
+}  // namespace
 
 // Build the GPT-2 / Qwen byte-level byte-encoder mapping. Maps every byte
 // 0..255 to a printable Unicode code point. The exact algorithm:
@@ -169,68 +217,40 @@ std::vector<std::int64_t> Qwen3Tokenizer::encode(const std::string& text) const 
     std::vector<std::int64_t> ids;
     ids.reserve(text.size());
 
-    std::size_t i = 0;
+    // Special tokens are split out verbatim first, as Hugging Face does for
+    // added tokens; the text between them is normalized, pre-tokenized and
+    // BPE-encoded piece by piece.
+    const auto encode_text = [&](const std::string& segment) {
+        if (segment.empty()) return;
+        for (const auto& word : qwen_pretokenize(segment)) {
+            std::string mapped;
+            for (unsigned char c : word) {
+                auto it = byte_to_unicode_.find(c);
+                if (it != byte_to_unicode_.end()) mapped += it->second;
+            }
+            for (auto& p : bpe(mapped)) {
+                auto it = token_to_id_.find(p);
+                if (it != token_to_id_.end()) ids.push_back(it->second);
+                else spdlog::warn("qwen3 tokenizer: unknown subword '{}' (skipped)", p);
+            }
+        }
+    };
+    std::size_t i = 0, segment_start = 0;
     while (i < text.size()) {
-        // Try matching a special token at this position first.
         bool matched_special = false;
         for (const auto& [stok, sid] : special_tokens_) {
             if (text.compare(i, stok.size(), stok) == 0) {
+                encode_text(text.substr(segment_start, i - segment_start));
                 ids.push_back(sid);
                 i += stok.size();
+                segment_start = i;
                 matched_special = true;
                 break;
             }
         }
-        if (matched_special) continue;
-
-        // Pre-tokenize a "word" up to the next whitespace or special token.
-        // Qwen3/GPT-style pre-tokenizer is more complex (regex-based), but for
-        // our use case the simple split-on-whitespace + leading-space marker
-        // works for prompts. Each chunk gets BPE-encoded individually.
-        std::size_t word_start = i;
-        while (i < text.size() && text[i] != ' ' && text[i] != '\n' && text[i] != '\t') {
-            ++i;
-        }
-        // Include one leading space if present (GPT-style "▁" marker is the
-        // byte-level encoded space, which becomes "Ġ" in the byte_to_unicode
-        // table — character 0x120 in our marker space).
-        std::size_t word_end = i;
-        if (word_end == word_start && i < text.size()) {
-            // i was already at whitespace. Do NOT emit the space as a standalone
-            // pre-token: in the reference Qwen3/GPT-2 byte-level BPE pre-tokenizer
-            // an inter-word space is encoded EXACTLY ONCE, as the leading "Ġ"
-            // marker of the FOLLOWING word (handled below at the leading-space
-            // attach). Emitting it here too would double-encode every inter-word
-            // space, producing wrong token ids for multi-word prompts. Just skip
-            // past the whitespace; the next word picks it up as its "Ġ" prefix.
-            ++i;
-            continue;
-        }
-
-        std::string word = text.substr(word_start, word_end - word_start);
-        // If the previous emitted text had a trailing space, attach it as the
-        // leading marker for this word — GPT-2/Qwen convention.
-        if (word_start > 0 && (text[word_start - 1] == ' ')) {
-            word = " " + word;
-        }
-
-        // Byte-encode the word.
-        std::string mapped;
-        for (unsigned char c : word) {
-            auto it = byte_to_unicode_.find(c);
-            if (it != byte_to_unicode_.end()) mapped += it->second;
-        }
-
-        auto pieces = bpe(mapped);
-        for (auto& p : pieces) {
-            auto it = token_to_id_.find(p);
-            if (it != token_to_id_.end()) {
-                ids.push_back(it->second);
-            } else {
-                spdlog::warn("qwen3 tokenizer: unknown subword '{}' (skipped)", p);
-            }
-        }
+        if (!matched_special) ++i;
     }
+    encode_text(text.substr(segment_start));
     return ids;
 }
 

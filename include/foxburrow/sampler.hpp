@@ -208,11 +208,15 @@ torch::Tensor sample_euler_ancestral_rf(
 // Extended Reverse-time SDE solver for RECTIFIED-FLOW models (ComfyUI
 // sample_er_sde). Flow-match-native (half-logSNR via logit; alpha = 1 - sigma).
 // max_stage 1/2/3 = Euler / 2nd / 3rd order. Flow-match only.
+// first_sigma replaces a first sigma >= 1 (whose logit is infinite); ComfyUI's
+// offset_first_sigma_for_snr uses the model's percent_to_sigma(1e-4), which for
+// ModelSamplingDiscreteFlow is time_snr_shift(shift, 1 - 1e-4). The replacement
+// is also the sigma the first model call sees.
 torch::Tensor sample_er_sde_rf(
     const torch::Tensor& x_init, const torch::Tensor& sigmas,
     const DenoiseFn& denoise,
-    at::Generator* generator = nullptr,
-    double s_noise = 1.0, int max_stage = 3);
+    at::Generator* generator,
+    double s_noise, int max_stage, double first_sigma);
 
 // Heun's method (Karras et al. 2022, Algorithm 2). Same churn parameters as
 // sample_euler; no-op at A1111's defaults.

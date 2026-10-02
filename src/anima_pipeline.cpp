@@ -1419,7 +1419,9 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
                  req.sampler, anima_scheduler(req), sig.size(), sig.empty() ? 0.0 : sig[0],
                  sig.size() > 1 ? sig[1] : 0.0);
     if (is_er_sde)
-        x_final = sample_er_sde_rf(x_init, sigmas, denoise, &gen, refine_s_noise, /*max_stage=*/3);
+        // First-sigma offset = ModelSamplingDiscreteFlow(shift 3).percent_to_sigma(1e-4).
+        x_final = sample_er_sde_rf(x_init, sigmas, denoise, &gen, refine_s_noise, /*max_stage=*/3,
+                                   time_snr_shift(3.0, 1.0 - 1e-4));
     else if (sampler_choice == Sampler::EulerA)
         x_final = sample_euler_ancestral_rf(x_init, sigmas, denoise, &gen, refine_eta, refine_s_noise);
     else

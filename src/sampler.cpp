@@ -542,7 +542,8 @@ torch::Tensor sample_er_sde_rf(
     const DenoiseFn& denoise,
     at::Generator* generator,
     double s_noise,
-    int max_stage)
+    int max_stage,
+    double first_sigma)
 {
     auto x = x_init.clone();
     const double s_noise_eff = s_noise;   // fixed s_noise at all resolutions (ComfyUI parity — see note up top)
@@ -550,8 +551,9 @@ torch::Tensor sample_er_sde_rf(
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     std::vector<double> s(N + 1);
     for (int64_t i = 0; i <= N; ++i) s[i] = sig_cpu[i].item<double>();
-    // offset_first_sigma_for_snr: sigma=1 → logit(1)=+inf; nudge it just below 1.
-    if (s[0] >= 1.0) s[0] = 1.0 - 1e-4;
+    // offset_first_sigma_for_snr: sigma=1 → logit(1)=+inf; the caller supplies
+    // the model's percent_to_sigma(1e-4).
+    if (N > 0 && s[0] >= 1.0) s[0] = first_sigma;
     // er_lambda = exp(-half_log_snr) = sigma/(1-sigma) for CONST model sampling.
     std::vector<double> el(N + 1);
     for (int64_t i = 0; i <= N; ++i)

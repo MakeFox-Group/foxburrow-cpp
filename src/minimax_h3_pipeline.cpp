@@ -797,7 +797,9 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
             return torch::cat({(video - vv * sigma).reshape({1, -1}),
                                (audio - va * sigma).reshape({1, -1})}, 1);
         };
-        auto out = sample_er_sde_rf(packed, schedule, denoise, nullptr, 1.0, 3);
+        // H3 keeps its established first-sigma offset; ComfyUI would use its
+        // model's percent_to_sigma(1e-4) here (the Anima path does).
+        auto out = sample_er_sde_rf(packed, schedule, denoise, nullptr, 1.0, 3, 1.0 - 1e-4);
         x_v = out.narrow(1, 0, vn).reshape(vshape);
         x_a = out.narrow(1, vn, out.size(1) - vn).reshape(ashape);
     } else {

@@ -461,7 +461,6 @@ add_library(foxburrow_core STATIC
     src/host_block_source.cpp
     src/block_prefetcher.cpp
     src/fp8_native.cpp
-    src/sampler_resource_plan.cpp
     src/meta_operator_plan.cpp
     src/sampler.cpp
     src/brownian_tree.cpp

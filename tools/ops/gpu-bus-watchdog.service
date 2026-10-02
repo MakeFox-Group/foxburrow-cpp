@@ -1,9 +1,9 @@
 [Unit]
-Description=Reboot the host when an NVIDIA GPU falls off the PCIe bus (Xid 79)
+Description=Reboot the host on any sign that an NVIDIA GPU fell off the PCIe bus or the driver gave up on it
 
 [Service]
 Type=simple
-ExecStart=/usr/local/sbin/gpu-bus-watchdog.sh
+ExecStart=/usr/local/sbin/gpu-bus-watchdog.sh --burrow-log /home/makefoxbot/foxburrow-cpp/logs/foxburrowd.log
 Restart=always
 RestartSec=5
 

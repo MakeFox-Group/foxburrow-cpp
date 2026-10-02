@@ -1,54 +1,173 @@
 #!/bin/bash
-# Reboots the host when the NVIDIA driver reports that a GPU has fallen off
-# the PCIe bus (Xid 79). Nothing else triggers it: no other Xid, no CUDA
-# error, no daemon failure.
+# Reboots the host the moment ANY signal says an NVIDIA GPU has fallen off the
+# PCIe bus or that the driver has given up on it. Such a GPU never comes back
+# without a reset: on 2026-09-29 sucrose's 5090 dropped off the bus and the
+# burrow crash-looped on cuInit error 999 for 56 hours until the host was reset
+# by hand.
 #
-# A GPU in that state never comes back without a reset: on 2026-09-29 sucrose's
-# 5090 dropped off the bus and the burrow crash-looped on cuInit error 999 for
-# 56 hours until the host was reset by hand.
+# Every POLL_SECONDS every check below runs; any single bad signal triggers.
 #
-# Every POLL_SECONDS this boot's kernel log is searched for exactly the two
-# lines the driver prints for this event:
-#   NVRM: Xid (PCI:0000:08:00): 79, GPU has fallen off the bus.
-#   NVRM: GPU 0000:08:00.0: GPU has fallen off the bus.
-# The source is the journal (kernel transport, kern facility only, so no
-# userspace write to /dev/kmsg can match), NOT the kernel ring buffer: the
-# driver follows Xid 79 with thousands of API_GPU_ATTACHED_SANITY_CHECK lines
-# that push it out of the ring buffer within seconds. That is how sucrose's
-# second fall at 2026-10-01 20:54 went unseen for nine hours. Each poll scans
-# the whole current boot (`-b 0`, so every match is this boot's); the journal
-# indexes by facility, so that takes ~20 ms even after a flood.
+#  Hardware (sysfs reads; none touches the NVIDIA driver or its lock):
+#   1. PCI config space: the vendor ID of every NVIDIA display device present
+#      at start must still read 10de. A device off the bus answers all ones
+#      (ffff) -- the driver detects the condition the same way ("Failed GPU
+#      reg read: 0xffffffff"). All ones only counts outside D3cold, the one
+#      legitimate state that also reads all ones.
+#   2. The device was removed from the PCI bus.
+#   3. The PCIe link is down: width 0 or speed Unknown. (A slow link speed is
+#      normal idle power saving and is not a signal.)
+#   4. AER: the fatal or non-fatal uncorrectable error total of the GPU or of
+#      its upstream port rose above its value at start.
 #
-# On a match: log it, sync (bounded, so a hung disk cannot block the reset),
+#  Driver (this boot's kernel log, from the journal; kernel transport and kern
+#  facility only, so no userspace write to /dev/kmsg can match. Not the ring
+#  buffer: the driver floods it with thousands of follow-up lines that push the
+#  first ones out within seconds -- that is how sucrose's fall at 2026-10-01
+#  20:54 went unseen for nine hours. Each poll scans the whole boot, ~20 ms):
+#   5. Xid 79 (fallen off the bus), 119 or 120 (GSP timeout / error).
+#   6. Xid 154 setting the recovery action to OS Reboot or Node Reboot.
+#   7. "GPU has fallen off the bus", "requiring os reboot to recover",
+#      NV_ERR_GPU_IS_LOST, "Check whether GPU is present on the bus", a GSP or
+#      LibOS heartbeat timeout, "Consistently Bad TimeLo value ffffffff".
+#   ("refcntRequestReference_IMPL: Failed to enter state" is NOT a signal: the
+#   driver prints it on every boot, healthy ones included.)
+#
+#  Userspace (--burrow-log FILE, lines written after the watchdog started):
+#   8. cuInit returned CUDA_ERROR_UNKNOWN (999), or "no CUDA devices available".
+#
+# On a signal: log it, sync (bounded, so a hung disk cannot block the reset),
 # then reboot immediately through sysrq.
 #
-#   gpu-bus-watchdog.sh            run the watchdog (as root, from systemd)
-#   gpu-bus-watchdog.sh --test F   report whether file F contains a trigger line;
-#                                  never syncs or reboots
+#   gpu-bus-watchdog.sh [--burrow-log FILE]   run (as root, from systemd)
+#   gpu-bus-watchdog.sh --check-once [--burrow-log FILE]
+#                                  evaluate every check now, print each result
+#   gpu-bus-watchdog.sh --test F         does log file F contain a trigger line?
+#   gpu-bus-watchdog.sh --test-config F  does PCI config file F read as gone?
+#   (--check-once and the --test modes never sync or reboot)
 
 set -u
 
 POLL_SECONDS=5
 SYNC_TIMEOUT_SECONDS=20
-PATTERN='NVRM: (Xid \(PCI:[0-9A-Fa-f:.]+\): 79, |GPU [0-9A-Fa-f:.]+: GPU has fallen off the bus\.)'
+READ_TIMEOUT_SECONDS=2
+KERNEL_PATTERN='NVRM: (Xid \(PCI:[0-9A-Fa-f:.]+\): (79|119|120), |Xid \(PCI:[0-9A-Fa-f:.]+\): 154, GPU recovery action changed from .* to 0x[0-9A-Fa-f]+ \((OS|Node) Reboot\)|.*GPU has fallen off the bus|.*requiring os reboot to recover|.*NV_ERR_GPU_IS_LOST|.*Check whether GPU is present on the bus|.*(GSP RM|LibOS) heartbeat timed out|.*Consistently Bad TimeLo value ffffffff)'
+BURROW_PATTERN='Returning 999 \(CUDA_ERROR_UNKNOWN\) from cuInit|no CUDA devices available'
 
-match() {
-    grep -m1 -E "$PATTERN"
+kernel_match() { grep -m1 -E "$KERNEL_PATTERN"; }
+
+# Vendor ID (first two bytes of config space) as 4 lowercase hex digits.
+vendor_of() {
+    timeout "$READ_TIMEOUT_SECONDS" od -An -tx2 -N2 "$1" 2>/dev/null | tr -d ' \n'
 }
 
-if [ "${1:-}" = "--test" ]; then
-    hit=$(match < "$2")
-    if [ -n "$hit" ]; then echo "TRIGGER: $hit"; else echo "no trigger"; fi
+# TOTAL_ERR_<kind> from an AER counter file, or empty when not exposed.
+aer_total() {
+    timeout "$READ_TIMEOUT_SECONDS" awk -v k="$2" '$1 == k {print $2}' "$1" 2>/dev/null
+}
+
+case "${1:-}" in
+    --test)
+        hit=$(kernel_match < "$2")
+        if [ -n "$hit" ]; then echo "TRIGGER: $hit"; else echo "no trigger"; fi
+        exit 0 ;;
+    --test-config)
+        v=$(vendor_of "$2")
+        if [ "$v" = "ffff" ]; then echo "TRIGGER: vendor ffff"; else echo "no trigger (vendor $v)"; fi
+        exit 0 ;;
+esac
+
+CHECK_ONCE=0
+BURROW_LOG=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check-once) CHECK_ONCE=1 ;;
+        --burrow-log) BURROW_LOG="$2"; shift ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+# NVIDIA display controllers on the bus now (class 0x03xxxx), each with its
+# upstream port, and the AER totals both start from.
+GPUS=()
+declare -A UPSTREAM AER_BASE
+for dev in /sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x10de" ] || continue
+    case "$(cat "$dev/class" 2>/dev/null)" in 0x03*) ;; *) continue ;; esac
+    bdf=$(basename "$dev")
+    GPUS+=("$bdf")
+    UPSTREAM[$bdf]=$(basename "$(readlink -f "$dev/..")")
+    for node in "$bdf" "${UPSTREAM[$bdf]}"; do
+        for kind in FATAL NONFATAL; do
+            file=/sys/bus/pci/devices/$node/aer_dev_${kind,,}
+            AER_BASE[$node.$kind]=$(aer_total "$file" "TOTAL_ERR_$kind")
+        done
+    done
+done
+# The burrow log is read from where it ended when the watchdog started (the
+# file outlives reboots; older lines are other boots').
+BURROW_OFFSET=0
+[ -n "$BURROW_LOG" ] && [ -f "$BURROW_LOG" ] && BURROW_OFFSET=$(stat -c %s "$BURROW_LOG")
+
+# Sets SIGNAL to the first bad signal found, or to "". Runs in this shell (not
+# a $(...) subshell) so the burrow-log offset advances between polls.
+SIGNAL=""
+check_signals() {
+    local bdf dev v ps width speed node kind file now base hit size
+    SIGNAL=""
+    for bdf in "${GPUS[@]}"; do
+        dev=/sys/bus/pci/devices/$bdf
+        if [ ! -e "$dev" ]; then SIGNAL="$bdf removed from the PCI bus"; return; fi
+        v=$(vendor_of "$dev/config")
+        ps=$(cat "$dev/power_state" 2>/dev/null)
+        if [ "$v" = "ffff" ] && [ "$ps" != "D3cold" ]; then
+            SIGNAL="$bdf config space reads ffff (power_state $ps)"; return
+        fi
+        width=$(cat "$dev/current_link_width" 2>/dev/null)
+        speed=$(cat "$dev/current_link_speed" 2>/dev/null)
+        if [ "$width" = "0" ] || [[ "$speed" == Unknown* ]]; then
+            SIGNAL="$bdf PCIe link down (width $width, speed $speed)"; return
+        fi
+        for node in "$bdf" "${UPSTREAM[$bdf]}"; do
+            for kind in FATAL NONFATAL; do
+                file=/sys/bus/pci/devices/$node/aer_dev_${kind,,}
+                base=${AER_BASE[$node.$kind]}
+                [ -n "$base" ] || continue
+                now=$(aer_total "$file" "TOTAL_ERR_$kind")
+                if [ -n "$now" ] && [ "$now" -gt "$base" ]; then
+                    SIGNAL="$node AER $kind uncorrectable errors $base -> $now"; return
+                fi
+            done
+        done
+    done
+    hit=$(journalctl -k -b 0 SYSLOG_FACILITY=0 --no-pager -q -o cat 2>/dev/null | kernel_match)
+    if [ -n "$hit" ]; then SIGNAL="kernel: '$hit'"; return; fi
+    if [ -n "$BURROW_LOG" ] && [ -f "$BURROW_LOG" ]; then
+        size=$(stat -c %s "$BURROW_LOG")
+        [ "$size" -lt "$BURROW_OFFSET" ] && BURROW_OFFSET=0   # rotated / truncated
+        hit=$(tail -c +$((BURROW_OFFSET + 1)) "$BURROW_LOG" 2>/dev/null | grep -a -m1 -E "$BURROW_PATTERN")
+        BURROW_OFFSET=$size
+        if [ -n "$hit" ]; then SIGNAL="burrow: '$hit'"; return; fi
+    fi
+}
+
+describe="config space, link and AER of: ${GPUS[*]:-none}; kernel log${BURROW_LOG:+; burrow log $BURROW_LOG}"
+
+if [ "$CHECK_ONCE" = 1 ]; then
+    echo "checks: $describe"
+    for node in "${!AER_BASE[@]}"; do echo "  AER baseline $node = ${AER_BASE[$node]:-not exposed}"; done
+    check_signals
+    if [ -n "$SIGNAL" ]; then echo "WOULD REBOOT: $SIGNAL"; else echo "healthy: no bad signal"; fi
     exit 0
 fi
 
-logger -t gpu-bus-watchdog "watching for NVIDIA Xid 79 (GPU fallen off the bus) every ${POLL_SECONDS}s"
+logger -t gpu-bus-watchdog "watching every ${POLL_SECONDS}s: $describe"
 
 while true; do
-    hit=$(journalctl -k -b 0 SYSLOG_FACILITY=0 --no-pager -q -o cat 2>/dev/null | match)
-    if [ -n "$hit" ]; then
+    check_signals
+    if [ -n "$SIGNAL" ]; then
         # user facility, never kern: this line quotes the trigger text.
-        logger -t gpu-bus-watchdog -p user.crit "GPU fell off the bus: '$hit' -- sync + forced reboot"
+        logger -t gpu-bus-watchdog -p user.crit "GPU lost: $SIGNAL -- sync + forced reboot"
         timeout "$SYNC_TIMEOUT_SECONDS" sync
         echo 1 > /proc/sys/kernel/sysrq
         echo b > /proc/sysrq-trigger

@@ -3686,7 +3686,10 @@ GenerateParams parse_generate_query(
             }
         }
         if (!s.empty()) g.sampler = std::move(s);
-        if (!sch.empty()) g.scheduler = std::move(sch);
+        if (!sch.empty()) {
+            g.scheduler = std::move(sch);
+            g.scheduler_requested = true;
+        }
     }
 
     // ---- Inpainting params (A1111/Forge-compatible) ----

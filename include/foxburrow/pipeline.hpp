@@ -304,6 +304,10 @@ struct GenerateParams {
     //   scheduler: normal (a.k.a. linear / linspace / default) or karras
     std::string sampler   = "euler_a";   // historical default
     std::string scheduler = "karras";    // historical default
+    // True only when the request named a scheduler. The "karras" default above
+    // is SDXL's; a family with its own default schedule (Anima) must not read it
+    // as a request for Karras.
+    bool scheduler_requested = false;
 };
 std::shared_ptr<const PreparedInpaint> prepare_sdxl_inpaint_host(const GenerateParams& req, c10::ScalarType dtype);
 

@@ -231,9 +231,17 @@ std::vector<double> build_anima_schedule_core(const std::string& scheduler, int 
     return sig;
 }
 
+// The schedule this request asked for, or "" for Anima's default. GenerateParams
+// carries SDXL's "karras" default when the request names none; only an explicit
+// scheduler selects a non-default Anima schedule.
+const std::string& anima_scheduler(const GenerateParams& req) {
+    static const std::string kDefault;
+    return req.scheduler_requested ? req.scheduler : kDefault;
+}
+
 // Base pass: truncate only for img2img (init_image present), keyed on denoising_strength.
 std::vector<double> build_anima_schedule(const GenerateParams& req, int steps) {
-    return build_anima_schedule_core(req.scheduler, steps, req.denoising_strength,
+    return build_anima_schedule_core(anima_scheduler(req), steps, req.denoising_strength,
                                      /*truncate=*/!req.init_image.empty());
 }
 
@@ -242,7 +250,7 @@ std::vector<double> build_anima_schedule(const GenerateParams& req, int steps) {
 std::vector<double> build_anima_hires_schedule(const GenerateParams& req) {
     const int steps = req.hires_steps > 0 ? req.hires_steps
                                           : (req.steps > 0 ? req.steps : 30);
-    return build_anima_schedule_core(req.scheduler, steps, req.hires_denoise,
+    return build_anima_schedule_core(anima_scheduler(req), steps, req.hires_denoise,
                                      /*truncate=*/true);
 }
 
@@ -1285,7 +1293,10 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // single-trajectory residual assumption the cache relies on. The lambda sets branch (cond/
     // uncond) + step per forward; the DiT reads the active cache via the thread-local scope below.
     foxburrow::FBCache fbc = foxburrow::make_fbcache();
-    const bool use_fbcache = foxburrow::fbcache_enabled() && !composable && !regional;
+    // A per-request "fbcache" override wins over the [anima] INI default, as for H3.
+    const bool fbcache_on = req.fbcache_override >= 0 ? req.fbcache_override == 1
+                                                     : foxburrow::fbcache_enabled();
+    const bool use_fbcache = fbcache_on && !composable && !regional;
     fbc.active      = use_fbcache;
     fbc.total_steps = Nsig - 1;
 
@@ -1395,6 +1406,9 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // accumulate on re-enhance. The base pass stays fully stochastic (er_sde is the model's pick).
     const double refine_s_noise = deterministic_refine ? 0.0 : 1.0;
     const double refine_eta     = deterministic_refine ? 0.0 : 1.0;
+    spdlog::info("[anima-sample] sampler='{}' scheduler='{}' sigmas={} first={:.4f} second={:.4f}",
+                 req.sampler, anima_scheduler(req), sig.size(), sig.empty() ? 0.0 : sig[0],
+                 sig.size() > 1 ? sig[1] : 0.0);
     if (is_er_sde)
         x_final = sample_er_sde_rf(x_init, sigmas, denoise, &gen, refine_s_noise, /*max_stage=*/3);
     else if (sampler_choice == Sampler::EulerA)

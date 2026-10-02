@@ -7,12 +7,17 @@
 # 5090 dropped off the bus and the burrow crash-looped on cuInit error 999 for
 # 56 hours until the host was reset by hand.
 #
-# Every POLL_SECONDS the kernel ring buffer (kernel facility only, so no
-# userspace write to /dev/kmsg can match) is searched for exactly the two lines
-# the driver prints for this event:
+# Every POLL_SECONDS this boot's kernel log is searched for exactly the two
+# lines the driver prints for this event:
 #   NVRM: Xid (PCI:0000:08:00): 79, GPU has fallen off the bus.
 #   NVRM: GPU 0000:08:00.0: GPU has fallen off the bus.
-# The ring buffer starts empty on every boot, so a match is always this boot's.
+# The source is the journal (kernel transport, kern facility only, so no
+# userspace write to /dev/kmsg can match), NOT the kernel ring buffer: the
+# driver follows Xid 79 with thousands of API_GPU_ATTACHED_SANITY_CHECK lines
+# that push it out of the ring buffer within seconds. That is how sucrose's
+# second fall at 2026-10-01 20:54 went unseen for nine hours. Each poll scans
+# the whole current boot (`-b 0`, so every match is this boot's); the journal
+# indexes by facility, so that takes ~20 ms even after a flood.
 #
 # On a match: log it, sync (bounded, so a hung disk cannot block the reset),
 # then reboot immediately through sysrq.
@@ -40,9 +45,10 @@ fi
 logger -t gpu-bus-watchdog "watching for NVIDIA Xid 79 (GPU fallen off the bus) every ${POLL_SECONDS}s"
 
 while true; do
-    hit=$(dmesg --kernel --notime 2>/dev/null | match)
+    hit=$(journalctl -k -b 0 SYSLOG_FACILITY=0 --no-pager -q -o cat 2>/dev/null | match)
     if [ -n "$hit" ]; then
-        logger -t gpu-bus-watchdog -p kern.crit "GPU fell off the bus: '$hit' -- sync + forced reboot"
+        # user facility, never kern: this line quotes the trigger text.
+        logger -t gpu-bus-watchdog -p user.crit "GPU fell off the bus: '$hit' -- sync + forced reboot"
         timeout "$SYNC_TIMEOUT_SECONDS" sync
         echo 1 > /proc/sys/kernel/sysrq
         echo b > /proc/sysrq-trigger

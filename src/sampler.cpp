@@ -308,8 +308,7 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
             {"euler",    "karras", "Euler Karras",      false},
             {"euler_a",  "",       "Euler a",           false},
             {"euler_a",  "beta57", "Euler a (beta57)",  false},
-            // No Euler a Karras: the RF ancestral step on the Karras spacing produced
-            // broken images (2026-10-02); withheld until the cause is established.
+            {"euler_a",  "karras", "Euler a Karras",    false},
             {"dpmpp_2m", "",       "DPM++ 2M",          false},
             {"dpmpp_2m", "beta57", "DPM++ 2M (beta57)", false},
             {"dpmpp_2m", "karras", "DPM++ 2M Karras",   false},

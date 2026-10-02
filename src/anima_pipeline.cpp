@@ -1397,9 +1397,18 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // Per-job RNG for the ancestral/SDE samplers (deterministic ones ignore it).
     // Resolve -1 → random like stage_init_latent so a fixed seed is reproducible
     // and -1 is fresh each run.
+    //
+    // Seeded with seed + 1, never the init-noise seed. stage_init_latent draws the
+    // starting noise from a generator on this same device seeded with `seed`;
+    // reusing that seed made the first ancestral/SDE draw an exact copy of the
+    // starting noise, so the "fresh" noise added coherently instead of
+    // independently. Harmless on the default schedule's tiny first step, it left
+    // Euler a on Karras (first step 1.0 -> 0.84) as fragmented colour patches.
+    // ComfyUI decorrelates the same way: its default_noise_sampler adds 1 to the
+    // seed when the sampler and the initial noise share a device.
     int64_t sampler_seed = req.seed == -1
         ? static_cast<int64_t>(std::random_device{}()) : req.seed;
-    auto gen = make_job_generator(impl_->device, static_cast<uint64_t>(sampler_seed));
+    auto gen = make_job_generator(impl_->device, static_cast<uint64_t>(sampler_seed) + 1);
 
     // Flow-match-native samplers (their eps-convention counterparts blow up on a
     // flow-match model); the deterministic samplers reuse the shared dispatcher.

@@ -1613,24 +1613,26 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             // case permanent -- the entry sits in by_path_ forever, so nothing
             // ever looks at the file again.
             //
-            // But only a Failed file that CHANGED since it failed. The
-            // mid-copy case always moves size or mtime; a corrupt file that
-            // sits still fails identically forever. Maltose re-hashed two
-            // truncated LoRAs (on disk since 2025-07) every 30 minutes, and
-            // each failure drained the hash queue into a full registry settle.
+            // Except a file whose own bytes proved it corrupt (truncated or
+            // bad offsets) and which has not changed since: it fails
+            // identically forever. Maltose re-hashed two truncated LoRAs (on
+            // disk since 2025-07) every 30 minutes, and each failure drained
+            // the hash queue into a full registry settle. An I/O or resource
+            // failure records no defect and is still retried every sweep.
+            // FileVersion carries size, mtime and ctime, so any write moves it.
+            std::optional<FileVersion> parked;
             {
                 std::shared_lock lock(mu_);
                 auto it2 = by_path_.find(de.path().string());
                 if (it2 != by_path_.end()) {
-                    const auto& known = *it2->second;
-                    if (known.status != HashStatus::Failed) continue;
-                    std::error_code sec;
-                    const auto cur_sz = std::filesystem::file_size(de.path(), sec);
-                    if (!sec && static_cast<std::uint64_t>(cur_sz) == known.size_bytes &&
-                        file_mtime_ns(de.path()) == known.mtime_ns &&
-                        FileVersion::read(de.path()) == known.file_version)
-                        continue;
+                    if (it2->second->status != HashStatus::Failed) continue;
+                    parked = it2->second->defect_version;
                 }
+            }
+            if (parked && FileVersion::read(de.path()) == parked) {
+                spdlog::debug("registry: '{}' is corrupt and unchanged since it failed — not re-hashing",
+                              de.path().string());
+                continue;
             }
 
             // SETTLE GATE. The inotify path holds a newly-seen file until its
@@ -2049,6 +2051,11 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         e->status = HashStatus::Hashing;
     }
 
+    // Set only by failures the file's own bytes prove (a parsed header whose
+    // offsets are invalid or run past the end). I/O and resource failures
+    // leave it empty, so the sweep keeps retrying those.
+    std::optional<FileVersion> content_defect;
+
     // A move of in-flight work changes its captured location. Retry using a
     // new snapshot; a removed/replaced entry cannot publish into its successor.
     auto fail_or_retry = [&] {
@@ -2073,6 +2080,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                     if (owner != names.end() && owner->second == e)
                         departed_name = e->name;
                     e->status = HashStatus::Failed;
+                    e->defect_version = content_defect;
                     publish_name_locked(e, promoted);
                     erase_index_if(by_sha256_, e->sha256, e);
                     erase_index_if(by_sha256_data_, e->sha256_data, e);
@@ -2114,12 +2122,16 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             if (it.key() == "__metadata__") continue;
             const auto offsets = it.value().find("data_offsets");
             if (offsets == it.value().end() || !offsets->is_array() || offsets->size() != 2 ||
-                !(*offsets)[0].is_number_unsigned() || !(*offsets)[1].is_number_unsigned())
+                !(*offsets)[0].is_number_unsigned() || !(*offsets)[1].is_number_unsigned()) {
+                content_defect = before;
                 throw std::runtime_error("invalid tensor offsets: " + it.key());
+            }
             const auto start = (*offsets)[0].get<std::uint64_t>();
             const auto end = (*offsets)[1].get<std::uint64_t>();
-            if (start > end || end > data_bytes)
+            if (start > end || end > data_bytes) {
+                content_defect = before;
                 throw std::runtime_error("tensor data is truncated: " + it.key());
+            }
         }
 
         work.kind = ModelKind::Unknown;

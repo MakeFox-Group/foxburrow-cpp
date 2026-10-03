@@ -92,7 +92,9 @@ model_groups_for(const ModelRegistry& registry) {
     // literal token and warned "not a known model or group", which made
     // `deny_models = loras` deny nothing and `allow_models = loras` deny EVERYTHING.
     // conf/foxburrow.ini.example ships both spellings.
-    for (const auto& e : registry.list_loras_of_arch("")) {
+    // Identities, not entries: a full ModelEntry carries the file's metadata
+    // JSON, and copying that for 37k LoRAs to read one name each cost seconds.
+    for (const auto& e : registry.list_lora_identities_of_arch("")) {
         out["loras"].insert(e.name);
     }
     // Cache-discovered models (upscalers/taggers/bgremovers/vlms/
@@ -107,10 +109,9 @@ model_groups_for(const ModelRegistry& registry) {
 }
 
 
-void finalize_gpu_model_gates(
-    GpuConfig& g, const ModelRegistry& registry,
-    const std::map<std::string, std::set<std::string>>& extra_groups,
-    bool warn)
+std::map<std::string, std::set<std::string>> model_gate_groups(
+    const ModelRegistry& registry,
+    const std::map<std::string, std::set<std::string>>& extra_groups)
 {
     auto groups = model_groups_for(registry);
     // Fold in the non-registry rosters (upscalers/taggers/bgremovers/vlms/
@@ -119,6 +120,21 @@ void finalize_gpu_model_gates(
     for (const auto& [name, members] : extra_groups) {
         groups[name].insert(members.begin(), members.end());
     }
+    return groups;
+}
+
+void finalize_gpu_model_gates(
+    GpuConfig& g, const ModelRegistry& registry,
+    const std::map<std::string, std::set<std::string>>& extra_groups,
+    bool warn)
+{
+    apply_gpu_model_gates(g, registry, model_gate_groups(registry, extra_groups), warn);
+}
+
+void apply_gpu_model_gates(
+    GpuConfig& g, const ModelRegistry& registry,
+    const std::map<std::string, std::set<std::string>>& groups, bool warn)
+{
 
     // DO NOT ADVERTISE AN ENGINE WHOSE WEIGHTS ARE NOT INSTALLED.
     //

@@ -1240,6 +1240,18 @@ void finalize_gpu_model_gates(
     const std::map<std::string, std::set<std::string>>& extra_groups = {},
     bool warn = true);
 
+// The two halves of finalize_gpu_model_gates, for callers that gate many cards
+// at once. model_gate_groups() lists the whole catalog -- on a burrow with tens
+// of thousands of LoRAs that is the expensive part -- so build it ONCE, outside
+// any lane lock, then apply it to each card. Building it per card under each
+// lane's exclusive gpu_mu froze placement for seconds on every registry settle.
+std::map<std::string, std::set<std::string>> model_gate_groups(
+    const ModelRegistry& registry,
+    const std::map<std::string, std::set<std::string>>& extra_groups);
+void apply_gpu_model_gates(
+    GpuConfig& g, const ModelRegistry& registry,
+    const std::map<std::string, std::set<std::string>>& groups, bool warn);
+
 // Helper: resolve effective per-card value (override > defaults).
 inline int eff_vae_tile_batch(const GpuConfig& g, const DefaultsConfig& d) {
     return g.vae_tile_batch.value_or(d.vae_tile_batch);

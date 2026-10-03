@@ -2417,7 +2417,12 @@ std::map<std::string, std::set<std::string>> Dispatcher::non_registry_model_grou
 
 void Dispatcher::finalize_model_gates(bool warn) {
     if (!registry_) return;
-    const auto extra = non_registry_model_groups();
+    // The catalog listing is built ONCE and before any lane lock. Built per
+    // lane under that lane's exclusive gpu_mu, it copied every LoRA entry nine
+    // times on maltose (37k files) and held placement off for ~3.5 s on every
+    // hash drain -- a burst of on-demand LoRA deliveries chained those into
+    // 10-20 s stalls with every card idle.
+    const auto groups = model_gate_groups(*registry_, non_registry_model_groups());
     for (auto& w : workers_) {
         if (!w) continue;
         // EXCLUSIVE: this no longer runs only at startup. It is re-run whenever
@@ -2425,8 +2430,7 @@ void Dispatcher::finalize_model_gates(bool warn) {
         // gpu_mu shared (gpu_config, the capability advertisement, placement).
         std::unique_lock lk(w->gpu_mu);
         // Split lanes each hold their own GpuConfig copy, so expand per lane.
-        finalize_gpu_model_gates(w->gpu, *registry_, extra, warn);
-
+        apply_gpu_model_gates(w->gpu, *registry_, groups, warn);
     }
 }
 

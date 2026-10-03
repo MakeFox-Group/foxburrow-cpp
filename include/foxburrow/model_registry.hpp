@@ -210,6 +210,10 @@ struct ModelEntry {
     // file has none). Cached so 200k+ LoRAs don't re-read headers per request.
     // String values only — kohya nests JSON-as-strings, which we keep as-is.
     std::string metadata_json;
+
+    // Set on a Failed entry whose own bytes proved it corrupt, at the file
+    // version that failed; the sweep skips it until the file changes.
+    std::optional<FileVersion> defect_version;
 };
 
 // Identity-only projection of a ModelEntry — precisely the fields the SLIM

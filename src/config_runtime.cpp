@@ -220,8 +220,13 @@ void apply_gpu_model_gates(
         // The first expansion runs before any file has been hashed, so on a box
         // with no .fpcache EVERY entry is still Pending and every real token
         // would be reported as unknown.
+        //
+        // The literal TOKENS, not the expansion: a group's members came from
+        // the catalog and need no check. Walking the expansion looked up each
+        // of 37k LoRA names (a full entry copy apiece) on every settle, and
+        // flagged every upscaler/tagger/vlm member as unknown to the registry.
         if (!warn) return;
-        for (const auto& m : s) {
+        for (const auto& m : raw) {
             if (groups.count(m) > 0) continue;
             const auto dot = m.find('.');
             const std::string base = (dot != std::string::npos)

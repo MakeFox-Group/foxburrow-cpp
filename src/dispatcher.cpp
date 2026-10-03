@@ -2453,9 +2453,9 @@ void Dispatcher::reload_gpu_policy(const foxburrow::Config& config) {
             throw std::runtime_error("duplicate enabled GPU section during policy reload: " + gpu.uuid);
     }
 
-    const auto extra = non_registry_model_groups();
+    const auto groups = model_gate_groups(*registry_, non_registry_model_groups());
     for (auto& [uuid, gpu] : by_uuid)
-        finalize_gpu_model_gates(gpu, *registry_, extra, true);
+        apply_gpu_model_gates(gpu, *registry_, groups, true);
 
     // Validate the complete replacement before changing any live worker.
     for (const auto& worker : workers_) {

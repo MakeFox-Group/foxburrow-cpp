@@ -1612,11 +1612,25 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             // mid-copy, and a sweep that skipped Failed would make the second
             // case permanent -- the entry sits in by_path_ forever, so nothing
             // ever looks at the file again.
+            //
+            // But only a Failed file that CHANGED since it failed. The
+            // mid-copy case always moves size or mtime; a corrupt file that
+            // sits still fails identically forever. Maltose re-hashed two
+            // truncated LoRAs (on disk since 2025-07) every 30 minutes, and
+            // each failure drained the hash queue into a full registry settle.
             {
                 std::shared_lock lock(mu_);
                 auto it2 = by_path_.find(de.path().string());
-                if (it2 != by_path_.end() && it2->second->status != HashStatus::Failed)
-                    continue;
+                if (it2 != by_path_.end()) {
+                    const auto& known = *it2->second;
+                    if (known.status != HashStatus::Failed) continue;
+                    std::error_code sec;
+                    const auto cur_sz = std::filesystem::file_size(de.path(), sec);
+                    if (!sec && static_cast<std::uint64_t>(cur_sz) == known.size_bytes &&
+                        file_mtime_ns(de.path()) == known.mtime_ns &&
+                        FileVersion::read(de.path()) == known.file_version)
+                        continue;
+                }
             }
 
             // SETTLE GATE. The inotify path holds a newly-seen file until its

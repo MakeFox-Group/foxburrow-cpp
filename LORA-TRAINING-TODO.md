@@ -242,8 +242,9 @@ private memory manager, no exclusive card.
 - **TODO-J4** Segments are ordered by control edges (`declare_after`,
   `stage.hpp:366-367`). Training state does **not** travel on the stage bus; it
   lives in residency (§2.3).
-- **TODO-J5** Each segment is independently placeable: a later segment may run
-  on another card, because its state is restorable from its host master (§2.3).
+- **TODO-J5** Segments stay on the job's exclusive card (TODO-A2b). Each one is
+  still a normal, independently admitted stage whose state is restorable from
+  its host master (§2.3), so a failure requeue can move it.
 - **TODO-J6** Per-epoch samples are generated as ordinary `Generate` jobs that
   reference the epoch checkpoint published into the LoRA directory (§2.7). No
   sampler code is duplicated inside training.
@@ -524,15 +525,47 @@ private memory manager, no exclusive card.
   `sdxl_train_segment` / `anima_train_segment`, and `{"train","train_step"}` in
   the kind table (`main.cpp:2275-2278`). A card can then be allowed or denied
   training by INI.
-- **TODO-A2** Family accounting. Today a job's reservation persists across its
-  stage gaps and counts toward `image_families` and per-family caps
-  (`gpu.cpp:1096-1137`, `:1504-1546`). A multi-segment training job would hold
-  a card's image-family slot for its whole run and keep video from draining it
-  (`gpu.cpp:1091-1095`). The intended design: training segments use their own
-  policy families (`sdxl_train`, `anima_train`) with their own `max_parallel`
-  keys, and the job releases its reservation at every segment boundary, so
-  video drain and other families can claim the card between segments. The
-  exact classification is an owner decision (§3).
+- **TODO-A2** Whole-card exclusivity (owner decision 2026-10-06, §3). A training
+  job owns its card for the whole run, the way a video job does today
+  (`video:1`, exclusive against image families, `gpu.cpp:1109-1118`,
+  `:1528-1543`), but stricter: **nothing else** may hold a job reservation on
+  that card while a training reservation exists, and a training job may not
+  take a card that holds any other reservation.
+  - Add a policy family `train` (stage policy family for `TrainJob`,
+    `scheduler_driver.cpp:490-499`) with an INI cap `train:1`. Extend
+    `Gpu::try_claim_stage` (`gpu.cpp:1091-1137`) and `Gpu::accepts_job_family`
+    (`:1504-1546`) with that two-way exclusion.
+  - The reservation persists across segment gaps, as reservations already do
+    (`gpu.cpp:1138-1144`, `:1548-1592`), so no other job can slip onto the
+    card between segments.
+  - **Video waits.** Video demand must not interrupt a training job:
+    - `video_demanded()` must not refuse the training job's own later segments
+      (`gpu.cpp:1091-1095` already exempts a job that holds its reservation);
+    - the video-drain chooser (`scheduler_driver.cpp:326-482`) must treat a
+      training-reserved card as unavailable rather than draining toward it.
+  - Exclusivity is **job admission only**. Every byte is still admitted through
+    exact plans and the arena (§2.2–2.6). Idle residents of other models on the
+    card stay ordinary evictable rows: a training plan may evict them through
+    the normal priced path (`stage_resource_plan.cpp:286-328`). They are never
+    force-flushed, and nothing is reserved.
+- **TODO-A2b** Card affinity. Because the card is exclusive, every segment of a
+  job is placed on the card that holds its reservation (the existing
+  reservation-follow behaviour, `scheduler_driver.cpp:1079-1082`). Migration
+  happens only through failure handling (requeue after OOM,
+  `stage.hpp:302-310`), restoring state from the host master.
+- **TODO-A2c** Use the whole card: run at full speed with no co-tenant.
+  - Plans may choose the largest batch and the least recompute the arena admits
+    (TODO-T6).
+  - Parallelise within the one GPU wherever it helps:
+    - latent-cache and text-cache stages run concurrently on the card's
+      parallel lanes (independent DAG roots, `parallel_stages`);
+    - the next batch's cached tensors are staged on a copy stream during the
+      current step;
+    - the per-segment state write-back (TODO-S5) overlaps the next segment's
+      first steps on a separate stream, fenced before the next commit;
+    - dataset decode/bucketing uses parallel CPU threads in
+      `train_dataset_prep`.
+  - Nothing crosses to a second GPU.
 - **TODO-A3** Urgency: training jobs carry a low service tier and the bot's
   `urgency_budget_ms` (`job.hpp:162-173`), so the urgency sort
   (`scheduler_driver.cpp:654-667`) keeps interactive generation first.
@@ -549,8 +582,9 @@ private memory manager, no exclusive card.
 - **TODO-K2** NHWC GroupNorm (+SiLU) backward for `fused::group_norm_nhwc`
   (`no_init_layers.hpp:1880-1889`): port a BSD-licensed NHWC group-norm
   backward (NVIDIA Apex `group_norm` contrib), adapted to the arena (no private
-  allocations; scratch declared in the plan). Owner approval is required
-  before any third-party source enters the tree.
+  allocations; scratch declared in the plan). Owner approved copying Apex's
+  kernel source into the tree (2026-10-06); keep its BSD license notice with
+  the file.
 - **TODO-K3** Fused multi-tensor optimizers and clip/EMA (TODO-T7).
 - **TODO-K4** `FrozenScaledLinear` backward GEMM (TODO-W4).
 - **TODO-K5** Fused LoRA epilogue: forward `X·W + s·(X·A)·B` and backward
@@ -559,17 +593,27 @@ private memory manager, no exclusive card.
 
 ---
 
-## 3. Owner decisions needed
+## 3. Owner decisions
 
-1. Training family classification: is `sdxl_train` / `anima_train` an image
-   family for `image_families` and video exclusion, and what `max_parallel`
-   per card (TODO-A2)?
-2. May a training job release its card reservation between segments (so it can
-   migrate and so video can drain), or must it hold it like generation?
-3. Which cards may train (`allow_ops`), and is the fp8 base representation
-   acceptable for training on fp8-capable cards (TODO-W4)?
-4. Third-party kernel source (Apex NHWC GroupNorm backward, TODO-K2).
-5. Maximum dataset size and on-disk dataset/checkpoint retention.
+Answered 2026-10-06:
+
+1. **No co-running.** While a training job runs, nothing else runs on its card.
+   Training uses the card as hard as possible to finish quickly, and
+   parallelises whatever benefits from it on that same GPU only (TODO-A2,
+   TODO-A2c).
+2. **Video waits** for the whole training job; training does not yield
+   (TODO-A2).
+3. **Test cards: glucose RTX 5090 and RTX 5080.** Gate training on with
+   `allow_ops` on those two only for now (TODO-A1).
+4. **Copy Apex's NHWC GroupNorm backward kernel** into the tree, adapted to the
+   arena (TODO-K2).
+
+Still open:
+
+5. Is the fp8 frozen base acceptable for training on fp8-capable cards, or must
+   training always use the bf16/fp16 base (TODO-W4)?
+6. Maximum dataset size, and how long datasets and checkpoints are kept on
+   disk.
 
 ## 4. Known unknowns (not yet read)
 

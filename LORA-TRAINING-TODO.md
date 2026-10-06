@@ -287,6 +287,11 @@ private memory manager, no exclusive card.
     `dX = dY · Wᵀ` (one GEMM: fp8 `_scaled_mm` against the transposed weight
     where supported, else per-layer dequantised bf16 inside the plan's
     workspace). No weight gradient.
+  - Owner ruling: the fp8 base is allowed only when the result needs no
+    conversion anywhere else (TODO-F5). The adapter is always trained and
+    stored in the 16-bit compute dtype against the original module names. No
+    fp8 scales, calibration values or quantised-layout facts may enter the
+    adapter or its file.
   - nvfp4 / int8 / w4a8 bases: the same pattern with dequant-backward, or
     excluded from training alternatives. This is decided per representation
     and recorded in the plan's `representation` string so learned costs stay
@@ -498,6 +503,15 @@ private memory manager, no exclusive card.
   it. Announce it with a new `train_checkpoint` frame (name, epoch, sha256).
 - **TODO-R5** Final result through `result_ready` (REST transport above
   64 MiB, `http_server.cpp:1575-1586`) plus the published LoRA-dir file.
+- **TODO-R7** Dataset limits and cleanup (owner ruling):
+  - `train_dataset_prep` rejects a dataset over 1000 images as a terminal,
+    non-retryable job error.
+  - The uploaded dataset, the persisted training-state checkpoints and the
+    per-epoch checkpoint files are deleted from disk when the bot acknowledges
+    the final result (the existing `result_ack` path, `http_server.cpp:4405-4409`)
+    or when the job is cancelled or fails terminally.
+  - Literal paths only, derived from the job's own content hashes. Never a
+    wildcard.
 - **TODO-R6** Advertise `train` in the welcome `job_kinds`
   (`include/foxburrow/dispatcher.hpp:757-768`).
 
@@ -514,6 +528,16 @@ private memory manager, no exclusive card.
 - **TODO-F3** LoHa/LoKr/DoRA/LoCon tensors use the suffixes the loader already
   accepts (`lora_keys.hpp:53-60`, `lora.cpp:582-670`). Metadata records base
   model payload hash, steps, rank, alpha, optimizer and dataset hash.
+- **TODO-F5** Cross-worker compatibility (owner condition for fp8 training).
+  The file must load and apply with no conversion step on every worker, on any
+  base representation:
+  - standard kohya/ComfyUI keys and fp16/bf16 tensors only;
+  - no foxburrow-private metadata required to apply it.
+
+  Acceptance: a LoRA trained on an fp8 base, applied to the 16-bit base on
+  another worker, must match the same LoRA applied on the training card within
+  the tolerance used for 16-bit-trained LoRAs. Run both the bake path and the
+  at-output path.
 - **TODO-F4** Round-trip test: every written file is re-loaded through the
   existing LoRA loader in the same build. The trained adapter's forward output
   must match the at-output application within tolerance.
@@ -608,12 +632,12 @@ Answered 2026-10-06:
 4. **Copy Apex's NHWC GroupNorm backward kernel** into the tree, adapted to the
    arena (TODO-K2).
 
-Still open:
-
-5. Is the fp8 frozen base acceptable for training on fp8-capable cards, or must
-   training always use the bf16/fp16 base (TODO-W4)?
-6. Maximum dataset size, and how long datasets and checkpoints are kept on
-   disk.
+5. **fp8 base allowed** when the plan measures it faster, **on condition** that
+   the trained LoRA is fully compatible on every other worker without any
+   runtime conversion (TODO-W4, TODO-F5).
+6. **Datasets: at most 1000 images.** The dataset and the intermediate
+   checkpoints are deleted from the burrow once the bot has acknowledged the
+   final result (TODO-R2, TODO-R7).
 
 ## 4. Known unknowns (not yet read)
 

@@ -93,6 +93,13 @@ struct TrainParams {
     std::vector<TrainSample> samples;
     bool sample_baseline = true;           // also render every sample without the adapter
     int sample_every_epochs = 0;           // 0 = only after the last step
+    // Continue from the committed state of this job id (its own id when the
+    // same job is claimed again) instead of from step 0. Empty = start fresh.
+    std::string resume_job;
+    // Digest of everything in the request that decides what a step does (the
+    // request without `resume` and the previews). A committed state is only
+    // continued by a request with the same digest.
+    std::string request_digest;
 };
 
 TrainParams parse_train_params(const nlohmann::json& params);
@@ -223,7 +230,10 @@ struct TrainRun {
 
 class TrainJob final : public GenerateJob {
 public:
-    TrainJob(JobId id, TrainParams params, std::shared_ptr<const TrainDataset> dataset);
+    // `resume_step` is the committed step of the state named by
+    // params.resume_job (read at claim time), 0 for a fresh run.
+    TrainJob(JobId id, TrainParams params, std::shared_ptr<const TrainDataset> dataset,
+             std::int64_t resume_step = 0);
 
     const TrainParams& train() const { return train_; }
     const std::shared_ptr<TrainRun>& run() const { return run_; }
@@ -233,11 +243,13 @@ public:
     // Steps per segment for this job, fixed at construction so the stage graph
     // and every later plan agree.
     int segment_steps() const { return segment_steps_; }
+    std::int64_t resume_step() const { return resume_step_; }
 
 private:
     TrainParams train_;
     std::shared_ptr<TrainRun> run_;
     int segment_steps_ = 0;
+    std::int64_t resume_step_ = 0;
 };
 
 // The clean base request a training job prepares and plans its frozen model with.

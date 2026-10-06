@@ -47,6 +47,19 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
 std::unordered_map<std::string, const void*> adapter_modules(torch::nn::Module& denoiser,
                                                               const TrainState& state);
 
+// The committed state on disk: <job directory>/state.safetensors, replaced
+// whole at every segment commit. It holds the three flat vectors and, as
+// metadata, the step and loss-scale state, the request digest and a digest of
+// the layout, so only the same training continues from it.
+std::filesystem::path train_state_path(const std::string& job_id);
+void write_train_state(const std::string& job_id, const TrainParams& params, const TrainState& state);
+// Claim time: the committed step of the state `params.resume_job` names.
+// Throws when there is none or it belongs to a different request.
+std::int64_t read_train_state_step(const TrainParams& params);
+// Preparation: replaces the freshly initialised vectors of a laid-out `state`
+// with the committed ones. Throws when the layout differs.
+void load_train_state(const TrainParams& params, TrainState& state);
+
 // Learning rate of optimizer step `step` (0-based) out of `total`.
 double learning_rate(const TrainOptimizerSpec& spec, std::int64_t step, std::int64_t total);
 

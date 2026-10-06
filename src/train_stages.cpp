@@ -68,11 +68,14 @@ GenerateParams train_base_request(const TrainParams& params) {
     return request;
 }
 
-TrainJob::TrainJob(JobId id, TrainParams params, std::shared_ptr<const TrainDataset> dataset)
+TrainJob::TrainJob(JobId id, TrainParams params, std::shared_ptr<const TrainDataset> dataset,
+                   std::int64_t resume_step)
     : GenerateJob(std::move(id), JobKind::Train, SchedulingClass::Train, params.family,
                   train_base_request(params)),
-      train_(std::move(params)), run_(std::make_shared<TrainRun>()) {
+      train_(std::move(params)), run_(std::make_shared<TrainRun>()), resume_step_(resume_step) {
     run_->dataset = std::move(dataset);
+    if (resume_step_ < 0 || resume_step_ > static_cast<std::int64_t>(run_->dataset->steps.size()))
+        throw std::runtime_error("the committed training state is beyond this request's schedule");
     segment_steps_ = train_.segment_steps > 0 ? train_.segment_steps
                                               : std::max(1, training_tuning().segment_steps);
 }
@@ -283,7 +286,12 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
     train::commit_device_state(host, state);
     const double elapsed_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - segment_begin).count();
+    // The committed state goes to disk before it is published, so a claim
+    // that resumes this job never finds a step the file does not hold.
+    train::write_train_state(job.id(), params, host);
     std::lock_guard lock(run->mu);
+    if (std::find(run->files.begin(), run->files.end(), train::train_state_path(job.id())) == run->files.end())
+        run->files.push_back(train::train_state_path(job.id()));
     run->state = std::move(host);
     run->segment_step_ms.push_back(elapsed_ms / std::max(1, end - begin));
     spdlog::info("[train] job={} segment steps={}..{} elapsed_ms={:.0f} ms_per_step={:.1f} cuda={}",
@@ -360,6 +368,7 @@ public:
                                        prepared->unet_tuning);
             train::layout_adapters(*shape, params, state);
             train::initialise_state(state, params.seed);
+            if (!params.resume_job.empty()) train::load_train_state(params, state);
             // One token preparation per distinct caption text, plus the empty
             // caption used for dropped captions and for padding short ones.
             prompts = std::make_shared<PreparedSdxlPrompts>();
@@ -382,6 +391,7 @@ public:
             auto shape = make_anima_dit_shape(*host);
             train::layout_adapters(*shape, params, state);
             train::initialise_state(state, params.seed);
+            if (!params.resume_job.empty()) train::load_train_state(params, state);
             // One prompt list: the empty caption, every caption variant, then
             // every preview prompt and its negative.
             std::vector<std::string> texts{""};
@@ -1960,13 +1970,24 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
         return denoises;
     };
     const int total = static_cast<int>(dataset.steps.size());
+    // A resumed run starts at its committed step: the baseline and the epoch
+    // previews before it were rendered by the run that committed it.
+    const int first = static_cast<int>(resume_step_);
     std::vector<OutputRef> ready = caches;
-    if (train_.sample_baseline && !train_.samples.empty()) {
+    if (first == 0 && train_.sample_baseline && !train_.samples.empty()) {
         const auto baseline = preview_set(caches, "base", true);
         ready.insert(ready.end(), baseline.begin(), baseline.end());
     }
     int next_preview_epoch = train_.sample_every_epochs;
-    for (int begin = 0; begin < total; begin += segment_steps_) {
+    if (train_.sample_every_epochs > 0 && dataset.steps_per_epoch > 0)
+        while (next_preview_epoch <= first / dataset.steps_per_epoch)
+            next_preview_epoch += train_.sample_every_epochs;
+    if (first == total && !train_.samples.empty()) {
+        // Every step was already committed: only the final previews remain.
+        const auto previews = preview_set(ready, "final", false);
+        ready.insert(ready.end(), previews.begin(), previews.end());
+    }
+    for (int begin = first; begin < total; begin += segment_steps_) {
         const int end = std::min(total, begin + segment_steps_);
         const int segment = anima
             ? push_gpu(std::make_shared<AnimaTrainSegmentStage>(ctx.job_id, scheduling, ref(denoiser),

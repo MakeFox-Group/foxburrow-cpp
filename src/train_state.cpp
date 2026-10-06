@@ -1,11 +1,15 @@
 #include "foxburrow/train_state.hpp"
 
+#include "foxburrow/component_id.hpp"
 #include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/safetensors.hpp"
+#include "foxburrow/safetensors_writer.hpp"
 #include "foxburrow/train_autograd.hpp"
 #include "foxburrow/weights.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <sstream>
 #include <stdexcept>
 
 namespace foxburrow::train {
@@ -299,6 +303,83 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
         table.emplace(modules.at(entry.module), std::move(adapter));
     }
     return table;
+}
+
+namespace {
+
+std::string layout_digest(const TrainState& state) {
+    std::string text = std::to_string(state.numel);
+    for (const auto& slot : state.slots) {
+        text += "|" + slot.key + "@" + std::to_string(slot.offset);
+        for (const auto extent : slot.shape) text += "x" + std::to_string(extent);
+    }
+    return payload_hash_of(text).digest.hex();
+}
+
+const std::string& state_field(const SafetensorsFile& file, const char* name) {
+    const auto found = file.metadata().find(name);
+    if (found == file.metadata().end())
+        throw std::runtime_error(std::string("training state file has no '") + name + "'");
+    return found->second;
+}
+
+}  // namespace
+
+std::filesystem::path train_state_path(const std::string& job_id) {
+    return train_job_directory(job_id) / "state.safetensors";
+}
+
+void write_train_state(const std::string& job_id, const TrainParams& params, const TrainState& state) {
+    const auto path = train_state_path(job_id);
+    std::filesystem::create_directories(path.parent_path());
+    std::ostringstream scale;
+    scale.precision(17);
+    scale << state.loss_scale;
+    std::ostringstream ema;
+    ema.precision(17);
+    ema << state.loss_ema;
+    safetensors_write(path, {{"params", state.params}, {"m", state.m}, {"v", state.v}}, {
+        {"step", std::to_string(state.step)},
+        {"loss_scale", scale.str()},
+        {"scale_growth", std::to_string(state.scale_growth)},
+        {"loss_ema", ema.str()},
+        {"request_digest", params.request_digest},
+        {"layout_digest", layout_digest(state)},
+    });
+}
+
+std::int64_t read_train_state_step(const TrainParams& params) {
+    const auto path = train_state_path(params.resume_job);
+    std::error_code error;
+    if (!std::filesystem::exists(path, error))
+        throw std::runtime_error("no committed training state for job '" + params.resume_job + "'");
+    const auto file = SafetensorsFile::open_header(path);
+    if (!file) throw std::runtime_error("training state of job '" + params.resume_job + "' is unreadable");
+    if (state_field(*file, "request_digest") != params.request_digest)
+        throw std::runtime_error("the committed training state of job '" + params.resume_job
+            + "' belongs to a different request");
+    return std::stoll(state_field(*file, "step"));
+}
+
+void load_train_state(const TrainParams& params, TrainState& state) {
+    const auto file = SafetensorsFile::open(train_state_path(params.resume_job));
+    if (!file) throw std::runtime_error("training state of job '" + params.resume_job + "' is unreadable");
+    if (state_field(*file, "request_digest") != params.request_digest
+        || state_field(*file, "layout_digest") != layout_digest(state))
+        throw std::runtime_error("the committed training state does not match this training's layout");
+    const auto take = [&](const char* name) {
+        auto value = file->materialize(name).to(torch::kFloat32).clone();
+        if (value.dim() != 1 || value.numel() != state.numel)
+            throw std::runtime_error("the committed training state has the wrong size");
+        return value;
+    };
+    state.params = take("params");
+    state.m = take("m");
+    state.v = take("v");
+    state.step = std::stoll(state_field(*file, "step"));
+    state.loss_scale = std::stod(state_field(*file, "loss_scale"));
+    state.scale_growth = std::stoi(state_field(*file, "scale_growth"));
+    state.loss_ema = std::stod(state_field(*file, "loss_ema"));
 }
 
 double learning_rate(const TrainOptimizerSpec& spec, std::int64_t step, std::int64_t total) {

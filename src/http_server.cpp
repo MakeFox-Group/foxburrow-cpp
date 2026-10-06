@@ -30,6 +30,7 @@
 #include "foxburrow/job.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/train_job.hpp"
+#include "foxburrow/train_state.hpp"
 #include "foxburrow/checksum.hpp"
 #include "foxburrow/scheduler_driver.hpp"   // §S.6.2 ReadyPool resident-demand for credit
 
@@ -174,6 +175,8 @@ void retire_claim_fence(const std::string& job_id) {
     }
 }
 
+void release_training_files(const std::shared_ptr<foxburrow::Job>& job);
+
 std::optional<foxburrow::Epoch> highest_claim_epoch_locked(const std::string& job_id) {
     if (const auto active = g_claim_fence.find(job_id); active != g_claim_fence.end())
         return active->second;
@@ -200,6 +203,10 @@ bool cancel_job_attempt(const std::string& id, const std::optional<foxburrow::Ep
         reason = "job completed or attempt replaced";
         return false;
     }
+    // The client gave the job up, so nothing will resume it. (A cancel the
+    // burrow issues itself -- shutdown, a card going offline -- keeps a
+    // training job's committed state and dataset for the claim that resumes.)
+    release_training_files(job);
     return true;
 }
 
@@ -2264,7 +2271,15 @@ void ws_handle_claim(WSSession& session,
                            /*retry_after_ms=*/60000);
             auto dataset = std::make_shared<foxburrow::TrainDataset>(foxburrow::load_train_dataset(
                 foxburrow::train_dataset_path(train.dataset_sha256), train));
-            job = std::make_shared<foxburrow::TrainJob>(job_id, std::move(train), std::move(dataset));
+            // A resume names the job whose committed state to continue. With
+            // no such state the claim is refused, and the bot claims afresh.
+            std::int64_t resume_step = 0;
+            if (!train.resume_job.empty()) {
+                try { resume_step = foxburrow::train::read_train_state_step(train); }
+                catch (const std::exception& e) { return err("no_resume_state", e.what()); }
+            }
+            job = std::make_shared<foxburrow::TrainJob>(job_id, std::move(train), std::move(dataset),
+                                                        resume_step);
         }
     } catch (const std::exception& e) {
         return err("bad_params", e.what());
@@ -7371,7 +7386,6 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         }
         // After the live delivery — see the JobDone note (audit HIGH).
         outbox_note_terminal(ev.job_id, "cancelled", term_epoch);
-        release_training_files(j);
         StatusBroadcaster::get().notify_dirty();
     });
 

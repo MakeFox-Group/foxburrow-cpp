@@ -1,5 +1,7 @@
 #include "foxburrow/train_job.hpp"
 
+#include "foxburrow/component_id.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -122,13 +124,22 @@ std::filesystem::path train_job_directory(const std::string& job_id) {
 }
 
 void remove_train_job_files(const std::string& job_id, const std::vector<std::filesystem::path>& files) {
+    namespace fs = std::filesystem;
     std::error_code ignored;
-    for (const auto& file : files) std::filesystem::remove(file, ignored);
-    // remove() takes a directory only when it is empty, so a file this job
-    // did not record keeps its directory and is left for the sweep.
+    for (const auto& file : files) fs::remove(file, ignored);
+    // An earlier attempt of the same job (one that failed and was resumed)
+    // wrote into the same two directories and its record is gone: what is
+    // still in them is this job's too. Regular files only, each by its path.
     const auto directory = train_job_directory(job_id);
-    std::filesystem::remove(directory / "previews", ignored);
-    std::filesystem::remove(directory, ignored);
+    for (const auto& owned : {directory / "previews", directory}) {
+        std::vector<fs::path> leftovers;
+        for (fs::directory_iterator entry(owned, ignored), end; !ignored && entry != end;
+             entry.increment(ignored))
+            if (entry->is_regular_file(ignored)) leftovers.push_back(entry->path());
+        for (const auto& file : leftovers) fs::remove(file, ignored);
+        // remove() takes a directory only when it is empty.
+        fs::remove(owned, ignored);
+    }
 }
 
 void remove_train_dataset(const std::string& sha256) {
@@ -194,6 +205,17 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.flip = field<bool>(p, "flip", out.flip);
     out.seed = field<std::uint64_t>(p, "seed", 0);
     out.segment_steps = field<int>(p, "segment_steps", 0);
+    out.resume_job = field<std::string>(section(p, "resume"), "job", "");
+    {
+        // What a step does is fixed by everything but these: where to resume
+        // from, the previews, and how the steps are cut into segments.
+        auto defining = p;
+        if (defining.is_object())
+            for (const char* key : {"resume", "samples", "sample_baseline", "sample_every_epochs",
+                                    "segment_steps", "output_name"})
+                defining.erase(key);
+        out.request_digest = payload_hash_of(defining.dump()).digest.hex();
+    }
 
     const auto& bucket = section(p, "bucket");
     out.bucket_min = field<int>(bucket, "min", out.resolution / 2);

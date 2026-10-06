@@ -177,6 +177,8 @@ def main() -> int:
     r.add_argument("--out", type=Path, default=Path("trained.safetensors"))
     r.add_argument("--job-id", default=None)
     r.add_argument("--deadline", type=float, default=6 * 3600)
+    r.add_argument("--resume", default=None, metavar="JOB",
+                   help="continue from the committed state of this job id")
     args = parser.parse_args()
     if args.command == "pack":
         pack(args.image_dir, args.out)
@@ -185,6 +187,8 @@ def main() -> int:
     digest = upload(args.dataset, f"http://{endpoint.netloc}")
     params = json.loads(args.params.read_text())
     params["dataset_sha256"] = digest
+    if args.resume:
+        params["resume"] = {"job": args.resume}
     job_id = args.job_id or f"train-{int(time.time())}"
     return asyncio.run(train(args.url, params, args.out, job_id, args.deadline))
 

@@ -174,6 +174,30 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     const auto bad = [](const std::string& what) {
         throw std::runtime_error("invalid training request: " + what);
     };
+    out.sample_baseline = field<bool>(p, "sample_baseline", true);
+    out.sample_every_epochs = field<int>(p, "sample_every_epochs", 0);
+    if (const auto samples = p.find("samples"); samples != p.end() && samples->is_array()) {
+        for (const auto& entry : *samples) {
+            if (!entry.is_object()) bad("samples must be objects");
+            TrainSample sample;
+            sample.prompt = field<std::string>(entry, "prompt", "");
+            sample.negative = field<std::string>(entry, "negative", "");
+            sample.width = field<int>(entry, "width", out.resolution);
+            sample.height = field<int>(entry, "height", out.resolution);
+            sample.steps = field<int>(entry, "steps", sample.steps);
+            sample.cfg = field<double>(entry, "cfg", sample.cfg);
+            sample.seed = field<std::uint64_t>(entry, "seed", out.seed);
+            const int grid = out.family == ModelFamily::SDXL ? 64 : 16;
+            if (sample.width < 256 || sample.height < 256 || sample.width > 2048 || sample.height > 2048
+                || sample.width % grid || sample.height % grid)
+                bad("sample dimensions must be 256..2048 on the model's pixel grid");
+            if (sample.steps < 1 || sample.steps > 100) bad("sample steps out of range");
+            if (sample.cfg < 1.0 || sample.cfg > 30.0) bad("sample cfg out of range");
+            out.samples.push_back(std::move(sample));
+        }
+    }
+    if (out.samples.size() > 16) bad("at most 16 sample prompts");
+    if (out.sample_every_epochs < 0) bad("sample_every_epochs out of range");
     if (out.epochs < 1 || out.epochs > 10000) bad("epochs out of range");
     if (out.repeats < 1 || out.repeats > 1000) bad("repeats out of range");
     if (out.batch < 1 || out.batch > 64) bad("batch out of range");

@@ -54,6 +54,17 @@ struct TrainNoiseSpec {
     double shift = 3.0;                    // Anima flow shift for the "shift" sampler
 };
 
+// A preview image rendered inside the training job with the adapter applied
+// (and, for the baseline set, without it), so a run can be judged without
+// installing its file anywhere.
+struct TrainSample {
+    std::string prompt, negative;
+    int width = 1024, height = 1024;
+    int steps = 24;
+    double cfg = 5.0;
+    std::uint64_t seed = 0;
+};
+
 struct TrainParams {
     ModelFamily family = ModelFamily::SDXL;
     std::string model;                     // base checkpoint short name
@@ -76,6 +87,9 @@ struct TrainParams {
     int max_chunks = 3;                    // SDXL: 77-token chunks per caption
     std::uint64_t seed = 0;
     int segment_steps = 0;                 // 0 = from [training] / observed step time
+    std::vector<TrainSample> samples;
+    bool sample_baseline = true;           // also render every sample without the adapter
+    int sample_every_epochs = 0;           // 0 = only after the last step
 };
 
 TrainParams parse_train_params(const nlohmann::json& params);
@@ -170,6 +184,9 @@ struct TrainRun {
     std::vector<std::vector<TextRow>> text;
     TextRow empty_text;
     std::vector<std::vector<std::string>> caption_variants;   // per image
+    struct SampleText { TextRow positive, negative; };
+    std::vector<SampleText> sample_text;   // per TrainParams::samples entry
+    std::vector<std::string> sample_files; // preview images written so far
     TrainState state;
     std::vector<double> segment_step_ms;
 };

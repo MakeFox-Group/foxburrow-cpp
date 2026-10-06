@@ -67,6 +67,11 @@ def upload(dataset: Path, http_base: str) -> str:
             print("upload:", response.status, response.read().decode())
     except HTTPError as error:
         raise SystemExit(f"upload failed: {error.code} {error.read().decode()}")
+    except OSError as error:
+        # A dataset that is already present is answered before the body is
+        # read, which closes the connection under the upload. The claim that
+        # follows is refused if the dataset really is missing.
+        print(f"upload: connection closed early ({error}); assuming the dataset is already present")
     return digest
 
 

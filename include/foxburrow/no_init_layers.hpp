@@ -1810,7 +1810,10 @@ struct LayerNormImpl : torch::nn::Cloneable<LayerNormImpl> {
     }
 
     torch::Tensor forward(const torch::Tensor& input) {
-        if (input.is_meta()) {
+        // A recorded graph takes the operator below on Meta as well: its Meta
+        // kernel mirrors the same storage and, unlike this shortcut, is
+        // differentiable.
+        if (input.is_meta() && !(at::GradMode::is_enabled() && input.requires_grad())) {
             const auto contiguous = input.contiguous();
             const auto output = at::empty(contiguous.sizes(), contiguous.options());
             int64_t columns = 1;
@@ -1893,7 +1896,8 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
     torch::Tensor forward(const torch::Tensor& input) {
         if (uses_nhwc(input))
             return fused::group_norm_nhwc(input, weight, bias, num_groups_, eps_, false);
-        if (input.is_meta()) {
+        // (As LayerNorm above: a recorded graph uses the differentiable operator.)
+        if (input.is_meta() && !(at::GradMode::is_enabled() && input.requires_grad())) {
             const auto contiguous = input.contiguous();
             const auto output = at::empty(contiguous.sizes(), contiguous.options());
             const auto n = input.size(0), c = input.size(1);

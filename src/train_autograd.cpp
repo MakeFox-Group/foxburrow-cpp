@@ -142,6 +142,55 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_managed(
     return {std::move(grad_input), std::move(grad_weight), std::move(grad_bias)};
 }
 
+// Meta mirrors of the installed CUDA backward kernels: the same tensors in the
+// same order, so a planning replay's best-fit trace matches execution.
+
+// native CUDA layer norm backward (layer_norm_kernel.cu): the input is made
+// contiguous, each requested gradient is one empty_like, and the input-gradient
+// kernel uses no scratch.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_backward_meta(
+    const at::Tensor& grad_out, const at::Tensor& input, c10::SymIntArrayRef normalized_shape,
+    const at::Tensor& mean, const at::Tensor& rstd, const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias, std::array<bool, 3> output_mask) {
+    (void)grad_out; (void)normalized_shape; (void)mean; (void)rstd;
+    const auto contiguous = input.contiguous();
+    at::Tensor grad_input, grad_weight, grad_bias;
+    if (output_mask[0]) grad_input = at::empty_like(contiguous, {}, at::MemoryFormat::Contiguous);
+    if (output_mask[1] && weight && weight->defined()) grad_weight = at::empty_like(*weight);
+    if (output_mask[2] && bias && bias->defined()) grad_bias = at::empty_like(*bias);
+    return {std::move(grad_input), std::move(grad_weight), std::move(grad_bias)};
+}
+
+// native CUDA group norm backward (group_norm_kernel.cu): the gradients, then
+// per-(sample, channel) sums ds/db in the accumulation type, then for the
+// input gradient the fused coefficients c1 [N, G, D] (with an affine weight),
+// c2 and c3 [N, G].
+std::tuple<at::Tensor, at::Tensor, at::Tensor> native_group_norm_backward_meta(
+    const at::Tensor& grad_out, const at::Tensor& input, const at::Tensor& mean,
+    const at::Tensor& rstd, const std::optional<at::Tensor>& weight, c10::SymInt batch,
+    c10::SymInt channels, c10::SymInt spatial_size, std::int64_t groups,
+    std::array<bool, 3> output_mask) {
+    (void)grad_out; (void)mean; (void)rstd;
+    const auto n = batch.expect_int(), c = channels.expect_int(), spatial = spatial_size.expect_int();
+    const bool affine = weight && weight->defined();
+    at::Tensor grad_input, grad_weight, grad_bias;
+    if (output_mask[0]) grad_input = at::empty_like(input, {}, at::MemoryFormat::Contiguous);
+    if (output_mask[1] && affine) grad_weight = at::empty_like(*weight);
+    if (output_mask[2] && affine) grad_bias = at::empty_like(*weight);
+    if (n != 0) {
+        const bool low_precision = input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16;
+        const auto accumulation = input.options().dtype(low_precision ? at::kFloat : input.scalar_type());
+        const auto ds = at::empty({n, c}, accumulation);
+        const auto db = at::empty({n, c}, accumulation);
+        if (spatial != 1 && output_mask[0]) {
+            const auto c1 = affine ? at::empty({n, groups, c / groups}, accumulation) : at::Tensor();
+            const auto c2 = at::empty({n, groups}, accumulation);
+            const auto c3 = at::empty({n, groups}, accumulation);
+        }
+    }
+    return {std::move(grad_input), std::move(grad_weight), std::move(grad_bias)};
+}
+
 }  // namespace
 
 void install_training_operators() {
@@ -153,6 +202,8 @@ void install_training_operators() {
     std::call_once(installed, [] {
         cuda->impl("convolution_backward", TORCH_FN(convolution_backward_managed));
         meta->impl("convolution_backward", TORCH_FN(convolution_backward_managed));
+        meta->impl("native_layer_norm_backward", TORCH_FN(native_layer_norm_backward_meta));
+        meta->impl("native_group_norm_backward", TORCH_FN(native_group_norm_backward_meta));
     });
 }
 

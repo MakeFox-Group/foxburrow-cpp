@@ -11,6 +11,7 @@
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/noise_blend.hpp"
+#include "foxburrow/png_writer.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/safetensors_writer.hpp"
@@ -80,6 +81,10 @@ GenerateParams train_request(const TrainJob& job) {
     auto request = job.params();
     if (const auto* dispatcher = dispatcher_for_generate())
         dispatcher->apply_generate_defaults(request);
+    if (request.prepared_sdxl) {
+        request.prepared_inpaint = request.prepared_sdxl->image_inputs();
+        request.prepared_prompts = request.prepared_sdxl->prompt_inputs();
+    }
     return request;
 }
 
@@ -191,6 +196,7 @@ public:
             add("");
             for (const auto& image_variants : variants)
                 for (const auto& text : image_variants) add(text);
+            for (const auto& sample : params.samples) { add(sample.prompt); add(sample.negative); }
         } else {
             throw std::runtime_error("training for this model family is not implemented yet");
         }
@@ -365,11 +371,87 @@ public:
         for (std::size_t image = 0; image < run->caption_variants.size(); ++image)
             for (const auto& caption : run->caption_variants[image])
                 text[image].push_back(fixed(encoded.by_text.at(caption)));
+        // Preview prompts keep their own length; the two sides of one
+        // classifier-free-guidance pair are padded to the longer of the two.
+        std::vector<TrainRun::SampleText> samples;
+        for (const auto& sample : params.samples) {
+            const auto& positive = encoded.by_text.at(sample.prompt);
+            const auto& negative = encoded.by_text.at(sample.negative);
+            const int chunks = std::max(positive.num_chunks, negative.num_chunks);
+            const auto padded = [&](const SDXLPipeline::EncodedPrompt& prompt) {
+                std::vector<torch::Tensor> pieces{prompt.sequence};
+                for (int chunk = prompt.num_chunks; chunk < chunks; ++chunk) pieces.push_back(empty.sequence);
+                return TrainRun::TextRow{torch::cat(pieces, 1).squeeze(0).contiguous(),
+                                         prompt.pooled.squeeze(0).contiguous(), {}};
+            };
+            samples.push_back({padded(positive), padded(negative)});
+        }
         std::lock_guard lock(run->mu);
         run->text = std::move(text);
         run->empty_text = fixed(empty);
+        run->sample_text = std::move(samples);
     }
 };
+
+// The clean shared UNet copy of this card, pinned for the stage and held
+// read-only: adapters live in the stage's thread-local scope, never in the
+// module, so the copy stays the one generation uses.
+class ResidentSdxlUnet {
+public:
+    explicit ResidentSdxlUnet(SDXLPipeline& pipeline)
+        : hold_(pipeline.ensure_vram_for_stage(0, {ComponentKind::UNet})), unet_(pipeline.unet_slot()) {
+        (void)pipeline.get_unet();
+        const auto token = pipeline.token_unet();
+        if (token == kNoTenant) throw std::logic_error("training UNet load published no residency token");
+        hold_.adopt(pipeline.device().index(), token);
+        if (!hold_.holds(token))
+            throw std::runtime_error("training UNet residency retired before execution pin");
+        access_ = pipeline.access_unet({});
+        if (unet_->streaming()) throw std::logic_error("training requires a resident UNet");
+    }
+    SDXLUNet& unet() { return unet_; }
+private:
+    TenancyPins hold_;
+    SDXLUNet& unet_;
+    LoraScope access_;
+};
+
+// Weight bookkeeping of the resident UNet for a training-side plan: the same
+// figures a denoise plan declares for the same prepared representation.
+SDXLUNet sdxl_unet_plan_model(const PreparedSdxlWeights& prepared, const Gpu& card,
+                              StageResourcePlan& plan) {
+    auto model = prepared.unet_blocks
+        ? make_sdxl_unet_shape(*prepared.unet_blocks, prepared.inference_dtype, prepared.unet_tuning)
+        : make_sdxl_unet_shape(*prepared.unet_representation, prepared.inference_dtype, prepared.unet_tuning);
+    const auto unet_layout = sdxl_unet_layout(model);
+    plan.representation = "layout:" + std::to_string(unet_layout.hash);
+    plan.retained_components = {prepared.unet_key};
+    plan.resident_weights_bytes = unet_layout.bytes;
+    if (prepared.unet_blocks) {
+        for (const auto& block : prepared.unet_blocks->blocks())
+            for (const auto& tensor : block.tensors)
+                plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, tensor.bytes);
+    } else {
+        for (const auto& entry : prepared.unet_representation->keys())
+            plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes,
+                prepared.unet_representation->get(entry)->nbytes());
+    }
+    if (!fp8::has_fp8_tensorcores(card.device())) {
+        for (const auto& entry : model->named_modules()) {
+            auto* linear = dynamic_cast<nn::LinearImpl*>(entry.value().get());
+            if (!linear || !linear->weight_fp8.defined() || !linear->weight_fp8.numel()) continue;
+            MetaAllocationTraceScope expansion(512);
+            linear->expand_fp8_to_dense(prepared.inference_dtype);
+            const auto retained = expansion.live_bytes();
+            plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, retained);
+            plan.transient_load_bytes = std::max(plan.transient_load_bytes,
+                expansion.peak_bytes() - retained);
+        }
+    }
+    plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes,
+        sdxl_unet_convolution_repack_bytes(model));
+    return model;
+}
 
 // ---------------------------------------------------------------------------
 // One optimizer step of SDXL. The same expressions run on the resident UNet
@@ -429,39 +511,11 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
         layout.adapters = run.state.adapters;
         layout.numel = run.state.numel;
     }
-    auto model = prepared.unet_blocks
-        ? make_sdxl_unet_shape(*prepared.unet_blocks, prepared.inference_dtype, prepared.unet_tuning)
-        : make_sdxl_unet_shape(*prepared.unet_representation, prepared.inference_dtype, prepared.unet_tuning);
     const auto dtype = prepared.inference_dtype;
     StageResourcePlan plan;
-    const auto unet_layout = sdxl_unet_layout(model);
-    plan.representation = "sdxl-train-layout:" + std::to_string(unet_layout.hash)
+    auto model = sdxl_unet_plan_model(prepared, card, plan);
+    plan.representation = "sdxl-train:" + plan.representation
         + ":adapter=" + params.adapter.type + ":rank=" + std::to_string(params.adapter.rank);
-    plan.retained_components = {prepared.unet_key};
-    plan.resident_weights_bytes = unet_layout.bytes;
-    if (prepared.unet_blocks) {
-        for (const auto& block : prepared.unet_blocks->blocks())
-            for (const auto& tensor : block.tensors)
-                plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, tensor.bytes);
-    } else {
-        for (const auto& entry : prepared.unet_representation->keys())
-            plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes,
-                prepared.unet_representation->get(entry)->nbytes());
-    }
-    if (!fp8::has_fp8_tensorcores(card.device())) {
-        for (const auto& entry : model->named_modules()) {
-            auto* linear = dynamic_cast<nn::LinearImpl*>(entry.value().get());
-            if (!linear || !linear->weight_fp8.defined() || !linear->weight_fp8.numel()) continue;
-            MetaAllocationTraceScope expansion(512);
-            linear->expand_fp8_to_dense(prepared.inference_dtype);
-            const auto retained = expansion.live_bytes();
-            plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, retained);
-            plan.transient_load_bytes = std::max(plan.transient_load_bytes,
-                expansion.peak_bytes() - retained);
-        }
-    }
-    plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes,
-        sdxl_unet_convolution_repack_bytes(model));
     plan.forward_count = static_cast<std::uint64_t>(std::max(1, end - begin));
     const auto modules = train::adapter_modules(*model, layout);
     const std::int64_t tokens = 77LL * params.max_chunks;
@@ -550,17 +604,8 @@ public:
         const auto device = pipeline->device();
         const auto dtype = pipeline->inference_dtype();
 
-        auto hold = pipeline->ensure_vram_for_stage(0, {ComponentKind::UNet});
-        auto& unet = pipeline->unet_slot();
-        (void)pipeline->get_unet();
-        const auto token = pipeline->token_unet();
-        if (token == kNoTenant) throw std::logic_error("training UNet load published no residency token");
-        hold.adopt(device.index(), token);
-        if (!hold.holds(token)) throw std::runtime_error("training UNet residency retired before execution pin");
-        // The clean shared copy, read-only: adapters live in this stage's
-        // thread-local scope, never in the module.
-        const auto access = pipeline->access_unet({});
-        if (unet->streaming()) throw std::logic_error("training requires a resident UNet");
+        ResidentSdxlUnet resident(*pipeline);
+        auto& unet = resident.unet();
         for (const auto& parameter : unet->parameters())
             if (parameter.requires_grad())
                 throw std::logic_error("frozen base parameter still records gradients");
@@ -705,14 +750,247 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Preview sampling: one image of a sample prompt, denoised here with the
+// current adapter (or without it for the baseline), decoded by the stage below.
+// ---------------------------------------------------------------------------
+
+// One classifier-free-guidance UNet evaluation: the unconditional and
+// conditional rows as one batch of two.
+at::Tensor sdxl_sample_model(SDXLUNet& unet, const at::Tensor& x, const at::Tensor& timestep,
+    const at::Tensor& context, const at::Tensor& added, double input_scale, double cfg,
+    c10::ScalarType dtype) {
+    const auto scaled = (x * input_scale).to(dtype);
+    const auto out = unet->forward(at::cat({scaled, scaled}, 0), timestep, context, added, nullptr);
+    const auto halves = out.chunk(2, 0);
+    return (halves[0] + cfg * (halves[1] - halves[0])).to(x.scalar_type());
+}
+
+class SdxlTrainSampleStage final : public Stage {
+public:
+    SdxlTrainSampleStage(JobId job, SchedulingClass scheduling, ModelRef model,
+                         const std::vector<OutputRef>& after, int sample, bool baseline)
+        : Stage(std::move(job), "train_sdxl_preview", scheduling, std::move(model)),
+          sample_(sample), baseline_(baseline) {
+        for (const auto& ref : after) declare_after(ref);
+        declare_output({0, 1});
+    }
+    StageRole role() const override { return StageRole::Atomic; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return identity_keys(*this, {ModelSubkind::SdxlUnet});
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        const auto job = train_job_for(*this);
+        const auto request = train_request(*job);
+        const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
+        if (!prepared || (!prepared->unet_representation && !prepared->unet_blocks)) return {};
+        const auto& sample = job->train().samples.at(static_cast<std::size_t>(sample_));
+        std::int64_t tokens = 0;
+        TrainState layout;
+        {
+            std::lock_guard lock(job->run()->mu);
+            const auto& run = *job->run();
+            if (run.sample_text.size() <= static_cast<std::size_t>(sample_) || !run.state.initialised)
+                return {};
+            tokens = run.sample_text[static_cast<std::size_t>(sample_)].positive.sequence.size(0);
+            layout.slots = run.state.slots;
+            layout.adapters = run.state.adapters;
+            layout.numel = run.state.numel;
+        }
+        const auto key = card.uuid() + ":train-preview:" + request.prepared_sdxl->commitment()
+            + ":" + std::to_string(sample.width) + "x" + std::to_string(sample.height)
+            + ":" + std::to_string(tokens) + ":" + std::to_string(baseline_)
+            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
+            + ":" + std::to_string(at::globalContext().deterministicCuDNN())
+            + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
+        return cached_resource_plans(key, [&] {
+            StageResourcePlan plan;
+            auto model = sdxl_unet_plan_model(*prepared, card, plan);
+            plan.representation = "sdxl-train-preview:" + plan.representation;
+            plan.forward_count = static_cast<std::uint64_t>(sample.steps);
+            const auto dtype = prepared->inference_dtype;
+            const auto modules = train::adapter_modules(*model, layout);
+            torch::NoGradGuard no_grad;
+            MetaAllocationTraceScope trace(512, true);
+            MetaOperatorPlanningScope operators(card.cuda_index(), plan,
+                fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
+            const auto meta = at::TensorOptions().device(at::kMeta);
+            const std::int64_t h = sample.height / 8, w = sample.width / 8;
+            train::DeviceState device;
+            train::AdapterTable table;
+            if (!baseline_) {
+                device.params = at::empty({layout.numel}, meta.dtype(at::kFloat));
+                table = train::bind_adapters(layout, device, modules, dtype);
+            }
+            train::AdapterScope scope(baseline_ ? nullptr : &table);
+            const auto context = at::empty({2, tokens, 2048}, meta.dtype(dtype));
+            const auto added = at::cat({
+                make_added_cond(at::empty({1, 1280}, meta.dtype(dtype)), sample.height, sample.width, 0, 0,
+                                sample.height, sample.width),
+                make_added_cond(at::empty({1, 1280}, meta.dtype(dtype)), sample.height, sample.width, 0, 0,
+                                sample.height, sample.width)}, 0).to(dtype);
+            auto x = at::empty({1, 4, h, w}, meta.dtype(at::kFloat));
+            const auto timestep = at::empty({2}, meta.dtype(at::kFloat));
+            // One sampler step: the model evaluation and the Euler update.
+            const auto out = sdxl_sample_model(model, x, timestep, context, added, 1.0, sample.cfg, dtype);
+            const auto denoised = x - out;
+            x = x + (x - denoised) * 1.0;
+            const auto output = x.to(dtype);
+            plan.output_bytes = aligned_device_tensor_bytes(output.nbytes());
+            const auto separated = checked_resource_add(plan.output_bytes, plan.library_workspace_bytes);
+            plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
+            plan.workspace_reuse_bytes = trace.graph_pool_bytes();
+            plan.complete = true;
+            return std::vector<StageResourcePlan>{std::move(plan)};
+        });
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        const auto job = train_job_for(*this);
+        const auto& run = job->run();
+        const auto& sample = job->train().samples.at(static_cast<std::size_t>(sample_));
+        auto request = train_request(*job);
+        auto* pipeline = sdxl_pipeline_for(lane, request);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        SDXLPipeline::HandleScope handles{pipeline};
+        const auto prepared = request.prepared_sdxl->snapshot();
+        if (!prepared) throw std::logic_error("training preview lost its prepared base model");
+        const auto device = pipeline->device();
+        const auto dtype = pipeline->inference_dtype();
+        ResidentSdxlUnet resident(*pipeline);
+        auto& unet = resident.unet();
+
+        TrainState host;
+        TrainRun::SampleText text;
+        {
+            std::lock_guard lock(run->mu);
+            host = run->state;
+            text = run->sample_text.at(static_cast<std::size_t>(sample_));
+        }
+        train::DeviceState state;
+        train::AdapterTable table;
+        if (!baseline_) {
+            state.params = transfer_prepared_tensor(host.params, device);
+            table = train::bind_adapters(host, state, train::adapter_modules(*unet, host), dtype);
+        }
+        train::AdapterScope scope(baseline_ ? nullptr : &table);
+
+        DDPMSchedule schedule;
+        if (prepared->checkpoint->ztsnr) {
+            schedule.sigmas = rescale_zero_terminal_snr_sigmas(schedule.sigmas);
+            schedule.log_sigmas = torch::log(schedule.sigmas);
+        }
+        const bool v_prediction = prepared->checkpoint->v_pred;
+        const auto sigmas = build_sigmas(SigmaScheduler::Karras, sample.steps, schedule,
+                                         torch::Device(torch::kCPU)).to(torch::kFloat32);
+        const auto context = transfer_prepared_tensor(
+            torch::stack({text.negative.sequence, text.positive.sequence}, 0), device).to(dtype);
+        const auto pooled = transfer_prepared_tensor(
+            torch::stack({text.negative.pooled, text.positive.pooled}, 0), device);
+        const auto added = at::cat({
+            make_added_cond(pooled.narrow(0, 0, 1), sample.height, sample.width, 0, 0, sample.height, sample.width),
+            make_added_cond(pooled.narrow(0, 1, 1), sample.height, sample.width, 0, 0, sample.height, sample.width)},
+            0).to(dtype);
+        auto generator = make_job_generator(device, sample.seed);
+        const auto fp32 = at::TensorOptions().device(device).dtype(at::kFloat);
+        auto x = at::randn({1, 4, sample.height / 8, sample.width / 8}, generator, fp32)
+            * static_cast<double>(sigmas[0].item<float>());
+        // Euler steps over the Karras schedule.
+        for (int step = 0; step < sample.steps; ++step) {
+            throw_if_cancelled();
+            const double sigma = sigmas[step].item<float>();
+            const double next = sigmas[step + 1].item<float>();
+            const float t = schedule.sigma_to_t(torch::tensor({static_cast<float>(sigma)})).item<float>();
+            const auto timestep = at::full({2}, t, fp32);
+            const auto out = sdxl_sample_model(unet, x, timestep, context, added,
+                1.0 / std::sqrt(sigma * sigma + 1.0), sample.cfg, dtype);
+            const auto denoised = v_prediction
+                ? x * (1.0 / (sigma * sigma + 1.0)) - out * (sigma / std::sqrt(sigma * sigma + 1.0))
+                : x - out * sigma;
+            x = x + (x - denoised) * ((next - sigma) / sigma);
+            report_step(step + 1, sample.steps);
+        }
+        bus.publish(id(), 0, x.to(dtype), device);
+    }
+private:
+    int sample_;
+    bool baseline_;
+};
+
+class SdxlTrainSampleDecodeStage final : public Stage {
+public:
+    SdxlTrainSampleDecodeStage(JobId job, SchedulingClass scheduling, ModelRef model,
+                               OutputRef latent, int sample, std::string tag)
+        : Stage(std::move(job), "train_sdxl_preview_decode", scheduling, std::move(model)),
+          sample_(sample), tag_(std::move(tag)) {
+        declare_input(latent);
+    }
+    StageRole role() const override { return StageRole::Atomic; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return identity_keys(*this, {ModelSubkind::SdxlVae});
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        const auto job = train_job_for(*this);
+        auto request = train_request(*job);
+        const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
+        if (!prepared || !prepared->metadata_ready || inputs.size() != 1 || !inputs.front().defined())
+            return {};
+        const auto& sample = job->train().samples.at(static_cast<std::size_t>(sample_));
+        auto* dispatcher = dispatcher_for_generate();
+        int max_batch = request.vae_tile_batch;
+        if (max_batch <= 0) {
+            max_batch = dispatcher->defaults().vae_tile_batch;
+            for (const auto* lane : Gpus::instance().all_lanes()) {
+                if (lane->card().cuda_index() != card.cuda_index()) continue;
+                max_batch = eff_vae_tile_batch(dispatcher->gpu_config(lane->index()), dispatcher->defaults());
+                break;
+            }
+        }
+        // Rebuilt per call: the replay depends on the latent's device and
+        // layout, which are only known once the producer has published.
+        request.width = sample.width;
+        request.height = sample.height;
+        return sdxl_vae_resource_plans(*prepared, card, keep_set(card), sample.width, sample.height,
+            /*encode=*/false, request.vae_tile_overlap, max_batch, request.vae_tile_size, request,
+            /*source_prepared_pixels=*/false, inputs.front());
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        const auto job = train_job_for(*this);
+        const auto& sample = job->train().samples.at(static_cast<std::size_t>(sample_));
+        auto latent = take_or_cached(bus, 0, lane.card().device());
+        auto request = train_request(*job);
+        request.width = sample.width;
+        request.height = sample.height;
+        auto* pipeline = sdxl_pipeline_for(lane, request);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        const auto image = pipeline->vae_decode_x_final(latent, sample.width, sample.height, request);
+        const auto directory = train_data_root() / "jobs" / job->id() / "previews";
+        std::filesystem::create_directories(directory);
+        const auto path = directory / (tag_ + "_" + std::to_string(sample_) + ".png");
+        const auto png = encode_png_rgb(image.width, image.height,
+            std::span<const std::uint8_t>(image.rgb.data(), image.rgb.size()));
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+        if (!out) throw std::runtime_error("cannot write training preview image");
+        std::lock_guard lock(job->run()->mu);
+        job->run()->sample_files.push_back(path.string());
+        spdlog::info("[train] job={} preview {} sample={} -> {}", job->id(), tag_, sample_, path.string());
+    }
+private:
+    int sample_;
+    std::string tag_;
+};
+
+// ---------------------------------------------------------------------------
 // Export (CPU lane): write the adapter file and publish it as the job result.
 // ---------------------------------------------------------------------------
 class TrainExportStage final : public Stage {
 public:
-    TrainExportStage(JobId job, SchedulingClass scheduling, ModelRef model, OutputRef last_segment)
+    TrainExportStage(JobId job, SchedulingClass scheduling, ModelRef model,
+                     const std::vector<OutputRef>& after)
         : Stage(std::move(job), std::string("train_") + std::string(family_to_string(model.family)) + "_export",
                 scheduling, model) {
-        declare_after(last_segment);
+        for (const auto& ref : after) declare_after(ref);
     }
     StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
@@ -786,16 +1064,46 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
             dataset.buckets[bucket].width, dataset.buckets[bucket].height)), 0});
     caches.push_back({push(std::make_shared<SdxlTrainCacheTextStage>(ctx.job_id, scheduling,
         ref(ModelSubkind::SdxlClipL), OutputRef{prep, 0})), 0});
+    // A preview set: one denoise + one decode stage per sample prompt. Returns
+    // the denoise stages (what the next segment waits for, so a preview shows
+    // the state it is named after) and appends the decodes to `finals`.
+    std::vector<OutputRef> finals;
+    const auto preview_set = [&](const std::vector<OutputRef>& after, const std::string& tag, bool baseline) {
+        std::vector<OutputRef> denoises;
+        for (std::size_t sample = 0; sample < train_.samples.size(); ++sample) {
+            const int denoise = push(std::make_shared<SdxlTrainSampleStage>(ctx.job_id, scheduling,
+                ref(ModelSubkind::SdxlUnet), after, static_cast<int>(sample), baseline));
+            denoises.push_back({denoise, 0});
+            finals.push_back({push(std::make_shared<SdxlTrainSampleDecodeStage>(ctx.job_id, scheduling,
+                ref(ModelSubkind::SdxlVae), OutputRef{denoise, 0}, static_cast<int>(sample), tag)), 0});
+        }
+        return denoises;
+    };
     const int total = static_cast<int>(dataset.steps.size());
-    int previous = -1;
-    for (int begin = 0; begin < total; begin += segment_steps_) {
-        auto after = caches;
-        if (previous >= 0) after = {OutputRef{previous, 0}};
-        previous = push(std::make_shared<SdxlTrainSegmentStage>(ctx.job_id, scheduling,
-            ref(ModelSubkind::SdxlUnet), after, begin, std::min(total, begin + segment_steps_)));
+    std::vector<OutputRef> ready = caches;
+    if (train_.sample_baseline && !train_.samples.empty()) {
+        const auto baseline = preview_set(caches, "base", true);
+        ready.insert(ready.end(), baseline.begin(), baseline.end());
     }
-    push(std::make_shared<TrainExportStage>(ctx.job_id, scheduling, ref(ModelSubkind::SdxlUnet),
-        OutputRef{previous, 0}));
+    int next_preview_epoch = train_.sample_every_epochs;
+    for (int begin = 0; begin < total; begin += segment_steps_) {
+        const int end = std::min(total, begin + segment_steps_);
+        const int segment = push(std::make_shared<SdxlTrainSegmentStage>(ctx.job_id, scheduling,
+            ref(ModelSubkind::SdxlUnet), ready, begin, end));
+        ready = {OutputRef{segment, 0}};
+        // Preview after the segment that completes a preview epoch, and after the last step.
+        const int epochs_done = dataset.steps_per_epoch > 0 ? end / dataset.steps_per_epoch : 0;
+        const bool last = end == total;
+        const bool epoch_preview = train_.sample_every_epochs > 0 && epochs_done >= next_preview_epoch;
+        if (!train_.samples.empty() && (last || epoch_preview)) {
+            const auto previews = preview_set(ready, last ? "final" : "epoch" + std::to_string(epochs_done), false);
+            ready.insert(ready.end(), previews.begin(), previews.end());
+            while (train_.sample_every_epochs > 0 && next_preview_epoch <= epochs_done)
+                next_preview_epoch += train_.sample_every_epochs;
+        }
+    }
+    finals.insert(finals.end(), ready.begin(), ready.end());
+    push(std::make_shared<TrainExportStage>(ctx.job_id, scheduling, ref(ModelSubkind::SdxlUnet), finals));
     for (auto& stage : stages) {
         stage->set_service_tier(service_tier());
         stage->set_urgency_budget_ms(urgency_budget_ms());

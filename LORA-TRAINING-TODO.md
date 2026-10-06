@@ -743,12 +743,53 @@ Prep rejects more than 1000 images as terminal `ParamInvalid`.
 - Cached latents and text in VRAM; no VAE or text encoder in segments.
 - Batch, micro-batch and checkpoint granularity chosen by exact plans for the
   whole card.
-- WP-17 CUDA graph per segment: one optimizer step captured and replayed K
-  times, offered as a separate alternative (`ltx_resource_plan.cpp:205-220`).
-  **Verify first:** libtorch runs CUDA backward on its autograd engine thread,
-  while `CudaGraphSession` requires its creating thread and stream
-  (`cuda_graph_session.cpp:150-154`). If backward cannot be captured from the
-  stage thread, the graph alternative is not offered (eager still works).
+- WP-17 CUDA graph per segment: one optimizer step (forward, backward,
+  optimizer, EMA) captured and replayed K times, offered as a separate
+  alternative (`ltx_resource_plan.cpp:205-220`).
+
+  **Owner rule: whatever blocks this is redesigned. "Not offered" is not an
+  acceptable outcome.**
+
+  The blocker visible in the code: capture ownership and pool routing are
+  **thread-keyed**.
+  - `check_stream()` requires the creating thread
+    (`cuda_graph_session.cpp:150-154`).
+  - The pool-routing filter accepts only allocations from the owner thread
+    (`cuda_graph_session.cpp:303-304`), evaluated per allocation by
+    `pool_for_stream` (`src/cuda_allocator.cpp:107-124`).
+  - libtorch runs CUDA backward on its autograd engine's device thread, so
+    backward allocations would bypass the graph pool and the capture would be
+    invalid.
+
+  Required redesign (WP-17a, before WP-17):
+  1. Make `CudaGraphSession` **stream-owned**: ownership, `check_stream` and
+     the routing filter key on the capture stream plus an explicit, scoped set
+     of participant threads registered for the capture window (the stage
+     thread, and the autograd engine's device thread via a registration hook
+     taken around `backward()`), instead of the creating thread id.
+  2. Route allocations by **capture stream**: any allocation on the capturing
+     stream during the window goes to the graph pool, whichever thread issues
+     it. Allocations on other streams never do.
+  3. Capture mode: thread-local capture plus the existing process-wide capture
+     gate (`vmm_space.hpp:440-457`). That way other cards' driver calls on
+     other threads are neither captured nor invalidated, and the engine
+     thread's work on the capture stream is.
+  4. Plan accounting is unchanged: `graph_storage_bytes =
+     workspace_reuse_bytes` of the full-step replay, plus a graph content key,
+     as LTX does.
+
+  If libtorch's engine still cannot be captured correctly after (1)–(3), the
+  redesign continues one layer down. Replace engine-driven backward inside
+  training segments with a **foxburrow backward executor**: it walks the
+  recorded graph (`torch::autograd::Node` list) on the stage thread and capture
+  stream, calling each node's `apply` in reverse topological order. Every
+  kernel, allocation and stream is then owned by the stage thread, and capture
+  needs no cross-thread participation. Either way the graph alternative ships.
+
+  General rule for this project: any mechanism found to block a planned
+  capability (graphs, fp8 backward, fused kernels, exact plans) is redesigned
+  until the capability works. Blockers are never worked around by dropping the
+  feature.
 - WP-18 fused multi-tensor optimizer, clip and EMA (one launch each per step).
 - WP-21 fused LoRA epilogue: forward `X·W + s·(X·A)·B`; backward `dA`, `dB`, and
   `dX += s·(dY·Bᵀ)·Aᵀ`, reusing `X·A`.
@@ -773,7 +814,8 @@ Prep rejects more than 1000 images as terminal `ParamInvalid`.
 | 10 | Capabilities, op gate, policy family, exclusivity, video, affinity | `config.cpp/hpp`, `gpu.cpp/hpp`, `scheduler.cpp/hpp`, `scheduler_driver.cpp`, `main.cpp`, `job.hpp` |
 | 11 | Protocol: claim kind, dataset PUT, events, checkpoint frame, welcome | `http_server.cpp`, `dispatcher.hpp` |
 | 12 | Writer, checkpoints, resume, cleanup | new `train_export.cpp`, `safetensors_writer` use |
-| 13 | Graph capture alternative (after the verify-first spike) | `train_resource_plan.cpp`, `cuda_graph_session` use |
+| 13a | Stream-owned graph capture: participant-thread registration, stream-keyed pool routing, thread-local capture mode; or a foxburrow backward executor if libtorch's engine still cannot be captured | `cuda_graph_session.{hpp,cpp}`, `cuda_allocator.cpp` (`pool_for_stream`), new `train_backward.cpp` if needed |
+| 13 | Graph capture alternative for training segments | `train_resource_plan.cpp`, `cuda_graph_session` use |
 | 14 | Config for glucose testing | `conf/foxburrow.ini` (`allow_capabilities`, `[training]`) |
 
 ## 6. Acceptance
@@ -798,4 +840,6 @@ All acceptance runs go through the real daemon and protocol on glucose:
    - a burrow restart resumes from the last committed segment;
    - cleanup removes exactly the job's files.
 6. **Performance:** samples/s at least equal to the reference trainer on the
-   same card and settings; the graph alternative is measured against eager.
+   same card and settings. The graph alternative must capture and replay
+   successfully on both test cards and be measured against eager; a capture
+   failure is a defect to redesign (WP-17), not an accepted fallback.

@@ -327,7 +327,7 @@ caption.
      in the way of making training possible or better, change that burrow code
      in the most performant way possible.
    - Never break existing or new functionality.
-   - Every change listed in §4 (backward executor, `requires_grad` at
+   - Every change listed in §4 (stage-thread autograd, `requires_grad` at
      materialise, `fp8_share` guard, managed `convolution_backward`, public
      preparation entry points, capability gating) follows this rule.
 2. **Never drop a capability because something blocks it.** Redesign the
@@ -1015,11 +1015,15 @@ Prep rejects more than 1000 images as terminal `ParamInvalid`.
 | 1b | WP-22 `StageThreadAutograd` scope (multithreading disabled → libtorch engine runs CUDA backward on the stage thread) | new `train_autograd.{hpp,cpp}` |
 | 1c | Base parameters `requires_grad=false` at materialise and in shape builders | `component_model.hpp`, shape-module builders |
 | 2 | Frozen-base autograd: `FrozenScaledLinear` (dynamic-quant forward, transposed-fp8 or dequant backward), `GegluFunction`, `GroupNormNhwcFunction` (+Apex kernel), `CheckpointFunction`; SDXL `fp8_share` guard | new `train_autograd.{hpp,cpp}`, `group_norm_nhwc_bwd.cu`, `geglu_bwd.cu`, `unet.cpp`, `no_init_layers.hpp` |
-| 3 | Attention training mode | `attention_plan.{hpp,cpp}`, `cosmos_dit.cpp` |
+| 3 | Attention training mode: Flash / Efficient (LSE) / cuDNN backends as alternatives; out-of-place Math | `attention_plan.{hpp,cpp}`, `cosmos_dit.cpp` |
+| 3b | WP-16b: C++-callable SM120 cuDNN-frontend SDPA backward, if faster than the ATen backends | new `attention_sm120_bwd.*` |
+| 3c | WP-16c: native CUDA SageBwd (INT8 trainable attention) with accuracy gate | new `sage_bwd.cu`, `attention_plan.cpp` |
 | 4 | Managed `aten::convolution_backward` on the CUDA key (cuDNN backward-data/filter plans) | `convolution_plan.cpp` |
 | 9b | Make `prepare_sdxl_identity` public; clean-base `GenerateParams` preparation for `TrainJob` | `dispatcher.hpp/cpp` |
 | 5 | Meta mirrors for every backward op | `meta_operator_plan.cpp` |
-| 6 | Fused optimizers, clip, EMA, loss scaler | new `train_optim.{hpp,cpp,cu}` |
+| 6 | Capturable fused optimizers (AdamW, schedule-free AdamW, Prodigy(+SF), Adafactor, CAME; ADOPT to evaluate), clip, EMA, loss scaler | new `train_optim.{hpp,cpp,cu}` |
+| 6b | WP-21: fused LoRA epilogue + fused LoRA/GEGLU feed-forward + fused DoRA compose (forward and backward) | new `train_fused_lora.cu` |
+| 6c | Selective per-op checkpointing and checkpoint-input offload as plan alternatives | `train_autograd.cpp`, `train_resource_plan.cpp` |
 | 7 | Training objectives (SDXL eps/v/zSNR, Anima flow) | new `train_objective.{hpp,cpp}` (reuses `DDPMSchedule`, `time_snr_shift`) |
 | 8 | `TrainState` / `TrainCache` subkinds and tenancies, host masters, commit protocol | `model.hpp` (subkinds), new `train_state.{hpp,cpp}`, `model_cache.*` use |
 | 9 | `TrainJob`, params, DAG, stages, plans | `job.hpp`, new `train_job.{hpp,cpp}`, `train_stages.cpp`, `train_resource_plan.cpp` |

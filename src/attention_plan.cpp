@@ -5,6 +5,7 @@
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/train_autograd.hpp"
 
 #include <ATen/Functions.h>
 #include <ATen/cuda/CUDAContextLight.h>
@@ -135,6 +136,65 @@ std::pair<at::Tensor, at::Tensor> flash_metadata(
         lse = lse.reshape({geometry.batch, geometry.heads, 1});
     }
     return {output.transpose(1, 2), std::move(lse)};
+}
+
+// Flash attention with a recorded backward. The forward keeps what the native
+// backward kernel reads (output, log-sum-exp, the forward's bookkeeping
+// tensors); the backward is the installed flash backward operator. On Meta both
+// directions reproduce the native allocations: forward as flash_metadata does,
+// backward as mha_bwd does (three gradients, the softmax derivative buffer and
+// the fp32 query-gradient accumulator).
+at::Tensor flash_training(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    const AttentionGeometry& g, int device, std::optional<double> scale) {
+    struct Saved {
+        at::Tensor q, k, v, out, lse, cum_q, cum_k, rng, unused;
+        std::int64_t max_q = 0, max_k = 0;
+    };
+    const auto saved = std::make_shared<Saved>();
+    saved->q = q.detach(); saved->k = k.detach(); saved->v = v.detach();
+    auto outputs = train::differentiable("flash_attention", {q, k, v},
+        [&]() -> std::vector<at::Tensor> {
+            if (q.is_meta()) {
+                auto [output, lse] = flash_metadata(saved->q, g, device);
+                saved->out = output; saved->lse = lse;
+                return {output};
+            }
+            auto result = at::_scaled_dot_product_flash_attention(
+                saved->q, saved->k, saved->v, 0.0, g.causal, false, scale);
+            saved->out = std::get<0>(result); saved->lse = std::get<1>(result);
+            saved->cum_q = std::get<2>(result); saved->cum_k = std::get<3>(result);
+            saved->max_q = std::get<4>(result).expect_int();
+            saved->max_k = std::get<5>(result).expect_int();
+            saved->rng = std::get<6>(result); saved->unused = std::get<7>(result);
+            return {saved->out};
+        },
+        [saved, g, scale](const std::vector<at::Tensor>&) -> train::Backward {
+            return [saved, g, scale](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+                const auto& grad = grads.at(0);
+                if (saved->q.is_meta()) {
+                    auto* scope = MetaOperatorPlanningScope::current();
+                    if (!scope) throw std::logic_error("metadata Flash backward requires native planning");
+                    auto dq = at::empty_like(saved->q);
+                    auto dk = at::empty_like(saved->k);
+                    auto dv = at::empty_like(saved->v);
+                    const auto rounded_queries = rounded(g.query_tokens, 128);
+                    const auto rounded_width = rounded(g.query_width, g.query_width <= 128 ? 32 : 64);
+                    auto temporary = scope->workspaces({
+                        bytes({g.batch, g.heads, rounded_queries}, sizeof(float)),
+                        bytes({g.batch, rounded_queries, g.heads, rounded_width}, sizeof(float))});
+                    ++scope->plan().operator_invocations;
+                    scope->plan().compute_operations += 8.0 * g.batch * g.heads * g.query_tokens
+                        * g.key_tokens * g.query_width;
+                    return {dq, dk, dv};
+                }
+                auto result = at::_scaled_dot_product_flash_attention_backward(
+                    grad, saved->q, saved->k, saved->v, saved->out, saved->lse,
+                    saved->cum_q, saved->cum_k, saved->max_q, saved->max_k, 0.0, g.causal,
+                    saved->rng, saved->unused, scale);
+                return {std::get<0>(result), std::get<1>(result), std::get<2>(result)};
+            };
+        });
+    return outputs.at(0);
 }
 
 AttentionGeometry geometry_of(const at::Tensor& q, const at::Tensor& k,
@@ -288,6 +348,8 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
     auto q = normalize(query);
     auto k = normalize(key);
     auto v = normalize(value);
+    if (backend_ == AttentionBackend::Flash && train::needs_grad({q, k, v}))
+        return flash_training(q, k, v, g, device_, scale);
     if (backend_ == AttentionBackend::Flash && query.is_meta())
         return flash_metadata(q, g, device_).first;
     if (backend_ == AttentionBackend::Flash)
@@ -314,6 +376,59 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
             selected.copy_(original);
         }
         bias = selected.expand({g.batch, g.heads, g.query_tokens, g.key_tokens});
+    }
+    if (backend_ == AttentionBackend::Efficient && train::needs_grad({q, k, v})) {
+        // The native backward reads the forward's log-sum-exp, so the
+        // training forward computes it; the bias is frozen input.
+        struct Saved { at::Tensor q, k, v, bias, out, lse, seed, offset; };
+        const auto saved = std::make_shared<Saved>();
+        saved->q = q.detach(); saved->k = k.detach(); saved->v = v.detach();
+        if (bias) saved->bias = bias->detach();
+        const auto geometry = g;
+        const auto device = device_;
+        auto outputs = train::differentiable("efficient_attention", {q, k, v},
+            [&]() -> std::vector<at::Tensor> {
+                if (saved->q.is_meta()) {
+                    auto* scope = MetaOperatorPlanningScope::current();
+                    if (!scope) throw std::logic_error("metadata efficient attention requires native planning");
+                    auto output = at::empty({geometry.batch, geometry.query_tokens, geometry.heads,
+                        geometry.value_width}, saved->q.options());
+                    saved->lse = at::empty({geometry.batch, geometry.heads,
+                        rounded(geometry.query_tokens, 32)}, saved->q.options().dtype(at::kFloat));
+                    const auto storage = efficient_attention_storage(device, geometry.dtype,
+                        geometry.query_width, geometry.value_width, geometry.query_tokens,
+                        geometry.key_tokens, geometry.has_mask);
+                    auto accumulator = scope->workspace(storage.accumulator
+                        ? bytes({geometry.batch, geometry.query_tokens, geometry.heads,
+                                 geometry.value_width}, sizeof(float)) : 0);
+                    saved->out = output.transpose(1, 2);
+                    return {saved->out};
+                }
+                std::optional<at::Tensor> attention_bias;
+                if (saved->bias.defined()) attention_bias = saved->bias;
+                auto result = at::_scaled_dot_product_efficient_attention(saved->q, saved->k,
+                    saved->v, attention_bias, /*compute_log_sumexp=*/true, 0.0, geometry.causal, scale);
+                saved->out = std::get<0>(result); saved->lse = std::get<1>(result);
+                saved->seed = std::get<2>(result); saved->offset = std::get<3>(result);
+                return {saved->out};
+            },
+            [saved, geometry, scale](const std::vector<at::Tensor>&) -> train::Backward {
+                return [saved, geometry, scale](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+                    if (saved->q.is_meta()) {
+                        auto* scope = MetaOperatorPlanningScope::current();
+                        if (!scope) throw std::logic_error("metadata efficient backward requires native planning");
+                        ++scope->plan().operator_invocations;
+                        scope->plan().compute_operations += 8.0 * geometry.batch * geometry.heads
+                            * geometry.query_tokens * geometry.key_tokens * geometry.query_width;
+                        return {at::empty_like(saved->q), at::empty_like(saved->k), at::empty_like(saved->v)};
+                    }
+                    auto result = at::_scaled_dot_product_efficient_attention_backward(grads.at(0),
+                        saved->q, saved->k, saved->v, saved->bias, saved->out, saved->lse,
+                        saved->seed, saved->offset, 0.0, {true, true, true, false}, geometry.causal, scale);
+                    return {std::get<0>(result), std::get<1>(result), std::get<2>(result)};
+                };
+            });
+        return outputs.at(0);
     }
     if (backend_ == AttentionBackend::Efficient && query.is_meta()) {
         auto output = at::empty({g.batch, g.query_tokens, g.heads, g.value_width}, query.options());
@@ -342,7 +457,10 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
                 -std::numeric_limits<double>::infinity());
         }
         auto probabilities = scores.softmax(-1);
-        probabilities.nan_to_num_(0.0);
+        // Softmax's backward reads its own output, so a recorded graph gets
+        // the out-of-place form.
+        if (probabilities.requires_grad()) probabilities = probabilities.nan_to_num(0.0);
+        else probabilities.nan_to_num_(0.0);
         output.narrow(2, offset, count).copy_(at::matmul(probabilities, v));
     }
     return output;

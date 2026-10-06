@@ -1,0 +1,58 @@
+#pragma once
+
+// Autograd support for training stages.
+//
+// Inference never needs any of this: the runner wraps every stage in a
+// NoGradGuard and the helpers below fall straight through when gradients are
+// off. A training stage enables gradients for its own thread and wraps its
+// backward in StageThreadAutograd, which makes libtorch execute every node --
+// CUDA nodes included -- on the calling stage thread. That is what keeps the
+// stage's execution claim, committed resource plan, lifetime routing and
+// adapter scope in force while backward allocates and launches.
+
+#include <ATen/core/Tensor.h>
+#include <c10/core/AutogradState.h>
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace foxburrow::train {
+
+// Enables gradient recording and pins libtorch's backward to this thread.
+// libtorch selects a node's ready queue from the thread-local
+// multithreading flag (Engine::ready_queue); with it off, CUDA nodes run on
+// the thread that called backward() instead of the engine's device threads.
+class StageThreadAutograd {
+public:
+    StageThreadAutograd();
+    ~StageThreadAutograd();
+    StageThreadAutograd(const StageThreadAutograd&) = delete;
+    StageThreadAutograd& operator=(const StageThreadAutograd&) = delete;
+private:
+    c10::AutogradState saved_;
+};
+
+// True when this thread records gradients and any of `inputs` needs one.
+bool needs_grad(const std::vector<at::Tensor>& inputs);
+
+// One gradient per input, in input order; an undefined tensor means "no
+// gradient for this input". Receives one gradient per output.
+using Backward = std::function<std::vector<at::Tensor>(const std::vector<at::Tensor>&)>;
+
+// Runs `forward` with gradients off. When gradients are being recorded and an
+// input needs one, attaches a node to the outputs whose backward is the
+// function `make_backward` returns for those outputs. Works identically for
+// CUDA and Meta tensors, which is what lets a planning replay trace the
+// backward pass of an operator whose forward is a custom kernel.
+std::vector<at::Tensor> differentiable(const char* name,
+    const std::vector<at::Tensor>& inputs,
+    const std::function<std::vector<at::Tensor>()>& forward,
+    const std::function<Backward(const std::vector<at::Tensor>& outputs)>& make_backward);
+
+// Registers the managed backward operators (convolution backward on CUDA and
+// Meta, and Meta mirrors of the stock backward kernels). Called once at boot,
+// beside install_managed_convolutions and install_meta_operator_planning.
+void install_training_operators();
+
+}  // namespace foxburrow::train

@@ -1,0 +1,346 @@
+#include "foxburrow/train_job.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <random>
+#include <stdexcept>
+
+namespace foxburrow {
+
+namespace {
+
+std::filesystem::path g_train_root;
+std::mutex g_train_root_mu;
+
+std::uint64_t mix(std::uint64_t value) {
+    // splitmix64 finaliser: a full-avalanche hash for deriving per-use seeds.
+    value += 0x9e3779b97f4a7c15ULL;
+    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+    return value ^ (value >> 31);
+}
+
+template <class T>
+T field(const nlohmann::json& object, const char* name, T fallback) {
+    const auto found = object.find(name);
+    if (found == object.end() || found->is_null()) return fallback;
+    try { return found->get<T>(); }
+    catch (const std::exception&) {
+        throw std::runtime_error(std::string("invalid training parameter '") + name + "'");
+    }
+}
+
+const nlohmann::json& section(const nlohmann::json& object, const char* name) {
+    static const nlohmann::json empty = nlohmann::json::object();
+    const auto found = object.find(name);
+    if (found == object.end() || found->is_null()) return empty;
+    if (!found->is_object())
+        throw std::runtime_error(std::string("invalid training parameter section '") + name + "'");
+    return *found;
+}
+
+std::vector<std::string> split_tags(const std::string& caption) {
+    std::vector<std::string> tags;
+    std::size_t begin = 0;
+    while (begin <= caption.size()) {
+        auto end = caption.find(',', begin);
+        if (end == std::string::npos) end = caption.size();
+        auto first = begin, last = end;
+        while (first < last && std::isspace(static_cast<unsigned char>(caption[first]))) ++first;
+        while (last > first && std::isspace(static_cast<unsigned char>(caption[last - 1]))) --last;
+        if (last > first) tags.push_back(caption.substr(first, last - first));
+        begin = end + 1;
+    }
+    return tags;
+}
+
+std::string join_tags(const std::vector<std::string>& tags) {
+    std::string result;
+    for (const auto& tag : tags) {
+        if (!result.empty()) result += ", ";
+        result += tag;
+    }
+    return result;
+}
+
+// Bucket shapes of roughly constant area around resolution^2, on the family's
+// pixel grid, as the reference trainers build them.
+std::vector<std::pair<int, int>> bucket_shapes(const TrainParams& params, int grid) {
+    std::vector<std::pair<int, int>> shapes;
+    const auto area = static_cast<std::int64_t>(params.resolution) * params.resolution;
+    const auto add = [&](int width, int height) {
+        if (width < params.bucket_min || height < params.bucket_min ||
+            width > params.bucket_max || height > params.bucket_max) return;
+        if (std::find(shapes.begin(), shapes.end(), std::pair{width, height}) == shapes.end())
+            shapes.emplace_back(width, height);
+    };
+    const int square = (params.resolution / grid) * grid;
+    add(square, square);
+    for (int width = params.bucket_min; width <= params.bucket_max; width += grid) {
+        const int height = static_cast<int>((area / width) / grid) * grid;
+        if (height <= 0) continue;
+        add(width, height);
+        add(height, width);
+    }
+    if (shapes.empty()) throw std::runtime_error("training bucket range admits no shape");
+    return shapes;
+}
+
+}  // namespace
+
+TrainingTuning& training_tuning() {
+    static TrainingTuning tuning;
+    return tuning;
+}
+
+void set_train_data_root(std::filesystem::path root) {
+    std::lock_guard lock(g_train_root_mu);
+    g_train_root = std::move(root);
+}
+
+std::filesystem::path train_data_root() {
+    std::lock_guard lock(g_train_root_mu);
+    if (g_train_root.empty()) throw std::logic_error("training data directory is not configured");
+    return g_train_root;
+}
+
+std::filesystem::path train_dataset_path(const std::string& sha256) {
+    if (sha256.size() != 64 || !std::all_of(sha256.begin(), sha256.end(), [](unsigned char c) {
+            return std::isdigit(c) || (c >= 'a' && c <= 'f'); }))
+        throw std::runtime_error("invalid dataset sha256 (expected 64 lowercase hex characters)");
+    return train_data_root() / "datasets" / (sha256 + ".fbds");
+}
+
+TrainParams parse_train_params(const nlohmann::json& p) {
+    TrainParams out;
+    const auto family = field<std::string>(p, "family", "sdxl");
+    if (family == "sdxl") out.family = ModelFamily::SDXL;
+    else if (family == "anima") out.family = ModelFamily::Anima;
+    else throw std::runtime_error("invalid training family '" + family + "'");
+    out.model = field<std::string>(p, "model", "");
+    if (out.model.empty()) throw std::runtime_error("invalid training request: model is required");
+    out.dataset_sha256 = field<std::string>(p, "dataset_sha256", "");
+    out.output_name = field<std::string>(p, "output_name", "");
+    out.epochs = field<int>(p, "epochs", out.epochs);
+    out.repeats = field<int>(p, "repeats", out.repeats);
+    out.batch = field<int>(p, "batch", out.batch);
+    out.resolution = field<int>(p, "resolution", out.family == ModelFamily::Anima ? 1024 : 1024);
+    out.flip = field<bool>(p, "flip", out.flip);
+    out.seed = field<std::uint64_t>(p, "seed", 0);
+    out.segment_steps = field<int>(p, "segment_steps", 0);
+
+    const auto& bucket = section(p, "bucket");
+    out.bucket_min = field<int>(bucket, "min", out.resolution / 2);
+    out.bucket_max = field<int>(bucket, "max", out.resolution * 2);
+
+    const auto& adapter = section(p, "adapter");
+    out.adapter.type = field<std::string>(adapter, "type", out.adapter.type);
+    out.adapter.rank = field<int>(adapter, "rank", out.adapter.rank);
+    out.adapter.alpha = field<double>(adapter, "alpha", static_cast<double>(out.adapter.rank));
+    out.adapter.rslora = field<bool>(adapter, "rslora", false);
+    out.adapter.dora = field<bool>(adapter, "dora", false);
+    out.adapter.lokr_factor = field<int>(adapter, "lokr_factor", out.adapter.lokr_factor);
+    if (const auto targets = adapter.find("targets"); targets != adapter.end() && targets->is_array())
+        out.adapter.targets = targets->get<std::vector<std::string>>();
+
+    const auto& optimizer = section(p, "optimizer");
+    out.optimizer.name = field<std::string>(optimizer, "name", out.optimizer.name);
+    out.optimizer.lr = field<double>(optimizer, "lr", out.optimizer.lr);
+    out.optimizer.weight_decay = field<double>(optimizer, "weight_decay", out.optimizer.weight_decay);
+    out.optimizer.beta1 = field<double>(optimizer, "beta1", out.optimizer.beta1);
+    out.optimizer.beta2 = field<double>(optimizer, "beta2", out.optimizer.beta2);
+    out.optimizer.eps = field<double>(optimizer, "eps", out.optimizer.eps);
+    out.optimizer.schedule = field<std::string>(optimizer, "schedule", out.optimizer.schedule);
+    out.optimizer.warmup_steps = field<int>(optimizer, "warmup_steps", 0);
+    out.optimizer.max_grad_norm = field<double>(optimizer, "max_grad_norm", out.optimizer.max_grad_norm);
+
+    const auto& noise = section(p, "noise");
+    out.noise.offset = field<double>(noise, "offset", 0.0);
+    out.noise.min_snr_gamma = field<double>(noise, "min_snr_gamma", out.noise.min_snr_gamma);
+    out.noise.timestep = field<std::string>(noise, "timestep",
+        out.family == ModelFamily::Anima ? "sigmoid" : "uniform");
+    out.noise.sigmoid_scale = field<double>(noise, "sigmoid_scale", 1.0);
+    out.noise.shift = field<double>(noise, "shift", 3.0);
+
+    const auto& caption = section(p, "caption");
+    out.trigger = field<std::string>(caption, "trigger", "");
+    out.shuffle_tags = field<bool>(caption, "shuffle", true);
+    out.keep_tokens = field<int>(caption, "keep_tokens", 0);
+    out.caption_variants = field<int>(caption, "variants", out.caption_variants);
+    out.caption_dropout = field<double>(caption, "dropout", out.caption_dropout);
+    out.max_chunks = field<int>(caption, "max_chunks", out.max_chunks);
+
+    const auto bad = [](const std::string& what) {
+        throw std::runtime_error("invalid training request: " + what);
+    };
+    if (out.epochs < 1 || out.epochs > 10000) bad("epochs out of range");
+    if (out.repeats < 1 || out.repeats > 1000) bad("repeats out of range");
+    if (out.batch < 1 || out.batch > 64) bad("batch out of range");
+    if (out.resolution < 256 || out.resolution > 2048) bad("resolution out of range");
+    if (out.bucket_min < 64 || out.bucket_max < out.bucket_min || out.bucket_max > 4096)
+        bad("bucket range is invalid");
+    if (out.adapter.rank < 1 || out.adapter.rank > 512) bad("adapter rank out of range");
+    if (!(out.adapter.alpha > 0.0)) bad("adapter alpha must be positive");
+    if (out.adapter.type != "lora" && out.adapter.type != "locon" &&
+        out.adapter.type != "loha" && out.adapter.type != "lokr") bad("unknown adapter type");
+    if (out.adapter.targets.empty()) bad("adapter targets are empty");
+    if (!(out.optimizer.lr > 0.0) || out.optimizer.lr > 1.0) bad("learning rate out of range");
+    if (out.optimizer.name != "adamw") bad("unknown optimizer '" + out.optimizer.name + "'");
+    if (out.optimizer.schedule != "constant" && out.optimizer.schedule != "cosine" &&
+        out.optimizer.schedule != "linear") bad("unknown learning-rate schedule");
+    if (out.caption_variants < 1 || out.caption_variants > 64) bad("caption variants out of range");
+    if (out.caption_dropout < 0.0 || out.caption_dropout >= 1.0) bad("caption dropout out of range");
+    if (out.max_chunks < 1 || out.max_chunks > 8) bad("max_chunks out of range");
+    if (out.segment_steps < 0) bad("segment_steps out of range");
+    return out;
+}
+
+TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainParams& params) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("training dataset is not present on this burrow");
+    char magic[6];
+    in.read(magic, sizeof magic);
+    if (!in || std::string(magic, sizeof magic) != "FBDS1\n")
+        throw std::runtime_error("invalid training dataset container");
+    std::uint8_t length_bytes[8];
+    in.read(reinterpret_cast<char*>(length_bytes), 8);
+    std::uint64_t manifest_length = 0;
+    for (int i = 7; i >= 0; --i) manifest_length = (manifest_length << 8) | length_bytes[i];
+    std::error_code ec;
+    const auto file_size = std::filesystem::file_size(path, ec);
+    if (!in || ec || manifest_length == 0 || manifest_length > (64ULL << 20) ||
+        14 + manifest_length > file_size)
+        throw std::runtime_error("invalid training dataset manifest length");
+    std::string text(manifest_length, '\0');
+    in.read(text.data(), static_cast<std::streamsize>(manifest_length));
+    if (!in) throw std::runtime_error("truncated training dataset manifest");
+    const auto manifest = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
+    if (manifest.is_discarded() || !manifest.is_object() || !manifest.contains("images") ||
+        !manifest["images"].is_array())
+        throw std::runtime_error("invalid training dataset manifest");
+
+    TrainDataset dataset;
+    dataset.path = path;
+    dataset.blob_offset = 14 + manifest_length;
+    const auto blob_size = file_size - dataset.blob_offset;
+    for (const auto& entry : manifest["images"]) {
+        TrainImage image;
+        image.offset = field<std::uint64_t>(entry, "offset", 0);
+        image.length = field<std::uint64_t>(entry, "length", 0);
+        image.width = field<int>(entry, "width", 0);
+        image.height = field<int>(entry, "height", 0);
+        image.repeats = field<int>(entry, "repeats", 0);
+        if (const auto captions = entry.find("captions"); captions != entry.end() && captions->is_array())
+            image.captions = captions->get<std::vector<std::string>>();
+        else if (const auto caption = entry.find("caption"); caption != entry.end() && caption->is_string())
+            image.captions.push_back(caption->get<std::string>());
+        if (image.captions.empty()) image.captions.emplace_back();
+        if (image.length == 0 || image.offset > blob_size || image.length > blob_size - image.offset)
+            throw std::runtime_error("invalid training dataset: image bytes are out of range");
+        if (image.width < 64 || image.height < 64 || image.width > 16384 || image.height > 16384)
+            throw std::runtime_error("invalid training dataset: image dimensions are out of range");
+        if (image.repeats < 0 || image.repeats > 1000)
+            throw std::runtime_error("invalid training dataset: image repeats are out of range");
+        dataset.images.push_back(std::move(image));
+    }
+    if (dataset.images.empty()) throw std::runtime_error("invalid training dataset: no images");
+    if (static_cast<int>(dataset.images.size()) > training_tuning().max_images)
+        throw std::runtime_error("invalid training dataset: more than "
+            + std::to_string(training_tuning().max_images) + " images");
+
+    // SDXL's UNet halves the latent three times, so pixels are on a 64 grid;
+    // Anima patches a /8 latent by 2, so pixels are on a 16 grid.
+    const int grid = params.family == ModelFamily::SDXL ? 64 : 16;
+    const auto shapes = bucket_shapes(params, grid);
+    std::map<std::pair<int, int>, int> bucket_index;
+    for (std::size_t index = 0; index < dataset.images.size(); ++index) {
+        auto& image = dataset.images[index];
+        const double aspect = std::log(static_cast<double>(image.width) / image.height);
+        std::pair<int, int> best = shapes.front();
+        double best_error = std::numeric_limits<double>::infinity();
+        for (const auto& shape : shapes) {
+            const double error = std::abs(std::log(static_cast<double>(shape.first) / shape.second) - aspect);
+            if (error < best_error) { best_error = error; best = shape; }
+        }
+        // Resize to cover the bucket, then centre-crop the overhang.
+        const double scale = std::max(static_cast<double>(best.first) / image.width,
+                                      static_cast<double>(best.second) / image.height);
+        image.resized_width = std::max(best.first, static_cast<int>(std::lround(image.width * scale)));
+        image.resized_height = std::max(best.second, static_cast<int>(std::lround(image.height * scale)));
+        image.crop_left = (image.resized_width - best.first) / 2;
+        image.crop_top = (image.resized_height - best.second) / 2;
+        auto [slot, inserted] = bucket_index.try_emplace(best, static_cast<int>(dataset.buckets.size()));
+        if (inserted) dataset.buckets.push_back({best.first, best.second, {}});
+        image.bucket = slot->second;
+        dataset.buckets[static_cast<std::size_t>(slot->second)].images.push_back(static_cast<int>(index));
+    }
+
+    // The whole run's steps, fixed by the seed: which images, which caption
+    // variant, which flips and which noise seed every optimizer step uses.
+    std::uint64_t step_number = 0;
+    for (int epoch = 0; epoch < params.epochs; ++epoch) {
+        std::vector<TrainStep> epoch_steps;
+        for (std::size_t b = 0; b < dataset.buckets.size(); ++b) {
+            std::vector<int> order;
+            for (const int image : dataset.buckets[b].images) {
+                const int repeats = dataset.images[static_cast<std::size_t>(image)].repeats > 0
+                    ? dataset.images[static_cast<std::size_t>(image)].repeats : params.repeats;
+                order.insert(order.end(), static_cast<std::size_t>(repeats), image);
+            }
+            std::mt19937_64 rng(mix(params.seed ^ mix(static_cast<std::uint64_t>(epoch) * 1000003ULL + b)));
+            std::shuffle(order.begin(), order.end(), rng);
+            for (std::size_t begin = 0; begin < order.size(); begin += static_cast<std::size_t>(params.batch)) {
+                TrainStep step;
+                step.epoch = epoch;
+                step.bucket = static_cast<int>(b);
+                const auto end = std::min(order.size(), begin + static_cast<std::size_t>(params.batch));
+                step.images.assign(order.begin() + static_cast<std::ptrdiff_t>(begin),
+                                   order.begin() + static_cast<std::ptrdiff_t>(end));
+                epoch_steps.push_back(std::move(step));
+            }
+        }
+        std::mt19937_64 rng(mix(params.seed ^ mix(0x5eedULL + static_cast<std::uint64_t>(epoch))));
+        std::shuffle(epoch_steps.begin(), epoch_steps.end(), rng);
+        if (epoch == 0) dataset.steps_per_epoch = static_cast<int>(epoch_steps.size());
+        for (auto& step : epoch_steps) {
+            step.seed = mix(params.seed ^ mix(0xa11ceULL + step_number));
+            std::mt19937_64 choice(step.seed);
+            std::uniform_real_distribution<double> unit(0.0, 1.0);
+            for (std::size_t i = 0; i < step.images.size(); ++i) {
+                const bool dropped = unit(choice) < params.caption_dropout;
+                const int variant = static_cast<int>(choice() % static_cast<std::uint64_t>(params.caption_variants));
+                step.variants.push_back(dropped ? -1 : variant);
+                step.flipped.push_back(params.flip && (choice() & 1U) ? 1 : 0);
+            }
+            dataset.steps.push_back(std::move(step));
+            ++step_number;
+        }
+    }
+    return dataset;
+}
+
+// The caption text of every cached variant of one image. Variant 0 is the
+// caption as supplied; later variants shuffle the tags after the trigger and
+// the kept leading tags, cycling through the image's alternative captions.
+std::vector<std::string> train_caption_variants(const TrainParams& params, const TrainImage& image,
+                                                std::uint64_t image_index) {
+    std::vector<std::string> variants;
+    for (int variant = 0; variant < params.caption_variants; ++variant) {
+        const auto& base = image.captions[static_cast<std::size_t>(variant) % image.captions.size()];
+        auto tags = split_tags(base);
+        const bool tag_caption = tags.size() > 1;
+        if (params.shuffle_tags && tag_caption && variant >= static_cast<int>(image.captions.size())) {
+            const auto keep = std::min<std::size_t>(tags.size(),
+                static_cast<std::size_t>(std::max(0, params.keep_tokens)));
+            std::mt19937_64 rng(mix(params.seed ^ mix(image_index * 131ULL + static_cast<std::uint64_t>(variant))));
+            std::shuffle(tags.begin() + static_cast<std::ptrdiff_t>(keep), tags.end(), rng);
+        }
+        std::string text = tag_caption ? join_tags(tags) : base;
+        if (!params.trigger.empty()) text = text.empty() ? params.trigger : params.trigger + ", " + text;
+        variants.push_back(std::move(text));
+    }
+    return variants;
+}
+
+}  // namespace foxburrow

@@ -56,9 +56,9 @@ CausalConv3d cconv(int64_t in_ch, int64_t out_ch,
 // ---------------------------------------------------------------------------
 void CausalConv3dImpl::reset() {
     weight = register_parameter(
-        "weight", nn::construction_empty({out_ch_, in_ch_, kernel_[0], kernel_[1], kernel_[2]}));
+        "weight", nn::construction_empty({out_ch_, in_ch_, kernel_[0], kernel_[1], kernel_[2]}), /*requires_grad=*/false);
     if (with_bias_)
-        bias = register_parameter("bias", nn::construction_empty({out_ch_}));
+        bias = register_parameter("bias", nn::construction_empty({out_ch_}), /*requires_grad=*/false);
     else
         bias = register_parameter("bias", {}, /*requires_grad=*/false);
 }
@@ -102,7 +102,7 @@ torch::Tensor CausalConv3dImpl::forward(const torch::Tensor& x) {
 void WanRMSNormImpl::reset() {
     std::vector<int64_t> shape = images_ ? std::vector<int64_t>{dim_, 1, 1}
                                          : std::vector<int64_t>{dim_, 1, 1, 1};
-    gamma = register_parameter("gamma", nn::construction_empty(shape));
+    gamma = register_parameter("gamma", nn::construction_empty(shape), /*requires_grad=*/false);
 }
 
 torch::Tensor WanRMSNormImpl::forward(const torch::Tensor& x) {

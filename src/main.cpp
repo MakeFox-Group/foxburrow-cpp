@@ -35,6 +35,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/convolution_plan.hpp"
+#include "foxburrow/train_autograd.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/lora_bake.hpp"
 #include "foxburrow/lora.hpp"
@@ -936,6 +937,7 @@ int main(int argc, char** argv) {
         if (const int rc = install_allocator(); rc != 0) return rc;
         foxburrow::install_managed_convolutions();
         foxburrow::install_meta_operator_planning();
+        foxburrow::train::install_training_operators();
         foxburrow::initialize_lora_preparation_planner();
         foxburrow::install_host_tensor_allocator();
 

@@ -477,6 +477,8 @@ add_library(foxburrow_core STATIC
     src/tagger_cache.cpp
     src/tiled_vae.cpp
     src/tokenization.cpp
+    src/train_adapter.cpp
+    src/train_autograd.cpp
     src/unet.cpp
     src/upscaler_cache.cpp
     src/vae.cpp

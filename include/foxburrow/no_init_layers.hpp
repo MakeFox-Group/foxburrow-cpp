@@ -1,6 +1,7 @@
 #pragma once
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/group_norm_nhwc.hpp"
+#include "foxburrow/train_adapter.hpp"
 
 // foxburrow::nn::{Linear, Conv2d, LayerNorm, GroupNorm, Embedding}
 //
@@ -158,9 +159,9 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
 
     void reset() override {
         weight = register_parameter(
-            "weight", construction_empty({out_features_, in_features_}));
+            "weight", construction_empty({out_features_, in_features_}), /*requires_grad=*/false);
         if (with_bias_) {
-            bias = register_parameter("bias", construction_empty({out_features_}));
+            bias = register_parameter("bias", construction_empty({out_features_}), /*requires_grad=*/false);
         } else {
             bias = register_parameter("bias", {}, /*requires_grad=*/false);
         }
@@ -394,6 +395,9 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 }
             }
         }
+        // Training adapter for this step (none on every inference path).
+        if (const auto* adapter = train::AdapterScope::find(this))
+            out = train::apply_linear_adapter(*adapter, input, out, weight, bias);
         return out;
     }
 
@@ -1717,9 +1721,9 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
         weight = register_parameter(
             "weight", construction_empty({out_channels_,
                                     in_channels_ / groups_,
-                                    kernel_size_, kernel_size_}));
+                                    kernel_size_, kernel_size_}), /*requires_grad=*/false);
         if (with_bias_) {
-            bias = register_parameter("bias", construction_empty({out_channels_}));
+            bias = register_parameter("bias", construction_empty({out_channels_}), /*requires_grad=*/false);
         } else {
             bias = register_parameter("bias", {}, /*requires_grad=*/false);
         }
@@ -1797,8 +1801,8 @@ struct LayerNormImpl : torch::nn::Cloneable<LayerNormImpl> {
 
     void reset() override {
         if (affine_) {
-            weight = register_parameter("weight", construction_empty(normalized_shape_));
-            bias   = register_parameter("bias",   construction_empty(normalized_shape_));
+            weight = register_parameter("weight", construction_empty(normalized_shape_), /*requires_grad=*/false);
+            bias   = register_parameter("bias",   construction_empty(normalized_shape_), /*requires_grad=*/false);
         } else {
             weight = register_parameter("weight", {}, /*requires_grad=*/false);
             bias   = register_parameter("bias",   {}, /*requires_grad=*/false);
@@ -1858,8 +1862,8 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
 
     void reset() override {
         if (affine_) {
-            weight = register_parameter("weight", construction_empty({num_channels_}));
-            bias   = register_parameter("bias",   construction_empty({num_channels_}));
+            weight = register_parameter("weight", construction_empty({num_channels_}), /*requires_grad=*/false);
+            bias   = register_parameter("bias",   construction_empty({num_channels_}), /*requires_grad=*/false);
         } else {
             weight = register_parameter("weight", {}, /*requires_grad=*/false);
             bias   = register_parameter("bias",   {}, /*requires_grad=*/false);
@@ -1871,6 +1875,9 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
             !input.numel() || !input.is_contiguous(at::MemoryFormat::ChannelsLast) ||
             (input.scalar_type() != at::kHalf && input.scalar_type() != at::kBFloat16) ||
             !loras.empty()) return false;
+        // The fused kernel records no backward; a training graph takes the
+        // native group norm, which does.
+        if (at::GradMode::is_enabled() && input.requires_grad()) return false;
         for (const auto& parameter : {weight, bias})
             if (parameter.defined() && (parameter.scalar_type() != input.scalar_type() ||
                 !parameter.is_contiguous())) return false;
@@ -1948,7 +1955,7 @@ struct EmbeddingImpl : torch::nn::Cloneable<EmbeddingImpl> {
 
     void reset() override {
         weight = register_parameter(
-            "weight", construction_empty({num_embeddings_, embedding_dim_}));
+            "weight", construction_empty({num_embeddings_, embedding_dim_}), /*requires_grad=*/false);
     }
 
     torch::Tensor forward(const torch::Tensor& input) {

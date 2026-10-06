@@ -320,7 +320,12 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
     // the weights and leave `loras` empty, so they still take the fast path.
     torch::Tensor q, k, v;
     const bool fp8_share = to_q->fp8_ready() && to_k->fp8_ready() && to_v->fp8_ready()
-                        && to_q->loras.empty() && to_k->loras.empty() && to_v->loras.empty();
+                        && to_q->loras.empty() && to_k->loras.empty() && to_v->loras.empty()
+                        // A training adapter adds its delta inside forward(), like an
+                        // at-output record, so an adapted projection takes that branch.
+                        && !train::AdapterScope::find(to_q.get())
+                        && !train::AdapterScope::find(to_k.get())
+                        && !train::AdapterScope::find(to_v.get());
     if (fp8_share) {
         auto qx = to_q->fp8_prequantize(x);
         // Same storage => same bytes => reuse rather than re-quantise. Self-attention
@@ -359,6 +364,10 @@ GEGLUImpl::GEGLUImpl(int dim_in, int dim_out) : dim_out_(dim_out) {
 
 torch::Tensor GEGLUImpl::forward(const torch::Tensor& x) {
     auto h = proj->forward(x);                         // [..., 2*dim_out]
+    // The fused kernel records no backward; a training graph takes the same
+    // expression as differentiable operators.
+    if (at::GradMode::is_enabled() && h.requires_grad())
+        return h.narrow(-1, 0, dim_out_) * at::gelu(h.narrow(-1, dim_out_, dim_out_));
     return fused::geglu_fused(h, dim_out_);
 }
 

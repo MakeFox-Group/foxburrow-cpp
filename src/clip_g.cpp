@@ -17,10 +17,10 @@ CLIPGAttentionImpl::CLIPGAttentionImpl(int hidden_size, int num_heads)
     }
     in_proj_weight = register_parameter(
         "in_proj_weight",
-        torch::empty({3 * hidden_size, hidden_size}));
+        torch::empty({3 * hidden_size, hidden_size}), /*requires_grad=*/false);
     in_proj_bias = register_parameter(
         "in_proj_bias",
-        torch::empty({3 * hidden_size}));
+        torch::empty({3 * hidden_size}), /*requires_grad=*/false);
     out_proj = register_module("out_proj", foxburrow::nn::Linear(hidden_size, hidden_size));
 }
 
@@ -109,14 +109,14 @@ CLIPGEncoderImpl::CLIPGEncoderImpl(int hidden_size, int num_heads, int ffn_size,
         foxburrow::nn::Embedding(vocab_size, hidden_size));
     positional_embedding = register_parameter(
         "positional_embedding",
-        torch::empty({max_pos, hidden_size}));
+        torch::empty({max_pos, hidden_size}), /*requires_grad=*/false);
     transformer = register_module("transformer",
         CLIPGTransformer(hidden_size, num_heads, ffn_size, num_layers));
     ln_final = register_module("ln_final",
         foxburrow::nn::LayerNorm(static_cast<int64_t>(hidden_size), 1e-5));
     text_projection = register_parameter(
         "text_projection",
-        torch::empty({hidden_size, hidden_size}));
+        torch::empty({hidden_size, hidden_size}), /*requires_grad=*/false);
 }
 
 std::pair<torch::Tensor, torch::Tensor>

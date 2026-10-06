@@ -1,0 +1,198 @@
+#pragma once
+
+// LoRA training as queued work. A TrainJob is a GenerateJob whose request is
+// the clean base model: host preparation, component identity, pipelines and
+// stage plans are the ones generation uses, so the frozen base is the same
+// shared resident copy and is funded by the same plans. What training adds is
+// its own stage graph (dataset preparation, latent and text caches, optimizer
+// segments, export) and the host-side state those stages hand to each other.
+
+#include "foxburrow/job.hpp"
+#include "foxburrow/train_adapter.hpp"
+
+#include <nlohmann/json.hpp>
+#include <torch/torch.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace foxburrow {
+
+struct TrainAdapterSpec {
+    std::string type = "lora";             // lora | locon | loha | lokr
+    int rank = 16;
+    double alpha = 16.0;
+    bool rslora = false;                   // scale = alpha / sqrt(rank)
+    bool dora = false;                     // learned per-output magnitude
+    int lokr_factor = 8;
+    // Which base modules receive an adapter: attn, ff, proj.
+    std::vector<std::string> targets{"attn", "ff", "proj"};
+};
+
+struct TrainOptimizerSpec {
+    std::string name = "adamw";
+    double lr = 1e-4;
+    double weight_decay = 0.01;
+    double beta1 = 0.9, beta2 = 0.999, eps = 1e-8;
+    std::string schedule = "cosine";       // constant | cosine | linear
+    int warmup_steps = 0;
+    double max_grad_norm = 1.0;            // 0 disables clipping
+};
+
+struct TrainNoiseSpec {
+    double offset = 0.0;                   // SDXL noise offset
+    double min_snr_gamma = 5.0;            // SDXL; 0 disables
+    std::string timestep = "uniform";      // SDXL: uniform. Anima: sigmoid | uniform | shift
+    double sigmoid_scale = 1.0;            // Anima sigmoid sampler
+    double shift = 3.0;                    // Anima flow shift for the "shift" sampler
+};
+
+struct TrainParams {
+    ModelFamily family = ModelFamily::SDXL;
+    std::string model;                     // base checkpoint short name
+    std::string dataset_sha256;
+    std::string output_name;               // file stem of the result
+    TrainAdapterSpec adapter;
+    TrainOptimizerSpec optimizer;
+    TrainNoiseSpec noise;
+    int epochs = 10;
+    int repeats = 1;                       // default per-image repeats
+    int batch = 1;
+    int resolution = 1024;                 // bucket area is resolution^2
+    int bucket_min = 512, bucket_max = 2048;
+    bool flip = false;
+    std::string trigger;                   // prepended to every caption, never shuffled
+    bool shuffle_tags = true;
+    int keep_tokens = 0;                   // leading tags (after the trigger) kept in place
+    int caption_variants = 4;              // shuffled variants cached per image
+    double caption_dropout = 0.05;
+    int max_chunks = 3;                    // SDXL: 77-token chunks per caption
+    std::uint64_t seed = 0;
+    int segment_steps = 0;                 // 0 = from [training] / observed step time
+};
+
+TrainParams parse_train_params(const nlohmann::json& params);
+
+struct TrainImage {
+    std::uint64_t offset = 0, length = 0;  // within the dataset blob
+    int width = 0, height = 0;             // source pixels
+    std::vector<std::string> captions;
+    int repeats = 0;                       // 0 = TrainParams::repeats
+    int bucket = -1;
+    int crop_left = 0, crop_top = 0;       // in the resized image, for SDXL size conditioning
+    int resized_width = 0, resized_height = 0;
+};
+
+struct TrainBucket {
+    int width = 0, height = 0;
+    std::vector<int> images;
+};
+
+struct TrainStep {
+    int epoch = 0;
+    int bucket = 0;
+    std::vector<int> images;
+    std::vector<int> variants;             // caption variant per image; -1 = dropped (empty caption)
+    std::vector<std::uint8_t> flipped;
+    std::uint64_t seed = 0;
+};
+
+// The dataset as read from its container's manifest, bucketed, with the full
+// deterministic step schedule. Built once at claim time from the manifest
+// alone (no image decode), so the stage graph and every plan know their shapes.
+struct TrainDataset {
+    std::filesystem::path path;
+    std::uint64_t blob_offset = 0;
+    std::vector<TrainImage> images;
+    std::vector<TrainBucket> buckets;
+    std::vector<TrainStep> steps;
+    int steps_per_epoch = 0;
+};
+
+// Container: "FBDS1\n", u64 little-endian manifest length, manifest JSON, then
+// the concatenated encoded images the manifest's offsets index.
+TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainParams& params);
+std::filesystem::path train_dataset_path(const std::string& sha256);
+std::filesystem::path train_data_root();
+void set_train_data_root(std::filesystem::path root);
+
+// One trainable tensor with its optimizer state, as fp32 host masters. The
+// host copy is the committed truth between segments; a segment uploads it,
+// steps, and writes it back before it publishes.
+struct TrainTensor {
+    std::string name;                      // kohya key, e.g. lora_unet_..._to_q.lora_down.weight
+    torch::Tensor value, m, v;
+    bool decay = true;
+};
+
+struct TrainAdapterEntry {
+    std::string module;                    // module path inside the denoiser
+    std::string stem;                      // kohya stem
+    train::Adapter::Kind kind = train::Adapter::Kind::Lora;
+    double scale = 1.0;
+    double alpha = 0.0;
+    std::map<std::string, std::size_t> tensors;   // role (down, up, magnitude, ...) -> TrainState::tensors index
+};
+
+struct TrainState {
+    std::vector<TrainTensor> tensors;
+    std::vector<TrainAdapterEntry> adapters;
+    std::int64_t step = 0;                 // committed optimizer steps
+    double loss_scale = 65536.0;           // fp16 dynamic loss scale
+    int scale_growth_tracker = 0;
+    double loss_ema = 0.0;
+    bool initialised = false;
+};
+
+// Host-side working set of one training attempt.
+struct TrainRun {
+    std::mutex mu;
+    std::shared_ptr<const TrainDataset> dataset;
+    // Per image, in bucket geometry. Pixels are dropped once their latent exists.
+    std::vector<torch::Tensor> pixels;     // uint8 [H, W, 3]
+    std::vector<torch::Tensor> latents;    // [C, h, w], inference dtype, CPU
+    // Per image per caption variant; index caption_variants is the empty caption.
+    struct TextRow { torch::Tensor sequence, pooled, extra; };
+    std::vector<std::vector<TextRow>> text;
+    TextRow empty_text;
+    std::vector<std::vector<std::string>> caption_variants;   // per image
+    TrainState state;
+    std::vector<double> segment_step_ms;
+};
+
+class TrainJob final : public GenerateJob {
+public:
+    TrainJob(JobId id, TrainParams params, std::shared_ptr<const TrainDataset> dataset);
+
+    const TrainParams& train() const { return train_; }
+    const std::shared_ptr<TrainRun>& run() const { return run_; }
+
+    std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
+
+    // Steps per segment for this job, fixed at construction so the stage graph
+    // and every later plan agree.
+    int segment_steps() const { return segment_steps_; }
+
+private:
+    TrainParams train_;
+    std::shared_ptr<TrainRun> run_;
+    int segment_steps_ = 0;
+};
+
+// The clean base request a training job prepares and plans its frozen model with.
+GenerateParams train_base_request(const TrainParams& params);
+
+struct TrainingTuning {
+    int segment_steps = 50;                // steps per segment before any step time is known
+    int segment_target_seconds = 120;
+    std::size_t dataset_max_bytes = 4ULL << 30;
+    int max_images = 1000;
+};
+TrainingTuning& training_tuning();
+
+}  // namespace foxburrow

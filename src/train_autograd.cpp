@@ -1,0 +1,159 @@
+#include "foxburrow/train_autograd.hpp"
+
+#include <ATen/ATen.h>
+#include <torch/csrc/autograd/function.h>
+#include <torch/csrc/autograd/functions/utils.h>
+#include <torch/csrc/autograd/variable.h>
+#include <torch/library.h>
+
+#include <mutex>
+#include <stdexcept>
+
+namespace foxburrow::train {
+
+StageThreadAutograd::StageThreadAutograd() : saved_(c10::AutogradState::get_tls_state()) {
+    auto state = saved_;
+    state.set_grad_mode(true);
+    state.set_inference_mode(false);
+    state.set_multithreading_enabled(false);
+    c10::AutogradState::set_tls_state(state);
+}
+
+StageThreadAutograd::~StageThreadAutograd() { c10::AutogradState::set_tls_state(saved_); }
+
+bool needs_grad(const std::vector<at::Tensor>& inputs) {
+    if (!at::GradMode::is_enabled()) return false;
+    for (const auto& input : inputs)
+        if (input.defined() && input.requires_grad()) return true;
+    return false;
+}
+
+namespace {
+
+// A graph node whose backward is an arbitrary function of the output
+// gradients. The engine hands apply() one gradient per output and expects one
+// per recorded input edge.
+struct OperatorBackward final : torch::autograd::Node {
+    std::string label;
+    Backward backward;
+    std::size_t input_count = 0;
+
+    std::string name() const override { return label; }
+    void release_variables() override { backward = nullptr; }
+
+    torch::autograd::variable_list apply(torch::autograd::variable_list&& grads) override {
+        if (!backward)
+            throw std::logic_error(label + ": backward ran after its saved state was released");
+        at::AutoGradMode no_grad(false);
+        auto result = backward(grads);
+        if (result.size() != input_count)
+            throw std::logic_error(label + ": backward returned the wrong number of gradients");
+        return result;
+    }
+};
+
+}  // namespace
+
+std::vector<at::Tensor> differentiable(const char* name,
+    const std::vector<at::Tensor>& inputs,
+    const std::function<std::vector<at::Tensor>()>& forward,
+    const std::function<Backward(const std::vector<at::Tensor>& outputs)>& make_backward) {
+    const bool record = needs_grad(inputs);
+    std::vector<at::Tensor> outputs;
+    {
+        // Below the autograd and view-tracking keys, as a generated operator
+        // kernel runs: nothing inside records a graph, and an output that is
+        // a view of a kernel-internal tensor is not tracked as a no-grad view.
+        at::AutoDispatchBelowADInplaceOrView below;
+        outputs = forward();
+    }
+    if (!record) return outputs;
+    auto node = c10::make_intrusive<OperatorBackward>();
+    node->label = name;
+    node->input_count = inputs.size();
+    node->set_next_edges(torch::autograd::collect_next_edges(inputs));
+    node->backward = make_backward(outputs);
+    for (const auto& output : outputs) {
+        if (output.defined() && !torch::autograd::isDifferentiableType(output.scalar_type())) {
+            node->add_input_metadata(torch::autograd::Node::undefined_input());
+            continue;
+        }
+        torch::autograd::set_history(output, node);
+    }
+    return outputs;
+}
+
+namespace {
+
+std::vector<std::int64_t> concrete(c10::SymIntArrayRef values) {
+    std::vector<std::int64_t> result;
+    result.reserve(values.size());
+    for (const auto& value : values) result.push_back(value.expect_int());
+    return result;
+}
+
+// Gradient of a frozen convolution with respect to its input is the transposed
+// convolution of the output gradient with the same filter (and the reverse for
+// a transposed forward). Both go through at::convolution, so on CUDA they run
+// the prepared cuDNN plan declared for that geometry and on Meta they declare
+// it, exactly like a forward convolution.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_managed(
+    const at::Tensor& grad_output, const at::Tensor& input, const at::Tensor& weight,
+    at::OptionalSymIntArrayRef bias_sizes, c10::SymIntArrayRef stride_sym,
+    c10::SymIntArrayRef padding_sym, c10::SymIntArrayRef dilation_sym, bool transposed,
+    c10::SymIntArrayRef output_padding_sym, c10::SymInt groups_sym, std::array<bool, 3> output_mask) {
+    (void)output_padding_sym;
+    const auto stride = concrete(stride_sym), padding = concrete(padding_sym),
+               dilation = concrete(dilation_sym);
+    const auto groups = groups_sym.expect_int();
+    const auto spatial = input.dim() - 2;
+    const auto at_axis = [](const std::vector<std::int64_t>& values, std::int64_t axis) {
+        return values.size() == 1 ? values[0] : values.at(static_cast<std::size_t>(axis));
+    };
+    at::Tensor grad_input, grad_weight, grad_bias;
+    if (output_mask[0]) {
+        if (!transposed) {
+            std::vector<std::int64_t> extra(static_cast<std::size_t>(spatial), 0);
+            for (std::int64_t axis = 0; axis < spatial; ++axis) {
+                const auto produced = (grad_output.size(axis + 2) - 1) * at_axis(stride, axis)
+                    - 2 * at_axis(padding, axis)
+                    + at_axis(dilation, axis) * (weight.size(axis + 2) - 1) + 1;
+                extra[static_cast<std::size_t>(axis)] = input.size(axis + 2) - produced;
+                if (extra[static_cast<std::size_t>(axis)] < 0)
+                    throw std::logic_error("convolution backward geometry is inconsistent");
+            }
+            grad_input = at::convolution(grad_output, weight, {}, stride, padding, dilation,
+                                         /*transposed=*/true, extra, groups);
+        } else {
+            const std::vector<std::int64_t> none(static_cast<std::size_t>(spatial), 0);
+            grad_input = at::convolution(grad_output, weight, {}, stride, padding, dilation,
+                                         /*transposed=*/false, none, groups);
+        }
+    }
+    if (output_mask[1])
+        throw std::logic_error("convolution filter gradient requested without a prepared "
+                               "backward-filter plan");
+    if (output_mask[2]) {
+        if (!bias_sizes) throw std::logic_error("convolution bias gradient requested without a bias");
+        std::vector<std::int64_t> axes{0};
+        for (std::int64_t axis = 2; axis < grad_output.dim(); ++axis) axes.push_back(axis);
+        grad_bias = grad_output.sum(axes);
+    }
+    return {std::move(grad_input), std::move(grad_weight), std::move(grad_bias)};
+}
+
+}  // namespace
+
+void install_training_operators() {
+    static auto cuda = std::make_unique<torch::Library>(torch::Library::IMPL,
+        "aten", c10::DispatchKey::CUDA, __FILE__, __LINE__);
+    static auto meta = std::make_unique<torch::Library>(torch::Library::IMPL,
+        "aten", c10::DispatchKey::Meta, __FILE__, __LINE__);
+    static std::once_flag installed;
+    std::call_once(installed, [] {
+        cuda->impl("convolution_backward", TORCH_FN(convolution_backward_managed));
+        meta->impl("convolution_backward", TORCH_FN(convolution_backward_managed));
+    });
+}
+
+}  // namespace foxburrow::train

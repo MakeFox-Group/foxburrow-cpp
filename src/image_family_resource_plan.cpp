@@ -204,6 +204,30 @@ std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
 }
 }
 
+std::vector<StageResourcePlan> diffusion_text_resource_plans(
+    const Stage& stage, const Gpu& card, const PreparedGenerateHost& prepared) {
+    const auto* dispatcher = dispatcher_for_generate();
+    if (!dispatcher) throw std::logic_error("text resource planning has no dispatcher");
+    const auto dtype = prepared.family == ModelFamily::Anima ? c10::kBFloat16 : dispatcher->config().inference_dtype;
+    const int max_depth = std::max(1, dispatcher->defaults().prefetch_depth);
+    const auto factors = prepared.text_lora_factors ? prepared.text_lora_factors->snapshot() : nullptr;
+    // The replay is cached per card and prompt layout; prepared host owners
+    // are attached to the returned copies, never retained by the cache.
+    std::ostringstream key;
+    key << card.cuda_index() << ":explicit-text:" << static_cast<int>(dtype) << ':' << max_depth
+        << ':' << prepared.bundle.text_encoder.content_tag();
+    if (prepared.anima_text)
+        key << ':' << prepared.anima_text->prompts.size() << ':' << prepared.anima_text->qwen_tokens
+            << ':' << prepared.anima_text->t5_tokens;
+    if (factors) key << ':' << factors->key().hash.digest.hex();
+    auto plans = stage.cached_resource_plans(key.str(), [&] {
+        return text_plans(stage, card, prepared, dtype, max_depth, factors.get());
+    });
+    if (factors)
+        for (auto& plan : plans) plan.prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
+    return plans;
+}
+
 std::vector<StageResourcePlan> image_family_resource_plans(
     const Stage& stage, const Gpu& card, const std::vector<torch::Tensor>& inputs,
     int width, int height) {

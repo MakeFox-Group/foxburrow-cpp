@@ -24,6 +24,7 @@
 namespace foxburrow {
 
 struct PreparedSdxlPrompts;
+struct PreparedAnimaText;
 
 struct TrainAdapterSpec {
     std::string type = "lora";             // lora | locon | loha | lokr
@@ -184,6 +185,16 @@ struct TrainRun {
     std::vector<std::vector<TextRow>> text;
     TextRow empty_text;
     std::vector<std::vector<std::string>> caption_variants;   // per image
+    // Anima: token preparation of every distinct prompt, the prompt index of
+    // each caption variant / the empty caption / each preview prompt, and the
+    // text-encoder rows awaiting the DiT's adapter (dropped once the contexts
+    // in `text` exist).
+    std::shared_ptr<const PreparedAnimaText> anima_prompts;
+    std::vector<std::vector<std::size_t>> anima_variant_prompt;   // per image per variant
+    std::size_t anima_empty_prompt = 0;
+    std::vector<std::pair<std::size_t, std::size_t>> anima_sample_prompt;   // positive, negative
+    struct AnimaTextRow { torch::Tensor qh, t5, t5w; };
+    std::vector<AnimaTextRow> anima_text_rows;   // per prompt index
     struct SampleText { TextRow positive, negative; };
     std::vector<SampleText> sample_text;   // per TrainParams::samples entry
     std::vector<std::string> sample_files; // preview images written so far

@@ -2168,6 +2168,36 @@ const ClipBPE& Dispatcher::clip_tokenizer() const {
     return *bpe_;
 }
 
+std::shared_ptr<const PreparedAnimaText> Dispatcher::prepare_anima_prompts(
+    const std::vector<std::string>& prompts, std::vector<std::size_t>& indices) const {
+    if (!qwen_tok_ || !t5_tok_) throw std::runtime_error("Anima tokenizers are not initialized");
+    auto result = std::make_shared<PreparedAnimaText>();
+    std::unordered_map<std::string, std::size_t> seen;
+    indices.clear();
+    indices.reserve(prompts.size());
+    for (const auto& prompt : prompts) {
+        if (const auto found = seen.find(prompt); found != seen.end()) {
+            indices.push_back(found->second);
+            continue;
+        }
+        // One request-shaped preparation per prompt, so a caption is tokenised
+        // by the same code as a generation prompt; its token rows are then
+        // appended to the combined layout.
+        GenerateParams one;
+        one.positive_prompt = prompt;
+        const auto prepared = prepare_anima_text(one, *qwen_tok_, *t5_tok_);
+        auto tokens = prepared->prompts.at(prepared->positive);
+        tokens.qwen_offset = result->qwen_tokens;
+        tokens.t5_offset = result->t5_tokens;
+        result->qwen_tokens += static_cast<std::int64_t>(tokens.qwen_ids.size());
+        result->t5_tokens += static_cast<std::int64_t>(tokens.t5_ids.size());
+        seen.emplace(prompt, result->prompts.size());
+        indices.push_back(result->prompts.size());
+        result->prompts.push_back(std::move(tokens));
+    }
+    return result;
+}
+
 void Dispatcher::prepare_generate_host(GenerateParams& req, Job& owner) {
     if (req.prepared_host) {
         if (req.prepared_host->attempt_id != owner.attempt_id() ||

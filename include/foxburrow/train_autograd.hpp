@@ -12,6 +12,7 @@
 
 #include <ATen/core/Tensor.h>
 #include <c10/core/AutogradState.h>
+#include <torch/nn/module.h>
 
 #include <functional>
 #include <string>
@@ -49,6 +50,32 @@ std::vector<at::Tensor> differentiable(const char* name,
     const std::vector<at::Tensor>& inputs,
     const std::function<std::vector<at::Tensor>()>& forward,
     const std::function<Backward(const std::vector<at::Tensor>& outputs)>& make_backward);
+
+// Gradient checkpointing of one block of a frozen denoiser.
+//
+// Runs `forward(inputs)` without recording the block's internals, so only the
+// block's inputs stay alive for backward. The backward re-runs the block with
+// recording and backpropagates through that, one block's activations at a
+// time. Gradients reach the adapters the block's layers read from the active
+// AdapterScope: those tensors are inputs of the recorded node, and the re-run
+// binds fresh leaves in their place. `forward` is kept for the re-run, so it
+// must own everything it reads besides its argument.
+at::Tensor checkpoint_block(const char* name, torch::nn::Module& block,
+    const std::vector<at::Tensor>& inputs,
+    std::function<at::Tensor(const std::vector<at::Tensor>&)> forward);
+
+// Whether the running training step checkpoints its blocks. Set by the stage
+// for the committed plan alternative; false everywhere else.
+class CheckpointingScope {
+public:
+    explicit CheckpointingScope(bool enabled) noexcept;
+    ~CheckpointingScope();
+    CheckpointingScope(const CheckpointingScope&) = delete;
+    CheckpointingScope& operator=(const CheckpointingScope&) = delete;
+    static bool enabled() noexcept;
+private:
+    bool previous_;
+};
 
 // Registers the managed backward operators (convolution backward on CUDA and
 // Meta, and Meta mirrors of the stock backward kernels). Called once at boot,

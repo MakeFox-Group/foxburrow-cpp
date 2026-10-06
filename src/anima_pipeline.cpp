@@ -535,6 +535,16 @@ std::vector<std::pair<std::shared_ptr<const Weights>, float>> anima_dit_loras(
 }
 } // namespace
 
+AnimaDiT make_anima_dit_shape(const PreparedGenerateHost& prepared) {
+    std::vector<std::string> modules;
+    for (const auto& name : prepared.bundle.primary.header().keys())
+        if (const auto module_name = anima_dit_module_name(name)) modules.push_back(*module_name);
+    ShapeModuleConstructionScope shape;
+    AnimaDiT model(2048, anima_dit_block_count(modules));
+    model->to(torch::kMeta, c10::kBFloat16);
+    return model;
+}
+
 AnimaDitHostPlan plan_anima_dit_weights(const PreparedGenerateHost& prepared, c10::ScalarType dtype) {
     AnimaDitHostPlan plan;
     plan.key = anima_dit_host_key(prepared, dtype);
@@ -1577,6 +1587,12 @@ torch::Tensor AnimaPipeline::stage_encode_init_only(const GenerateParams& req) {
     return encode_image_to_latent(img_pm1, "vae_encode");   // tiled encode + normalize [1,16,Hlat,Wlat]
 }
 
+std::shared_ptr<std::shared_mutex> AnimaPipeline::dit_mutex() const { return impl_->dit_mu; }
+
+torch::Tensor AnimaPipeline::encode_latent(const torch::Tensor& img_pm1) {
+    return encode_image_to_latent(img_pm1, "vae_encode");
+}
+
 torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1,
                                                     const char* /*stage*/) {
     torch::NoGradGuard ng;
@@ -1692,20 +1708,58 @@ GeneratedImage AnimaPipeline::stage_pack_image(const GenerateParams& /*req*/,
 
 std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage, const Gpu& card,
     const std::vector<torch::Tensor>& inputs, const GenerateParams& request, int width, int height) {
-    if (!request.prepared_host) throw std::logic_error("Anima planning has no prepared host metadata");
-    const auto& prepared = *request.prepared_host;
-    const auto compute_dtype = c10::kBFloat16;
     const auto op = stage.op_tag();
-    const bool denoise = op.find("dit_sample") != std::string::npos;
-    const bool decode = op.find("vae_decode") != std::string::npos;
-    const bool encode = op.find("encode") != std::string::npos ||
-                        (op == "anima_init_latent" && !request.init_image.empty());
-    const bool vae_needed = decode || encode;
-    auto weights = prepared.anima_dit_weights ? prepared.anima_dit_weights->snapshot() : nullptr;
-    if (denoise && !weights) throw std::logic_error("Anima DiT planning preceded weight preparation");
+    ComponentPlanRequest components;
+    components.label = op;
+    components.dit = op.find("dit_sample") != std::string::npos;
+    components.vae_decode = op.find("vae_decode") != std::string::npos;
+    components.vae_encode = op.find("encode") != std::string::npos ||
+                            (op == "anima_init_latent" && !request.init_image.empty());
     std::vector<torch::Tensor> metadata;
     for (const auto& value : inputs)
         metadata.push_back(torch::empty_strided(value.sizes(), value.strides(), value.options().device(torch::kMeta)));
+    const bool denoise = components.dit;
+    components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, InpaintConditioning& inpaint_output) {
+        if (denoise) {
+            const bool has_inpaint = !request.init_image.empty() && !request.init_mask.empty();
+            if (metadata.size() != (has_inpaint ? std::size_t{6} : std::size_t{4}))
+                throw std::logic_error("Anima denoise retained-input declaration is incomplete");
+            InpaintConditioning inpaint;
+            if (has_inpaint) inpaint = {metadata[4], metadata[5]};
+            TextCond conditioning{metadata[0], metadata[1], metadata[2]};
+            output = op.find("hires") != std::string::npos
+                ? pipeline.stage_dit_sample_hires(request, conditioning, metadata[3], inpaint)
+                : pipeline.stage_dit_sample(request, conditioning, metadata[3], inpaint);
+        } else if (components.vae_decode) output = pipeline.stage_vae_decode(request, metadata.at(0));
+        else if (op == "anima_hires_encode") output = pipeline.stage_hires_encode(request, metadata.at(0));
+        else if (op == "anima_enhance_encode") output = pipeline.stage_encode_init_only(request);
+        else if (op == "anima_init_latent") {
+            auto initial = pipeline.stage_init_latent(request);
+            output = std::move(initial.noise);
+            inpaint_output = std::move(initial.inpaint);
+        } else if (op == "anima_inpaint_encode") {
+            inpaint_output = pipeline.stage_inpaint_encode(request, width, height);
+            output = inpaint_output.clean;
+        }
+        else if (op == "anima_hires_latent") output = pipeline.stage_hires_init(request, metadata.at(0));
+        else if (op == "anima_enhance_source") output = pipeline.stage_decode_init_pixels(request);
+        else throw std::logic_error("Anima operation has no resource implementation: " + op);
+    };
+    return component_plans(stage, card, request, width, height, components);
+}
+
+std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage, const Gpu& card,
+    const GenerateParams& request, int width, int height, const ComponentPlanRequest& components) {
+    if (!request.prepared_host) throw std::logic_error("Anima planning has no prepared host metadata");
+    const auto& prepared = *request.prepared_host;
+    const auto compute_dtype = c10::kBFloat16;
+    const auto& op = components.label;
+    const bool denoise = components.dit;
+    const bool decode = components.vae_decode;
+    const bool encode = components.vae_encode;
+    const bool vae_needed = decode || encode;
+    auto weights = prepared.anima_dit_weights ? prepared.anima_dit_weights->snapshot() : nullptr;
+    if (denoise && !weights) throw std::logic_error("Anima DiT planning preceded weight preparation");
     const auto latent_width = std::max(1, (width > 0 ? width : request.width) / 8);
     const auto latent_height = std::max(1, (height > 0 ? height : request.height) / 8);
     std::vector<int> tiles{0};
@@ -1804,35 +1858,14 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
         }
         StageResourcePlanScope selection(plan);
         MetaOperatorPlanningScope operators(card.cuda_index(), *plan, card.total_vram_bytes());
-        torch::NoGradGuard no_grad;
+        // Generation replays without gradients; a training step's replay
+        // records them, exactly as its execution does.
+        torch::AutoGradMode grad_mode(components.record_gradients);
         MetaAllocationTraceScope trace(512, true);
         torch::Tensor output;
         InpaintConditioning inpaint_output;
-        if (denoise) {
-            const bool has_inpaint = !request.init_image.empty() && !request.init_mask.empty();
-            if (metadata.size() != (has_inpaint ? std::size_t{6} : std::size_t{4}))
-                throw std::logic_error("Anima denoise retained-input declaration is incomplete");
-            InpaintConditioning inpaint;
-            if (has_inpaint) inpaint = {metadata[4], metadata[5]};
-            TextCond conditioning{metadata[0], metadata[1], metadata[2]};
-            output = op.find("hires") != std::string::npos
-                ? pipeline.stage_dit_sample_hires(request, conditioning, metadata[3], inpaint)
-                : pipeline.stage_dit_sample(request, conditioning, metadata[3], inpaint);
-        } else if (decode) output = pipeline.stage_vae_decode(request, metadata.at(0));
-        else if (op == "anima_hires_encode") output = pipeline.stage_hires_encode(request, metadata.at(0));
-        else if (op == "anima_enhance_encode") output = pipeline.stage_encode_init_only(request);
-        else if (op == "anima_init_latent") {
-            auto initial = pipeline.stage_init_latent(request);
-            output = std::move(initial.noise);
-            inpaint_output = std::move(initial.inpaint);
-        } else if (op == "anima_inpaint_encode") {
-            inpaint_output = pipeline.stage_inpaint_encode(request, width, height);
-            output = inpaint_output.clean;
-        }
-        else if (op == "anima_hires_latent") output = pipeline.stage_hires_init(request, metadata.at(0));
-        else if (op == "anima_enhance_source") output = pipeline.stage_decode_init_pixels(request);
-        else throw std::logic_error("Anima operation has no resource implementation: " + op);
-        plan->output_bytes = aligned_device_tensor_bytes(output.nbytes());
+        components.body(pipeline, output, inpaint_output);
+        plan->output_bytes = output.defined() ? aligned_device_tensor_bytes(output.nbytes()) : 0;
         if (inpaint_output.clean.defined() && !inpaint_output.clean.is_alias_of(output))
             plan->output_bytes = checked_resource_add(plan->output_bytes,
                 aligned_device_tensor_bytes(inpaint_output.clean.nbytes()));
@@ -1845,11 +1878,17 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
         plan->workspace_reuse_bytes = trace.graph_pool_bytes();
         if (denoise) {
             plan->forward_count = pipeline.impl_->dit->metadata_forward_count;
-            if (!plan->forward_count) throw std::logic_error("Anima metadata sampling executed no forwards");
+            if (!plan->forward_count && components.requires_forward)
+                throw std::logic_error("Anima metadata sampling executed no forwards");
+            if (!plan->forward_count) plan->forward_count = 1;
             if (runtime_tuning().anima.fp8_enabled) plan->complete = false;
         }
-        const bool force_streamed = (denoise && runtime_tuning().stream_always("anima_dit")) ||
-            (vae_needed && runtime_tuning().stream_always("anima_vae"));
+        // Training stages run resident only: a streamed base cannot be
+        // differentiated through, and the INI's streaming opt-in is a
+        // generation policy.
+        const bool force_streamed = components.resident_only ? false
+            : (denoise && runtime_tuning().stream_always("anima_dit")) ||
+              (vae_needed && runtime_tuning().stream_always("anima_vae"));
         if (!force_streamed) alternatives.push_back(*plan);
         // Streamed alternatives only when the INI opts in (always_stream):
         // offered freely, the selector took them whenever the resident plan's

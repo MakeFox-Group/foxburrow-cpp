@@ -10,7 +10,10 @@
 
 #include <torch/torch.h>
 
+#include <functional>
 #include <memory>
+#include <shared_mutex>
+#include <string>
 
 namespace foxburrow {
 
@@ -67,6 +70,10 @@ class  QwenImageVAEImpl;  struct QwenImageVAE;
 //   vae          → Qwen-Image VAE safetensors       (bare keys)
 //   text_encoder → Qwen3-0.6B safetensors           (prefix model.)
 //
+// The DiT of a prepared Anima model as a shape-only (Meta) module, for layout
+// queries that need its layers but none of its weights.
+AnimaDiT make_anima_dit_shape(const PreparedGenerateHost& prepared);
+
 class AnimaPipeline : public Pipeline {
 public:
     AnimaPipeline(torch::Device device,
@@ -75,6 +82,27 @@ public:
 
     static std::vector<StageResourcePlan> resource_plans(const Stage& stage, const Gpu& card,
         const std::vector<torch::Tensor>& inputs, const GenerateParams& req, int width, int height);
+
+    struct InpaintConditioning { torch::Tensor clean, keep; };
+    // The component bookkeeping and Meta replay behind resource_plans, for any
+    // stage of this family: which components the stage retains, and the body
+    // that runs on the Meta pipeline built for them. Generation dispatches by
+    // operation; training stages supply their own body.
+    struct ComponentPlanRequest {
+        std::string label;                 // names the plan's representation
+        bool dit = false, vae_decode = false, vae_encode = false;
+        bool record_gradients = false;     // replay with autograd recording, as a training step runs
+        bool requires_forward = true;      // a DiT stage that never runs the trunk is a defect
+        bool resident_only = false;        // never offer streamed alternatives
+        std::function<void(AnimaPipeline&, torch::Tensor& output, InpaintConditioning& inpaint)> body;
+    };
+    static std::vector<StageResourcePlan> component_plans(const Stage& stage, const Gpu& card,
+        const GenerateParams& req, int width, int height, const ComponentPlanRequest& components);
+
+    // Training support: the shared-copy guard of the resident DiT, and the
+    // VAE encode generation's image stages use.
+    std::shared_ptr<std::shared_mutex> dit_mutex() const;
+    torch::Tensor encode_latent(const torch::Tensor& img_pm1);
 
     ModelFamily family() const override { return ModelFamily::Anima; }
     void set_bundle(Bundle bundle) override;
@@ -141,7 +169,6 @@ public:
     TextCond stage_text_encode(const GenerateParams& req);
 
     // Initial noise latent [1, 16, H/8, W/8] fp32 on the pipeline's device.
-    struct InpaintConditioning { torch::Tensor clean, keep; };
     struct InitLatentOutput { torch::Tensor noise; InpaintConditioning inpaint; };
     InitLatentOutput stage_init_latent(const GenerateParams& req);
     InpaintConditioning stage_inpaint_encode(const GenerateParams& req, int width, int height);

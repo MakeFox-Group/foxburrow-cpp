@@ -12,6 +12,7 @@
 #include "foxburrow/fbcache.hpp"     // First-Block-Cache — skip blocks 1..N-1 on slow-change steps
 #include "foxburrow/runtime_tuning.hpp"  // INI [anima] toggles (Sage, fp8, cfg-interval, FBCache)
 #include "foxburrow/fp8_calib_cache.hpp" // L2 disk cache for the activation scales
+#include "foxburrow/train_autograd.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -164,7 +165,10 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
     // on bf16 SDPA; RoPE + QK-RMSNorm are already applied above so the kernel sees final q/k/v.
     torch::Tensor o;
     const bool self_attn = !context.defined();
+    // (The quantised kernel records no backward; a training graph takes the
+    // differentiable managed attention.)
     if (self_attn && anima_sage_enabled()
+        && !(at::GradMode::is_enabled() && q.requires_grad())
         && foxburrow::sage_fp8_supported(q.device())
         && (q.scalar_type() == torch::kBFloat16 || q.scalar_type() == torch::kHalf)
         && (head_dim_ == 64 || head_dim_ == 128)) {
@@ -562,7 +566,17 @@ torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
     const int64_t n_blocks = static_cast<int64_t>(blocks->size());
     const auto forward_blocks = [&](std::size_t begin, std::size_t end) {
         const auto forward = [&](std::size_t index) {
-            tokens = blocks->ptr<CosmosBlockImpl>(index)->forward(tokens, emb, adaln_lora, context, rc, rs);
+            const auto block = blocks->ptr<CosmosBlockImpl>(index);
+            // A training step whose plan checkpoints its blocks keeps only each
+            // block's input alive and re-runs the block during backward.
+            if (train::CheckpointingScope::enabled() && at::GradMode::is_enabled()) {
+                tokens = train::checkpoint_block("anima_block", *block, {tokens},
+                    [block, emb, adaln_lora, context, rc, rs](const std::vector<at::Tensor>& inputs) {
+                        return block->forward(inputs[0], emb, adaln_lora, context, rc, rs);
+                    });
+                return;
+            }
+            tokens = block->forward(tokens, emb, adaln_lora, context, rc, rs);
         };
         if (streamed_blocks_) streamed_blocks_->run(begin, end, forward);
         else for (std::size_t index = begin; index < end; ++index) forward(index);

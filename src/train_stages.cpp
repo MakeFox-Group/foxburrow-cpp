@@ -3,8 +3,14 @@
 
 #include "foxburrow/train_job.hpp"
 
+#include "foxburrow/anima_pipeline.hpp"
+#include "foxburrow/anima_text.hpp"
+#include "foxburrow/cosmos_dit.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/image_family_resource_plan.hpp"
+#include "foxburrow/prepared_generate_model.hpp"
+#include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/image_io.hpp"
@@ -33,6 +39,7 @@
 #include "foxburrow/work_queue.hpp"
 
 #include <ATen/Context.h>
+#include <c10/util/ScopeExit.h>
 #include <spdlog/spdlog.h>
 
 #include <chrono>
@@ -77,13 +84,19 @@ std::shared_ptr<TrainJob> train_job_for(const Stage& stage) {
 
 // The base request as a generation stage would see it: dispatcher defaults
 // applied and the prepared identity's inputs attached.
-GenerateParams train_request(const TrainJob& job) {
+GenerateParams train_request(const TrainJob& job, const Stage* stage = nullptr) {
     auto request = job.params();
     if (const auto* dispatcher = dispatcher_for_generate())
         dispatcher->apply_generate_defaults(request);
     if (request.prepared_sdxl) {
         request.prepared_inpaint = request.prepared_sdxl->image_inputs();
         request.prepared_prompts = request.prepared_sdxl->prompt_inputs();
+    }
+    if (stage) {
+        if (const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage->model_identity())) {
+            request.prepared_host = identity->snapshot();
+            if (request.prepared_host) request.resolved_loras = request.prepared_host->loras;
+        }
     }
     return request;
 }
@@ -114,6 +127,107 @@ std::int64_t elements(const std::vector<std::int64_t>& shape) {
     std::int64_t count = 1;
     for (const auto extent : shape) count *= extent;
     return count;
+}
+
+// A segment's plan alternatives differ in whether blocks are checkpointed; the
+// committed plan's representation says which one the stage must run.
+constexpr const char* kCheckpointTag = ":checkpoint=";
+
+bool committed_plan_checkpoints() {
+    const auto plan = StageResourcePlanScope::current();
+    return plan && plan->representation.find(std::string(kCheckpointTag) + "1") != std::string::npos;
+}
+
+void log_training_plans(const TrainJob& job, const char* op, const Gpu& card,
+                        const std::vector<StageResourcePlan>& plans) {
+    for (const auto& plan : plans)
+        spdlog::info("[train-plan] job={} op={} cuda={} representation={} resident_mib={:.0f} "
+                     "workspace_mib={:.0f} total_mib={:.0f} card_mib={:.0f} operators={}",
+                     job.id(), op, card.cuda_index(), plan.representation,
+                     plan.resident_weights_bytes / 1048576.0, plan.workspace_bytes() / 1048576.0,
+                     plan.total_bytes() / 1048576.0, card.arena_total_vram() / 1048576.0,
+                     plan.operator_invocations);
+}
+
+// Runs optimizer steps [begin, end) of a job on `denoiser`. `loss` builds one
+// scheduled step's batch and returns its scalar loss; it runs with gradients
+// recorded on this thread and the step's adapters bound. Uploads the committed
+// state first and commits the stepped state to the host master at the end.
+void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const torch::Device& device,
+    c10::ScalarType dtype, int begin, int end, int cuda_index,
+    const std::function<at::Tensor(const TrainStep&)>& loss) {
+    const auto& params = job.train();
+    const auto& run = job.run();
+    const auto& dataset = *run->dataset;
+    for (const auto& parameter : denoiser.parameters())
+        if (parameter.requires_grad())
+            throw std::logic_error("frozen base parameter still records gradients");
+    TrainState host;
+    {
+        std::lock_guard lock(run->mu);
+        host = run->state;
+    }
+    if (host.step != begin)
+        throw std::logic_error("training segment does not start at the committed step");
+    auto state = train::make_device_state(host, device);
+    const auto modules = train::adapter_modules(denoiser, host);
+    // fp16 gradients underflow without a loss scale; bf16 and fp32 need none.
+    const bool scaled = dtype == at::kHalf;
+    if (!scaled) host.loss_scale = 1.0;
+    const auto total_steps = static_cast<std::int64_t>(dataset.steps.size());
+    const auto segment_begin = std::chrono::steady_clock::now();
+
+    for (int index = begin; index < end; ++index) {
+        throw_if_cancelled();
+        const auto& step = dataset.steps[static_cast<std::size_t>(index)];
+        at::Tensor value;
+        {
+            train::StageThreadAutograd autograd;
+            const auto table = train::bind_adapters(host, state, modules, dtype);
+            train::AdapterScope scope(&table);
+            value = loss(step);
+            (value * host.loss_scale).backward();
+        }
+        at::Tensor finite;
+        const double lr = train::learning_rate(params.optimizer, host.step, total_steps);
+        train::adamw_step(params.optimizer, state, lr, host.step, host.loss_scale, finite);
+        const auto report = transfer_prepared_tensor(at::stack({value.detach(), finite}),
+                                                     torch::Device(torch::kCPU));
+        const double loss_value = report[0].item<float>();
+        const bool stepped = report[1].item<float>() > 0.5f;
+        if (stepped) {
+            ++host.step;
+            host.loss_ema = host.loss_ema == 0.0 ? loss_value : 0.98 * host.loss_ema + 0.02 * loss_value;
+            // Dynamic loss scale for fp16: double after 2000 clean steps,
+            // halve and skip the update when a gradient overflowed.
+            if (scaled && ++host.scale_growth >= 2000) {
+                host.loss_scale *= 2.0;
+                host.scale_growth = 0;
+            }
+        } else {
+            if (!scaled) throw std::runtime_error("training produced a non-finite gradient");
+            host.loss_scale *= 0.5;
+            host.scale_growth = 0;
+            if (host.loss_scale < 1.0)
+                throw std::runtime_error("training loss scale collapsed: gradients are not finite");
+            --index;   // the scheduled step has not been taken; run it again at the lower scale
+        }
+        if ((index - begin) % 10 == 0 || index + 1 == end)
+            spdlog::info("[train] job={} step={}/{} epoch={} loss={:.5f} loss_ema={:.5f} lr={:.3e} scale={}",
+                         job.id(), host.step, total_steps, step.epoch, loss_value, host.loss_ema, lr,
+                         host.loss_scale);
+        report_step(index + 1 - begin, end - begin);
+    }
+
+    // Commit: the host master becomes the state after this segment.
+    train::commit_device_state(host, state);
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - segment_begin).count();
+    std::lock_guard lock(run->mu);
+    run->state = std::move(host);
+    run->segment_step_ms.push_back(elapsed_ms / std::max(1, end - begin));
+    spdlog::info("[train] job={} segment steps={}..{} elapsed_ms={:.0f} ms_per_step={:.1f} cuda={}",
+                 job.id(), begin, end, elapsed_ms, run->segment_step_ms.back(), cuda_index);
 }
 
 // ---------------------------------------------------------------------------
@@ -171,6 +285,10 @@ public:
 
         TrainState state;
         std::shared_ptr<PreparedSdxlPrompts> prompts;
+        std::shared_ptr<const PreparedAnimaText> anima_prompts;
+        std::vector<std::vector<std::size_t>> anima_variants;
+        std::size_t anima_empty = 0;
+        std::vector<std::pair<std::size_t, std::size_t>> anima_samples;
         if (params.family == ModelFamily::SDXL) {
             const auto request = train_request(*job);
             const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
@@ -197,8 +315,34 @@ public:
             for (const auto& image_variants : variants)
                 for (const auto& text : image_variants) add(text);
             for (const auto& sample : params.samples) { add(sample.prompt); add(sample.negative); }
+        } else if (params.family == ModelFamily::Anima) {
+            const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(model_identity());
+            const auto host = identity ? identity->snapshot() : nullptr;
+            if (!host) throw std::logic_error("training preparation preceded base model preparation");
+            auto shape = make_anima_dit_shape(*host);
+            train::layout_adapters(*shape, params, state);
+            train::initialise_state(state, params.seed);
+            // One prompt list: the empty caption, every caption variant, then
+            // every preview prompt and its negative.
+            std::vector<std::string> texts{""};
+            for (const auto& image_variants : variants)
+                for (const auto& text : image_variants) texts.push_back(text);
+            for (const auto& sample : params.samples) { texts.push_back(sample.prompt); texts.push_back(sample.negative); }
+            std::vector<std::size_t> indices;
+            anima_prompts = dispatcher_for_generate()->prepare_anima_prompts(texts, indices);
+            std::size_t next = 0;
+            anima_empty = indices.at(next++);
+            for (const auto& image_variants : variants) {
+                anima_variants.emplace_back();
+                for (std::size_t variant = 0; variant < image_variants.size(); ++variant)
+                    anima_variants.back().push_back(indices.at(next++));
+            }
+            for (std::size_t sample = 0; sample < params.samples.size(); ++sample) {
+                const auto positive = indices.at(next++);
+                anima_samples.emplace_back(positive, indices.at(next++));
+            }
         } else {
-            throw std::runtime_error("training for this model family is not implemented yet");
+            throw std::runtime_error("training for this model family is not implemented");
         }
 
         std::lock_guard lock(run->mu);
@@ -207,6 +351,10 @@ public:
         run->text.assign(dataset.images.size(), {});
         run->caption_variants = std::move(variants);
         run->sdxl_prompts = std::move(prompts);
+        run->anima_prompts = std::move(anima_prompts);
+        run->anima_variant_prompt = std::move(anima_variants);
+        run->anima_empty_prompt = anima_empty;
+        run->anima_sample_prompt = std::move(anima_samples);
         run->state = std::move(state);
         spdlog::info("[train] job={} prepared images={} buckets={} steps={} adapters={} parameters={}",
                      job->id(), dataset.images.size(), dataset.buckets.size(), dataset.steps.size(),
@@ -512,14 +660,19 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
         layout.numel = run.state.numel;
     }
     const auto dtype = prepared.inference_dtype;
-    StageResourcePlan plan;
-    auto model = sdxl_unet_plan_model(prepared, card, plan);
-    plan.representation = "sdxl-train:" + plan.representation
-        + ":adapter=" + params.adapter.type + ":rank=" + std::to_string(params.adapter.rank);
-    plan.forward_count = static_cast<std::uint64_t>(std::max(1, end - begin));
-    const auto modules = train::adapter_modules(*model, layout);
     const std::int64_t tokens = 77LL * params.max_chunks;
-    {
+    std::vector<StageResourcePlan> alternatives;
+    // Two alternatives, each replayed exactly: every block's activations kept
+    // for backward, or blocks checkpointed (less memory, one more forward).
+    for (const bool checkpoint : {false, true}) {
+        StageResourcePlan plan;
+        auto model = sdxl_unet_plan_model(prepared, card, plan);
+        plan.representation = "sdxl-train:" + plan.representation
+            + ":adapter=" + params.adapter.type + ":rank=" + std::to_string(params.adapter.rank)
+            + kCheckpointTag + (checkpoint ? "1" : "0");
+        plan.forward_count = static_cast<std::uint64_t>(std::max(1, end - begin));
+        const auto modules = train::adapter_modules(*model, layout);
+        train::CheckpointingScope checkpointing(checkpoint);
         MetaAllocationTraceScope trace(512, true);
         MetaOperatorPlanningScope operators(card.cuda_index(), plan,
             fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
@@ -554,9 +707,11 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
         const auto separated = plan.library_workspace_bytes;
         plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
         plan.workspace_reuse_bytes = trace.graph_pool_bytes();
+        plan.complete = true;
+        alternatives.push_back(std::move(plan));
     }
-    plan.complete = true;
-    return {std::move(plan)};
+    log_training_plans(job, "train_sdxl_segment", card, alternatives);
+    return alternatives;
 }
 
 class SdxlTrainSegmentStage final : public Stage {
@@ -610,31 +765,17 @@ public:
             if (parameter.requires_grad())
                 throw std::logic_error("frozen base parameter still records gradients");
 
-        TrainState host;
-        {
-            std::lock_guard lock(run->mu);
-            host = run->state;
-        }
-        if (host.step != begin_)
-            throw std::logic_error("training segment does not start at the committed step");
-        auto state = train::make_device_state(host, device);
-        const auto modules = train::adapter_modules(*unet, host);
-
         DDPMSchedule schedule;
         if (prepared->checkpoint->ztsnr) {
             schedule.sigmas = rescale_zero_terminal_snr_sigmas(schedule.sigmas);
             schedule.log_sigmas = torch::log(schedule.sigmas);
         }
         const bool v_prediction = prepared->checkpoint->v_pred;
-        const bool scaled = dtype == at::kHalf;
-        if (!scaled) host.loss_scale = 1.0;
-        const auto total_steps = static_cast<std::int64_t>(dataset.steps.size());
         const std::int64_t tokens = 77LL * params.max_chunks;
-        const auto segment_begin = std::chrono::steady_clock::now();
 
-        for (int index = begin_; index < end_; ++index) {
-            throw_if_cancelled();
-            const auto& step = dataset.steps[static_cast<std::size_t>(index)];
+        train::CheckpointingScope checkpointing(committed_plan_checkpoints());
+        run_training_steps(*job, *unet, device, dtype, begin_, end_, lane.card().cuda_index(),
+                           [&](const TrainStep& step) -> at::Tensor {
             const auto& bucket = dataset.buckets[static_cast<std::size_t>(step.bucket)];
             const auto batch = static_cast<std::int64_t>(step.images.size());
 
@@ -694,56 +835,8 @@ public:
                 torch::tensor(sigmas).view({batch, 1, 1, 1}), device);
             inputs.timestep = transfer_prepared_tensor(torch::tensor(timesteps), device);
             inputs.weight = transfer_prepared_tensor(torch::tensor(weights), device);
-
-            at::Tensor loss;
-            {
-                train::StageThreadAutograd autograd;
-                const auto table = train::bind_adapters(host, state, modules, dtype);
-                train::AdapterScope scope(&table);
-                loss = sdxl_train_loss(unet, inputs, v_prediction, dtype);
-                (loss * host.loss_scale).backward();
-            }
-            at::Tensor finite;
-            const double lr = train::learning_rate(params.optimizer, host.step, total_steps);
-            train::adamw_step(params.optimizer, state, lr, host.step, host.loss_scale, finite);
-            const auto report = transfer_prepared_tensor(at::stack({loss.detach(), finite}),
-                                                         torch::Device(torch::kCPU));
-            const double loss_value = report[0].item<float>();
-            const bool stepped = report[1].item<float>() > 0.5f;
-            if (stepped) {
-                ++host.step;
-                host.loss_ema = host.loss_ema == 0.0 ? loss_value : 0.98 * host.loss_ema + 0.02 * loss_value;
-                // Dynamic loss scale for fp16: double after 2000 clean steps,
-                // halve and skip the update when a gradient overflowed.
-                if (scaled && ++host.scale_growth >= 2000) {
-                    host.loss_scale *= 2.0;
-                    host.scale_growth = 0;
-                }
-            } else {
-                if (!scaled) throw std::runtime_error("training produced a non-finite gradient");
-                host.loss_scale *= 0.5;
-                host.scale_growth = 0;
-                if (host.loss_scale < 1.0)
-                    throw std::runtime_error("training loss scale collapsed: gradients are not finite");
-                --index;   // the scheduled step has not been taken; run it again at the lower scale
-            }
-            if ((index - begin_) % 10 == 0 || index + 1 == end_)
-                spdlog::info("[train] job={} step={}/{} epoch={} loss={:.5f} loss_ema={:.5f} lr={:.3e} scale={}",
-                             job->id(), host.step, total_steps, step.epoch, loss_value, host.loss_ema, lr,
-                             host.loss_scale);
-            report_step(index + 1 - begin_, end_ - begin_);
-        }
-
-        // Commit: the host master becomes the state after this segment.
-        train::commit_device_state(host, state);
-        const double elapsed_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - segment_begin).count();
-        std::lock_guard lock(run->mu);
-        run->state = std::move(host);
-        run->segment_step_ms.push_back(elapsed_ms / std::max(1, end_ - begin_));
-        spdlog::info("[train] job={} segment steps={}..{} elapsed_ms={:.0f} ms_per_step={:.1f} cuda={}",
-                     job->id(), begin_, end_, elapsed_ms, run->segment_step_ms.back(),
-                     lane.card().cuda_index());
+            return sdxl_train_loss(unet, inputs, v_prediction, dtype);
+        });
     }
 private:
     int begin_, end_;
@@ -981,6 +1074,594 @@ private:
     std::string tag_;
 };
 
+// ===========================================================================
+// Anima. The same job shape as SDXL on the Cosmos DiT: Qwen3 text rows, the
+// DiT's own LLM adapter turns them into cross-attention context once per
+// caption, the VAE encodes each bucket, and segments train the rectified-flow
+// velocity objective. Plans come from AnimaPipeline::component_plans, the
+// bookkeeping behind every Anima generation stage's plan.
+// ===========================================================================
+
+AnimaPipeline* anima_pipeline_for(Lane& lane, GenerateParams& request) {
+    auto* dispatcher = dispatcher_for_generate();
+    if (!dispatcher) throw std::runtime_error("training stage has no dispatcher");
+    auto* pipeline = dynamic_cast<AnimaPipeline*>(
+        dispatcher->prepare_pipeline_for_generate(lane.index(), request));
+    if (!pipeline) throw std::runtime_error("training stage: prepared pipeline is not Anima");
+    pipeline->set_lane_slot(lane.split_slot());
+    return pipeline;
+}
+
+std::shared_ptr<const PreparedGenerateHost> anima_host(const Stage& stage) {
+    const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage.model_identity());
+    return identity ? identity->snapshot() : nullptr;
+}
+
+// A DiT-retaining plan owns the prepared host weights its load reads.
+std::vector<StageResourcePlan> with_anima_dit_weights(std::vector<StageResourcePlan> plans,
+                                                      const PreparedGenerateHost& host) {
+    const auto weights = host.anima_dit_weights ? host.anima_dit_weights->snapshot() : nullptr;
+    if (!weights) throw std::logic_error("Anima training plan lost prepared DiT ownership");
+    for (auto& plan : plans) plan.prepared_models.push_back(weights);
+    return plans;
+}
+
+std::string anima_plan_key(const Gpu& card, const PreparedGenerateHost& host, const std::string& what) {
+    std::string key = card.uuid() + ":" + what;
+    for (const auto& source : {host.bundle.primary, host.bundle.text_encoder, host.bundle.vae})
+        if (source) key += ":" + source.content_tag();
+    return key;
+}
+
+class AnimaTrainCacheTextStage final : public Stage {
+public:
+    AnimaTrainCacheTextStage(JobId job, SchedulingClass scheduling, ModelRef model, OutputRef prepared)
+        : Stage(std::move(job), "train_anima_cache_text", scheduling, std::move(model)) {
+        declare_after(prepared);
+    }
+    StageRole role() const override { return StageRole::Atomic; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return identity_keys(*this, {ModelSubkind::AnimaQwen3});
+    }
+    // The host description with the training captions as its prompt layout.
+    std::shared_ptr<const PreparedGenerateHost> caption_host() const {
+        const auto host = anima_host(*this);
+        const auto job = train_job_for(*this);
+        std::shared_ptr<const PreparedAnimaText> prompts;
+        {
+            std::lock_guard lock(job->run()->mu);
+            prompts = job->run()->anima_prompts;
+        }
+        if (!host || !prompts) return nullptr;
+        auto custom = std::make_shared<PreparedGenerateHost>(*host);
+        custom->anima_text = std::move(prompts);
+        return custom;
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        const auto host = caption_host();
+        if (!host || !host->text_lora_factors || !host->text_lora_factors->snapshot()) return {};
+        return diffusion_text_resource_plans(*this, card, *host);
+    }
+    void run(Lane& lane, StageBus&) override {
+        const auto job = train_job_for(*this);
+        const auto& run = job->run();
+        auto request = train_request(*job, this);
+        request.prepared_host = caption_host();
+        if (!request.prepared_host) throw std::logic_error("Anima caption encode lost its prepared prompts");
+        auto* pipeline = anima_pipeline_for(lane, request);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        const auto cond = pipeline->stage_text_encode(request);
+        const torch::Device cpu(torch::kCPU);
+        std::vector<TrainRun::AnimaTextRow> rows;
+        for (const auto& prompt : request.prepared_host->anima_text->prompts) {
+            const auto qwen = static_cast<std::int64_t>(prompt.qwen_ids.size());
+            const auto t5 = static_cast<std::int64_t>(prompt.t5_ids.size());
+            rows.push_back({
+                transfer_prepared_tensor(cond.qh.narrow(1, prompt.qwen_offset, qwen).contiguous(), cpu),
+                transfer_prepared_tensor(cond.t5.narrow(1, prompt.t5_offset, t5).contiguous(), cpu),
+                transfer_prepared_tensor(cond.t5w.narrow(1, prompt.t5_offset, t5).contiguous(), cpu)});
+        }
+        std::lock_guard lock(run->mu);
+        run->anima_text_rows = std::move(rows);
+    }
+};
+
+// Cross-attention context of every prompt, from the DiT's own LLM adapter. The
+// adapter is frozen, so its output is cached once per caption instead of being
+// recomputed on every optimizer step.
+class AnimaTrainCacheContextStage final : public Stage {
+public:
+    AnimaTrainCacheContextStage(JobId job, SchedulingClass scheduling, ModelRef model, OutputRef text)
+        : Stage(std::move(job), "train_anima_cache_context", scheduling, std::move(model)) {
+        declare_after(text);
+    }
+    StageRole role() const override { return StageRole::Atomic; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return identity_keys(*this, {ModelSubkind::AnimaDit});
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        const auto job = train_job_for(*this);
+        const auto host = anima_host(*this);
+        std::shared_ptr<const PreparedAnimaText> prompts;
+        {
+            std::lock_guard lock(job->run()->mu);
+            prompts = job->run()->anima_prompts;
+        }
+        if (!host || !prompts || !host->anima_dit_weights || !host->anima_dit_weights->snapshot()) return {};
+        // The adapter's attention geometry follows each prompt's own token
+        // counts, so every distinct (Qwen3, T5) length pair is replayed and
+        // declared; an undeclared geometry is refused at execution.
+        std::set<std::pair<std::int64_t, std::int64_t>> lengths;
+        for (const auto& prompt : prompts->prompts)
+            lengths.emplace(static_cast<std::int64_t>(prompt.qwen_ids.size()),
+                            static_cast<std::int64_t>(prompt.t5_ids.size()));
+        const auto request = train_request(*job, this);
+        // (The plan cache holds no host owners; they are attached per call.)
+        return with_anima_dit_weights(cached_resource_plans(anima_plan_key(card, *host, "train-context:"
+            + std::to_string(prompts->prompts.size()) + ":" + std::to_string(prompts->qwen_tokens)
+            + ":" + std::to_string(prompts->t5_tokens)), [&] {
+            AnimaPipeline::ComponentPlanRequest components;
+            components.label = op_tag();
+            components.dit = true;
+            components.requires_forward = false;
+            components.resident_only = true;
+            components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, AnimaPipeline::InpaintConditioning&) {
+                auto dit = pipeline.load_dit();
+                const auto meta = at::TensorOptions().device(at::kMeta);
+                for (const auto& [qwen, t5] : lengths) {
+                    const auto context = dit->compute_context(
+                        at::empty({1, qwen, 1024}, meta.dtype(at::kBFloat16)),
+                        at::empty({1, t5}, meta.dtype(at::kLong)), at::empty({1, t5}, meta.dtype(at::kFloat)));
+                    // Execution moves each context to the host before the next.
+                    output = context;
+                }
+            };
+            return AnimaPipeline::component_plans(*this, card, request, 0, 0, components);
+        }), *host);
+    }
+    void run(Lane& lane, StageBus&) override {
+        const auto job = train_job_for(*this);
+        const auto& run = job->run();
+        auto request = train_request(*job, this);
+        auto* pipeline = anima_pipeline_for(lane, request);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        const auto release = c10::make_scope_exit([pipeline] { pipeline->release_dit_handle(); });
+        auto dit = pipeline->load_dit();
+        SharedModuleGuard guard(pipeline->dit_mutex(), pipeline->device(), SharedModuleGuard::Mode::Shared);
+        record_module_stream(*dit, pipeline->device());
+        std::vector<TrainRun::AnimaTextRow> rows;
+        {
+            std::lock_guard lock(run->mu);
+            rows = run->anima_text_rows;
+        }
+        const torch::Device cpu(torch::kCPU);
+        std::vector<torch::Tensor> contexts;
+        for (std::size_t index = 0; index < rows.size(); ++index) {
+            throw_if_cancelled();
+            const auto& row = rows[index];
+            const auto context = dit->compute_context(
+                transfer_prepared_tensor(row.qh, pipeline->device()),
+                transfer_prepared_tensor(row.t5, pipeline->device()),
+                transfer_prepared_tensor(row.t5w, pipeline->device()));
+            contexts.push_back(transfer_prepared_tensor(context, cpu).squeeze(0).contiguous());
+            report_step(static_cast<int>(index + 1), static_cast<int>(rows.size()));
+        }
+        const auto row_of = [&](std::size_t prompt) { return TrainRun::TextRow{contexts.at(prompt), {}, {}}; };
+        std::lock_guard lock(run->mu);
+        run->text.assign(run->anima_variant_prompt.size(), {});
+        for (std::size_t image = 0; image < run->anima_variant_prompt.size(); ++image)
+            for (const auto prompt : run->anima_variant_prompt[image]) run->text[image].push_back(row_of(prompt));
+        run->empty_text = row_of(run->anima_empty_prompt);
+        run->sample_text.clear();
+        for (const auto& [positive, negative] : run->anima_sample_prompt)
+            run->sample_text.push_back({row_of(positive), row_of(negative)});
+        run->anima_text_rows.clear();
+    }
+};
+
+class AnimaTrainCacheLatentsStage final : public Stage {
+public:
+    AnimaTrainCacheLatentsStage(JobId job, SchedulingClass scheduling, ModelRef model,
+                                OutputRef prepared, int bucket, int width, int height)
+        : Stage(std::move(job), "train_anima_encode_latents", scheduling, std::move(model)),
+          bucket_(bucket), width_(width), height_(height) {
+        declare_after(prepared);
+    }
+    StageRole role() const override { return StageRole::Atomic; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return identity_keys(*this, {ModelSubkind::AnimaVae});
+    }
+    std::size_t footprint_pixels() const override {
+        return static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_);
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        const auto job = train_job_for(*this);
+        const auto host = anima_host(*this);
+        if (!host) return {};
+        const auto request = train_request(*job, this);
+        return cached_resource_plans(anima_plan_key(card, *host, "train-latents:"
+            + std::to_string(width_) + "x" + std::to_string(height_)
+            + ":" + std::to_string(request.vae_tile_size) + ":" + std::to_string(request.vae_tile_batch)), [&] {
+            AnimaPipeline::ComponentPlanRequest components;
+            components.label = op_tag();
+            components.vae_encode = true;
+            components.resident_only = true;
+            components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, AnimaPipeline::InpaintConditioning&) {
+                output = pipeline.encode_latent(at::empty({1, 3, height_, width_},
+                    at::TensorOptions().device(at::kMeta).dtype(at::kFloat)));
+            };
+            return AnimaPipeline::component_plans(*this, card, request, width_, height_, components);
+        });
+    }
+    void run(Lane& lane, StageBus&) override {
+        const auto job = train_job_for(*this);
+        const auto& run = job->run();
+        auto request = train_request(*job, this);
+        auto* pipeline = anima_pipeline_for(lane, request);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        const auto& images = run->dataset->buckets[static_cast<std::size_t>(bucket_)].images;
+        const bool flips = job->train().flip;
+        const torch::Device cpu(torch::kCPU);
+        int done = 0;
+        for (const int index : images) {
+            throw_if_cancelled();
+            torch::Tensor pixels;
+            {
+                std::lock_guard lock(run->mu);
+                pixels = run->pixels[static_cast<std::size_t>(index)];
+            }
+            if (!pixels.defined()) continue;   // an in-place retry: this image is already cached
+            const auto encode = [&](const torch::Tensor& hwc) {
+                // [-1, 1] pixels, as the generation image stages feed the VAE.
+                const auto host = hwc.to(torch::kFloat32).div_(127.5f).sub_(1.0f).permute({2, 0, 1})
+                    .contiguous().unsqueeze(0);
+                const auto latent = pipeline->encode_latent(transfer_prepared_tensor(host, pipeline->device()));
+                return transfer_prepared_tensor(latent, cpu).squeeze(0);
+            };
+            auto latent = encode(pixels);
+            torch::Tensor flipped;
+            if (flips) flipped = encode(pixels.flip({1}).contiguous());
+            std::lock_guard lock(run->mu);
+            run->latents[static_cast<std::size_t>(index)] = std::move(latent);
+            if (flips) {
+                if (run->latents_flipped.size() != run->latents.size())
+                    run->latents_flipped.assign(run->latents.size(), {});
+                run->latents_flipped[static_cast<std::size_t>(index)] = std::move(flipped);
+            }
+            run->pixels[static_cast<std::size_t>(index)] = torch::Tensor();
+            report_step(++done, static_cast<int>(images.size()));
+        }
+    }
+private:
+    int bucket_, width_, height_;
+};
+
+// One rectified-flow training step: x_t = (1 - s) x0 + s e, target e - x0,
+// with the DiT fed s directly, as the reference trainers do for Anima.
+at::Tensor anima_train_loss(AnimaDiT& dit, const at::Tensor& latents, const at::Tensor& noise,
+    const at::Tensor& sigma, const at::Tensor& context) {
+    const auto broadcast = sigma.view({-1, 1, 1, 1});
+    const auto noised = latents * (1.0 - broadcast) + noise * broadcast;
+    const auto prediction = dit->forward_with_context(noised, sigma, context);
+    return (prediction - (noise - latents)).pow(2).mean();
+}
+
+class AnimaTrainSegmentStage final : public Stage {
+public:
+    AnimaTrainSegmentStage(JobId job, SchedulingClass scheduling, ModelRef model,
+                           const std::vector<OutputRef>& after, int begin, int end)
+        : Stage(std::move(job), "train_anima_segment", scheduling, std::move(model)),
+          begin_(begin), end_(end) {
+        for (const auto& ref : after) declare_after(ref);
+    }
+    StageRole role() const override { return StageRole::Atomic; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return identity_keys(*this, {ModelSubkind::AnimaDit});
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        const auto job = train_job_for(*this);
+        const auto host = anima_host(*this);
+        if (!host || !host->anima_dit_weights || !host->anima_dit_weights->snapshot()) return {};
+        TrainState layout;
+        {
+            std::lock_guard lock(job->run()->mu);
+            const auto& run = *job->run();
+            if (!run.state.initialised) return {};
+            layout.slots = run.state.slots;
+            layout.adapters = run.state.adapters;
+            layout.numel = run.state.numel;
+        }
+        const auto shapes = sdxl_segment_shapes(*job->run()->dataset, begin_, end_);
+        std::string shape_key;
+        for (const auto& shape : shapes)
+            shape_key += ":" + std::to_string(shape.width) + "x" + std::to_string(shape.height)
+                + "x" + std::to_string(shape.batch);
+        const auto request = train_request(*job, this);
+        const auto& params = job->train();
+        return with_anima_dit_weights(cached_resource_plans(anima_plan_key(card, *host, "train-segment" + shape_key
+            + ":" + params.adapter.type + ":" + std::to_string(params.adapter.rank)), [&] {
+            std::vector<StageResourcePlan> alternatives;
+            for (const bool checkpoint : {false, true}) {
+            AnimaPipeline::ComponentPlanRequest components;
+            components.label = op_tag() + kCheckpointTag + (checkpoint ? "1" : "0");
+            components.dit = true;
+            components.record_gradients = true;
+            components.resident_only = true;
+            components.body = [&](AnimaPipeline& pipeline, torch::Tensor&, AnimaPipeline::InpaintConditioning&) {
+                train::CheckpointingScope checkpointing(checkpoint);
+                auto dit = pipeline.load_dit();
+                const auto modules = train::adapter_modules(*dit, layout);
+                const auto meta = at::TensorOptions().device(at::kMeta);
+                auto device = train::make_meta_state(layout);
+                for (const auto& shape : shapes) {
+                    const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
+                    const auto latents = at::empty({batch, 16, h, w}, meta.dtype(at::kFloat));
+                    const auto noise = at::empty({batch, 16, h, w}, meta.dtype(at::kFloat));
+                    const auto sigma = at::empty({batch}, meta.dtype(at::kFloat));
+                    const auto context = at::empty({batch, 512, 1024}, meta.dtype(at::kBFloat16));
+                    at::Tensor loss;
+                    {
+                        train::StageThreadAutograd autograd;
+                        const auto table = train::bind_adapters(layout, device, modules, at::kBFloat16);
+                        train::AdapterScope scope(&table);
+                        loss = anima_train_loss(dit, latents, noise, sigma, context);
+                        (loss * 1.0).backward();
+                    }
+                    at::Tensor finite;
+                    train::adamw_step(params.optimizer, device, params.optimizer.lr, 0, 1.0, finite);
+                    const auto report = at::stack({loss.detach(), finite});
+                }
+            };
+            auto plans = AnimaPipeline::component_plans(*this, card, request, 0, 0, components);
+            for (auto& plan : plans) {
+                plan.forward_count = static_cast<std::uint64_t>(std::max(1, end_ - begin_));
+                alternatives.push_back(std::move(plan));
+            }
+            }
+            log_training_plans(*job, "train_anima_segment", card, alternatives);
+            return alternatives;
+        }), *host);
+    }
+    void run(Lane& lane, StageBus&) override {
+        const auto job = train_job_for(*this);
+        const auto& params = job->train();
+        const auto& run = job->run();
+        auto request = train_request(*job, this);
+        auto* pipeline = anima_pipeline_for(lane, request);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        const auto release = c10::make_scope_exit([pipeline] { pipeline->release_dit_handle(); });
+        auto dit = pipeline->load_dit();
+        if (dit->streamed()) throw std::logic_error("training requires a resident DiT");
+        SharedModuleGuard guard(pipeline->dit_mutex(), pipeline->device(), SharedModuleGuard::Mode::Shared);
+        record_module_stream(*dit, pipeline->device());
+        const auto device = pipeline->device();
+        const auto dtype = pipeline->inference_dtype();
+        train::CheckpointingScope checkpointing(committed_plan_checkpoints());
+        run_training_steps(*job, *dit, device, dtype, begin_, end_, lane.card().cuda_index(),
+                           [&](const TrainStep& step) -> at::Tensor {
+            const auto batch = static_cast<std::int64_t>(step.images.size());
+            std::vector<torch::Tensor> latents, contexts;
+            {
+                std::lock_guard lock(run->mu);
+                for (std::size_t row = 0; row < step.images.size(); ++row) {
+                    const auto image = static_cast<std::size_t>(step.images[row]);
+                    const bool flipped = step.flipped[row] && run->latents_flipped.size() > image
+                        && run->latents_flipped[image].defined();
+                    latents.push_back(flipped ? run->latents_flipped[image] : run->latents[image]);
+                    const auto& text = step.variants[row] < 0 ? run->empty_text
+                        : run->text[image].at(static_cast<std::size_t>(step.variants[row]));
+                    contexts.push_back(text.sequence);
+                }
+            }
+            // Noise level per sample. "sigmoid": s = sigmoid(scale * n);
+            // "shift": the same pushed through the flow shift the model
+            // samples with; "uniform": s ~ U(0, 1).
+            std::mt19937_64 rng(step.seed ^ 0x7153d5a5ULL);
+            std::normal_distribution<double> normal(0.0, 1.0);
+            std::uniform_real_distribution<double> uniform(0.0, 1.0);
+            std::vector<float> sigmas;
+            for (std::int64_t row = 0; row < batch; ++row) {
+                double sigma = uniform(rng);
+                if (params.noise.timestep != "uniform") {
+                    sigma = 1.0 / (1.0 + std::exp(-params.noise.sigmoid_scale * normal(rng)));
+                    if (params.noise.timestep == "shift")
+                        sigma = params.noise.shift * sigma / (1.0 + (params.noise.shift - 1.0) * sigma);
+                }
+                sigmas.push_back(static_cast<float>(sigma));
+            }
+            const auto x0 = transfer_prepared_tensor(torch::stack(latents, 0), device).to(at::kFloat);
+            const auto context = transfer_prepared_tensor(torch::stack(contexts, 0), device).to(dtype);
+            auto generator = make_job_generator(device, step.seed);
+            const auto noise = at::randn(x0.sizes(), generator,
+                                         at::TensorOptions().device(device).dtype(at::kFloat));
+            const auto sigma = transfer_prepared_tensor(torch::tensor(sigmas), device);
+            return anima_train_loss(dit, x0, noise, sigma, context);
+        });
+    }
+private:
+    int begin_, end_;
+};
+
+// Preview: Euler steps of the rectified flow over the model's shifted schedule.
+class AnimaTrainSampleStage final : public Stage {
+public:
+    AnimaTrainSampleStage(JobId job, SchedulingClass scheduling, ModelRef model,
+                          const std::vector<OutputRef>& after, int sample, bool baseline)
+        : Stage(std::move(job), "train_anima_preview", scheduling, std::move(model)),
+          sample_(sample), baseline_(baseline) {
+        for (const auto& ref : after) declare_after(ref);
+        declare_output({0, 1});
+    }
+    StageRole role() const override { return StageRole::Atomic; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return identity_keys(*this, {ModelSubkind::AnimaDit});
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        const auto job = train_job_for(*this);
+        const auto host = anima_host(*this);
+        if (!host || !host->anima_dit_weights || !host->anima_dit_weights->snapshot()) return {};
+        const auto& sample = job->train().samples.at(static_cast<std::size_t>(sample_));
+        TrainState layout;
+        {
+            std::lock_guard lock(job->run()->mu);
+            const auto& run = *job->run();
+            if (!run.state.initialised) return {};
+            layout.slots = run.state.slots;
+            layout.adapters = run.state.adapters;
+            layout.numel = run.state.numel;
+        }
+        const auto request = train_request(*job, this);
+        return with_anima_dit_weights(cached_resource_plans(anima_plan_key(card, *host, "train-preview:"
+            + std::to_string(sample.width) + "x" + std::to_string(sample.height)
+            + ":" + std::to_string(baseline_)), [&] {
+            AnimaPipeline::ComponentPlanRequest components;
+            components.label = op_tag();
+            components.dit = true;
+            components.resident_only = true;
+            components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, AnimaPipeline::InpaintConditioning&) {
+                auto dit = pipeline.load_dit();
+                const auto meta = at::TensorOptions().device(at::kMeta);
+                train::DeviceState device;
+                train::AdapterTable table;
+                if (!baseline_) {
+                    device.params = at::empty({layout.numel}, meta.dtype(at::kFloat));
+                    table = train::bind_adapters(layout, device, train::adapter_modules(*dit, layout),
+                                                 at::kBFloat16);
+                }
+                train::AdapterScope scope(baseline_ ? nullptr : &table);
+                auto x = at::empty({1, 16, sample.height / 8, sample.width / 8}, meta.dtype(at::kFloat));
+                const auto context = at::empty({1, 512, 1024}, meta.dtype(at::kBFloat16));
+                const auto sigma = at::empty({1}, meta.dtype(at::kFloat));
+                const auto conditional = dit->forward_with_context(x, sigma, context);
+                const auto unconditional = dit->forward_with_context(x, sigma, context);
+                x = x + (unconditional + (conditional - unconditional) * sample.cfg) * 1.0;
+                output = x;
+            };
+            auto plans = AnimaPipeline::component_plans(*this, card, request, sample.width, sample.height,
+                                                        components);
+            for (auto& plan : plans) plan.forward_count = static_cast<std::uint64_t>(2 * sample.steps);
+            return plans;
+        }), *host);
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        const auto job = train_job_for(*this);
+        const auto& run = job->run();
+        const auto& sample = job->train().samples.at(static_cast<std::size_t>(sample_));
+        auto request = train_request(*job, this);
+        auto* pipeline = anima_pipeline_for(lane, request);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        const auto release = c10::make_scope_exit([pipeline] { pipeline->release_dit_handle(); });
+        auto dit = pipeline->load_dit();
+        SharedModuleGuard guard(pipeline->dit_mutex(), pipeline->device(), SharedModuleGuard::Mode::Shared);
+        record_module_stream(*dit, pipeline->device());
+        const auto device = pipeline->device();
+        const auto dtype = pipeline->inference_dtype();
+        TrainState host;
+        TrainRun::SampleText text;
+        {
+            std::lock_guard lock(run->mu);
+            host = run->state;
+            text = run->sample_text.at(static_cast<std::size_t>(sample_));
+        }
+        train::DeviceState state;
+        train::AdapterTable table;
+        if (!baseline_) {
+            state.params = transfer_prepared_tensor(host.params, device);
+            table = train::bind_adapters(host, state, train::adapter_modules(*dit, host), dtype);
+        }
+        train::AdapterScope scope(baseline_ ? nullptr : &table);
+        const auto positive = transfer_prepared_tensor(text.positive.sequence.unsqueeze(0), device).to(dtype);
+        const auto negative = transfer_prepared_tensor(text.negative.sequence.unsqueeze(0), device).to(dtype);
+        // The model's schedule: t linear from 1 to the shifted floor, s =
+        // shift * t / (1 + (shift - 1) t) with shift 3, then a final 0.
+        const auto shifted = [](double t) { return 3.0 * t / (1.0 + 2.0 * t); };
+        std::vector<double> sigmas;
+        for (int step = 0; step < sample.steps; ++step)
+            sigmas.push_back(shifted(1.0 + (shifted(0.001) - 1.0) * step / sample.steps));
+        sigmas.push_back(0.0);
+        auto generator = make_job_generator(device, sample.seed);
+        const auto fp32 = at::TensorOptions().device(device).dtype(at::kFloat);
+        auto x = at::randn({1, 16, sample.height / 8, sample.width / 8}, generator, fp32);
+        for (int step = 0; step < sample.steps; ++step) {
+            throw_if_cancelled();
+            const auto sigma = at::full({1}, sigmas[static_cast<std::size_t>(step)], fp32);
+            const auto conditional = dit->forward_with_context(x, sigma, positive);
+            const auto unconditional = dit->forward_with_context(x, sigma, negative);
+            const auto velocity = unconditional + (conditional - unconditional) * sample.cfg;
+            x = x + velocity * (sigmas[static_cast<std::size_t>(step) + 1] - sigmas[static_cast<std::size_t>(step)]);
+            report_step(step + 1, sample.steps);
+        }
+        bus.publish(id(), 0, x, device);
+    }
+private:
+    int sample_;
+    bool baseline_;
+};
+
+class AnimaTrainSampleDecodeStage final : public Stage {
+public:
+    AnimaTrainSampleDecodeStage(JobId job, SchedulingClass scheduling, ModelRef model,
+                                OutputRef latent, int sample, std::string tag)
+        : Stage(std::move(job), "train_anima_preview_decode", scheduling, std::move(model)),
+          sample_(sample), tag_(std::move(tag)) {
+        declare_input(latent);
+    }
+    StageRole role() const override { return StageRole::Atomic; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return identity_keys(*this, {ModelSubkind::AnimaVae});
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        const auto job = train_job_for(*this);
+        const auto host = anima_host(*this);
+        if (!host || inputs.size() != 1 || !inputs.front().defined()) return {};
+        const auto& sample = job->train().samples.at(static_cast<std::size_t>(sample_));
+        auto request = train_request(*job, this);
+        request.width = sample.width;
+        request.height = sample.height;
+        AnimaPipeline::ComponentPlanRequest components;
+        components.label = op_tag();
+        components.vae_decode = true;
+        components.resident_only = true;
+        const auto latent = torch::empty_strided(inputs.front().sizes(), inputs.front().strides(),
+            inputs.front().options().device(torch::kMeta));
+        components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, AnimaPipeline::InpaintConditioning&) {
+            output = pipeline.stage_vae_decode(request, latent);
+        };
+        return AnimaPipeline::component_plans(*this, card, request, sample.width, sample.height, components);
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        const auto job = train_job_for(*this);
+        const auto& sample = job->train().samples.at(static_cast<std::size_t>(sample_));
+        auto latent = take_or_cached(bus, 0, lane.card().device());
+        auto request = train_request(*job, this);
+        request.width = sample.width;
+        request.height = sample.height;
+        auto* pipeline = anima_pipeline_for(lane, request);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        const auto image = pipeline->stage_pack_image(request, pipeline->stage_vae_decode(request, latent));
+        const auto directory = train_data_root() / "jobs" / job->id() / "previews";
+        std::filesystem::create_directories(directory);
+        const auto path = directory / (tag_ + "_" + std::to_string(sample_) + ".png");
+        const auto png = encode_png_rgb(image.width, image.height,
+            std::span<const std::uint8_t>(image.rgb.data(), image.rgb.size()));
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+        if (!out) throw std::runtime_error("cannot write training preview image");
+        std::lock_guard lock(job->run()->mu);
+        job->run()->sample_files.push_back(path.string());
+        spdlog::info("[train] job={} preview {} sample={} -> {}", job->id(), tag_, sample_, path.string());
+    }
+private:
+    int sample_;
+    std::string tag_;
+};
+
 // ---------------------------------------------------------------------------
 // Export (CPU lane): write the adapter file and publish it as the job result.
 // ---------------------------------------------------------------------------
@@ -1045,37 +1726,81 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
     const auto& dataset = *run_->dataset;
     const auto label = train_.model;
     const auto scheduling = sched_class();
+    const bool anima = family() == ModelFamily::Anima;
+    if (!anima && family() != ModelFamily::SDXL)
+        throw std::runtime_error("training for this model family is not implemented");
     std::vector<std::shared_ptr<Stage>> stages;
-    if (family() != ModelFamily::SDXL)
-        throw std::runtime_error("training for this model family is not implemented yet");
-    const auto ref = [&](ModelSubkind kind) { return ModelRef{ModelFamily::SDXL, kind, label}; };
-    const auto push = [&](std::shared_ptr<Stage> stage) {
-        stage->set_model_identity(params().prepared_sdxl);
+    const auto ref = [&](ModelSubkind kind) { return ModelRef{family(), kind, label}; };
+    // Anima stages share the generation host description and each GPU stage
+    // is preceded by its own host-storage preparation, as in generation.
+    const auto anima_identity = anima
+        ? std::make_shared<PreparedGenerateModel>(ref(ModelSubkind::Unknown)) : nullptr;
+    const auto identify = [&](const std::shared_ptr<Stage>& stage) {
+        if (anima) stage->set_model_identity(anima_identity);
+        else stage->set_model_identity(params().prepared_sdxl);
+    };
+    const auto push_host = [&](std::shared_ptr<Stage> stage) {
+        identify(stage);
         stages.push_back(std::move(stage));
         return static_cast<int>(stages.size()) - 1;
     };
-    const int load = push(make_sdxl_load_prep_stage(ctx.job_id, scheduling, ref(ModelSubkind::SdxlUnet)));
-    const int prep = push(std::make_shared<TrainPrepStage>(ctx.job_id, scheduling,
-        ref(ModelSubkind::SdxlUnet), OutputRef{load, 0}));
+    const auto push_gpu = [&](std::shared_ptr<Stage> stage) {
+        identify(stage);
+        if (anima) {
+            const int preparation = static_cast<int>(stages.size());
+            stages.push_back(make_generate_stage_storage_prep(stage, anima_identity));
+            stage->require_preparation(OutputRef{preparation, 0});
+        }
+        stages.push_back(std::move(stage));
+        return static_cast<int>(stages.size()) - 1;
+    };
+    const auto denoiser = anima ? ModelSubkind::AnimaDit : ModelSubkind::SdxlUnet;
+    const auto vae = anima ? ModelSubkind::AnimaVae : ModelSubkind::SdxlVae;
+
+    // Stage 0 is the base model's host preparation (the storage preparations
+    // above order after index 0).
+    const int load = anima
+        ? push_host(make_generate_host_prep_stage(ctx.job_id, scheduling, ref(ModelSubkind::Unknown), anima_identity))
+        : push_host(make_sdxl_load_prep_stage(ctx.job_id, scheduling, ref(ModelSubkind::SdxlUnet)));
+    const int prep = push_host(std::make_shared<TrainPrepStage>(ctx.job_id, scheduling, ref(denoiser),
+                                                                OutputRef{load, 0}));
     std::vector<OutputRef> caches;
-    for (std::size_t bucket = 0; bucket < dataset.buckets.size(); ++bucket)
-        caches.push_back({push(std::make_shared<SdxlTrainCacheLatentsStage>(ctx.job_id, scheduling,
-            ref(ModelSubkind::SdxlVae), OutputRef{prep, 0}, static_cast<int>(bucket),
-            dataset.buckets[bucket].width, dataset.buckets[bucket].height)), 0});
-    caches.push_back({push(std::make_shared<SdxlTrainCacheTextStage>(ctx.job_id, scheduling,
-        ref(ModelSubkind::SdxlClipL), OutputRef{prep, 0})), 0});
+    for (std::size_t bucket = 0; bucket < dataset.buckets.size(); ++bucket) {
+        const auto& shape = dataset.buckets[bucket];
+        caches.push_back({anima
+            ? push_gpu(std::make_shared<AnimaTrainCacheLatentsStage>(ctx.job_id, scheduling, ref(vae),
+                OutputRef{prep, 0}, static_cast<int>(bucket), shape.width, shape.height))
+            : push_gpu(std::make_shared<SdxlTrainCacheLatentsStage>(ctx.job_id, scheduling, ref(vae),
+                OutputRef{prep, 0}, static_cast<int>(bucket), shape.width, shape.height)), 0});
+    }
+    if (anima) {
+        const int text = push_gpu(std::make_shared<AnimaTrainCacheTextStage>(ctx.job_id, scheduling,
+            ref(ModelSubkind::AnimaQwen3), OutputRef{prep, 0}));
+        caches.push_back({push_gpu(std::make_shared<AnimaTrainCacheContextStage>(ctx.job_id, scheduling,
+            ref(denoiser), OutputRef{text, 0})), 0});
+    } else {
+        caches.push_back({push_gpu(std::make_shared<SdxlTrainCacheTextStage>(ctx.job_id, scheduling,
+            ref(ModelSubkind::SdxlClipL), OutputRef{prep, 0})), 0});
+    }
     // A preview set: one denoise + one decode stage per sample prompt. Returns
     // the denoise stages (what the next segment waits for, so a preview shows
     // the state it is named after) and appends the decodes to `finals`.
     std::vector<OutputRef> finals;
     const auto preview_set = [&](const std::vector<OutputRef>& after, const std::string& tag, bool baseline) {
         std::vector<OutputRef> denoises;
-        for (std::size_t sample = 0; sample < train_.samples.size(); ++sample) {
-            const int denoise = push(std::make_shared<SdxlTrainSampleStage>(ctx.job_id, scheduling,
-                ref(ModelSubkind::SdxlUnet), after, static_cast<int>(sample), baseline));
+        for (std::size_t index = 0; index < train_.samples.size(); ++index) {
+            const int sample = static_cast<int>(index);
+            const int denoise = anima
+                ? push_gpu(std::make_shared<AnimaTrainSampleStage>(ctx.job_id, scheduling, ref(denoiser),
+                    after, sample, baseline))
+                : push_gpu(std::make_shared<SdxlTrainSampleStage>(ctx.job_id, scheduling, ref(denoiser),
+                    after, sample, baseline));
             denoises.push_back({denoise, 0});
-            finals.push_back({push(std::make_shared<SdxlTrainSampleDecodeStage>(ctx.job_id, scheduling,
-                ref(ModelSubkind::SdxlVae), OutputRef{denoise, 0}, static_cast<int>(sample), tag)), 0});
+            finals.push_back({anima
+                ? push_gpu(std::make_shared<AnimaTrainSampleDecodeStage>(ctx.job_id, scheduling, ref(vae),
+                    OutputRef{denoise, 0}, sample, tag))
+                : push_gpu(std::make_shared<SdxlTrainSampleDecodeStage>(ctx.job_id, scheduling, ref(vae),
+                    OutputRef{denoise, 0}, sample, tag)), 0});
         }
         return denoises;
     };
@@ -1088,8 +1813,11 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
     int next_preview_epoch = train_.sample_every_epochs;
     for (int begin = 0; begin < total; begin += segment_steps_) {
         const int end = std::min(total, begin + segment_steps_);
-        const int segment = push(std::make_shared<SdxlTrainSegmentStage>(ctx.job_id, scheduling,
-            ref(ModelSubkind::SdxlUnet), ready, begin, end));
+        const int segment = anima
+            ? push_gpu(std::make_shared<AnimaTrainSegmentStage>(ctx.job_id, scheduling, ref(denoiser),
+                ready, begin, end))
+            : push_gpu(std::make_shared<SdxlTrainSegmentStage>(ctx.job_id, scheduling, ref(denoiser),
+                ready, begin, end));
         ready = {OutputRef{segment, 0}};
         // Preview after the segment that completes a preview epoch, and after the last step.
         const int epochs_done = dataset.steps_per_epoch > 0 ? end / dataset.steps_per_epoch : 0;
@@ -1103,7 +1831,7 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
         }
     }
     finals.insert(finals.end(), ready.begin(), ready.end());
-    push(std::make_shared<TrainExportStage>(ctx.job_id, scheduling, ref(ModelSubkind::SdxlUnet), finals));
+    push_host(std::make_shared<TrainExportStage>(ctx.job_id, scheduling, ref(denoiser), finals));
     for (auto& stage : stages) {
         stage->set_service_tier(service_tier());
         stage->set_urgency_budget_ms(urgency_budget_ms());

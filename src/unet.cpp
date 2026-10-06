@@ -14,6 +14,7 @@
 #include "foxburrow/regional.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/weights.hpp"
+#include "foxburrow/train_autograd.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
@@ -836,11 +837,20 @@ torch::Tensor SDXLUNetImpl::forward(
     std::vector<torch::Tensor> skips;
     skips.reserve(N);
 
+    // A training step whose plan checkpoints its blocks keeps only each
+    // block's input alive and re-runs the block during backward.
+    const bool checkpoint = train::CheckpointingScope::enabled() && at::GradMode::is_enabled();
+
     auto run_input_block = [&](std::size_t i) {
         auto child = input_blocks[i];
         if (i == 0) {
             // input_blocks.0 is a plain Sequential containing the initial conv.
             h = child->as<torch::nn::SequentialImpl>()->forward(h);
+        } else if (checkpoint) {
+            h = train::checkpoint_block("sdxl_input_block", *child, {h},
+                [child, emb, context](const std::vector<at::Tensor>& inputs) {
+                    return child->as<TimestepEmbedSequentialImpl>()->forward(inputs[0], emb, context);
+                });
         } else {
             h = child->as<TimestepEmbedSequentialImpl>()->forward(h, emb, context);
         }
@@ -857,6 +867,14 @@ torch::Tensor SDXLUNetImpl::forward(
         c10::optional<std::vector<int64_t>> up_hw;
         if (!skips.empty())
             up_hw = std::vector<int64_t>{skips.back().size(2), skips.back().size(3)};
+        if (checkpoint) {
+            auto child = output_blocks[i];
+            h = train::checkpoint_block("sdxl_output_block", *child, {h},
+                [child, emb, context, up_hw](const std::vector<at::Tensor>& inputs) {
+                    return child->as<TimestepEmbedSequentialImpl>()->forward(inputs[0], emb, context, up_hw);
+                });
+            return;
+        }
         h = output_blocks[i]->as<TimestepEmbedSequentialImpl>()->forward(h, emb, context, up_hw);
     };
 
@@ -869,6 +887,15 @@ torch::Tensor SDXLUNetImpl::forward(
 
         run(2 + N, 5 + N, [&](std::size_t i) {
             const auto mid = i - 2 - N;
+            if (checkpoint) {
+                auto child = middle_block[mid];
+                h = train::checkpoint_block("sdxl_middle_block", *child, {h},
+                    [child, mid, emb, context](const std::vector<at::Tensor>& inputs) {
+                        return mid == 1 ? child->as<SpatialTransformerImpl>()->forward(inputs[0], context)
+                                        : child->as<ResBlockImpl>()->forward(inputs[0], emb);
+                    });
+                return;
+            }
             if (mid == 1) h = middle_block[mid]->as<SpatialTransformerImpl>()->forward(h, context);
             else h = middle_block[mid]->as<ResBlockImpl>()->forward(h, emb);
         });

@@ -1,6 +1,9 @@
 #include "foxburrow/train_autograd.hpp"
 
+#include "foxburrow/train_adapter.hpp"
+
 #include <ATen/ATen.h>
+#include <torch/csrc/autograd/autograd.h>
 #include <torch/csrc/autograd/function.h>
 #include <torch/csrc/autograd/functions/utils.h>
 #include <torch/csrc/autograd/variable.h>
@@ -81,6 +84,84 @@ std::vector<at::Tensor> differentiable(const char* name,
         torch::autograd::set_history(output, node);
     }
     return outputs;
+}
+
+namespace {
+
+thread_local bool checkpointing_enabled = false;
+
+// The tensors of one adapter, in a fixed order.
+std::vector<at::Tensor*> adapter_fields(Adapter& adapter) {
+    return {&adapter.down, &adapter.up, &adapter.w1, &adapter.w1a, &adapter.w1b,
+            &adapter.w2, &adapter.w2a, &adapter.w2b, &adapter.magnitude};
+}
+
+}  // namespace
+
+CheckpointingScope::CheckpointingScope(bool enabled) noexcept : previous_(checkpointing_enabled) {
+    checkpointing_enabled = enabled;
+}
+CheckpointingScope::~CheckpointingScope() { checkpointing_enabled = previous_; }
+bool CheckpointingScope::enabled() noexcept { return checkpointing_enabled; }
+
+at::Tensor checkpoint_block(const char* name, torch::nn::Module& block,
+    const std::vector<at::Tensor>& inputs,
+    std::function<at::Tensor(const std::vector<at::Tensor>&)> forward) {
+    // The adapters bound to this block's layers for the running step.
+    std::vector<std::pair<const void*, Adapter>> bound;
+    if (active_adapters) {
+        if (const auto* own = AdapterScope::find(&block)) bound.emplace_back(&block, *own);
+        for (const auto& module : block.modules(/*include_self=*/false))
+            if (const auto* adapter = AdapterScope::find(module.get())) bound.emplace_back(module.get(), *adapter);
+    }
+    auto node_inputs = inputs;
+    for (auto& [module, adapter] : bound)
+        for (auto* field : adapter_fields(adapter))
+            if (field->defined()) node_inputs.push_back(*field);
+    if (!needs_grad(node_inputs)) return forward(inputs);
+
+    auto outputs = differentiable(name, node_inputs,
+        [&]() -> std::vector<at::Tensor> { return {forward(inputs)}; },
+        [inputs, bound, forward](const std::vector<at::Tensor>&) -> Backward {
+            return [inputs, bound, forward](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+                at::AutoGradMode record(true);
+                // One fresh leaf per node input; the re-run reads these.
+                std::vector<at::Tensor> leaves, block_inputs;
+                for (const auto& input : inputs) {
+                    auto leaf = input.detach();
+                    if (input.requires_grad()) leaf.requires_grad_(true);
+                    leaves.push_back(leaf);
+                    block_inputs.push_back(std::move(leaf));
+                }
+                AdapterTable table;
+                for (auto [module, adapter] : bound) {
+                    for (auto* field : adapter_fields(adapter)) {
+                        if (!field->defined()) continue;
+                        auto leaf = field->detach().requires_grad_(true);
+                        *field = leaf;
+                        leaves.push_back(std::move(leaf));
+                    }
+                    table.emplace(module, std::move(adapter));
+                }
+                std::vector<at::Tensor> wanted;
+                for (const auto& leaf : leaves)
+                    if (leaf.requires_grad()) wanted.push_back(leaf);
+                at::Tensor output;
+                {
+                    AdapterScope scope(&table);
+                    CheckpointingScope nested(false);
+                    output = forward(block_inputs);
+                }
+                const auto computed = torch::autograd::grad({output}, wanted, {grads.at(0)},
+                    /*retain_graph=*/false, /*create_graph=*/false, /*allow_unused=*/true);
+                std::vector<at::Tensor> result(leaves.size());
+                std::size_t next = 0;
+                for (std::size_t index = 0; index < leaves.size(); ++index)
+                    if (leaves[index].requires_grad()) result[index] = computed.at(next++);
+                return result;
+            };
+        });
+    return outputs.at(0);
 }
 
 namespace {

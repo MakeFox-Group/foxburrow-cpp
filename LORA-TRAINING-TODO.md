@@ -388,7 +388,7 @@ decided per card at plan time from the device, never from a card-name table.
 | Attention: ATen Flash / Efficient / cuDNN fwd+bwd | yes | yes | yes |
 | cuDNN-frontend SM120 SDPA backward (WP-16b) | — | — | yes |
 | SageBwd INT8 attention (WP-16c) | INT8 tensor cores: yes (validate) | yes (the paper's measurements are on the RTX 4090) | yes (validate) |
-| Apex `group_norm_v2` NHWC fwd/bwd | software virtual-cluster sync (validate) | software virtual-cluster sync (validate) | hardware clusters if supported, else software (validate) |
+| GroupNorm NHWC fwd/bwd (our K-1, §4.12; Apex v2 itself runs only on sm_100) | yes | yes | yes |
 | NVFP4 base | — | — | dequant-in-workspace only (training never uses the fp4 GEMM) |
 | fp16 SDXL inference dtype | dynamic loss scaling (§4.7) | same | same |
 
@@ -825,14 +825,15 @@ Until a mirror exists, any plan using that op stays `complete = false`.
 - `GegluFunction`: forward = `fused::geglu_fused`; backward is a new fused
   elementwise kernel (written here).
 - `GroupNormNhwcFunction`: forward = `fused::group_norm_nhwc` (+SiLU).
-  - The backward is copied from NVIDIA Apex **`group_norm_v2`**, BSD notice
-    kept (§7.1, `~/dev/reference/apex/apex/contrib/csrc/group_norm_v2`).
-  - Use `REQUIRES_WGRAD=false`: frozen GroupNorm needs no weight gradient.
-  - Adapted so the reduction buffer comes from the arena and is declared in the
-    plan, with a Meta branch that mirrors its allocations.
-  - The forward must save mean/var in the layout v2's backward consumes. Either
-    switch the forward to v2 as well (if it measures at least as fast) or add a
-    mean/var output to `fused::group_norm_nhwc`.
+  - The backward is **our own kernel, K-1 in §4.12**. Reading Apex
+    `group_norm_v2` showed it cannot be copied as it stands: it dispatches only
+    for sm_100 with ≥148 SMs, has compile-time shapes without SDXL-1024's, and
+    its backward is always cooperative. K-1 takes its tiling ideas and, as an
+    optional variant, its barrier (BSD notice kept for those lines).
+  - Input gradient only: frozen GroupNorm needs no weight gradient.
+  - The forward returns its `statistics` (mean, rstd), which it already
+    computes; scratch is plan-declared with a Meta mirror.
+- All other fused kernels and their backward forms are specified in §4.12.
 
 **WP-16 Attention for training:**
 - Add `training` to `AttentionGeometry`:
@@ -1048,6 +1049,324 @@ Prep rejects more than 1000 images as terminal `ParamInvalid`.
 - fp8 base on fp8-capable cards where it measures faster (owner decision 6).
 - Overlapped copy and compute streams (§4.7).
 
+### 4.12 Kernel design (every kernel on the training path)
+
+Owner directive: all kernels, the best version of each; fix gaps in existing
+kernels; add training support by small additions where that works; consider one
+megakernel. This section is design only. Every kernel below obeys the same
+contract.
+
+**Contract for every training kernel (K-0):**
+- Builds for sm_86, sm_89 and sm_120 from one source; per-arch variants are
+  selected at call time from the cached compute capability (the pattern
+  `nf4_kernel.cu` and `sage_fp8_supported` already use).
+- No allocation inside the kernel wrapper that the plan cannot see. Scratch is
+  an explicit tensor from the arena; the wrapper has a Meta branch that
+  allocates the same tensors in the same order (the pattern at
+  `group_norm_nhwc.cu:174-177`, `fp8_quant.cu:213-218`).
+- No host synchronisation, no host-read scalars, no thread-local device state:
+  a kernel must replay correctly from a captured graph (WP-17).
+- No early return before a full-mask warp shuffle (`fp8_quant.cu:54-60`).
+- Forward kernels shared with inference keep inference's rounding points, so
+  inference output does not change. Each change to a shared kernel is verified
+  with the testset before and after, and timed; inference must be at least as
+  fast.
+- Each backward kernel is tested against libtorch autograd of the unfused op
+  chain in fp32 (gradient cosine and max relative error per kernel), on each
+  architecture.
+- Deterministic reductions (fixed tree order; no `atomicAdd` on floats), so
+  `params.deterministic` holds.
+
+#### 4.12.1 What the code shows today
+
+Per denoiser block, the ops between library calls (GEMM, convolution,
+attention) are:
+
+| Model | Op chain (code) | Launches today | Fused kernel today |
+|---|---|---|---|
+| SDXL ResBlock | GroupNorm+SiLU (`unet.cpp:119`, `:124`, `:899`) | 3 + 2 allocations (`group_norm_nhwc.cu:139-153`, `:174-175`) | yes, forward only |
+| SDXL transformer | LayerNorm ×3, residual add ×3 (`unet.cpp:410-412`) | ATen | no |
+| SDXL feed-forward | GEGLU (`unet.cpp:362`) | 1 | yes, forward only |
+| SDXL fp8 linear | dynamic activation quantise (`fp8_quant.cu:212-266`) | 4 (zero-fill, amax, scale, quantise); activation read twice | partly |
+| Anima block ×3 | fp32 LayerNorm + modulate (`cosmos_dit.cpp:275`, `:282`, `:289`; `dit_common.cpp:44-47`) | upcast, layer_norm, downcast, add, mul, add | **none** |
+| Anima attention | q/k RMSNorm (`qwen3_encoder.hpp:28-34`) then RoPE (`cosmos_dit.cpp:44-56`) | ~8 + ~8 per tensor, several fp32 temporaries 2× the activation | **none** |
+| Anima residual | `addcmul` gate (`cosmos_dit.cpp:277`) | 1 | native |
+| Anima MLP | exact GELU (`cosmos_dit.cpp:188`) | 1 | native |
+
+Anima has no fused kernels at all, in inference or training. That is the
+largest gap found, and fixing it speeds up inference as well.
+
+#### 4.12.2 Gaps in existing kernels (fixed as part of this work)
+
+1. **`group_norm_nhwc.cu`:**
+   - three launches, and the input is read from global memory twice;
+   - `partial` and `statistics` are allocated per call;
+   - one thread per element with per-element divides in `apply_norm` (`:111-124`),
+     no vector loads;
+   - no backward, and the statistics are not returned.
+2. **`fused_norm.cu`:**
+   - `rms_norm_w_fused` and `rms_norm_mod_fused` convert the weight, scale and
+     shift to fp32 on every call (`:193-195`, `:206-212`, `:355`, `:365`): one
+     allocation and one cast launch each, per call;
+   - one 256-thread block per row (`:133`), which is wrong for narrow rows:
+     Anima's q/k norm has 64- or 128-wide rows and millions of them;
+   - `swiglu_fused` has no fp32 case while `geglu_fused` does (`:327-339`);
+   - no backward for any of them.
+3. **`fp8_quant.cu` `quantize_dynamic`:** four launches and two reads of the
+   activation per promoted linear; SDXL has 630 promoted linears
+   (`fp8_quant.cu:272`), so about 2500 launches per forward.
+4. **`attention_kernel_plan.cu`:** mirrors only the forward CUTLASS kernel
+   candidates (`:27-29`). Backward candidates (`kernels/cutlassB.h`,
+   `kernel_backward.h` in the installed libtorch) are not mirrored, so backward
+   workspace cannot be planned yet.
+5. **`sage/`:** forward only, and only for cards with fp8 tensor cores
+   (`sage_attention.cu:66-67`).
+6. **Anima:** no fused norm, modulate, RoPE or gated-residual kernels (above).
+7. **fp8 base on sm_86:** the weights are expanded to 16-bit after load
+   (`sdxl_components.cpp:503`), so a 3090 Ti gets no memory benefit from an fp8
+   file.
+
+#### 4.12.3 The megakernel question
+
+Evaluated: one persistent kernel for the whole training step (the MPK / Hazy
+Research style). **Not chosen as a single kernel**, for reasons in the code:
+
+- The step's time is in GEMM, convolution and attention. Those run in cuBLAS,
+  cuDNN and CUTLASS kernels tuned per architecture. A megakernel would have to
+  re-implement all three at that quality for sm_86, sm_89 and sm_120.
+- SDXL is convolutional; the published megakernels are transformer inference
+  only.
+- What a megakernel removes is launch and scheduling overhead. A captured graph
+  per bucket shape (WP-17) removes the same overhead: one submission per step.
+
+**What is built instead, which gets the same result:**
+1. **One graph per step and shape** (WP-17): forward, backward, optimizer and
+   EMA replayed as one submission.
+2. **Region kernels:** every chain of non-library ops between two library calls
+   becomes exactly one kernel forward and one backward (K-1 to K-7).
+3. **Owned GEMMs where the library cannot fuse:** the low-rank adapter path and
+   the fp8-weight GEMM (K-8, K-9) are written here, with the adapter math in
+   the epilogue.
+4. **One optimizer megakernel** (K-10): clip, every optimizer, EMA and the loss
+   scaler for all adapter tensors in one launch.
+
+A single persistent step kernel is revisited only if profiling of the captured
+graph shows scheduling gaps between nodes that region fusion cannot close.
+
+#### 4.12.4 Kernel designs
+
+**K-1 GroupNorm NHWC (+SiLU), forward and backward — rewritten.**
+- Finding: Apex `group_norm_v2` cannot be used as it stands.
+  - It dispatches only for runtime arch 1000 with at least 148 SMs and throws
+    otherwise (`gn_cuda_host_template.cuh:40-48`), so it runs on none of
+    sm_86/89/120.
+  - HW and C are compile-time and limited to a fixed list
+    (`gn_dispatch_hw_c.hpp`); the list has no 16384 (SDXL at 1024²) and no
+    bucket shapes.
+  - Its backward is always a cooperative (persistent) launch
+    (`gn_cuda_host_template.cuh:413-415`), and the weight-gradient-free case is
+    an unimplemented TODO there.
+- Design: our own kernel family, runtime shapes, using v2's two tiling ideas.
+  - **Forward:**
+    - *block mode*, when one group of one sample fits one block's registers
+      (v2's rule, `:95-107`): a single launch that loads once, reduces in the
+      block, applies and writes;
+    - *tile mode* otherwise: the existing three-phase scheme, with vector
+      loads, loop-carried indices instead of per-element divides, and scratch
+      taken from one plan-declared buffer.
+    - Both return `statistics` (`[n, groups, 2]` = mean, rstd), which the tile
+      mode already computes (`group_norm_nhwc.cu:101-102`). This is the small
+      training hook; inference ignores it.
+  - **Backward (input gradient only; GroupNorm is frozen):**
+    - `g = dY · silu'(n)` when SiLU is fused, with `n` recomputed from `x`,
+      mean, rstd, weight and bias, so the forward saves no extra activation;
+    - `ĝ = g · w`; per (sample, group) sums `S1 = Σĝ`, `S2 = Σĝ·x̂`;
+    - `dX = rstd · (ĝ − S1/m − x̂ · S2/m)`.
+    - Same two modes as forward. Tile mode needs no cross-block barrier: sums
+      in phase 1, combine in phase 2, apply in phase 3.
+    - A cooperative single-launch variant (v2's barrier,
+      `gn_cuda_kernel.cuh:68-98`) is a measured alternative on cards where it
+      wins. The barrier counter works from any starting value, so it is plain
+      plan workspace. NVIDIA's guide permits cooperative launches in graphs
+      without MPS; capture is verified at implementation before this variant
+      is offered.
+  - **LyCORIS norm adapters:** a weight/bias-gradient variant (two extra
+    per-channel sums) selected only when the adapter scope targets the norm.
+- Any lines taken from Apex (the barrier) keep the BSD notice; the rest is
+  written here.
+
+**K-2 LayerNorm + modulate (Anima), forward and backward — new.**
+- Forward: one launch per row batch: fp32 mean/variance in registers,
+  normalise, round to the activation dtype at the point inference rounds
+  (`dit_common.cpp:46`), then `· (1 + scale) + shift` with the three `chunk`
+  views read directly. Saves rstd per row (fp32, `[B·L]`).
+- Backward: `dX` by the LayerNorm formula with the modulate scale folded in;
+  `dScale = Σ_rows dY · x̂` and `dShift = Σ_rows dY` reduced deterministically
+  (they feed the adaLN linears, which may carry adapters).
+- Row layout: 2048-wide rows use one block per row; the same source has the
+  narrow-row form of K-3.
+- Inference switches to the same forward once the testset shows identical
+  output.
+
+**K-3 RMSNorm, forward and backward — existing kernel extended, plus a
+narrow-row form.**
+- Fix gap 2: weight, scale and shift are read in their stored dtype inside the
+  kernel (or from an fp32 copy cached with the module), so no per-call cast.
+- Narrow-row form: one warp per row, many rows per block, for q/k norm.
+- Backward for `rms_norm_w`, `rms_norm_mod`: `dX = inv·(w·dY − x̂·mean(w·dY·x̂))`,
+  with weight/scale/shift gradients only when an adapter targets them.
+- `swiglu_fused` gets its fp32 case and a backward (not used by SDXL or Anima;
+  it closes the gap for later families).
+
+**K-4 q/k RMSNorm + RoPE in one kernel (Anima), forward and backward — new.**
+- Forward: per (token, head) row: fp32 RMS, normalise, round, `· weight`
+  (rounding points as `qwen3_encoder.hpp:32-33`), then the split-half rotation
+  (`cosmos_dit.cpp:50-55`) with cos/sin read per token, and write directly in
+  the `[B, H, L, Dh]` layout attention needs. That also removes the transpose
+  copy. Cross-attention uses the same kernel with rotation off.
+- Backward: the rotation is orthogonal, so `d(pre-rot) = Rᵀ·dOut`; then the
+  RMSNorm backward of K-3. One launch.
+- Replaces about 16 launches and several fp32 temporaries per tensor.
+
+**K-5 Gated residual (Anima) and plain residual+norm (SDXL).**
+- Anima: `x + gate·attn` (`cosmos_dit.cpp:277`) is fused into the next
+  sub-block's K-2 forward (it reads `x` and `attn`, writes both the new `x` and
+  the normalised, modulated output). Backward mirrors it. This is the
+  "residual + LayerNorm + modulate" fusion measured at 22.7% of DiT stream time
+  in FastVideo's Wan profile (§7.3).
+- SDXL: `h + attn` followed by affine LayerNorm (`unet.cpp:410-412`) gets the
+  same fused residual+LayerNorm kernel, forward and backward.
+
+**K-6 GEGLU, forward and backward.**
+- Forward: the existing `geglu_kernel` unchanged (`fused_norm.cu:245-263`).
+- Backward: one kernel reading `h` and `dY`, writing `dH` for both halves:
+  `dValue = dY · gelu(gate)`, `dGate = dY · value · (Φ(gate) + gate·φ(gate))`,
+  with `gelu(gate)` rounded exactly as the forward rounds it (`:260`).
+- Exact GELU (Anima MLP, `cosmos_dit.cpp:188`) gets the same pair, and is
+  folded into the adapter epilogue of K-8 when the first linear has an adapter.
+
+**K-7 fp8 dynamic quantise — two launches instead of four.**
+- Launch 1: each block writes its own abs-max to `partial[block]` (no atomics,
+  so no zero-fill launch and no initialised state).
+- Launch 2: each block reduces `partial[]` in its prologue (the grid is capped,
+  so this is a few hundred floats), derives the scale with the same clamp logic
+  as `scale_from_amax_kernel` (`:75-102`), quantises, and block 0 writes the
+  scale for the GEMM.
+- When the producer is one of our kernels (K-2, K-5, K-6), the per-block
+  abs-max is written by that kernel's epilogue, leaving one launch. NaN/inf
+  guards are kept exactly (`:79-101`, `:191`).
+- Inference gets the same reduction.
+
+**K-8 Adapter kernel: low-rank path fused, forward and backward — new, owned
+GEMM.**
+- Forward, one kernel per adapted linear: `T = X·A` (rank r ≤ 128, so `T` is
+  small), `Y = Y_base + s·T·B`, written into the base GEMM's output buffer.
+  `T` is kept for backward.
+- Backward, one kernel: `U = dY·Bᵀ` (`[M, r]`), then `dB = s·Tᵀ·dY`,
+  `dA = s·Xᵀ·U`, and `dX += s·U·Aᵀ` accumulated into the base path's `dX`.
+- Tensor-core `mma` for bf16/fp16 on all three architectures (m16n8k16 exists
+  from sm_80), fp32 accumulation, deterministic.
+- Variants from the same source:
+  - DoRA compose `(g−1)⊙base + g⊙s⊙lora` with the factored norm
+    (`dorafactors`), magnitude gradient by deterministic reduction;
+  - LoHa / LoKr: the small factor products are formed first (they are tiny),
+    then the same kernel;
+  - LoCon 1×1 as a linear; LoCon 3×3 stays on cuDNN (two convolutions).
+  - GEGLU / GELU epilogue for feed-forward layers (Unsloth's fused form).
+- Planning: `T` and `U` are plan-declared; the Meta branch mirrors them.
+
+**K-9 fp8-weight × 16-bit-activation GEMM — new, owned GEMM.**
+- Purpose: keep the base at fp8 size in VRAM while activations **and
+  gradients** stay 16-bit. `_scaled_mm` needs both operands in fp8, so backward
+  option (a) of WP-14 would quantise the gradient to e4m3; that must not be
+  assumed safe.
+- Design: a CUTLASS-style GEMM whose weight tile is loaded as e4m3 bytes and
+  decoded to bf16 in shared memory (table or bit decode, as
+  `nvfp4_w4a16.cu` decodes in-register), then standard bf16 `mma`. The weight
+  scale is applied in the epilogue. It reads the weight in either orientation,
+  so backward `dX = dY·W` needs **no transposed copy and no dequantised
+  workspace**.
+- Needs no fp8 tensor cores, so it runs on sm_86: the 3090 Ti and 12 GB cards
+  can keep an fp8 base resident for training (fixes gap 7 for training; the
+  same kernel is then available to inference there).
+- WP-14's backward alternatives become, each priced exactly and measured:
+  - (a) transposed fp8 copy + `_scaled_mm` with quantised gradient — offered
+    only if it passes the gradient-cosine gate;
+  - (b) per-layer dequant in workspace + dense GEMM;
+  - (c) K-9, no extra bytes.
+- Forward alternatives: existing fp8×fp8 `_scaled_mm` (K-7), or K-9 with
+  unquantised activations.
+
+**K-10 Optimizer megakernel — new.**
+- One launch per step over a packed parameter table (offset, length, group id,
+  per-group lr/decay) covering every adapter tensor:
+  - global gradient norm (deterministic two-stage sum) and clip factor;
+  - the update for the selected optimizer: AdamW, schedule-free AdamW,
+    Prodigy(+SF), Adafactor/CAME (factored second moment needs row/column sums:
+    a second small launch), ADOPT;
+  - EMA of the weights; loss-scale update and skip-on-overflow.
+- All scalars (step, lr schedule, `d` for Prodigy, found-inf) are device
+  words in the TrainState component (capturable, WP-18).
+- Two launches where a global reduction must precede the update (norm, Prodigy
+  statistics): reduce, then update.
+
+**K-11 Loss and noise kernel — new.**
+- One kernel: read `x0`, noise, per-sample σ/weights; write `x_t` and the
+  target (ε, v or flow `ε − x0`) for the forward. A second kernel after the
+  model: weighted MSE (min-SNR, debiased, v-pred scaling, masks) to a
+  per-sample loss and the `dPred` gradient directly, so autograd starts at the
+  model output with no loss graph.
+- Noise offset and multires (pyramid) noise are generated in the first kernel's
+  wrapper from the job generator, on device.
+
+**K-12 Attention.**
+- 16-bit path: ATen Flash / Efficient / cuDNN backends as alternatives (WP-16).
+  Fix gap 4: mirror the backward kernel candidates from `kernels/cutlassB.h`
+  in `attention_kernel_plan.cu`, so backward workspace is planned exactly.
+- K-4 writes q/k in attention layout, removing the transposes.
+- SageBwd (WP-16c) is built from the existing vendored forward
+  (`src/sage/qattn`), which keeps its quantisation recipe; sm_89 and sm_120.
+  sm_86 uses the 16-bit backends.
+- cuDNN-frontend SM120 backward (WP-16b) remains a measured candidate for
+  sm_120 only.
+
+**K-13 Convolution (SDXL).**
+- cuDNN stays (managed `convolution_backward`, WP-4). No library offers input
+  fusion for convolution (§7.1), so the gain here is: NHWC end to end,
+  backward-data only for frozen convolutions (no backward-filter unless LoCon
+  targets the layer), and algorithm choice priced in the plan.
+- Nearest upsample backward (`unet.cpp:489`) is fused into the following
+  convolution's input-gradient consumer as one small kernel (sum of 2×2).
+
+**Not on the SDXL/Anima training path** (no change planned, listed for
+completeness): `int8_convrot.cu`, `nvfp4_quant.cu`, `nvfp4_w4a16.cu`,
+`nf4_kernel.cu`, `h3_vdn_kernels.cu`, `ltx_pixel_norm.cu`, `rgb_to_nv12.cu`.
+A base in one of those formats trains through WP-14 option (b).
+
+#### 4.12.5 Per-architecture summary
+
+| Kernel | sm_86 | sm_89 | sm_120 |
+|---|---|---|---|
+| K-1 to K-6, K-10, K-11, K-13 | yes | yes | yes |
+| K-7 fp8 quantise (+ `_scaled_mm`) | — (no fp8 tensor cores) | yes | yes |
+| K-8 adapter GEMM | yes | yes | yes |
+| K-9 fp8-weight GEMM | yes | yes | yes |
+| K-12 SageBwd | — | yes | yes |
+| K-12 cuDNN-frontend backward | — | — | candidate |
+| K-1 cooperative variant | measured | measured | measured |
+
+#### 4.12.6 Order and acceptance for kernels
+
+1. Inference-neutral additions first (statistics output, backward kernels,
+   plan mirrors): no inference change.
+2. Shared-forward rewrites (K-1 forward, K-3 cast removal, K-7, Anima K-2/K-4/
+   K-5 in inference) one at a time, each with testset identity and a timing
+   comparison.
+3. Each kernel passes its gradient test (K-0) on sm_120 on glucose; sm_89 and
+   sm_86 when testing there is authorised.
+4. End-to-end: samples/s and loss curves against the reference trainer (§6),
+   eager and graph-replayed.
+
 ---
 
 ## 5. Work packages (implementation order)
@@ -1057,7 +1376,7 @@ Prep rejects more than 1000 images as terminal `ParamInvalid`.
 | 1 | `TrainingAdapterScope`, adapter forms | `no_init_layers.hpp`, new `train_adapter.{hpp,cpp}` |
 | 1b | WP-22 `StageThreadAutograd` scope (multithreading disabled → libtorch engine runs CUDA backward on the stage thread) | new `train_autograd.{hpp,cpp}` |
 | 1c | Base parameters `requires_grad=false` at materialise and in shape builders | `component_model.hpp`, shape-module builders |
-| 2 | Frozen-base autograd: `FrozenScaledLinear` (dynamic-quant forward, transposed-fp8 or dequant backward), `GegluFunction`, `GroupNormNhwcFunction` (+Apex kernel), `CheckpointFunction`; SDXL `fp8_share` guard | new `train_autograd.{hpp,cpp}`, `group_norm_nhwc_bwd.cu`, `geglu_bwd.cu`, `unet.cpp`, `no_init_layers.hpp` |
+| 2 | Frozen-base autograd: `FrozenScaledLinear` (dynamic-quant forward, transposed-fp8 or dequant backward), `GegluFunction`, `GroupNormNhwcFunction` (K-1 kernel, §4.12), `CheckpointFunction`; SDXL `fp8_share` guard | new `train_autograd.{hpp,cpp}`, `group_norm_nhwc_bwd.cu`, `geglu_bwd.cu`, `unet.cpp`, `no_init_layers.hpp` |
 | 3 | Attention training mode: Flash / Efficient (LSE) / cuDNN backends as alternatives; out-of-place Math | `attention_plan.{hpp,cpp}`, `cosmos_dit.cpp` |
 | 3b | WP-16b: C++-callable SM120 cuDNN-frontend SDPA backward, if faster than the ATen backends | new `attention_sm120_bwd.*` |
 | 3c | WP-16c: native CUDA SageBwd (INT8 trainable attention) with accuracy gate | new `sage_bwd.cu`, `attention_plan.cpp` |
@@ -1066,6 +1385,7 @@ Prep rejects more than 1000 images as terminal `ParamInvalid`.
 | 5 | Meta mirrors for every backward op | `meta_operator_plan.cpp` |
 | 6 | Capturable fused optimizers (AdamW, schedule-free AdamW, Prodigy(+SF), Adafactor, CAME; ADOPT to evaluate), clip, EMA, loss scaler | new `train_optim.{hpp,cpp,cu}` |
 | 6b | WP-21: fused LoRA epilogue + fused LoRA/GEGLU feed-forward + fused DoRA compose (forward and backward) | new `train_fused_lora.cu` |
+| K | §4.12 kernels, in the order of §4.12.6: K-1 GroupNorm fwd/bwd; K-2/K-4/K-5 Anima region kernels; K-3 RMSNorm fixes + bwd; K-6 GEGLU/GELU bwd; K-7 fp8 quantise; K-8 adapter GEMM; K-9 fp8-weight GEMM; K-10 optimizer; K-11 loss/noise; K-12 attention backward plan mirror | `group_norm_nhwc.cu`, `fused_norm.cu`, `fp8_quant.cu`, `attention_kernel_plan.cu`, new `anima_fused.cu`, `train_adapter_gemm.cu`, `fp8w_gemm.cu`, `train_optim.cu`, `train_loss.cu`; call sites in `cosmos_dit.cpp`, `unet.cpp`, `no_init_layers.hpp` |
 | 6c | Selective per-op checkpointing and checkpoint-input offload as plan alternatives | `train_autograd.cpp`, `train_resource_plan.cpp` |
 | 7 | Training objectives (SDXL eps/v/zSNR, Anima flow) | new `train_objective.{hpp,cpp}` (reuses `DDPMSchedule`, `time_snr_shift`) |
 | 8 | `TrainState` / `TrainCache` subkinds and tenancies, host masters, commit protocol | `model.hpp` (subkinds), new `train_state.{hpp,cpp}`, `model_cache.*` use |
@@ -1150,7 +1470,21 @@ starts by re-checking its component against the current state of the art.
     GroupNorm (`apex/contrib/csrc/group_norm_v2/gn_cuda_host_template.cuh:355-515`);
   - instantiations for exactly the SDXL channel counts (320/640/960/1280/1920).
 
-  **WP-15 copies group_norm_v2** (owner-approved) instead of v1.
+  **Correction after reading the source (kernel design pass):** v2 runs only
+  on sm_100 with ≥148 SMs, with a fixed compile-time shape list, so it cannot
+  be copied for our cards. WP-15 uses our own K-1 (§4.12), built on v2's tiling
+  ideas.
+- **Kernel design pass (§4.12):**
+  - megakernels (MPK, Hazy Research) are transformer-inference designs; their
+    gain is launch/scheduling overhead, which a captured graph also removes;
+  - cuDNN runtime fusion offers no input fusion for convolution;
+  - fused residual + LayerNorm + modulate is an established DiT fusion
+    (FastVideo Wan profile: 22.7% of DiT stream time in that chain; forward
+    only there, so the backward is written here);
+  - Liger has fused RMSNorm / RoPE / GEGLU backward forms to check ours
+    against;
+  - NVIDIA's guide permits cooperative launches in graphs when MPS is not in
+    use (stated for conditional nodes and device graphs).
 - **fp8 frozen base:** torchao and Unsloth use the same scheme as WP-14:
   dynamic fp8 activation quantisation forward; backward dequantises the weight
   and computes only `grad_input`, skipping the weight gradient for frozen
@@ -1211,7 +1545,7 @@ implementation; nothing is copied into this tree except owner-approved code.
 | bghira/SimpleTuner | `d6b5939` | Anima, training features |
 | KohakuBlueleaf/LyCORIS | `4a6a333` | LoCon/LoHa/LoKr/DoRA math and key names |
 | comfyanonymous/ComfyUI | `0752bcb` | LoRA loading conventions, Anima model reference |
-| NVIDIA/apex | `575968b` | `group_norm_v2` NHWC forward/backward (approved for copy) |
+| NVIDIA/apex | `575968b` | `group_norm_v2` tiling and barrier ideas for K-1 (copy approved; not usable as-is, §4.12) |
 | NVIDIA/cudnn-frontend | `faa5dc9` | SM120 SDPA backward kernels |
 | Dao-AILab/flash-attention | `76d9331` | attention backward reference |
 | thu-ml/SageAttention | `d1a57a5` | INT8 attention kernels (forward; basis for SageBwd) |
@@ -1241,5 +1575,7 @@ implementation; nothing is copied into this tree except owner-approved code.
 - Min-SNR: https://openaccess.thecvf.com/content/ICCV2023/papers/Hang_Efficient_Diffusion_Training_via_Min-SNR_Weighting_Strategy_ICCV_2023_paper.pdf
 - Flow-matching weighting: https://arxiv.org/pdf/2603.06454
 - Selective checkpointing: https://arxiv.org/pdf/2410.06511
+- CUDA graphs and cooperative launches: https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html
+- Fused residual + LayerNorm + modulate (Wan): https://github.com/hao-ai-lab/FastVideo/pull/1708
 - Training-step graph capture pitfalls: https://github.com/tracel-ai/burn/issues/5779,
   https://github.com/pytorch/torchtitan/pull/4660

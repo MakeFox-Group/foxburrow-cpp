@@ -62,7 +62,7 @@ byte it uses still goes through the same plans and arena as SDXL.
 
 ### 1.3 Admission and funding
 
-- `Gpu::try_claim_stage` (`src/gpu.cpp:1060-1356`):
+- `Gpu::try_claim_stage` (`src/gpu.cpp:1039-1356`):
   - family/parallelism gates against job reservations (`:1091-1137`);
   - reservation insert (`:1138-1144`);
   - plan re-selection (`:1154-1174`);
@@ -106,7 +106,7 @@ byte it uses still goes through the same plans and arena as SDXL.
   - `allocation_refs` returns them for claim sharing (`residency.cpp:162-169`).
   - Unload hooks must return true only when the bytes are really gone.
   - Stage pins vs policy pins (`residency.hpp:83-131`, `:229-250`);
-    `TenancyPins` (`:319-387`).
+    `TenancyPins` (`:354-420`).
 - Shared SDXL copies are one per card for all lanes; at-output LoRA takes a
   `LoraScope`, which is exclusive when the signature differs or fp8 is
   calibrating (`src/sdxl_component_owner.cpp:219-611`).
@@ -215,7 +215,16 @@ byte it uses still goes through the same plans and arena as SDXL.
   - `SDXLUNetImpl::forward(x, t, context, y)`; blocks are `input_blocks`,
     `middle_block` and `output_blocks` (`include/foxburrow/unet.hpp:60-110`).
   - Size conditioning comes from `make_added_cond(pooled, orig_h, orig_w,
-    crop_top, crop_left, target_h, target_w)` (`unet.hpp:118-133`).
+    crop_top, crop_left, target_h, target_w)` (`unet.hpp:125-139`).
+  - With fp8 active and no at-output records, SDXL attention quantises once and
+    calls `fp8_prequantize`/`fp8_gemm_pre` directly on q/k/v, **bypassing
+    `LinearImpl::forward`** (`src/unet.cpp:321-337`). Anima's projections always
+    go through `forward()` (`src/cosmos_dit.cpp:150-152`).
+  - The UNet and DiT forward bodies contain no in-place tensor ops. In-place
+    ops exist only in:
+    - the Math attention backend (`attention_plan.cpp:337-346`);
+    - at-output LoRA accumulation (`no_init_layers.hpp:350-393`);
+    - fp8 per-channel post-scaling (`:594`).
   - Schedule: `DDPMSchedule` (1000 steps, scaled-linear
     0.00085–0.012, `include/foxburrow/sampler.hpp:16-36`), with the zSNR rescale
     `rescale_zero_terminal_snr_sigmas` (`src/pipeline.cpp:947-954`).
@@ -229,10 +238,48 @@ byte it uses still goes through the same plans and arena as SDXL.
   - 28 or 40 blocks (`:197-203`).
   - Flow schedule `time_snr_shift(3, t)`; the DiT is fed σ directly; denoised
     x0 = x − σ·v (`anima_pipeline.cpp:99-113`, `:1257-1258`).
+- **Parameters are created with `requires_grad = true`:**
+  - `register_parameter` is called with the default (e.g.
+    `no_init_layers.hpp:160-165`), and `construction_empty` only allocates
+    (`include/foxburrow/shape_module_construction.hpp:35-37`);
+  - nothing in the tree turns gradients off on parameters; inference relies
+    solely on the runner's `NoGradGuard`.
+- **Custom fused kernels have explicit Meta branches** that allocate their
+  outputs (`src/fused_norm.cu:191`, `:308`, `:353`;
+  `src/group_norm_nhwc.cu:177`). This is the pattern any new backward kernel
+  must follow.
 - **Shared pieces:** per-job RNG `make_job_generator` (`pipeline.cpp:1135`);
   LoRA key conventions (`include/foxburrow/lora_keys.hpp:13-60`;
   `src/lora.cpp:217-290`, `:582-670`; `anima_pipeline.cpp:421-427`, `:492-493`,
   `:910`); writer `safetensors_write` (`include/foxburrow/safetensors_writer.hpp:47-49`).
+
+### 1.9 libtorch 2.13 facts (installed headers, `~/libtorch-2.13/include`)
+
+- **Autograd threads:**
+  - The engine runs CUDA work on its own **device threads** ("start device
+    threads (CUDA, XLA, etc.) … does NOT start CPU thread",
+    `torch/csrc/autograd/engine.h:222-226`, `device_ready_queues_` at `:237`).
+  - A `GraphTask` carries only libtorch's own thread-local state
+    (`at::ThreadLocalState`, `graph_task.h:125-126`).
+  - **Consequence:** every foxburrow thread-local scope is absent on the
+    thread that executes CUDA backward. That covers `ExecutionScope`,
+    `StageResourcePlanScope`, `LifetimeScope`, the lane, `AllocOwnerScope`,
+    `WeightTenantScope`, the Meta trace and planning scopes, and the planned
+    adapter scope. Allocations there would be funded to no owner, and managed
+    convolutions would find no plan.
+- **Replaceable engine and executable nodes:**
+  - `set_default_engine_stub` (`engine.h:287-288`) can replace the engine.
+  - Node execution is public: `Node::operator()(variable_list&&)`,
+    `next_edges`, `topological_nr`, `sequence_nr`
+    (`torch/csrc/autograd/node.h:116-119`, `:155`, `:282-290`).
+  - Gradient accumulation: `InputBuffer::add` (`input_buffer.h:40-66`).
+- **Backward ops** that exist as dispatcher ops:
+  - `convolution_backward` (with a CUDA dispatch); there is **no**
+    `cudnn_convolution_backward` op;
+  - `native_group_norm_backward`, `native_layer_norm_backward`;
+  - `_scaled_dot_product_{flash,efficient,cudnn}_attention_backward`;
+  - `_softmax_backward_data`, `gelu_backward`, `silu_backward`;
+  - `_fused_adamw`, `_scaled_mm`/`_scaled_mm_v2` (`ATen/ops/*.h`).
 
 ---
 
@@ -262,6 +309,33 @@ dataset**: the bot tags or captions images before upload. The burrow does not
 caption.
 
 ---
+
+## 2b. Governing rules for this work (owner, 2026-10-06)
+
+1. **Fix the burrow, don't work around it.**
+   - When burrow code is missing functionality, has bad functionality, or stands
+     in the way of making training possible or better, change that burrow code
+     in the most performant way possible.
+   - Never break existing or new functionality.
+   - Every change listed in §4 (backward executor, `requires_grad` at
+     materialise, `fp8_share` guard, managed `convolution_backward`, public
+     preparation entry points, capability gating) follows this rule.
+2. **Never drop a capability because something blocks it.** Redesign the
+   blocking mechanism until the capability works (graph capture, fp8 backward,
+   fused kernels, exact plans).
+3. **Bleeding-edge research, continuously.**
+   - Do extensive web research for every component, during design **and
+     throughout implementation**, so each piece uses the best-quality and
+     fastest known method.
+   - Copying approaches from other codebases is encouraged, rewritten in our
+     own code.
+   - Download reference copies of everything used, outside this repository,
+     and look at them directly while developing (§7 lists them with their exact
+     commits).
+   - Third-party source enters the tree only by explicit owner approval (the
+     Apex kernel so far).
+4. **Code is the only authority** about the burrow; design documents are not a
+   source.
 
 ## 3. Owner decisions (2026-10-06)
 
@@ -315,21 +389,29 @@ job must (`job.hpp:248-250`):
   GPU.
 - Segments depend on both cache stages and on the previous segment through
   `declare_after` (`stage.hpp:366-367`). State is not carried on the bus (§4.4).
-- **Segment count S** must be known at decompose. It is
-  `ceil(total_steps / K)`, where K is computed in WP-2 from params alone:
-  1. take the largest bucket area permitted by `params.resolution`;
-  2. compute the predicted step cost of that shape with the existing cold
-     arithmetic prior (`stage_resource_plan.cpp:232-247`, FLOPs/SM-clock), or
-     the learned fit when one exists (`:195-231`);
-  3. set `K = floor(segment_target / step_cost)`, clamped to ≥ 1.
-
-  `segment_target` is a new INI setting, `[training] segment_target_seconds`
-  (INI only).
-- Each segment draws all its steps from **one bucket** chosen by the prep
-  stage's schedule (§4.3). One shape per segment means one plan and one
-  optional graph per segment.
-- Every epoch boundary falls at a segment end, so epoch checkpoints are emitted
-  by the segment that completes the epoch (§4.9).
+- **Segment count S** must be known at decompose, which runs before prep
+  (`scheduler_driver.cpp:305-314`). At that point neither the dataset nor a
+  card is known, so a FLOP-based prior (which needs a card and a shape replay,
+  `stage_resource_plan.cpp:195-271`) cannot be used.
+  - The claim must carry the exact optimizer-step count, `params.steps`
+    (required). The bot computes it from images × repeats × epochs / batch.
+  - `S = ceil(steps / K)`. K comes from the observed per-step runtime of this
+    stage op tag: `global_traffic_stats().observed_op_runtime_ms(op, …, 0.95)`
+    (the same statistic the watchdog uses, `work_queue.cpp:1347-1349`) divided by
+    the previous segment's step count, targeting `[training]
+    segment_target_seconds`.
+  - With no history, K = `[training] segment_steps`.
+  - Both are new INI settings (INI only).
+- A segment covers a contiguous range of scheduled steps and may span several
+  bucket shapes. The prep schedule orders batches to minimise shape changes.
+  The segment's plan is the exact replay of **every distinct shape** in its
+  range: memory is the maximum over shapes, and there is one convolution and
+  attention plan set per shape. With graphs (WP-17) there is one captured graph
+  per shape, and graph storage is the sum of their pools.
+- **Epoch checkpoints** are taken at the exact step where an epoch ends, inside
+  whichever segment contains it. At that step, the adapter parameters (not the
+  optimizer state) are copied D2H into a pinned host buffer and written (§4.9).
+  Segments are not aligned to epochs.
 
 **WP-3 Stage classes** (new `src/train_stages.cpp`):
 - **`TrainPrepStage`** (role `Prep`):
@@ -426,7 +508,14 @@ job must (`job.hpp:248-250`):
   `params.resolution` (the UNet requires /64, `stage_decomposers.cpp:1779-1786`).
   Anima uses /16 pixels (`stage_decomposers.cpp:2928-2929`). Images are resized
   and cropped on CPU; original size and crop offsets are recorded for SDXL
-  `make_added_cond` (`unet.hpp:118-133`).
+  `make_added_cond` (`unet.hpp:125-139`).
+- **SDXL caption chunks:** inference encodes captions in 77-token chunks and
+  concatenates them (`sdxl_resource_plan.cpp:383-401`). A training batch needs
+  one sequence length, so every caption is encoded as exactly
+  `params.caption.max_chunks` chunks (default 3, i.e. 225 tokens), padding with
+  the empty-chunk encoding and truncating beyond that. Anima has no such issue:
+  its cached LLM-adapter context is always `pad_to = 512` long
+  (`cosmos_dit.hpp:177-180`).
 
 ### 4.4 Memory model (same rules as SDXL)
 
@@ -440,10 +529,26 @@ job must (`job.hpp:248-250`):
   `get_vae` in `sdxl_component_owner.cpp`; the Anima pipeline equivalents), so
   an already-resident copy is shared and credited (`gpu.cpp:1235-1247`). There
   is never a second copy.
-- Base preparation reuses the existing prep stages' host masters
-  (`SdxlLoadPrepStage`, `GenerateHostPrepStage`). The training DAG inserts the
-  same family prep (clean, **never baked**: training runs on the clean base)
-  ahead of the cache stages.
+- Base preparation: the existing prep **stages** cannot be reused, because they
+  look up a `GenerateJob` (`generate_job_for`, `stage_decomposers.cpp:90-105`).
+  The preparation **functions** take a plain `Job&`:
+  - `Dispatcher::prepare_generate_host(GenerateParams&, Job&)`
+    (`dispatcher.hpp:193`), used for Anima;
+  - `prepare_sdxl_identity(const GenerateParams&, Job&, …)`
+    (`dispatcher.hpp:426-427`, currently private), made public.
+
+  `TrainPrepStage` builds a clean base `GenerateParams` (model, family, dtype,
+  no LoRAs, so **never baked**) and calls them. The resulting
+  `PreparedSdxlWeights` / `PreparedGenerateHost` are published in the job's
+  prepared identity for every later stage's planning and execution. Host
+  masters and job holds then work exactly as for generation.
+- **Base parameters must not receive gradients.** Parameters are created with
+  `requires_grad = true` (§1.8). Set `requires_grad_(false)` on every
+  parameter of every component module when it is materialised: once, at the
+  single materialise site in `component_model.hpp`, and in the shape-module
+  builders used by planning. Inference never depends on the flag (it always
+  runs under `NoGradGuard`), so behaviour is unchanged, and training can never
+  allocate a gradient for a base weight.
 
 **Training-state component (`ModelSubkind::TrainState`, new), WP-8:**
 - Contents:
@@ -515,8 +620,13 @@ job must (`job.hpp:248-250`):
 
   Refusal raises `HostCapacityUnavailable`, which the Prep deferral path
   already handles (`scheduler_driver.cpp:584-604`).
-- The reservations are held by `TrainJob` (`add_hold`).
-- Masters are pinned host memory, so D2H write-back is asynchronous.
+- The reservations are held by `TrainJob` (`add_hold`, `job.hpp:214`, wrapped
+  in `shared_ptr`).
+- Masters are pinned so D2H write-back is asynchronous. `HostReservation` is
+  only an accounting claim (`model_cache.hpp:196-226`), so the physical buffers
+  are allocated with `cudaHostAlloc` (as the LoRA bake does,
+  `src/lora.cpp:2167-2193`) and bound to their reservation with
+  `HostReservation::bind`.
 
 **Activations and workspace:** measured exactly by the plan replay (§4.5).
 
@@ -531,7 +641,11 @@ optimizer step**, following `build_sdxl_denoise_resource_plans`
 2. Run inside `MetaAllocationTraceScope trace(512, true)` +
    `MetaOperatorPlanningScope(card, plan, workspace_grant)`, with
    `torch::AutoGradMode(true)`:
-   - build the noised input; forward; loss; `backward()`;
+   - build the noised input; forward; loss;
+   - backward through the **foxburrow backward executor** (WP-22) on the
+     planning thread. Both scopes are thread-local (`src/lora.cpp:60`,
+     `meta_operator_plan.cpp:52`), so a backward on any other thread would
+     escape the trace;
    - fused optimizer step; EMA; clip.
 3. Fill:
    - `activation_bytes = trace.peak − output − library`;
@@ -559,16 +673,37 @@ optimizer step**, following `build_sdxl_denoise_resource_plans`
    fresh-build guard (`sdxl_resource_plan.cpp:752-856`).
 7. No streaming alternative unless `stream_always` opts in.
 
-**Cache stages:** reuse the existing plans unchanged —
-`sdxl_vae_resource_plans(encode=true)`, `sdxl_text_resource_plans`, Anima
-`resource_plans` for VAE encode and `text_plans`. They are extended with the
-cache component's bytes as an output (`output_bytes`) plus its durable
-allocation.
+**Cache stages:** the existing plan builders describe **one** image or one
+prompt set:
+- `sdxl_vae_resource_plans(encode=true)` for one geometry
+  (`sdxl_resource_plan.cpp:101-245`);
+- `sdxl_text_resource_plans` over a `PreparedSdxlPrompts` set (`:466-511`);
+- Anima `resource_plans` / `text_plans`.
+
+The cache stage plan is assembled from them:
+- **memory:** for each distinct bucket geometry, replay that builder. The
+  stage's activation and workspace are the maximum over geometries, because
+  images are encoded one batch at a time and outputs move straight into the
+  cache component.
+- **text:** replay the caption set with the prompts encoded sequentially. The
+  trace's peak already reflects that sequence.
+- the cache component's full bytes are added as durable (its allocation).
+- `forward_count` = the number of encode batches.
+- The Anima `train_anima_cache_text` plan also retains the DiT component,
+  because `compute_context` runs the DiT's internal LLM adapter
+  (`cosmos_dit.hpp:244-246`). The same DiT copy is then credited to the
+  segments.
 
 **WP-12 Exact Meta mirrors for backward.** Register beside
 `install_meta_operator_planning` (`meta_operator_plan.cpp:319-335`). Each one
 reproduces its installed CUDA kernel's allocation order:
-- `convolution_backward` (data gradient; filter gradient for LoCon);
+- `convolution_backward` — the only backward convolution op in libtorch 2.13
+  (§1.9). Data gradient always; filter gradient for LoCon. **WP-4** overrides
+  this op on the CUDA key, exactly as the forward `cudnn_convolution` is
+  overridden (`convolution_plan.cpp:673-678`). It executes prepared cuDNN
+  backward-data / backward-filter plans from the committed stage plan, selected
+  by `output_mask`, and throws on undeclared geometry like the forward
+  (`:614-655`).
 - `native_group_norm_backward`, `native_layer_norm_backward`;
 - `_scaled_dot_product_flash_attention_backward` /
   `_scaled_dot_product_efficient_attention_backward`;
@@ -584,6 +719,12 @@ Until a mirror exists, any plan using that op stays `complete = false`.
 - It maps a module pointer to adapter tensors. `LinearImpl::forward_impl` adds
   the delta after the base result (`no_init_layers.hpp:336`), and so do
   `Conv2dImpl` (LoCon, `:1779`) and affine norms (`:1842`, `:1934`).
+- **SDXL fp8 q/k/v path:** the shared-quantise branch calls `fp8_gemm_pre`
+  directly and never reaches `forward_impl` (`unet.cpp:321-337`). Its guard
+  already excludes live at-output records (`:322-323`). Extend it to also
+  exclude a q/k/v that has an active training adapter, so those layers take the
+  `forward()` branch (`:333-336`). Inference behaviour is unchanged when no
+  scope is installed.
 - It is functional: out-of-place add, so autograd sees a clean graph.
 - It never touches `LinearImpl::loras` and never takes a `LoraScope`, so the
   shared base copy is never mutated.
@@ -592,17 +733,31 @@ Until a mirror exists, any plan using that op stays `complete = false`.
 - With no scope installed, the inference path is unchanged.
 
 **WP-14 Frozen-base autograd:**
-- Base parameters: train stages run with `requires_grad = false` on every base
-  tensor; only adapter leaves require grad.
+- Base parameters have `requires_grad = false` (set at materialise, §4.4); only
+  adapter leaves require grad.
 - Dense base: `at::linear` / `at::conv2d` give the input gradient natively.
 - `FrozenScaledLinear` (custom `torch::autograd::Function`) for fp8:
-  - forward = the existing fp8 path's output with **no calibration mutation**:
-    training requires a frozen or dynamic scale and refuses a calibrating copy,
-    using the predicate in `sdxl_component_owner.cpp:590-599`;
-  - backward = `dX = dY · Wᵀ` (fp8 `_scaled_mm` with the transposed weight
-    where supported, else per-layer dequantised bf16 in the plan's workspace).
-    No weight gradient.
-- NVFP4/int8/w4a8 bases are not offered as training alternatives.
+  - **forward** quantises the activation with the existing dynamic
+    per-call path (`fp8::quantize_dynamic`, `no_init_layers.hpp:688-704`). It
+    **never** runs the calibration path (`:705-729`), whose running-max and
+    freeze counters are shared module state. A training-mode branch in
+    `quantize_act_` selects this; the inference paths are untouched. A copy
+    that is still calibrating needs no special handling: training simply
+    doesn't participate in calibration.
+  - **backward** computes `dX = dY · W` with no weight gradient. `_scaled_mm`
+    takes its second operand column-major; the forward passes `weight_fp8.t()`
+    (`no_init_layers.hpp:580-583`), which is exactly the forward GEMM's
+    requirement. The backward needs the opposite orientation, so it is offered
+    as two exact plan alternatives:
+    - (a) a resident transposed fp8 copy of each promoted weight. Its bytes are
+      added to the training plan's durable bytes and built once per segment
+      plan;
+    - (b) per-layer dequant to the compute dtype in plan workspace, followed by
+      a dense GEMM.
+
+    Selection prices both (`stage_resource_plan.cpp:330-576`).
+- NVFP4/int8/w4a8 bases get the same treatment as (b), per-layer dequant in
+  workspace. A dequant kernel already exists for each (`no_init_layers.hpp:283-317`).
 
 **WP-15 Fused-kernel backward:**
 - `GegluFunction`: forward = `fused::geglu_fused`; backward is a new fused
@@ -761,30 +916,52 @@ Prep rejects more than 1000 images as terminal `ParamInvalid`.
     backward allocations would bypass the graph pool and the capture would be
     invalid.
 
-  Required redesign (WP-17a, before WP-17):
-  1. Make `CudaGraphSession` **stream-owned**: ownership, `check_stream` and
-     the routing filter key on the capture stream plus an explicit, scoped set
-     of participant threads registered for the capture window (the stage
-     thread, and the autograd engine's device thread via a registration hook
-     taken around `backward()`), instead of the creating thread id.
-  2. Route allocations by **capture stream**: any allocation on the capturing
-     stream during the window goes to the graph pool, whichever thread issues
-     it. Allocations on other streams never do.
-  3. Capture mode: thread-local capture plus the existing process-wide capture
-     gate (`vmm_space.hpp:440-457`). That way other cards' driver calls on
-     other threads are neither captured nor invalidated, and the engine
-     thread's work on the capture stream is.
-  4. Plan accounting is unchanged: `graph_storage_bytes =
-     workspace_reuse_bytes` of the full-step replay, plus a graph content key,
-     as LTX does.
+  The audit (§1.9) showed the engine-thread problem is not only about graphs.
+  libtorch runs CUDA backward on its own device threads, where none of
+  foxburrow's thread-local scopes exist. Eager backward would therefore also
+  break:
+  - execution funding: an allocation with no `ExecutionScope` is funded to the
+    empty owner (`vmm_space.cpp:2521`, `:2572`);
+  - managed convolutions, which find no plan (`convolution_plan.cpp:612-660`);
+  - lifetime routing, lane bands, the Meta planning trace, and the adapter
+    scope.
 
-  If libtorch's engine still cannot be captured correctly after (1)–(3), the
-  redesign continues one layer down. Replace engine-driven backward inside
-  training segments with a **foxburrow backward executor**: it walks the
-  recorded graph (`torch::autograd::Node` list) on the stage thread and capture
-  stream, calling each node's `apply` in reverse topological order. Every
-  kernel, allocation and stream is then owned by the stage thread, and capture
-  needs no cross-thread participation. Either way the graph alternative ships.
+  **WP-22 foxburrow backward executor (primary design, used for every training
+  backward: planning, eager and capture).** It executes the recorded autograd
+  graph on the **calling stage thread and its current stream**, using libtorch's
+  public node API (§1.9):
+  1. Collect the nodes reachable from the loss, with dependency counts from
+     `next_edges`.
+  2. Keep a ready set ordered by `topological_nr` (highest first, matching the
+     engine's priority).
+  3. For each ready node, call `operator()(InputBuffer::variables(buf))` and
+     route each output gradient along its edge into the consumer's
+     `InputBuffer` (`InputBuffer::add` performs the same accumulation the
+     engine does).
+  4. `AccumulateGrad` leaves (the adapter tensors) accumulate into `.grad`, as
+     the engine does.
+  5. Release saved variables after each node.
+
+  Because it runs on the stage thread, every foxburrow scope is live. Meta
+  replay of backward is traced exactly, eager backward is funded to the stage's
+  claim, and graph capture needs no cross-thread participation. Gradient
+  checkpoint recompute (`CheckpointFunction`) runs inside it on the same thread.
+
+  With WP-22 in place, WP-17 needs only:
+  1. a `CudaGraphSession` used from the stage thread, which already satisfies
+     its creating-thread check (`cuda_graph_session.cpp:150-154`) and
+     thread-keyed pool filter (`:303-304`);
+  2. static input/output buffers per captured shape, published with
+     `publish_storage` (`cuda_graph_session.cpp:324-329`);
+  3. plan accounting as LTX: `graph_storage_bytes = workspace_reuse_bytes` of
+     the full-step replay plus a graph content key.
+
+  If capture still exposes a blocker, `CudaGraphSession` is redesigned:
+  - stream-keyed routing (`pool_for_stream`, `src/cuda_allocator.cpp:107-124`);
+  - thread-local capture mode under the process-wide gate
+    (`vmm_space.hpp:440-457`).
+
+  The graph alternative ships either way.
 
   General rule for this project: any mechanism found to block a planned
   capability (graphs, fp8 backward, fused kernels, exact plans) is redesigned
@@ -803,9 +980,12 @@ Prep rejects more than 1000 images as terminal `ParamInvalid`.
 | # | Work | Files |
 |---|---|---|
 | 1 | `TrainingAdapterScope`, adapter forms | `no_init_layers.hpp`, new `train_adapter.{hpp,cpp}` |
-| 2 | Frozen-base autograd: `FrozenScaledLinear`, `GegluFunction`, `GroupNormNhwcFunction` (+Apex kernel), `CheckpointFunction` | new `train_autograd.{hpp,cpp}`, `group_norm_nhwc_bwd.cu`, `geglu_bwd.cu`, `unet.cpp`, `no_init_layers.hpp` |
+| 1b | WP-22 foxburrow backward executor (stage-thread autograd execution) | new `train_backward.{hpp,cpp}` |
+| 1c | Base parameters `requires_grad=false` at materialise and in shape builders | `component_model.hpp`, shape-module builders |
+| 2 | Frozen-base autograd: `FrozenScaledLinear` (dynamic-quant forward, transposed-fp8 or dequant backward), `GegluFunction`, `GroupNormNhwcFunction` (+Apex kernel), `CheckpointFunction`; SDXL `fp8_share` guard | new `train_autograd.{hpp,cpp}`, `group_norm_nhwc_bwd.cu`, `geglu_bwd.cu`, `unet.cpp`, `no_init_layers.hpp` |
 | 3 | Attention training mode | `attention_plan.{hpp,cpp}`, `cosmos_dit.cpp` |
-| 4 | Managed backward convolutions | `convolution_plan.cpp` |
+| 4 | Managed `aten::convolution_backward` on the CUDA key (cuDNN backward-data/filter plans) | `convolution_plan.cpp` |
+| 9b | Make `prepare_sdxl_identity` public; clean-base `GenerateParams` preparation for `TrainJob` | `dispatcher.hpp/cpp` |
 | 5 | Meta mirrors for every backward op | `meta_operator_plan.cpp` |
 | 6 | Fused optimizers, clip, EMA, loss scaler | new `train_optim.{hpp,cpp,cu}` |
 | 7 | Training objectives (SDXL eps/v/zSNR, Anima flow) | new `train_objective.{hpp,cpp}` (reuses `DDPMSchedule`, `time_snr_shift`) |
@@ -814,8 +994,7 @@ Prep rejects more than 1000 images as terminal `ParamInvalid`.
 | 10 | Capabilities, op gate, policy family, exclusivity, video, affinity | `config.cpp/hpp`, `gpu.cpp/hpp`, `scheduler.cpp/hpp`, `scheduler_driver.cpp`, `main.cpp`, `job.hpp` |
 | 11 | Protocol: claim kind, dataset PUT, events, checkpoint frame, welcome | `http_server.cpp`, `dispatcher.hpp` |
 | 12 | Writer, checkpoints, resume, cleanup | new `train_export.cpp`, `safetensors_writer` use |
-| 13a | Stream-owned graph capture: participant-thread registration, stream-keyed pool routing, thread-local capture mode; or a foxburrow backward executor if libtorch's engine still cannot be captured | `cuda_graph_session.{hpp,cpp}`, `cuda_allocator.cpp` (`pool_for_stream`), new `train_backward.cpp` if needed |
-| 13 | Graph capture alternative for training segments | `train_resource_plan.cpp`, `cuda_graph_session` use |
+| 13 | Graph capture alternative for training segments (on WP-22; redesign `CudaGraphSession` routing/capture mode only if capture exposes a further blocker) | `train_resource_plan.cpp`, `cuda_graph_session.{hpp,cpp}`, `cuda_allocator.cpp` |
 | 14 | Config for glucose testing | `conf/foxburrow.ini` (`allow_capabilities`, `[training]`) |
 
 ## 6. Acceptance

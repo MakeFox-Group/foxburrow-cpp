@@ -1615,7 +1615,13 @@ private:
         // published output still owns another block from the same pool.
         bool execution_workspace = false;
         std::set<std::uintptr_t> blocks;
-        std::multimap<std::size_t, std::uintptr_t> by_size;
+        // Blocks that were cached when indexed, by size: where a reuse looks.
+        // Candidates only -- the block's own state decides whether it is
+        // handed out, so a stale entry costs a skip and a missing one costs a
+        // missed reuse; neither can issue a block that is in use. A pool that
+        // keeps thousands of blocks live (a training step holds every
+        // activation for backward) is otherwise walked on every allocation.
+        std::multimap<std::size_t, std::uintptr_t> cached_by_size;
         std::vector<cudaStream_t> streams;
         PoolResource* resources = nullptr;
     };
@@ -1636,6 +1642,9 @@ private:
     std::unordered_map<std::uintptr_t, PoolBlock> pool_blocks_;
     void drain_pool_caches_locked_() noexcept;
     bool free_pool_block_locked_(std::uintptr_t base) noexcept;
+    // Call before setting block.cached: enters the block in its pool's reuse
+    // index unless it is already cached (and so already indexed).
+    void index_cached_block_locked_(PrivatePool& pool, const PoolBlock& block) noexcept;
     // Failed completion proofs retain their complete VMM spans until abandon.
     // Keep identity after removing pending_blocks_: successful sibling events
     // and late interior frees must never turn a quarantined span into free VA.

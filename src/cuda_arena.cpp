@@ -2874,6 +2874,16 @@ void Arena::drain_pool_caches_locked_() noexcept {
     }
 }
 
+void Arena::index_cached_block_locked_(PrivatePool& pool, const PoolBlock& block) noexcept {
+    if (block.cached) return;
+    try {
+        pool.cached_by_size.emplace(block.span.bytes, block.span.base);
+    } catch (...) {
+        // Out of memory for one index node: the block is cached but is not
+        // found for reuse. Its ownership and retirement do not use the index.
+    }
+}
+
 bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
     auto bit = pool_blocks_.find(base);
     if (bit == pool_blocks_.end()) return false;
@@ -2888,6 +2898,7 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
         // Same-pool, same-stream reuse is ordered by CUDA submission and
         // needs no host-queryable event, including during capture. Other
         // streams require the ordinary deferred completion proof.
+        index_cached_block_locked_(pool, block);
         block.cached = true;
     } else {
         (void)deallocate_locked_(base);
@@ -2963,10 +2974,19 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         if (pit == private_pools_.end() || pit->second.use_count == 0) return out;
         auto& pool = pit->second;
         pool_generation = pool.generation;
-        for (auto it = pool.by_size.lower_bound(bytes); it != pool.by_size.end(); ++it) {
-            auto& block = pool_blocks_.at(it->second);
-            if (!block.cached || block.live || block.quarantined) continue;
-            if (!block.ready && block.stream != stream) continue;
+        for (auto it = pool.cached_by_size.lower_bound(bytes); it != pool.cached_by_size.end();) {
+            const auto found = pool_blocks_.find(it->second);
+            if (found == pool_blocks_.end() || !found->second.cached ||
+                found->second.span.bytes != it->first || found->second.pool != pool_id) {
+                // The block left the cache (or the pool) since it was indexed.
+                it = pool.cached_by_size.erase(it);
+                continue;
+            }
+            auto& block = found->second;
+            if (block.live || block.quarantined || (!block.ready && block.stream != stream)) {
+                ++it;
+                continue;
+            }
             try {
                 auto& uses = stream_uses_.at(block.span.base).streams;
                 if (std::find(uses.begin(), uses.end(), stream) == uses.end())
@@ -2975,6 +2995,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 out.error = std::current_exception();
                 return out;
             }
+            pool.cached_by_size.erase(it);
             if (auto live = lane_live_.find(block.span.base); live != lane_live_.end())
                 live->second.published = false;
             block.live = true;
@@ -3194,7 +3215,6 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             pool_blocks_.emplace(s.base,
                 PoolBlock{pool_id, s, stream, true, false, false, false, false});
             pool.blocks.insert(s.base);
-            pool.by_size.emplace(s.bytes, s.base);
             ++pool.live_blocks;
         } catch (...) {
             pool_blocks_.erase(s.base);
@@ -3249,12 +3269,6 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             // address can be issued again by the VMM allocator.
             if (auto block = pool_blocks_.find(s.base); block != pool_blocks_.end()) {
                 auto& pool = private_pools_.at(block->second.pool);
-                const auto [first, last] = pool.by_size.equal_range(s.bytes);
-                for (auto entry = first; entry != last; ++entry)
-                    if (entry->second == s.base) {
-                        pool.by_size.erase(entry);
-                        break;
-                    }
                 pool.blocks.erase(s.base);
                 --pool.live_blocks;
                 pool_blocks_.erase(block);
@@ -3510,6 +3524,8 @@ void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
         auto& block = it->second;
         if (!block.retiring) {
             block.ready = true;
+            if (auto pool = private_pools_.find(block.pool); pool != private_pools_.end())
+                index_cached_block_locked_(pool->second, block);
             block.cached = true;
             return; // Pool ownership retains refs after the last tensor dies.
         }

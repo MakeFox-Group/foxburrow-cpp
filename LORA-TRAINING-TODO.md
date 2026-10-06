@@ -346,6 +346,12 @@ caption.
      Apex kernel so far).
 4. **Code is the only authority** about the burrow; design documents are not a
    source.
+5. **Kernels are not sacred.** Modify or completely rewrite any kernel —
+   foxburrow's own (`fused_norm.cu`, `group_norm_nhwc.cu`, fp8, attention,
+   convolution plans) or one adapted from a reference — whenever that gives
+   correct training support, better speed, or support on a required
+   architecture (Ada, consumer Blackwell, and Ampere at lower priority).
+   Inference behaviour must stay correct and at least as fast.
 
 ## 3. Owner decisions (2026-10-06)
 
@@ -364,6 +370,43 @@ caption.
 7. **Datasets ≤ 1000 images.** The dataset and checkpoints are deleted once
    the bot acknowledges the final result, or on cancel/terminal failure.
 8. **Code-only research.** Design documents are not a source.
+9. **Hardware targets:** RTX 40-series (Ada, sm_89) and RTX 50-series (consumer
+   Blackwell, sm_120) are required. The RTX 3090 Ti (Ampere, sm_86) is desired,
+   at lower priority.
+
+### 3.1 Hardware matrix (decision 9)
+
+The build already compiles every kernel for `86-real 89-real 120-real
+120-virtual` (`CMakeLists.txt:21-34`, reasserted after Torch at `:184-187`).
+Every new kernel in this plan is built for those same targets. Capability is
+decided per card at plan time from the device, never from a card-name table.
+
+| Feature | Ampere sm_86 (3090 Ti) | Ada sm_89 (4070/4070 Ti/4070 S/4090) | Blackwell sm_120 (5070/5080/5090) |
+|---|---|---|---|
+| bf16 compute, autograd, all dense paths | yes | yes | yes |
+| fp8 frozen base (`FrozenScaledLinear`) | no — dense base only; `has_fp8_tensorcores` is false below sm_89 (`include/foxburrow/fp8_native.hpp:27-29`, `src/fp8_native.cpp:55-64`) | yes; per-tensor `_scaled_mm` only (no rowwise on sm_89, `no_init_layers.hpp:400-401`) | yes |
+| Attention: ATen Flash / Efficient / cuDNN fwd+bwd | yes | yes | yes |
+| cuDNN-frontend SM120 SDPA backward (WP-16b) | — | — | yes |
+| SageBwd INT8 attention (WP-16c) | INT8 tensor cores: yes (validate) | yes (the paper's measurements are on the RTX 4090) | yes (validate) |
+| Apex `group_norm_v2` NHWC fwd/bwd | software virtual-cluster sync (validate) | software virtual-cluster sync (validate) | hardware clusters if supported, else software (validate) |
+| NVFP4 base | — | — | dequant-in-workspace only (training never uses the fp4 GEMM) |
+| fp16 SDXL inference dtype | dynamic loss scaling (§4.7) | same | same |
+
+- **12 GB cards** (4070, 4070 Ti, 4070 S, 5070) are in scope. They run whatever
+  exact plan the arena admits: batch 1, checkpointing, checkpoint-input offload
+  and the dense/fp8 base are all alternatives (WP-11). No card is excluded by
+  size; a card is excluded only if no complete plan fits its arena, which is the
+  existing structural rule (`scheduler.cpp:557-575`).
+- **Validation:** each "validate" row is proven correct and fast on that
+  architecture. If a kernel (borrowed or existing) is wrong, unsupported or
+  slower than it should be on an architecture, **modify or completely rewrite
+  it** for that architecture (§2b rule 5). The goal is every feature on every
+  required architecture, not a reduced set on some.
+- **Test hardware:**
+  - Glucose (5090, 5080) covers sm_120 and is the authorised test host now.
+  - Ada (maltose 4070 Ti / 4070 S) and Ampere (maltose 3090 Ti) acceptance
+    needs the owner's go to run there. Remote machines are read-only until
+    authorised.
 
 ---
 
@@ -1035,7 +1078,11 @@ Prep rejects more than 1000 images as terminal `ParamInvalid`.
 
 ## 6. Acceptance
 
-All acceptance runs go through the real daemon and protocol on glucose:
+All acceptance runs go through the real daemon and protocol: on glucose
+(sm_120: 5090, 5080) now, and on Ada and Ampere cards once the owner authorises
+testing there (§3.1). Every item below must pass on a 12 GB card of each
+required architecture (4070-class Ada, 5070-class Blackwell) as well as on the
+large cards.
 
 1. **Correctness:** train SDXL and Anima LoRAs on a fixed dataset. Compare loss
    curves and sampled outputs with a reference trainer at the same data, steps,

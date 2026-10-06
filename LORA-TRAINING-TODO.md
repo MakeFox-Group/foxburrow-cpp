@@ -1693,10 +1693,49 @@ what remains.
    `SchedulerDriver::reconcile_train_demand`): the designated card starts
    nothing new for other jobs, finishes what it holds, admits only that
    training job's stages, and is released the moment the job is terminal.
-9. **Sampling is done inside the training job** (planned): glucose's LoRA
-   directory is the production one, so a trained file must not be dropped there
-   to test it. The export stage will also re-load its file through the
-   production LoRA parser and compare deltas.
+9. **Sampling is done inside the training job**: glucose's LoRA directory is
+   the production one, so a trained file must not be dropped there to test it.
+   A request may carry `samples` (prompt, size, steps, cfg, seed); the job
+   renders them before training (`sample_baseline`), every
+   `sample_every_epochs`, and at the end, with the training adapters bound,
+   into `<train root>/jobs/<job>/previews/`. Each preview is one denoise stage
+   and one decode stage with their own replayed plans.
+10. **The export stage round-trips its file through the production loader**
+    (`verify_export`). The written file is read back from disk and merged by
+    the production host bake (`baked_lora_row_delta`, which is
+    `bake_host_row`) into a zero weight for every adapted layer; the result
+    must equal the weight change the training forward applied, obtained by
+    pushing an identity through the training adapter built from the same file
+    tensors. An unrecognised layer or a different delta fails the job. DoRA is
+    recognised but its deltas are not compared (they depend on the base
+    weight).
+11. **A segment has two plan alternatives**: every block's activations kept
+    for backward, or blocks checkpointed (`train::checkpoint_block`, wrapped
+    around each SDXL transformer/res block and each Anima block). The stage
+    reads which one was committed from the plan representation
+    (`:checkpoint=0/1`). Anima at 1024 needs 28-37 GiB of workspace without
+    checkpointing and 2.3-3.1 GiB with it.
+12. **A checkpointed block puts its adapter gradients straight into the
+    step's flat gradient** (`GradientSink`, bound with the adapters). Returned
+    to the engine instead, they are one small tensor per adapter tensor per
+    block held until the step's graph finishes, and in the stage's block pool
+    (which never splits a block) each pinned a slot sized for an activation:
+    about 580 MiB per Anima block, 16 GiB over the model.
+13. **A segment plan replays the steps in schedule order**
+    (`replay_segment_schedule`) until the pool stops changing for every shape
+    still to come. The stage's working memory is one best-fit pool for the
+    whole stage, so its size depends on the order batch shapes arrive in; one
+    replay per shape in set order was not the same pool. The plan cache key is
+    the run-length-coded shape sequence.
+14. **Anima reuses the generation planner** through
+    `AnimaPipeline::component_plans`, which takes the body to replay; the
+    text-encoder context is cached per caption variant by its own stage
+    (`train_anima_cache_context`), so a step uploads a context row and never
+    runs the LLM adapter.
+15. **The arena's pool reuse index holds only cached blocks**
+    (`PrivatePool::cached_by_size`). The old index held every block, and a
+    step that keeps thousands live for backward walked them on every
+    allocation (27% of the training thread).
 
 ### 8.2 What exists
 
@@ -1714,14 +1753,46 @@ what remains.
 | Capabilities (`allow_capabilities`, default-deny fence, `train_step` op), `[training]` INI | done |
 | Whole-card training owner + drain | done |
 | Claim kind `train` | done |
-| Anima training | not started |
-| In-job sampling, loader round-trip check | not started |
-| fp8 frozen base, K-series kernels, graph capture, gradient checkpointing, other optimizers | not started |
+| Anima training (text, context and latent caches, rectified-flow segments, previews) | done |
+| In-job sampling (baseline, per-epoch, final) | done |
+| Export round trip through the production LoRA bake | done (DoRA deltas not compared) |
+| Gradient checkpointing per block, as a plan alternative | done |
+| Segment plans exact (zero overdraft) on 5090 and 5080, both families | done |
+| fp8 frozen base, K-series kernels, graph capture, other optimizers | not started |
+| LoCon (3x3 conv) adapters: needs the backward-filter plan | not started |
 | Host RAM funding of caches through the model pool | not started |
 | Progress fields in `job_event`, checkpoints, resume, cleanup on ack | not started |
+| Dataset existence query before upload | not started (the client tolerates the early answer) |
+| Segment length from observed step time | not started (`segment_steps` from the request or INI) |
 
 ### 8.3 Validation log
 
-(Each entry: date, commit, card, what ran, result, runtime.)
+(Each entry: date, commit, card, what ran, result, runtime. All on glucose
+while it served production traffic; the training card is exclusive to the job.)
 
-- none yet.
+- 2026-10-06, e33815e6, RTX 5090 (cuda:0). SDXL style LoRA `ppcstyle_v1`:
+  xavier_v10, 24 images at 1024, rank 16, 8 epochs x 10 repeats = 1920 steps,
+  batch 1, fp16, cosine 1e-4. **946 s wall, 463 ms/step**, no overdraft,
+  85.4 MB file. Previews (base, epochs 2/4/6, final) show the papercut style
+  on prompts outside the dataset.
+- 2026-10-06, ce207229, RTX 5090 (cuda:0). Anima character LoRA `foxpilot_v1`:
+  homosimileAnima_v10, 20 images in 3 buckets, rank 16, 8 x 10 = 1600 steps,
+  batch 1, bf16, cosine 2e-4, shift 3. **877 s wall, 460 ms/step**
+  (checkpointed), 69.4 MB file. Previews show the character (blue fox, flight
+  goggles, red jacket, yellow scarf, braids) in scenes outside the dataset.
+  The prompt without the trigger also drifts to the character: 20 images of
+  one subject with a shared class word. This run still overdrafted (fixed by
+  8.1.12 and 8.1.13).
+- 2026-10-06, 086ee26d, RTX 5080 (cuda:1), training denied on the 5090 in the
+  INI for the test. Anima smoke (20 steps, rank 8, one preview): **70.9 s
+  wall, 924-934 ms/step**, plan 6.3-7.1 GiB of the card's 15.6, no overdraft,
+  round trip 448/448. SDXL smoke (24 steps, rank 8, one preview): **52.3 s
+  wall, 432-459 ms/step** (checkpointed, plan 8.9 GiB), no overdraft, round
+  trip 722/722.
+- 2026-10-06, 086ee26d, RTX 5090. Anima smoke: 55.8 s wall, 481-494 ms/step,
+  no overdraft, round trip 448/448. SDXL smoke: 60.1 s wall, 619 ms/step
+  unchecked, 451-469 checkpointed, round trip 722/722. SDXL was no faster
+  than on the 5080: the step was bound by the host thread (8.1.15).
+- 2026-10-06, 22616451, RTX 5090. SDXL 120 steps, rank 16: **306 ms/step
+  without checkpointing (was 498), 356 checkpointed (was 372)**, 77.1 s wall,
+  no overdraft, round trip 722/722.

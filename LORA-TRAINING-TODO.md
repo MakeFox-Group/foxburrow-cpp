@@ -623,7 +623,7 @@ Until a mirror exists, any plan using that op stays `complete = false`.
 **Anima LLM adapter:**
 - Frozen by default: its context per caption is precomputed in
   `train_anima_cache_text` with `compute_context` (`cosmos_dit.hpp:244-246`), and
-  segments call `forward_with_context` (`:213-215`).
+  segments call `forward_with_context` (`:236-238`).
 - If `params.train_llm_adapter` is set, the adapter is in the adapter scope and
   the cache holds `qwen_hidden`/`t5_ids`/`t5_weights` instead; segments run the
   5-argument forward.

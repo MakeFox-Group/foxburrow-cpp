@@ -364,7 +364,8 @@ caption.
    separate. They are opt-in per card: not every card trains, and not every
    card trains every model type.
 5. **Apex kernel** (NHWC GroupNorm backward) may be copied in with its BSD
-   notice.
+   notice. (Reading it showed it runs on none of our cards, so K-1 in §4.12 is
+   our own kernel; only its barrier lines would be copied, if at all.)
 6. **fp8 base allowed** only if the trained LoRA works on every other worker
    with no runtime conversion.
 7. **Datasets ≤ 1000 images.** The dataset and checkpoints are deleted once
@@ -373,6 +374,11 @@ caption.
 9. **Hardware targets:** RTX 40-series (Ada, sm_89) and RTX 50-series (consumer
    Blackwell, sm_120) are required. The RTX 3090 Ti (Ampere, sm_86) is desired,
    at lower priority.
+10. **Training is rare; generation is the card's normal job.** When a training
+    job ends (done, failed or cancelled), the card returns to image and video
+    work immediately. Nothing of training stays on the card or in host memory
+    after the job (§4.10), and nothing is reserved for training while no
+    training job exists.
 
 ### 3.1 Hardware matrix (decision 9)
 
@@ -433,7 +439,7 @@ job must (`job.hpp:248-250`):
 1  train_<fam>_cache_latents   GPU   VAE encode of every image (all buckets)
 2  train_<fam>_cache_text      GPU   text encode of every caption variant
                                      (Anima: + llm_adapter context, §4.6)
-3..3+S-1  train_<fam>_segment_i GPU  K_i optimizer steps each, after(i-1)
+3..3+S-1  train_<fam>_segment   GPU  K_i optimizer steps each, after(i-1)
 3+S       train_<fam>_export   CPU/Atomic  final file + result
 ```
 
@@ -448,13 +454,20 @@ job must (`job.hpp:248-250`):
   `stage_resource_plan.cpp:195-271`) cannot be used.
   - The claim must carry the exact optimizer-step count, `params.steps`
     (required). The bot computes it from images × repeats × epochs / batch.
-  - `S = ceil(steps / K)`. K comes from the observed per-step runtime of this
-    stage op tag: `global_traffic_stats().observed_op_runtime_ms(op, …, 0.95)`
-    (the same statistic the watchdog uses, `work_queue.cpp:1347-1349`) divided by
-    the previous segment's step count, targeting `[training]
-    segment_target_seconds`.
+  - `S = ceil(steps / K)`.
+  - Every segment of a family uses **one op tag**, `train_<fam>_segment` (the
+    index is only in the stage id), so the watchdog's per-tag statistic
+    (`work_queue.cpp:1347-1349`) aggregates across segments.
+  - K targets `[training] segment_target_seconds`. The per-step time comes from
+    a new traffic statistic recorded by each finished segment (segment runtime
+    ÷ its step count, keyed `train_<fam>_step`). The existing
+    `observed_op_runtime_ms` is per stage, not per step, so it cannot be used
+    for this directly.
   - With no history, K = `[training] segment_steps`.
   - Both are new INI settings (INI only).
+  - `segment_target_seconds` must stay far below the running-stage watchdog
+    floor of 1800 s (`work_queue.cpp:1228`, `:1347-1355`); the config loader
+    rejects a value above a third of it.
 - A segment covers a contiguous range of scheduled steps and may span several
   bucket shapes. The prep schedule orders batches to minimise shape changes.
   The segment's plan is the exact replay of **every distinct shape** in its
@@ -477,6 +490,12 @@ job must (`job.hpp:248-250`):
     stages' planning.
 - **`TrainCacheLatentsStage`**, **`TrainCacheTextStage`**,
   **`TrainSegmentStage`**, **`TrainExportStage`**.
+- **Roles are overridden explicitly.** `Stage::role()` is virtual and defaults
+  to a substring scan of the op tag (`stage.hpp:249`, `stage_role.hpp:12-25`).
+  By that scan no `train_*` tag is `Prep` (it needs `bake` or `_load`), so:
+  - `TrainPrepStage` and `TrainExportStage` return `StageRole::Prep` (CPU lane;
+    they count against the bake lane, `scheduler_driver.cpp:606-608`);
+  - the cache and segment stages return `StageRole::Atomic`.
 - All of them:
   - declare `keep_set` (`stage.hpp:142`);
   - implement `resource_plans` (§4.5) and `retriable()` true;
@@ -495,9 +514,14 @@ job must (`job.hpp:248-250`):
 - Training capabilities are **opt-in**. They are derived only when listed in a
   new per-GPU key, `allow_capabilities = sdxl_train, anima_train`. Then
   `deny_capabilities` subtracts as usual (`config.cpp:297-299`).
-- Add both to `known_capabilities` (`config.cpp:315-327`) and to the advertised
-  capability lists, so the bot routes training only to cards that have the
-  capability.
+- The fence is **default-deny**: a `train_sdxl_*` / `train_anima_*` stage is
+  refused unless the card's `allow_capabilities` lists that capability. This
+  matters because an empty `allow_ops` allows every leaf op
+  (`config.cpp:168`), so without the fence every card would accept training.
+- Add both to `known_capabilities` (`config.cpp:315-327`) and to
+  `conditional_capabilities` (`config.cpp:341-344`), so a card without the
+  capability does not advertise it at all, and the bot routes training only to
+  cards that have it.
 - `canonical_gate_op`: map `train_*` to a new leaf `train_step`, checked
   **before** the generic `encode`/`decode`/`sample` substring rules
   (`config.cpp:78-107`), so a training cache stage is never mistaken for a
@@ -523,6 +547,25 @@ job must (`job.hpp:248-250`):
 - The reservation persists across segment gaps (existing behaviour,
   `gpu.cpp:1138-1144`, `:1548-1592`), so the card stays exclusive between
   segments.
+- **Getting the card (audit finding):** every stage claim inserts a job
+  reservation, whatever its family (`gpu.cpp:1138-1144`), so "no other
+  reservation" is a sound test for an empty card. But on a busy card that test
+  alone never passes: other jobs keep overlapping, and a Free-tier training job
+  never forces. Training therefore drains its card, as video does:
+  - a new `reconcile_train_demand`, modelled on `reconcile_video_demand`
+    (`scheduler_driver.cpp:326-480`), picks one card with the needed training
+    capability for each waiting `TrainJob` and sets `train_demanded` on it;
+  - while set, `accepts_job_family` and `try_claim_stage` refuse every job
+    that does not already hold a reservation on that card. Jobs already there
+    finish their DAGs; nothing new starts;
+  - a card that is a video drain target is not chosen, and the reverse;
+  - the flag clears as soon as no training job wants the card.
+- **Giving the card back (owner decision 10):** at the training job's terminal
+  transition, in this order: clear `train_demanded`, release the reservation
+  (`mark_job_reservation_terminal`, `gpu.cpp:1573-1592`), free the training
+  components (§4.10), wake the scheduler. The base model the job trained on
+  stays resident as an ordinary evictable copy, which is what generation would
+  want next anyway.
 - **Video waits:**
   - `video_demanded()` does not refuse later segments of an already-reserved job
     (`gpu.cpp:1091-1095` exempts reserved jobs).
@@ -663,8 +706,8 @@ job must (`job.hpp:248-250`):
     LLM-adapter context `[512, 1024]` (frozen adapter, §4.6).
   - Dtype is the inference dtype.
 - `payload` = hash(dataset sha256, VAE payload, text-encoder payload(s),
-  bucket table, caption variants, dtype). A second job on the same dataset and
-  base gets real sharing credit.
+  bucket table, caption variants, dtype). It is freed when its job ends
+  (decision 10), so it is not kept for a later job.
 - Allocated by the cache stages exactly as in WP-8 (durable, named tenant,
   `adopt`).
 - Host master: written D2H at the end of each cache stage, so an eviction costs
@@ -962,6 +1005,20 @@ On `result_ack` of the final result, or on cancel/terminal failure, delete by
 
 Prep rejects more than 1000 images as terminal `ParamInvalid`.
 
+**Immediate release at terminal (owner decision 10).** At the job's terminal
+transition, without waiting for `result_ack` or for eviction pressure:
+- the `TrainState` and `TrainCache` rows are unloaded and their spans freed
+  (they are not left as evictable residents);
+- published graph pools for the job's captured steps are released;
+- the pinned host masters are freed (`cudaFreeHost`) and the job's holds drop,
+  which returns the host reservations;
+- the drain flag and reservation are released (§4.2), and the scheduler is
+  woken.
+
+Only the files wait for `result_ack`. There is no standing training pool, no
+reserved VRAM and no reserved host memory while no training job exists; the
+`[training]` INI section holds limits and targets only.
+
 ### 4.11 Performance (designed in; measured against a reference trainer)
 
 - No second copy of the base: the shared resident copy is credited.
@@ -1087,7 +1144,7 @@ attention) are:
 | SDXL ResBlock | GroupNorm+SiLU (`unet.cpp:119`, `:124`, `:899`) | 3 + 2 allocations (`group_norm_nhwc.cu:139-153`, `:174-175`) | yes, forward only |
 | SDXL transformer | LayerNorm ×3, residual add ×3 (`unet.cpp:410-412`) | ATen | no |
 | SDXL feed-forward | GEGLU (`unet.cpp:362`) | 1 | yes, forward only |
-| SDXL fp8 linear | dynamic activation quantise (`fp8_quant.cu:212-266`) | 4 (zero-fill, amax, scale, quantise); activation read twice | partly |
+| fp8 linear, dynamic path (training, WP-14) | dynamic activation quantise (`fp8_quant.cu:212-266`) | 4 (zero-fill, amax, scale, quantise); activation read twice | partly |
 | Anima block ×3 | fp32 LayerNorm + modulate (`cosmos_dit.cpp:275`, `:282`, `:289`; `dit_common.cpp:44-47`) | upcast, layer_norm, downcast, add, mul, add | **none** |
 | Anima attention | q/k RMSNorm (`qwen3_encoder.hpp:28-34`) then RoPE (`cosmos_dit.cpp:44-56`) | ~8 + ~8 per tensor, several fp32 temporaries 2× the activation | **none** |
 | Anima residual | `addcmul` gate (`cosmos_dit.cpp:277`) | 1 | native |
@@ -1113,8 +1170,10 @@ largest gap found, and fixing it speeds up inference as well.
    - `swiglu_fused` has no fp32 case while `geglu_fused` does (`:327-339`);
    - no backward for any of them.
 3. **`fp8_quant.cu` `quantize_dynamic`:** four launches and two reads of the
-   activation per promoted linear; SDXL has 630 promoted linears
-   (`fp8_quant.cu:272`), so about 2500 launches per forward.
+   activation per call. SDXL and Anima inference normally use the calibrated
+   static scale (one launch), so they do not pay this; training does, because
+   WP-14 uses the dynamic path for every promoted linear (a code comment at
+   `fp8_quant.cu:272` puts the SDXL count at 630, to be re-counted).
 4. **`attention_kernel_plan.cu`:** mirrors only the forward CUTLASS kernel
    candidates (`:27-29`). Backward candidates (`kernels/cutlassB.h`,
    `kernel_backward.h` in the installed libtorch) are not mirrored, so backward
@@ -1391,6 +1450,7 @@ A base in one of those formats trains through WP-14 option (b).
 | 8 | `TrainState` / `TrainCache` subkinds and tenancies, host masters, commit protocol | `model.hpp` (subkinds), new `train_state.{hpp,cpp}`, `model_cache.*` use |
 | 9 | `TrainJob`, params, DAG, stages, plans | `job.hpp`, new `train_job.{hpp,cpp}`, `train_stages.cpp`, `train_resource_plan.cpp` |
 | 10 | Capabilities, op gate, policy family, exclusivity, video, affinity | `config.cpp/hpp`, `gpu.cpp/hpp`, `scheduler.cpp/hpp`, `scheduler_driver.cpp`, `main.cpp`, `job.hpp` |
+| 10b | Train drain (`reconcile_train_demand`, `train_demanded` gates) and immediate release at terminal (decision 10) | `scheduler_driver.cpp`, `gpu.cpp/hpp`, `train_job.cpp`, `train_state.cpp` |
 | 11 | Protocol: claim kind, dataset PUT, events, checkpoint frame, welcome | `http_server.cpp`, `dispatcher.hpp` |
 | 12 | Writer, checkpoints, resume, cleanup | new `train_export.cpp`, `safetensors_writer` use |
 | 13 | Graph capture alternative for training segments (on WP-22; redesign `CudaGraphSession` routing/capture mode only if capture exposes a further blocker) | `train_resource_plan.cpp`, `cuda_graph_session.{hpp,cpp}`, `cuda_allocator.cpp` |
@@ -1422,7 +1482,13 @@ large cards.
    - cancel stops at a step boundary;
    - a burrow restart resumes from the last committed segment;
    - cleanup removes exactly the job's files.
-6. **Performance:** samples/s at least equal to the reference trainer on the
+6. **Getting and returning the card (decision 10):**
+   - on a card with continuous generation traffic, a queued training job
+     starts once the jobs already on the card finish;
+   - after the training job ends, the next generation stage claims the card
+     without any eviction of training state, and no training bytes remain in
+     the arena or the host pool.
+7. **Performance:** samples/s at least equal to the reference trainer on the
    same card and settings. The graph alternative must capture and replay
    successfully on both test cards and be measured against eager; a capture
    failure is a defect to redesign (WP-17), not an accepted fallback.

@@ -1115,6 +1115,9 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.training.segment_target_seconds = get_or<int>(*s, "segment_target_seconds", c.training.segment_target_seconds);
         c.training.max_images             = get_or<int>(*s, "max_images",             c.training.max_images);
         c.training.dataset_max_mib        = get_or<int>(*s, "dataset_max_mib",        c.training.dataset_max_mib);
+        c.training.retention_hours        = get_or<int>(*s, "retention_hours",        c.training.retention_hours);
+        if (c.training.retention_hours < 1)
+            throw std::runtime_error("training.retention_hours must be >= 1");
         if (c.training.segment_steps < 1)
             throw std::runtime_error("training.segment_steps must be >= 1");
         // A running stage is reaped after max(5 x observed p95, 1800 s); a

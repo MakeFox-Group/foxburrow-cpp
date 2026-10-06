@@ -692,6 +692,9 @@ struct TrainingConfig {
     int segment_target_seconds = 120;
     int max_images = 1000;
     int dataset_max_mib = 4096;
+    // A dataset or job directory that was never released (a restart, a result
+    // never acknowledged, a failure never resumed) is removed after this.
+    int retention_hours = 72;
 };
 
 struct MinimaxH3Config_ {

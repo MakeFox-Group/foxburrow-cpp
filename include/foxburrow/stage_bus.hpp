@@ -79,6 +79,11 @@ void publish_stage_timing(const std::string& stage_id, const std::string& job_id
 // ms + the true wall start) that previously existed only in the [gpu-N] "billed" log line.
 struct StageTimingRecord;
 void publish_stage_timing(const StageTimingRecord& rec);
+// A running training segment's progress; a no-op without an event bus.
+struct TrainProgress;
+void publish_train_progress(const TrainProgress& progress);
+struct TrainPreview;
+void publish_train_preview(const TrainPreview& preview);
 
 // At-output LoRA apply timing (z-image DiT). apply_one_zimage_lora_to_block calls add_lora_apply_us with
 // its measured µs (interleaved per-block per-step); the stage calls emit_lora_apply_timing once after the

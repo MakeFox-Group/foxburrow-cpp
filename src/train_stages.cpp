@@ -8,6 +8,7 @@
 #include "foxburrow/cosmos_dit.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/events.hpp"
 #include "foxburrow/image_family_resource_plan.hpp"
 #include "foxburrow/prepared_generate_model.hpp"
 #include "foxburrow/shared_module_guard.hpp"
@@ -154,6 +155,39 @@ void log_training_plans(const TrainJob& job, const char* op, const Gpu& card,
                      plan.operator_invocations);
 }
 
+// Writes one preview image into the job's directory, records it for the job's
+// release, and announces it (a `train_preview` frame names it; the image is
+// read from the job's preview route).
+void write_preview(const TrainJob& job, const std::string& tag, int sample, int width, int height,
+                   std::span<const std::uint8_t> rgb) {
+    const auto directory = train_job_directory(job.id()) / "previews";
+    std::filesystem::create_directories(directory);
+    const auto name = tag + "_" + std::to_string(sample) + ".png";
+    const auto path = directory / name;
+    const auto png = encode_png_rgb(width, height, rgb);
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+        if (!out) throw std::runtime_error("cannot write training preview image");
+    }
+    TrainPreview preview;
+    {
+        std::lock_guard lock(job.run()->mu);
+        job.run()->files.push_back(path);
+        preview.step = job.run()->state.step;
+    }
+    spdlog::info("[train] job={} preview {} sample={} -> {}", job.id(), tag, sample, path.string());
+    preview.job_id = job.id();
+    preview.attempt_id = job.attempt_id();
+    preview.tag = tag;
+    preview.sample = sample;
+    preview.name = name;
+    preview.bytes = png.size();
+    preview.width = width;
+    preview.height = height;
+    publish_train_preview(preview);
+}
+
 // Runs optimizer steps [begin, end) of a job on `denoiser`. `loss` builds one
 // scheduled step's batch and returns its scalar loss; it runs with gradients
 // recorded on this thread and the step's adapters bound. Uploads the committed
@@ -181,6 +215,7 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
     if (!scaled) host.loss_scale = 1.0;
     const auto total_steps = static_cast<std::int64_t>(dataset.steps.size());
     const auto segment_begin = std::chrono::steady_clock::now();
+    std::int64_t segment_samples = 0;
 
     for (int index = begin; index < end; ++index) {
         throw_if_cancelled();
@@ -218,10 +253,29 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
                 throw std::runtime_error("training loss scale collapsed: gradients are not finite");
             --index;   // the scheduled step has not been taken; run it again at the lower scale
         }
-        if ((index - begin) % 10 == 0 || index + 1 == end)
+        if (stepped) segment_samples += static_cast<std::int64_t>(step.images.size());
+        if ((index - begin) % 10 == 0 || index + 1 == end) {
             spdlog::info("[train] job={} step={}/{} epoch={} loss={:.5f} loss_ema={:.5f} lr={:.3e} scale={}",
                          job.id(), host.step, total_steps, step.epoch, loss_value, host.loss_ema, lr,
                          host.loss_scale);
+            if (const auto context = current_stage_load_context(); context.active) {
+                TrainProgress progress;
+                progress.stage_id = context.stage_id;
+                progress.job_id = context.job_id;
+                progress.gpu_index = context.gpu_index;
+                progress.attempt_id = context.attempt_id;
+                progress.step = host.step;
+                progress.total_steps = total_steps;
+                progress.epoch = step.epoch;
+                progress.loss = loss_value;
+                progress.loss_ema = host.loss_ema;
+                progress.lr = lr;
+                const double seconds = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - segment_begin).count();
+                progress.samples_per_s = seconds > 0.0 ? static_cast<double>(segment_samples) / seconds : 0.0;
+                publish_train_progress(progress);
+            }
+        }
         report_step(index + 1 - begin, end - begin);
     }
 
@@ -1097,17 +1151,8 @@ public:
         auto* pipeline = sdxl_pipeline_for(lane, request);
         pipeline->set_stage_keep(keep_tokens(lane.card()));
         const auto image = pipeline->vae_decode_x_final(latent, sample.width, sample.height, request);
-        const auto directory = train_data_root() / "jobs" / job->id() / "previews";
-        std::filesystem::create_directories(directory);
-        const auto path = directory / (tag_ + "_" + std::to_string(sample_) + ".png");
-        const auto png = encode_png_rgb(image.width, image.height,
-            std::span<const std::uint8_t>(image.rgb.data(), image.rgb.size()));
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
-        if (!out) throw std::runtime_error("cannot write training preview image");
-        std::lock_guard lock(job->run()->mu);
-        job->run()->sample_files.push_back(path.string());
-        spdlog::info("[train] job={} preview {} sample={} -> {}", job->id(), tag_, sample_, path.string());
+        write_preview(*job, tag_, sample_, image.width, image.height,
+                      std::span<const std::uint8_t>(image.rgb.data(), image.rgb.size()));
     }
 private:
     int sample_;
@@ -1683,17 +1728,8 @@ public:
         auto* pipeline = anima_pipeline_for(lane, request);
         pipeline->set_stage_keep(keep_tokens(lane.card()));
         const auto image = pipeline->stage_pack_image(request, pipeline->stage_vae_decode(request, latent));
-        const auto directory = train_data_root() / "jobs" / job->id() / "previews";
-        std::filesystem::create_directories(directory);
-        const auto path = directory / (tag_ + "_" + std::to_string(sample_) + ".png");
-        const auto png = encode_png_rgb(image.width, image.height,
-            std::span<const std::uint8_t>(image.rgb.data(), image.rgb.size()));
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
-        if (!out) throw std::runtime_error("cannot write training preview image");
-        std::lock_guard lock(job->run()->mu);
-        job->run()->sample_files.push_back(path.string());
-        spdlog::info("[train] job={} preview {} sample={} -> {}", job->id(), tag_, sample_, path.string());
+        write_preview(*job, tag_, sample_, image.width, image.height,
+                      std::span<const std::uint8_t>(image.rgb.data(), image.rgb.size()));
     }
 private:
     int sample_;
@@ -1705,9 +1741,9 @@ private:
 // ---------------------------------------------------------------------------
 // Round trip of an exported file through the loader that will serve it. The
 // file is read back from disk and merged by the production LoRA bake into a
-// zero weight for every adapted layer; the result must be the weight change
-// the training forward applied for that layer, computed here by pushing an
-// identity through the training adapter built from the same file tensors. A
+// zero weight for every adapted layer; the result must act on inputs as the
+// training forward's adapter did, checked on random inputs pushed through
+// both the merged weight and the training adapter built from the file. A
 // layer the bake does not recognise, or one it reconstructs differently, fails
 // the job: a file that trains well and loads wrong is not a result.
 void verify_export(const TrainJob& job, const std::filesystem::path& path, const TrainState& state) {
@@ -1735,6 +1771,9 @@ void verify_export(const TrainJob& job, const std::filesystem::path& path, const
     }
     double worst = 0.0;
     std::string worst_module;
+    constexpr std::int64_t kProbes = 8;
+    auto generator = at::make_generator<at::CPUGeneratorImpl>(0x7a11'5eedULL);
+    std::map<std::pair<std::int64_t, std::int64_t>, torch::Tensor> zeros;
     for (const auto& entry : state.adapters) {
         train::Adapter adapter;
         adapter.kind = entry.kind;
@@ -1747,16 +1786,21 @@ void verify_export(const TrainJob& job, const std::filesystem::path& path, const
         adapter.down = get("down"); adapter.up = get("up");
         adapter.w1 = get("w1"); adapter.w1a = get("w1a"); adapter.w1b = get("w1b");
         adapter.w2 = get("w2"); adapter.w2a = get("w2a"); adapter.w2b = get("w2b");
-        // identity @ dW^T is dW^T.
-        const auto trained = train::apply_linear_adapter(adapter, torch::eye(entry.in),
-            torch::zeros({entry.in, entry.out}), {}, {}).t();
-        const auto loaded = baked_lora_row_delta(lora, "lora_unet_", entry.module + ".weight",
-                                                 {entry.out, entry.in});
+        // One zero weight per layer shape, shared: the bake copies its input.
+        auto& zero = zeros[{entry.out, entry.in}];
+        if (!zero.defined()) zero = torch::zeros({entry.out, entry.in});
+        const auto loaded = baked_lora_row_delta(lora, "lora_unet_", entry.module + ".weight", zero);
         if (!loaded.defined())
             throw std::runtime_error("training export: the LoRA loader does not recognise the adapter of "
                 + entry.module);
+        // The two are compared through what they do to a few random inputs:
+        // x @ dW^T from the merged weight, and the adapter's own output for x.
+        const auto probes = torch::randn({kProbes, entry.in}, generator);
+        const auto trained = train::apply_linear_adapter(adapter, probes,
+            torch::zeros({kProbes, entry.out}), {}, {});
+        const auto merged = torch::linear(probes, loaded);
         const double reference = trained.abs().max().item<double>();
-        const double error = (loaded - trained).abs().max().item<double>();
+        const double error = (merged - trained).abs().max().item<double>();
         const double relative = reference > 0.0 ? error / reference : error;
         if (relative > worst) {
             worst = relative;
@@ -1805,16 +1849,20 @@ public:
             {"ss_network_dim", std::to_string(params.adapter.rank)},
             {"ss_network_alpha", std::to_string(params.adapter.alpha)},
             {"ss_base_model", params.model},
+            {"ss_output_name", params.output_name},
             {"ss_steps", std::to_string(state.step)},
             {"ss_dataset_sha256", params.dataset_sha256},
             {"modelspec.architecture", params.family == ModelFamily::SDXL
                 ? "stable-diffusion-xl-v1-base/lora" : "anima/lora"},
         };
-        const auto directory = train_data_root() / "jobs" / job->id();
+        const auto directory = train_job_directory(job->id());
         std::filesystem::create_directories(directory);
-        const auto stem = params.output_name.empty() ? std::string("lora") : params.output_name;
-        const auto path = directory / (stem + ".safetensors");
+        const auto path = directory / "result.safetensors";
         safetensors_write(path, tensors, metadata);
+        {
+            std::lock_guard lock(job->run()->mu);
+            job->run()->files.push_back(path);
+        }
         verify_export(*job, path, state);
         std::ifstream in(path, std::ios::binary);
         JobResult result;

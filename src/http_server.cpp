@@ -986,6 +986,15 @@ public:
         return info;
     }
 
+    // The submitter of a job that is still running (an intermediate delivery;
+    // the terminal one takes the record with pop_submitter).
+    std::optional<SubmitterInfo> find_submitter(const std::string& job_id) {
+        std::lock_guard<std::mutex> lk(submit_mu_);
+        auto it = submitters_.find(job_id);
+        if (it == submitters_.end()) return std::nullopt;
+        return it->second;
+    }
+
     std::size_t size() {
         std::lock_guard<std::mutex> lk(mu_);
         return sessions_.size();
@@ -1520,6 +1529,50 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     done["type"]         = "inventory_done";
     done["loras_total"]  = all_loras.size();
     session.push_json(done);
+}
+
+// Live training jobs and the datasets they read, for the two decisions that
+// must not touch them: releasing a dataset another job still uses, and the
+// retention sweep.
+struct LiveTraining {
+    std::set<std::string> jobs, datasets;
+};
+LiveTraining live_training(const foxburrow::Job* except = nullptr) {
+    LiveTraining live;
+    for (const auto& other : foxburrow::WorkQueue::instance().list_jobs()) {
+        if (other.get() == except || other->kind() != foxburrow::JobKind::Train) continue;
+        // A finished job keeps its files until its result is acknowledged.
+        const auto state = other->state();
+        if (state == foxburrow::JobState::Failed || state == foxburrow::JobState::Cancelled) continue;
+        live.jobs.insert(other->id());
+        if (state == foxburrow::JobState::Done) continue;
+        if (const auto* train = dynamic_cast<const foxburrow::TrainJob*>(other.get()))
+            live.datasets.insert(train->train().dataset_sha256);
+    }
+    return live;
+}
+
+// Release of a training job's files (owner decision 7): when its result has
+// been acknowledged, when it was cancelled, or when it failed in a way no
+// retry can resume. Everything the job wrote goes, and its dataset too unless
+// another live training job reads the same one.
+void release_training_files(const std::shared_ptr<foxburrow::Job>& job) {
+    const auto train = std::dynamic_pointer_cast<foxburrow::TrainJob>(job);
+    if (!train) return;
+    try {
+        std::vector<std::filesystem::path> files;
+        {
+            std::lock_guard lock(train->run()->mu);
+            files = train->run()->files;
+        }
+        foxburrow::remove_train_job_files(train->id(), files);
+        const auto& dataset = train->train().dataset_sha256;
+        if (!live_training(job.get()).datasets.count(dataset))
+            foxburrow::remove_train_dataset(dataset);
+        spdlog::info("[train] job={} released {} file(s) and its dataset", train->id(), files.size());
+    } catch (const std::exception& error) {
+        spdlog::warn("[train] job={} file release failed: {}", job->id(), error.what());
+    }
 }
 
 // Push the result of a finished job back to its submitting session.
@@ -2175,6 +2228,18 @@ void ws_handle_claim(WSSession& session,
             // the whole step schedule here, so the job's stage graph and every
             // plan know their shapes before anything is decoded.
             auto train = foxburrow::parse_train_params(params);
+            // The job id names a directory; refuse one that is not a plain name.
+            (void)foxburrow::train_job_directory(job_id);
+            {
+                // This claim's dataset counts as in use from here on.
+                std::error_code touch_error;
+                std::filesystem::last_write_time(foxburrow::train_dataset_path(train.dataset_sha256),
+                    std::filesystem::file_time_type::clock::now(), touch_error);
+                const auto live = live_training();
+                const auto swept = foxburrow::sweep_train_data(
+                    std::chrono::hours(foxburrow::training_tuning().retention_hours), live.jobs, live.datasets);
+                if (swept) spdlog::info("[train] retention sweep removed {} file(s)", swept);
+            }
             auto entry = dispatcher.registry().find_checkpoint(train.model);
             if (!entry || entry->status != foxburrow::HashStatus::Ready)
                 return err("model_not_ready", "checkpoint '" + train.model
@@ -4542,6 +4607,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                 ok = rm.revision == cred->revision &&
                      foxburrow::secret_equals(rm.secret, cred->secret) &&
                      foxburrow::WorkQueue::instance().release_result(jid, cred->revision);
+                if (ok) release_training_files(jp);
             }
         }
         nlohmann::json a;
@@ -4810,6 +4876,33 @@ void handle_one_request(
                                                rp.substr(kDatasetPrefix.size()), conn_id))
                         break;
                     continue;
+                }
+                // Whether a dataset is already here, so a client need not send
+                // a container this burrow holds. Asking restarts its retention.
+                if (hparser.get().method() == http::verb::get
+                    && rp.rfind(kDatasetPrefix, 0) == 0) {
+                    nlohmann::json body;
+                    auto status = http::status::ok;
+                    try {
+                        const auto path = foxburrow::train_dataset_path(rp.substr(kDatasetPrefix.size()));
+                        std::error_code fec;
+                        const auto bytes = std::filesystem::file_size(path, fec);
+                        if (fec) {
+                            status = http::status::not_found;
+                            body["ok"] = false; body["present"] = false; body["code"] = "no_such_dataset";
+                        } else {
+                            std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), fec);
+                            body["ok"] = true; body["present"] = true; body["bytes"] = bytes;
+                        }
+                    } catch (const std::exception& e) {
+                        status = http::status::bad_request;
+                        body["ok"] = false; body["error"] = e.what(); body["code"] = "bad_args";
+                    }
+                    auto r = make_json_response<http::string_body>(hparser.get().version(), false, body);
+                    r.result(status);
+                    r.prepare_payload();
+                    write_http(socket, r, ec);
+                    break;
                 }
             }
 
@@ -6920,7 +7013,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                         const std::string& stage = "",
                         int progress_pct = -1,
                         double queue_ms = -1.0,
-                        double exec_ms = -1.0) {
+                        double exec_ms = -1.0,
+                        const nlohmann::json& extra = nlohmann::json()) {
         if (progress_pct >= 0) {
             std::lock_guard<std::mutex> lk(progress_floor->mu);
             auto& hi = progress_floor->high[id];
@@ -6969,6 +7063,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // previously log-only in work_queue's per-job [rtt] line. Absent when not measured.
         if (queue_ms >= 0.0)    f["queue_ms"] = queue_ms;
         if (exec_ms  >= 0.0)    f["exec_ms"]  = exec_ms;
+        // Kind-specific fields (a training job's step, epoch, loss, ...).
+        if (extra.is_object())  f.update(extra);
         return json_dump(f);   // replace-on-bad-UTF-8: a raw dump() threw inside the bus subscriber
     };
     bus.subscribe<JobSubmitted>([frame_for](const JobSubmitted& ev) {
@@ -7016,6 +7112,64 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                       foxburrow::to_string(foxburrow::stage_kind_from_op_tag(op)),
                       stage_progress_pct(op)));
         StatusBroadcaster::get().notify_dirty();
+    });
+    // TrainProgress → a `running` job_event carrying where the training is:
+    // step, total_steps, epoch, loss, loss_ema, lr, samples_per_s. The bar is
+    // the share of optimizer steps taken (monotonic through frame_for).
+    bus.subscribe<TrainProgress>([frame_for](const TrainProgress& ev) {
+        std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        if (!j || j->attempt_id() != ev.attempt_id || terminal_job_state(j->state())) return;
+        nlohmann::json extra;
+        extra["step"]          = ev.step;
+        extra["total_steps"]   = ev.total_steps;
+        extra["epoch"]         = ev.epoch;
+        extra["loss"]          = ev.loss;
+        extra["loss_ema"]      = ev.loss_ema;
+        extra["lr"]            = ev.lr;
+        extra["samples_per_s"] = ev.samples_per_s;
+        const int percent = ev.total_steps > 0
+            ? static_cast<int>(std::min<std::int64_t>(99, ev.step * 100 / ev.total_steps)) : -1;
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
+            frame_for(ev.job_id, std::string(foxburrow::to_string(j->kind())), "running", "running",
+                      ev.gpu_index, foxburrow::to_string(StageKind::TRAIN), percent, -1.0, -1.0, extra));
+    });
+    // TrainPreview → a `train_preview` frame to the submitting session,
+    // immediately followed by the PNG as one binary frame (the same pairing
+    // as result_ready). A preview that cannot be delivered is not retried:
+    // the next one supersedes it and the job does not wait for a reader.
+    bus.subscribe<TrainPreview>([](const TrainPreview& ev) {
+        std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        if (!j || j->attempt_id() != ev.attempt_id || terminal_job_state(j->state())) return;
+        nlohmann::json f;
+        f["type"]         = "train_preview";
+        f["ts_ms"]        = foxburrow::now_utc_ms();
+        f["job_id"]       = ev.job_id;
+        f["tag"]          = ev.tag;
+        f["sample"]       = ev.sample;
+        f["name"]         = ev.name;
+        f["step"]         = ev.step;
+        f["width"]        = ev.width;
+        f["height"]       = ev.height;
+        f["bytes"]        = ev.bytes;
+        f["content_type"] = "image/png";
+        const auto info = WSManager::get().find_submitter(ev.job_id);
+        const auto session = info ? info->session.lock() : nullptr;
+        if (!session) return;
+        std::string png;
+        try {
+            std::ifstream in(foxburrow::train_job_directory(ev.job_id) / "previews" / ev.name,
+                             std::ios::binary);
+            png.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        } catch (const std::exception&) {
+            return;
+        }
+        if (png.size() != ev.bytes) return;
+        f["req_id"]    = info->req_id;
+        f["epoch_gen"] = info->epoch.gen;
+        f["epoch_seq"] = info->epoch.seq;
+        session->push_text_then_binary(json_dump(f), std::move(png));
     });
     // ComponentLoadStarted → a `running` job_event with a "loading <component>" stage label, so a
     // card grinding a model in (cold checkpoint disk read ~30-60s, or a component H2D ~3-5s) shows
@@ -7192,6 +7346,12 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // After the live delivery — see the JobDone note (audit HIGH).
         outbox_note_terminal(ev.job_id, "failed", term_epoch, ev.error,
                              std::string(foxburrow::to_string(ev.error_class)));
+        // A failure a retry could resume keeps the dataset and the committed
+        // state; one that no retry can change releases them now.
+        if (ev.error_class == foxburrow::ErrorClass::ParamInvalid ||
+            ev.error_class == foxburrow::ErrorClass::ModelNotFound ||
+            ev.error_class == foxburrow::ErrorClass::Cancelled)
+            release_training_files(j);
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobCancelled>([frame_for](const JobCancelled& ev) {
@@ -7211,6 +7371,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         }
         // After the live delivery — see the JobDone note (audit HIGH).
         outbox_note_terminal(ev.job_id, "cancelled", term_epoch);
+        release_training_files(j);
         StatusBroadcaster::get().notify_dirty();
     });
 

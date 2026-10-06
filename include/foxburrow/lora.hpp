@@ -123,12 +123,13 @@ std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack);
 
 // The fp32 change the production host bake makes to component weight `key`
-// (a row of `shape`) when it merges `lora` at strength 1, or an undefined
-// tensor when the file does not touch that row. For adapter types whose delta
-// does not depend on the base weight. Used to check an exported file against
-// the loader that will later serve it.
+// when it merges `lora` at strength 1: the bake of `zero`, an all-zero fp32
+// CPU weight of the row's shape (left untouched). An undefined tensor when
+// the file does not touch that row. For adapter types whose delta does not
+// depend on the base weight. Used to check an exported file against the
+// loader that will later serve it.
 torch::Tensor baked_lora_row_delta(const std::shared_ptr<const Weights>& lora,
-    const std::string& prefix, const std::string& key, const std::vector<int64_t>& shape);
+    const std::string& prefix, const std::string& key, const torch::Tensor& zero);
 
 struct HostBakeComponentPlan;
 Weights bake_loras_into_component(const Weights& clean,

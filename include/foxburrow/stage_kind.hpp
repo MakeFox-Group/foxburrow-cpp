@@ -34,6 +34,11 @@ enum class StageKind {
     XFER_OUT, XFER_IN,
     // atomic jobs (whole job is one operation)
     UPSCALE, TAG, CAPTION, BGREMOVE, VLM,
+    // LoRA training: dataset preparation, and a segment of optimizer steps.
+    // Only training jobs emit these. The bot's queue_stages ENUM needs both
+    // before the bot submits a training job (its cache, preview and export
+    // stages report the existing encode / denoise / decode / finalize kinds).
+    TRAIN_PREP, TRAIN,
     UNKNOWN
 };
 

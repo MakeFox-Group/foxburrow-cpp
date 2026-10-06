@@ -958,8 +958,18 @@ int main(int argc, char** argv) {
             training.segment_target_seconds = ini.training.segment_target_seconds;
             training.max_images = ini.training.max_images;
             training.dataset_max_bytes = static_cast<std::size_t>(ini.training.dataset_max_mib) << 20;
+            training.retention_hours = ini.training.retention_hours;
             foxburrow::set_train_data_root(ini.training.dir.empty()
                 ? ini.dirs.cache / "train" : ini.training.dir);
+            // No job survives a restart, so nothing is live: whatever the last
+            // process left unreleased goes once it is past retention.
+            try {
+                const auto swept = foxburrow::sweep_train_data(
+                    std::chrono::hours(training.retention_hours), {}, {});
+                if (swept) spdlog::info("[train] retention sweep removed {} file(s) at startup", swept);
+            } catch (const std::exception& error) {
+                spdlog::warn("[train] retention sweep failed: {}", error.what());
+            }
         }
         {
             auto& rt = foxburrow::runtime_tuning();

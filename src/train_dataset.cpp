@@ -112,6 +112,71 @@ std::filesystem::path train_dataset_path(const std::string& sha256) {
     return train_data_root() / "datasets" / (sha256 + ".fbds");
 }
 
+std::filesystem::path train_job_directory(const std::string& job_id) {
+    const bool plain = !job_id.empty() && job_id.size() <= 128
+        && std::all_of(job_id.begin(), job_id.end(), [](unsigned char c) {
+               return std::isalnum(c) || c == '-' || c == '_'; });
+    if (!plain)
+        throw std::runtime_error("invalid training job id (letters, digits, '-' and '_' only)");
+    return train_data_root() / "jobs" / job_id;
+}
+
+void remove_train_job_files(const std::string& job_id, const std::vector<std::filesystem::path>& files) {
+    std::error_code ignored;
+    for (const auto& file : files) std::filesystem::remove(file, ignored);
+    // remove() takes a directory only when it is empty, so a file this job
+    // did not record keeps its directory and is left for the sweep.
+    const auto directory = train_job_directory(job_id);
+    std::filesystem::remove(directory / "previews", ignored);
+    std::filesystem::remove(directory, ignored);
+}
+
+void remove_train_dataset(const std::string& sha256) {
+    std::error_code ignored;
+    std::filesystem::remove(train_dataset_path(sha256), ignored);
+}
+
+std::size_t sweep_train_data(std::chrono::seconds retention, const std::set<std::string>& live_jobs,
+                             const std::set<std::string>& live_datasets) {
+    namespace fs = std::filesystem;
+    const auto root = train_data_root();
+    const auto cutoff = fs::file_time_type::clock::now() - retention;
+    std::size_t removed = 0;
+    std::error_code error;
+    const auto stale = [&](const fs::path& file) {
+        const auto written = fs::last_write_time(file, error);
+        return !error && written < cutoff;
+    };
+    for (fs::directory_iterator entry(root / "datasets", error), end; !error && entry != end;
+         entry.increment(error)) {
+        const auto path = entry->path();
+        if (!entry->is_regular_file(error) || live_datasets.count(path.stem().string())) continue;
+        if (stale(path) && fs::remove(path, error)) ++removed;
+    }
+    for (fs::directory_iterator entry(root / "jobs", error), end; !error && entry != end;
+         entry.increment(error)) {
+        const auto directory = entry->path();
+        if (!entry->is_directory(error) || live_jobs.count(directory.filename().string())) continue;
+        // A job directory goes as a whole, once nothing in it is recent.
+        std::vector<fs::path> files, directories{directory};
+        bool recent = false;
+        for (fs::recursive_directory_iterator inner(directory, error), inner_end;
+             !error && inner != inner_end; inner.increment(error)) {
+            if (inner->is_directory(error)) directories.push_back(inner->path());
+            else {
+                files.push_back(inner->path());
+                recent = recent || !stale(inner->path());
+            }
+        }
+        if (recent || (files.empty() && !stale(directory))) continue;
+        for (const auto& file : files)
+            if (fs::remove(file, error)) ++removed;
+        for (auto inner = directories.rbegin(); inner != directories.rend(); ++inner)
+            fs::remove(*inner, error);
+    }
+    return removed;
+}
+
 TrainParams parse_train_params(const nlohmann::json& p) {
     TrainParams out;
     const auto family = field<std::string>(p, "family", "sdxl");

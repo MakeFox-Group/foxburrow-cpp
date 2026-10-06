@@ -60,6 +60,14 @@ def pack(image_dir: Path, out: Path) -> str:
 def upload(dataset: Path, http_base: str) -> str:
     content = dataset.read_bytes()
     digest = hashlib.sha256(content).hexdigest()
+    try:
+        with urlopen(Request(f"{http_base}/api/v1/datasets/{digest}"), timeout=30) as response:
+            if json.loads(response.read().decode()).get("present"):
+                print("upload: dataset already present")
+                return digest
+    except HTTPError as error:
+        if error.code != 404:
+            raise SystemExit(f"dataset query failed: {error.code} {error.read().decode()}")
     request = Request(f"{http_base}/api/v1/datasets/{digest}", data=content, method="PUT",
                       headers={"Content-Type": "application/octet-stream"})
     try:
@@ -89,11 +97,21 @@ async def train(url: str, params: dict, out: Path, job_id: str, deadline_s: floa
                                   "kind": "train", "params": params,
                                   "attempt_epoch": {"gen": 1, "seq": 1}, "payload_bytes": 0}))
         last_stage = None
+        preview = None
         try:
             while True:
                 frame = await asyncio.wait_for(ws.recv(), deadline_s - (time.monotonic() - started))
                 elapsed = time.monotonic() - started
                 if isinstance(frame, bytes):
+                    if preview:
+                        # The binary frame after a train_preview is that image.
+                        directory = out.parent / (out.stem + "_previews")
+                        directory.mkdir(parents=True, exist_ok=True)
+                        (directory / preview["name"]).write_bytes(frame)
+                        print(f"[{elapsed:8.1f}s] preview {preview['tag']} sample {preview['sample']} "
+                              f"step {preview['step']} -> {directory / preview['name']}")
+                        preview = None
+                        continue
                     if not metadata:
                         raise SystemExit("binary frame without result metadata")
                     out.write_bytes(frame)
@@ -110,12 +128,14 @@ async def train(url: str, params: dict, out: Path, job_id: str, deadline_s: floa
                     continue
                 if kind == "claim_ok":
                     print(f"[{elapsed:8.1f}s] accepted")
+                elif kind == "train_preview":
+                    preview = event
                 elif kind == "job_event":
-                    stage = event.get("stage_kind") or event.get("stage") or event.get("state")
-                    progress = event.get("progress")
-                    line = f"{stage} {progress}" if progress is not None else str(stage)
-                    extra = {k: event[k] for k in ("step", "total_steps", "epoch", "loss_ema", "lr")
-                             if k in event}
+                    stage = event.get("stage") or event.get("new_state")
+                    progress = event.get("progress_pct")
+                    line = f"{stage} {progress}%" if progress is not None else str(stage)
+                    extra = {k: event[k] for k in ("step", "total_steps", "epoch", "loss_ema", "lr",
+                                                   "samples_per_s") if k in event}
                     if line != last_stage or extra:
                         print(f"[{elapsed:8.1f}s] {line} {extra if extra else ''}")
                         last_stage = line

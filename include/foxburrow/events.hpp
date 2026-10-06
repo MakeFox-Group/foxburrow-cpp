@@ -463,6 +463,38 @@ struct StageStarted {
                           // this, NOT from parsing stage_id (so positional ids "<job>#<index>" are safe)
 };
 
+// Progress of a training job, published by the running segment every few
+// optimizer steps and at its end. Surfaced as a `running` job_event carrying
+// these fields, so a job that runs for many minutes shows where it is.
+struct TrainProgress {
+    std::string   stage_id;
+    std::string   job_id;
+    int           gpu_index = -1;
+    std::uint64_t attempt_id = 0;
+    std::int64_t  step = 0;           // optimizer steps committed so far in this run
+    std::int64_t  total_steps = 0;
+    int           epoch = 0;          // 0-based epoch of the last step taken
+    double        loss = 0.0;         // last step
+    double        loss_ema = 0.0;
+    double        lr = 0.0;
+    double        samples_per_s = 0.0;   // over the running segment so far
+};
+
+// A preview image a training job rendered with its adapters as they stand at
+// `step` ("base" is the untrained model). Surfaced as a `train_preview` frame;
+// the image itself is read from GET /api/v1/jobs/<job>/previews/<name> until
+// the job's files are released.
+struct TrainPreview {
+    std::string   job_id;
+    std::uint64_t attempt_id = 0;
+    std::string   tag;                // "base", "epoch<N>", "final"
+    int           sample = 0;         // index into the request's samples
+    std::string   name;               // file name under the job's previews
+    std::int64_t  step = 0;
+    std::size_t   bytes = 0;
+    int           width = 0, height = 0;
+};
+
 // Emitted when a stage loads a model component onto its GPU — surfaced to the bot/web as a
 // "loading <component>" pseudo-stage (e.g. "loading checkpoint" for the cold disk read, "loading
 // UNet"/"VAE" for the H2D) so the otherwise-frozen card shows what it's loading instead of a 30-60s

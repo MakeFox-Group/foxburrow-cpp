@@ -200,6 +200,14 @@ void publish_stage_timing(const StageTimingRecord& rec) {
     if (EventBus* bus = current_event_bus()) bus->publish(rec);
 }
 
+void publish_train_progress(const TrainProgress& progress) {
+    if (EventBus* bus = current_event_bus()) bus->publish(progress);
+}
+
+void publish_train_preview(const TrainPreview& preview) {
+    if (EventBus* bus = current_event_bus()) bus->publish(preview);
+}
+
 void add_lora_apply_us(std::int64_t us) {
     if (t_load_active && us > 0) t_lora_apply_us += us;
 }
@@ -481,12 +489,32 @@ const char* to_string(StageKind k) {
         case StageKind::CAPTION:          return "CAPTION";
         case StageKind::BGREMOVE:         return "BGREMOVE";
         case StageKind::VLM:              return "VLM";
+        case StageKind::TRAIN_PREP:       return "TRAIN_PREP";
+        case StageKind::TRAIN:            return "TRAIN";
         case StageKind::UNKNOWN:          return "UNKNOWN";
     }
     return "UNKNOWN";
 }
 
 StageKind stage_kind_from_op_tag(std::string_view op) {
+    // Training stages are train_<family>_<what>.
+    if (constexpr std::string_view train{"train_"}; op.substr(0, train.size()) == train) {
+        const auto ends_with = [&](std::string_view suffix) {
+            return op.size() >= suffix.size() && op.substr(op.size() - suffix.size()) == suffix;
+        };
+        // The host-storage preparation ahead of a GPU stage (<stage op>_load).
+        if (ends_with("_load"))           return StageKind::LOAD_CHECKPOINT;
+        if (ends_with("_prep"))           return StageKind::TRAIN_PREP;
+        if (ends_with("_segment"))        return StageKind::TRAIN;
+        if (ends_with("_cache_latents") ||
+            ends_with("_encode_latents")) return StageKind::VAE_ENCODE;
+        if (ends_with("_cache_text") ||
+            ends_with("_cache_context"))  return StageKind::TEXT_ENCODE;
+        if (ends_with("_preview_decode")) return StageKind::VAE_DECODE;
+        if (ends_with("_preview"))        return StageKind::DENOISE_BASE;
+        if (ends_with("_export"))         return StageKind::FINALIZE;
+        return StageKind::UNKNOWN;
+    }
     // EVERY family prefix must be listed. A missing one is silent: the tag keeps
     // its prefix, no suffix below matches, and the stage reports UNKNOWN -- which
     // is exactly what a "where did the time go" analysis has to throw away. `h3_`

@@ -13,11 +13,13 @@
 #include <nlohmann/json.hpp>
 #include <torch/torch.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -138,6 +140,22 @@ std::filesystem::path train_dataset_path(const std::string& sha256);
 std::filesystem::path train_data_root();
 void set_train_data_root(std::filesystem::path root);
 
+// <root>/jobs/<job id>: where a job writes its previews, its trainable-state
+// checkpoint and its result. The id comes from the claim, so it is checked to
+// be a plain name (letters, digits, '-', '_') before it becomes a path.
+std::filesystem::path train_job_directory(const std::string& job_id);
+
+// Release of a job's files (owner decision 7). Each removes exact paths: the
+// files the job recorded as it wrote them, then its two directories if empty.
+void remove_train_job_files(const std::string& job_id, const std::vector<std::filesystem::path>& files);
+void remove_train_dataset(const std::string& sha256);
+// What a job that never reached its release left behind (a burrow restart, a
+// result never acknowledged, a retryable failure never resumed): removes job
+// directories and datasets whose newest file is older than `retention`,
+// except those named live. Returns the number of files removed.
+std::size_t sweep_train_data(std::chrono::seconds retention, const std::set<std::string>& live_jobs,
+                             const std::set<std::string>& live_datasets);
+
 // Every trainable tensor is a slice of one flat fp32 vector, so the optimizer,
 // the gradient buffer and both moments are single contiguous tensors: an
 // optimizer step is a fixed handful of launches whatever the adapter count.
@@ -198,7 +216,7 @@ struct TrainRun {
     std::vector<AnimaTextRow> anima_text_rows;   // per prompt index
     struct SampleText { TextRow positive, negative; };
     std::vector<SampleText> sample_text;   // per TrainParams::samples entry
-    std::vector<std::string> sample_files; // preview images written so far
+    std::vector<std::filesystem::path> files;   // every file this attempt wrote, for its release
     TrainState state;
     std::vector<double> segment_step_ms;
 };
@@ -230,6 +248,7 @@ struct TrainingTuning {
     int segment_target_seconds = 120;
     std::size_t dataset_max_bytes = 4ULL << 30;
     int max_images = 1000;
+    int retention_hours = 72;              // unreleased datasets and job files are swept after this
 };
 TrainingTuning& training_tuning();
 

@@ -767,3 +767,4 @@ max_output_edge = 2048
 # segment_target_seconds = 120    # 10-600
 # max_images             = 1000
 # dataset_max_mib        = 4096
+# retention_hours        = 72     # unreleased datasets and job files are removed after this

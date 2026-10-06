@@ -2055,9 +2055,8 @@ HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::
 }
 
 torch::Tensor baked_lora_row_delta(const std::shared_ptr<const Weights>& lora,
-    const std::string& prefix, const std::string& key, const std::vector<int64_t>& shape) {
+    const std::string& prefix, const std::string& key, const torch::Tensor& zero) {
     torch::NoGradGuard no_grad;
-    const auto zero = torch::zeros(shape, torch::TensorOptions().dtype(torch::kFloat32));
     auto merged = bake_host_row(zero, key, prefix, {{lora, 1.0f}}, /*clip_g=*/false);
     g_tl_bake = {};
     return merged;

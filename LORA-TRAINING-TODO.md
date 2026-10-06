@@ -267,6 +267,16 @@ byte it uses still goes through the same plans and arena as SDXL.
     `WeightTenantScope`, the Meta trace and planning scopes, and the planned
     adapter scope. Allocations there would be funded to no owner, and managed
     convolutions would find no plan.
+- **But the engine can run CUDA backward on the calling thread** (verified in
+  the v2.13.0 source, `~/dev/reference/pytorch`, tag `v2.13.0`, `cf30153`):
+  - `Engine::ready_queue` returns the caller's CPU ready queue — so the node
+    executes on the thread that called `backward()` — whenever
+    `c10::AutogradState::get_tls_state().get_multithreading_enabled()` is false
+    (`torch/csrc/autograd/engine.cpp:1549-1557`);
+  - and always for Meta tensors (`should_run_in_cpu_ready_queue`,
+    `engine.cpp:67-73`).
+  - The flag is thread-local and settable
+    (`c10/core/AutogradState.h:39-40`, `:67-68`).
 - **Replaceable engine and executable nodes:**
   - `set_default_engine_stub` (`engine.h:287-288`) can replace the engine.
   - Node execution is public: `Node::operator()(variable_list&&)`,
@@ -503,7 +513,15 @@ job must (`job.hpp:248-250`):
   - per step, record image ids, caption-variant index, timestep sample index
     and noise seed.
 
-  Every step is fully determined, which makes in-place retries exact (§4.7).
+  Every step's inputs (images, caption variant, timestep, noise) are fully
+  determined, so a retry replays the same steps (§4.7). Results are bit-identical
+  only with `params.deterministic`, which selects deterministic kernels:
+  - cuDNN deterministic convolution, already a plan geometry field
+    (`meta_operator_plan.cpp:258-292` reads `deterministicCuDNN`);
+  - deterministic attention backward.
+
+  Otherwise atomic-accumulating backward kernels make retries equivalent, but
+  not bitwise equal.
 - **Buckets:** SDXL /64-aligned area-preserving buckets around
   `params.resolution` (the UNet requires /64, `stage_decomposers.cpp:1779-1786`).
   Anima uses /16 pixels (`stage_decomposers.cpp:2928-2929`). Images are resized
@@ -642,10 +660,11 @@ optimizer step**, following `build_sdxl_denoise_resource_plans`
    `MetaOperatorPlanningScope(card, plan, workspace_grant)`, with
    `torch::AutoGradMode(true)`:
    - build the noised input; forward; loss;
-   - backward through the **foxburrow backward executor** (WP-22) on the
-     planning thread. Both scopes are thread-local (`src/lora.cpp:60`,
-     `meta_operator_plan.cpp:52`), so a backward on any other thread would
-     escape the trace;
+   - `backward()` on the planning thread. Both scopes are thread-local
+     (`src/lora.cpp:60`, `meta_operator_plan.cpp:52`). Meta autograd nodes run on
+     the calling thread (`engine.cpp:67-73`), and the same `StageThreadAutograd`
+     scope as execution (WP-22) is applied anyway, so planning and execution
+     follow one code path;
    - fused optimizer step; EMA; clip.
 3. Fill:
    - `activation_bytes = trace.peak − output − library`;
@@ -762,9 +781,15 @@ Until a mirror exists, any plan using that op stays `complete = false`.
 **WP-15 Fused-kernel backward:**
 - `GegluFunction`: forward = `fused::geglu_fused`; backward is a new fused
   elementwise kernel (written here).
-- `GroupNormNhwcFunction`: forward = `fused::group_norm_nhwc` (+SiLU); backward
-  is a kernel copied from NVIDIA Apex's NHWC group norm (BSD notice kept),
-  adapted so all scratch comes from the arena and is declared in the plan.
+- `GroupNormNhwcFunction`: forward = `fused::group_norm_nhwc` (+SiLU).
+  - The backward is copied from NVIDIA Apex **`group_norm_v2`**, BSD notice
+    kept (§7.1, `~/dev/reference/apex/apex/contrib/csrc/group_norm_v2`).
+  - Use `REQUIRES_WGRAD=false`: frozen GroupNorm needs no weight gradient.
+  - Adapted so the reduction buffer comes from the arena and is declared in the
+    plan, with a Meta branch that mirrors its allocations.
+  - The forward must save mean/var in the layout v2's backward consumes. Either
+    switch the forward to v2 as well (if it measures at least as fast) or add a
+    mean/var output to `fused::group_norm_nhwc`.
 
 **WP-16 Attention for training:**
 - Add `training` to `AttentionGeometry`:
@@ -823,8 +848,9 @@ declared.
    - a D2H copy of the state into the inactive host buffer on a side stream, so
      it overlaps the next segment's first step;
    - fence; flip the committed version; write the checkpoint file (§4.9).
-   - An in-place OOM retry of this segment restarts from the committed version,
-     with the same steps, seeds and result.
+   - An in-place OOM retry of this segment restarts from the committed version
+     with the same steps and seeds. The result is bit-identical when
+     `params.deterministic` is set (§4.3).
 5. **Parallelism on the one GPU:**
    - the next batch's gather on a copy stream;
    - the write-back on a side stream;
@@ -926,26 +952,26 @@ Prep rejects more than 1000 images as terminal `ParamInvalid`.
   - lifetime routing, lane bands, the Meta planning trace, and the adapter
     scope.
 
-  **WP-22 foxburrow backward executor (primary design, used for every training
-  backward: planning, eager and capture).** It executes the recorded autograd
-  graph on the **calling stage thread and its current stream**, using libtorch's
-  public node API (§1.9):
-  1. Collect the nodes reachable from the loss, with dependency counts from
-     `next_edges`.
-  2. Keep a ready set ordered by `topological_nr` (highest first, matching the
-     engine's priority).
-  3. For each ready node, call `operator()(InputBuffer::variables(buf))` and
-     route each output gradient along its edge into the consumer's
-     `InputBuffer` (`InputBuffer::add` performs the same accumulation the
-     engine does).
-  4. `AccumulateGrad` leaves (the adapter tensors) accumulate into `.grad`, as
-     the engine does.
-  5. Release saved variables after each node.
-
-  Because it runs on the stage thread, every foxburrow scope is live. Meta
-  replay of backward is traced exactly, eager backward is funded to the stage's
-  claim, and graph capture needs no cross-thread participation. Gradient
-  checkpoint recompute (`CheckpointFunction`) runs inside it on the same thread.
+  **WP-22 stage-thread backward (used for every training backward: planning,
+  eager and capture).**
+  - A RAII `StageThreadAutograd` scope saves the thread's `c10::AutogradState`,
+    sets `multithreading_enabled = false`, and restores it on exit. Every
+    training `backward()` call runs inside it.
+  - libtorch's own engine then queues CUDA nodes to the calling thread's ready
+    queue and executes them there (`engine.cpp:1549-1557`); Meta nodes already
+    run there (`engine.cpp:67-73`).
+  - Result: every foxburrow scope is live during backward. Meta replay of
+    backward is traced exactly, eager backward is funded to the stage's claim,
+    managed convolution/attention find their committed plan, and graph capture
+    needs no cross-thread participation. `CheckpointFunction` recompute runs on
+    the same thread.
+  - The libtorch engine itself is unchanged.
+  - **Fallback:** if any node type still escapes the calling thread, replace the
+    engine for training with a foxburrow executor built on the public node API
+    (`node.h` `operator()`, `next_edges`, `topological_nr`;
+    `input_buffer.h` `InputBuffer::add`), installed per call. Reference: the
+    engine's own `evaluate_function` / `thread_main` in
+    `~/dev/reference/pytorch/torch/csrc/autograd/engine.cpp`.
 
   With WP-22 in place, WP-17 needs only:
   1. a `CudaGraphSession` used from the stage thread, which already satisfies
@@ -968,6 +994,12 @@ Prep rejects more than 1000 images as terminal `ParamInvalid`.
   until the capability works. Blockers are never worked around by dropping the
   feature.
 - WP-18 fused multi-tensor optimizer, clip and EMA (one launch each per step).
+  The optimizer is **capturable**: step count, learning rate (schedule
+  evaluated on device), loss scale and found-inf flag all live in device
+  tensors in the training-state component. A graph-replayed step then updates
+  correctly; a replay that reads build-time host values is a known silent
+  failure (`tracel-ai/burn#5779`). libtorch's `_fused_adamw` already supports
+  this form (`~/dev/reference/pytorch/aten/src/ATen/native/cuda/fused_adamw_impl.cu`).
 - WP-21 fused LoRA epilogue: forward `X·W + s·(X·A)·B`; backward `dA`, `dB`, and
   `dX += s·(dY·Bᵀ)·Aᵀ`, reusing `X·A`.
 - fp8 base on fp8-capable cards where it measures faster (owner decision 6).
@@ -980,7 +1012,7 @@ Prep rejects more than 1000 images as terminal `ParamInvalid`.
 | # | Work | Files |
 |---|---|---|
 | 1 | `TrainingAdapterScope`, adapter forms | `no_init_layers.hpp`, new `train_adapter.{hpp,cpp}` |
-| 1b | WP-22 foxburrow backward executor (stage-thread autograd execution) | new `train_backward.{hpp,cpp}` |
+| 1b | WP-22 `StageThreadAutograd` scope (multithreading disabled → libtorch engine runs CUDA backward on the stage thread) | new `train_autograd.{hpp,cpp}` |
 | 1c | Base parameters `requires_grad=false` at materialise and in shape builders | `component_model.hpp`, shape-module builders |
 | 2 | Frozen-base autograd: `FrozenScaledLinear` (dynamic-quant forward, transposed-fp8 or dequant backward), `GegluFunction`, `GroupNormNhwcFunction` (+Apex kernel), `CheckpointFunction`; SDXL `fp8_share` guard | new `train_autograd.{hpp,cpp}`, `group_norm_nhwc_bwd.cu`, `geglu_bwd.cu`, `unet.cpp`, `no_init_layers.hpp` |
 | 3 | Attention training mode | `attention_plan.{hpp,cpp}`, `cosmos_dit.cpp` |
@@ -1014,7 +1046,8 @@ All acceptance runs go through the real daemon and protocol on glucose:
    - the 5080 trains Anima only when `anima_train` is allowed, while Anima
      generation stays denied there.
 5. **Resilience:**
-   - an in-place retry reproduces identical state;
+   - an in-place retry restarts from the committed state, and is bit-identical
+     with `params.deterministic`;
    - cancel stops at a step boundary;
    - a burrow restart resumes from the last committed segment;
    - cleanup removes exactly the job's files.
@@ -1022,3 +1055,140 @@ All acceptance runs go through the real daemon and protocol on glucose:
    same card and settings. The graph alternative must capture and replay
    successfully on both test cards and be measured against eager; a capture
    failure is a defect to redesign (WP-17), not an accepted fallback.
+
+---
+
+## 7. Research findings and reference copies (2026-10-06)
+
+Research continues throughout implementation (§2b rule 3). Each work package
+starts by re-checking its component against the current state of the art.
+
+### 7.1 What the research changed in this plan
+
+- **Attention backward on SM120 (RTX 5090/5080):**
+  - FlashAttention-4 does not run on SM120.
+  - cuDNN Frontend has a native SM120 SDPA backward (CuTe DSL; fp16/bf16; head
+    dims to 256; prepared launches that support CUDA-graph replay). It is
+    exposed through Python only.
+  - libtorch's built-in Flash and Efficient (CUTLASS) backward run on SM120;
+    a reported RTX 5090 measurement puts Efficient backward at 0.767 ms against
+    0.885 ms for the alternative.
+  - Deterministic backward is not supported on SM120 for some backends.
+  - **Plan:** attention alternatives = ATen Flash, ATen Efficient, ATen cuDNN
+    (`_scaled_dot_product_cudnn_attention(_backward)`, cuDNN 9.25 linked).
+    Selection is by measured cost.
+  - **Research item (WP-16b):** port the cudnn-frontend SM120 backward kernels
+    to a C++-callable form (compile the CuTe-DSL kernels ahead of time and
+    launch them through the managed attention plan) if they measure faster than
+    the ATen backends.
+- **SageBwd** (INT8 trainable attention; arXiv 2603.02170 and SageAttention3):
+  - six of seven attention matmuls are INT8; `dP = dO·Vᵀ` stays FP16;
+  - lossless in fine-tuning, and in pre-training at small tokens per step,
+    which is exactly LoRA's regime (batch 1–4);
+  - QK-norm stabilises it; Anima has QK-norm (`cosmos_dit.cpp:153-154`), SDXL
+    does not;
+  - up to 1.67× over FlashAttention-2 for forward + backward on an RTX 4090;
+  - **no released code** (the downloaded SageAttention repo has no backward).
+  - **Plan (WP-16c):** implement SageBwd natively in CUDA from the paper
+    (Appendix A pseudocode) as an attention alternative, gated by an accuracy
+    acceptance test (gradient cosine against full precision per layer, plus
+    end-to-end LoRA quality), default on for Anima once it passes.
+- **GroupNorm NHWC backward:** Apex `group_norm_v2` supersedes v1:
+  - coalesced, with fused SiLU;
+  - a compile-time `REQUIRES_WGRAD` that skips the weight gradient for a frozen
+    GroupNorm (`apex/contrib/csrc/group_norm_v2/gn_cuda_host_template.cuh:355-515`);
+  - instantiations for exactly the SDXL channel counts (320/640/960/1280/1920).
+
+  **WP-15 copies group_norm_v2** (owner-approved) instead of v1.
+- **fp8 frozen base:** torchao and Unsloth use the same scheme as WP-14:
+  dynamic fp8 activation quantisation forward; backward dequantises the weight
+  and computes only `grad_input`, skipping the weight gradient for frozen
+  weights (pytorch/ao#4471). This confirms option (b); option (a), a transposed
+  fp8 copy, stays as a measured alternative.
+- **Fused LoRA kernels:**
+  - Unsloth fuses LoRA with the base GEMM and the MLP activation, forward and
+    backward, including an **exact GEGLU** variant
+    (`unsloth/kernels/fast_lora.py:281`). That matches SDXL's GEGLU feed-forward,
+    so **WP-21 adds a fused LoRA+GEGLU feed-forward path** (CUDA, rewritten).
+  - Fused DoRA ("Scaling DoRA", arXiv 2603.22276; `dorafactors`): factored norm
+    `O(d_out·r + r²)` instead of `O(d_out·d_in)`, one compose kernel
+    `(g−1)⊙base + g⊙s⊙lora`, backward fused, magnitude gradient via a
+    deterministic reduction. **WP-1 implements DoRA this way.**
+- **Optimizers:** AdamW stays the default (a controlled diffusion-optimizer
+  benchmark finds Adam best at long horizons). Schedule-free AdamW, Prodigy
+  (and Prodigy+schedule-free) and CAME are fast-converging,
+  low-tuning options that suit short LoRA runs, so WP-6 implements all of them
+  as fused multi-tensor CUDA kernels. ADOPT is a candidate to evaluate.
+- **Timestep sampling and loss weighting:**
+  - **Anima** (sd-scripts reference): samplers `uniform`, `sigmoid(scale)`,
+    `shift`, `flux_shift`, density-based logit-normal/mode, plus a per-sample
+    offset (`library/flux_train_utils.py:473-513`); weightings `none`,
+    `sigma_sqrt`, `cosmap` (`library/anima_train_utils.py:228-242`); target
+    `noise − latents` (`anima_train_network.py:268-347`).
+  - **SDXL:** min-SNR γ, debiased estimation, v-pred loss scaling and
+    zero-terminal SNR (`library/custom_train_functions.py:30-112`); pyramid
+    (multires) noise and noise offset (`:458-485`).
+  - **New candidate:** adaptive timestep sampling (per-bin loss EMA). All of
+    these are `params.noise.*` options (§4.8).
+- **Activation memory:**
+  - per-operation selective checkpointing (TorchTitan SAC: keep matmul
+    outputs, recompute elementwise and norms);
+  - checkpoint-input offload to pinned host with prefetch (Unsloth offloaded
+    checkpointing; sd-scripts `cpu_offload_checkpointing`);
+  - selective checkpointing for Anima (`ruwwww/sd-scripts`).
+
+  These become **additional plan alternatives** in WP-11, each priced exactly;
+  offload pays PCIe transfer in the plan.
+- **Graph capture of training:** capture forward + backward + capturable
+  optimizer per bucket shape; on small models, replay is reported 6–10× faster
+  than eager. Optimizer correctness under replay requires device-resident state
+  (above).
+
+### 7.2 Reference copies (outside the repo: `~/dev/reference`)
+
+Shallow clones at the recorded commits. They are for reading during
+implementation; nothing is copied into this tree except owner-approved code.
+
+| Reference | Commit | Used for |
+|---|---|---|
+| pytorch (sparse, tag v2.13.0) | `cf30153` | autograd engine and threading, `derivatives.yaml`, cuDNN conv backward, SDPA backends, fused AdamW, `CUDAGraph` |
+| kohya-ss/sd-scripts | `690ea7f` | SDXL and Anima training loops, bucketing, losses, LoRA/LyCORIS key formats |
+| ruwwww/sd-scripts | `77c9de4` | selective checkpointing for the Anima DiT |
+| tdrussell/diffusion-pipe | `334106c` | Anima/Cosmos training by the Anima author; ComfyUI-format output |
+| ostris/ai-toolkit | `ecee894` | the trainer CivitAI uses; Anima support; LoRA export |
+| Nerogar/OneTrainer | `23df383` | Anima loader, training features |
+| bghira/SimpleTuner | `d6b5939` | Anima, training features |
+| KohakuBlueleaf/LyCORIS | `4a6a333` | LoCon/LoHa/LoKr/DoRA math and key names |
+| comfyanonymous/ComfyUI | `0752bcb` | LoRA loading conventions, Anima model reference |
+| NVIDIA/apex | `575968b` | `group_norm_v2` NHWC forward/backward (approved for copy) |
+| NVIDIA/cudnn-frontend | `faa5dc9` | SM120 SDPA backward kernels |
+| Dao-AILab/flash-attention | `76d9331` | attention backward reference |
+| thu-ml/SageAttention | `d1a57a5` | INT8 attention kernels (forward; basis for SageBwd) |
+| unslothai/unsloth | `c17ca64` | fused LoRA forward/backward, GEGLU, offloaded checkpointing |
+| sockeye44/dorafactors | `897baec` | fused DoRA |
+| linkedin/Liger-Kernel | `2024b7d` | fused norm/activation backward kernels |
+| latentCall145/channels-last-groupnorm | `32a569a` | alternative NHWC GroupNorm kernel |
+| facebookresearch/schedule_free | `70785b5` | schedule-free AdamW |
+| konstmish/prodigy | `3efb213` | Prodigy |
+| LoganBooker/prodigy-plus-schedule-free | `338cf40` | Prodigy + schedule-free |
+| yangluo7/CAME | `e77c5c0` | CAME |
+| iShohei220/adopt | `6468572` | ADOPT |
+
+### 7.3 Sources
+
+- kohya sd-scripts Anima merge and features: https://github.com/kohya-ss/sd-scripts,
+  https://deepwiki.com/kohya-ss/sd-scripts/7.3-anima-training
+- cuDNN SDPA backward SM120: https://docs.nvidia.com/deeplearning/cudnn/latest/fe-oss-apis/attention/sdpa_bwd_sm120.html,
+  https://github.com/NVIDIA/cudnn-frontend/releases/tag/v1.30.0
+- FlashAttention-4 on SM120: https://gist.github.com/solatticus/aab6ec3a0436748b021cbbdd12e8c739
+- SageBwd: https://arxiv.org/abs/2603.02170; SageAttention3: https://arxiv.org/abs/2505.11594
+- Apex group_norm_v2: https://github.com/NVIDIA/apex/pull/1887
+- fp8 frozen-base backward: https://github.com/pytorch/ao/pull/4471, https://docs.unsloth.ai/new/fp8-reinforcement-learning
+- Fused DoRA: https://arxiv.org/html/2603.22276
+- Unsloth / fused LoRA kernels: https://axolotlai.substack.com/p/accelerating-lora-fine-tuning-with
+- Optimizer benchmark for diffusion: https://arxiv.org/pdf/2609.23055
+- Min-SNR: https://openaccess.thecvf.com/content/ICCV2023/papers/Hang_Efficient_Diffusion_Training_via_Min-SNR_Weighting_Strategy_ICCV_2023_paper.pdf
+- Flow-matching weighting: https://arxiv.org/pdf/2603.06454
+- Selective checkpointing: https://arxiv.org/pdf/2410.06511
+- Training-step graph capture pitfalls: https://github.com/tracel-ai/burn/issues/5779,
+  https://github.com/pytorch/torchtitan/pull/4660

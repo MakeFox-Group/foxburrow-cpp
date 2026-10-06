@@ -125,21 +125,32 @@ at::Tensor checkpoint_block(const char* name, torch::nn::Module& block,
         [inputs, bound, forward](const std::vector<at::Tensor>&) -> Backward {
             return [inputs, bound, forward](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
                 at::AutoGradMode record(true);
+                const auto* sink = active_gradient_sink;
                 // One fresh leaf per node input; the re-run reads these.
+                // `place` is where a leaf's gradient goes in the step's flat
+                // gradient, or -1 when it is returned to the engine.
                 std::vector<at::Tensor> leaves, block_inputs;
+                std::vector<std::int64_t> place;
                 for (const auto& input : inputs) {
                     auto leaf = input.detach();
                     if (input.requires_grad()) leaf.requires_grad_(true);
                     leaves.push_back(leaf);
+                    place.push_back(-1);
                     block_inputs.push_back(std::move(leaf));
                 }
                 AdapterTable table;
                 for (auto [module, adapter] : bound) {
                     for (auto* field : adapter_fields(adapter)) {
                         if (!field->defined()) continue;
+                        std::int64_t offset = -1;
+                        if (sink && sink->flat.defined())
+                            if (const auto found = sink->offsets.find(field->unsafeGetTensorImpl());
+                                found != sink->offsets.end())
+                                offset = found->second;
                         auto leaf = field->detach().requires_grad_(true);
                         *field = leaf;
                         leaves.push_back(std::move(leaf));
+                        place.push_back(offset);
                     }
                     table.emplace(module, std::move(adapter));
                 }
@@ -152,12 +163,25 @@ at::Tensor checkpoint_block(const char* name, torch::nn::Module& block,
                     CheckpointingScope nested(false);
                     output = forward(block_inputs);
                 }
-                const auto computed = torch::autograd::grad({output}, wanted, {grads.at(0)},
+                auto computed = torch::autograd::grad({output}, wanted, {grads.at(0)},
                     /*retain_graph=*/false, /*create_graph=*/false, /*allow_unused=*/true);
+                // An adapter gradient is final here: no other node of the
+                // step contributes to it. It goes into the flat gradient now,
+                // so the engine is not left holding one small tensor per
+                // adapter tensor, per block, until the step's graph finishes.
+                at::AutoGradMode no_grad(false);
                 std::vector<at::Tensor> result(leaves.size());
                 std::size_t next = 0;
-                for (std::size_t index = 0; index < leaves.size(); ++index)
-                    if (leaves[index].requires_grad()) result[index] = computed.at(next++);
+                for (std::size_t index = 0; index < leaves.size(); ++index) {
+                    if (!leaves[index].requires_grad()) continue;
+                    auto gradient = std::move(computed.at(next++));
+                    if (place[index] < 0 || !gradient.defined()) {
+                        result[index] = std::move(gradient);
+                        continue;
+                    }
+                    sink->flat.narrow(0, place[index], gradient.numel())
+                        .add_(gradient.reshape({-1}).to(at::kFloat));
+                }
                 return result;
             };
         });

@@ -93,12 +93,17 @@ void layout_adapters(torch::nn::Module& denoiser, const TrainParams& params, Tra
         TrainAdapterEntry entry;
         entry.module = item.key();
         entry.stem = file_stem(item.key());
+        entry.in = in;
+        entry.out = out;
         entry.alpha = params.adapter.alpha;
         if (params.adapter.type == "lora" || params.adapter.type == "locon") {
             const auto r = std::min({rank, in, out});
             entry.kind = Adapter::Kind::Lora;
             entry.scale = params.adapter.rslora ? params.adapter.alpha / std::sqrt(static_cast<double>(r))
                                                 : params.adapter.alpha / static_cast<double>(r);
+            // A loader applies alpha / rank; the file's alpha carries the
+            // rank-stabilised scale in that convention.
+            entry.alpha = entry.scale * static_cast<double>(r);
             add_slot(entry, "down", ".lora_down.weight", {r, in}, true);
             add_slot(entry, "up", ".lora_up.weight", {out, r}, true);
         } else if (params.adapter.type == "loha") {
@@ -229,7 +234,8 @@ std::unordered_map<std::string, const void*> adapter_modules(torch::nn::Module& 
 }
 
 AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
-    const std::unordered_map<std::string, const void*>& modules, c10::ScalarType dtype) {
+    const std::unordered_map<std::string, const void*>& modules, c10::ScalarType dtype,
+    GradientSink* sink) {
     const auto slot_count = state.slots.size();
     const auto slots = &state.slots;
     const auto numel = state.numel;
@@ -248,6 +254,11 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
         [slots, numel, dtype](const std::vector<at::Tensor>& outputs) -> Backward {
             const auto options = outputs.front().options();
             return [slots, numel, dtype, options](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+                // Every adapter gradient may already be in the flat gradient
+                // (checkpointed blocks put theirs there directly).
+                if (std::none_of(grads.begin(), grads.end(),
+                                 [](const at::Tensor& grad) { return grad.defined(); }))
+                    return {at::Tensor()};
                 std::vector<at::Tensor> pieces;
                 pieces.reserve(grads.size());
                 for (std::size_t index = 0; index < grads.size(); ++index) {
@@ -261,6 +272,12 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
                 return {flat.to(at::kFloat)};
             };
         });
+    if (sink) {
+        sink->flat = device.grads;
+        sink->offsets.clear();
+        for (std::size_t index = 0; index < slot_count; ++index)
+            sink->offsets.emplace(views[index].unsafeGetTensorImpl(), state.slots[index].offset);
+    }
     AdapterTable table;
     for (const auto& entry : state.adapters) {
         Adapter adapter;
@@ -273,8 +290,12 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
         adapter.down = get("down"); adapter.up = get("up");
         adapter.w1 = get("w1"); adapter.w1a = get("w1a"); adapter.w1b = get("w1b");
         adapter.w2 = get("w2"); adapter.w2a = get("w2a"); adapter.w2b = get("w2b");
-        if (auto magnitude = get("magnitude"); magnitude.defined())
+        if (auto magnitude = get("magnitude"); magnitude.defined()) {
             adapter.magnitude = magnitude.view({-1});
+            if (sink)
+                sink->offsets.emplace(adapter.magnitude.unsafeGetTensorImpl(),
+                                      state.slots[entry.slots.at("magnitude")].offset);
+        }
         table.emplace(modules.at(entry.module), std::move(adapter));
     }
     return table;

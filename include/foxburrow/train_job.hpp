@@ -151,6 +151,7 @@ struct TrainSlot {
 struct TrainAdapterEntry {
     std::string module;                    // module path inside the denoiser
     std::string stem;                      // file key stem
+    std::int64_t in = 0, out = 0;          // the adapted layer's weight is [out, in]
     train::Adapter::Kind kind = train::Adapter::Kind::Lora;
     double scale = 1.0;
     double alpha = 0.0;

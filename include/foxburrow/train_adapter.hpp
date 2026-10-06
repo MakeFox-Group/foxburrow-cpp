@@ -34,13 +34,29 @@ struct Adapter {
 
 using AdapterTable = std::unordered_map<const void*, Adapter>;
 
+// The step's flat fp32 gradient and where each bound adapter tensor sits in
+// it. A backward that produces an adapter tensor's gradient long before the
+// step's graph finishes (a checkpointed block) adds it here at once instead
+// of handing the engine a small tensor to hold until the end of the step.
+struct GradientSink {
+    at::Tensor flat;                                        // fp32 [numel]
+    std::unordered_map<const void*, std::int64_t> offsets;  // bound tensor -> first element
+};
+
 inline thread_local const AdapterTable* active_adapters = nullptr;
+inline thread_local const GradientSink* active_gradient_sink = nullptr;
 
 class AdapterScope {
 public:
-    explicit AdapterScope(const AdapterTable* table) noexcept
-        : previous_(active_adapters) { active_adapters = table; }
-    ~AdapterScope() { active_adapters = previous_; }
+    explicit AdapterScope(const AdapterTable* table, const GradientSink* sink = nullptr) noexcept
+        : previous_(active_adapters), previous_sink_(active_gradient_sink) {
+        active_adapters = table;
+        active_gradient_sink = sink;
+    }
+    ~AdapterScope() {
+        active_adapters = previous_;
+        active_gradient_sink = previous_sink_;
+    }
     AdapterScope(const AdapterScope&) = delete;
     AdapterScope& operator=(const AdapterScope&) = delete;
 
@@ -52,6 +68,7 @@ public:
 
 private:
     const AdapterTable* previous_;
+    const GradientSink* previous_sink_;
 };
 
 // base_out + delta(input). `weight` and `bias` are the frozen dense layer

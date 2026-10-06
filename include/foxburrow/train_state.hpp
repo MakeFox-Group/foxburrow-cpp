@@ -38,8 +38,11 @@ void commit_device_state(TrainState& state, const DeviceState& device);
 // dtype and each adapter reads views of that cast; the recorded backward
 // gathers every view's gradient back into one flat gradient. `modules` maps a
 // module path to the module object the base layers look themselves up by.
+// A step that will run backward passes `sink`, which receives the flat
+// gradient and every bound tensor's place in it.
 AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
-    const std::unordered_map<std::string, const void*>& modules, c10::ScalarType dtype);
+    const std::unordered_map<std::string, const void*>& modules, c10::ScalarType dtype,
+    GradientSink* sink = nullptr);
 
 std::unordered_map<std::string, const void*> adapter_modules(torch::nn::Module& denoiser,
                                                               const TrainState& state);

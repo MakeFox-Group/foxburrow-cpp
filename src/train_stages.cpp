@@ -14,8 +14,10 @@
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/image_io.hpp"
+#include "foxburrow/lora.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/noise_blend.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
@@ -32,9 +34,11 @@
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/stage_decomposers.hpp"
+#include "foxburrow/train_adapter.hpp"
 #include "foxburrow/train_autograd.hpp"
 #include "foxburrow/train_state.hpp"
 #include "foxburrow/unet.hpp"
+#include "foxburrow/weight_source.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/work_queue.hpp"
 
@@ -142,9 +146,10 @@ void log_training_plans(const TrainJob& job, const char* op, const Gpu& card,
                         const std::vector<StageResourcePlan>& plans) {
     for (const auto& plan : plans)
         spdlog::info("[train-plan] job={} op={} cuda={} representation={} resident_mib={:.0f} "
-                     "workspace_mib={:.0f} total_mib={:.0f} card_mib={:.0f} operators={}",
+                     "workspace_mib={:.0f} live_peak_mib={:.0f} total_mib={:.0f} card_mib={:.0f} operators={}",
                      job.id(), op, card.cuda_index(), plan.representation,
                      plan.resident_weights_bytes / 1048576.0, plan.workspace_bytes() / 1048576.0,
+                     (plan.activation_bytes + plan.output_bytes) / 1048576.0,
                      plan.total_bytes() / 1048576.0, card.arena_total_vram() / 1048576.0,
                      plan.operator_invocations);
 }
@@ -183,8 +188,9 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
         at::Tensor value;
         {
             train::StageThreadAutograd autograd;
-            const auto table = train::bind_adapters(host, state, modules, dtype);
-            train::AdapterScope scope(&table);
+            train::GradientSink sink;
+            const auto table = train::bind_adapters(host, state, modules, dtype, &sink);
+            train::AdapterScope scope(&table, &sink);
             value = loss(step);
             (value * host.loss_scale).backward();
         }
@@ -627,26 +633,62 @@ at::Tensor sdxl_train_loss(SDXLUNet& unet, const SdxlTrainBatch& batch, bool v_p
     return (per_sample * batch.weight).mean();
 }
 
-struct SdxlSegmentShape {
+struct TrainBatchShape {
     int width = 0, height = 0, batch = 0;
-    bool operator<(const SdxlSegmentShape& other) const {
+    bool operator<(const TrainBatchShape& other) const {
         return std::tie(width, height, batch) < std::tie(other.width, other.height, other.batch);
     }
+    bool operator==(const TrainBatchShape&) const = default;
 };
 
-std::set<SdxlSegmentShape> sdxl_segment_shapes(const TrainDataset& dataset, int begin, int end) {
-    std::set<SdxlSegmentShape> shapes;
-    for (int index = begin; index < end; ++index) {
-        const auto& step = dataset.steps[static_cast<std::size_t>(index)];
-        const auto& bucket = dataset.buckets[static_cast<std::size_t>(step.bucket)];
-        shapes.insert({bucket.width, bucket.height, static_cast<int>(step.images.size())});
-    }
-    return shapes;
+TrainBatchShape train_step_shape(const TrainDataset& dataset, int index) {
+    const auto& step = dataset.steps[static_cast<std::size_t>(index)];
+    const auto& bucket = dataset.buckets[static_cast<std::size_t>(step.bucket)];
+    return {bucket.width, bucket.height, static_cast<int>(step.images.size())};
 }
 
-// Replays one complete optimizer step (forward, loss, backward, update) for
-// every distinct batch shape of the segment on Meta, with the trainable state
-// inside the trace. The peak over shapes is the segment's working set.
+// The batch shapes of steps [begin, end) in schedule order, run-length coded.
+// A segment's plan depends on the order (see replay_segment_schedule), so this
+// is what identifies it in the plan cache.
+std::string train_segment_shape_key(const TrainDataset& dataset, int begin, int end) {
+    std::string key;
+    for (int index = begin; index < end;) {
+        const auto shape = train_step_shape(dataset, index);
+        int run = 1;
+        while (index + run < end && train_step_shape(dataset, index + run) == shape) ++run;
+        key += ":" + std::to_string(shape.width) + "x" + std::to_string(shape.height)
+            + "x" + std::to_string(shape.batch) + "*" + std::to_string(run);
+        index += run;
+    }
+    return key;
+}
+
+// A segment's working memory is one best-fit block pool that lives for the
+// whole stage and never splits or returns a block, so how large it grows
+// depends on the order the batch shapes arrive in. Replays the segment's
+// steps on Meta in schedule order through the same pool model. A step that
+// leaves the pool exactly as it found it will do so every time it meets that
+// pool again, so a shape is replayed only until that holds for it; any growth
+// since makes every shape due again. Must run inside a pooled Meta trace.
+void replay_segment_schedule(const TrainDataset& dataset, int begin, int end,
+    const std::function<void(const TrainBatchShape&)>& step) {
+    std::set<TrainBatchShape> settled;
+    for (int index = begin; index < end; ++index) {
+        const auto shape = train_step_shape(dataset, index);
+        if (settled.count(shape)) continue;
+        const auto before = current_meta_pool_state();
+        step(shape);
+        const auto after = current_meta_pool_state();
+        spdlog::debug("[train-plan] replay step={} shape={}x{}x{} pool_mib={:.0f}->{:.0f} live_mib={:.0f}->{:.0f}",
+                      index, shape.width, shape.height, shape.batch, before.capacity / 1048576.0,
+                      after.capacity / 1048576.0, before.live / 1048576.0, after.live / 1048576.0);
+        if (before == after) settled.insert(shape);
+        else settled.clear();
+    }
+}
+
+// Replays complete optimizer steps (forward, loss, backward, update) of the
+// segment on Meta, with the trainable state inside the trace.
 std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeights& prepared,
     const TrainJob& job, const Gpu& card, int begin, int end) {
     const auto& params = job.train();
@@ -678,7 +720,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
             fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
         const auto meta = at::TensorOptions().device(at::kMeta);
         auto device = train::make_meta_state(layout);
-        for (const auto& shape : sdxl_segment_shapes(*run.dataset, begin, end)) {
+        replay_segment_schedule(*run.dataset, begin, end, [&](const TrainBatchShape& shape) {
             const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
             SdxlTrainBatch inputs;
             inputs.latents = at::empty({batch, 4, h, w}, meta.dtype(at::kFloat));
@@ -695,15 +737,16 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
             at::Tensor loss;
             {
                 train::StageThreadAutograd autograd;
-                const auto table = train::bind_adapters(layout, device, modules, dtype);
-                train::AdapterScope scope(&table);
+                train::GradientSink sink;
+                const auto table = train::bind_adapters(layout, device, modules, dtype, &sink);
+                train::AdapterScope scope(&table, &sink);
                 loss = sdxl_train_loss(model, inputs, prepared.checkpoint->v_pred, dtype);
                 (loss * 1.0).backward();
             }
             at::Tensor finite;
             train::adamw_step(params.optimizer, device, params.optimizer.lr, 0, 1.0, finite);
             const auto report = at::stack({loss.detach(), finite});
-        }
+        });
         const auto separated = plan.library_workspace_bytes;
         plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
         plan.workspace_reuse_bytes = trace.graph_pool_bytes();
@@ -732,10 +775,7 @@ public:
         const auto request = train_request(*job);
         const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
         if (!prepared || (!prepared->unet_representation && !prepared->unet_blocks)) return {};
-        std::string shapes;
-        for (const auto& shape : sdxl_segment_shapes(*job->run()->dataset, begin_, end_))
-            shapes += ":" + std::to_string(shape.width) + "x" + std::to_string(shape.height)
-                + "x" + std::to_string(shape.batch);
+        const auto shapes = train_segment_shape_key(*job->run()->dataset, begin_, end_);
         const auto key = card.uuid() + ":train-segment:" + request.prepared_sdxl->commitment() + shapes
             + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
             + ":" + std::to_string(at::globalContext().deterministicCuDNN())
@@ -1375,11 +1415,8 @@ public:
             layout.adapters = run.state.adapters;
             layout.numel = run.state.numel;
         }
-        const auto shapes = sdxl_segment_shapes(*job->run()->dataset, begin_, end_);
-        std::string shape_key;
-        for (const auto& shape : shapes)
-            shape_key += ":" + std::to_string(shape.width) + "x" + std::to_string(shape.height)
-                + "x" + std::to_string(shape.batch);
+        const auto& dataset = *job->run()->dataset;
+        const auto shape_key = train_segment_shape_key(dataset, begin_, end_);
         const auto request = train_request(*job, this);
         const auto& params = job->train();
         return with_anima_dit_weights(cached_resource_plans(anima_plan_key(card, *host, "train-segment" + shape_key
@@ -1397,7 +1434,7 @@ public:
                 const auto modules = train::adapter_modules(*dit, layout);
                 const auto meta = at::TensorOptions().device(at::kMeta);
                 auto device = train::make_meta_state(layout);
-                for (const auto& shape : shapes) {
+                replay_segment_schedule(dataset, begin_, end_, [&](const TrainBatchShape& shape) {
                     const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
                     const auto latents = at::empty({batch, 16, h, w}, meta.dtype(at::kFloat));
                     const auto noise = at::empty({batch, 16, h, w}, meta.dtype(at::kFloat));
@@ -1406,15 +1443,16 @@ public:
                     at::Tensor loss;
                     {
                         train::StageThreadAutograd autograd;
-                        const auto table = train::bind_adapters(layout, device, modules, at::kBFloat16);
-                        train::AdapterScope scope(&table);
+                        train::GradientSink sink;
+                        const auto table = train::bind_adapters(layout, device, modules, at::kBFloat16, &sink);
+                        train::AdapterScope scope(&table, &sink);
                         loss = anima_train_loss(dit, latents, noise, sigma, context);
                         (loss * 1.0).backward();
                     }
                     at::Tensor finite;
                     train::adamw_step(params.optimizer, device, params.optimizer.lr, 0, 1.0, finite);
                     const auto report = at::stack({loss.detach(), finite});
-                }
+                });
             };
             auto plans = AnimaPipeline::component_plans(*this, card, request, 0, 0, components);
             for (auto& plan : plans) {
@@ -1665,6 +1703,74 @@ private:
 // ---------------------------------------------------------------------------
 // Export (CPU lane): write the adapter file and publish it as the job result.
 // ---------------------------------------------------------------------------
+// Round trip of an exported file through the loader that will serve it. The
+// file is read back from disk and merged by the production LoRA bake into a
+// zero weight for every adapted layer; the result must be the weight change
+// the training forward applied for that layer, computed here by pushing an
+// identity through the training adapter built from the same file tensors. A
+// layer the bake does not recognise, or one it reconstructs differently, fails
+// the job: a file that trains well and loads wrong is not a result.
+void verify_export(const TrainJob& job, const std::filesystem::path& path, const TrainState& state) {
+    torch::NoGradGuard no_grad;
+    const auto file = SafetensorsFile::open(path);
+    if (!file) throw std::runtime_error("training export cannot be read back");
+    auto lora = std::make_shared<Weights>(path.filename().string(), "", torch::kHalf, -1);
+    lora->set_storage_allocator(file->storage_allocator());
+    for (const auto& key : file->keys()) {
+        auto value = file->materialize(key);
+        lora->retain_storage(file->storage_for(value.const_data_ptr()));
+        lora->insert(key, std::move(value));
+    }
+    lora->finalize();
+    const auto stems = lora_module_stems(WeightSource(*lora));
+    if (stems.size() != state.adapters.size())
+        throw std::runtime_error("training export carries " + std::to_string(stems.size())
+            + " adapter(s) by the loader's reading, trained " + std::to_string(state.adapters.size()));
+    if (job.train().adapter.dora) {
+        // DoRA's merged weight depends on the base weight, which this stage
+        // does not hold; its deltas are not compared here.
+        spdlog::warn("[train] job={} export round trip: {} DoRA adapter(s) recognised, deltas not compared",
+                     job.id(), stems.size());
+        return;
+    }
+    double worst = 0.0;
+    std::string worst_module;
+    for (const auto& entry : state.adapters) {
+        train::Adapter adapter;
+        adapter.kind = entry.kind;
+        adapter.scale = entry.scale;
+        const auto get = [&](const char* role) -> at::Tensor {
+            const auto found = entry.slots.find(role);
+            if (found == entry.slots.end()) return {};
+            return file->materialize(state.slots[found->second].key).to(torch::kFloat32);
+        };
+        adapter.down = get("down"); adapter.up = get("up");
+        adapter.w1 = get("w1"); adapter.w1a = get("w1a"); adapter.w1b = get("w1b");
+        adapter.w2 = get("w2"); adapter.w2a = get("w2a"); adapter.w2b = get("w2b");
+        // identity @ dW^T is dW^T.
+        const auto trained = train::apply_linear_adapter(adapter, torch::eye(entry.in),
+            torch::zeros({entry.in, entry.out}), {}, {}).t();
+        const auto loaded = baked_lora_row_delta(lora, "lora_unet_", entry.module + ".weight",
+                                                 {entry.out, entry.in});
+        if (!loaded.defined())
+            throw std::runtime_error("training export: the LoRA loader does not recognise the adapter of "
+                + entry.module);
+        const double reference = trained.abs().max().item<double>();
+        const double error = (loaded - trained).abs().max().item<double>();
+        const double relative = reference > 0.0 ? error / reference : error;
+        if (relative > worst) {
+            worst = relative;
+            worst_module = entry.module;
+        }
+    }
+    // Both sides start from the same fp16 file tensors and multiply in fp32.
+    if (worst > 1e-3)
+        throw std::runtime_error("training export: the LoRA loader reconstructs " + worst_module
+            + " differently from training (relative error " + std::to_string(worst) + ")");
+    spdlog::info("[train] job={} export round trip: {} adapter(s) recognised by the LoRA loader, "
+                 "worst relative delta error {:.2e}", job.id(), stems.size(), worst);
+}
+
 class TrainExportStage final : public Stage {
 public:
     TrainExportStage(JobId job, SchedulingClass scheduling, ModelRef model,
@@ -1709,6 +1815,7 @@ public:
         const auto stem = params.output_name.empty() ? std::string("lora") : params.output_name;
         const auto path = directory / (stem + ".safetensors");
         safetensors_write(path, tensors, metadata);
+        verify_export(*job, path, state);
         std::ifstream in(path, std::ios::binary);
         JobResult result;
         result.content_type = "application/octet-stream";

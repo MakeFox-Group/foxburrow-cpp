@@ -2054,6 +2054,15 @@ HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::
     return plan;
 }
 
+torch::Tensor baked_lora_row_delta(const std::shared_ptr<const Weights>& lora,
+    const std::string& prefix, const std::string& key, const std::vector<int64_t>& shape) {
+    torch::NoGradGuard no_grad;
+    const auto zero = torch::zeros(shape, torch::TensorOptions().dtype(torch::kFloat32));
+    auto merged = bake_host_row(zero, key, prefix, {{lora, 1.0f}}, /*clip_g=*/false);
+    g_tl_bake = {};
+    return merged;
+}
+
 namespace {
 // Warn, once per (LoRA, checkpoint) per process, about the module stems a bake
 // plan never read: which modules match depends on the checkpoint's components

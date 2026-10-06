@@ -29,6 +29,8 @@
 #include "foxburrow/upscaler_cache.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/work_queue.hpp"
+#include "foxburrow/train_job.hpp"
+#include "foxburrow/checksum.hpp"
 #include "foxburrow/scheduler_driver.hpp"   // §S.6.2 ReadyPool resident-demand for credit
 
 #include <c10/cuda/CUDAGuard.h>
@@ -2167,6 +2169,37 @@ void ws_handle_claim(WSSession& session,
             job = std::make_shared<foxburrow::GenerateJob>(
                 job_id, family, std::move(p));
             if (held_master) job->add_hold(std::move(held_master));
+        } else if (kind_str == "train") {
+            // LoRA training. The dataset was uploaded beforehand (PUT
+            // /api/v1/datasets/<sha256>); its manifest fixes the buckets and
+            // the whole step schedule here, so the job's stage graph and every
+            // plan know their shapes before anything is decoded.
+            auto train = foxburrow::parse_train_params(params);
+            auto entry = dispatcher.registry().find_checkpoint(train.model);
+            if (!entry || entry->status != foxburrow::HashStatus::Ready)
+                return err("model_not_ready", "checkpoint '" + train.model
+                    + "' is not available (unknown or not finished hashing)");
+            if (family_of(entry->kind) != train.family)
+                return err("bad_params", "checkpoint '" + train.model
+                    + "' does not belong to the requested training family");
+            const std::string capability =
+                std::string(foxburrow::family_to_string(train.family)) + "_train";
+            const auto trainers = dispatcher.total_for_capability(capability, /*subtract_running=*/false);
+            if (trainers == 0)
+                return err("wont_fit_forever", "no card on this burrow is allowed '" + capability + "'");
+            std::size_t training = 0;
+            for (const auto& other : foxburrow::WorkQueue::instance().list_jobs()) {
+                const auto state = other->state();
+                if (other->kind() == foxburrow::JobKind::Train && state != foxburrow::JobState::Done
+                    && state != foxburrow::JobState::Failed && state != foxburrow::JobState::Cancelled)
+                    ++training;
+            }
+            if (training >= trainers)
+                return err("wont_fit", "every training card on this burrow already has a training job",
+                           /*retry_after_ms=*/60000);
+            auto dataset = std::make_shared<foxburrow::TrainDataset>(foxburrow::load_train_dataset(
+                foxburrow::train_dataset_path(train.dataset_sha256), train));
+            job = std::make_shared<foxburrow::TrainJob>(job_id, std::move(train), std::move(dataset));
         }
     } catch (const std::exception& e) {
         return err("bad_params", e.what());
@@ -2293,7 +2326,10 @@ void ws_handle_claim(WSSession& session,
         // serve is a config/advertisement problem that placement already reports,
         // and turning it into an accept-time reject here would change behaviour
         // for a reason unrelated to over-admission.
-        if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(job.get())) {
+        // (A training job was already checked against the cards that hold its
+        // own training capability; the generation family ceilings are not its.)
+        if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(job.get());
+            gj && job->kind() != foxburrow::JobKind::Train) {
             if (const auto* ft = foxburrow::FamilyRegistry::instance().find(gj->family())) {
                 const auto lanes = foxburrow::WorkQueue::instance().live_lane_counts();
                 for (const auto& fcap : ft->capabilities) {
@@ -2337,7 +2373,9 @@ void ws_handle_claim(WSSession& session,
 
     // §U.7 service tier (premium/free) from the bot's claim frame — drives the urgency
     // coupled-quad (premium forces @30s, free @300s). Absent => Premium (in-memory, no DB).
-    job->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
+    // A training job defaults to Free: it never forces placement ahead of
+    // interactive work unless the bot says so.
+    job->set_service_tier(get_or<std::string>(q, "tier", kind_str == "train" ? "free" : "premium") == "free"
                           ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
     // SLA wait anchor: back-date enqueued_at by the bot's queued_ms_ago (ms since the job entered its
     // queue, preserved across reclaims) so urgency wait is measured from the ORIGINAL queue-entry and
@@ -3957,6 +3995,111 @@ bool handle_lora_upload(Dispatcher& dispatcher,
     return keep_alive;
 }
 
+// Stream a `PUT /api/v1/datasets/<sha256>` body (a training dataset container,
+// see train_job.hpp) to the training data directory. The name IS the content
+// hash: the body is verified against it before it is published, and an upload
+// of a dataset that is already present succeeds without rewriting it. Same
+// streaming and return contract as handle_lora_upload.
+bool handle_dataset_upload(tcp::socket& socket,
+                           beast::flat_buffer& buf,
+                           http::request_parser<http::empty_body>&& hparser_in,
+                           const std::string& sha256,
+                           std::uint64_t conn_id)
+{
+    const unsigned version  = hparser_in.get().version();
+    const bool keep_alive   = hparser_in.get().keep_alive();
+    beast::error_code ec;
+    auto send = [&](http::status st, bool ka, const nlohmann::json& body) {
+        auto r = make_json_response<http::string_body>(version, ka, body);
+        r.result(st);
+        r.prepare_payload();
+        write_http(socket, r, ec);
+    };
+    auto err_json = [](const std::string& msg, const std::string& code) {
+        nlohmann::json j;
+        j["ok"] = false; j["error"] = msg; j["code"] = code;
+        return j;
+    };
+
+    std::filesystem::path dest;
+    try { dest = foxburrow::train_dataset_path(sha256); }
+    catch (const std::exception& e) {
+        send(http::status::bad_request, false, err_json(e.what(), "bad_args"));
+        return false;   // body not consumed → close
+    }
+    std::error_code fec;
+    if (std::filesystem::exists(dest, fec)) {
+        nlohmann::json ok;
+        ok["ok"] = true; ok["sha256"] = sha256; ok["status"] = "present";
+        send(http::status::ok, false, ok);
+        return false;   // body not consumed → close
+    }
+    const auto limit = foxburrow::training_tuning().dataset_max_bytes;
+    if (const auto declared = hparser_in.content_length(); declared && *declared > limit) {
+        send(http::status::payload_too_large, false,
+             err_json("dataset exceeds the configured size limit", "body_too_large"));
+        return false;
+    }
+    std::filesystem::create_directories(dest.parent_path(), fec);
+    const std::filesystem::path tmp =
+        dest.parent_path() / (".upload-" + std::to_string(conn_id) + ".tmp");
+
+    http::request_parser<http::buffer_body> fp(std::move(hparser_in));
+    fp.body_limit(limit);
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        send(http::status::internal_server_error, false, err_json("cannot open temp file", "io"));
+        return false;
+    }
+    std::vector<char> chunk(256 * 1024);
+    std::uint64_t total = 0;
+    bool io_failed = false;
+    {
+    foxburrow::SocketDeadline deadline(socket, std::chrono::minutes(10));
+    while (!fp.is_done()) {
+        fp.get().body().data = chunk.data();
+        fp.get().body().size = chunk.size();
+        http::read_some(socket, buf, fp, ec);
+        if (ec == http::error::need_buffer) ec = {};
+        if (ec) break;
+        const std::size_t got = chunk.size() - fp.get().body().size;
+        out.write(chunk.data(), static_cast<std::streamsize>(got));
+        if (!out) { io_failed = true; break; }
+        total += got;
+    }
+    }
+    out.flush();
+    out.close();
+    if (ec || io_failed || !out) {
+        std::filesystem::remove(tmp, fec);
+        spdlog::warn("http[{}] dataset upload failed mid-stream: {}",
+                     conn_id, ec ? ec.message() : std::string("disk write error"));
+        return false;
+    }
+    if (foxburrow::sha256_file(tmp) != sha256) {
+        std::filesystem::remove(tmp, fec);
+        send(http::status::unprocessable_entity, keep_alive,
+             err_json("dataset bytes do not match the sha256 in the URL", "hash_mismatch"));
+        return keep_alive;
+    }
+    // Publish without clobber. EEXIST means a concurrent upload of the same
+    // content landed first, which is the same bytes by construction.
+    if (::link(tmp.c_str(), dest.c_str()) != 0 && errno != EEXIST) {
+        const int e = errno;
+        std::filesystem::remove(tmp, fec);
+        send(http::status::internal_server_error, keep_alive,
+             err_json(std::string("publish failed: ") + std::strerror(e), "io"));
+        return keep_alive;
+    }
+    std::filesystem::remove(tmp, fec);
+    spdlog::info("http[{}] dataset upload {} ({:.1f} MiB) -> {}",
+                 conn_id, sha256, total / 1048576.0, dest.string());
+    nlohmann::json ok;
+    ok["ok"] = true; ok["sha256"] = sha256; ok["bytes"] = total; ok["status"] = "stored";
+    send(http::status::created, keep_alive, ok);
+    return keep_alive;
+}
+
 // Translate the request target → either "/generate" handler or "/status" handler.
 //
 // Synchronous handler — each connection is handled on the io_context's thread
@@ -4656,6 +4799,15 @@ void handle_one_request(
                     const std::string name = rp.substr(kUploadPrefix.size());
                     if (!handle_lora_upload(dispatcher, socket, buf,
                                             std::move(hparser), name, conn_id))
+                        break;
+                    continue;
+                }
+                // Training dataset upload: streamed the same way, named by content.
+                static const std::string kDatasetPrefix = "/api/v1/datasets/";
+                if (hparser.get().method() == http::verb::put
+                    && rp.rfind(kDatasetPrefix, 0) == 0) {
+                    if (!handle_dataset_upload(socket, buf, std::move(hparser),
+                                               rp.substr(kDatasetPrefix.size()), conn_id))
                         break;
                     continue;
                 }

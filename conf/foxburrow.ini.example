@@ -753,3 +753,17 @@ max_output_edge = 2048
 # Per-GPU max_parallel also accepts image_families:1 to prohibit mixing
 # SDXL and Anima jobs while permitting multiple jobs of the same image family.
 # Combine with sdxl:3, anima:1, video:1 for three SDXL OR one Anima OR one video.
+
+# LoRA training. Opt-in per GPU section and per model family:
+#   allow_capabilities = sdxl_train, anima_train
+# (independent of generation: a card may deny a family's generation and still
+# train it). A training job owns its card for its whole run: the card starts
+# nothing new for other jobs, finishes what it holds, trains, and returns to
+# generation the moment the job ends. Nothing is reserved for training while no
+# training job exists.
+# [training]
+# dir                    =        # datasets + per-job outputs; default <dirs.cache>/train
+# segment_steps          = 50     # optimizer steps per segment until a step time is observed
+# segment_target_seconds = 120    # 10-600
+# max_images             = 1000
+# dataset_max_mib        = 4096

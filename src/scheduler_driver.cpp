@@ -312,6 +312,7 @@ void SchedulerDriver::loop() {
                 wq.on_job_failed(*job, std::string("decompose failed: ") + e.what());
             }
         }
+        reconcile_train_demand(wq);
         reconcile_video_demand(wq);
         run_stage_pool_tick(wq);
         if (auto* d = dispatcher_for_generate()) d->host_warmer().pump();
@@ -332,6 +333,8 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
 
     auto eligible = [&](Gpu& card, const GenerateJob& job) {
         if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
+        // Video waits for a training job: its card is not a drain target.
+        if (!card.training_owner().empty()) return false;
         const auto pin = job.pinned_gpu();
         if (pin && (*pin < 0 || *pin >= static_cast<int>(gpus.lane_count())
             || gpus.lane(*pin).card().cuda_index() != card.cuda_index())) return false;
@@ -481,6 +484,55 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         card->set_video_demanded(assigned[card->cuda_index()] > 0);
 }
 
+// Designates one card to every live training job and withdraws the designation
+// the moment the job is terminal, so the card returns to generation at once.
+// A designated card starts nothing new for other jobs (Gpu::set_training_owner),
+// which is what lets a training job acquire a card that is continuously busy.
+void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
+    if (!Gpus::initialised()) return;
+    auto& gpus = Gpus::instance();
+    std::unordered_map<int, std::string> owners;   // cuda index -> job key
+    const auto lane_allows = [&](Gpu& card, const std::string& op, std::optional<int> pin) {
+        for (const int lane : card.lane_indices())
+            if ((!pin || *pin == lane) && gpu_op_allowed(lane, op)) return true;
+        return false;
+    };
+    for (const auto& base : wq.list_jobs()) {
+        if (base->kind() != JobKind::Train) continue;
+        const auto state = base->state();
+        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) continue;
+        const auto* job = dynamic_cast<const GenerateJob*>(base.get());
+        if (!job) continue;
+        const auto key = job->id() + "@" + std::to_string(job->attempt_id());
+        const auto op = "train_" + std::string(family_to_string(job->family())) + "_segment";
+        const auto pin = job->pinned_gpu();
+        const auto eligible = [&](Gpu& card) {
+            return card.power_status() == Gpu::Power::Online && !card.defragging()
+                && lane_allows(card, op, pin);
+        };
+        Gpu* chosen = nullptr;
+        // Keep the card this job already has, as long as it can still train there.
+        for (auto* card : gpus.all())
+            if (card->training_owner() == key && eligible(*card) && !owners.count(card->cuda_index()))
+                chosen = card;
+        if (!chosen) {
+            // Otherwise the largest eligible card that is neither another
+            // training job's nor a queued video's drain target.
+            for (auto* card : gpus.all()) {
+                if (!eligible(*card) || owners.count(card->cuda_index())) continue;
+                if (!card->training_owner().empty() && card->training_owner() != key) continue;
+                if (card->video_demanded()) continue;
+                if (!chosen || card->arena_total_vram() > chosen->arena_total_vram()) chosen = card;
+            }
+        }
+        if (chosen) owners.emplace(chosen->cuda_index(), key);
+    }
+    for (auto* card : gpus.all()) {
+        const auto found = owners.find(card->cuda_index());
+        card->set_training_owner(found == owners.end() ? std::string{} : found->second);
+    }
+}
+
 namespace {
 bool terminal_job(const std::shared_ptr<Job>& job) {
     if (!job) return true;
@@ -488,6 +540,8 @@ bool terminal_job(const std::shared_ptr<Job>& job) {
     return state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled;
 }
 std::string stage_policy_family(const Job& job, const Stage& stage) {
+    // Training is its own whole-card policy family, whatever model it trains.
+    if (job.kind() == JobKind::Train) return "train";
     if (auto* generate = dynamic_cast<const GenerateJob*>(&job))
         return std::string(family_to_string(generate->family()));
     switch (job.kind()) {

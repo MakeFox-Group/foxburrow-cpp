@@ -241,6 +241,17 @@ public:
     [[nodiscard]] bool accepts_job_family(ModelFamily family,
                                           const std::string& job = {},
                                           std::uint64_t attempt = 0) const;
+    // TRAINING OWNS ITS CARD. A training job is designated one card
+    // (SchedulerDriver::reconcile_train_demand). From then on that card starts
+    // no stage of any job that does not already hold a reservation on it, so
+    // the work already there finishes and nothing new lands; once the card is
+    // empty the training job's stages -- and only they -- are admitted, until
+    // the job is terminal. `job_key` is "<job>@<attempt>", empty to clear.
+    void set_training_owner(std::string job_key);
+    [[nodiscard]] std::string training_owner() const;
+    // Whether a GPU stage of this training attempt may be admitted here now:
+    // the card is designated to it and holds no other job's reservation.
+    [[nodiscard]] bool accepts_training_job(const std::string& job, std::uint64_t attempt) const;
     void set_video_demanded(bool value) { video_demanded_.store(value, std::memory_order_release); }
     [[nodiscard]] bool video_demanded() const {
         return video_demanded_.load(std::memory_order_acquire);
@@ -645,6 +656,7 @@ private:
     std::vector<int>    lane_indices_;              // scheduler slots on this card
     std::atomic<bool> video_demanded_{false};
     mutable std::mutex stage_claim_mu_;
+    std::string training_owner_;                    // guarded by stage_claim_mu_
     struct StageClaim {
         std::string stage, job, family, model;
         std::uint64_t attempt = 0;

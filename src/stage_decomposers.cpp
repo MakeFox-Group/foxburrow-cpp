@@ -3680,4 +3680,21 @@ void sdxl_release_base_context(std::uint64_t attempt_id) {
     SdxlBaseContextRegistry::instance().release(attempt_id);
 }
 
+std::shared_ptr<Stage> make_sdxl_load_prep_stage(JobId job, SchedulingClass scheduling,
+                                                 ModelRef model) {
+    return std::make_shared<SdxlLoadPrepStage>(std::move(job), scheduling, std::move(model),
+                                               /*consumers=*/1);
+}
+
+std::shared_ptr<Stage> make_generate_host_prep_stage(JobId job, SchedulingClass scheduling,
+    ModelRef model, std::shared_ptr<PreparedGenerateModel> prepared) {
+    return std::make_shared<GenerateHostPrepStage>(std::move(job), scheduling, std::move(model),
+                                                   std::move(prepared));
+}
+
+std::shared_ptr<Stage> make_generate_stage_storage_prep(const std::shared_ptr<Stage>& target,
+    std::shared_ptr<PreparedGenerateModel> prepared) {
+    return std::make_shared<GenerateStageStoragePrep>(target, std::move(prepared));
+}
+
 }  // namespace foxburrow

@@ -91,4 +91,14 @@ void register_all_stage_decomposers();
 // terminal event from deleting a retry's context. Unknown IDs are a no-op.
 void sdxl_release_base_context(std::uint64_t attempt_id);
 
+// Host preparation stages a training job shares with generation, so the base
+// model is read, identified and held exactly as a generation job's is.
+class PreparedGenerateModel;
+std::shared_ptr<Stage> make_sdxl_load_prep_stage(JobId job, SchedulingClass scheduling,
+                                                 ModelRef model);
+std::shared_ptr<Stage> make_generate_host_prep_stage(JobId job, SchedulingClass scheduling,
+    ModelRef model, std::shared_ptr<PreparedGenerateModel> prepared);
+std::shared_ptr<Stage> make_generate_stage_storage_prep(const std::shared_ptr<Stage>& target,
+    std::shared_ptr<PreparedGenerateModel> prepared);
+
 }  // namespace foxburrow

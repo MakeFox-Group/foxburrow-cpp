@@ -48,6 +48,7 @@ enum class JobKind : std::uint8_t {
     Tag            = 21,    // atomic
     Bgremove       = 22,    // atomic
     Caption        = 23,    // atomic
+    Train          = 30,    // composite (LoRA training; see train_job.hpp)
 };
 
 std::string_view to_string(JobKind k);
@@ -61,6 +62,7 @@ enum class SchedulingClass : std::uint8_t {
     Tag           = 3,
     Caption       = 4,
     Bgremove      = 5,
+    Train         = 6,
 };
 
 enum class JobState : std::uint8_t {
@@ -388,6 +390,12 @@ public:
 
     std::vector<std::shared_ptr<Stage>>
         decompose(const StageDecomposerCtx& ctx) override;
+
+protected:
+    // A job that prepares and plans its model exactly as generation does but
+    // runs its own stage graph (training).
+    GenerateJob(JobId id, JobKind kind, SchedulingClass scheduling,
+                ModelFamily family, GenerateParams params);
 
 private:
     ModelFamily      family_;

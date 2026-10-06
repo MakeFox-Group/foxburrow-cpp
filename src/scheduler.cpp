@@ -603,6 +603,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // priors and thread-local scopes were already exercised across threads
     // by admission on the runner threads. One thread per candidate card,
     // joined here; the loop then finds every selection memoised.
+    // Whole-job admission policy of a card for this work. A training stage is
+    // accepted only by the card designated to its job, once that card is empty.
+    const auto card_accepts_job = [&](const Gpu& card) {
+        return sch.sched_class == SchedulingClass::Train
+            ? card.accepts_training_job(sch.job_id, sch.attempt_id)
+            : card.accepts_job_family(sch.model_ref.family, sch.job_id, sch.attempt_id);
+    };
     if (sch.plans_for) {
         std::vector<int> candidates;
         for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
@@ -612,7 +619,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             if (g.power_status() != Gpu::Power::Online || g.defragging()) continue;
             if (!sch.blocked_gpus.empty() && sch.blocked_gpus.count(lane) > 0) continue;
             if (!gpu_op_allowed(lane, sch.op_tag) || !models_allowed(lane)) continue;
-            if (!g.accepts_job_family(sch.model_ref.family, sch.job_id, sch.attempt_id)) continue;
+            if (!card_accepts_job(g)) continue;
             if (!card_allows_edge(lane)) continue;
             candidates.push_back(lane);
         }
@@ -683,10 +690,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " denies op " + sch.op_tag;
             continue;
         }
-        if (!g.accepts_job_family(sch.model_ref.family, sch.job_id, sch.attempt_id)) {
+        if (!card_accepts_job(g)) {
             deferred_busy = true;
             last_reason = lane_tag(gpus, static_cast<int>(i))
-                        + " has an incompatible whole-job reservation";
+                        + (sch.sched_class == SchedulingClass::Train
+                            ? " is not this training job's card, or is still draining for it"
+                            : " has an incompatible whole-job reservation");
             continue;
         }
 

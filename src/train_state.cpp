@@ -1,0 +1,322 @@
+#include "foxburrow/train_state.hpp"
+
+#include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/train_autograd.hpp"
+#include "foxburrow/weights.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace foxburrow::train {
+
+namespace {
+
+bool wants(const TrainParams& params, const char* target) {
+    return std::find(params.adapter.targets.begin(), params.adapter.targets.end(), target)
+        != params.adapter.targets.end();
+}
+
+bool contains(const std::string& text, const char* needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+bool ends_with(const std::string& text, const std::string& suffix) {
+    return text.size() >= suffix.size() &&
+        text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// Which Linear modules of a denoiser the requested target groups name.
+bool targeted(const TrainParams& params, const std::string& path) {
+    if (params.family == ModelFamily::SDXL) {
+        const bool block = contains(path, "transformer_blocks.");
+        if (block && (contains(path, ".attn1.") || contains(path, ".attn2."))) return wants(params, "attn");
+        if (block && contains(path, ".ff.")) return wants(params, "ff");
+        if (ends_with(path, ".proj_in") || ends_with(path, ".proj_out")) return wants(params, "proj");
+        return false;
+    }
+    if (params.family == ModelFamily::Anima) {
+        if (path.rfind("blocks.", 0) != 0) return false;   // the DiT blocks; not the LLM adapter
+        if (contains(path, ".self_attn.") || contains(path, ".cross_attn.")) return wants(params, "attn");
+        if (contains(path, ".mlp.")) return wants(params, "ff");
+        if (contains(path, ".adaln_modulation_")) return wants(params, "proj");
+        return false;
+    }
+    return false;
+}
+
+std::string file_stem(const std::string& path) {
+    std::string stem = "lora_unet_" + path;
+    std::replace(stem.begin(), stem.end(), '.', '_');
+    return stem;
+}
+
+std::int64_t elements(const std::vector<std::int64_t>& shape) {
+    std::int64_t count = 1;
+    for (const auto extent : shape) count *= extent;
+    return count;
+}
+
+// LoKr factorisation of a dimension: the largest divisor not above `factor`
+// (or, for factor <= 0, not above sqrt(dimension)) and its cofactor.
+std::pair<std::int64_t, std::int64_t> lokr_split(std::int64_t dimension, int factor) {
+    std::int64_t limit = factor > 0 ? factor
+        : static_cast<std::int64_t>(std::sqrt(static_cast<double>(dimension)));
+    limit = std::max<std::int64_t>(1, std::min(limit, dimension));
+    for (std::int64_t divisor = limit; divisor >= 1; --divisor)
+        if (dimension % divisor == 0) return {divisor, dimension / divisor};
+    return {1, dimension};
+}
+
+}  // namespace
+
+void layout_adapters(torch::nn::Module& denoiser, const TrainParams& params, TrainState& state) {
+    state.slots.clear();
+    state.adapters.clear();
+    state.numel = 0;
+    const auto rank = static_cast<std::int64_t>(params.adapter.rank);
+    const auto add_slot = [&](TrainAdapterEntry& entry, const char* role, const std::string& suffix,
+                              std::vector<std::int64_t> shape, bool decay) {
+        TrainSlot slot;
+        slot.key = entry.stem + suffix;
+        slot.shape = std::move(shape);
+        slot.offset = state.numel;
+        slot.decay = decay;
+        state.numel += elements(slot.shape);
+        entry.slots.emplace(role, state.slots.size());
+        state.slots.push_back(std::move(slot));
+    };
+    for (const auto& item : denoiser.named_modules()) {
+        auto* linear = dynamic_cast<nn::LinearImpl*>(item.value().get());
+        if (!linear || !targeted(params, item.key())) continue;
+        const auto in = linear->in_features_, out = linear->out_features_;
+        TrainAdapterEntry entry;
+        entry.module = item.key();
+        entry.stem = file_stem(item.key());
+        entry.alpha = params.adapter.alpha;
+        if (params.adapter.type == "lora" || params.adapter.type == "locon") {
+            const auto r = std::min({rank, in, out});
+            entry.kind = Adapter::Kind::Lora;
+            entry.scale = params.adapter.rslora ? params.adapter.alpha / std::sqrt(static_cast<double>(r))
+                                                : params.adapter.alpha / static_cast<double>(r);
+            add_slot(entry, "down", ".lora_down.weight", {r, in}, true);
+            add_slot(entry, "up", ".lora_up.weight", {out, r}, true);
+        } else if (params.adapter.type == "loha") {
+            const auto r = std::min({rank, in, out});
+            entry.kind = Adapter::Kind::LoHa;
+            entry.scale = params.adapter.alpha / static_cast<double>(r);
+            add_slot(entry, "w1a", ".hada_w1_a", {out, r}, true);
+            add_slot(entry, "w1b", ".hada_w1_b", {r, in}, true);
+            add_slot(entry, "w2a", ".hada_w2_a", {out, r}, true);
+            add_slot(entry, "w2b", ".hada_w2_b", {r, in}, true);
+        } else {
+            const auto [out_small, out_large] = lokr_split(out, params.adapter.lokr_factor);
+            const auto [in_small, in_large] = lokr_split(in, params.adapter.lokr_factor);
+            entry.kind = Adapter::Kind::LoKr;
+            add_slot(entry, "w1", ".lokr_w1", {out_small, in_small}, true);
+            if (rank < std::min(out_large, in_large) / 2) {
+                entry.scale = params.adapter.alpha / static_cast<double>(rank);
+                add_slot(entry, "w2a", ".lokr_w2_a", {out_large, rank}, true);
+                add_slot(entry, "w2b", ".lokr_w2_b", {rank, in_large}, true);
+            } else {
+                entry.scale = 1.0;   // a full second factor carries no rank scaling
+                add_slot(entry, "w2", ".lokr_w2", {out_large, in_large}, true);
+            }
+        }
+        if (params.adapter.dora)
+            add_slot(entry, "magnitude", ".dora_scale", {out, 1}, false);
+        state.adapters.push_back(std::move(entry));
+    }
+    if (state.adapters.empty())
+        throw std::runtime_error("invalid training request: adapter targets match no layer of this model");
+}
+
+void initialise_state(TrainState& state, std::uint64_t seed) {
+    if (state.numel <= 0) throw std::logic_error("training state has no layout");
+    state.params = torch::zeros({state.numel}, torch::kFloat32);
+    state.m = torch::zeros({state.numel}, torch::kFloat32);
+    state.v = torch::zeros({state.numel}, torch::kFloat32);
+    auto generator = at::make_generator<at::CPUGeneratorImpl>(seed);
+    const auto slice = [&](std::size_t slot) {
+        const auto& s = state.slots[slot];
+        return state.params.narrow(0, s.offset, elements(s.shape)).view(s.shape);
+    };
+    // Kaiming-uniform with a = sqrt(5), i.e. U(-1/sqrt(fan_in), 1/sqrt(fan_in)),
+    // for the factor that reads the input; zero for the factor that writes the
+    // output, so the adapter starts as an exact no-op.
+    const auto kaiming = [&](std::size_t slot) {
+        auto target = slice(slot);
+        const double bound = 1.0 / std::sqrt(static_cast<double>(target.size(-1)));
+        target.uniform_(-bound, bound, generator);
+    };
+    for (const auto& entry : state.adapters) {
+        const auto at = [&](const char* role) { return entry.slots.at(role); };
+        switch (entry.kind) {
+            case Adapter::Kind::Lora:
+            case Adapter::Kind::LoCon:
+                kaiming(at("down"));
+                break;
+            case Adapter::Kind::LoHa:
+                // LyCORIS initialisation; (w1a w1b) * (w2a w2b) is zero while w2a is zero.
+                slice(at("w1a")).normal_(0.0, 0.1, generator);
+                slice(at("w1b")).normal_(0.0, 1.0, generator);
+                slice(at("w2b")).normal_(0.0, 1.0, generator);
+                break;
+            case Adapter::Kind::LoKr:
+                // LyCORIS initialisation: w1 and w2_a Kaiming, w2_b (or a full w2) zero.
+                kaiming(at("w1"));
+                if (entry.slots.count("w2a")) kaiming(at("w2a"));
+                break;
+            case Adapter::Kind::Full:
+                break;
+        }
+    }
+    state.step = 0;
+    state.initialised = true;
+}
+
+DeviceState make_device_state(const TrainState& state, const torch::Device& device) {
+    if (!state.initialised) throw std::logic_error("training state was not initialised");
+    DeviceState result;
+    at::AutoGradMode no_grad(false);
+    const auto options = at::TensorOptions().device(device).dtype(at::kFloat);
+    result.params = transfer_prepared_tensor(state.params, device);
+    result.m = transfer_prepared_tensor(state.m, device);
+    result.v = transfer_prepared_tensor(state.v, device);
+    result.grads = at::zeros({state.numel}, options);
+    auto decay = at::zeros({state.numel}, at::kFloat);
+    for (const auto& slot : state.slots)
+        if (slot.decay) decay.narrow(0, slot.offset, elements(slot.shape)).fill_(1.0);
+    result.decay = transfer_prepared_tensor(decay, device);
+    result.params.set_requires_grad(true);
+    result.params.mutable_grad() = result.grads;
+    return result;
+}
+
+DeviceState make_meta_state(const TrainState& state) {
+    DeviceState result;
+    at::AutoGradMode no_grad(false);
+    const auto options = at::TensorOptions().device(at::kMeta).dtype(at::kFloat);
+    result.params = at::empty({state.numel}, options);
+    result.m = at::empty({state.numel}, options);
+    result.v = at::empty({state.numel}, options);
+    result.grads = at::empty({state.numel}, options);
+    result.decay = at::empty({state.numel}, options);
+    result.params.set_requires_grad(true);
+    result.params.mutable_grad() = result.grads;
+    return result;
+}
+
+void commit_device_state(TrainState& state, const DeviceState& device) {
+    at::AutoGradMode no_grad(false);
+    const torch::Device host(torch::kCPU);
+    state.params = transfer_prepared_tensor(device.params.detach(), host);
+    state.m = transfer_prepared_tensor(device.m, host);
+    state.v = transfer_prepared_tensor(device.v, host);
+}
+
+std::unordered_map<std::string, const void*> adapter_modules(torch::nn::Module& denoiser,
+                                                              const TrainState& state) {
+    std::unordered_map<std::string, const void*> wanted;
+    for (const auto& entry : state.adapters) wanted.emplace(entry.module, nullptr);
+    for (const auto& item : denoiser.named_modules()) {
+        const auto found = wanted.find(item.key());
+        if (found != wanted.end()) found->second = item.value().get();
+    }
+    for (const auto& [path, module] : wanted)
+        if (!module) throw std::logic_error("training adapter target is missing from the model: " + path);
+    return wanted;
+}
+
+AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
+    const std::unordered_map<std::string, const void*>& modules, c10::ScalarType dtype) {
+    const auto slot_count = state.slots.size();
+    const auto slots = &state.slots;
+    const auto numel = state.numel;
+    // One cast of every parameter, then a view per slot. The backward
+    // concatenates the per-slot gradients in slot order, which is flat order,
+    // and returns the fp32 gradient of the flat parameter vector.
+    auto views = differentiable("adapter_views", {device.params},
+        [&]() -> std::vector<at::Tensor> {
+            const auto cast = device.params.to(dtype);
+            std::vector<at::Tensor> out;
+            out.reserve(slot_count);
+            for (const auto& slot : *slots)
+                out.push_back(cast.narrow(0, slot.offset, elements(slot.shape)).view(slot.shape));
+            return out;
+        },
+        [slots, numel, dtype](const std::vector<at::Tensor>& outputs) -> Backward {
+            const auto options = outputs.front().options();
+            return [slots, numel, dtype, options](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+                std::vector<at::Tensor> pieces;
+                pieces.reserve(grads.size());
+                for (std::size_t index = 0; index < grads.size(); ++index) {
+                    const auto count = elements((*slots)[index].shape);
+                    if (grads[index].defined()) pieces.push_back(grads[index].reshape({count}));
+                    else pieces.push_back(at::zeros({count}, options.dtype(dtype)));
+                }
+                auto flat = at::cat(pieces, 0);
+                if (flat.numel() != numel)
+                    throw std::logic_error("adapter gradient does not cover the parameter vector");
+                return {flat.to(at::kFloat)};
+            };
+        });
+    AdapterTable table;
+    for (const auto& entry : state.adapters) {
+        Adapter adapter;
+        adapter.kind = entry.kind;
+        adapter.scale = entry.scale;
+        const auto get = [&](const char* role) -> at::Tensor {
+            const auto found = entry.slots.find(role);
+            return found == entry.slots.end() ? at::Tensor() : views[found->second];
+        };
+        adapter.down = get("down"); adapter.up = get("up");
+        adapter.w1 = get("w1"); adapter.w1a = get("w1a"); adapter.w1b = get("w1b");
+        adapter.w2 = get("w2"); adapter.w2a = get("w2a"); adapter.w2b = get("w2b");
+        if (auto magnitude = get("magnitude"); magnitude.defined())
+            adapter.magnitude = magnitude.view({-1});
+        table.emplace(modules.at(entry.module), std::move(adapter));
+    }
+    return table;
+}
+
+double learning_rate(const TrainOptimizerSpec& spec, std::int64_t step, std::int64_t total) {
+    if (spec.warmup_steps > 0 && step < spec.warmup_steps)
+        return spec.lr * static_cast<double>(step + 1) / static_cast<double>(spec.warmup_steps);
+    const auto span = std::max<std::int64_t>(1, total - spec.warmup_steps);
+    const double progress = std::clamp(
+        static_cast<double>(step - spec.warmup_steps) / static_cast<double>(span), 0.0, 1.0);
+    if (spec.schedule == "cosine") return spec.lr * 0.5 * (1.0 + std::cos(M_PI * progress));
+    if (spec.schedule == "linear") return spec.lr * (1.0 - progress);
+    return spec.lr;
+}
+
+void adamw_step(const TrainOptimizerSpec& spec, DeviceState& device, double lr,
+                std::int64_t step, double loss_scale, at::Tensor& finite) {
+    at::AutoGradMode no_grad(false);
+    auto& g = device.grads;
+    // 1 when every element is finite. A non-finite gradient is replaced by
+    // zero and the whole update is multiplied by 0, so the step is a no-op
+    // without a host read.
+    finite = at::isfinite(g).all().to(at::kFloat);
+    g.nan_to_num_(0.0, 0.0, 0.0);
+    g.mul_(1.0 / loss_scale);
+    if (spec.max_grad_norm > 0.0) {
+        const auto norm = g.norm();
+        g.mul_((spec.max_grad_norm / (norm + 1e-6)).clamp_max(1.0));
+    }
+    g.mul_(finite);
+    const double t = static_cast<double>(step + 1);
+    const double correction1 = 1.0 - std::pow(spec.beta1, t);
+    const double correction2 = 1.0 - std::pow(spec.beta2, t);
+    // A skipped step must not decay the moments either: m' = m + f*(1-b1)*(g-m).
+    device.m.add_((g - device.m) * finite, 1.0 - spec.beta1);
+    device.v.add_((g * g - device.v) * finite, 1.0 - spec.beta2);
+    const auto denominator = (device.v / correction2).sqrt_().add_(spec.eps);
+    auto update = (device.m / correction1).div_(denominator);
+    if (spec.weight_decay > 0.0) update.add_(device.params.detach() * device.decay, spec.weight_decay);
+    device.params.detach().add_(update * finite, -lr);
+    g.zero_();
+}
+
+}  // namespace foxburrow::train

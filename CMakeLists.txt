@@ -479,6 +479,9 @@ add_library(foxburrow_core STATIC
     src/tokenization.cpp
     src/train_adapter.cpp
     src/train_autograd.cpp
+    src/train_dataset.cpp
+    src/train_stages.cpp
+    src/train_state.cpp
     src/unet.cpp
     src/upscaler_cache.cpp
     src/vae.cpp

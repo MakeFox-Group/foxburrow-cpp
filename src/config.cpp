@@ -33,6 +33,9 @@ const std::set<std::string>& known_op_tags() {
         // standalone job kinds (these are also leaves — each one IS its
         // whole pipeline today; the operator tag and the job kind match)
         "tag", "bgremove", "vlm_caption",
+        // LoRA training: every GPU stage of a training job gates as this one
+        // leaf, whatever it encodes or samples on the way.
+        "train_step",
     };
     return tags;
 }
@@ -57,9 +60,19 @@ const std::map<std::string, std::set<std::string>>& op_groups() {
         {"tag",        {"tag"}},
         {"bgremove",   {"bgremove"}},
         {"caption",    {"vlm_caption"}},
+        {"train",      {"train_step"}},
     };
     return groups;
 }
+
+namespace {
+// The opt-in capability a training stage requires, or nullptr for any other tag.
+const char* training_capability_of(const std::string& op_tag) {
+    if (op_tag.rfind("train_sdxl_", 0) == 0) return "sdxl_train";
+    if (op_tag.rfind("train_anima_", 0) == 0) return "anima_train";
+    return nullptr;
+}
+}  // namespace
 
 // Map a STAGE op_tag onto the canonical leaf op it actually executes.
 //
@@ -79,6 +92,9 @@ std::string canonical_gate_op(const std::string& op_tag) {
     // Identity for the leaf vocabulary — keeps compute_derived_caps' allows({...})
     // probes and any already-canonical caller working unchanged.
     if (known_op_tags().count(op_tag) > 0) return op_tag;
+    // BEFORE the substring rules: a training cache stage encodes latents and
+    // text, and must never be gated (or allowed) as a generation VAE/CLIP op.
+    if (op_tag.rfind("train_", 0) == 0) return "train_step";
 
     std::string s = op_tag;
     for (const char* fam : {"sdxl_", "sd15_", "zimage_", "flux2_", "anima_"}) {
@@ -119,6 +135,15 @@ bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
             if (g.deny_capabilities.count(std::string(family, length - 1))) return false;
             break;
         }
+    }
+
+    // TRAINING FENCE — default deny. Training is opt-in per card and per model
+    // family: an empty allow_ops allows every leaf op, so without this every
+    // card would accept training stages. A card that denies a family's
+    // generation may still be allowed to train it; the two are independent.
+    if (const char* capability = training_capability_of(op_tag)) {
+        if (!g.allow_capabilities.count(capability)) return false;
+        if (g.deny_capabilities.count(capability)) return false;
     }
 
     // AUX CAPABILITY FENCE — the same defect as the family fence above, for the
@@ -290,6 +315,10 @@ void compute_derived_caps(GpuConfig& g) {
     if (gpu_allows_op(g, "tag"))         g.capabilities_derived.insert("tags"); // legacy plural
     if (gpu_allows_op(g, "bgremove"))    g.capabilities_derived.insert("bgremove");
     if (gpu_allows_op(g, "vlm_caption")) g.capabilities_derived.insert("vlm");
+    // Opt-in capabilities exist only where the operator listed them.
+    for (const char* capability : {"sdxl_train", "anima_train"})
+        if (g.allow_capabilities.count(capability) && gpu_allows_op(g, "train_step"))
+            g.capabilities_derived.insert(capability);
 
     // Hard-deny pass: subtract anything explicitly blacklisted. Used to
     // keep a card off a specific family (e.g. block flux2 on the smaller
@@ -321,7 +350,13 @@ const std::set<std::string>& known_capabilities() {
         "anima", "anima_hires",
         "ltx", "h3",
         "upscale", "tag", "tags", "bgremove", "vlm",
+        "sdxl_train", "anima_train",
     };
+    return caps;
+}
+
+static const std::set<std::string>& opt_in_capabilities() {
+    static const std::set<std::string> caps = { "sdxl_train", "anima_train" };
     return caps;
 }
 
@@ -339,7 +374,9 @@ const std::set<std::string>& known_capabilities() {
 // engine that box has no files for, published to a bot that is choosing between
 // two engines.
 const std::set<std::string>& conditional_capabilities() {
-    static const std::set<std::string> caps = { "h3" };
+    // Training is opt-in per card, so a burrow with no training card must not
+    // advertise a zero-lane training entry either.
+    static const std::set<std::string> caps = { "h3", "sdxl_train", "anima_train" };
     return caps;
 }
 
@@ -1071,6 +1108,25 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             throw std::runtime_error("anima.fbcache_threshold must be >= 0");
     }
 
+    // [training] — LoRA training limits and targets.
+    if (auto* s = find_section(ini, "training")) {
+        if (auto it = s->values.find("dir"); it != s->values.end()) c.training.dir = it->second;
+        c.training.segment_steps          = get_or<int>(*s, "segment_steps",          c.training.segment_steps);
+        c.training.segment_target_seconds = get_or<int>(*s, "segment_target_seconds", c.training.segment_target_seconds);
+        c.training.max_images             = get_or<int>(*s, "max_images",             c.training.max_images);
+        c.training.dataset_max_mib        = get_or<int>(*s, "dataset_max_mib",        c.training.dataset_max_mib);
+        if (c.training.segment_steps < 1)
+            throw std::runtime_error("training.segment_steps must be >= 1");
+        // A running stage is reaped after max(5 x observed p95, 1800 s); a
+        // segment must finish well inside the floor.
+        if (c.training.segment_target_seconds < 10 || c.training.segment_target_seconds > 600)
+            throw std::runtime_error("training.segment_target_seconds must be between 10 and 600");
+        if (c.training.max_images < 1 || c.training.max_images > 1000)
+            throw std::runtime_error("training.max_images must be between 1 and 1000");
+        if (c.training.dataset_max_mib < 1)
+            throw std::runtime_error("training.dataset_max_mib must be >= 1");
+    }
+
     // [minimax_h3] — MiniMax-H3 family tunables.
     if (auto* s = find_section(ini, "minimax_h3")) {
         c.minimax_h3.text_encoder =
@@ -1256,6 +1312,19 @@ Config load_config_from_ini(const std::filesystem::path& path) {
                     + cap + "'. Known: " + known);
             }
             g.deny_capabilities.insert(cap);
+        }
+        for (const auto& cap : split_csv(get_or<std::string>(s, "allow_capabilities", ""))) {
+            if (!opt_in_capabilities().count(cap)) {
+                std::string known;
+                for (const auto& k : opt_in_capabilities()) {
+                    if (!known.empty()) known += ", ";
+                    known += k;
+                }
+                throw std::runtime_error(
+                    "[" + name + "]: allow_capabilities contains '" + cap
+                    + "', which is not an opt-in capability. Opt-in capabilities: " + known);
+            }
+            g.allow_capabilities.insert(cap);
         }
         expand_op_gates(g);
         compute_derived_caps(g);

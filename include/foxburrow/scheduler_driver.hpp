@@ -117,6 +117,7 @@ public:
 private:
     void loop();
     void reconcile_video_demand(WorkQueue& wq);
+    void reconcile_train_demand(WorkQueue& wq);
     void run_stage_pool_tick(WorkQueue& wq);   // all ready GPU stages use this dispatch path
     // Replay every ready stage's resource plans on every eligible card in
     // parallel before the serial placement pass, so place() finds them cached.

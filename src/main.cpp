@@ -36,6 +36,7 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/train_autograd.hpp"
+#include "foxburrow/train_job.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/lora_bake.hpp"
 #include "foxburrow/lora.hpp"
@@ -951,6 +952,15 @@ int main(int argc, char** argv) {
         hasher_threads = ini.server.hasher_threads;
         // Populate the process-global runtime tuning from the INI (the single home for what used
         // to be env vars: Anima Sage/fp8/CFG-interval/FBCache knobs + the prefetch/test overrides).
+        {
+            auto& training = foxburrow::training_tuning();
+            training.segment_steps = ini.training.segment_steps;
+            training.segment_target_seconds = ini.training.segment_target_seconds;
+            training.max_images = ini.training.max_images;
+            training.dataset_max_bytes = static_cast<std::size_t>(ini.training.dataset_max_mib) << 20;
+            foxburrow::set_train_data_root(ini.training.dir.empty()
+                ? ini.dirs.cache / "train" : ini.training.dir);
+        }
         {
             auto& rt = foxburrow::runtime_tuning();
             rt.anima.sage_enabled           = ini.anima.sage;
@@ -2277,7 +2287,8 @@ int main(int argc, char** argv) {
     foxburrow::install_gpu_op_allowed([&dispatcher](int idx, const std::string& op) -> bool {
         static const std::unordered_map<std::string, std::string> kindop = {
             {"tag", "tag"}, {"caption", "vlm_caption"}, {"upscale", "esrgan"},
-            {"bgremove", "bgremove"}, {"generate", "unet_sample"}, {"img2img", "unet_sample"}};
+            {"bgremove", "bgremove"}, {"generate", "unet_sample"}, {"img2img", "unet_sample"},
+            {"train", "train_step"}};
         auto it = kindop.find(op);
         const std::string tag = (it != kindop.end()) ? it->second : op;
         // FAIL CLOSED. gpu_config throws out_of_range for an index outside the

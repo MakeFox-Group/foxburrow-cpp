@@ -1645,3 +1645,83 @@ implementation; nothing is copied into this tree except owner-approved code.
 - Fused residual + LayerNorm + modulate (Wan): https://github.com/hao-ai-lab/FastVideo/pull/1708
 - Training-step graph capture pitfalls: https://github.com/tracel-ai/burn/issues/5779,
   https://github.com/pytorch/torchtitan/pull/4660
+
+---
+
+## 8. Implementation status (kept current; newest first)
+
+Implementation began 2026-10-06 on the owner's instruction (foxburrow only; the
+bot side is not implemented). This section is the hand-off: what exists, what
+has been proven by a real run, what changed from §4 while implementing, and
+what remains.
+
+### 8.1 Design changes made while implementing (these supersede §4 where they differ)
+
+1. **`TrainJob` is a `GenerateJob`** (`train_job.hpp`). Its request is the
+   clean base model, so host preparation, component identity, pipelines and the
+   existing VAE/CLIP plan builders are used unchanged, and the frozen base is
+   the same shared resident copy. This replaces the separate prep entry points
+   of §4.4 (`prepare_sdxl_identity` stays private). Policy sites that test for
+   `GenerateJob` check `JobKind::Train` first.
+2. **The dataset manifest is read at claim time**, so `decompose` knows the
+   buckets and the whole step schedule: there is one latent-cache stage per
+   bucket geometry (each planned by the ordinary VAE-encode replay), and the
+   claim does not need to carry a step count.
+3. **Caches are host tensors, not a VRAM-resident component.** A step's rows
+   are about 1 MiB (latents plus text); uploading them per step is negligible
+   beside a step, and it leaves the VRAM for batch size. This removes the
+   `TrainCache` component of §4.4.
+4. **The trainable state is on the card only inside a segment.** The host
+   master (three flat fp32 vectors) is the committed truth; a segment uploads
+   it, steps, and writes it back. Its device bytes are ordinary stage working
+   memory inside the segment's replayed plan. This removes the `TrainState`
+   resident component and its eviction/unload machinery, and makes "nothing of
+   training stays on the card" (decision 10) true by construction.
+5. **All trainable tensors are slices of one flat fp32 vector**
+   (`train_state.hpp`): one cast per step, per-slot views for the adapters, one
+   concatenating backward, and an optimizer that is a fixed handful of launches
+   whatever the adapter count.
+6. **Custom operators get their backward through one wrapper**
+   (`train::differentiable`, `train_autograd.hpp`) that works on CUDA and Meta
+   alike, so a planning replay traces backward of operators whose forward is a
+   custom kernel.
+7. **Convolution input gradient reuses the managed transposed-convolution
+   plan** (cuDNN backward-data is what a transposed convolution runs), on CUDA
+   and Meta, by overriding `convolution_backward`. Filter gradient (LoCon 3×3)
+   still needs a backward-filter plan.
+8. **Exclusivity is a per-card training owner** (`Gpu::set_training_owner`,
+   `SchedulerDriver::reconcile_train_demand`): the designated card starts
+   nothing new for other jobs, finishes what it holds, admits only that
+   training job's stages, and is released the moment the job is terminal.
+9. **Sampling is done inside the training job** (planned): glucose's LoRA
+   directory is the production one, so a trained file must not be dropped there
+   to test it. The export stage will also re-load its file through the
+   production LoRA parser and compare deltas.
+
+### 8.2 What exists
+
+| Area | State |
+|---|---|
+| Frozen base parameters (`requires_grad=false` at registration) | done for the shared layers, CLIP-G, Qwen3 RMSNorm, Anima VAE; other families' private layers still default |
+| `StageThreadAutograd`, `differentiable` | done |
+| Managed `convolution_backward` (input gradient), CUDA + Meta | done |
+| Flash / Efficient attention with recorded backward + Meta mirrors; Math out-of-place | done (Efficient backward workspace mirror is approximate) |
+| Training adapter scope in `nn::Linear`; LoRA / LoHa / LoKr / DoRA math | done (conv adapters not yet) |
+| GroupNorm / GEGLU under gradients | stock differentiable ops for now (K-1/K-6 kernels not yet) |
+| Dataset container, upload route, bucketing, schedule, caption variants | done |
+| `TrainJob`, SDXL stages (prep, latent cache per bucket, text cache, segments, export) | done |
+| AdamW on the flat vector, fp16 dynamic loss scale, min-SNR, noise offset | done |
+| Capabilities (`allow_capabilities`, default-deny fence, `train_step` op), `[training]` INI | done |
+| Whole-card training owner + drain | done |
+| Claim kind `train` | done |
+| Anima training | not started |
+| In-job sampling, loader round-trip check | not started |
+| fp8 frozen base, K-series kernels, graph capture, gradient checkpointing, other optimizers | not started |
+| Host RAM funding of caches through the model pool | not started |
+| Progress fields in `job_event`, checkpoints, resume, cleanup on ack | not started |
+
+### 8.3 Validation log
+
+(Each entry: date, commit, card, what ran, result, runtime.)
+
+- none yet.

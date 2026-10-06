@@ -1088,6 +1088,24 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     };
     const bool all_reserved = std::all_of(reservation_keys.begin(), reservation_keys.end(),
         [&](const auto& key) { return job_reservations_.count(key); });
+    // Training owns its card (see set_training_owner). A training stage is
+    // admitted only on its designated card and only while no other job holds
+    // a reservation there; on a designated card every other job is admitted
+    // only to finish a graph it already started here.
+    if (family == "train") {
+        if (reservation_keys.size() != 1 || training_owner_ != reservation_keys.front()) {
+            reason = "card is not designated to this training job";
+            return false;
+        }
+        for (const auto& [key, held] : job_reservations_)
+            if (!is_member_reservation(key)) {
+                reason = "training waits for the jobs already on its card to finish";
+                return false;
+            }
+    } else if (!training_owner_.empty() && !all_reserved) {
+        reason = "card is designated to a training job";
+        return false;
+    }
     if (family_is_image(incoming_family) && video_demanded()
         && !all_reserved) {
         reason = "card is draining for queued video work";
@@ -1501,12 +1519,39 @@ std::size_t Gpu::family_active_jobs(const std::string& family) const {
     return jobs;
 }
 
+void Gpu::set_training_owner(std::string job_key) {
+    std::lock_guard lk(stage_claim_mu_);
+    if (training_owner_ == job_key) return;
+    spdlog::info("[train-card] cuda={} owner='{}' -> '{}'", cuda_index_, training_owner_, job_key);
+    training_owner_ = std::move(job_key);
+}
+
+std::string Gpu::training_owner() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return training_owner_;
+}
+
+bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) const {
+    const auto own = job + "@" + std::to_string(attempt);
+    std::lock_guard lk(stage_claim_mu_);
+    if (training_owner_ != own) return false;
+    for (const auto& [key, held] : job_reservations_)
+        if (key != own) return false;
+    return true;
+}
+
 bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
                              std::uint64_t attempt) const {
-    if (family == ModelFamily::Unknown) return true;
-    const auto family_name = std::string(family_to_string(family));
     const auto own = job.empty() ? std::string{} : job + "@" + std::to_string(attempt);
     std::lock_guard lk(stage_claim_mu_);
+    // A card designated to a training job starts nothing new for anyone else:
+    // jobs already reserved here finish, every other job waits or goes
+    // elsewhere. Checked before the Unknown-family exemption below, because
+    // tag, upscale and background-removal work must be held off too.
+    if (!training_owner_.empty() && training_owner_ != own
+        && (own.empty() || !job_reservations_.count(own))) return false;
+    if (family == ModelFamily::Unknown) return true;
+    const auto family_name = std::string(family_to_string(family));
     // Draining stops new jobs. Existing image owners must finish their DAGs
     // before video can acquire the mutually exclusive whole-job reservation.
     if (family_is_image(family) && video_demanded()

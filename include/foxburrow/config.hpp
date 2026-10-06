@@ -680,6 +680,20 @@ struct SdxlConfig {
     int  fp8_calib_forwards   = 64;     // forwards observed before auto-leaving calibration
 };
 
+// LoRA training — INI [training] section. Limits and targets only: nothing is
+// reserved for training while no training job exists.
+struct TrainingConfig {
+    // Datasets and per-job outputs. Empty = <dirs.cache>/train.
+    std::filesystem::path dir;
+    // Optimizer steps per segment until a per-step time has been observed.
+    int segment_steps = 50;
+    // Target wall time of one segment. A running stage is reaped after
+    // max(5 x its observed p95, 1800 s), so this stays well below that floor.
+    int segment_target_seconds = 120;
+    int max_images = 1000;
+    int dataset_max_mib = 4096;
+};
+
 struct MinimaxH3Config_ {
     // [minimax_h3] text_encoder — FILENAME (not a path) inside <models>/minimax_h3/
     // text_encoders/. The encoder was hardcoded, so swapping it meant renaming a
@@ -1028,6 +1042,10 @@ struct GpuConfig {
     // "unet_sample", "vae_decode"), so the only way to keep SDXL on a
     // card while denying Flux2 is via this set.
     std::set<std::string> deny_capabilities;
+    // Opt-in capabilities: ones a card has ONLY when listed here, never by
+    // derivation from its ops. Training is the case (sdxl_train, anima_train):
+    // not every card trains, and not every card trains every model family.
+    std::set<std::string> allow_capabilities;
     // Derived from allow_ops/deny_ops after parsing — a legacy capability
     // set ("sdxl", "sdxl_hires", "upscale", "tag", "bgremove", "vlm",
     // ...) for back-compat with code that hasn't migrated to the
@@ -1112,6 +1130,7 @@ struct Config {
     SdxlConfig       sdxl;                  // [sdxl] section — SDXL family tunables (fp8, experimental)
     LtxConfig        ltx;                    // [ltx] section — LTX-2.3 video family tunables
     MinimaxH3Config_ minimax_h3;            // [minimax_h3] section — H3 family tunables
+    TrainingConfig   training;              // [training] section — LoRA training limits
     std::vector<GpuConfig> gpus;            // one per [GPU-...] section
 };
 

@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Drive a LoRA training job through the burrow's real protocol.
+
+  pack   <image-dir> <out.fbds>     build a dataset container from images + captions
+  run    <dataset.fbds> <params.json> [--url ...] [--out result.safetensors]
+
+A caption for image `x.png` is read from `x.txt` (one caption per line; several
+lines are alternative captions). `run` uploads the dataset by content hash,
+claims a `train` job over the WebSocket, prints progress events and saves the
+result.
+"""
+import argparse
+import asyncio
+import hashlib
+import json
+import struct
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+
+MAGIC = b"FBDS1\n"
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+
+def pack(image_dir: Path, out: Path) -> str:
+    from PIL import Image
+    images, blob = [], bytearray()
+    for path in sorted(image_dir.iterdir()):
+        if path.suffix.lower() not in IMAGE_SUFFIXES:
+            continue
+        data = path.read_bytes()
+        with Image.open(path) as picture:
+            width, height = picture.size
+            fmt = picture.format
+        if fmt not in ("PNG", "JPEG", "BMP"):
+            # The burrow decodes PNG/JPEG/BMP; re-encode anything else losslessly.
+            import io
+            buffer = io.BytesIO()
+            Image.open(path).convert("RGB").save(buffer, format="PNG")
+            data = buffer.getvalue()
+        caption_file = path.with_suffix(".txt")
+        captions = [line.strip() for line in caption_file.read_text().splitlines() if line.strip()] \
+            if caption_file.exists() else [""]
+        images.append({"offset": len(blob), "length": len(data), "width": width,
+                       "height": height, "captions": captions})
+        blob.extend(data)
+    if not images:
+        raise SystemExit(f"no images in {image_dir}")
+    manifest = json.dumps({"images": images}, separators=(",", ":")).encode()
+    content = MAGIC + struct.pack("<Q", len(manifest)) + manifest + bytes(blob)
+    out.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+    print(f"packed {len(images)} images, {len(content) / 1048576:.1f} MiB, sha256 {digest}")
+    return digest
+
+
+def upload(dataset: Path, http_base: str) -> str:
+    content = dataset.read_bytes()
+    digest = hashlib.sha256(content).hexdigest()
+    request = Request(f"{http_base}/api/v1/datasets/{digest}", data=content, method="PUT",
+                      headers={"Content-Type": "application/octet-stream"})
+    try:
+        with urlopen(request, timeout=600) as response:
+            print("upload:", response.status, response.read().decode())
+    except HTTPError as error:
+        raise SystemExit(f"upload failed: {error.code} {error.read().decode()}")
+    return digest
+
+
+async def train(url: str, params: dict, out: Path, job_id: str, deadline_s: float) -> int:
+    import websockets
+    endpoint = urlparse(url)
+    http_base = f"http://{endpoint.netloc}"
+    req_id = "train-" + job_id
+    started = time.monotonic()
+    metadata = None
+    async with websockets.connect(url, max_size=1024 * 1024 * 1024, close_timeout=2) as ws:
+        await ws.send(json.dumps({"type": "subscribe", "topic": ["job:" + job_id]}))
+        await ws.send(json.dumps({"type": "unsubscribe", "topic": "all"}))
+        await ws.send(json.dumps({"type": "claim", "req_id": req_id, "job_id": job_id,
+                                  "kind": "train", "params": params,
+                                  "attempt_epoch": {"gen": 1, "seq": 1}, "payload_bytes": 0}))
+        last_stage = None
+        try:
+            while True:
+                frame = await asyncio.wait_for(ws.recv(), deadline_s - (time.monotonic() - started))
+                elapsed = time.monotonic() - started
+                if isinstance(frame, bytes):
+                    if not metadata:
+                        raise SystemExit("binary frame without result metadata")
+                    out.write_bytes(frame)
+                    await ws.send(json.dumps({"type": "result_ack", "job_id": job_id,
+                                              "result_token": metadata["result_token"]}))
+                    print(f"[{elapsed:8.1f}s] result: {len(frame)} bytes -> {out}")
+                    return 0
+                event = json.loads(frame)
+                kind = event.get("type")
+                if kind in ("claim_error", "error"):
+                    print(f"[{elapsed:8.1f}s] {kind}: {event.get('code')} {event.get('message')}")
+                    return 2
+                if str(event.get("job_id", "")) != job_id:
+                    continue
+                if kind == "claim_ok":
+                    print(f"[{elapsed:8.1f}s] accepted")
+                elif kind == "job_event":
+                    stage = event.get("stage_kind") or event.get("stage") or event.get("state")
+                    progress = event.get("progress")
+                    line = f"{stage} {progress}" if progress is not None else str(stage)
+                    extra = {k: event[k] for k in ("step", "total_steps", "epoch", "loss_ema", "lr")
+                             if k in event}
+                    if line != last_stage or extra:
+                        print(f"[{elapsed:8.1f}s] {line} {extra if extra else ''}")
+                        last_stage = line
+                elif kind == "result_ready":
+                    if event.get("ok") is not True:
+                        print(f"[{elapsed:8.1f}s] FAILED: {event.get('error', event.get('reason'))} "
+                              f"class={event.get('error_class')}")
+                        return 1
+                    if event.get("transport") == "rest":
+                        token = event["result_token"]
+                        request = Request(f"{http_base}/api/v1/jobs/{job_id}/result?token={token}")
+                        with urlopen(request, timeout=600) as response:
+                            out.write_bytes(response.read())
+                        await ws.send(json.dumps({"type": "result_ack", "job_id": job_id,
+                                                  "result_token": token}))
+                        print(f"[{elapsed:8.1f}s] result (rest) -> {out}")
+                        return 0
+                    metadata = event
+        except BaseException:
+            try:
+                await asyncio.wait_for(ws.send(json.dumps(
+                    {"type": "cancel", "job_id": job_id,
+                     "attempt_epoch": {"gen": 1, "seq": 1}})), 2)
+            except Exception:
+                pass
+            raise
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("pack")
+    p.add_argument("image_dir", type=Path)
+    p.add_argument("out", type=Path)
+    r = sub.add_parser("run")
+    r.add_argument("dataset", type=Path)
+    r.add_argument("params", type=Path)
+    r.add_argument("--url", default="ws://127.0.0.1:15888/api/v1/ws")
+    r.add_argument("--out", type=Path, default=Path("trained.safetensors"))
+    r.add_argument("--job-id", default=None)
+    r.add_argument("--deadline", type=float, default=6 * 3600)
+    args = parser.parse_args()
+    if args.command == "pack":
+        pack(args.image_dir, args.out)
+        return 0
+    endpoint = urlparse(args.url)
+    digest = upload(args.dataset, f"http://{endpoint.netloc}")
+    params = json.loads(args.params.read_text())
+    params["dataset_sha256"] = digest
+    job_id = args.job_id or f"train-{int(time.time())}"
+    return asyncio.run(train(args.url, params, args.out, job_id, args.deadline))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

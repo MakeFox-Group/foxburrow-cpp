@@ -42,6 +42,7 @@ std::string_view to_string(JobKind k) {
         case JobKind::Tag:      return "tag";
         case JobKind::Bgremove: return "bgremove";
         case JobKind::Caption:  return "caption";
+        case JobKind::Train:    return "train";
         default:                return "unknown";
     }
 }
@@ -729,9 +730,14 @@ std::vector<std::shared_ptr<Stage>> UpscaleJob::decompose(const StageDecomposerC
 // ============================================================================
 
 GenerateJob::GenerateJob(JobId id, ModelFamily family, GenerateParams params)
-    : Job(std::move(id), JobKind::Generate,
+    : GenerateJob(std::move(id), JobKind::Generate,
           (params.hires_upscale > 1.0 ? SchedulingClass::GenerateHires
-                                      : SchedulingClass::Generate)),
+                                      : SchedulingClass::Generate),
+          family, std::move(params)) {}
+
+GenerateJob::GenerateJob(JobId id, JobKind kind, SchedulingClass scheduling,
+                         ModelFamily family, GenerateParams params)
+    : Job(std::move(id), kind, scheduling),
       family_(family), params_(std::move(params)) {
     requested_width_ = params_.width;
     requested_height_ = params_.height;

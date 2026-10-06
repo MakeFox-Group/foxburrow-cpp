@@ -23,6 +23,8 @@
 
 namespace foxburrow {
 
+struct PreparedSdxlPrompts;
+
 struct TrainAdapterSpec {
     std::string type = "lora";             // lora | locon | loha | lokr
     int rank = 16;
@@ -121,30 +123,35 @@ std::filesystem::path train_dataset_path(const std::string& sha256);
 std::filesystem::path train_data_root();
 void set_train_data_root(std::filesystem::path root);
 
-// One trainable tensor with its optimizer state, as fp32 host masters. The
-// host copy is the committed truth between segments; a segment uploads it,
-// steps, and writes it back before it publishes.
-struct TrainTensor {
-    std::string name;                      // kohya key, e.g. lora_unet_..._to_q.lora_down.weight
-    torch::Tensor value, m, v;
+// Every trainable tensor is a slice of one flat fp32 vector, so the optimizer,
+// the gradient buffer and both moments are single contiguous tensors: an
+// optimizer step is a fixed handful of launches whatever the adapter count.
+struct TrainSlot {
+    std::string key;                       // file key, e.g. lora_unet_..._to_q.lora_down.weight
+    std::vector<std::int64_t> shape;
+    std::int64_t offset = 0;               // elements into the flat vector
     bool decay = true;
 };
 
 struct TrainAdapterEntry {
     std::string module;                    // module path inside the denoiser
-    std::string stem;                      // kohya stem
+    std::string stem;                      // file key stem
     train::Adapter::Kind kind = train::Adapter::Kind::Lora;
     double scale = 1.0;
     double alpha = 0.0;
-    std::map<std::string, std::size_t> tensors;   // role (down, up, magnitude, ...) -> TrainState::tensors index
+    std::map<std::string, std::size_t> slots;   // role (down, up, magnitude, ...) -> TrainState::slots index
 };
 
+// Host masters. The host copy is the committed truth between segments: a
+// segment uploads it, steps, and writes it back before it publishes.
 struct TrainState {
-    std::vector<TrainTensor> tensors;
+    std::vector<TrainSlot> slots;
     std::vector<TrainAdapterEntry> adapters;
+    std::int64_t numel = 0;
+    torch::Tensor params, m, v;            // CPU fp32 [numel]
     std::int64_t step = 0;                 // committed optimizer steps
     double loss_scale = 65536.0;           // fp16 dynamic loss scale
-    int scale_growth_tracker = 0;
+    int scale_growth = 0;                  // consecutive finite steps since the last change
     double loss_ema = 0.0;
     bool initialised = false;
 };
@@ -156,6 +163,8 @@ struct TrainRun {
     // Per image, in bucket geometry. Pixels are dropped once their latent exists.
     std::vector<torch::Tensor> pixels;     // uint8 [H, W, 3]
     std::vector<torch::Tensor> latents;    // [C, h, w], inference dtype, CPU
+    std::vector<torch::Tensor> latents_flipped;   // only when flip augmentation is on
+    std::shared_ptr<const PreparedSdxlPrompts> sdxl_prompts;   // token preparation of every caption
     // Per image per caption variant; index caption_variants is the empty caption.
     struct TextRow { torch::Tensor sequence, pooled, extra; };
     std::vector<std::vector<TextRow>> text;

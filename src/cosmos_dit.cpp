@@ -442,13 +442,25 @@ torch::Tensor CosmosBlockImpl::forward(const torch::Tensor& x_in,
         const auto self_mod = (adaln_modulation_self_attn->forward(emb) + adaln_lora).chunk(3, -1);
         const auto cross_mod = (adaln_modulation_cross_attn->forward(emb) + adaln_lora).chunk(3, -1);
         const auto mlp_mod = (adaln_modulation_mlp->forward(emb) + adaln_lora).chunk(3, -1);
-        const bool recording = train::needs_grad(
-            {x, self_mod[0], cross_mod[0], mlp_mod[0], context});
+        // (A recorded step records here whatever requires a gradient on the
+        // way in: the attentions' adapters make `update` require one even
+        // when nothing before the block does, and the generation kernels
+        // below would drop it.)
+        const bool recording = (train::StageThreadAutograd::active() && at::GradMode::is_enabled())
+            || train::needs_grad({x, self_mod[0], cross_mod[0], mlp_mod[0], context});
         auto y = norm_modulate(x, self_mod[1], self_mod[0]);
         auto update = self_attn->forward(y, undef, rope_cos, rope_sin, rope_cos, rope_sin);
         if (recording) {
             // A training step keeps the residual as its own differentiable
-            // operator; only the norm and modulate are one kernel.
+            // operator; only the norm and modulate are one kernel. The
+            // residual and the norm as one recorded operator
+            // (train::residual_norm_recorded, which SDXL's block takes) was
+            // measured here and is slower: 302-309 ms/step against 291-297 on
+            // an RTX 5090, in four alternating runs, although it launches
+            // 280 kernels fewer and its kernels time faster by themselves.
+            // The same held with its forward and backward launched as the
+            // separate kernels inside the one node, so it is not the kernels;
+            // what it is was not found (LORA-TRAINING-TODO.md 8.1.74).
             x = at::addcmul(x, self_mod[2], update);
             y = norm_modulate(x, cross_mod[1], cross_mod[0]);
             update = cross_attn->forward(y, context, undef, undef, undef, undef);

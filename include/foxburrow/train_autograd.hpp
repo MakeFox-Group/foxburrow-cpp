@@ -16,6 +16,7 @@
 
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace foxburrow::train {
@@ -83,12 +84,26 @@ void probe_live_blocks(const char* where, const at::Tensor& sample, std::size_t 
 //                for whole factors on a channels-last tensor the one-launch
 //                backward of train_loss.hpp (K-13)
 at::Tensor nearest_upsample_recorded(const at::Tensor& input, std::int64_t out_h, std::int64_t out_w);
+//   residual + norm (K-5): {x', y} with x' = x + gate * update (x + update
+//                when gate is undefined) and y = LayerNorm(x') * (1 + scale)
+//                + shift -- with `affine`, LayerNorm(x') * scale + shift,
+//                scale and shift a LayerNorm's weight and bias [D] -- as one
+//                launch, and one launch backward for the gradients of x and
+//                update (anima_fused.hpp). x [B, L, D] on a card or Meta, in
+//                a dtype anima_fused_supported takes; the caller checks
+std::pair<at::Tensor, at::Tensor> residual_norm_recorded(const at::Tensor& x, const at::Tensor& gate,
+    const at::Tensor& update, const at::Tensor& scale, const at::Tensor& shift, double eps, bool affine);
 at::Tensor geglu_recorded(const at::Tensor& h, std::int64_t ffn);
 at::Tensor group_norm_nhwc_recorded(const at::Tensor& input, const at::Tensor& weight,
     const at::Tensor& bias, std::int64_t groups, double eps, bool silu);
 // [training] group_norm_cooperative: recorded group norms (forward and
 // backward) as one cooperative launch each instead of three launches.
 void set_group_norm_cooperative(bool enabled);
+// [training] fused_residual: whether SDXL's transformer block takes
+// residual_norm (below) in a training step or keeps each residual as its
+// own operator.
+void set_fused_residual(bool enabled);
+bool fused_residual() noexcept;
 //   rms norm:    with a weight, and with the adaLN modulate    (fused_norm.hpp)
 //   swiglu:      silu(h[..., :ffn]) * h[..., ffn:]             (fused_norm.hpp)
 // (K-3: no family that trains today runs these; they are what a family whose

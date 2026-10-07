@@ -572,6 +572,31 @@ bool committed_plan_graphs() {
         && plan->representation.find(std::string(kGraphTag) + "1") != std::string::npos;
 }
 
+// A segment's alternatives are offered fastest first within each kind
+// (captured, uncaptured): every step down keeps less and computes more. An
+// alternative that has not run yet is priced from its arithmetic alone,
+// which is far below what a launch-bound training step costs, so beside one
+// that has run it always looked cheaper, and a job spent a segment on each
+// slower alternative in turn to find that out (an SDXL job ran its second
+// segment uncaptured at 160 ms/step against 127, and would have gone on down
+// the checkpointing ladder). Each alternative therefore names every one
+// before it of its kind as a compute floor: it is priced no faster than any
+// of those that has been measured, at its own work. (Every one, not the one
+// before: a card that cannot hold the one before never measures it.) The
+// first captured and the first uncaptured alternative stay free of each
+// other, so which of the two is faster on a card is still found by running
+// each once.
+void chain_training_plan_costs(std::vector<StageResourcePlan>& alternatives) {
+    std::vector<std::string> faster[2];
+    for (auto& plan : alternatives) {
+        const bool graph = plan.representation.find(std::string(kGraphTag) + "1") != std::string::npos;
+        auto& before = faster[graph ? 1 : 0];
+        plan.compute_floors = before;
+        if (std::find(before.begin(), before.end(), plan.representation) == before.end())
+            before.push_back(plan.representation);
+    }
+}
+
 // The batch shapes of steps [begin, end) that get a captured graph: those
 // with the most steps there, at most [training] cuda_graph_shapes of them. A
 // shape's first step warms its graph's pool and its second is captured, so a
@@ -2113,6 +2138,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
         plan.complete = true;
         alternatives.push_back(std::move(plan));
     }
+    chain_training_plan_costs(alternatives);
     log_training_plans(job, "train_sdxl_segment", card, alternatives);
     return alternatives;
 }
@@ -3074,6 +3100,7 @@ public:
                 alternatives.push_back(std::move(plan));
             }
             }
+            chain_training_plan_costs(alternatives);
             log_training_plans(*job, "train_anima_segment", card, alternatives);
             return alternatives;
         }), *host);

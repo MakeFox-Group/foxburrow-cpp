@@ -721,7 +721,12 @@ struct TrainingConfig {
     // library straight into the flat gradient (K-8): six launches an adapter
     // instead of nine. Off = the library's GEMMs throughout.
     bool adapter_kernel = false;
-    bool optimizer_kernel = true;       // the fused optimizer update; off = stock operators
+    // An SDXL training step's transformer residuals fused into the LayerNorm
+    // after them, and their backward into one kernel (K-5): 1-2% of the
+    // step. Off = the residual as its own operator. Anima's block always
+    // keeps it separate (measured slower fused, cosmos_dit.cpp).
+    bool fused_residual = true;
+    bool optimizer_kernel = true;      // the fused optimizer update; off = stock operators
     int optimizer_check = 0;               // compare this many fused updates with the operator form
     bool step_digest = false;              // log a digest of every step's prediction and gradients
     // One optimizer step per batch shape captured as a CUDA graph and

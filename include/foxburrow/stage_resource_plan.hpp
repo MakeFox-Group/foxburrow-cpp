@@ -79,6 +79,11 @@ struct StageResourcePlan {
     // A cold alternative cannot claim faster math by losing the reference's
     // measured compute history. Transfer remains separately priced.
     std::string compute_reference;
+    // The same floor from several references: this plan is priced no faster
+    // than any of them that has been measured, at its own work and launch
+    // count. A training segment's alternatives name every faster alternative
+    // of their kind here.
+    std::vector<std::string> compute_floors;
     // Exact components compatible with this representation. In particular a
     // streamed alternative cannot retain a full resident module by label.
     std::vector<ContentKey> retained_components;

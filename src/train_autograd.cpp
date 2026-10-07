@@ -1,5 +1,6 @@
 #include "foxburrow/train_autograd.hpp"
 
+#include "foxburrow/anima_fused.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/fused_norm.hpp"
 #include "foxburrow/group_norm_nhwc.hpp"
@@ -67,6 +68,15 @@ bool needs_grad(const std::vector<at::Tensor>& inputs) {
 
 namespace {
 
+// Set on a thread while a checkpointed block runs its first, unrecorded
+// pass. The stock operators record nothing there (the pass runs below the
+// autograd keys); without this, every operator of ours inside the block
+// still attached its node and kept what it saved alive through the chain of
+// such nodes, until the block's output was given the checkpoint's node. The
+// block's own first pass then cost up to a recorded block's memory, which
+// is what checkpointing exists to avoid.
+thread_local bool unrecorded_pass = false;
+
 // A graph node whose backward is an arbitrary function of the output
 // gradients. The engine hands apply() one gradient per output and expects one
 // per recorded input edge.
@@ -96,7 +106,8 @@ std::vector<at::Tensor> differentiable(const char* name,
     const std::function<std::vector<at::Tensor>()>& forward,
     const std::function<Backward(const std::vector<at::Tensor>& outputs)>& make_backward,
     bool always_record) {
-    const bool record = always_record ? at::GradMode::is_enabled() : needs_grad(inputs);
+    const bool record = !unrecorded_pass
+        && (always_record ? at::GradMode::is_enabled() : needs_grad(inputs));
     std::vector<at::Tensor> outputs;
     {
         // Below the autograd and view-tracking keys, as a generated operator
@@ -268,11 +279,73 @@ at::Tensor nearest_upsample_recorded(const at::Tensor& input, std::int64_t out_h
         }).at(0);
 }
 
+std::pair<at::Tensor, at::Tensor> residual_norm_recorded(const at::Tensor& x, const at::Tensor& gate,
+    const at::Tensor& update, const at::Tensor& scale, const at::Tensor& shift, double eps, bool affine) {
+    struct Saved {
+        at::Tensor sum, gate, update, scale, stats;
+        bool by_input = false, by_update = false, by_gate = false, by_modulate = false;
+    };
+    const auto saved = std::make_shared<Saved>();
+    saved->gate = gate.defined() ? gate.detach() : at::Tensor();
+    saved->scale = scale.detach();
+    saved->by_input = x.requires_grad();
+    saved->by_update = update.requires_grad();
+    saved->by_gate = gate.defined() && gate.requires_grad();
+    saved->by_modulate = !affine && (scale.requires_grad() || shift.requires_grad());
+    // The gate's gradient is the one thing that reads the update again.
+    if (saved->by_gate) saved->update = update.detach();
+    const auto outputs = differentiable("residual_norm", {x, gate, update, scale, shift},
+        [&]() -> std::vector<at::Tensor> {
+            const auto source = x.detach(), delta = update.detach(), offset = shift.detach();
+            auto result = affine
+                ? fused::residual_layer_norm_affine(source, delta, saved->scale, offset, eps, &saved->stats)
+                : fused::residual_layer_norm_mod(source, saved->gate, delta, saved->scale, offset, eps,
+                                                 &saved->stats);
+            // Its own handle on the sum's storage: the output itself points
+            // at this node, which holds `saved`.
+            saved->sum = result.first.detach();
+            return {result.first, result.second};
+        },
+        [saved, affine](const std::vector<at::Tensor>&) -> Backward {
+            return [saved, affine](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+                const auto& carry = grads.at(0);
+                const auto& by_norm = grads.at(1);
+                std::vector<at::Tensor> result(5);
+                if (!carry.defined() && !by_norm.defined()) return result;
+                at::Tensor total, gated;
+                if (by_norm.defined()) {
+                    std::tie(total, gated) = fused::residual_layer_norm_backward(
+                        saved->sum, saved->scale, affine, saved->stats, by_norm, carry,
+                        saved->by_update ? saved->gate : at::Tensor());
+                } else {
+                    // Nothing read the norm: the sum's gradient passes through.
+                    total = carry;
+                    if (saved->by_update && saved->gate.defined()) gated = carry * saved->gate;
+                }
+                if (saved->by_input) result[0] = total;
+                if (saved->by_gate) result[1] = (total * saved->update).sum(1, /*keepdim=*/true);
+                if (saved->by_update) result[2] = saved->gate.defined() ? gated : total;
+                if (saved->by_modulate && by_norm.defined())
+                    std::tie(result[3], result[4]) = fused::layer_norm_mod_backward_mod(
+                        saved->sum, saved->stats, by_norm);
+                return result;
+            };
+        });
+    return {outputs.at(0), outputs.at(1)};
+}
+
 namespace {
 std::atomic<bool> group_norm_cooperative{false};
 }  // namespace
 
 void set_group_norm_cooperative(bool enabled) { group_norm_cooperative.store(enabled); }
+
+namespace {
+std::atomic<bool> fused_residual_enabled{true};
+}  // namespace
+
+void set_fused_residual(bool enabled) { fused_residual_enabled.store(enabled); }
+bool fused_residual() noexcept { return fused_residual_enabled.load(std::memory_order_relaxed); }
 
 at::Tensor group_norm_nhwc_recorded(const at::Tensor& input, const at::Tensor& weight,
     const at::Tensor& bias, std::int64_t groups, double eps, bool silu) {
@@ -584,6 +657,100 @@ bool run_kernel_selftest(const torch::Device& device) {
                 test.line("mixed-precision product " + name, worst_product, 1e-4);
         }
     }
+    // K-5: the fused residual + norm against the operator chain, both
+    // outputs and every gradient, in the gated modulate form (Anima) and the
+    // plain affine form (SDXL).
+    for (const auto dtype : {at::kFloat, at::kBFloat16, at::kHalf})
+        for (const bool affine : {false, true}) {
+            const double limit = dtype == at::kFloat ? 2e-5 : 2e-2;
+            const std::int64_t batch = 2, rows = 37, cols = 640;
+            const double eps = 1e-5;
+            const auto value = [&](at::IntArrayRef sizes, double offset, bool leaf) {
+                auto result = at::randn(sizes, on(at::kFloat)).add_(offset).to(dtype);
+                return leaf ? result.requires_grad_(true) : result;
+            };
+            const auto x = value({batch, rows, cols}, 0.0, true);
+            const auto update = value({batch, rows, cols}, 0.0, true);
+            const auto gate = affine ? at::Tensor() : value({batch, 1, cols}, 0.0, true);
+            const auto scale = affine ? value({cols}, 1.0, false) : value({batch, 1, cols}, 0.0, true);
+            const auto shift = affine ? value({cols}, 0.0, false) : value({batch, 1, cols}, 0.0, true);
+            const auto by_sum = value({batch, rows, cols}, 0.0, false);
+            const auto by_norm = value({batch, rows, cols}, 0.0, false);
+            std::vector<at::Tensor> leaves{x, update};
+            if (!affine) leaves.insert(leaves.end(), {gate, scale, shift});
+            at::AutoGradMode record(true);
+            const auto got = residual_norm_recorded(x, gate, update, scale, shift, eps, affine);
+            const auto want_sum = affine ? x + update : at::addcmul(x, gate, update);
+            const auto want_norm = affine
+                ? at::layer_norm(want_sum, {cols}, scale, shift, eps, false)
+                : at::layer_norm(want_sum, {cols}, {}, {}, eps, false) * (scale + 1.0) + shift;
+            const auto got_grads = torch::autograd::grad({got.first, got.second}, leaves, {by_sum, by_norm});
+            const auto want_grads = torch::autograd::grad({want_sum, want_norm}, leaves, {by_sum, by_norm});
+            const auto name = fmt::format("residual_norm {} {}", affine ? "affine" : "modulate",
+                                          c10::toString(dtype));
+            test.line(name + " sum", relative_difference(got.first, want_sum), limit);
+            test.line(name + " norm", relative_difference(got.second, want_norm), limit);
+            static const char* const kLeaf[] = {"d/dx", "d/dupdate", "d/dgate", "d/dscale", "d/dshift"};
+            for (std::size_t i = 0; i < leaves.size(); ++i)
+                test.line(name + " " + kLeaf[i], relative_difference(got_grads[i], want_grads[i]), limit);
+        }
+
+    // What K-5 saves or costs by itself: the residual and the norm as two
+    // operators against the one kernel, forward and backward, at each
+    // family's geometry. Mean of sixteen launches, read back once.
+    {
+        struct Geometry { const char* name; c10::ScalarType dtype; std::int64_t rows, cols; bool affine; };
+        for (const auto& g : {Geometry{"anima 4096x2048 bf16", at::kBFloat16, 4096, 2048, false},
+                              Geometry{"sdxl 4096x640 fp16", at::kHalf, 4096, 640, true},
+                              Geometry{"sdxl 1024x1280 fp16", at::kHalf, 1024, 1280, true}}) {
+            const auto value = [&](at::IntArrayRef sizes, double offset) {
+                return at::randn(sizes, on(at::kFloat)).add_(offset).to(g.dtype);
+            };
+            const auto x = value({1, g.rows, g.cols}, 0.0), update = value({1, g.rows, g.cols}, 0.0);
+            const auto by_norm = value({1, g.rows, g.cols}, 0.0), carry = value({1, g.rows, g.cols}, 0.0);
+            const auto gate = g.affine ? at::Tensor() : value({1, 1, g.cols}, 0.0);
+            const auto scale = g.affine ? value({g.cols}, 1.0) : value({1, 1, g.cols}, 0.0);
+            const auto shift = g.affine ? value({g.cols}, 0.0) : value({1, 1, g.cols}, 0.0);
+            const auto settle = [](const at::Tensor& t) { (void)t.flatten()[0].to(at::kFloat).item<float>(); };
+            const auto mean_ms = [&](const std::function<at::Tensor()>& launch) {
+                settle(launch());
+                const auto start = std::chrono::steady_clock::now();
+                at::Tensor last;
+                for (int pass = 0; pass < 16; ++pass) last = launch();
+                settle(last);
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
+                    / 16.0;
+            };
+            at::Tensor stats;
+            const auto fused_forward = [&] {
+                return g.affine ? fused::residual_layer_norm_affine(x, update, scale, shift, 1e-5, &stats).second
+                                : fused::residual_layer_norm_mod(x, gate, update, scale, shift, 1e-5, &stats).second;
+            };
+            const auto sum = g.affine ? x + update : at::addcmul(x, gate, update);
+            const double two_forward = mean_ms([&] {
+                const auto added = g.affine ? x + update : at::addcmul(x, gate, update);
+                return g.affine ? at::layer_norm(added, {g.cols}, scale, shift, 1e-5, false)
+                                : fused::layer_norm_mod(added, scale, shift, 1e-5, &stats);
+            });
+            const double one_forward = mean_ms(fused_forward);
+            // (The affine norm's own backward is the stock operator's, which
+            // has no entry point here; both sides use the kernel for it.)
+            const double two_backward = mean_ms([&] {
+                auto total = fused::residual_layer_norm_backward(sum, scale, g.affine, stats, by_norm, {}, {}).first
+                    + carry;
+                return g.affine ? total : total * gate;
+            });
+            const double one_backward = mean_ms([&] {
+                const auto result = fused::residual_layer_norm_backward(sum, scale, g.affine, stats, by_norm,
+                                                                        carry, gate);
+                return g.affine ? result.first : result.second;
+            });
+            spdlog::info("[train-kernel-selftest] residual_norm timing {}: forward two operators={:.3f} ms "
+                         "fused={:.3f} ms; backward separate={:.3f} ms fused={:.3f} ms",
+                         g.name, two_forward, one_forward, two_backward, one_backward);
+        }
+    }
+
     // What attention costs at the two families' largest geometries at 1024:
     // the ceiling of any faster attention (K-12). Each figure is the mean of
     // eight launches, read back once.
@@ -665,7 +832,19 @@ at::Tensor checkpoint_block(const char* name, torch::nn::Module& block,
     if (!needs_grad(node_inputs)) return forward(inputs);
 
     auto outputs = differentiable(name, node_inputs,
-        [&]() -> std::vector<at::Tensor> { return {forward(inputs)}; },
+        [&]() -> std::vector<at::Tensor> {
+            const bool outer = unrecorded_pass;
+            unrecorded_pass = true;
+            at::Tensor output;
+            try {
+                output = forward(inputs);
+            } catch (...) {
+                unrecorded_pass = outer;
+                throw;
+            }
+            unrecorded_pass = outer;
+            return {output};
+        },
         [inputs, bound, forward](const std::vector<at::Tensor>&) -> Backward {
             return [inputs, bound, forward](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
                 at::AutoGradMode record(true);

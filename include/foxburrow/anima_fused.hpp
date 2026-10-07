@@ -42,10 +42,29 @@ torch::Tensor layer_norm_mod(const torch::Tensor& x, const torch::Tensor& scale,
 
 // The gated residual ahead of the next sub-block fused into its norm:
 // x' = x + gate * update (gate [B, 1, D]), then y as above from x'. Returns
-// {x', y}. One read of x and update, two writes.
+// {x', y}. One read of x and update, two writes. `stats` as above, of x'.
 std::pair<torch::Tensor, torch::Tensor> residual_layer_norm_mod(
     const torch::Tensor& x, const torch::Tensor& gate, const torch::Tensor& update,
-    const torch::Tensor& scale, const torch::Tensor& shift, double eps);
+    const torch::Tensor& scale, const torch::Tensor& shift, double eps,
+    torch::Tensor* stats = nullptr);
+
+// The same for a plain residual ahead of an affine LayerNorm (SDXL's
+// transformer block): x' = x + update, y = LayerNorm(x') * weight + bias,
+// weight and bias [D] in x's dtype, applied in fp32 with one store as the
+// stock operator applies them.
+std::pair<torch::Tensor, torch::Tensor> residual_layer_norm_affine(
+    const torch::Tensor& x, const torch::Tensor& update, const torch::Tensor& weight,
+    const torch::Tensor& bias, double eps, torch::Tensor* stats = nullptr);
+
+// The backward of either residual form, one kernel. x is the sum x', `grad`
+// the gradient of y, `carry` (may be undefined) the gradient x' receives from
+// its other reader; `scale` is the modulate scale, or with `affine` the
+// LayerNorm weight. Returns {d/dx, d/dupdate}: the norm's input gradient plus
+// carry, and that times gate. Without a gate the two are the same and the
+// second is undefined.
+std::pair<torch::Tensor, torch::Tensor> residual_layer_norm_backward(
+    const torch::Tensor& x, const torch::Tensor& scale, bool affine, const torch::Tensor& stats,
+    const torch::Tensor& grad, const torch::Tensor& carry, const torch::Tensor& gate);
 
 // d/dx of layer_norm_mod, given the gradient of y.
 torch::Tensor layer_norm_mod_backward_input(const torch::Tensor& x, const torch::Tensor& scale,

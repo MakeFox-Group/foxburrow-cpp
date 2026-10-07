@@ -977,6 +977,7 @@ int main(int argc, char** argv) {
             foxburrow::train::set_kernel_checks(ini.training.kernel_check);
             foxburrow::train::set_group_norm_cooperative(ini.training.group_norm_cooperative);
             foxburrow::train::set_adapter_kernel(ini.training.adapter_kernel);
+            foxburrow::train::set_fused_residual(ini.training.fused_residual);
             training.optimizer_kernel = ini.training.optimizer_kernel;
             training.step_digest = ini.training.step_digest;
             foxburrow::train::set_optimizer_checks(ini.training.optimizer_check);

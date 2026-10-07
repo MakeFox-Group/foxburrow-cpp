@@ -178,7 +178,12 @@ void observe_stage_resource_cost(int device, const StageResourcePlan& plan,
     const double work = plan.compute_operations / 1e9;
     const double calls = static_cast<double>(plan.operator_invocations);
     std::lock_guard lock(compute_fit_mu);
-    if (calls > 0.0) {
+    // A plan that runs captured graphs counts one invocation for a whole
+    // replayed step: thousands of launches. That is no price of an operator.
+    // (As the first observation on a card it was the card's only one, 125 ms
+    // an operator, and every plan there was priced by it until an ordinary
+    // stage finished.)
+    if (calls > 0.0 && !plan.graph_storage_bytes) {
         const auto per_operator = elapsed_compute_ms / calls;
         const auto found = operator_priors.find(device);
         if (found == operator_priors.end()) operator_priors.emplace(device, per_operator);
@@ -248,25 +253,26 @@ double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan) {
     // Service observations already include arithmetic and host dispatch, so
     // max avoids counting that work twice while refusing free repeated calls.
     double result = operator_ms ? std::max(estimate, calls * *operator_ms) : estimate;
-    if (!plan.compute_reference.empty() && plan.compute_reference != plan.representation) {
+    const auto floor_from = [&](const std::string& name) {
+        if (name.empty() || name == plan.representation) return;
         bool measured_reference = false;
         {
             std::lock_guard lock(compute_fit_mu);
-            measured_reference = compute_fits.count(std::to_string(card.cuda_index())
-                + ":" + plan.compute_reference) != 0;
+            measured_reference = compute_fits.count(std::to_string(card.cuda_index()) + ":" + name) != 0;
         }
-        if (measured_reference) {
-            StageResourcePlan reference;
-            reference.representation = plan.compute_reference;
-            reference.compute_operations = plan.compute_operations;
-            reference.operator_invocations = plan.operator_invocations;
-            reference.compute_ms = plan.compute_ms;
-            // Operators, geometry, precision, and invocation count are copied
-            // unchanged. Only the storage/load strategy differs. Do not add
-            // this prediction to the streamed fit: both describe the same math.
-            result = std::max(result, stage_compute_cost_ms(card, reference));
-        }
-    }
+        if (!measured_reference) return;
+        StageResourcePlan reference;
+        reference.representation = name;
+        reference.compute_operations = plan.compute_operations;
+        reference.operator_invocations = plan.operator_invocations;
+        reference.compute_ms = plan.compute_ms;
+        // Operators, geometry, precision, and invocation count are copied
+        // unchanged. Only the storage/load strategy differs. Do not add
+        // this prediction to the streamed fit: both describe the same math.
+        result = std::max(result, stage_compute_cost_ms(card, reference));
+    };
+    floor_from(plan.compute_reference);
+    for (const auto& name : plan.compute_floors) floor_from(name);
     return result;
 }
 

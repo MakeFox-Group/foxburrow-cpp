@@ -782,6 +782,9 @@ max_output_edge = 2048
 #                                 # attention there ([train-kernel-selftest] lines). Its allocations are
 #                                 # outside the segment's plan: expect an [execution-overdraft] line
 # group_norm_cooperative = false  # a training step's group norms as one cooperative launch each
+# fused_residual         = true   # an SDXL training step's transformer residuals fused into the LayerNorm
+#                                 # after them, and their backward into one kernel (1-2% of the step);
+#                                 # false = the residual as its own operator
 # adapter_kernel         = false  # a low-rank adapter's two small GEMMs as one owned tensor-core kernel
 #                                 # in each direction, its factor gradients written straight into the
 #                                 # flat gradient: six launches an adapter instead of nine

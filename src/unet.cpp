@@ -1,3 +1,4 @@
+#include "foxburrow/anima_fused.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/unet.hpp"
@@ -417,6 +418,27 @@ BasicTransformerBlockImpl::BasicTransformerBlockImpl(int dim, int context_dim, i
 }
 
 torch::Tensor BasicTransformerBlockImpl::forward(const torch::Tensor& x, const torch::Tensor& context) {
+    // A training step takes each residual and the LayerNorm after it as one
+    // kernel, with one kernel for their backward (K-5): the whole step, a
+    // checkpointed block's unrecorded first pass included, so that pass and
+    // its recorded re-run compute the same values. Generation keeps the
+    // stock operators.
+    const auto fusable = [&](foxburrow::nn::LayerNormImpl& norm) {
+        return norm.loras.empty() && norm.weight.defined() && norm.bias.defined()
+            && norm.weight.dim() == 1 && norm.weight.scalar_type() == x.scalar_type()
+            && norm.bias.scalar_type() == x.scalar_type();
+    };
+    if (foxburrow::train::StageThreadAutograd::active() && foxburrow::train::fused_residual() && x.dim() == 3
+        && foxburrow::fused::anima_fused_supported(x)
+        && fusable(*norm2) && fusable(*norm3)) {
+        auto update = attn1->forward(norm1->forward(x), torch::Tensor{});
+        auto [h, normalised] = foxburrow::train::residual_norm_recorded(
+            x, {}, update, norm2->weight, norm2->bias, norm2->eps_, /*affine=*/true);
+        update = attn2->forward(normalised, context);
+        std::tie(h, normalised) = foxburrow::train::residual_norm_recorded(
+            h, {}, update, norm3->weight, norm3->bias, norm3->eps_, /*affine=*/true);
+        return h + ff->forward(normalised);
+    }
     auto h = x + attn1->forward(norm1->forward(x), torch::Tensor{});
     h = h + attn2->forward(norm2->forward(h), context);
     h = h + ff->forward(norm3->forward(h));

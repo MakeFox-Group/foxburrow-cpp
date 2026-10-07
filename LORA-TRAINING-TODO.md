@@ -2416,6 +2416,80 @@ what remains.
     and asks again, before any eviction (`wait_out_capture`). A capture this
     thread is making itself is not waited for.
 
+67. **A streaming ring waits for memory that is on its way back** (467ea19c,
+    generation code). `ensure_ring` failed "committed streaming ring could
+    not be materialized" when the bytes it was promised were still pending
+    release, behind a slot fence or behind the capture gate (1 of 278 in the
+    testset on 7c1a5a43; 22 times in the log before training existed). It
+    now waits up to 2 s while any of the three holds and asks again
+    (`[ring-rescue]`).
+
+68. **K-8, measured.** A captured SDXL step on the 5090 costs about 3.5 µs
+    per graph node: 95 ms with 22 adapters, 110.6 with 560, 120 with 722,
+    nine nodes per low-rank adapter.
+    - The two gradient products are now written straight into the flat fp32
+      gradient by `cublasGemmEx` from the 16-bit operands
+      (`accumulate_product`): 11,094 nodes became 10,376, 119-121 ms/step.
+    - The owned tensor-core kernel (`lowrank_chain_kernel`, `mma.m16n8k16`,
+      down-projection, up-projection and scale in one launch, forward and
+      backward) is correct against the library to the self-test's tolerance
+      and slower in the step: 465 ms against 120. One warp per sixteen rows
+      is latency-bound at rank 8-32 where the library's GEMM is not. It
+      stays in the build behind `[training] adapter_kernel = false` and the
+      self-test keeps checking it.
+    - K-9 (fp8-weight GEMM) is not built: with the base decoded per layer
+      (8.1.41) it would save the one decoded weight alive at a time, at most
+      26 MiB of transient.
+
+69. **Micro-batches (WP-11's last rung).** Below every block checkpointed, a
+    step of more than one sample is offered in micro-batches of half the
+    batch, a quarter, down to one: each through the denoiser on its own, its
+    loss scaled by its share of the batch, the gradients adding up in the
+    flat gradient before the one optimizer step (`MicroBatchScope`, plan tag
+    `:micro=N`, `StepObjective::slice` for inputs that are not one row per
+    sample). The same step, less memory, more launches.
+    - Batch 4, RTX 5090, eager, every block checkpointed (whole / micro 2 /
+      micro 1): SDXL 11.3 / 8.6 / 7.4 GiB at 566-599 / 597-630 / 899-934
+      ms/step; SDXL with the text encoders 15.2 / 11.5 / 9.8 GiB; Anima 9.9
+      / 7.1 / 5.8 GiB at 1,225-1,294 / 1,219-1,284 / 1,308-1,372; Anima with
+      the LLM adapter 10.0 / 7.3 / 6.0 GiB. Final losses agree to four
+      digits (0.13288 / 0.13288 / 0.13288; 0.09101 / 0.09102 / 0.09100).
+    - RTX 5080, normal selection: all four batch-4 jobs train (1,148-1,163,
+      1,722, 2,452-2,570 and 2,425 ms/step). The text-encoder one was
+      refused there before (8.1.53).
+    - The segment pool is prewarmed by largest micro-batch, not largest
+      batch: ordered by batch, a batch of four in a smaller bucket came
+      before a batch of two in a larger one, whose micro-batch is the larger,
+      and the pool grew both sets (6.3 GiB against 3.1).
+
+70. **The remaining request options (§4.8, §7.1).**
+    - `noise.timestep` for Anima: `flux_shift`, `logit_normal`
+      (`logit_mean`, `logit_std`), `mode` (`mode_scale`), as the reference
+      draws them; the two density samplers take one of the thousand shifted
+      training levels (`noise.shift`, 3 here, 1 in the reference). An image's
+      `timestep_offset` in the dataset manifest moves its draw.
+    - `noise.weighting` for Anima: `sigma_sqrt`, `cosmap`.
+    - SDXL: `noise.debiased`, `noise.v_pred_like_loss`,
+      `noise.scale_v_pred_loss`, in the reference's order after min-SNR, with
+      its SNR cap of 1000. All of them are per-sample factors of the weight
+      input, so no kernel changed.
+    - `optimizer.restarts` (cosine), `bucket.step`, `caption.mode` (`tags`,
+      `natural`, `both`; an image's `natural` captions in the manifest are
+      never split or shuffled), `precision.allow_fp8_base` (a burrow whose
+      SDXL base is fp8 refuses a request that says no).
+    - Run on the 5090 (2 epochs of 8 images, batch 2): learning rates at the
+      restarts as computed by hand, bucket widths on the requested step,
+      losses finite, no overdraft; four invalid requests refused at claim.
+    - Adaptive timestep sampling (the "new candidate") is not built.
+
+71. **Fourth outage of mine, and its cause fixed.** 2026-10-07
+    12:26-12:36: `plan_only = micro2` was left set while batch-2 jobs ran. No
+    alternative of theirs has that name, the segment was offered no plan,
+    was never placed, and held the 5090 for the 300 s stall deadline, twice;
+    production tag stages (denied on the 5080) waited up to 266 s. A
+    `plan_only` that names no alternative of a request now offers all of
+    them and logs it.
+
 ### 8.2 What exists
 
 | Area | State |
@@ -2446,7 +2520,9 @@ what remains.
 | K-2 / K-4 / K-5 Anima region kernels, forward (generation and training) and backward | done; `[anima] fused_kernels`, verified by `fused_kernels_check` |
 | K-1 GroupNorm(+SiLU) forward and backward, K-6 GEGLU backward | done; verified by `[training] kernel_check` and `kernel_selftest`. K-1 has the block and cooperative one-launch forms (8.1.62); the cooperative form measures no gain and is off |
 | K-3 RMSNorm (stored-dtype operands, narrow rows, backward), SwiGLU fp32 and backward; K-13 upsample backward | done (8.1.62) |
-| K-8 adapter as one operator writing into the flat gradient | done with the library's GEMMs: eight launches per low-rank adapter (8.1.60); an owned tensor-core GEMM is not started |
+| K-8 adapter as one operator writing into the flat gradient | done with the library's GEMMs, mixed-precision into the fp32 gradient (8.1.60, 8.1.68); the owned tensor-core kernel is built, correct and slower, and off |
+| Micro-batch gradient accumulation as plan alternatives | done (8.1.69) |
+| Timestep samplers, loss weightings, debiased / v-prediction scaling, cosine restarts, `bucket.step`, `caption.mode`, `allow_fp8_base` | done (8.1.70); adaptive timestep sampling not built |
 | Device-side step values (learning rate, loss scale, bias corrections) | done |
 | WP-17 graph capture of a step | done, on by default (8.1.57, 8.1.61): per-segment graphs in one pool shared with the segment's other work, destroyed synchronously, thread-local capture, driver memory claimed, lifetime cap. Graphs kept for a whole job are not built |
 | In-segment commits, preview-aligned segments | done (8.1.61): `commit_seconds`; a retry or resume starts at the committed step inside a segment |
@@ -2455,7 +2531,7 @@ what remains.
 | Multi-shape segments' pool (8.1.27) | done by prewarming (8.1.40) |
 | Regularisation images, multires noise, `max_steps`, `deterministic` (8.1.44, 8.1.45) | done |
 | K-7 fp8 quantise in two launches | done (8.1.47) |
-| K-9 owned fp8-weight GEMM, K-12 SageBwd | not started |
+| K-9 owned fp8-weight GEMM, K-12 SageBwd | not built: K-9 would save at most 26 MiB of transient (8.1.68); SageBwd not started |
 | Per-group learning rates (denoiser / text encoder / LLM adapter) | done (8.1.49): `te_lr`, `llm_lr`, every optimizer, fused and operator form |
 | LoCon (SDXL convolutions, any kernel) | done (8.1.32); no backward-filter plan needed |
 | Text-encoder adapters (SDXL `te`) | done (8.1.48): CLIP-L and CLIP-G in the step, every adapter type, plans exact, export round trip through the loader's CLIP paths |

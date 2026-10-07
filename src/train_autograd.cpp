@@ -4,6 +4,7 @@
 #include "foxburrow/fused_norm.hpp"
 #include "foxburrow/group_norm_nhwc.hpp"
 #include "foxburrow/meta_pool_state.hpp"
+#include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/train_adapter.hpp"
 
 #include <ATen/ATen.h>
@@ -22,15 +23,26 @@
 
 namespace foxburrow::train {
 
-StageThreadAutograd::StageThreadAutograd() : saved_(c10::AutogradState::get_tls_state()) {
+namespace {
+thread_local bool training_step_active = false;
+}  // namespace
+
+StageThreadAutograd::StageThreadAutograd()
+    : saved_(c10::AutogradState::get_tls_state()), previous_(training_step_active) {
     auto state = saved_;
     state.set_grad_mode(true);
     state.set_inference_mode(false);
     state.set_multithreading_enabled(false);
     c10::AutogradState::set_tls_state(state);
+    training_step_active = true;
 }
 
-StageThreadAutograd::~StageThreadAutograd() { c10::AutogradState::set_tls_state(saved_); }
+StageThreadAutograd::~StageThreadAutograd() {
+    training_step_active = previous_;
+    c10::AutogradState::set_tls_state(saved_);
+}
+
+bool StageThreadAutograd::active() noexcept { return training_step_active; }
 
 bool needs_grad(const std::vector<at::Tensor>& inputs) {
     if (!at::GradMode::is_enabled()) return false;
@@ -459,6 +471,7 @@ void install_training_operators() {
     static auto meta = std::make_unique<torch::Library>(torch::Library::IMPL,
         "aten", c10::DispatchKey::Meta, __FILE__, __LINE__);
     static std::once_flag installed;
+    install_meta_reduction_planning();
     std::call_once(installed, [] {
         cuda->impl("convolution_backward", TORCH_FN(convolution_backward_managed));
         meta->impl("convolution_backward", TORCH_FN(convolution_backward_managed));

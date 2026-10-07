@@ -322,9 +322,12 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
     // on bf16 SDPA; RoPE + QK-RMSNorm are already applied above so the kernel sees final q/k/v.
     torch::Tensor o;
     const bool self_attn = !context.defined();
-    // (The quantised kernel records no backward; a training graph takes the
-    // differentiable managed attention.)
+    // (The quantised kernel records no backward, so a training step takes the
+    // differentiable managed attention everywhere -- also in a checkpointed
+    // block's first pass, which records nothing but must produce the values
+    // its recorded re-run differentiates.)
     if (self_attn && anima_sage_enabled()
+        && !train::StageThreadAutograd::active()
         && !(at::GradMode::is_enabled() && q.requires_grad())
         && foxburrow::sage_fp8_supported(q.device())
         && (q.scalar_type() == torch::kBFloat16 || q.scalar_type() == torch::kHalf)

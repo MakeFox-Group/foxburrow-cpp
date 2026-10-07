@@ -205,8 +205,12 @@ at::Tensor adapter_linear_recorded(const Adapter& adapter, const GradientSink& s
                 auto upstream = grads.at(0);
                 const auto out = upstream.size(-1);
                 if (dora) {
-                    const auto by_feature = (upstream * saved->combined).reshape({-1, out})
-                        .sum(std::vector<std::int64_t>{0}, false, at::kFloat);
+                    // Column sums as a GEMM with a row of ones: accumulated in
+                    // fp32 by the library, with none of the staging storage
+                    // the stock reduction takes for this shape.
+                    const auto product = (upstream * saved->combined).reshape({-1, out});
+                    const auto by_feature = at::mm(at::ones({1, product.size(0)}, product.options()), product)
+                        .reshape({-1}).to(at::kFloat);
                     bound.add(bound.magnitude, by_feature * saved->inverse_norm);
                     upstream = upstream * saved->ratio;
                 }

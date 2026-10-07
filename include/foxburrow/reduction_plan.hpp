@@ -22,4 +22,28 @@ at::Tensor reduce_tensor(const at::Tensor& input, int axis,
                         Fp32Reduction operation, bool keepdim = false);
 at::Tensor reduce_fp32(const at::Tensor& input, int axis,
                       Fp32Reduction operation, bool keepdim = false);
+
+// The installed CUDA reductions (sum, mean, vector norm) take staging buffers
+// from the allocator besides their output whenever one output is reduced by
+// more than one block (gpu_reduce_kernel's global reduce): up to the input's
+// element count in accumulator-sized elements. A Meta replay of the stock
+// operator declares only the output.
+//
+// Inference code calls reduce_tensor above, which plans those buffers. A
+// training step cannot: the autograd engine itself sums a broadcast operand's
+// gradient back to its shape with the stock operator. While this scope is
+// alive on a planning thread, the stock operators' Meta kernels replay the
+// same buffers (shape and dtype of the result are the stock ones either way).
+class StockReductionMirror {
+public:
+    StockReductionMirror() noexcept;
+    ~StockReductionMirror();
+    StockReductionMirror(const StockReductionMirror&) = delete;
+    StockReductionMirror& operator=(const StockReductionMirror&) = delete;
+private:
+    bool previous_;
+};
+
+// Called once at boot, beside install_meta_operator_planning.
+void install_meta_reduction_planning();
 }

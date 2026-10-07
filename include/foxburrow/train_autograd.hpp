@@ -30,8 +30,15 @@ public:
     ~StageThreadAutograd();
     StageThreadAutograd(const StageThreadAutograd&) = delete;
     StageThreadAutograd& operator=(const StageThreadAutograd&) = delete;
+    // Whether this thread is inside a training step's forward or backward
+    // (a planning replay of one included). Model code asks this where an
+    // inference-only operator would otherwise be chosen by "no gradient is
+    // being recorded here": a checkpointed block's first pass records nothing,
+    // and must still compute exactly what its recorded re-run computes.
+    static bool active() noexcept;
 private:
     c10::AutogradState saved_;
+    bool previous_;
 };
 
 // True when this thread records gradients and any of `inputs` needs one.

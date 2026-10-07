@@ -7,12 +7,19 @@
 
 #include <ATen/ATen.h>
 #include <ATen/TensorIterator.h>
+#include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/SharedReduceOps.h>
 #include <ATen/native/cuda/Reduce.cuh>
+#include <ATen/ops/linalg_vector_norm_meta.h>
+#include <ATen/ops/mean_meta.h>
+#include <ATen/ops/sum_meta.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <torch/library.h>
 
 #include <algorithm>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 
 namespace foxburrow {
@@ -183,6 +190,98 @@ at::Tensor reduce_tensor(const at::Tensor& input, int axis,
     if (axis < 0) return output.reshape({});
     return output.squeeze(axis);
 }
+namespace {
+
+thread_local bool mirror_stock_reductions = false;
+
+// A structured operator's own Meta function, with its output created the way
+// the generated Meta kernel creates it: shape and dtype are the stock ones by
+// construction.
+template <class Structured>
+struct StockMeta final : Structured {
+    at::Tensor output;
+    void set_output_strided(std::int64_t, at::IntArrayRef sizes, at::IntArrayRef strides,
+                            at::TensorOptions options) override {
+        create(sizes, strides, options);
+    }
+    void set_output_raw_strided(std::int64_t, at::IntArrayRef sizes, at::IntArrayRef strides,
+                                at::TensorOptions options) override {
+        create(sizes, strides, options);
+    }
+    const at::Tensor& maybe_get_output(std::int64_t) override { return output; }
+private:
+    void create(at::IntArrayRef sizes, at::IntArrayRef strides, const at::TensorOptions& options) {
+        const auto meta = options.device(at::kMeta);
+        output = strides.empty() ? at::empty(sizes, meta) : at::empty_strided(sizes, strides, meta);
+    }
+};
+
+// The storage the installed CUDA reduction takes besides its output, replayed
+// into the planning trace: the cast of the input when the kernel cannot read
+// it directly, then the kernel's staging buffers (gpu_reduce_kernel).
+void replay_stock_reduction(const at::Tensor& self, const at::Tensor& output,
+                            at::OptionalIntArrayRef dim, bool keepdim) {
+    auto* scope = MetaOperatorPlanningScope::current();
+    if (!scope || !mirror_stock_reductions || !self.numel() || !output.numel()) return;
+    const auto in = self.scalar_type(), out = output.scalar_type();
+    const bool low_precision = in == at::kHalf || in == at::kBFloat16;
+    // make_reduction_from_out_ty: a 16-bit input summed into fp32 is read as
+    // it is; any other dtype change is a cast first.
+    const auto read = (low_precision && out == at::kFloat) || in == out ? self : self.to(out);
+    const auto mask = at::native::make_dim_mask(dim, self.dim());
+    auto viewed = at::native::review_reduce_result(output, static_cast<int>(self.dim()), mask, keepdim);
+    auto iter = at::TensorIterator::reduce_op(viewed, read);
+    switch (read.scalar_type()) {
+        case at::kDouble: replay_meta_iterator<double>(*scope, iter); break;
+        case at::kFloat: replay_meta_iterator<float>(*scope, iter); break;
+        case at::kHalf: replay_meta_iterator<at::Half>(*scope, iter); break;
+        case at::kBFloat16: replay_meta_iterator<at::BFloat16>(*scope, iter); break;
+        default: break;   // integer and boolean reductions are not mirrored
+    }
+}
+
+at::Tensor sum_dim_meta(const at::Tensor& self, at::OptionalIntArrayRef dim, bool keepdim,
+                        std::optional<at::ScalarType> dtype) {
+    StockMeta<at::meta::structured_sum_dim_IntList> stock;
+    stock.meta(self, dim, keepdim, dtype);
+    replay_stock_reduction(self, stock.output, dim, keepdim);
+    return stock.output;
+}
+
+at::Tensor mean_dim_meta(const at::Tensor& self, at::OptionalIntArrayRef dim, bool keepdim,
+                         std::optional<at::ScalarType> dtype) {
+    StockMeta<at::meta::structured_mean_dim> stock;
+    stock.meta(self, dim, keepdim, dtype);
+    replay_stock_reduction(self, stock.output, dim, keepdim);
+    return stock.output;
+}
+
+at::Tensor vector_norm_meta(const at::Tensor& self, const at::Scalar& ord, at::OptionalIntArrayRef dim,
+                            bool keepdim, std::optional<at::ScalarType> dtype) {
+    StockMeta<at::meta::structured_linalg_vector_norm> stock;
+    stock.meta(self, ord, dim, keepdim, dtype);
+    replay_stock_reduction(self, stock.output, dim, keepdim);
+    return stock.output;
+}
+
+}  // namespace
+
+StockReductionMirror::StockReductionMirror() noexcept : previous_(mirror_stock_reductions) {
+    mirror_stock_reductions = true;
+}
+StockReductionMirror::~StockReductionMirror() { mirror_stock_reductions = previous_; }
+
+void install_meta_reduction_planning() {
+    static auto implementation = std::make_unique<torch::Library>(torch::Library::IMPL,
+        "aten", c10::DispatchKey::Meta, __FILE__, __LINE__);
+    static std::once_flag installed;
+    std::call_once(installed, [] {
+        implementation->impl("sum.dim_IntList", TORCH_FN(sum_dim_meta));
+        implementation->impl("mean.dim", TORCH_FN(mean_dim_meta));
+        implementation->impl("linalg_vector_norm", TORCH_FN(vector_norm_meta));
+    });
+}
+
 at::Tensor reduce_fp32(const at::Tensor& input, int axis,
                       Fp32Reduction operation, bool keepdim) {
     if (input.scalar_type() != at::kFloat)

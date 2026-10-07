@@ -2522,6 +2522,61 @@ what remains.
     the libraries. It is a risk of every restart, of which this work made
     many.
 
+74. **K-5 in a training step** (30be9408). Until now only generation fused
+    the residual into the next norm; a training step kept the residual as
+    its own operator.
+    - `train::residual_norm_recorded`: `x' = x + gate·update` and the norm of
+      `x'` as one launch, and one launch backward that adds the gradient
+      `x'` receives from its other reader and writes both operands'
+      gradients. The kernels are `anima_fused`'s, with an affine form for a
+      LayerNorm's own weight and bias (fp32 throughout, one store, as the
+      stock operator) and a shared row for `[D]` operands.
+    - **SDXL** takes it in every transformer block: 280 graph nodes fewer
+      (10,376 → 10,096 at 1024x1024), 126.4 against 127.5-128.0 ms/step
+      captured and 157.6 against 160.3-160.9 uncaptured, RTX 5090, runs
+      alternated. `[training] fused_residual`.
+    - **Anima** does not. The one-node form measured 302-309 ms/step against
+      291-297 in four alternating runs, with 280 nodes fewer and kernels
+      that time faster by themselves (0.022 / 0.023 ms against 0.030 / 0.039
+      at 4096x2048). The same held with the forward, then the backward, then
+      both launched as the separate kernels inside the one node, and without
+      the gate's gradient; the old code under the same flag measured 291-297
+      again. So it is not the kernels. What it is was not found.
+    - The self-test checks both forms in three dtypes, both outputs and
+      every gradient, against the operator chain, and times them.
+    - Found on the way: a reference cycle (the node held the output that
+      points at it). The plan showed it at once: 586 GiB for a checkpointed
+      Anima segment.
+
+75. **A checkpointed block's first pass attaches no nodes of ours.** The
+    pass runs below the autograd keys, so stock operators record nothing,
+    but every operator recorded through `train::differentiable` still
+    attached its node and kept what it saved alive through the chain of such
+    nodes until the block's output took the checkpoint's node. A stock
+    residual used to cut that chain at every sub-block; with the fused
+    residual the chain spanned the block and the every-block plan of Anima
+    at batch 2 went from 3.0 to 5.5 GiB. The first pass now records nothing
+    at all (`unrecorded_pass`); the plan is 3.0 GiB again.
+
+76. **Plan selection no longer tries each slower alternative in turn.** An
+    alternative that has not run is priced from its arithmetic, far below a
+    launch-bound step's real cost, so beside a measured one it looked
+    cheaper: after a captured first segment at 127 ms/step, SDXL's second
+    ran uncaptured at 160, and the checkpointed ones were next in line
+    (one job took every-second with graphs for 300 steps at 138).
+    - Every alternative of a segment names each faster one of its kind
+      (captured, uncaptured) as a compute floor
+      (`StageResourcePlan::compute_floors`): priced no faster than any of
+      them measured, at its own work. The first captured and the first
+      uncaptured stay free of each other, so which is faster on a card is
+      found by one segment of each: on the 5090 SDXL then stays captured
+      (124-127 against 152-160) and Anima uncaptured (292 against 299).
+    - A captured plan counts one invocation a step. As the first stage a
+      card completed after a restart it set the card's per-operator price to
+      125 ms, and every plan there (generation's too, and LTX's captured
+      plan does the same) was priced by it until an ordinary stage
+      finished. Captured plans no longer set that price.
+
 ### 8.2 What exists
 
 | Area | State |
@@ -2549,7 +2604,9 @@ what remains.
 | K-10 optimizer kernels, loss scale and skip-on-overflow on the device, no per-step host read | done; `optimizer_check` compares live. The weight average (`ema`) is one more launch (8.1.52) |
 | Segment length from observed step time | done |
 | Batch sizes above 1 | done at batch 4 on both families, plans exact |
-| K-2 / K-4 / K-5 Anima region kernels, forward (generation and training) and backward | done; `[anima] fused_kernels`, verified by `fused_kernels_check` |
+| K-2 / K-4 / K-5 Anima region kernels, forward (generation and training) and backward | done; `[anima] fused_kernels`, verified by `fused_kernels_check`. K-5's residual is fused in generation only: in a training step it measures slower (8.1.74) |
+| K-5 SDXL residual + LayerNorm, forward and backward | done (8.1.74), `[training] fused_residual` |
+| Plan alternatives priced down their ladder | done (8.1.76) |
 | K-1 GroupNorm(+SiLU) forward and backward, K-6 GEGLU backward | done; verified by `[training] kernel_check` and `kernel_selftest`. K-1 has the block and cooperative one-launch forms (8.1.62); the cooperative form measures no gain and is off |
 | K-3 RMSNorm (stored-dtype operands, narrow rows, backward), SwiGLU fp32 and backward; K-13 upsample backward | done (8.1.62) |
 | K-8 adapter as one operator writing into the flat gradient | done with the library's GEMMs, mixed-precision into the fp32 gradient (8.1.60, 8.1.68); the owned tensor-core kernel is built, correct and slower, and off |

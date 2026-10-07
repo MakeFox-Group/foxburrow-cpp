@@ -2472,7 +2472,10 @@ while it served production traffic; the training card is exclusive to the job.)
   the dataset's flat inked style from epoch 2 on, the prompt without the
   trigger too; the Anima previews hold the character (colours, goggles,
   jacket, scarf, braids) across three unseen scenes.
-  Open: the long SDXL run on the 5090 steps slower (245-250 ms) than a short
-  job on the same build (186) and slower than the 5080 (about 208), flat
-  within a segment. The step is launch-bound, so the card is not what sets
-  it; the cause is not found.
+  The SDXL step on the 5090 is not one number: 245-250 ms in the long run
+  above, and on 640bdff0 an hour later 165.0-203.6 over 300 steps in 50-step
+  segments (76.3 s wall) and **156.9 ms/step** over one 353-step segment
+  (72.7 s wall for 400 steps). Segment length is not the cause (flat within
+  a segment in every run). The step is launch-bound, so it moves with what
+  the host is doing for the other card; which part of that (processor time
+  or the driver's lock) is not isolated.

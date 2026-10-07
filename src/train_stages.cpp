@@ -682,6 +682,11 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
     const int first = static_cast<int>(host.step);
     // fp16 gradients underflow without a loss scale; bf16 and fp32 need none.
     const bool scaled = dtype == at::kHalf;
+    if (training_tuning().kernel_selftest) {
+        // [training] kernel_selftest, once per process.
+        static std::atomic<bool> ran{false};
+        if (!ran.exchange(true)) train::run_kernel_selftest(device);
+    }
     const auto modules = train::adapter_modules(models, host);
     const auto total_steps = static_cast<std::int64_t>(dataset.steps.size());
     const auto segment_begin = std::chrono::steady_clock::now();

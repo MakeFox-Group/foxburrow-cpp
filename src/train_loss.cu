@@ -9,6 +9,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <climits>
 #include <stdexcept>
 
 namespace foxburrow::train {
@@ -288,6 +289,62 @@ void accumulate_gradients(const at::Tensor& flat, std::int64_t first_offset, con
         default: throw std::logic_error("accumulate_gradients: unsupported gradient dtype");
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+namespace {
+
+// out[n, h, w, c] = sum of grad over the ky x kx output pixels that read
+// input pixel (h, w), channels-last, summed in fp32 in a fixed order.
+template <typename T>
+__global__ void nearest_upsample_backward_kernel(const T* grad, T* out, long long elements, int channels,
+                                                 int in_h, int in_w, int ky, int kx) {
+    const long long index = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+    if (index >= elements) return;
+    const int c = static_cast<int>(index % channels);
+    long long rest = index / channels;
+    const int w = static_cast<int>(rest % in_w);
+    rest /= in_w;
+    const int h = static_cast<int>(rest % in_h);
+    const long long n = rest / in_h;
+    const long long out_w = static_cast<long long>(in_w) * kx;
+    const long long row0 = (n * in_h + h) * ky;      // first output row of this input pixel, over samples
+    float sum = 0.f;
+    for (int i = 0; i < ky; ++i)
+        for (int j = 0; j < kx; ++j)
+            sum = add(sum, to_f32(grad[((row0 + i) * out_w + static_cast<long long>(w) * kx + j) * channels + c]));
+    out[index] = from_f32<T>(sum);
+}
+
+}  // namespace
+
+at::Tensor nearest_upsample_backward(const at::Tensor& grad, std::int64_t in_h, std::int64_t in_w) {
+    if (grad.dim() != 4 || in_h <= 0 || in_w <= 0 || grad.size(2) % in_h || grad.size(3) % in_w
+        || !(grad.is_cuda() || grad.is_meta()) || !grad.is_contiguous(at::MemoryFormat::ChannelsLast))
+        throw std::logic_error("nearest_upsample_backward: not a channels-last gradient of a whole-number upsample");
+    const auto n = grad.size(0), c = grad.size(1);
+    const auto ky = grad.size(2) / in_h, kx = grad.size(3) / in_w;
+    auto out = at::empty({n, c, in_h, in_w}, grad.options(), at::MemoryFormat::ChannelsLast);
+    if (grad.is_meta() || out.numel() == 0) return out;
+    if (c > INT_MAX || in_h > INT_MAX || in_w > INT_MAX || ky > 64 || kx > 64)
+        throw std::logic_error("nearest_upsample_backward: geometry out of range");
+    c10::cuda::CUDAGuard guard(grad.device());
+    const auto stream = at::cuda::getCurrentCUDAStream(grad.device().index()).stream();
+    const auto elements = out.numel();
+    const auto launch = [&](auto element) {
+        using T = decltype(element);
+        nearest_upsample_backward_kernel<T><<<grid_for(elements), kThreads, 0, stream>>>(
+            reinterpret_cast<const T*>(grad.const_data_ptr()), reinterpret_cast<T*>(out.mutable_data_ptr()),
+            elements, static_cast<int>(c), static_cast<int>(in_h), static_cast<int>(in_w),
+            static_cast<int>(ky), static_cast<int>(kx));
+    };
+    switch (grad.scalar_type()) {
+        case at::kBFloat16: launch(__nv_bfloat16{}); break;
+        case at::kHalf:     launch(__half{}); break;
+        case at::kFloat:    launch(0.f); break;
+        default: throw std::logic_error("nearest_upsample_backward: unsupported gradient dtype");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
 }
 
 }  // namespace foxburrow::train

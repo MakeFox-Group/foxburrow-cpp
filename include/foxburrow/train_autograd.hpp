@@ -79,9 +79,29 @@ bool take_kernel_check(const at::Tensor& sample);
 // holds live at this point, for the first `budget` calls from each side.
 void set_pool_probe(bool enabled);
 void probe_live_blocks(const char* where, const at::Tensor& sample, std::size_t bytes);
+//   upsample:    nearest neighbour to [out_h, out_w]; the stock forward, and
+//                for whole factors on a channels-last tensor the one-launch
+//                backward of train_loss.hpp (K-13)
+at::Tensor nearest_upsample_recorded(const at::Tensor& input, std::int64_t out_h, std::int64_t out_w);
 at::Tensor geglu_recorded(const at::Tensor& h, std::int64_t ffn);
 at::Tensor group_norm_nhwc_recorded(const at::Tensor& input, const at::Tensor& weight,
     const at::Tensor& bias, std::int64_t groups, double eps, bool silu);
+//   rms norm:    with a weight, and with the adaLN modulate    (fused_norm.hpp)
+//   swiglu:      silu(h[..., :ffn]) * h[..., ffn:]             (fused_norm.hpp)
+// (K-3: no family that trains today runs these; they are what a family whose
+// denoiser does will record.)
+at::Tensor rms_norm_w_recorded(const at::Tensor& x, const at::Tensor& w, double eps);
+at::Tensor rms_norm_mod_recorded(const at::Tensor& x, const at::Tensor& w, double eps,
+    const at::Tensor& scale_rows, const at::Tensor& shift_rows, const at::Tensor& row_map);
+at::Tensor swiglu_recorded(const at::Tensor& h, std::int64_t ffn);
+
+// Diagnostic ([training] kernel_selftest): runs the RMSNorm, SwiGLU and
+// upsample kernels on small random tensors on `device` -- forwards against
+// the operator chains, backwards against autograd over them, the narrow
+// RMSNorm form against the wide one bit for bit -- and logs one
+// [train-kernel-selftest] line per case. True when every case agrees. Its
+// tensors are outside any stage's plan.
+bool run_kernel_selftest(const torch::Device& device);
 
 // Gradient checkpointing of one block of a frozen denoiser.
 //

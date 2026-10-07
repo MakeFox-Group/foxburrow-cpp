@@ -959,6 +959,7 @@ int main(int argc, char** argv) {
             training.segment_steps = ini.training.segment_steps;
             training.segment_target_seconds = ini.training.segment_target_seconds;
             training.commit_seconds = ini.training.commit_seconds;
+            training.kernel_selftest = ini.training.kernel_selftest;
             training.max_images = ini.training.max_images;
             training.dataset_max_bytes = static_cast<std::size_t>(ini.training.dataset_max_mib) << 20;
             training.retention_hours = ini.training.retention_hours;

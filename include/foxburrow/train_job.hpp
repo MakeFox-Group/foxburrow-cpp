@@ -331,6 +331,7 @@ struct TrainingTuning {
     int segment_steps = 200;               // steps per segment before any step time is known
     int segment_target_seconds = 300;
     int commit_seconds = 60;               // a segment commits its state this often as it runs
+    bool kernel_selftest = false;          // diagnostic: [train-kernel-selftest] before the first segment
     std::size_t dataset_max_bytes = 4ULL << 30;
     int max_images = 1000;
     int retention_hours = 72;              // unreleased datasets and job files are swept after this

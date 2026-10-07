@@ -6,6 +6,7 @@
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/train_adapter.hpp"
+#include "foxburrow/train_loss.hpp"
 
 #include <ATen/ATen.h>
 #include <torch/csrc/autograd/autograd.h>
@@ -239,6 +240,31 @@ at::Tensor geglu_recorded(const at::Tensor& h, std::int64_t ffn) {
         }).at(0);
 }
 
+at::Tensor nearest_upsample_recorded(const at::Tensor& input, std::int64_t out_h, std::int64_t out_w) {
+    const auto forward = [&](const at::Tensor& x) { return at::upsample_nearest2d(x, {out_h, out_w}); };
+    // The kernel takes whole factors on a channels-last card (or Meta)
+    // tensor; anything else keeps the stock operator and its backward.
+    if (!needs_grad({input}) || input.dim() != 4 || !(input.is_cuda() || input.is_meta())
+        || !input.is_contiguous(at::MemoryFormat::ChannelsLast)
+        || out_h % input.size(2) || out_w % input.size(3))
+        return forward(input);
+    const auto in_h = input.size(2), in_w = input.size(3);
+    const auto source = input.detach();
+    return differentiable("nearest_upsample", {input},
+        [&]() -> std::vector<at::Tensor> { return {forward(source)}; },
+        [source, in_h, in_w, out_h, out_w](const std::vector<at::Tensor>&) -> Backward {
+            return [source, in_h, in_w, out_h, out_w](const std::vector<at::Tensor>& grads)
+                       -> std::vector<at::Tensor> {
+                const auto upstream = grads.at(0).contiguous(at::MemoryFormat::ChannelsLast);
+                auto result = nearest_upsample_backward(upstream, in_h, in_w);
+                if (take_kernel_check(source))
+                    report_kernel_check("nearest_upsample d/dx", result, source, grads.at(0),
+                        [out_h, out_w](const at::Tensor& x) { return at::upsample_nearest2d(x, {out_h, out_w}); });
+                return {result};
+            };
+        }).at(0);
+}
+
 at::Tensor group_norm_nhwc_recorded(const at::Tensor& input, const at::Tensor& weight,
     const at::Tensor& bias, std::int64_t groups, double eps, bool silu) {
     if (!needs_grad({input})) return fused::group_norm_nhwc(input, weight, bias, groups, eps, silu);
@@ -265,6 +291,176 @@ at::Tensor group_norm_nhwc_recorded(const at::Tensor& input, const at::Tensor& w
                 return {result};
             };
         }).at(0);
+}
+
+at::Tensor rms_norm_w_recorded(const at::Tensor& x, const at::Tensor& w, double eps) {
+    if (!needs_grad({x})) return fused::rms_norm_w_fused(x, w, eps);
+    const auto input = x.detach();
+    return differentiable("rms_norm_w", {x},
+        [&]() -> std::vector<at::Tensor> { return {fused::rms_norm_w_fused(input, w, eps)}; },
+        [input, w, eps](const std::vector<at::Tensor>&) -> Backward {
+            return [input, w, eps](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+                return {fused::rms_norm_backward(input, w, eps, grads.at(0))};
+            };
+        }).at(0);
+}
+
+at::Tensor rms_norm_mod_recorded(const at::Tensor& x, const at::Tensor& w, double eps,
+    const at::Tensor& scale_rows, const at::Tensor& shift_rows, const at::Tensor& row_map) {
+    if (!needs_grad({x})) return fused::rms_norm_mod_fused(x, w, eps, scale_rows, shift_rows, row_map);
+    const auto input = x.detach();
+    return differentiable("rms_norm_mod", {x},
+        [&]() -> std::vector<at::Tensor> {
+            return {fused::rms_norm_mod_fused(input, w, eps, scale_rows, shift_rows, row_map)};
+        },
+        [input, w, eps, scale_rows, row_map](const std::vector<at::Tensor>&) -> Backward {
+            return [input, w, eps, scale_rows, row_map](const std::vector<at::Tensor>& grads)
+                       -> std::vector<at::Tensor> {
+                return {fused::rms_norm_backward(input, w, eps, grads.at(0), scale_rows, row_map)};
+            };
+        }).at(0);
+}
+
+at::Tensor swiglu_recorded(const at::Tensor& h, std::int64_t ffn) {
+    if (!needs_grad({h})) return fused::swiglu_fused(h, ffn);
+    const auto input = h.detach();
+    return differentiable("swiglu", {h},
+        [&]() -> std::vector<at::Tensor> { return {fused::swiglu_fused(input, ffn)}; },
+        [input, ffn](const std::vector<at::Tensor>&) -> Backward {
+            return [input, ffn](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+                return {fused::swiglu_fused_backward(input, grads.at(0), ffn)};
+            };
+        }).at(0);
+}
+
+// ---------------------------------------------------------------------------
+// [training] kernel_selftest: the kernels no training path of today calls
+// (they are built for the families that will), and the two forms of the
+// RMSNorm forward, on small random tensors on the training card.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct SelfTest {
+    int failed = 0;
+    void line(const std::string& what, double worst, double limit) {
+        const bool ok = worst <= limit;
+        failed += ok ? 0 : 1;
+        spdlog::info("[train-kernel-selftest] {} worst={:.3e} limit={:.1e} {}", what, worst, limit,
+                     ok ? "ok" : "FAILED");
+    }
+};
+
+// The largest difference over the reference's largest value.
+double relative_difference(const at::Tensor& got, const at::Tensor& want) {
+    const auto a = got.detach().to(at::kFloat), b = want.detach().to(at::kFloat);
+    const double scale = b.abs().max().item<float>();
+    const double error = (a - b).abs().max().item<float>();
+    return scale > 0.0 ? error / scale : error;
+}
+
+// The gradient of sum(expression(x) * upstream) by autograd, in fp32.
+at::Tensor reference_gradient(const at::Tensor& x, const at::Tensor& upstream,
+                              const std::function<at::Tensor(const at::Tensor&)>& expression) {
+    at::AutoGradMode record(true);
+    const auto leaf = x.detach().to(at::kFloat).requires_grad_(true);
+    return torch::autograd::grad({expression(leaf)}, {leaf}, {upstream.to(at::kFloat)}).at(0);
+}
+
+at::Tensor rms_chain(const at::Tensor& x, const at::Tensor& w, double eps) {
+    auto normalised = x * at::rsqrt(x.pow(2).mean(std::vector<std::int64_t>{-1}, /*keepdim=*/true) + eps);
+    return w.defined() ? normalised * w.to(at::kFloat) : normalised;
+}
+
+}  // namespace
+
+bool run_kernel_selftest(const torch::Device& device) {
+    at::AutoGradMode no_grad(false);
+    SelfTest test;
+    const auto on = [&](c10::ScalarType dtype) { return at::TensorOptions().device(device).dtype(dtype); };
+    const double eps = 1e-6;
+
+    // RMSNorm forward: the narrow form against the wide one, bit for bit,
+    // for every input and weight dtype and widths on both sides of a segment.
+    for (const auto dtype : {at::kBFloat16, at::kHalf, at::kFloat})
+        for (const std::int64_t cols : {1, 31, 64, 96, 128, 200, 256})
+            for (const std::int64_t rows : {1, 7, 1000})
+                for (const int weight : {0, 1, 2}) {
+                    const auto x = at::randn({rows, cols}, on(at::kFloat)).mul_(3.0).to(dtype);
+                    const auto w = weight == 0 ? at::Tensor()
+                        : at::randn({cols}, on(at::kFloat)).to(weight == 1 ? at::kBFloat16 : at::kFloat);
+                    const auto narrow = fused::rms_norm_w_fused(x, w, eps, fused::RmsNormRows::Narrow);
+                    const auto wide = fused::rms_norm_w_fused(x, w, eps, fused::RmsNormRows::Wide);
+                    if (!at::equal(narrow, wide))
+                        test.line(fmt::format("rms_norm narrow == wide dtype={} cols={} rows={} weight={}",
+                                              c10::toString(dtype), cols, rows, weight),
+                                  relative_difference(narrow, wide) + 1e-30, 0.0);
+                }
+    test.line("rms_norm narrow == wide (189 geometries, bit for bit)", test.failed, 0.0);
+
+    // Forward against the operator chain, and both backwards against
+    // autograd over it, in fp32 (the kernels' own arithmetic) and in bf16.
+    for (const auto dtype : {at::kFloat, at::kBFloat16}) {
+        const double limit = dtype == at::kFloat ? 2e-5 : 2e-2;
+        const auto name = std::string(c10::toString(dtype));
+        for (const std::int64_t cols : {96, 1536}) {
+            const std::int64_t rows = 37;
+            const auto x = at::randn({rows, cols}, on(at::kFloat)).to(dtype);
+            const auto w = at::randn({cols}, on(at::kFloat)).add_(1.0).to(dtype);
+            const auto upstream = at::randn({rows, cols}, on(at::kFloat)).to(dtype);
+            const auto xf = x.to(at::kFloat);
+            test.line(fmt::format("rms_norm_w forward {} cols={}", name, cols),
+                      relative_difference(fused::rms_norm_w_fused(x, w, eps), rms_chain(xf, w, eps)), limit);
+            test.line(fmt::format("rms_norm_w backward {} cols={}", name, cols),
+                      relative_difference(fused::rms_norm_backward(x, w, eps, upstream),
+                          reference_gradient(x, upstream, [&](const at::Tensor& leaf) {
+                              return rms_chain(leaf, w, eps);
+                          })), limit);
+            // With the modulate: three adaLN rows, each input row using one.
+            const auto scale = at::randn({3, cols}, on(at::kFloat)).mul_(0.3).to(dtype);
+            const auto shift = at::randn({3, cols}, on(at::kFloat)).to(dtype);
+            const auto map = at::randint(0, 3, {rows}, on(at::kInt));
+            const auto modulated = [&](const at::Tensor& leaf) {
+                const auto index = map.to(at::kLong);
+                return rms_chain(leaf, w, eps) * (1.0 + scale.to(at::kFloat).index_select(0, index))
+                    + shift.to(at::kFloat).index_select(0, index);
+            };
+            test.line(fmt::format("rms_norm_mod forward {} cols={}", name, cols),
+                      relative_difference(fused::rms_norm_mod_fused(x, w, eps, scale, shift, map), modulated(xf)),
+                      limit);
+            test.line(fmt::format("rms_norm_mod backward {} cols={}", name, cols),
+                      relative_difference(fused::rms_norm_backward(x, w, eps, upstream, scale, map),
+                                          reference_gradient(x, upstream, modulated)), limit);
+        }
+        // SwiGLU.
+        {
+            const std::int64_t ffn = 320;
+            const auto h = at::randn({11, 2 * ffn}, on(at::kFloat)).to(dtype);
+            const auto upstream = at::randn({11, ffn}, on(at::kFloat)).to(dtype);
+            const auto chain = [](const at::Tensor& leaf) {
+                return at::silu(leaf.narrow(-1, 0, ffn)) * leaf.narrow(-1, ffn, ffn);
+            };
+            test.line("swiglu forward " + name, relative_difference(fused::swiglu_fused(h, ffn),
+                                                                    chain(h.to(at::kFloat))), limit);
+            test.line("swiglu backward " + name,
+                      relative_difference(fused::swiglu_fused_backward(h, upstream, ffn),
+                                          reference_gradient(h, upstream, chain)), limit);
+        }
+        // Nearest upsample backward, 2 x 2 and 3 x 1.
+        for (const auto& [ky, kx] : {std::pair<std::int64_t, std::int64_t>{2, 2}, {3, 1}}) {
+            const std::int64_t height = 5, width = 7;
+            const auto x = at::randn({2, 12, height, width}, on(at::kFloat)).to(dtype)
+                .contiguous(at::MemoryFormat::ChannelsLast);
+            const auto upstream = at::randn({2, 12, height * ky, width * kx}, on(at::kFloat)).to(dtype)
+                .contiguous(at::MemoryFormat::ChannelsLast);
+            test.line(fmt::format("nearest_upsample backward {} {}x{}", name, ky, kx),
+                      relative_difference(nearest_upsample_backward(upstream, height, width),
+                          reference_gradient(x, upstream, [&](const at::Tensor& leaf) {
+                              return at::upsample_nearest2d(leaf, {height * ky, width * kx});
+                          })), limit);
+        }
+    }
+    spdlog::info("[train-kernel-selftest] {}", test.failed ? "FAILED" : "all kernels agree");
+    return test.failed == 0;
 }
 
 CheckpointingScope::CheckpointingScope(bool enabled) noexcept : previous_(checkpointing_enabled) {

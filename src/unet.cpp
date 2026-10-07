@@ -493,6 +493,13 @@ struct UpsampleImpl : torch::nn::Module {
     // concat aligned for any image divisible by 8 (not just 64).
     torch::Tensor forward(const torch::Tensor& x,
                           const c10::optional<std::vector<int64_t>>& target_hw = c10::nullopt) {
+        // A training step records the upsample with its own backward (one
+        // launch on the channels-last gradient the convolution hands back).
+        if (foxburrow::train::needs_grad({x}) && x.dim() == 4) {
+            const std::int64_t out_h = target_hw.has_value() ? target_hw->at(0) : 2 * x.size(2);
+            const std::int64_t out_w = target_hw.has_value() ? target_hw->at(1) : 2 * x.size(3);
+            return conv->forward(foxburrow::train::nearest_upsample_recorded(x, out_h, out_w));
+        }
         auto opts = torch::nn::functional::InterpolateFuncOptions().mode(torch::kNearest);
         if (target_hw.has_value()) opts = opts.size(*target_hw);
         else                       opts = opts.scale_factor(std::vector<double>{2.0, 2.0});

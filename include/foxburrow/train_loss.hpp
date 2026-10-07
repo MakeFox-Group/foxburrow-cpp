@@ -58,4 +58,13 @@ void accumulate_gradients(const at::Tensor& flat, std::int64_t first_offset, con
                           double first_scale, std::int64_t second_offset, const at::Tensor& second,
                           double second_scale);
 
+// The input gradient of a nearest-neighbour upsample by whole factors (K-13):
+// each input pixel's gradient is the sum of the gradient over the output
+// pixels that copied it. `grad` is the channels-last gradient of the
+// upsampled tensor [n, c, ky * in_h, kx * in_w]; the result is channels-last
+// [n, c, in_h, in_w] in its dtype, summed in fp32 in a fixed order. One
+// launch on the layout the convolutions around it already use; the stock
+// backward works on the channels-first layout.
+at::Tensor nearest_upsample_backward(const at::Tensor& grad, std::int64_t in_h, std::int64_t in_w);
+
 }  // namespace foxburrow::train

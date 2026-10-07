@@ -707,7 +707,12 @@ struct TrainingConfig {
     // Diagnostic: compare this many backward-kernel calls with autograd over
     // the operators they replace ([train-kernel-check] lines). 0 = off.
     int kernel_check = 0;
-    bool optimizer_kernel = true;          // the fused optimizer update; off = stock operators
+    // Diagnostic: before the first training segment after a start, run the
+    // kernels no training path calls yet (RMSNorm and SwiGLU backward, the
+    // upsample backward) against autograd, and the narrow RMSNorm forward
+    // against the wide one bit for bit ([train-kernel-selftest] lines).
+    bool kernel_selftest = false;
+    bool optimizer_kernel = true;         // the fused optimizer update; off = stock operators
     int optimizer_check = 0;               // compare this many fused updates with the operator form
     bool step_digest = false;              // log a digest of every step's prediction and gradients
     // One optimizer step per batch shape captured as a CUDA graph and

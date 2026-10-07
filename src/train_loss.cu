@@ -90,6 +90,15 @@ __global__ void finish_mse_kernel(const double* partial, int blocks, long long n
     loss[0] = static_cast<float>(total / static_cast<double>(n));
 }
 
+// flat[i] += scale * gradient[i], the gradient widened to fp32 first, as the
+// stock cast and add do.
+template <typename T>
+__global__ void accumulate_kernel(float* flat, const T* gradient, long long n, float scale) {
+    const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+    if (i >= n) return;
+    flat[i] = __fadd_rn(flat[i], __fmul_rn(to_f32<T>(gradient[i]), scale));
+}
+
 unsigned grid_for(long long threads) {
     const long long blocks = (threads + kThreads - 1) / kThreads;
     if (blocks > 0x7fffffffLL) throw std::overflow_error("training loss: too many elements for one launch");
@@ -199,6 +208,37 @@ LossGradient weighted_mse(const at::Tensor& prediction, const at::Tensor& target
                                            out.loss.mutable_data_ptr<float>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
+}
+
+void accumulate_gradient(const at::Tensor& flat, std::int64_t offset, const at::Tensor& gradient,
+                         double scale) {
+    const auto n = gradient.numel();
+    if (!flat.defined() || flat.dim() != 1 || flat.scalar_type() != at::kFloat || offset < 0
+        || offset > flat.numel() - n || flat.device() != gradient.device())
+        throw std::logic_error("accumulate_gradient: the gradient has no place in the flat gradient");
+    if (n == 0) return;
+    if (!flat.is_cuda() && !flat.is_meta()) {
+        flat.narrow(0, offset, n).add_(gradient.reshape({-1}).to(at::kFloat), scale);
+        return;
+    }
+    // (A gradient that is not dense is made so, on a card and in a replay alike.)
+    const auto source = gradient.contiguous();
+    if (flat.is_meta()) return;
+    c10::cuda::CUDAGuard guard(flat.device());
+    const auto stream = at::cuda::getCurrentCUDAStream(flat.device().index()).stream();
+    float* target = flat.mutable_data_ptr<float>() + offset;
+    const auto launch = [&](auto element) {
+        using T = decltype(element);
+        accumulate_kernel<T><<<grid_for(n), kThreads, 0, stream>>>(
+            target, reinterpret_cast<const T*>(source.const_data_ptr()), n, static_cast<float>(scale));
+    };
+    switch (source.scalar_type()) {
+        case at::kBFloat16: launch(__nv_bfloat16{}); break;
+        case at::kHalf:     launch(__half{}); break;
+        case at::kFloat:    launch(0.f); break;
+        default: throw std::logic_error("accumulate_gradient: unsupported gradient dtype");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }  // namespace foxburrow::train

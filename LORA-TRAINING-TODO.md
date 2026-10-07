@@ -2208,6 +2208,29 @@ what remains.
     on a destroyed stream and the burrow died (SIGSEGV), back at 04:30:17.
     05:05:50: the global-mode capture conflict of 8.1.57, exit 75, back at
     05:06:05.
+60. **The plain low-rank adapter is eight launches instead of thirteen**
+    (K-8, with the library's GEMMs). A profile of the SDXL step's thread
+    showed it fully occupied and no single cost: launches, the libraries'
+    per-call setup and the framework's per-operator work, spread over about
+    14,000 small operations of which the 722 adapters were two thirds.
+    - Forward: `T = x A^T`, then one GEMM that accumulates `s T B^T` into the
+      base layer's output in place (`addmm_` with the library's alpha; that
+      output is read by nothing else). The delta, its scale and the sum were
+      four launches. The same two GEMMs serve the unrecorded forward
+      (previews, a checkpointed block's first pass).
+    - Backward: `s U = s G B` as one GEMM (alpha again), so `dA = (sU)^T x`
+      and `dX = (sU) A` need no scaling pass; and each factor's gradient goes
+      into the flat fp32 gradient with one kernel that widens, scales and
+      adds (`train::accumulate_gradient`) instead of a cast into a temporary
+      and an add. Nine launches became six.
+    One part of CLIP-G's fused projection is a strided view and keeps the
+    out-of-place form; DoRA and the dense forms keep theirs, with the new
+    gradient write. `train_adapter_check`: all 14 cases still agree with
+    autograd (2.5e-7 for the low-rank case).
+    Measured on the 5090, same jobs before and after: SDXL LoRA whole graph
+    **285 -> 204 ms/step**, with text encoders 384-400 -> 316-335, LoCon
+    290-370 -> 250-298, Anima 303 -> 291. The eager SDXL step is now as fast
+    as the checkpointed step replayed from a graph.
 
 ### 8.2 What exists
 
@@ -2238,7 +2261,7 @@ what remains.
 | Batch sizes above 1 | done at batch 4 on both families, plans exact |
 | K-2 / K-4 / K-5 Anima region kernels, forward (generation and training) and backward | done; `[anima] fused_kernels`, verified by `fused_kernels_check` |
 | K-1 GroupNorm(+SiLU) backward (tile mode), K-6 GEGLU backward | done; verified by `[training] kernel_check`. K-1 block mode and the forward rewrite: not started |
-| K-8 adapter as one operator writing into the flat gradient | done with stock GEMMs; the owned tensor-core GEMM is not started |
+| K-8 adapter as one operator writing into the flat gradient | done with the library's GEMMs: eight launches per low-rank adapter (8.1.60); an owned tensor-core GEMM is not started |
 | Device-side step values (learning rate, loss scale, bias corrections) | done |
 | WP-17 graph capture of a step | reworked (8.1.57): per-segment graphs destroyed synchronously, thread-local capture, driver memory claimed, lifetime cap; captures and replays on both cards; **opt-in** (`cuda_graph`). A shared pool and job-lifetime graphs are not built |
 | K-11 noise/target and loss kernels | done (8.1.39); verified live on Anima (flow), SDXL epsilon and SDXL v-prediction |

@@ -45,4 +45,12 @@ struct LossGradient {
 LossGradient weighted_mse(const at::Tensor& prediction, const at::Tensor& target,
                           const at::Tensor& weight, const at::Tensor& scale);
 
+// An adapter tensor's gradient into the step's flat fp32 gradient (K-8, the
+// write half): flat[offset, offset + n) += scale * gradient, with the
+// gradient in whatever dtype the step computes in, as one launch that
+// allocates nothing. The stock form is a cast to fp32 into a temporary and
+// an add: two launches for each of the two factors of every adapter.
+void accumulate_gradient(const at::Tensor& flat, std::int64_t offset, const at::Tensor& gradient,
+                         double scale);
+
 }  // namespace foxburrow::train

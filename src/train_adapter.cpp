@@ -1,6 +1,7 @@
 #include "foxburrow/train_adapter.hpp"
 
 #include "foxburrow/train_autograd.hpp"
+#include "foxburrow/train_loss.hpp"
 
 #include <ATen/ATen.h>
 
@@ -96,7 +97,7 @@ struct Bound {
     // gradient * scale into the flat gradient at `place`.
     void add(std::int64_t place, const at::Tensor& gradient, double scale = 1.0) const {
         if (place < 0) throw std::logic_error("adapter gradient has no place in the flat gradient");
-        flat.narrow(0, place, gradient.numel()).add_(gradient.reshape({-1}).to(at::kFloat), scale);
+        accumulate_gradient(flat, place, gradient, scale);
     }
 
     // A factor's gradient from the gradient of its product, or the whole's.
@@ -147,6 +148,13 @@ struct Bound {
     }
 };
 
+// Whether a base layer's output can take the adapter's delta in place: dense
+// rows the layer has just produced. (One part of a fused projection is a
+// strided view of the whole and cannot.)
+bool accumulates_in_place(const at::Tensor& base) {
+    return base.dim() >= 2 && base.is_contiguous() && base.is_floating_point();
+}
+
 // The adapter of a linear layer as one recorded operator.
 //
 // Low-rank pair (A = down [r, in], B = up [out, r]):
@@ -180,14 +188,23 @@ at::Tensor adapter_linear_recorded(const Adapter& adapter, const GradientSink& s
     return differentiable("adapter_linear", {input, base_out},
         [&]() -> std::vector<at::Tensor> {
             const auto& bound = saved->bound.adapter;
+            auto base = base_out.detach();
             at::Tensor delta;
             if (low_rank(bound)) {
                 saved->projected = at::linear(saved->input, bound.down);
+                // The plain low-rank adapter is this GEMM and one more that
+                // accumulates s T B^T straight into the base layer's output
+                // (which nothing else reads): two launches, where the delta,
+                // its scale and the sum were four.
+                if (!dora && accumulates_in_place(base)) {
+                    base.view({-1, base.size(-1)}).addmm_(
+                        saved->projected.reshape({-1, bound.down.size(0)}), bound.up.t(), 1.0, bound.scale);
+                    return {base};
+                }
                 delta = at::linear(saved->projected, bound.up);
             } else {
                 delta = at::linear(saved->input, delta_weight(bound));
             }
-            const auto base = base_out.detach();
             if (!dora) return {base + bound.scale * delta};
             saved->inverse_norm = (adapted_weight_norm(bound, weight) + kDoraEps).reciprocal_();
             saved->ratio = (bound.magnitude.to(at::kFloat) * saved->inverse_norm).to(base.scalar_type());
@@ -218,13 +235,16 @@ at::Tensor adapter_linear_recorded(const Adapter& adapter, const GradientSink& s
                 const auto input_rows = saved->input.reshape({-1, saved->input.size(-1)});
                 at::Tensor input_gradient;
                 if (low_rank(adapter)) {
+                    // s U as one GEMM (the library's own alpha), so neither
+                    // dA nor dX needs a scaling pass of its own.
                     const auto rank = adapter.down.size(0);
-                    const auto by_rank = at::matmul(upstream, adapter.up);               // U [..., r]
+                    auto by_rank = at::empty({upstream_rows.size(0), rank}, upstream_rows.options());
+                    by_rank.addmm_(upstream_rows, adapter.up, 0.0, adapter.scale);         // s U [M, r]
                     bound.add(bound.up, at::mm(upstream_rows.t(), saved->projected.reshape({-1, rank})),
                               adapter.scale);
-                    bound.add(bound.down, at::mm(by_rank.reshape({-1, rank}).t(), input_rows),
-                              adapter.scale);
-                    if (saved->input_needs) input_gradient = at::matmul(by_rank, adapter.down) * adapter.scale;
+                    bound.add(bound.down, at::mm(by_rank.t(), input_rows));
+                    if (saved->input_needs)
+                        input_gradient = at::mm(by_rank, adapter.down).view(saved->input.sizes());
                 } else {
                     bound.add_dense(at::mm(upstream_rows.t(), input_rows));
                     if (saved->input_needs)
@@ -339,7 +359,18 @@ at::Tensor apply_linear_adapter(const Adapter& adapter, const at::Tensor& input,
         throw std::logic_error("a convolution adapter is bound to a linear layer");
     if (at::GradMode::is_enabled() && adapter_sinks_directly(adapter, active_gradient_sink))
         return adapter_linear_recorded(adapter, *active_gradient_sink, input, base_out, weight, bias);
-    // No gradients (previews, the export check) or no sink: the expression.
+    // No gradients (previews, the export check, a checkpointed block's first
+    // pass) or no sink. With nothing recorded the plain low-rank adapter is
+    // the same two GEMMs as its recorded form.
+    if (!at::GradMode::is_enabled() && low_rank(adapter) && !adapter.magnitude.defined()
+        && accumulates_in_place(base_out)) {
+        auto out = base_out;
+        out.view({-1, out.size(-1)}).addmm_(
+            at::linear(input, adapter.down).reshape({-1, adapter.down.size(0)}), adapter.up.t(), 1.0,
+            adapter.scale);
+        return out;
+    }
+    // Otherwise the expression.
     const auto delta = low_rank(adapter)
         ? at::linear(at::linear(input, adapter.down), adapter.up)
         : at::linear(input, delta_weight(adapter));

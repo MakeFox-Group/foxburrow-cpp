@@ -10,10 +10,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <unordered_map>
 
 namespace fb {
@@ -757,21 +759,50 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // rung before failing a user's job. Arena::settle_wait/
                 // settle_wait_all are event-QUERY bounded now — a dead
                 // event costs 2 s, never a wedged lane thread.
-                if (n >= (std::size_t(256) << 20)) {
-                    if (const std::size_t waited = a->settle_wait_all();
-                        waited > 0) {
+                //
+                // And for an ask of ANY size that a tenant was just evicted
+                // for. The evicted module's blocks park behind stream events
+                // (the non-blocking settle above then reports 0 MiB), so the
+                // retry was refused against memory that would be free within
+                // milliseconds, and with no rung left a 3 MiB weight failed
+                // the job: "stage allocation exceeds its committed resource
+                // plan ... cannot fund the overdraft after reclaim" on a cold
+                // VAE or UNet load (glucose 2026-10-07 09:19:26, 09:40:20,
+                // 09:40:21: each one "1 tenant(s) evicted, 0 MiB settled"
+                // and an ask of 3-4 MiB; the same signature on H3 loads
+                // earlier). The eviction is already paid for; wait it out.
+                if (n >= (std::size_t(256) << 20) || retired > 0) {
+                    const auto retry = [&] {
                         out = a->allocate(n, lt, current_lane(), pool, stream);
                         if (out.error) std::rethrow_exception(out.error);
                         if (out.fail == VmmSpace::Fail::poisoned)   // same as above
                             TORCH_CHECK(false, "fb: device ", dev,
                                         " memory is poisoned (dying context) — job "
                                         "must reroute, device is going offline");
-                        if (out.fail == VmmSpace::Fail::ok) {
-                            spdlog::info("[settle-rescue] dev={} lane={} {} "
-                                         "MiB served after waiting out {} MiB "
-                                         "of parked frees",
-                                         dev, current_lane(), n >> 20,
-                                         waited >> 20);
+                        return out.fail == VmmSpace::Fail::ok;
+                    };
+                    if (const std::size_t waited = a->settle_wait_all();
+                        waited > 0 && retry()) {
+                        spdlog::info("[settle-rescue] dev={} lane={} {} "
+                                     "MiB served after waiting out {} MiB "
+                                     "of parked frees",
+                                     dev, current_lane(), n >> 20,
+                                     waited >> 20);
+                        return wrap_serve(a, dev, lt, *out.span, n);
+                    }
+                    // An evicted slot's storage waits behind its vacate
+                    // fence, which no settle blocks on (every allocate
+                    // sweeps the fences whose events have fired). Poll for
+                    // it, bounded like a dead event is: 2 s.
+                    if (retired > 0) {
+                        const auto begun = std::chrono::steady_clock::now();
+                        while (std::chrono::steady_clock::now() - begun < std::chrono::seconds(2)) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            if (!retry()) continue;
+                            spdlog::info("[evict-rescue] dev={} lane={} {} MiB served {:.1f} ms after the "
+                                         "eviction made for it", dev, current_lane(), n >> 20,
+                                         std::chrono::duration<double, std::milli>(
+                                             std::chrono::steady_clock::now() - begun).count());
                             return wrap_serve(a, dev, lt, *out.span, n);
                         }
                     }

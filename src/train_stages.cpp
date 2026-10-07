@@ -1447,10 +1447,11 @@ SDXLUNet sdxl_unet_plan_model(const PreparedSdxlWeights& prepared, const Gpu& ca
 // encoders beside it and encodes the token rows it needs itself, with the
 // step's adapters bound, so the previews show the encoders as trained.
 //
-// Captions are encoded as their tokens alone. The emphasis weights a prompt's
-// (parentheses:1.2) carry are applied by the cached path after the encoders;
-// here the syntax is still parsed out of the text but every token weighs 1,
-// as the reference trainers treat captions unless asked otherwise.
+// The emphasis weights a prompt's (parentheses:1.2) carry are applied after
+// the encoders as generation applies them (apply_emphasis in pipeline.cpp:
+// scale each token's state, then restore the window's mean), here as device
+// operators inside the step so the gradient passes through them. A job none
+// of whose texts carries a weight runs none of it.
 // ---------------------------------------------------------------------------
 
 // Both text encoders of this card, resident and pinned for the stage and held
@@ -1515,7 +1516,18 @@ constexpr std::int64_t kClipTokens = 77;
 struct SdxlTokenRows {
     torch::Tensor ids_l, ids_g;            // int64 [rows, 77]
     torch::Tensor eos;                     // fp32 [rows, 77, 1], 1 at CLIP-G's end-of-text token
+    torch::Tensor emphasis;                // fp32 [rows, 77, 2], each token's weight for CLIP-L and CLIP-G
 };
+
+// Whether any tokenised text of the job weighs a token other than 1.
+bool sdxl_prompts_weighted(const PreparedSdxlPrompts& prompts) {
+    for (const auto& [text, prepared] : prompts.by_text)
+        for (const auto* chunks : {&prepared.clip_l, &prepared.clip_g})
+            for (const auto& chunk : *chunks)
+                for (const float weight : chunk.weights)
+                    if (weight != 1.0f) return true;
+    return false;
+}
 
 SdxlTokenRows sdxl_token_rows(const PreparedSdxlPrompts& prompts, const std::vector<std::string>& texts,
                               int chunks) {
@@ -1529,7 +1541,9 @@ SdxlTokenRows sdxl_token_rows(const PreparedSdxlPrompts& prompts, const std::vec
     out.eos = torch::zeros({rows, kClipTokens, 1}, torch::kFloat32);
     auto* left = out.ids_l.data_ptr<std::int64_t>();
     auto* right = out.ids_g.data_ptr<std::int64_t>();
+    out.emphasis = torch::ones({rows, kClipTokens, 2}, torch::kFloat32);
     auto* eos = out.eos.data_ptr<float>();
+    auto* emphasis = out.emphasis.data_ptr<float>();
     for (std::size_t text = 0; text < texts.size(); ++text) {
         const auto found = prompts.by_text.find(texts[text]);
         if (found == prompts.by_text.end()) throw std::logic_error("a training text was not tokenised");
@@ -1538,7 +1552,8 @@ SdxlTokenRows sdxl_token_rows(const PreparedSdxlPrompts& prompts, const std::vec
             const bool own = static_cast<std::size_t>(window) < prepared.clip_l.size();
             const auto& l = own ? prepared.clip_l[static_cast<std::size_t>(window)] : empty.clip_l.front();
             const auto& g = own ? prepared.clip_g[static_cast<std::size_t>(window)] : empty.clip_g.front();
-            if (l.tokens.size() != static_cast<std::size_t>(kClipTokens) || g.tokens.size() != l.tokens.size())
+            if (l.tokens.size() != static_cast<std::size_t>(kClipTokens) || g.tokens.size() != l.tokens.size()
+                || l.weights.size() != l.tokens.size() || g.weights.size() != l.tokens.size())
                 throw std::logic_error("a prepared CLIP window is not 77 tokens");
             const auto row = static_cast<std::int64_t>(text) * chunks + window;
             // End of text is the largest id of CLIP-G's window (it pads with
@@ -1547,6 +1562,8 @@ SdxlTokenRows sdxl_token_rows(const PreparedSdxlPrompts& prompts, const std::vec
             for (std::int64_t token = 0; token < kClipTokens; ++token) {
                 left[row * kClipTokens + token] = l.tokens[static_cast<std::size_t>(token)];
                 right[row * kClipTokens + token] = g.tokens[static_cast<std::size_t>(token)];
+                emphasis[(row * kClipTokens + token) * 2] = l.weights[static_cast<std::size_t>(token)];
+                emphasis[(row * kClipTokens + token) * 2 + 1] = g.weights[static_cast<std::size_t>(token)];
                 if (g.tokens[static_cast<std::size_t>(token)] > g.tokens[static_cast<std::size_t>(last)]) last = token;
             }
             eos[row * kClipTokens + last] = 1.0f;
@@ -1568,13 +1585,36 @@ struct SdxlTextOutput {
     at::Tensor context, pooled;
 };
 
+// One encoder's states [rows, 77, C] with each token scaled by its weight
+// [rows, 77, 1] and every window's mean restored, in fp32 as generation does
+// it. A window whose scaled mean is too near zero to divide by keeps the
+// scaled states (generation's rule), and the half range is kept on the way
+// back.
+at::Tensor sdxl_emphasised(const at::Tensor& states, const at::Tensor& weights) {
+    const auto plain = states.to(at::kFloat);
+    const auto scaled = plain * weights;
+    const std::vector<std::int64_t> window{1, 2};
+    const auto before = plain.mean(window, /*keepdim=*/true);
+    const auto after = scaled.mean(window, /*keepdim=*/true);
+    const auto usable = at::logical_and(after.abs().gt(1e-4), before.ne(0));
+    auto restored = scaled * at::where(usable, before / after, at::ones_like(after));
+    if (states.scalar_type() == at::kHalf) restored = restored.clamp(-65504.0, 65504.0);
+    return restored.to(states.scalar_type());
+}
+
+// `emphasis` is the rows' token weights [rows, 77, 2] in fp32, or undefined
+// when no text of the job carries one.
 SdxlTextOutput sdxl_encode_token_rows(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g, const at::Tensor& ids_l,
-    const at::Tensor& ids_g, const at::Tensor& eos, std::int64_t batch) {
+    const at::Tensor& ids_g, const at::Tensor& eos, const at::Tensor& emphasis, std::int64_t batch) {
     if (batch <= 0 || ids_l.size(0) % batch || ids_l.sizes() != ids_g.sizes())
         throw std::logic_error("text token rows do not divide into the batch");
     const auto windows = ids_l.size(0) / batch;
-    const auto left = clip_l->forward(ids_l, /*return_layer=*/-2);
-    const auto right = clip_g->forward_masked(ids_g, eos, /*return_layer=*/-2);
+    auto left = clip_l->forward(ids_l, /*return_layer=*/-2);
+    auto right = clip_g->forward_masked(ids_g, eos, /*return_layer=*/-2);
+    if (emphasis.defined()) {
+        left = sdxl_emphasised(left, emphasis.narrow(-1, 0, 1));
+        right.first = sdxl_emphasised(right.first, emphasis.narrow(-1, 1, 1));
+    }
     const auto context = at::cat({left, right.first}, -1)
         .view({batch, windows * kClipTokens, left.size(-1) + right.first.size(-1)});
     return {context, right.second.view({batch, windows, right.second.size(-1)}).select(1, 0)};
@@ -1620,21 +1660,23 @@ enum SdxlTextStepInput : std::size_t {
     kSdxlIdsL = kStepCommon,   // int64 [B * windows, 77]
     kSdxlIdsG,                 // int64 [B * windows, 77]
     kSdxlEos,                  // compute dtype [B * windows, 77, 1]
-    kSdxlSize,                 // fp32 [B, 1536]
+    kSdxlEmphasis,             // fp32 [B * windows, 77, 2]
+    kSdxlSize,              // fp32 [B, 1536]
     kSdxlTextTimestep,         // fp32 [B]
     kSdxlTextInputs
 };
 
 StepObjective sdxl_text_objective(SDXLUNet& unet, CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
-                                  bool v_prediction, c10::ScalarType dtype) {
+                                  bool v_prediction, c10::ScalarType dtype, bool weighted) {
     StepObjective objective;
     objective.kind = v_prediction ? train::Prediction::Velocity : train::Prediction::Epsilon;
     objective.input_dtype = dtype;
-    objective.predict = [&unet, &clip_l, &clip_g, dtype](const at::Tensor& noised, const StepInputs& inputs) {
+    objective.predict = [&unet, &clip_l, &clip_g, dtype, weighted](const at::Tensor& noised,
+                                                                   const StepInputs& inputs) {
         if (inputs.size() != kSdxlTextInputs)
-            throw std::logic_error("SDXL text-encoder training step expects nine inputs");
+            throw std::logic_error("SDXL text-encoder training step expects ten inputs");
         const auto text = sdxl_encode_token_rows(clip_l, clip_g, inputs[kSdxlIdsL], inputs[kSdxlIdsG],
-                                                 inputs[kSdxlEos], noised.size(0));
+            inputs[kSdxlEos], weighted ? inputs[kSdxlEmphasis] : at::Tensor(), noised.size(0));
         const auto added = at::cat({text.pooled.to(at::kFloat), inputs[kSdxlSize]}, -1).to(dtype);
         return unet->forward(noised, inputs[kSdxlTextTimestep], text.context, added, nullptr);
     };
@@ -1916,7 +1958,8 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
                         at::empty({rows, kClipTokens}, meta.dtype(at::kLong)),      // CLIP-L ids
                         at::empty({rows, kClipTokens}, meta.dtype(at::kLong)),      // CLIP-G ids
                         at::empty({rows, kClipTokens, 1}, meta.dtype(dtype)),       // end-of-text mask
-                        at::cat(sizes, 0),                                          // size conditioning
+                        at::empty({rows, kClipTokens, 2}, meta.dtype(at::kFloat)),  // token weights
+                        at::cat(sizes, 0),                                    // size conditioning
                         at::empty({batch}, meta.dtype(at::kFloat))};                // timestep
             }
             SdxlTrainBatch inputs;
@@ -1934,7 +1977,8 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
             return inputs.tensors();
         };
         const auto objective = text_encoders
-            ? sdxl_text_objective(model, clips.clip_l, clips.clip_g, prepared.checkpoint->v_pred, dtype)
+            ? sdxl_text_objective(model, clips.clip_l, clips.clip_g, prepared.checkpoint->v_pred, dtype,
+                                  run.sdxl_prompts && sdxl_prompts_weighted(*run.sdxl_prompts))
             : sdxl_objective(model, prepared.checkpoint->v_pred, dtype);
         replay_training_plan(*run.dataset, begin, end, params.optimizer, layout, device, modules, dtype,
                              graph, meta_inputs, objective, params, checkpoint);
@@ -1967,8 +2011,14 @@ public:
         const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
         if (!prepared || (!prepared->unet_representation && !prepared->unet_blocks)) return {};
         const auto shapes = train_segment_shape_key(*job->run()->dataset, begin_, end_);
+        bool weighted = false;
+        if (text_encoders_) {
+            std::lock_guard lock(job->run()->mu);
+            weighted = job->run()->sdxl_prompts && sdxl_prompts_weighted(*job->run()->sdxl_prompts);
+        }
         const auto key = card.uuid() + ":train-segment:" + request.prepared_sdxl->commitment() + shapes
-            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
+            + ":" + std::to_string(weighted)
+            + ":"+ std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
             + ":" + std::to_string(at::globalContext().deterministicCuDNN())
             + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
         return cached_resource_plans(key, [&] {
@@ -2016,7 +2066,8 @@ public:
         const train::TrainModules models{&*unet, clips ? &*clips->clip_l() : nullptr,
                                          clips ? &*clips->clip_g() : nullptr};
         const auto objective = clips
-            ? sdxl_text_objective(unet, clips->clip_l(), clips->clip_g(), v_prediction, dtype)
+            ? sdxl_text_objective(unet, clips->clip_l(), clips->clip_g(), v_prediction, dtype,
+                                  sdxl_prompts_weighted(*prompts))
             : sdxl_objective(unet, v_prediction, dtype);
 
         train::CheckpointingScope checkpointing(committed_plan_checkpoints());
@@ -2086,6 +2137,7 @@ public:
                         transfer_prepared_tensor(rows.ids_l, device),
                         transfer_prepared_tensor(rows.ids_g, device),
                         transfer_prepared_tensor(rows.eos.to(dtype), device),
+                        transfer_prepared_tensor(rows.emphasis, device),
                         at::cat(sizes, 0),
                         transfer_prepared_tensor(torch::tensor(timesteps), device)};
             }
@@ -2151,6 +2203,7 @@ public:
         if (!prepared || (!prepared->unet_representation && !prepared->unet_blocks)) return {};
         const auto& sample = job->train().samples.at(static_cast<std::size_t>(sample_));
         std::int64_t tokens = 0;
+        bool weighted = false;
         TrainState layout;
         {
             std::lock_guard lock(job->run()->mu);
@@ -2159,6 +2212,7 @@ public:
             if (text_encoders_) {
                 // The prompts are encoded here: their own token windows.
                 if (!run.sdxl_prompts) return {};
+                weighted = sdxl_prompts_weighted(*run.sdxl_prompts);
                 tokens = kClipTokens * std::max(sdxl_text_chunks(*run.sdxl_prompts, sample.prompt),
                                                 sdxl_text_chunks(*run.sdxl_prompts, sample.negative));
             } else {
@@ -2172,7 +2226,7 @@ public:
         const auto key = card.uuid() + ":train-preview:" + request.prepared_sdxl->commitment()
             + ":" + std::to_string(sample.width) + "x" + std::to_string(sample.height)
             + ":" + std::to_string(tokens) + ":" + std::to_string(baseline_)
-            + ":" + std::to_string(text_encoders_)
+            + ":" + std::to_string(text_encoders_) + ":" + std::to_string(weighted)
             + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
             + ":" + std::to_string(at::globalContext().deterministicCuDNN())
             + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
@@ -2210,7 +2264,8 @@ public:
                 const auto text = sdxl_encode_token_rows(clips.clip_l, clips.clip_g,
                     at::empty({rows, kClipTokens}, meta.dtype(at::kLong)),
                     at::empty({rows, kClipTokens}, meta.dtype(at::kLong)),
-                    at::empty({rows, kClipTokens, 1}, meta.dtype(dtype)), 2);
+                    at::empty({rows, kClipTokens, 1}, meta.dtype(dtype)),
+                    weighted ? at::empty({rows, kClipTokens, 2}, meta.dtype(at::kFloat)) : at::Tensor(), 2);
                 context = text.context;
                 pooled = text.pooled;
             } else {
@@ -2293,7 +2348,9 @@ public:
             const auto rows = sdxl_token_rows(*prompts, {sample.negative, sample.prompt}, windows);
             const auto encoded = sdxl_encode_token_rows(clips->clip_l(), clips->clip_g(),
                 transfer_prepared_tensor(rows.ids_l, device), transfer_prepared_tensor(rows.ids_g, device),
-                transfer_prepared_tensor(rows.eos.to(dtype), device), 2);
+                transfer_prepared_tensor(rows.eos.to(dtype), device),
+                sdxl_prompts_weighted(*prompts) ? transfer_prepared_tensor(rows.emphasis, device) : at::Tensor(),
+                2);
             context = encoded.context;
             pooled = encoded.pooled;
         } else {

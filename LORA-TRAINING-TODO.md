@@ -2038,9 +2038,13 @@ what remains.
     gather, so the selection is stock differentiable operators a replay can
     run. The plan adds the encoders' resident bytes from the text stage's own
     plan and replays Meta twins of both encoders in the step.
-    Emphasis: a caption's `(text:1.2)` syntax is still parsed out of the
-    text, but in this mode every token weighs 1 (the cached path applies the
-    weights after the encoders).
+    Emphasis (2026-10-07): a caption's `(text:1.2)` weights are applied in
+    the step after the encoders, as generation applies them (scale each
+    token's state in fp32, restore the window's mean), with stock operators
+    so the gradient passes through; previews likewise. The step carries the
+    rows' weights as one more input, and a job none of whose texts carries a
+    weight runs none of it. A weighted text-encoder job: 265-277 ms/step
+    against 242-246 unweighted, plans exact, export round trip passes.
     Checkpointed UNet blocks now take the time embedding and the context as
     inputs of the recorded node, so their gradients reach the encoders; with
     nothing upstream needing one they cost nothing.

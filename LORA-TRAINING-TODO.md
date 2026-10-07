@@ -1736,6 +1736,48 @@ what remains.
     (`PrivatePool::cached_by_size`). The old index held every block, and a
     step that keeps thousands live for backward walked them on every
     allocation (27% of the training thread).
+16. **Protocol as built** (supersedes §4.8 where they differ):
+    - `job_event` (`new_state: running`, `stage: TRAIN`) carries `step`,
+      `total_steps`, `epoch`, `loss`, `loss_ema`, `lr`, `samples_per_s` and a
+      `progress_pct` that is the share of optimizer steps taken. Published
+      every 10 steps and at each segment's end (`TrainProgress`).
+    - `train_preview` to the submitting session: `{job_id, tag, sample, name,
+      step, width, height, bytes, content_type}` followed at once by the PNG
+      as one binary frame (`TrainPreview`). This replaces the
+      `train_checkpoint` frame and the per-epoch files in the LoRA directory.
+    - `GET /api/v1/datasets/<sha256>` answers whether a dataset is present.
+    - `params.resume = {"job": "<id>"}` continues from that job's committed
+      state; a claim with no such state is refused `no_resume_state`.
+    - Stage kinds `TRAIN_PREP` and `TRAIN` are new; **the bot's queue_stages
+      ENUM needs both before the bot submits a training job**. The other
+      training stages report existing kinds.
+    - The result file is `<train root>/jobs/<job>/result.safetensors`; the
+      request's `output_name` is kept as metadata only (`ss_output_name`), and
+      the job id must be a plain name before it names a directory.
+17. **Files and their release** (supersedes §4.9/§4.10): a job writes only
+    under `<train root>/jobs/<job>/` (previews, `state.safetensors`,
+    `result.safetensors`). They and the dataset are removed when the result is
+    acknowledged, when the client cancels, or when the job fails with
+    `param_invalid` / `model_not_found`. A cancel the burrow issues itself
+    (shutdown, a card going offline) and a retryable failure keep the state
+    and the dataset for the claim that resumes. Whatever is never released is
+    removed after `[training] retention_hours` (72) by a sweep at startup and
+    at each training claim.
+18. **Committed state**: every segment commit replaces `state.safetensors`
+    (the flat vectors, the optimizer's extra vectors and scalars, step and
+    loss-scale state, the request digest and a layout digest) before the
+    state is published in memory.
+19. **Optimizers**: `adamw`, `adamw_schedulefree` and `prodigy` run on the
+    flat vectors with their scalars on the device (`TrainState::aux`,
+    `::scalars`), gated by the same finite flag, so a step still reads nothing
+    back. Previews and the export read `inference_params` (schedule-free is
+    evaluated at a different point than it trains at). CAME and Adafactor keep
+    per-tensor factored statistics; without the K-10 kernel that is tens of
+    thousands of launches a step, so they wait for it.
+20. **Segment length**: the request's `segment_steps`, else
+    `segment_target_seconds` over the step time last observed on this burrow
+    for the same family, batch and resolution, else `[training]
+    segment_steps`.
 
 ### 8.2 What exists
 
@@ -1758,12 +1800,18 @@ what remains.
 | Export round trip through the production LoRA bake | done (DoRA deltas not compared) |
 | Gradient checkpointing per block, as a plan alternative | done |
 | Segment plans exact (zero overdraft) on 5090 and 5080, both families | done |
-| fp8 frozen base, K-series kernels, graph capture, other optimizers | not started |
+| Progress in `job_event`, `train_preview` frames, dataset query | done |
+| Committed state on disk, resume, file release, retention sweep | done |
+| Prodigy and schedule-free AdamW (`train_optim_check` against float64 references) | done |
+| Segment length from observed step time | done |
+| Batch sizes above 1 | done (batch 4 validated on both families) |
+| CAME, Adafactor | not started (need the K-10 optimizer kernel) |
+| fp8 frozen base, K-series kernels, graph capture | not started |
 | LoCon (3x3 conv) adapters: needs the backward-filter plan | not started |
+| Text-encoder adapters | not started |
+| DoRA: trains, export recognised; merged deltas not yet compared | partial |
 | Host RAM funding of caches through the model pool | not started |
-| Progress fields in `job_event`, checkpoints, resume, cleanup on ack | not started |
-| Dataset existence query before upload | not started (the client tolerates the early answer) |
-| Segment length from observed step time | not started (`segment_steps` from the request or INI) |
+| RTX 3090 Ti / 4090 and 12 GiB cards | not run (no such card on glucose); Anima's checkpointed plan is 6.3-7.1 GiB and SDXL's 8.9 GiB at 1024, batch 1 |
 
 ### 8.3 Validation log
 
@@ -1796,3 +1844,26 @@ while it served production traffic; the training card is exclusive to the job.)
 - 2026-10-06, 22616451, RTX 5090. SDXL 120 steps, rank 16: **306 ms/step
   without checkpointing (was 498), 356 checkpointed (was 372)**, 77.1 s wall,
   no overdraft, round trip 722/722.
+- 2026-10-06, 22616451, both cards under production traffic. Canonical
+  inference testset (`tools/testset/testset.ini`, 278 jobs): **278 ok, 0
+  tripwires**, as the regression gate for the arena change.
+- 2026-10-06, 32449896, RTX 5090. Anima smoke with the protocol client:
+  progress frames, both previews delivered over the WebSocket, job directory
+  and dataset gone after the acknowledgement. Export round trip 2.5 s (was
+  26 s). 30.9 s wall.
+- 2026-10-06, fa68e86a, RTX 5090. Resume: Anima 40 steps, burrow restarted
+  after step 20; the re-claim with `resume` ran steps 20-40 and exported.
+  Against an uninterrupted run: max difference 0.0026 on values up to 8; two
+  uninterrupted runs differ by 0.0022 (GPU nondeterminism, not the resume).
+- 2026-10-06, fa68e86a, RTX 5090. Batch 4: Anima 24 steps, 1576-1790
+  ms/step (2.1 samples/s, same as batch 1: bound by the card), plan 9.5-11.0
+  GiB workspace; SDXL 18 steps, 688-717 ms/step (5.9 samples/s against 3.3
+  at batch 1), plan 10.1 GiB. No overdraft, round trips pass.
+- 2026-10-06, 4ebab624, RTX 5090. Anima 200 steps, rank 8, one final preview:
+  schedule-free AdamW (3e-4, 20 warmup) 110 s wall, 474 ms/step, the preview
+  already shows the character; Prodigy (lr 1, bias correction, safeguard
+  warmup) 114 s wall, 474 ms/step, the preview is still close to the base
+  model (its step size had not grown in 200 steps; the same settings move a
+  quadratic 45x less than the defaults in `train_optim_check`).
+- 2026-10-06, 4ebab624, RTX 5090. Client cancel after the first segment: card
+  released 3 s later, files and dataset removed.

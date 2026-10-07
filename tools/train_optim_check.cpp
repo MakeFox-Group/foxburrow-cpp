@@ -47,6 +47,7 @@ void run(const std::string& label, foxburrow::TrainOptimizerSpec spec) {
     device.v = host.v.clone();
     device.grads = torch::zeros({kElements});
     device.decay = torch::ones({kElements});
+    device.hyper = torch::zeros({5}, torch::kFloat64);
     for (const auto& aux : host.aux) device.aux.push_back(aux.clone());
     if (!host.scalars.empty()) device.scalars = torch::tensor(host.scalars, torch::kFloat64);
 

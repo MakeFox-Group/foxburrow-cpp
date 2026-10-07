@@ -700,6 +700,23 @@ struct TrainingConfig {
     // Diagnostic: compare this many backward-kernel calls with autograd over
     // the operators they replace ([train-kernel-check] lines). 0 = off.
     int kernel_check = 0;
+    // One optimizer step per batch shape captured as a CUDA graph and
+    // replayed, as a plan alternative beside the operator-by-operator step.
+    //
+    // OFF, and it must stay off on a card that serves anything else until two
+    // things are done. An instantiated graph takes driver memory outside the
+    // arena, which no plan declares; and the graphs are rebuilt for every
+    // segment, with the old ones retired lazily. On 2026-10-06 that starved
+    // the driver on glucose's 5090 (CUDA_ERROR_OUT_OF_MEMORY from
+    // cuModuleGetFunction, then CUBLAS_STATUS_INTERNAL_ERROR, exit 75) on the
+    // second captured Anima segment. Needed: graphs kept for the job rather
+    // than the segment, and their driver memory measured and declared as the
+    // plan's external bytes. Measured gain while it ran: SDXL 300-340 ->
+    // 218-223 ms/step on the 5090; none for Anima, which is bound by the card.
+    bool cuda_graph = false;
+    // Diagnostic: log the block sizes of each segment's workspace pool, from
+    // the plan's replay and from the stage ([train-pool] lines).
+    bool pool_trace = false;
 };
 
 struct MinimaxH3Config_ {

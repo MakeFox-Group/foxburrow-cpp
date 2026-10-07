@@ -727,6 +727,13 @@ public:
     bool create_pool(PoolId id);
     bool release_pool(PoolId id) noexcept;
     [[nodiscard]] int pool_use_count(PoolId id) const noexcept;
+    // Diagnostic: the sizes of the blocks an execution owner's workspace pool
+    // holds right now (live and cached). Empty when the owner has no pool.
+    [[nodiscard]] std::vector<std::size_t> execution_pool_block_sizes(const std::string& owner,
+                                                                      bool live_only = false) const;
+    // Diagnostic: of those, the blocks that are neither live nor yet
+    // reusable -- released by their tensor, waiting on a stream to finish.
+    [[nodiscard]] std::vector<std::size_t> execution_pool_waiting_sizes(const std::string& owner) const;
     bool configure_pool(PoolId id, std::optional<bool> use_on_oom,
                         bool no_split = false) noexcept;
     void empty_pool_cache(PoolId id = {}) noexcept;

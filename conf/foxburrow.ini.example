@@ -775,3 +775,7 @@ max_output_edge = 2048
 # dataset_max_mib        = 4096
 # retention_hours        = 72     # unreleased datasets and job files are removed after this
 # kernel_check           = 0      # diagnostic: compare this many backward-kernel calls with autograd
+# cuda_graph             = false  # each batch shape's step captured as a CUDA graph. Keep OFF on a
+#                                 # card that serves anything else: the graphs take driver memory no
+#                                 # plan declares and starved the driver on 2026-10-06 (see config.hpp)
+# pool_trace             = false  # diagnostic: log each segment's pool block sizes, plan and stage

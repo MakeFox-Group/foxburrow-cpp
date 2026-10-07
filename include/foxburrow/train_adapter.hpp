@@ -71,6 +71,11 @@ private:
     const GradientSink* previous_sink_;
 };
 
+// Whether this adapter's backward puts its gradients straight into `sink`
+// (a plain low-rank pair whose tensors the sink knows) instead of returning
+// them through the engine.
+bool adapter_sinks_directly(const Adapter& adapter, const GradientSink* sink);
+
 // base_out + delta(input). `weight` and `bias` are the frozen dense layer
 // tensors, needed only by DoRA; they may be undefined otherwise.
 at::Tensor apply_linear_adapter(const Adapter& adapter, const at::Tensor& input,

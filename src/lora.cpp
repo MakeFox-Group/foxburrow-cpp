@@ -54,6 +54,7 @@ struct MetaAllocationTraceState {
     std::size_t graph_pool = 0, graph_slots = 0;
     bool capture = false;
     std::vector<std::size_t> free_slots;
+    std::vector<std::size_t> slot_sizes;   // every slot the pool has grown, for diagnostics
 };
 namespace {
 using MetaPreparationTrace = MetaAllocationTraceState;
@@ -89,6 +90,7 @@ public:
                 if (bytes > SIZE_MAX - trace.graph_pool) throw std::overflow_error("Meta graph pool overflow");
                 trace.graph_pool += bytes;
                 ++trace.graph_slots;
+                trace.slot_sizes.push_back(bytes);
                 spdlog::debug("[meta-pool] trace={} grow={} total={} live={} slots={}",
                     static_cast<const void*>(&trace), bytes, trace.graph_pool, trace.live, trace.graph_slots);
             } else {
@@ -1082,6 +1084,11 @@ MetaPoolState current_meta_pool_state() {
         active_meta_trace->free_slots};
     std::sort(state.free_slots.begin(), state.free_slots.end());
     return state;
+}
+
+std::vector<std::size_t> current_meta_pool_slot_sizes() {
+    if (!active_meta_trace || !active_meta_trace->capture) return {};
+    return active_meta_trace->slot_sizes;
 }
 
 MetaAllocationTracePause::MetaAllocationTracePause() : previous_(active_meta_trace) { active_meta_trace.reset(); }

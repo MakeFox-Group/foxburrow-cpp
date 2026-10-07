@@ -46,10 +46,15 @@ using Backward = std::function<std::vector<at::Tensor>(const std::vector<at::Ten
 // function `make_backward` returns for those outputs. Works identically for
 // CUDA and Meta tensors, which is what lets a planning replay trace the
 // backward pass of an operator whose forward is a custom kernel.
+// `always_record` attaches the node whenever gradients are being recorded,
+// even when no input needs one: for an operator whose backward has an effect
+// of its own (an adapter that writes its gradients into the step's flat
+// gradient) and must run although nothing upstream of it does.
 std::vector<at::Tensor> differentiable(const char* name,
     const std::vector<at::Tensor>& inputs,
     const std::function<std::vector<at::Tensor>()>& forward,
-    const std::function<Backward(const std::vector<at::Tensor>& outputs)>& make_backward);
+    const std::function<Backward(const std::vector<at::Tensor>& outputs)>& make_backward,
+    bool always_record = false);
 
 // The fused forward kernels of the frozen base with their backward kernels
 // recorded. With nothing to differentiate they are the plain kernels.
@@ -60,6 +65,11 @@ std::vector<at::Tensor> differentiable(const char* name,
 // difference logged as [train-kernel-check]. The reference's temporaries are
 // outside the stage's plan, so a checked stage may log an overdraft.
 void set_kernel_checks(int count);
+// Diagnostic ([training] pool_trace): logs how many blocks of exactly `bytes`
+// the running stage's pool (or, for a Meta tensor, the plan's replay pool)
+// holds live at this point, for the first `budget` calls from each side.
+void set_pool_probe(bool enabled);
+void probe_live_blocks(const char* where, const at::Tensor& sample, std::size_t bytes);
 at::Tensor geglu_recorded(const at::Tensor& h, std::int64_t ffn);
 at::Tensor group_norm_nhwc_recorded(const at::Tensor& input, const at::Tensor& weight,
     const at::Tensor& bias, std::int64_t groups, double eps, bool silu);

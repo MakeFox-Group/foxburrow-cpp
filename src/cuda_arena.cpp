@@ -2737,6 +2737,35 @@ void Arena::release_execution(const std::string& owner) noexcept {
     space_.release_execution(owner);
 }
 
+std::vector<std::size_t> Arena::execution_pool_block_sizes(const std::string& owner,
+                                                           bool live_only) const {
+    std::vector<std::size_t> sizes;
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto execution = execution_pools_.find(owner);
+    if (execution == execution_pools_.end()) return sizes;
+    const auto pool = private_pools_.find(execution->second);
+    if (pool == private_pools_.end()) return sizes;
+    for (const auto base : pool->second.blocks)
+        if (const auto block = pool_blocks_.find(base);
+            block != pool_blocks_.end() && (!live_only || block->second.live))
+            sizes.push_back(block->second.span.bytes);
+    return sizes;
+}
+
+std::vector<std::size_t> Arena::execution_pool_waiting_sizes(const std::string& owner) const {
+    std::vector<std::size_t> sizes;
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto execution = execution_pools_.find(owner);
+    if (execution == execution_pools_.end()) return sizes;
+    const auto pool = private_pools_.find(execution->second);
+    if (pool == private_pools_.end()) return sizes;
+    for (const auto base : pool->second.blocks)
+        if (const auto block = pool_blocks_.find(base);
+            block != pool_blocks_.end() && !block->second.live && !block->second.cached)
+            sizes.push_back(block->second.span.bytes);
+    return sizes;
+}
+
 int Arena::pool_use_count(PoolId id) const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     const auto it = private_pools_.find(id);

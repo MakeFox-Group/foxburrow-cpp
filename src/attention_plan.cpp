@@ -157,6 +157,11 @@ at::Tensor flash_training(const at::Tensor& q, const at::Tensor& k, const at::Te
             if (q.is_meta()) {
                 auto [output, lse] = flash_metadata(saved->q, g, device);
                 saved->out = output; saved->lse = lse;
+                // The native forward also returns its random-number state and
+                // a debug placeholder, each a small device tensor the
+                // backward is handed back; they live as long as this node.
+                saved->rng = at::empty({2}, saved->q.options().dtype(at::kLong));
+                saved->unused = at::empty({1}, saved->q.options());
                 return {output};
             }
             auto result = at::_scaled_dot_product_flash_attention(

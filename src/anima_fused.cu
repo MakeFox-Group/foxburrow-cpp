@@ -244,12 +244,15 @@ __global__ void qk_norm_rope_kernel(const T* __restrict__ x, const T* __restrict
 
 // d/dx. With n = x * inv, a = n * w and y = R a (R orthogonal):
 //   da = R^T dy,  dn = da * w,  dx = inv * (dn - n * mean(dn * n)).
-// grad [B, H, L, Dh], output [B, L, H, Dh].
+// grad [B, H, L, Dh], output [B, L, H, Dh]. `grad_as_input` says the
+// gradient's storage is already laid out [B, L, H, Dh] (attention's backward
+// returns a transposed view of such storage), so it is read in place.
 template <typename T, bool kRope>
 __global__ void qk_norm_rope_backward_kernel(const T* __restrict__ x, const T* __restrict__ weight,
                                              const float* __restrict__ cos, const float* __restrict__ sin,
                                              const T* __restrict__ grad, T* __restrict__ out,
-                                             long long rows, int tokens, int heads, int width, float eps)
+                                             long long rows, int tokens, int heads, int width, float eps,
+                                             bool grad_as_input)
 {
     const long long row = static_cast<long long>(blockIdx.x) * kWarps + (threadIdx.x >> 5);
     if (row >= rows) return;
@@ -260,7 +263,9 @@ __global__ void qk_norm_rope_backward_kernel(const T* __restrict__ x, const T* _
     const int token = static_cast<int>(token_index % tokens);
     const long long batch = token_index / tokens;
     const T* xr = x + row * width;
-    const T* gr = grad + ((batch * heads + head) * tokens + token) * static_cast<long long>(width);
+    const T* gr = grad_as_input
+        ? grad + row * width
+        : grad + ((batch * heads + head) * tokens + token) * static_cast<long long>(width);
     T* yr = out + row * width;
 
     float normalised[kMaxPerLane], upstream[kMaxPerLane];
@@ -587,7 +592,12 @@ torch::Tensor qk_norm_rope_backward(const torch::Tensor& x, const torch::Tensor&
     TORCH_CHECK(grad.dim() == 4 && grad.size(0) == x.size(0) && grad.size(1) == x.size(2)
                 && grad.size(2) == x.size(1) && grad.size(3) == x.size(3),
                 "qk_norm_rope_backward: grad must be [B, H, L, Dh]");
-    const auto upstream = grad.to(in.x.scalar_type()).contiguous();
+    // Attention's backward returns the gradient as a transposed view of
+    // [B, L, H, Dh] storage. Read that storage as it lies rather than copy it
+    // into [B, H, L, Dh] order.
+    const auto typed = grad.to(in.x.scalar_type());
+    const bool grad_as_input = !typed.is_contiguous() && typed.transpose(1, 2).is_contiguous();
+    const auto upstream = grad_as_input ? typed.transpose(1, 2) : typed.contiguous();
     auto out = torch::empty_like(in.x);
     if (in.x.is_meta() || in.rows == 0) return out;
     const auto stream = at::cuda::getCurrentCUDAStream(in.x.device().index());
@@ -601,14 +611,14 @@ torch::Tensor qk_norm_rope_backward(const torch::Tensor& x, const torch::Tensor&
                 in.cos.const_data_ptr<float>(), in.sin.const_data_ptr<float>(),
                 reinterpret_cast<const T*>(upstream.const_data_ptr()),
                 reinterpret_cast<T*>(out.mutable_data_ptr()),
-                in.rows, in.tokens, in.heads, in.width, static_cast<float>(eps));
+                in.rows, in.tokens, in.heads, in.width, static_cast<float>(eps), grad_as_input);
         else
             qk_norm_rope_backward_kernel<T, false><<<blocks, kThreads, 0, stream.stream()>>>(
                 reinterpret_cast<const T*>(in.x.const_data_ptr()),
                 reinterpret_cast<const T*>(in.weight.const_data_ptr()), nullptr, nullptr,
                 reinterpret_cast<const T*>(upstream.const_data_ptr()),
                 reinterpret_cast<T*>(out.mutable_data_ptr()),
-                in.rows, in.tokens, in.heads, in.width, static_cast<float>(eps));
+                in.rows, in.tokens, in.heads, in.width, static_cast<float>(eps), grad_as_input);
     };
     switch (in.x.scalar_type()) {
         case torch::kBFloat16: launch(__nv_bfloat16{}); break;

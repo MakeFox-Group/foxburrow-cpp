@@ -290,9 +290,15 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
     }
     const auto& kv = context.defined() ? context : x;
     const int64_t B = x.size(0), Lq = x.size(1), Lk = kv.size(1);
+    const std::size_t probe_bytes = static_cast<std::size_t>(Lk) * n_heads_ * head_dim_ * x.element_size();
+    const bool probe = context.defined() && at::GradMode::is_enabled();
+    if (probe) train::probe_live_blocks("cross:enter", x, probe_bytes);
     auto q = q_proj->forward(x).view({B, Lq, n_heads_, head_dim_});
+    if (probe) train::probe_live_blocks("cross:q_proj", x, probe_bytes);
     auto k = k_proj->forward(kv).view({B, Lk, n_heads_, head_dim_});
+    if (probe) train::probe_live_blocks("cross:k_proj", x, probe_bytes);
     auto v = v_proj->forward(kv).view({B, Lk, n_heads_, head_dim_});
+    if (probe) train::probe_live_blocks("cross:v_proj", x, probe_bytes);
     if (anima_fused_enabled() && fused::qk_norm_rope_supported(q)
         && q_norm->weight.scalar_type() == q.scalar_type()) {
         // Per-head RMSNorm, weight and RoPE in one kernel each, written
@@ -309,6 +315,7 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
         k = k.transpose(1, 2);
     }
     v = v.transpose(1, 2);
+    if (probe) train::probe_live_blocks("cross:qk_norm", x, probe_bytes);
     // SageAttention2++ for SELF-attention only: it's the large-sequence, unmasked half where the
     // INT8-QK/FP8-PV kernel pays off (~15% @1024² rising to ~50% @2048² as attention's FLOP share
     // grows). Cross-attn (short text kv, quality-sensitive) and the fp32 precision-safe path stay
@@ -326,8 +333,11 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
     } else {
         o = foxburrow::managed_attention(q, k, v);   // [B, H, Lq, Dh]
     }
+    if (probe) train::probe_live_blocks("cross:attention", x, probe_bytes);
     o = o.transpose(1, 2).reshape({B, Lq, static_cast<int64_t>(n_heads_) * head_dim_});
-    return out_proj->forward(o);
+    auto result = out_proj->forward(o);
+    if (probe) train::probe_live_blocks("cross:out_proj", x, probe_bytes);
+    return result;
 }
 
 // ----------------------------------------------------------------------------

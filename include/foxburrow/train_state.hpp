@@ -46,6 +46,11 @@ struct DeviceState {
     at::Tensor decay;                      // 1 where weight decay applies, else 0
     std::vector<at::Tensor> aux;           // fp32 [numel] each (TrainState::aux)
     at::Tensor scalars;                    // fp64 [n] (TrainState::scalars); undefined when n is 0
+    // fp64 [5], rewritten before every step by set_step_hyper: learning rate,
+    // 1 / loss scale, the two Adam bias corrections, Prodigy's correction.
+    // The update reads them from here, never from host values, so a step
+    // captured as a CUDA graph replays with each step's own.
+    at::Tensor hyper;
 };
 DeviceState make_device_state(const TrainState& state, const torch::Device& device);
 // Meta twin for planning: same tensors, no payload.
@@ -96,5 +101,10 @@ double learning_rate(const TrainOptimizerSpec& spec, std::int64_t step, std::int
 // on the device: no value is read back to decide anything.
 void optimizer_step(const TrainOptimizerSpec& spec, DeviceState& device, double lr,
                     std::int64_t step, double loss_scale, at::Tensor& finite);
+// The same in two parts: the host values of step `step` written to the device
+// (an upload, outside any capture), and the update that reads them.
+void set_step_hyper(const TrainOptimizerSpec& spec, DeviceState& device, double lr,
+                    std::int64_t step, double loss_scale);
+void optimizer_step(const TrainOptimizerSpec& spec, DeviceState& device, at::Tensor& finite);
 
 }  // namespace foxburrow::train

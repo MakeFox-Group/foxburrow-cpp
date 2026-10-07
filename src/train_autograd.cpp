@@ -1,7 +1,9 @@
 #include "foxburrow/train_autograd.hpp"
 
+#include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/fused_norm.hpp"
 #include "foxburrow/group_norm_nhwc.hpp"
+#include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/train_adapter.hpp"
 
 #include <ATen/ATen.h>
@@ -66,8 +68,9 @@ struct OperatorBackward final : torch::autograd::Node {
 std::vector<at::Tensor> differentiable(const char* name,
     const std::vector<at::Tensor>& inputs,
     const std::function<std::vector<at::Tensor>()>& forward,
-    const std::function<Backward(const std::vector<at::Tensor>& outputs)>& make_backward) {
-    const bool record = needs_grad(inputs);
+    const std::function<Backward(const std::vector<at::Tensor>& outputs)>& make_backward,
+    bool always_record) {
+    const bool record = always_record ? at::GradMode::is_enabled() : needs_grad(inputs);
     std::vector<at::Tensor> outputs;
     {
         // Below the autograd and view-tracking keys, as a generated operator
@@ -138,6 +141,59 @@ void report_kernel_check(const char* what, const at::Tensor& got, const at::Tens
 }  // namespace
 
 void set_kernel_checks(int count) { kernel_checks_remaining.store(std::max(0, count)); }
+
+namespace {
+std::atomic<bool> pool_probe{false};
+std::atomic<int> meta_probes{0}, stage_probes{0};
+}  // namespace
+
+void set_pool_probe(bool enabled) { pool_probe.store(enabled); }
+
+void probe_live_blocks(const char* where, const at::Tensor& sample, std::size_t bytes) {
+    if (!pool_probe.load(std::memory_order_relaxed)) return;
+    constexpr int kBudget = 40;
+    std::size_t live = 0, tiny = 0;
+    if (sample.is_meta()) {
+        if (meta_probes.fetch_add(1) >= kBudget) return;
+        auto in_use = current_meta_pool_slot_sizes();
+        for (const auto size : current_meta_pool_state().free_slots)
+            if (const auto found = std::find(in_use.begin(), in_use.end(), size); found != in_use.end())
+                in_use.erase(found);
+        for (const auto size : in_use) { live += size == bytes; tiny += size <= 512; }
+        spdlog::info("[train-probe] side=plan where={} live_{}={} live_tiny={}", where, bytes, live, tiny);
+        if (std::string_view(where) == "cross:v_proj") {
+            std::map<std::size_t, int> free;
+            for (const auto size : current_meta_pool_state().free_slots) ++free[size];
+            std::string text;
+            for (const auto& [size, count] : free) text += " " + std::to_string(size) + "x" + std::to_string(count);
+            spdlog::info("[train-probe] side=plan free:{}", text);
+        }
+        return;
+    }
+    if (!sample.is_cuda() || stage_probes.fetch_add(1) >= kBudget) return;
+    const auto& owner = fb::ExecutionScope::current();
+    auto* arena = owner ? fb::FbCudaAllocator::instance().arena(sample.device().index()) : nullptr;
+    if (!arena) return;
+    for (const auto size : arena->execution_pool_block_sizes(*owner, /*live_only=*/true)) {
+        live += size == bytes;
+        tiny += size <= 512;
+    }
+    spdlog::info("[train-probe] side=stage where={} live_{}={} live_tiny={}", where, bytes, live, tiny);
+    if (std::string_view(where) == "cross:v_proj") {
+        std::map<std::size_t, int> free;
+        for (const auto size : arena->execution_pool_block_sizes(*owner)) ++free[size];
+        for (const auto size : arena->execution_pool_block_sizes(*owner, /*live_only=*/true)) --free[size];
+        std::string text;
+        for (const auto& [size, count] : free)
+            if (count) text += " " + std::to_string(size) + "x" + std::to_string(count);
+        std::string waiting;
+        std::map<std::size_t, int> pending;
+        for (const auto size : arena->execution_pool_waiting_sizes(*owner)) ++pending[size];
+        for (const auto& [size, count] : pending)
+            waiting += " " + std::to_string(size) + "x" + std::to_string(count);
+        spdlog::info("[train-probe] side=stage free:{} | of which waiting on a stream:{}", text, waiting);
+    }
+}
 
 at::Tensor geglu_recorded(const at::Tensor& h, std::int64_t ffn) {
     if (!needs_grad({h})) return fused::geglu_fused(h, ffn);
@@ -218,19 +274,28 @@ at::Tensor checkpoint_block(const char* name, torch::nn::Module& block,
                 // One fresh leaf per node input; the re-run reads these.
                 // `place` is where a leaf's gradient goes in the step's flat
                 // gradient, or -1 when it is returned to the engine.
+                // `slot` is the leaf's position among the node's inputs.
                 std::vector<at::Tensor> leaves, block_inputs;
                 std::vector<std::int64_t> place;
+                std::vector<std::size_t> slot;
+                std::size_t node_inputs = 0;
                 for (const auto& input : inputs) {
                     auto leaf = input.detach();
                     if (input.requires_grad()) leaf.requires_grad_(true);
                     leaves.push_back(leaf);
                     place.push_back(-1);
+                    slot.push_back(node_inputs++);
                     block_inputs.push_back(std::move(leaf));
                 }
                 AdapterTable table;
                 for (auto [module, adapter] : bound) {
+                    // An adapter whose backward writes into the flat gradient
+                    // itself is re-run as it is bound; it needs no leaves.
+                    const bool direct = adapter_sinks_directly(adapter, sink);
                     for (auto* field : adapter_fields(adapter)) {
                         if (!field->defined()) continue;
+                        const auto position = node_inputs++;
+                        if (direct) continue;
                         std::int64_t offset = -1;
                         if (sink && sink->flat.defined())
                             if (const auto found = sink->offsets.find(field->unsafeGetTensorImpl());
@@ -240,32 +305,33 @@ at::Tensor checkpoint_block(const char* name, torch::nn::Module& block,
                         *field = leaf;
                         leaves.push_back(std::move(leaf));
                         place.push_back(offset);
+                        slot.push_back(position);
                     }
                     table.emplace(module, std::move(adapter));
                 }
-                std::vector<at::Tensor> wanted;
-                for (const auto& leaf : leaves)
-                    if (leaf.requires_grad()) wanted.push_back(leaf);
                 at::Tensor output;
                 {
-                    AdapterScope scope(&table);
+                    AdapterScope scope(&table, sink);
                     CheckpointingScope nested(false);
                     output = forward(block_inputs);
                 }
-                auto computed = torch::autograd::grad({output}, wanted, {grads.at(0)},
-                    /*retain_graph=*/false, /*create_graph=*/false, /*allow_unused=*/true);
+                std::vector<at::Tensor> result(node_inputs);
+                if (!output.requires_grad()) return result;
+                // backward(), not grad(): the adapters that write into the
+                // flat gradient are not leaves here, and a block whose input
+                // needs no gradient may have nothing else to ask for.
+                torch::autograd::backward({output}, {grads.at(0)}, /*retain_graph=*/false,
+                                          /*create_graph=*/false);
                 // An adapter gradient is final here: no other node of the
                 // step contributes to it. It goes into the flat gradient now,
                 // so the engine is not left holding one small tensor per
                 // adapter tensor, per block, until the step's graph finishes.
                 at::AutoGradMode no_grad(false);
-                std::vector<at::Tensor> result(leaves.size());
-                std::size_t next = 0;
                 for (std::size_t index = 0; index < leaves.size(); ++index) {
                     if (!leaves[index].requires_grad()) continue;
-                    auto gradient = std::move(computed.at(next++));
+                    auto gradient = leaves[index].grad();
                     if (place[index] < 0 || !gradient.defined()) {
-                        result[index] = std::move(gradient);
+                        result[slot[index]] = std::move(gradient);
                         continue;
                     }
                     sink->flat.narrow(0, place[index], gradient.numel())

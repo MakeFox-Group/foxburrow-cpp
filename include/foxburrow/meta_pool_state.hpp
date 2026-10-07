@@ -9,4 +9,6 @@ struct MetaPoolState {
     bool operator==(const MetaPoolState&) const = default;
 };
 MetaPoolState current_meta_pool_state();
+// Diagnostic: the size of every slot the active pooled trace has grown.
+std::vector<std::size_t> current_meta_pool_slot_sizes();
 }

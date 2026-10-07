@@ -7,6 +7,7 @@
 #include "foxburrow/anima_text.hpp"
 #include "foxburrow/cosmos_dit.hpp"
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/cuda_graph_session.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/image_family_resource_plan.hpp"
@@ -200,13 +201,119 @@ void write_preview(const TrainJob& job, const std::string& tag, int sample, int 
     publish_train_preview(preview);
 }
 
-// Runs optimizer steps [begin, end) of a job on `denoiser`. `loss` builds one
-// scheduled step's batch and returns its scalar loss; it runs with gradients
-// recorded on this thread and the step's adapters bound. Uploads the committed
-// state first and commits the stepped state to the host master at the end.
+// [training] pool_trace: the block sizes of a segment's workspace pool as a
+// histogram, once from the plan's replay and once from the stage's real pool,
+// so a plan that came up short can be diffed against what the stage built.
+void log_pool_histogram(const char* side, const std::string& job, int begin, int end,
+                        const std::vector<std::size_t>& sizes) {
+    std::map<std::size_t, int> histogram;
+    std::size_t total = 0;
+    for (const auto size : sizes) {
+        ++histogram[size];
+        total += size;
+    }
+    std::string text;
+    for (const auto& [size, count] : histogram)
+        text += " " + std::to_string(size) + "x" + std::to_string(count);
+    spdlog::info("[train-pool] side={} job={} steps={}..{} blocks={} bytes={} sizes:{}",
+                 side, job, begin, end, sizes.size(), total, text);
+}
+
+// The geometry of one step's batch: what a plan replays and a graph captures.
+struct TrainBatchShape {
+    int width = 0, height = 0, batch = 0;
+    bool operator<(const TrainBatchShape& other) const {
+        return std::tie(width, height, batch) < std::tie(other.width, other.height, other.batch);
+    }
+    bool operator==(const TrainBatchShape&) const = default;
+};
+
+TrainBatchShape train_step_shape(const TrainDataset& dataset, int index) {
+    const auto& step = dataset.steps[static_cast<std::size_t>(index)];
+    const auto& bucket = dataset.buckets[static_cast<std::size_t>(step.bucket)];
+    return {bucket.width, bucket.height, static_cast<int>(step.images.size())};
+}
+
+// The device tensors one step's loss reads, in a fixed order per family.
+using StepInputs = std::vector<at::Tensor>;
+using StepLoss = std::function<at::Tensor(const StepInputs&)>;
+
+// One optimizer step from device tensors: forward, loss, backward, update.
+// Everything that differs from step to step is read from the device (the
+// inputs and state.hyper), never from a host value, so the same launches
+// serve every step of one batch shape. That makes this the region a CUDA
+// graph captures, and it is the one body a plan replays and a segment runs.
+// Returns {loss, finite} as one device tensor.
+at::Tensor train_step(const TrainOptimizerSpec& optimizer, const TrainState& layout,
+    train::DeviceState& state, const std::unordered_map<std::string, const void*>& modules,
+    c10::ScalarType dtype, const StepInputs& inputs, const StepLoss& loss) {
+    at::Tensor value;
+    {
+        train::StageThreadAutograd autograd;
+        train::GradientSink sink;
+        const auto table = train::bind_adapters(layout, state, modules, dtype, &sink);
+        train::AdapterScope scope(&table, &sink);
+        value = loss(inputs);
+        if (training_tuning().pool_trace) {
+            // Where the pool stands between forward and backward.
+            static std::atomic<int> meta_lines{0}, stage_lines{0};
+            if (value.is_meta()) {
+                if (meta_lines.fetch_add(1) < 12) {
+                    const auto pool = current_meta_pool_state();
+                    spdlog::info("[train-pool] side=plan-after-forward capacity={} live={}", pool.capacity, pool.live);
+                    // In use = every slot grown, less the free ones.
+                    auto in_use = current_meta_pool_slot_sizes();
+                    for (const auto size : pool.free_slots)
+                        if (const auto found = std::find(in_use.begin(), in_use.end(), size); found != in_use.end())
+                            in_use.erase(found);
+                    log_pool_histogram("plan-after-forward-live", "-", 0, 0, in_use);
+                }
+            } else if (stage_lines.fetch_add(1) < 4) {
+                if (const auto& owner = fb::ExecutionScope::current())
+                    if (auto* arena = fb::FbCudaAllocator::instance().arena(value.device().index())) {
+                        log_pool_histogram("stage-after-forward-live", "-", 0, 0,
+                                           arena->execution_pool_block_sizes(*owner, /*live_only=*/true));
+                    }
+            }
+        }
+        // The fp16 loss scale, as its device reciprocal.
+        (value / state.hyper.select(0, 1).to(at::kFloat)).backward();
+    }
+    at::Tensor finite;
+    train::optimizer_step(optimizer, state, finite);
+    return at::stack({value.detach(), finite});
+}
+
+// A segment's plan may also carry one captured graph per batch shape; the
+// committed plan's representation says whether the stage runs them.
+constexpr const char* kGraphTag = ":graph=";
+
+bool committed_plan_graphs() {
+    const auto plan = StageResourcePlanScope::current();
+    return plan && plan->graph_storage_bytes != 0
+        && plan->representation.find(std::string(kGraphTag) + "1") != std::string::npos;
+}
+
+// One batch shape's captured step. The graph reads its inputs and writes its
+// report at fixed addresses: the inputs are copied into `inputs` before each
+// replay and the report is read from `report` after it.
+struct ShapeGraph {
+    std::unique_ptr<CudaGraphSession> session;
+    std::shared_ptr<void> stream_owner;
+    StepInputs inputs;
+    at::Tensor report;
+    bool ready = false;
+    bool abandoned = false;
+};
+
+// Runs optimizer steps [begin, end) of a job on `denoiser`. `make_inputs`
+// builds one scheduled step's device tensors and `loss` computes the scalar
+// loss from them, with gradients recorded on this thread and the step's
+// adapters bound. Uploads the committed state first and commits the stepped
+// state to the host master at the end.
 void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const torch::Device& device,
     c10::ScalarType dtype, int begin, int end, int cuda_index,
-    const std::function<at::Tensor(const TrainStep&)>& loss) {
+    const std::function<StepInputs(const TrainStep&)>& make_inputs, const StepLoss& loss) {
     const auto& params = job.train();
     const auto& run = job.run();
     const auto& dataset = *run->dataset;
@@ -230,23 +337,109 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
     const auto segment_begin = std::chrono::steady_clock::now();
     std::int64_t segment_samples = 0;
 
+    // Captured steps, one graph per batch shape, when the committed plan
+    // bought their storage. A shape's first step warms its pool (run in
+    // full, into the pool the capture will use), its second is captured and
+    // replayed, every later one is a replay.
+    const bool graphs = committed_plan_graphs();
+    std::map<TrainBatchShape, ShapeGraph> shape_graphs;
+    const auto lane_stream = at::cuda::getCurrentCUDAStream(device.index());
+    // Tensors a graph reads or writes that were allocated on the lane's
+    // stream: they are now also used on the graph's.
+    const auto record_use = [&](ShapeGraph& graph) {
+        auto& allocator = fb::FbCudaAllocator::instance();
+        std::vector<const at::Tensor*> tensors{&state.params, &state.grads, &state.m, &state.v,
+                                               &state.decay, &state.scalars, &state.hyper};
+        for (const auto& aux : state.aux) tensors.push_back(&aux);
+        for (const auto& input : graph.inputs) tensors.push_back(&input);
+        for (const auto* tensor : tensors) {
+            if (!tensor->defined() || !tensor->is_cuda()) continue;
+            auto& data = tensor->storage().mutable_data_ptr();
+            allocator.retain_allocation_resource(data, graph.stream_owner);
+            allocator.recordStream(data, c10::cuda::getCurrentCUDAStream(device.index()));
+        }
+    };
+    const auto read_report = [](const at::Tensor& report) {
+        return transfer_prepared_tensor(report, torch::Device(torch::kCPU));
+    };
+
     for (int index = begin; index < end; ++index) {
         throw_if_cancelled();
         const auto& step = dataset.steps[static_cast<std::size_t>(index)];
-        at::Tensor value;
-        {
-            train::StageThreadAutograd autograd;
-            train::GradientSink sink;
-            const auto table = train::bind_adapters(host, state, modules, dtype, &sink);
-            train::AdapterScope scope(&table, &sink);
-            value = loss(step);
-            (value * host.loss_scale).backward();
-        }
-        at::Tensor finite;
         const double lr = train::learning_rate(params.optimizer, host.step, total_steps);
-        train::optimizer_step(params.optimizer, state, lr, host.step, host.loss_scale, finite);
-        const auto report = transfer_prepared_tensor(at::stack({value.detach(), finite}),
-                                                     torch::Device(torch::kCPU));
+        const auto inputs = make_inputs(step);
+        train::set_step_hyper(params.optimizer, state, lr, host.step, host.loss_scale);
+
+        at::Tensor report;
+        auto* graph = graphs ? &shape_graphs[train_step_shape(dataset, index)] : nullptr;
+        if (graph && !graph->abandoned) {
+            if (!graph->session) {
+                graph->session = CudaGraphSession::try_create();
+                if (graph->session) graph->stream_owner = graph->session->stream_lifetime();
+            }
+            if (graph->session) {
+                // The graph's fixed inputs live on the lane's stream like the
+                // state; this step's values are copied into them there, and
+                // the graph's stream must then see all of it complete.
+                if (graph->inputs.empty())
+                    for (const auto& input : inputs) graph->inputs.push_back(at::empty_like(input));
+                for (std::size_t slot = 0; slot < inputs.size(); ++slot)
+                    graph->inputs[slot].copy_(inputs[slot]);
+                lane_stream.synchronize();
+                bool warming = false;
+                at::Tensor pending;   // the step's report, complete on the graph's stream
+                try {
+                    graph->session->on_capture_stream([&] {
+                        record_use(*graph);
+                        if (graph->ready) {
+                            graph->session->replay();
+                            graph->session->synchronize();
+                            pending = graph->report;
+                            return;
+                        }
+                        if (!graph->session->warmed()) {
+                            warming = true;
+                            graph->session->with_pool_warmup([&] {
+                                pending = train_step(params.optimizer, host, state, modules, dtype,
+                                                     graph->inputs, loss);
+                                graph->session->synchronize();
+                            });
+                            warming = false;
+                            return;
+                        }
+                        // Another capture holds the process-wide gate: run
+                        // this step eagerly and capture at the next one.
+                        if (!graph->session->try_capture_begin()) return;
+                        graph->report = train_step(params.optimizer, host, state, modules, dtype,
+                                                   graph->inputs, loss);
+                        graph->session->capture_end();
+                        graph->ready = true;
+                        record_use(*graph);
+                        graph->session->replay();
+                        graph->session->synchronize();
+                        pending = graph->report;
+                        spdlog::info("[train-graph] job={} captured the step for {}x{} batch {}", job.id(),
+                                     dataset.buckets[static_cast<std::size_t>(step.bucket)].width,
+                                     dataset.buckets[static_cast<std::size_t>(step.bucket)].height,
+                                     step.images.size());
+                    });
+                    if (pending.defined()) report = read_report(pending);
+                } catch (const std::exception& error) {
+                    // A warm-up step updates the state in place as it runs,
+                    // so a failure inside it cannot be retried from here; a
+                    // capture runs nothing, so a failed one costs only the graph.
+                    if (warming || graph->ready) throw;
+                    spdlog::warn("[train-graph] job={} capture failed, this shape runs eagerly: {}",
+                                 job.id(), error.what());
+                    graph->abandoned = true;
+                    graph->session.reset();
+                    graph->report = at::Tensor();
+                    report = at::Tensor();
+                }
+            }
+        }
+        if (!report.defined())
+            report = read_report(train_step(params.optimizer, host, state, modules, dtype, inputs, loss));
         const double loss_value = report[0].item<float>();
         const bool stepped = report[1].item<float>() > 0.5f;
         if (stepped) {
@@ -291,6 +484,11 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
         }
         report_step(index + 1 - begin, end - begin);
     }
+
+    if (training_tuning().pool_trace)
+        if (const auto& owner = fb::ExecutionScope::current())
+            if (auto* arena = fb::FbCudaAllocator::instance().arena(device.index()))
+                log_pool_histogram("stage", job.id(), begin, end, arena->execution_pool_block_sizes(*owner));
 
     // Commit: the host master becomes the state after this segment.
     train::commit_device_state(host, state);
@@ -694,6 +892,15 @@ struct SdxlTrainBatch {
     at::Tensor sigma;        // [B, 1, 1, 1] fp32
     at::Tensor timestep;     // [B] fp32
     at::Tensor weight;       // [B] fp32 loss weight
+
+    // As the ordered list a step runner carries, and back.
+    std::vector<at::Tensor> tensors() const {
+        return {latents, context, added, noise, sigma, timestep, weight};
+    }
+    static SdxlTrainBatch from(const std::vector<at::Tensor>& list) {
+        if (list.size() != 7) throw std::logic_error("SDXL training step expects seven inputs");
+        return {list[0], list[1], list[2], list[3], list[4], list[5], list[6]};
+    }
 };
 
 at::Tensor sdxl_train_loss(SDXLUNet& unet, const SdxlTrainBatch& batch, bool v_prediction,
@@ -706,20 +913,6 @@ at::Tensor sdxl_train_loss(SDXLUNet& unet, const SdxlTrainBatch& batch, bool v_p
     const auto target = v_prediction ? (batch.noise - batch.sigma * batch.latents) * scale : batch.noise;
     const auto per_sample = (prediction - target).pow(2).mean(std::vector<std::int64_t>{1, 2, 3});
     return (per_sample * batch.weight).mean();
-}
-
-struct TrainBatchShape {
-    int width = 0, height = 0, batch = 0;
-    bool operator<(const TrainBatchShape& other) const {
-        return std::tie(width, height, batch) < std::tie(other.width, other.height, other.batch);
-    }
-    bool operator==(const TrainBatchShape&) const = default;
-};
-
-TrainBatchShape train_step_shape(const TrainDataset& dataset, int index) {
-    const auto& step = dataset.steps[static_cast<std::size_t>(index)];
-    const auto& bucket = dataset.buckets[static_cast<std::size_t>(step.bucket)];
-    return {bucket.width, bucket.height, static_cast<int>(step.images.size())};
 }
 
 // The batch shapes of steps [begin, end) in schedule order, run-length coded.
@@ -753,13 +946,88 @@ void replay_segment_schedule(const TrainDataset& dataset, int begin, int end,
         if (settled.count(shape)) continue;
         const auto before = current_meta_pool_state();
         step(shape);
-        const auto after = current_meta_pool_state();
-        spdlog::debug("[train-plan] replay step={} shape={}x{}x{} pool_mib={:.0f}->{:.0f} live_mib={:.0f}->{:.0f}",
-                      index, shape.width, shape.height, shape.batch, before.capacity / 1048576.0,
-                      after.capacity / 1048576.0, before.live / 1048576.0, after.live / 1048576.0);
-        if (before == after) settled.insert(shape);
+        if (before == current_meta_pool_state()) settled.insert(shape);
         else settled.clear();
     }
+}
+
+// The alternatives a segment offers, fastest first: {graph, checkpoint}.
+// A captured step is one submission instead of thousands of launches, which
+// is worth more than the forward that checkpointing repeats.
+std::vector<std::pair<bool, bool>> train_plan_modes() {
+    std::vector<std::pair<bool, bool>> modes;
+    if (training_tuning().cuda_graph) {
+        modes.emplace_back(true, false);
+        modes.emplace_back(true, true);
+    }
+    modes.emplace_back(false, false);
+    modes.emplace_back(false, true);
+    return modes;
+}
+
+// The body of every segment plan, inside the caller's pooled Meta trace and
+// operator-planning scope: the segment's steps in schedule order, as the
+// stage runs them operator by operator. With `graph`, also each batch
+// shape's captured step in a pool of its own -- warmed by one step and
+// captured by a second, exactly as the stage does -- whose high-water is the
+// graph's durable storage, plus the fixed inputs each graph reads. The eager
+// workspace stays in the plan: a step runs eagerly whenever its capture has
+// to wait, and a card must be able to hold both.
+void replay_training_plan(const TrainDataset& dataset, int begin, int end,
+    const TrainOptimizerSpec& optimizer, const TrainState& layout, train::DeviceState& device,
+    const std::unordered_map<std::string, const void*>& modules, c10::ScalarType dtype, bool graph,
+    const std::function<StepInputs(const TrainBatchShape&)>& meta_inputs, const StepLoss& loss) {
+    auto* scope = MetaOperatorPlanningScope::current();
+    if (!scope) throw std::logic_error("a training plan replays inside an operator-planning scope");
+    auto& plan = scope->plan();
+    int replayed = 0;
+    replay_segment_schedule(dataset, begin, end, [&](const TrainBatchShape& shape) {
+        const auto inputs = meta_inputs(shape);
+        train::set_step_hyper(optimizer, device, optimizer.lr, 0, 1.0);
+        const auto report = train_step(optimizer, layout, device, modules, dtype, inputs, loss);
+        ++replayed;
+    });
+    if (training_tuning().pool_trace) {
+        // Free slots only: the state vectors hold theirs for the whole stage.
+        const auto pool = current_meta_pool_state();
+        log_pool_histogram(graph ? "plan-graph" : "plan", "live=" + std::to_string(pool.live),
+                           begin, end, pool.free_slots);
+    }
+    // The replay ran only as many steps as the pool needed to settle; the
+    // stage runs all of them. Price the whole segment, so alternatives and
+    // segments of different lengths are compared on what they will cost.
+    const double steps = static_cast<double>(std::max(1, end - begin));
+    const double scale = steps / static_cast<double>(std::max(1, replayed));
+    plan.compute_operations *= scale;
+    plan.operator_invocations = static_cast<std::uint64_t>(
+        std::llround(static_cast<double>(plan.operator_invocations) * scale));
+    if (!graph) return;
+    // The graph passes below declare the same geometries again; what they
+    // launch is not what a replayed step costs.
+    const auto compute_operations = plan.compute_operations;
+    std::set<TrainBatchShape> shapes;
+    for (int index = begin; index < end; ++index) shapes.insert(train_step_shape(dataset, index));
+    std::vector<StepInputs> fixed_inputs;
+    std::size_t storage = 0;
+    for (const auto& shape : shapes) {
+        const auto inputs = meta_inputs(shape);
+        StepInputs fixed;
+        for (const auto& input : inputs) fixed.push_back(at::empty_like(input));
+        MetaAllocationTraceScope pool(512, true);
+        at::Tensor report;
+        for (int pass = 0; pass < 2; ++pass)
+            report = train_step(optimizer, layout, device, modules, dtype, fixed, loss);
+        storage = checked_resource_add(storage, pool.graph_pool_bytes());
+        // A graph runs on a stream of its own, and the libraries keep one
+        // workspace per stream: each graph's pool holds its own copy.
+        storage = checked_resource_add(storage, plan.library_workspace_bytes);
+        fixed_inputs.push_back(std::move(fixed));
+    }
+    plan.graph_storage_bytes = storage;
+    // A replay is one submission per step, whatever the step launches eagerly
+    // (the arithmetic, and so compute_operations, is unchanged).
+    plan.compute_operations = compute_operations;
+    plan.operator_invocations = static_cast<std::uint64_t>(std::max(1, end - begin));
 }
 
 // Replays complete optimizer steps (forward, loss, backward, update) of the
@@ -779,14 +1047,16 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
     const auto dtype = prepared.inference_dtype;
     const std::int64_t tokens = 77LL * params.max_chunks;
     std::vector<StageResourcePlan> alternatives;
-    // Two alternatives, each replayed exactly: every block's activations kept
-    // for backward, or blocks checkpointed (less memory, one more forward).
-    for (const bool checkpoint : {false, true}) {
+    // Alternatives, each replayed exactly: every block's activations kept for
+    // backward, or blocks checkpointed (less memory, one more forward); and
+    // each of those with the step of every batch shape captured as a CUDA
+    // graph (its pool is extra durable storage), or run operator by operator.
+    for (const auto& [graph, checkpoint] : train_plan_modes()) {
         StageResourcePlan plan;
         auto model = sdxl_unet_plan_model(prepared, card, plan);
         plan.representation = "sdxl-train:" + plan.representation
             + ":adapter=" + params.adapter.type + ":rank=" + std::to_string(params.adapter.rank)
-            + kCheckpointTag + (checkpoint ? "1" : "0");
+            + kCheckpointTag + (checkpoint ? "1" : "0") + kGraphTag + (graph ? "1" : "0");
         plan.forward_count = static_cast<std::uint64_t>(std::max(1, end - begin));
         const auto modules = train::adapter_modules(*model, layout);
         train::CheckpointingScope checkpointing(checkpoint);
@@ -796,7 +1066,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
         const auto meta = at::TensorOptions().device(at::kMeta);
         auto device = train::make_meta_state(layout, params.optimizer);
         if (begin == 0) train::initialise_magnitudes(layout, params.optimizer, device, modules);
-        replay_segment_schedule(*run.dataset, begin, end, [&](const TrainBatchShape& shape) {
+        const auto meta_inputs = [&](const TrainBatchShape& shape) {
             const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
             SdxlTrainBatch inputs;
             inputs.latents = at::empty({batch, 4, h, w}, meta.dtype(at::kFloat));
@@ -810,19 +1080,13 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
             inputs.sigma = at::empty({batch, 1, 1, 1}, meta.dtype(at::kFloat));
             inputs.timestep = at::empty({batch}, meta.dtype(at::kFloat));
             inputs.weight = at::empty({batch}, meta.dtype(at::kFloat));
-            at::Tensor loss;
-            {
-                train::StageThreadAutograd autograd;
-                train::GradientSink sink;
-                const auto table = train::bind_adapters(layout, device, modules, dtype, &sink);
-                train::AdapterScope scope(&table, &sink);
-                loss = sdxl_train_loss(model, inputs, prepared.checkpoint->v_pred, dtype);
-                (loss * 1.0).backward();
-            }
-            at::Tensor finite;
-            train::optimizer_step(params.optimizer, device, params.optimizer.lr, 0, 1.0, finite);
-            const auto report = at::stack({loss.detach(), finite});
-        });
+            return inputs.tensors();
+        };
+        const StepLoss loss = [&](const StepInputs& tensors) {
+            return sdxl_train_loss(model, SdxlTrainBatch::from(tensors), prepared.checkpoint->v_pred, dtype);
+        };
+        replay_training_plan(*run.dataset, begin, end, params.optimizer, layout, device, modules, dtype,
+                             graph, meta_inputs, loss);
         const auto separated = plan.library_workspace_bytes;
         plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
         plan.workspace_reuse_bytes = trace.graph_pool_bytes();
@@ -891,7 +1155,7 @@ public:
 
         train::CheckpointingScope checkpointing(committed_plan_checkpoints());
         run_training_steps(*job, *unet, device, dtype, begin_, end_, lane.card().cuda_index(),
-                           [&](const TrainStep& step) -> at::Tensor {
+                           [&](const TrainStep& step) -> StepInputs {
             const auto& bucket = dataset.buckets[static_cast<std::size_t>(step.bucket)];
             const auto batch = static_cast<std::int64_t>(step.images.size());
 
@@ -951,7 +1215,9 @@ public:
                 torch::tensor(sigmas).view({batch, 1, 1, 1}), device);
             inputs.timestep = transfer_prepared_tensor(torch::tensor(timesteps), device);
             inputs.weight = transfer_prepared_tensor(torch::tensor(weights), device);
-            return sdxl_train_loss(unet, inputs, v_prediction, dtype);
+            return inputs.tensors();
+        }, [&](const StepInputs& tensors) {
+            return sdxl_train_loss(unet, SdxlTrainBatch::from(tensors), v_prediction, dtype);
         });
     }
 private:
@@ -1490,12 +1756,14 @@ public:
         return with_anima_dit_weights(cached_resource_plans(anima_plan_key(card, *host, "train-segment" + shape_key
             + ":" + params.adapter.type + ":" + std::to_string(params.adapter.rank)), [&] {
             std::vector<StageResourcePlan> alternatives;
-            for (const bool checkpoint : {false, true}) {
+            for (const auto& [graph, checkpoint] : train_plan_modes()) {
             AnimaPipeline::ComponentPlanRequest components;
-            components.label = op_tag() + kCheckpointTag + (checkpoint ? "1" : "0");
+            components.label = op_tag() + kCheckpointTag + (checkpoint ? "1" : "0")
+                + kGraphTag + (graph ? "1" : "0");
             components.dit = true;
             components.record_gradients = true;
             components.resident_only = true;
+            std::size_t graph_storage = 0;
             components.body = [&](AnimaPipeline& pipeline, torch::Tensor&, AnimaPipeline::InpaintConditioning&) {
                 train::CheckpointingScope checkpointing(checkpoint);
                 auto dit = pipeline.load_dit();
@@ -1503,28 +1771,23 @@ public:
                 const auto meta = at::TensorOptions().device(at::kMeta);
                 auto device = train::make_meta_state(layout, params.optimizer);
                 if (begin_ == 0) train::initialise_magnitudes(layout, params.optimizer, device, modules);
-                replay_segment_schedule(dataset, begin_, end_, [&](const TrainBatchShape& shape) {
+                const auto meta_inputs = [&](const TrainBatchShape& shape) -> StepInputs {
                     const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
-                    const auto latents = at::empty({batch, 16, h, w}, meta.dtype(at::kFloat));
-                    const auto noise = at::empty({batch, 16, h, w}, meta.dtype(at::kFloat));
-                    const auto sigma = at::empty({batch}, meta.dtype(at::kFloat));
-                    const auto context = at::empty({batch, 512, 1024}, meta.dtype(at::kBFloat16));
-                    at::Tensor loss;
-                    {
-                        train::StageThreadAutograd autograd;
-                        train::GradientSink sink;
-                        const auto table = train::bind_adapters(layout, device, modules, at::kBFloat16, &sink);
-                        train::AdapterScope scope(&table, &sink);
-                        loss = anima_train_loss(dit, latents, noise, sigma, context);
-                        (loss * 1.0).backward();
-                    }
-                    at::Tensor finite;
-                    train::optimizer_step(params.optimizer, device, params.optimizer.lr, 0, 1.0, finite);
-                    const auto report = at::stack({loss.detach(), finite});
-                });
+                    return {at::empty({batch, 16, h, w}, meta.dtype(at::kFloat)),       // x0
+                            at::empty({batch, 16, h, w}, meta.dtype(at::kFloat)),       // noise
+                            at::empty({batch}, meta.dtype(at::kFloat)),                 // sigma
+                            at::empty({batch, 512, 1024}, meta.dtype(at::kBFloat16))};  // context
+                };
+                const StepLoss loss = [&](const StepInputs& inputs) {
+                    return anima_train_loss(dit, inputs.at(0), inputs.at(1), inputs.at(2), inputs.at(3));
+                };
+                replay_training_plan(dataset, begin_, end_, params.optimizer, layout, device, modules,
+                                     at::kBFloat16, graph, meta_inputs, loss);
+                graph_storage = MetaOperatorPlanningScope::current()->plan().graph_storage_bytes;
             };
             auto plans = AnimaPipeline::component_plans(*this, card, request, 0, 0, components);
             for (auto& plan : plans) {
+                plan.graph_storage_bytes = graph_storage;
                 plan.forward_count = static_cast<std::uint64_t>(std::max(1, end_ - begin_));
                 alternatives.push_back(std::move(plan));
             }
@@ -1549,7 +1812,7 @@ public:
         const auto dtype = pipeline->inference_dtype();
         train::CheckpointingScope checkpointing(committed_plan_checkpoints());
         run_training_steps(*job, *dit, device, dtype, begin_, end_, lane.card().cuda_index(),
-                           [&](const TrainStep& step) -> at::Tensor {
+                           [&](const TrainStep& step) -> StepInputs {
             const auto batch = static_cast<std::int64_t>(step.images.size());
             std::vector<torch::Tensor> latents, contexts;
             {
@@ -1586,7 +1849,9 @@ public:
             const auto noise = at::randn(x0.sizes(), generator,
                                          at::TensorOptions().device(device).dtype(at::kFloat));
             const auto sigma = transfer_prepared_tensor(torch::tensor(sigmas), device);
-            return anima_train_loss(dit, x0, noise, sigma, context);
+            return {x0, noise, sigma, context};
+        }, [&](const StepInputs& inputs) {
+            return anima_train_loss(dit, inputs.at(0), inputs.at(1), inputs.at(2), inputs.at(3));
         });
     }
 private:

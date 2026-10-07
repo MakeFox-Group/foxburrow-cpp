@@ -1119,6 +1119,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.training.dataset_max_mib        = get_or<int>(*s, "dataset_max_mib",        c.training.dataset_max_mib);
         c.training.retention_hours        = get_or<int>(*s, "retention_hours",        c.training.retention_hours);
         c.training.kernel_check           = get_or<int>(*s, "kernel_check",           c.training.kernel_check);
+        c.training.cuda_graph             = get_or<bool>(*s, "cuda_graph",            c.training.cuda_graph);
+        c.training.pool_trace             = get_or<bool>(*s, "pool_trace",            c.training.pool_trace);
         if (c.training.retention_hours < 1)
             throw std::runtime_error("training.retention_hours must be >= 1");
         if (c.training.segment_steps < 1)

@@ -271,6 +271,8 @@ struct TrainingTuning {
     std::size_t dataset_max_bytes = 4ULL << 30;
     int max_images = 1000;
     int retention_hours = 72;              // unreleased datasets and job files are swept after this
+    bool cuda_graph = false;               // offer the captured-step alternatives ([training] cuda_graph)
+    bool pool_trace = false;               // diagnostic: [train-pool] block-size histograms, plan and stage
 };
 TrainingTuning& training_tuning();
 

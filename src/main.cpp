@@ -959,6 +959,9 @@ int main(int argc, char** argv) {
             training.max_images = ini.training.max_images;
             training.dataset_max_bytes = static_cast<std::size_t>(ini.training.dataset_max_mib) << 20;
             training.retention_hours = ini.training.retention_hours;
+            training.cuda_graph = ini.training.cuda_graph;
+            training.pool_trace = ini.training.pool_trace;
+            foxburrow::train::set_pool_probe(ini.training.pool_trace);
             foxburrow::train::set_kernel_checks(ini.training.kernel_check);
             foxburrow::set_train_data_root(ini.training.dir.empty()
                 ? ini.dirs.cache / "train" : ini.training.dir);

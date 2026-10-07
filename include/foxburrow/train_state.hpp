@@ -65,6 +65,13 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
 std::unordered_map<std::string, const void*> adapter_modules(torch::nn::Module& denoiser,
                                                               const TrainState& state);
 
+// DoRA: every magnitude starts as its layer's weight norm per output feature,
+// which makes the adapted layer exactly the base layer until training moves
+// it. The frozen weights are only on the card, so the first segment does this
+// before its first step (and its plan replays it). No-op without DoRA.
+void initialise_magnitudes(const TrainState& state, const TrainOptimizerSpec& spec, DeviceState& device,
+    const std::unordered_map<std::string, const void*>& modules);
+
 // The committed state on disk: <job directory>/state.safetensors, replaced
 // whole at every segment commit. It holds the three flat vectors and, as
 // metadata, the step and loss-scale state, the request digest and a digest of

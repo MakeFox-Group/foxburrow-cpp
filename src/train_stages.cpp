@@ -222,6 +222,7 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
         throw std::logic_error("training segment does not start at the committed step");
     auto state = train::make_device_state(host, device);
     const auto modules = train::adapter_modules(denoiser, host);
+    if (begin == 0) train::initialise_magnitudes(host, params.optimizer, state, modules);
     // fp16 gradients underflow without a loss scale; bf16 and fp32 need none.
     const bool scaled = dtype == at::kHalf;
     if (!scaled) host.loss_scale = 1.0;
@@ -794,6 +795,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
             fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
         const auto meta = at::TensorOptions().device(at::kMeta);
         auto device = train::make_meta_state(layout, params.optimizer);
+        if (begin == 0) train::initialise_magnitudes(layout, params.optimizer, device, modules);
         replay_segment_schedule(*run.dataset, begin, end, [&](const TrainBatchShape& shape) {
             const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
             SdxlTrainBatch inputs;
@@ -1500,6 +1502,7 @@ public:
                 const auto modules = train::adapter_modules(*dit, layout);
                 const auto meta = at::TensorOptions().device(at::kMeta);
                 auto device = train::make_meta_state(layout, params.optimizer);
+                if (begin_ == 0) train::initialise_magnitudes(layout, params.optimizer, device, modules);
                 replay_segment_schedule(dataset, begin_, end_, [&](const TrainBatchShape& shape) {
                     const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
                     const auto latents = at::empty({batch, 16, h, w}, meta.dtype(at::kFloat));

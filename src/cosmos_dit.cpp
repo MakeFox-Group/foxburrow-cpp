@@ -6,6 +6,7 @@
 
 #include "foxburrow/cosmos_dit.hpp"
 
+#include "foxburrow/anima_fused.hpp"
 #include "foxburrow/dit_common.hpp"
 #include "foxburrow/regional.hpp"    // RegionalAttnState + current_regional_state (attn-mode regional)
 #include "foxburrow/sage_attention.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn kernel
@@ -15,7 +16,9 @@
 #include "foxburrow/train_autograd.hpp"
 
 #include <spdlog/spdlog.h>
+#include <torch/csrc/autograd/autograd.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -61,6 +64,145 @@ torch::Tensor cosmos_apply_rope_split_half(const torch::Tensor& x,
 static inline torch::Tensor ln_noaffine(const torch::Tensor& x, int64_t D) {
     (void)D;
     return layer_norm_no_affine(x);
+}
+
+// The block's region kernels (anima_fused.hpp), INI [anima] fused_kernels.
+static bool anima_fused_enabled() { return runtime_tuning().anima.fused_kernels; }
+
+constexpr double kLayerNormEps = 1e-6;   // layer_norm_no_affine's
+
+// [anima] fused_kernels_check: whether this call is one of the checked ones.
+static bool take_fused_check(const torch::Tensor& sample) {
+    static std::atomic<int> remaining{-1};
+    if (sample.is_meta()) return false;
+    int left = remaining.load(std::memory_order_relaxed);
+    if (left < 0) {
+        int expected = -1;
+        remaining.compare_exchange_strong(expected, runtime_tuning().anima.fused_kernels_check);
+        left = remaining.load(std::memory_order_relaxed);
+    }
+    while (left > 0)
+        if (remaining.compare_exchange_weak(left, left - 1)) return true;
+    return false;
+}
+
+// One line per checked tensor: the largest difference, the reference's largest
+// magnitude, and how many elements differ at all.
+static void report_fused_check(const char* what, const torch::Tensor& got, const torch::Tensor& want) {
+    at::AutoGradMode no_grad(false);
+    const auto a = got.detach().to(torch::kFloat32), b = want.detach().to(torch::kFloat32);
+    const auto difference = (a - b).abs();
+    spdlog::info("[anima-fused-check] {} shape={} max_abs_diff={:.3e} reference_max={:.3e} "
+                 "mean_abs_diff={:.3e} differing={:.4f}%",
+                 what, c10::str(got.sizes()), difference.max().item<float>(), b.abs().max().item<float>(),
+                 difference.mean().item<float>(),
+                 100.0 * (a != b).sum().item<double>() / static_cast<double>(std::max<int64_t>(1, a.numel())));
+}
+
+// The operator chains the kernels replace, for the check.
+static torch::Tensor chain_norm_modulate(const torch::Tensor& x, const torch::Tensor& scale,
+                                         const torch::Tensor& shift) {
+    return layer_norm_no_affine(x) * (scale + 1.0) + shift;
+}
+static torch::Tensor chain_qk(const torch::Tensor& x, RMSNormImpl& norm,
+                              const torch::Tensor& cos, const torch::Tensor& sin) {
+    auto value = norm.forward(x);
+    if (cos.defined()) value = cosmos_apply_rope_split_half(value, cos, sin);
+    return value.transpose(1, 2);
+}
+
+// LayerNorm(x) * (1 + scale) + shift as one kernel. In a training step the
+// analytic backward is recorded: d/dx by one kernel, d/dscale and d/dshift
+// (they come from the adaLN linears, which may carry adapters) by another.
+static torch::Tensor norm_modulate(const torch::Tensor& x, const torch::Tensor& scale,
+                                   const torch::Tensor& shift) {
+    if (!train::needs_grad({x, scale, shift})) {
+        auto out = fused::layer_norm_mod(x, scale, shift, kLayerNormEps);
+        if (take_fused_check(x))
+            report_fused_check("layer_norm_mod", out, chain_norm_modulate(x, scale, shift));
+        return out;
+    }
+    struct Saved {
+        torch::Tensor x, scale, shift, stats;
+        bool input = false, modulate = false;
+    };
+    const auto saved = std::make_shared<Saved>();
+    saved->x = x.detach();
+    saved->scale = scale.detach();
+    saved->shift = shift.detach();
+    saved->input = x.requires_grad();
+    saved->modulate = scale.requires_grad() || shift.requires_grad();
+    return train::differentiable("anima_norm_modulate", {x, scale, shift},
+        [&]() -> std::vector<at::Tensor> {
+            return {fused::layer_norm_mod(saved->x, saved->scale, saved->shift, kLayerNormEps,
+                                          &saved->stats)};
+        },
+        [saved](const std::vector<at::Tensor>&) -> train::Backward {
+            return [saved](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+                std::vector<at::Tensor> result(3);
+                if (saved->input)
+                    result[0] = fused::layer_norm_mod_backward_input(saved->x, saved->scale,
+                                                                     saved->stats, grads.at(0));
+                if (saved->modulate) {
+                    auto [by_scale, by_shift] = fused::layer_norm_mod_backward_mod(
+                        saved->x, saved->stats, grads.at(0));
+                    result[1] = std::move(by_scale);
+                    result[2] = std::move(by_shift);
+                }
+                if (saved->input && saved->modulate && take_fused_check(saved->x)) {
+                    // The same gradients from autograd over the operator chain.
+                    at::AutoGradMode record(true);
+                    const auto xl = saved->x.detach().requires_grad_(true);
+                    const auto scale_leaf = saved->scale.detach().requires_grad_(true);
+                    const auto shift_leaf = saved->shift.detach().requires_grad_(true);
+                    const auto reference = torch::autograd::grad(
+                        {chain_norm_modulate(xl, scale_leaf, shift_leaf)}, {xl, scale_leaf, shift_leaf},
+                        {grads.at(0)});
+                    report_fused_check("layer_norm_mod d/dx", result[0], reference.at(0));
+                    report_fused_check("layer_norm_mod d/dscale", result[1], reference.at(1));
+                    report_fused_check("layer_norm_mod d/dshift", result[2], reference.at(2));
+                }
+                return result;
+            };
+        }).at(0);
+}
+
+// q or k ready for attention, [B, L, H, Dh] -> [B, H, L, Dh]: RMSNorm, weight
+// and (when cos is defined) the rotation as one kernel, with its backward
+// recorded in a training step.
+static torch::Tensor qk_normalise(const torch::Tensor& x, RMSNormImpl& norm,
+                                  const torch::Tensor& cos, const torch::Tensor& sin) {
+    if (!train::needs_grad({x})) {
+        auto out = fused::qk_norm_rope(x, norm.weight, cos, sin, norm.eps_);
+        if (take_fused_check(x))
+            report_fused_check(cos.defined() ? "qk_norm_rope" : "qk_norm", out, chain_qk(x, norm, cos, sin));
+        return out;
+    }
+    const auto input = x.detach();
+    const auto weight = norm.weight;
+    const double eps = norm.eps_;
+    auto* module = &norm;
+    return train::differentiable("anima_qk_norm_rope", {x},
+        [&]() -> std::vector<at::Tensor> {
+            return {fused::qk_norm_rope(input, weight, cos, sin, eps)};
+        },
+        [input, weight, cos, sin, eps, module](const std::vector<at::Tensor>&) -> train::Backward {
+            return [input, weight, cos, sin, eps, module](const std::vector<at::Tensor>& grads)
+                       -> std::vector<at::Tensor> {
+                auto result = fused::qk_norm_rope_backward(input, weight, cos, sin, grads.at(0), eps);
+                if (take_fused_check(input)) {
+                    // The module outlives the step's graph: it is the frozen
+                    // denoiser's, and backward runs inside the stage.
+                    at::AutoGradMode record(true);
+                    const auto leaf = input.detach().requires_grad_(true);
+                    const auto reference = torch::autograd::grad(
+                        {chain_qk(leaf, *module, cos, sin)}, {leaf}, {grads.at(0)});
+                    report_fused_check(cos.defined() ? "qk_norm_rope d/dx" : "qk_norm d/dx",
+                                       result, reference.at(0));
+                }
+                return {result};
+            };
+        }).at(0);
 }
 
 // ----------------------------------------------------------------------------
@@ -151,13 +293,21 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
     auto q = q_proj->forward(x).view({B, Lq, n_heads_, head_dim_});
     auto k = k_proj->forward(kv).view({B, Lk, n_heads_, head_dim_});
     auto v = v_proj->forward(kv).view({B, Lk, n_heads_, head_dim_});
-    q = q_norm->forward(q);   // per-head RMSNorm over head_dim
-    k = k_norm->forward(k);
-    if (q_cos.defined()) q = cosmos_apply_rope_split_half(q, q_cos, q_sin);
-    if (k_cos.defined()) k = cosmos_apply_rope_split_half(k, k_cos, k_sin);
-    // [B, L, H, Dh] -> [B, H, L, Dh] for SDPA
-    q = q.transpose(1, 2);
-    k = k.transpose(1, 2);
+    if (anima_fused_enabled() && fused::qk_norm_rope_supported(q)
+        && q_norm->weight.scalar_type() == q.scalar_type()) {
+        // Per-head RMSNorm, weight and RoPE in one kernel each, written
+        // directly as [B, H, L, Dh].
+        q = qk_normalise(q, *q_norm, q_cos, q_sin);
+        k = qk_normalise(k, *k_norm, k_cos, k_sin);
+    } else {
+        q = q_norm->forward(q);   // per-head RMSNorm over head_dim
+        k = k_norm->forward(k);
+        if (q_cos.defined()) q = cosmos_apply_rope_split_half(q, q_cos, q_sin);
+        if (k_cos.defined()) k = cosmos_apply_rope_split_half(k, k_cos, k_sin);
+        // [B, L, H, Dh] -> [B, H, L, Dh] for SDPA
+        q = q.transpose(1, 2);
+        k = k.transpose(1, 2);
+    }
     v = v.transpose(1, 2);
     // SageAttention2++ for SELF-attention only: it's the large-sequence, unmasked half where the
     // INT8-QK/FP8-PV kernel pays off (~15% @1024² rising to ~50% @2048² as attention's FLOP share
@@ -272,6 +422,43 @@ torch::Tensor CosmosBlockImpl::forward(const torch::Tensor& x_in,
     const int64_t D = dim_;
     torch::Tensor x = x_in;
     torch::Tensor undef;
+
+    if (anima_fused_enabled() && fused::anima_fused_supported(x) && x.dim() == 3
+        && emb.scalar_type() == x.scalar_type()) {
+        // mod = {shift, scale, gate}, each [B, 1, D].
+        const auto self_mod = (adaln_modulation_self_attn->forward(emb) + adaln_lora).chunk(3, -1);
+        const auto cross_mod = (adaln_modulation_cross_attn->forward(emb) + adaln_lora).chunk(3, -1);
+        const auto mlp_mod = (adaln_modulation_mlp->forward(emb) + adaln_lora).chunk(3, -1);
+        const bool recording = train::needs_grad(
+            {x, self_mod[0], cross_mod[0], mlp_mod[0], context});
+        auto y = norm_modulate(x, self_mod[1], self_mod[0]);
+        auto update = self_attn->forward(y, undef, rope_cos, rope_sin, rope_cos, rope_sin);
+        if (recording) {
+            // A training step keeps the residual as its own differentiable
+            // operator; only the norm and modulate are one kernel.
+            x = at::addcmul(x, self_mod[2], update);
+            y = norm_modulate(x, cross_mod[1], cross_mod[0]);
+            update = cross_attn->forward(y, context, undef, undef, undef, undef);
+            x = at::addcmul(x, cross_mod[2], update);
+            y = norm_modulate(x, mlp_mod[1], mlp_mod[0]);
+            return at::addcmul(x, mlp_mod[2], mlp->forward(y));
+        }
+        // Generation: each gated residual rides the next sub-block's norm.
+        if (take_fused_check(x)) {
+            const auto want_x = at::addcmul(x, self_mod[2], update);
+            const auto got = fused::residual_layer_norm_mod(x, self_mod[2], update,
+                                                            cross_mod[1], cross_mod[0], kLayerNormEps);
+            report_fused_check("residual_layer_norm_mod x", got.first, want_x);
+            report_fused_check("residual_layer_norm_mod y", got.second,
+                               chain_norm_modulate(want_x, cross_mod[1], cross_mod[0]));
+        }
+        std::tie(x, y) = fused::residual_layer_norm_mod(x, self_mod[2], update,
+                                                        cross_mod[1], cross_mod[0], kLayerNormEps);
+        update = cross_attn->forward(y, context, undef, undef, undef, undef);
+        std::tie(x, y) = fused::residual_layer_norm_mod(x, cross_mod[2], update,
+                                                        mlp_mod[1], mlp_mod[0], kLayerNormEps);
+        return at::addcmul(x, mlp_mod[2], mlp->forward(y));
+    }
 
     // self-attention
     {

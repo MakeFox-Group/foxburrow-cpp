@@ -974,6 +974,8 @@ int main(int argc, char** argv) {
         {
             auto& rt = foxburrow::runtime_tuning();
             rt.anima.sage_enabled           = ini.anima.sage;
+            rt.anima.fused_kernels          = ini.anima.fused_kernels;
+            rt.anima.fused_kernels_check    = ini.anima.fused_kernels_check;
             rt.anima.fp8_enabled            = ini.anima.fp8;
             rt.anima.fp8_per_channel        = ini.anima.fp8_per_channel;
             rt.anima.fp8_protect_ffn_down   = ini.anima.fp8_protect_ffn_down;

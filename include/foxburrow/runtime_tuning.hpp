@@ -13,6 +13,14 @@ namespace foxburrow {
 // Anima (Cosmos DiT) family knobs — INI [anima] section.
 struct AnimaTuning {
     bool  sage_enabled          = true;    // SageAttention2++ INT8-QK/FP8-PV self-attention
+    // One kernel per chain of small operators in a block (LayerNorm+modulate
+    // with the gated residual, q/k RMSNorm+RoPE): anima_fused.hpp.
+    bool  fused_kernels         = true;
+    // Diagnostic: this many kernel calls (values, and gradients in a training
+    // step) are also computed by the operator chain and the difference logged
+    // as [anima-fused-check]. The chain's temporaries are outside the stage's
+    // plan, so a checked stage may log an overdraft. 0 = off.
+    int   fused_kernels_check   = 0;
     bool  fp8_enabled           = true;    // static-calibrated fp8 GEMM (no-LoRA hot path)
     // Per-OUTPUT-CHANNEL fp8 weight scales. OFF, and both halves of that are measured.
     //

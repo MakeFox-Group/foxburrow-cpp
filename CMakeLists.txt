@@ -397,6 +397,7 @@ add_library(foxburrow_core STATIC
     src/fbcache.cpp
     src/runtime_tuning.cpp
     src/fused_norm.cu
+    src/anima_fused.cu
     src/group_norm_nhwc.cu
     src/nf4_kernel.cu
     src/fp8_quant.cu

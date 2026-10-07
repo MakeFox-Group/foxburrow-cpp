@@ -1090,6 +1090,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     // [anima] — Cosmos DiT family tunables (all formerly env vars).
     if (auto* s = find_section(ini, "anima")) {
         c.anima.sage                   = get_or<bool>(*s, "sage",                   c.anima.sage);
+        c.anima.fused_kernels          = get_or<bool>(*s, "fused_kernels",          c.anima.fused_kernels);
+        c.anima.fused_kernels_check    = get_or<int>(*s, "fused_kernels_check",     c.anima.fused_kernels_check);
         c.anima.fp8                    = get_or<bool>(*s, "fp8",                    c.anima.fp8);
         c.anima.fp8_per_channel        = get_or<bool>(*s, "fp8_per_channel",        c.anima.fp8_per_channel);
         c.anima.fp8_protect_ffn_down   = get_or<bool>(*s, "fp8_protect_ffn_down",   c.anima.fp8_protect_ffn_down);

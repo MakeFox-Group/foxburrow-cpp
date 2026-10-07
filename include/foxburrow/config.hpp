@@ -655,6 +655,8 @@ struct DefaultsConfig {
 // runtime_tuning.hpp, which main() populates from this after parse.
 struct AnimaConfig {
     bool   sage            = true;     // SageAttention2++ self-attention
+    bool   fused_kernels   = true;     // region kernels for the block's norm/modulate/RoPE chains
+    int    fused_kernels_check = 0;    // diagnostic: compare this many kernel calls with the chains
     bool   fp8             = true;     // static-fp8 GEMM (no-LoRA hot path)
     bool   fp8_per_channel = false;    // per-output-channel weight scales (see AnimaTuning)
     bool   fp8_protect_ffn_down = true;// keep mlp.layer2 (FFN down-proj) in bf16

@@ -352,6 +352,25 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
     return table;
 }
 
+void initialise_magnitudes(const TrainState& state, const TrainOptimizerSpec& spec, DeviceState& device,
+    const std::unordered_map<std::string, const void*>& modules) {
+    at::AutoGradMode no_grad(false);
+    for (const auto& entry : state.adapters) {
+        const auto found = entry.slots.find("magnitude");
+        if (found == entry.slots.end()) continue;
+        const auto* linear = dynamic_cast<const nn::LinearImpl*>(
+            static_cast<const torch::nn::Module*>(modules.at(entry.module)));
+        if (!linear || !linear->weight.defined() || linear->weight.dim() != 2)
+            throw std::logic_error("DoRA requires the dense weight of " + entry.module);
+        const auto& slot = state.slots[found->second];
+        const auto norm = linear->weight.to(at::kFloat).norm(2, std::vector<std::int64_t>{1}, false);
+        device.params.detach().narrow(0, slot.offset, entry.out).copy_(norm);
+        // The optimizer's own record of where the parameters started.
+        if (spec.name == "adamw_schedulefree") device.m.narrow(0, slot.offset, entry.out).copy_(norm);
+        if (spec.name == "prodigy") device.aux.at(1).narrow(0, slot.offset, entry.out).copy_(norm);
+    }
+}
+
 namespace {
 
 std::string layout_digest(const TrainState& state) {

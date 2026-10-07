@@ -361,6 +361,12 @@ fp8_protect_ffn_down = true
 # speedup (~1.07x @1024² → ~1.4x @2048²). Both sm_89 (4070S) and sm_120 (5080).
 sage = true
 
+# One kernel per chain of small operators in a DiT block: LayerNorm + adaLN
+# modulate (with the gated residual before it), and q/k RMSNorm + RoPE written
+# straight into attention layout. Same arithmetic and rounding points as the
+# operator chains; false runs the chains.
+fused_kernels = true
+
 # Static-calibrated fp8 GEMM on the no-LoRA hot path (first-gen activation calibration).
 fp8 = true
 

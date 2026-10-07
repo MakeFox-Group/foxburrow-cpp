@@ -121,6 +121,88 @@ void prodigy_update(const TrainOptimizerSpec& spec, DeviceState& device, const H
     d.add_((new_d - d) * live);
 }
 
+// A tensor's elements of a flat vector.
+at::Tensor slot_elements(const at::Tensor& flat, const TrainSlot& slot) {
+    return flat.narrow(0, slot.offset, elements(slot.shape));
+}
+
+// Prodigy schedule-free (LoganBooker/prodigy-plus-schedule-free,
+// ProdigyPlusScheduleFree.step_param_schedulefree with its defaults except an
+// unfactored second moment: StableAdamW scaling, the d limiter, one d for all
+// tensors, weight decay multiplied by the step). params is y, m is z, v the
+// second moment scaled by d^2; aux[0] is s and aux[1] the starting point p0,
+// both read at every kProdigySlice-th element of each tensor as the reference
+// slices them. Kept in fp32 here; the reference keeps s and p0 in bf16.
+void prodigy_schedulefree_update(const TrainOptimizerSpec& spec, const TrainState& layout,
+                                 DeviceState& device, const Hyper& hyper, const at::Tensor& finite) {
+    const auto& g = device.grads;
+    const double beta3 = std::sqrt(spec.beta2);
+    auto y = device.params.detach();
+    auto& z = device.m;
+    auto& s = device.aux.at(0);
+    const auto& p0 = device.aux.at(1);
+    auto d = device.scalars.select(0, 0);
+    auto numerator = device.scalars.select(0, 1);
+    auto weight_sum = device.scalars.select(0, 2);
+    const auto gate = finite.to(at::kDouble);
+    const auto taken = finite > 0.5;
+    const auto d32 = d.to(at::kFloat);
+    // The averaging weight is (d lr)^2 over the sum of such weights.
+    const auto dlr = d * hyper.lr;
+    const auto weight = dlr * dlr;
+    const auto new_weight_sum = weight_sum + weight;
+    const auto c = at::where(new_weight_sum > 0, weight / new_weight_sum.clamp_min(1e-300),
+                             at::zeros_like(weight));
+    const auto c32 = c.to(at::kFloat);
+    const auto xy32 = (1.0 - (1.0 - c) * spec.beta1).to(at::kFloat);
+    const auto gain = d * d / std::sqrt(spec.d0);
+    const auto gain32 = gain.to(at::kFloat);
+
+    device.v.add_((g * g * (d32 * d32) - device.v) * finite, 1.0 - spec.beta2);
+    auto update = (g * d32) / (device.v.sqrt() + d32 * spec.eps);
+    // Per tensor: s and the step-size statistics at the sliced elements (z
+    // has not moved yet), and the update scaled by 1 / sqrt(max(1, its rms)).
+    auto inner = at::zeros({}, numerator.options());
+    auto magnitude = at::zeros({}, numerator.options());
+    for (const auto& slot : layout.slots) {
+        const auto count = elements(slot.shape);
+        const auto slice = [&](const at::Tensor& flat) {
+            return slot_elements(flat, slot).slice(0, 0, count, kProdigySlice);
+        };
+        auto s_slice = slice(s);
+        const auto g_slice = slice(g);
+        s_slice.add_((g_slice * gain32 - s_slice * (1.0 - beta3)) * finite);
+        inner = inner + (g_slice.to(at::kDouble) * (slice(p0) - slice(z)).to(at::kDouble)).sum();
+        magnitude = magnitude + s_slice.to(at::kDouble).abs().sum();
+        auto direction = slot_elements(update, slot);
+        const auto rms = (direction.to(at::kDouble).square().sum() / static_cast<double>(count))
+            .sqrt().to(at::kFloat);
+        direction.mul_(rms.clamp_min(1.0).rsqrt());
+    }
+    if (spec.weight_decay > 0.0) update.add_(y * device.decay, spec.weight_decay);
+    // y <- lerp(y, z, c) - d lr (1 - beta1 (1 - c)) u ;  z <- z - d lr u
+    const auto dlr32 = dlr.to(at::kFloat);
+    const auto step = hyper.rate.defined() ? dlr32 * hyper.rate : dlr32;
+    const auto zero = at::zeros({}, g.options());
+    const auto moved = y + (z - y) * c32;
+    z.sub_(at::where(taken, update * step, zero));
+    y.copy_(at::where(taken, moved - update * (step * xy32), y));
+
+    // d for the next step: the numerator averages d^2 / sqrt(d0) <g, p0 - z>,
+    // leaving negative contributions out until d has first grown; the
+    // denominator is this step's sum of |s|; d rises to d_coef times their
+    // ratio, by at most 2^(1/4) a step.
+    const auto proposed = gain * inner;
+    const auto counted = ((d > spec.d0).logical_or(proposed > 0)).to(at::kDouble);
+    const auto new_numerator = numerator * beta3 + proposed * counted;
+    const auto d_hat = at::minimum(d * 1.189207115002721, new_numerator / magnitude.clamp_min(1e-300));
+    const auto has_signal = (magnitude > 0).to(at::kDouble);
+    const auto new_d = at::maximum(d, d_hat * spec.d_coef) * has_signal + d * (1.0 - has_signal);
+    weight_sum.add_(weight * gate);
+    numerator.add_((new_numerator - numerator) * gate);
+    d.add_((new_d - d) * gate);
+}
+
 // ADOPT (iShohei220/adopt, _single_tensor_adopt with decoupled weight decay
 // and the default clip t^0.25). The first step only seeds the second moment:
 // the update is normalised by the previous step's.
@@ -248,6 +330,7 @@ FusedOptimizerKind fused_kind(const std::string& name) {
     if (name == "adamw") return FusedOptimizerKind::AdamW;
     if (name == "adamw_schedulefree") return FusedOptimizerKind::ScheduleFree;
     if (name == "prodigy") return FusedOptimizerKind::Prodigy;
+    if (name == "prodigy_schedulefree") return FusedOptimizerKind::ProdigyScheduleFree;
     if (name == "adopt") return FusedOptimizerKind::Adopt;
     if (name == "adafactor") return FusedOptimizerKind::Adafactor;
     if (name == "came") return FusedOptimizerKind::Came;
@@ -334,6 +417,10 @@ void optimizer_step_reference(const TrainOptimizerSpec& spec, DeviceState& devic
         schedulefree_update(spec, device, hyper, finite);
     } else if (spec.name == "prodigy") {
         prodigy_update(spec, device, hyper, finite);
+    } else if (spec.name == "prodigy_schedulefree") {
+        if (!device.layout)
+            throw std::logic_error("Prodigy schedule-free's operator form needs the tensor layout");
+        prodigy_schedulefree_update(spec, *device.layout, device, hyper, finite);
     } else if (spec.name == "adopt") {
         adopt_update(spec, device, hyper, finite);
     } else if (spec.name == "adafactor" || spec.name == "came") {
@@ -352,7 +439,7 @@ void optimizer_step_reference(const TrainOptimizerSpec& spec, DeviceState& devic
     if (device.ema.defined()) {
         // The average of what an inference reads (train::inference_params).
         const auto p = device.params.detach();
-        const auto value = spec.name == "adamw_schedulefree"
+        const auto value = spec.name == "adamw_schedulefree" || spec.name == "prodigy_schedulefree"
             ? p + (device.m - p) * (1.0 - 1.0 / spec.beta1) : p;
         device.ema.add_((value - device.ema) * (finite * device.hyper.select(0, kHyperEmaRate).to(at::kFloat)));
     }
@@ -394,7 +481,8 @@ void optimizer_step(const TrainOptimizerSpec& spec, DeviceState& device, const a
         step.max_grad_norm = spec.max_grad_norm;
         step.beta1 = spec.beta1;
         step.beta2 = spec.beta2;
-        step.beta3 = step.kind == FusedOptimizerKind::Prodigy ? std::sqrt(spec.beta2) : spec.beta3;
+        step.beta3 = step.kind == FusedOptimizerKind::Prodigy
+            || step.kind == FusedOptimizerKind::ProdigyScheduleFree ? std::sqrt(spec.beta2) : spec.beta3;
         step.eps = spec.eps;
         step.eps2 = spec.eps2;
         step.weight_decay = spec.weight_decay;

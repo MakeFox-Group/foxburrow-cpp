@@ -118,6 +118,12 @@ int main() {
     prodigy_safe.growth_rate = 1.02;
     run("prodigy_bias_safeguard_growth", prodigy_safe);
 
+    auto prodigy_schedulefree = base;
+    prodigy_schedulefree.name = "prodigy_schedulefree";
+    prodigy_schedulefree.lr = 1.0;
+    prodigy_schedulefree.beta2 = 0.99;
+    run("prodigy_schedulefree", prodigy_schedulefree);
+
     auto adopt = base;
     adopt.name = "adopt";
     adopt.lr = 1e-2;

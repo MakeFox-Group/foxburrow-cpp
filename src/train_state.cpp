@@ -306,7 +306,8 @@ void initialise_state(TrainState& state, const TrainOptimizerSpec& spec, std::ui
 void initialise_optimizer_state(TrainState& state, const TrainOptimizerSpec& spec) {
     // The optimizer's own start. Schedule-free: z starts at the parameters and
     // the weight sum and largest rate at zero. Prodigy: s at zero, p0 the
-    // starting point, and d, d_max at d0 with a zero numerator.
+    // starting point, and d, d_max at d0 with a zero numerator. Prodigy
+    // schedule-free: both.
     // Adafactor and CAME: zero row and column statistics (CAME keeps a second
     // pair for its instability estimate).
     state.m = torch::zeros({state.numel}, torch::kFloat32);
@@ -321,6 +322,12 @@ void initialise_optimizer_state(TrainState& state, const TrainOptimizerSpec& spe
     } else if (spec.name == "prodigy") {
         state.aux.at(1) = state.params.clone();
         state.scalars = {spec.d0, spec.d0, 0.0};
+    } else if (spec.name == "prodigy_schedulefree") {
+        // z and p0 start at the parameters, d at d0, with a zero numerator
+        // and weight sum.
+        state.m = state.params.clone();
+        state.aux.at(1) = state.params.clone();
+        state.scalars = {spec.d0, 0.0, 0.0};
     }
     // The weight average starts at the weights.
     state.ema = spec.ema_decay > 0.0 ? state.params.clone() : torch::Tensor();
@@ -343,6 +350,12 @@ OptimizerLayout optimizer_layout(const TrainOptimizerSpec& spec, const TrainStat
     } else if (spec.name == "prodigy") {
         layout.aux = {state.numel, state.numel};
         layout.scalars = 3;
+    } else if (spec.name == "prodigy_schedulefree") {
+        layout.aux = {state.numel, state.numel};
+        layout.scalars = 3;
+        // One update scale per tensor, and the slot table to find a tensor by element.
+        layout.scratch = {static_cast<std::int64_t>(state.slots.size())};
+        layout.factored = true;
     } else if (spec.name == "adafactor" || spec.name == "came") {
         std::int64_t rows = 0, cols = 0, groups = 0;
         for (const auto& slot : state.slots) {
@@ -371,7 +384,7 @@ at::Tensor inference_params(const TrainOptimizerSpec& spec, const TrainState& st
         return state.ema;
     }
     // Schedule-free trains at y and is evaluated at x = y + (z - y)(1 - 1/beta1).
-    if (spec.name == "adamw_schedulefree")
+    if (spec.name == "adamw_schedulefree" || spec.name == "prodigy_schedulefree")
         return state.params + (state.m - state.params) * (1.0 - 1.0 / spec.beta1);
     return state.params;
 }
@@ -661,8 +674,10 @@ void prepare_dora(const TrainState& state, const TrainOptimizerSpec& spec, Devic
         const auto norm = squared.sqrt();
         device.params.detach().narrow(0, slot.offset, entry.out).copy_(norm);
         // The optimizer's own record of where the parameters started.
-        if (spec.name == "adamw_schedulefree") device.m.narrow(0, slot.offset, entry.out).copy_(norm);
-        if (spec.name == "prodigy") device.aux.at(1).narrow(0, slot.offset, entry.out).copy_(norm);
+        if (spec.name == "adamw_schedulefree" || spec.name == "prodigy_schedulefree")
+            device.m.narrow(0, slot.offset, entry.out).copy_(norm);
+        if (spec.name == "prodigy" || spec.name == "prodigy_schedulefree")
+            device.aux.at(1).narrow(0, slot.offset, entry.out).copy_(norm);
         if (device.ema.defined()) device.ema.narrow(0, slot.offset, entry.out).copy_(norm);
     }
 }
@@ -773,7 +788,7 @@ double learning_rate(const TrainOptimizerSpec& spec, std::int64_t step, std::int
     const double progress = std::clamp(
         static_cast<double>(step - spec.warmup_steps) / static_cast<double>(span), 0.0, 1.0);
     // Schedule-free replaces the schedule with its own averaging.
-    if (spec.name == "adamw_schedulefree") return spec.lr;
+    if (spec.name == "adamw_schedulefree" || spec.name == "prodigy_schedulefree") return spec.lr;
     if (spec.schedule == "cosine") return spec.lr * 0.5 * (1.0 + std::cos(M_PI * progress));
     if (spec.schedule == "linear") return spec.lr * (1.0 - progress);
     return spec.lr;

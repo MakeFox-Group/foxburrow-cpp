@@ -88,7 +88,11 @@ enum TableColumn : int {
     kTableColumns
 };
 
-enum class FusedOptimizerKind : int { AdamW = 0, ScheduleFree, Prodigy, Adopt, Adafactor, Came };
+enum class FusedOptimizerKind : int { AdamW = 0, ScheduleFree, Prodigy, Adopt, Adafactor, Came, ProdigyScheduleFree };
+
+// Prodigy schedule-free estimates its step size from every 11th element of
+// each trained tensor (the reference's slice_p).
+constexpr std::int64_t kProdigySlice = 11;
 
 // One step's worth of arguments: the device tensors (all fp32 [numel] unless
 // noted, contiguous, on one card) and the request's constants.
@@ -104,13 +108,15 @@ struct FusedOptimizer {
     at::Tensor hyper;                     // fp64 [kHyperWords]
     at::Tensor status;                     // fp64 [kStatusWords]
     at::Tensor partial, derived;           // fp64 working storage
-    at::Tensor scalars;                    // fp64: schedule-free {weight sum, lr max}; Prodigy {d, d max, numerator}
-    at::Tensor table;                      // factored optimizers
-    // Prodigy: {s, p0}. Adafactor: {row, column statistics}. CAME: those and
-    // {instability row, instability column}.
+    // fp64: schedule-free {weight sum, lr max}; Prodigy {d, d max, numerator};
+    // Prodigy schedule-free {d, numerator, weight sum}.
+    at::Tensor scalars;
+    at::Tensor table;                      // factored optimizers and Prodigy schedule-free
+    // Prodigy and Prodigy schedule-free: {s, p0}. Adafactor: {row, column
+    // statistics}. CAME: those and {instability row, instability column}.
     std::vector<at::Tensor> aux;
     // Factored optimizers: {mean row statistic per group, squared update per
-    // row, clip per tensor}.
+    // row, clip per tensor}. Prodigy schedule-free: {scale per tensor}.
     std::vector<at::Tensor> scratch;
     at::Tensor loss;                       // the step's loss, a device scalar
     bool scaled = false;                   // a dynamic loss scale is in force (fp16)

@@ -47,7 +47,8 @@ struct TrainAdapterSpec {
 };
 
 struct TrainOptimizerSpec {
-    // adamw | adamw_schedulefree | prodigy | adopt | adafactor | came
+    // adamw | adamw_schedulefree | prodigy | prodigy_schedulefree | adopt |
+    // adafactor | came
     std::string name = "adamw";
     double lr = 1e-4;                      // prodigy: a multiplier of its own step size, normally 1
     double te_lr = 0.0;                    // text-encoder adapters' rate; 0 = lr
@@ -250,6 +251,8 @@ struct TrainState {
     // adamw, adopt: nothing.
     // adamw_schedulefree: `m` is its z sequence; scalars {weight_sum, lr_max}.
     // prodigy: aux {s, p0}; scalars {d, d_max, d_numerator}.
+    // prodigy_schedulefree: `m` is its z sequence; aux {s, p0} (used at every
+    // 11th element of each tensor); scalars {d, d_numerator, weight_sum}.
     // adafactor: aux {row, column statistics}. came: `m` is its first moment;
     // aux {row, column statistics, instability row, instability column}.
     std::vector<torch::Tensor> aux;        // CPU fp32, lengths per optimizer

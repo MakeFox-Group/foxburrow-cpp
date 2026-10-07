@@ -2071,6 +2071,66 @@ what remains.
     libtorch lacks and the engine's backward of `clamp` runs (the LLM
     adapter saturates its weighted output). They are registered for Meta
     process-wide: a planning replay that reached either used to throw.
+52. **`ema`** (request, a decay in [0, 1); 0 = none): an exponential average
+    of the weights an inference reads -- the parameters, or for schedule-free
+    the point between its two sequences -- kept as one more fp32 vector in
+    the state (committed, resumed) and updated after every taken step by one
+    more launch of the fused update (`average_kernel`). The decay rises to
+    the request's as `min(decay, (1 + t) / (10 + t))`, as diffusers'
+    `EMAModel` warms up, so the start does not weigh for thousands of steps.
+    Previews and the exported file use the average
+    (`train::inference_params`). `train_optim_check` compares it with a
+    float64 reference for AdamW and schedule-free.
+53. **A request no card can hold is refused at once.** Placement marks a
+    card that can never hold one of a training job's stages
+    (`Gpu::note_training_misfit`) and the driver moves the job. When every
+    card that may train the job is so marked, the driver now fails it with a
+    capacity answer (`accept: no card of this burrow that may train this
+    request can hold it`) instead of leaving it between stages until the
+    stall watchdog (300 s). The driver also reconciles again in the same pass
+    when placement marks a card, and treats a card whose training job has
+    just ended as free in that pass; both used to wait for the 5 s heartbeat.
+54. **The Anima preview decode plan includes the image packing.** That
+    stage decodes and packs in one stage (generation packs in a stage of its
+    own) but its plan replayed only the decode. With the smallest VAE tiles
+    the decode leaves no free block of the image's size, and the packed copy
+    was 4.7 MiB over plan (seen on the 5080 when the card was tight).
+55. **`[training] step_digest` checks checkpointing.** When the committed
+    plan keeps the whole graph, the step's gradient is also computed with
+    every block checkpointed and compared with the whole-graph gradient, per
+    adapter group (denoiser, text encoders, LLM adapter), beside the
+    difference between two whole-graph passes. Measured: SDXL with text
+    encoders 3e-4 (denoiser) and 7e-4..1.9e-3 (text encoders) of the group's
+    largest gradient, against 3e-4 and 7e-4..1.5e-3 between two whole
+    passes; Anima with the LLM adapter 1.0e-2..1.6e-2 in both groups against
+    0.8e-2..1.6e-2. Checkpointing gives the whole-graph gradient to within
+    the card's own run-to-run difference (the attention backward's atomics),
+    including the gradient that reaches the encoders and the LLM adapter
+    through checkpointed blocks.
+56. **Prodigy schedule-free** (`optimizer.name = "prodigy_schedulefree"`),
+    after LoganBooker/prodigy-plus-schedule-free (`338cf40`),
+    `step_param_schedulefree` with that optimizer's defaults: betas (0.9,
+    0.99), beta3 = sqrt(beta2), the per-tensor StableAdamW scale
+    `1 / sqrt(max(1, rms(update)))`, the d limiter (d grows by at most
+    2^(1/4) a step), weight decay multiplied by the step, and the step-size
+    statistics taken at every 11th element of each tensor. Requests default
+    to no weight decay and no gradient clipping, as the reference advises.
+    Differences from the reference, each deliberate:
+    - the second moment is kept whole (`factored=False`, a configuration the
+      reference supports); its factorisation saves memory on full models and
+      an adapter's state is small;
+    - s and p0 are fp32 (the reference keeps them in bf16);
+    - one d for all tensors (the reference's `split_groups=False`); a group
+      trained at another rate (`te_lr`, `llm_lr`) has that rate in its `d lr`.
+    State: `m` is z, `v` the second moment scaled by d^2, aux {s, p0},
+    scalars {d, numerator, weight sum}. Fused: the common gradient reduction
+    and finalize, then moments, statistics (block-reduced), one block per
+    tensor for its scale, a second finalize for the next d, and the update
+    (`prodigy_sf_*` kernels). Evaluated like schedule-free AdamW
+    (`inference_params`). `train_optim_check` compares the operator form with
+    a float64 reference: 1.2e-3 after 300 steps, which is the amplification
+    of fp32 rounding by the step-size adaptation (the same reference run in
+    fp32 arithmetic differs from fp64 by 1.0e-3).
 
 ### 8.2 What exists
 
@@ -2092,11 +2152,11 @@ what remains.
 | In-job sampling (baseline, per-epoch, final) | done |
 | Export round trip through the production LoRA bake | done, DoRA and convolution adapters included (DoRA against a stand-in base weight given to both sides) |
 | Gradient checkpointing per block, as a plan alternative | done |
-| Segment plans exact (zero overdraft), both families, batch 1 and 4, every adapter form | done on the 5090 after 8.1.33/34 (4ba067a0); the 5080 was last run before them |
+| Segment plans exact (zero overdraft), both families, batch 1 and 4, every adapter form | done on the 5090 after 8.1.33/34 (4ba067a0) and on the 5080 at 444e73df (checkpointed plans; text-encoder and LLM-adapter steps included) |
 | Progress in `job_event`, `train_preview` frames, dataset query | done |
 | Committed state on disk, resume, file release, retention sweep | done |
-| AdamW, schedule-free AdamW, Prodigy, ADOPT, Adafactor, CAME (`train_optim_check` against float64 references) | done |
-| K-10 optimizer kernels, loss scale and skip-on-overflow on the device, no per-step host read | done; `optimizer_check` compares live. EMA of the weights is not built (no request asks for one) |
+| AdamW, schedule-free AdamW, Prodigy, Prodigy schedule-free, ADOPT, Adafactor, CAME (`train_optim_check` against float64 references) | done (Prodigy schedule-free: 8.1.56) |
+| K-10 optimizer kernels, loss scale and skip-on-overflow on the device, no per-step host read | done; `optimizer_check` compares live. The weight average (`ema`) is one more launch (8.1.52) |
 | Segment length from observed step time | done |
 | Batch sizes above 1 | done at batch 4 on both families, plans exact |
 | K-2 / K-4 / K-5 Anima region kernels, forward (generation and training) and backward | done; `[anima] fused_kernels`, verified by `fused_kernels_check` |
@@ -2110,11 +2170,13 @@ what remains.
 | Regularisation images, multires noise, `max_steps`, `deterministic` (8.1.44, 8.1.45) | done |
 | K-7 fp8 quantise in two launches | done (8.1.47) |
 | K-3 RMSNorm changes, K-9 owned fp8-weight GEMM, K-12 SageBwd, K-13 | not started |
-| Per-group learning rates (denoiser / text encoder / LLM adapter) | not started |
+| Per-group learning rates (denoiser / text encoder / LLM adapter) | done (8.1.49): `te_lr`, `llm_lr`, every optimizer, fused and operator form |
 | LoCon (SDXL convolutions, any kernel) | done (8.1.32); no backward-filter plan needed |
-| Text-encoder adapters | not started |
+| Text-encoder adapters (SDXL `te`) | done (8.1.48): CLIP-L and CLIP-G in the step, every adapter type, plans exact, export round trip through the loader's CLIP paths |
+| Anima LLM-adapter adapters (`llm`) | done (8.1.50): the adapter in the step at each caption's own lengths, plans exact on both cards |
+| Weight average (`ema`) | done (8.1.52) |
 | DoRA (linear layers) | done: trains, plan exact, merged deltas compared at export |
-| A training job moves off a card none of its plans fit | built (`Gpu::note_training_misfit`), not yet exercised |
+| A training job moves off a card none of its plans fit | done and exercised (8.1.53): a batch-4 text-encoder job designated to the 5080 moved to the 5090 when it came free; with no card left it is refused at once |
 | Host RAM funding of caches through the model pool | not started |
 | RTX 3090 Ti / 4090 and 12 GiB cards | not run (no such card on glucose); Anima's checkpointed plan is 6.3-7.1 GiB and SDXL's 8.9 GiB at 1024, batch 1 |
 
@@ -2198,3 +2260,63 @@ while it served production traffic; the training card is exclusive to the job.)
 - 2026-10-06 22:21, working tree before e8afdf99, RTX 5090. **Outage**: graph
   capture starved the driver and the burrow exited 75; down about 20 s,
   restarted by hand with `cuda_graph = false`. See 8.1.25.
+- 2026-10-06/07, b4500e34..886013b5, RTX 5090. Adapter forms, optimizers and
+  kernels (8.1.30-47), short runs of 12-48 steps each, batch 1 unless noted.
+  Step times: Anima LoRA 318 ms/step (3 buckets, whole graph, 19.2 GiB),
+  Anima DoRA 355-395, Anima batch 4 1,237-1,380 (checkpointed, 6.8 GiB);
+  SDXL LoRA 270-340 (13.7 GiB), SDXL LoCon 290-370, SDXL batch 4 608-662,
+  SDXL on the fp8 base 313-344 (3.2 GiB resident). A matrix of 11 jobs
+  covering every adapter form on both families: no overdraft, every export
+  round trip passes. `train_adapter_check` 14 cases, `train_optim_check` 7
+  runs. Canonical inference testset: 278 ok, 0 tripwires on d10f3307, on
+  a13fda27 and on 886013b5.
+- 2026-10-07, 8c17ee1b, RTX 5090. SDXL with text-encoder adapters (`te`,
+  980 adapters: 722 UNet, 66 CLIP-L, 192 CLIP-G), `te_lr` 5e-5, 1024, 3
+  buckets. LoRA rank 16, 48 steps and a baseline and a final preview:
+  **45.2 s wall, 384-400 ms/step** (whole graph; 270-340 without the
+  encoders). DoRA 24 steps 681 ms/step; text encoders only (258 adapters)
+  207 ms/step; batch 4 759 ms/step (checkpointed); `deterministic` 693
+  ms/step; LoHa 495, LoKr 415. No overdraft on any stage, every export round
+  trip passes (worst relative delta error 1.5e-6), every `lora_up` tensor of
+  both encoders is non-zero after training. `optimizer_check` with `te_lr`:
+  the fused update and the operator form agree to 1e-7 (CAME 2e-6) for
+  AdamW, schedule-free, Prodigy (with and without `safeguard_warmup`), ADOPT,
+  Adafactor and CAME.
+- 2026-10-07, 8c17ee1b, RTX 5090. Anima with LLM-adapter adapters (`llm`,
+  508 adapters: 448 DiT, 60 LLM adapter), `llm_lr` 5e-5, 3 buckets. LoRA rank
+  8, 40 steps and two previews: **36.1 s wall, 326-332 ms/step** (whole
+  graph; 318 without). Batch 4 1,391 ms/step (checkpointed), DoRA 313, LLM
+  adapter only 243. No overdraft, round trips pass, every `lora_up` tensor
+  non-zero.
+- 2026-10-07, 8c17ee1b and 444e73df, RTX 5080 (cuda:1), training denied on
+  the 5090 in the INI for the test. Anima LoRA 20 steps **46.4 s wall, 785
+  ms/step** (checkpointed); Anima with `llm` 40 steps 65.0 s, 796-803
+  ms/step; Anima `llm` batch 4 2,624 ms/step; SDXL LoRA 24 steps 35.7 s,
+  359-417 ms/step; SDXL with `te` 48 steps **50.5 s wall, 450-456 ms/step**
+  (plan 11.6 of the card's 15.2 GiB); SDXL with `ema` 399-428 ms/step. No
+  overdraft on any training stage. One overdraft of 4.7 MiB in the Anima
+  preview decode on 8c17ee1b (fixed, 8.1.54). SDXL `te` at batch 4 fits no
+  plan on this card (19.7 GiB checkpointed): the job waited for the stall
+  watchdog (307 s) on 8c17ee1b and is refused in 10.8 s on 444e73df
+  (8.1.53).
+- 2026-10-07, 444e73df, both cards. A `te` job training on the 5090 and a
+  batch-4 `te` job started beside it: the second was given the 5080, cached
+  its latents there, was found to fit no plan on it, released the card in
+  the same pass, and took the 5090 the moment the first job ended (same
+  reconcile pass). Both exported; 48.1 s and 53.5 s wall.
+- 2026-10-07, 444e73df, RTX 5090. `ema` 0.9, 8 steps: AdamW and
+  schedule-free on SDXL, Prodigy and CAME on Anima, SDXL DoRA. The fused
+  average agrees with the operator form to 1e-7 in every `optimizer_check`
+  line; round trips pass. `train_optim_check`: 9 runs, 0 failed (the average
+  against a float64 reference: 6.8e-7 and 8.0e-7).
+- 2026-10-07, 444e73df, both cards under production traffic. Canonical
+  inference testset: **278 ok, 0 tripwires** (covers the CLIP-G construction
+  change, the Meta kernels of 8.1.51 and the driver changes of 8.1.53).
+- 2026-10-07, working tree after 444e73df, RTX 5090. Prodigy schedule-free.
+  `optimizer_check`: the fused update agrees with the operator form to 1e-7
+  on SDXL with text encoders at `te_lr` 0.5 and on Anima DoRA with `ema`.
+  Anima LoRA rank 8, 200 steps, lr 1, one final preview: **75.9 s wall, 302
+  ms/step** (whole graph, one segment), no overdraft; d rose from 1e-6 to
+  1.07e-4 by step 120 and held; loss average 0.116 -> 0.096; the preview has
+  moved from the base model's rendering to the dataset's style and palette
+  (plain Prodigy had not left the base model in 200 steps).

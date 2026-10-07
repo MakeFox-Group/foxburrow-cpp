@@ -677,10 +677,18 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
                 throw std::runtime_error("training produced a non-finite gradient");
             if (status.loss_scale < 1.0)
                 throw std::runtime_error("training loss scale collapsed: gradients are not finite");
+            // Prodigy's own step-size estimate d, read with the status (the
+            // rate it steps at is d times lr).
+            std::string adapted;
+            if (state.scalars.defined() && params.optimizer.name.rfind("prodigy", 0) == 0) {
+                at::AutoGradMode no_grad(false);
+                const auto scalars = transfer_prepared_tensor(state.scalars, torch::Device(torch::kCPU));
+                adapted = fmt::format(" d={:.3e}", scalars[0].item<double>());
+            }
             spdlog::info("[train] job={} step={}/{} epoch={} loss={:.5f} loss_ema={:.5f} lr={:.3e} scale={} "
-                         "skipped={}",
+                         "skipped={}{}",
                          job.id(), host.step, total_steps, step.epoch, status.loss, status.loss_ema, lr,
-                         status.loss_scale, status.skipped);
+                         status.loss_scale, status.skipped, adapted);
             if (const auto context = current_stage_load_context(); context.active) {
                 TrainProgress progress;
                 progress.stage_id = context.stage_id;

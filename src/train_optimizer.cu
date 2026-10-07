@@ -20,7 +20,7 @@ namespace {
 
 constexpr int kThreads = 256;
 
-enum Optimizer : int { kAdamW = 0, kScheduleFree, kProdigy, kAdopt, kAdafactor, kCame };
+enum Optimizer : int { kAdamW = 0, kScheduleFree, kProdigy, kAdopt, kAdafactor, kCame, kProdigyScheduleFree };
 
 // Derived words (fp64), written by finalize_kernel.
 enum Derived : int {
@@ -29,6 +29,7 @@ enum Derived : int {
     kStep,                  // learning rate, or 0 for a skipped step
     kWord3, kWord4, kWord5, kWord6, kWord7,   // per optimizer, see finalize_kernel
     kNumerator,             // Prodigy: the numerator this step proposes
+    kWeightSum,             // Prodigy schedule-free: the averaging weight sum after this step
 };
 
 // What the host knows once per segment.
@@ -118,6 +119,35 @@ __global__ void reduce_abs_kernel(const float* s, long long n, int blocks, doubl
 __global__ void finalize_kernel(Constants c, int phase, const double* partial, const double* hyper,
                                 double* scalars, double* status, const float* loss, double* derived) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    if (phase == 2) {
+        // Prodigy schedule-free, after its statistics: the numerator is an
+        // average of d^2 / sqrt(d0) <g, p0 - z> (negative contributions are
+        // left out until d has first grown), the denominator this step's sum
+        // of |s|; d rises to d_coef numerator / denominator, by at most
+        // 2^(1/4) a step. A skipped step leaves all of it alone.
+        if (derived[kFinite] == 0.0) return;
+        double inner = 0.0, denominator = 0.0;
+        for (int block = 0; block < c.blocks; ++block) {
+            inner += partial[block * kPartialWords + 2];
+            denominator += partial[block * kPartialWords + 3];
+        }
+        const double d = scalars[0];
+        const double proposed = derived[kWord4] * inner;
+        double numerator = scalars[1] * c.beta3;
+        if (d > c.d0 || proposed > 0.0) numerator += proposed;
+        double new_d = d;
+        if (denominator > 0.0) {
+            const double limit = d * 1.189207115002721;   // 2^(1/4)
+            const double estimate = numerator / denominator;
+            const double d_hat = estimate < limit ? estimate : limit;
+            const double raised = d_hat * c.d_coef;
+            new_d = d > raised ? d : raised;
+        }
+        scalars[0] = new_d;
+        scalars[1] = numerator;
+        scalars[2] = derived[kWeightSum];
+        return;
+    }
     if (phase == 1) {
         // d_hat = d_coef numerator / sum |s|; d grows to it (bounded by the
         // growth rate after the first rise). No signal yet -- every gradient
@@ -200,6 +230,20 @@ __global__ void finalize_kernel(Constants c, int phase, const double* partial, c
         case kAdafactor:
             derived[kWord3] = finite ? 1.0 - hyper[kHyperFactorDecay] : 0.0;
             break;
+        case kProdigyScheduleFree: {
+            // The averaging weight is (d lr)^2 over the sum of such weights.
+            const double d = scalars[0];
+            const double dlr = d * lr;
+            const double weight_sum = scalars[2] + dlr * dlr;
+            const double weight = weight_sum > 0.0 ? dlr * dlr / weight_sum : 0.0;
+            derived[kWord3] = d;
+            derived[kWord4] = d * d / sqrt(c.d0);
+            derived[kWord5] = finite ? dlr : 0.0;
+            derived[kWord6] = weight;
+            derived[kWord7] = 1.0 - c.beta1 * (1.0 - weight);
+            derived[kWeightSum] = weight_sum;
+            break;
+        }
         default:
             break;
     }
@@ -542,6 +586,105 @@ __global__ void came_apply_kernel(Factored f, float* p, float* g, const float* d
     g[i] = 0.f;
 }
 
+// ---------------------------------------------------------------------------
+// Prodigy schedule-free (LoganBooker/prodigy-plus-schedule-free with an
+// unfactored second moment). p is y, m is z, v the second moment scaled by
+// d^2; s and p0 are read at every kProdigySlice-th element of each tensor.
+// Derived words: 3 = d, 4 = d^2 / sqrt(d0), 5 = d lr (0 for a skipped step),
+// 6 = the averaging weight c, 7 = 1 - beta1 (1 - c), kWeightSum.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ bool sliced(const Position& at, long long element) {
+    return (element - at.slot.offset) % kProdigySlice == 0;
+}
+
+// The second moment, and s where it is kept.
+__global__ void prodigy_sf_moments_kernel(const float* g, float* v, float* s, const long long* table,
+                                          int slots, long long n, const double* derived, float rate2,
+                                          float rate3) {
+    const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+    if (i >= n) return;
+    const float finite = static_cast<float>(derived[kFinite]);
+    const float gradient = prepared(g[i], static_cast<float>(derived[kGradientFactor]));
+    const float d = static_cast<float>(derived[kWord3]);
+    v[i] = add(v[i], mul(mul(sub(mul(mul(gradient, gradient), mul(d, d)), v[i]), finite), rate2));
+    if (!sliced(locate(table, slots, i), i)) return;
+    const float gain = static_cast<float>(derived[kWord4]);
+    s[i] = add(s[i], mul(sub(mul(gradient, gain), mul(s[i], rate3)), finite));
+}
+
+// Over the sliced elements: the inner product of the gradient with p0 - z
+// (partial word 2) and the sum of |s| (word 3), per block.
+__global__ void prodigy_sf_statistics_kernel(const float* g, const float* z, const float* p0, const float* s,
+                                             const long long* table, int slots, long long n, int blocks,
+                                             const double* derived, double* partial) {
+    __shared__ double scratch[kThreads];
+    const long long begin = n * blockIdx.x / blocks, end = n * (blockIdx.x + 1) / blocks;
+    const float factor = static_cast<float>(derived[kGradientFactor]);
+    double inner = 0.0, magnitude = 0.0;
+    for (long long i = begin + threadIdx.x; i < end; i += kThreads) {
+        if (!sliced(locate(table, slots, i), i)) continue;
+        inner += static_cast<double>(prepared(g[i], factor)) * static_cast<double>(sub(p0[i], z[i]));
+        magnitude += fabs(static_cast<double>(s[i]));
+    }
+    inner = block_sum(inner, scratch);
+    magnitude = block_sum(magnitude, scratch);
+    if (threadIdx.x == 0) {
+        partial[blockIdx.x * kPartialWords + 2] = inner;
+        partial[blockIdx.x * kPartialWords + 3] = magnitude;
+    }
+}
+
+// The update direction of one element before its tensor's scale:
+// d g / (sqrt(v) + d eps).
+__device__ __forceinline__ float prodigy_sf_direction(float gradient, float second, float d, float eps) {
+    return mul(gradient, d) / add(sqrtf(second), mul(d, eps));
+}
+
+// One block per tensor: 1 / sqrt(max(1, rms of its update)), the reference's
+// StableAdamW scaling.
+__global__ void prodigy_sf_scale_kernel(const float* g, const float* v, const long long* table,
+                                        const double* derived, float eps, float* slot_scale) {
+    __shared__ double scratch[kThreads];
+    const Slot slot = load_slot(table, static_cast<int>(blockIdx.x));
+    const float factor = static_cast<float>(derived[kGradientFactor]);
+    const float d = static_cast<float>(derived[kWord3]);
+    double squares = 0.0;
+    for (long long k = threadIdx.x; k < slot.numel; k += kThreads) {
+        const long long i = slot.offset + k;
+        const float value = prodigy_sf_direction(prepared(g[i], factor), v[i], d, eps);
+        squares += static_cast<double>(value) * static_cast<double>(value);
+    }
+    squares = block_sum(squares, scratch);
+    if (threadIdx.x == 0) {
+        const float rms = static_cast<float>(sqrt(squares / static_cast<double>(slot.numel)));
+        slot_scale[blockIdx.x] = rsqrtf(fmaxf(rms, 1.f));
+    }
+}
+
+// The parameters: y <- lerp(y, z, c) - d lr (1 - beta1 (1 - c)) u ; z <- z - d lr u.
+__global__ void prodigy_sf_apply_kernel(float* y, float* g, float* z, const float* v, const float* decay,
+                                        const float* rate, const long long* table, int slots,
+                                        const float* slot_scale, long long n, const double* derived,
+                                        float eps, float weight_decay) {
+    const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+    if (i >= n) return;
+    if (derived[kFinite] != 0.0) {
+        const float d = static_cast<float>(derived[kWord3]);
+        const float step = element_step(static_cast<float>(derived[kWord5]), rate, i);
+        const float c = static_cast<float>(derived[kWord6]);
+        const float xy = static_cast<float>(derived[kWord7]);
+        const Position at = locate(table, slots, i);
+        float update = mul(prodigy_sf_direction(prepared(g[i], static_cast<float>(derived[kGradientFactor])),
+                                                v[i], d, eps), slot_scale[at.index]);
+        if (weight_decay > 0.f) update = add(update, mul(mul(y[i], decay[i]), weight_decay));
+        const float moved = add(y[i], mul(sub(z[i], y[i]), c));
+        z[i] = sub(z[i], mul(update, step));
+        y[i] = sub(moved, mul(update, mul(step, xy)));
+    }
+    g[i] = 0.f;
+}
+
 // The average of the weights an inference reads, after the update: those are
 // the parameters, or for schedule-free (`z` given) the point between its two
 // sequences, y + (z - y) `evaluate` with evaluate = 1 - 1 / beta1. A skipped
@@ -602,7 +745,8 @@ void fused_optimizer_step(const FusedOptimizer& step) {
     c.growth_rate = step.growth_rate;
     c.clip_threshold = step.clip_threshold;
 
-    const int scalars_needed = c.optimizer == kScheduleFree ? 2 : c.optimizer == kProdigy ? 3 : 0;
+    const int scalars_needed = c.optimizer == kScheduleFree ? 2
+        : c.optimizer == kProdigy || c.optimizer == kProdigyScheduleFree ? 3 : 0;
     if (scalars_needed) require(step.scalars, at::kDouble, scalars_needed, "optimizer scalars");
     double* scalars = scalars_needed ? step.scalars.mutable_data_ptr<double>() : nullptr;
 
@@ -647,7 +791,7 @@ void fused_optimizer_step(const FusedOptimizer& step) {
     if (step.ema.defined()) require(step.ema, at::kFloat, n, "weight average");
     const auto average = [&] {
         if (!step.ema.defined()) return;
-        const bool schedule_free = c.optimizer == kScheduleFree;
+        const bool schedule_free = c.optimizer == kScheduleFree || c.optimizer == kProdigyScheduleFree;
         average_kernel<<<elements, kThreads, 0, stream>>>(p, schedule_free ? m : nullptr, f32(step.ema), n,
             derived, hyper, static_cast<float>(1.0 - 1.0 / step.beta1));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -687,6 +831,38 @@ void fused_optimizer_step(const FusedOptimizer& step) {
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             average();
             return;
+        case kProdigyScheduleFree: {
+            if (step.aux.size() != 2 || step.scratch.size() != 1 || !step.table.defined()
+                || step.table.dim() != 2 || step.table.size(1) != kTableColumns)
+                throw std::logic_error("fused optimizer: Prodigy schedule-free state is incomplete");
+            const auto slots = static_cast<int>(step.table.size(0));
+            require(step.table, at::kLong, static_cast<std::int64_t>(slots) * kTableColumns, "slot table");
+            require(step.aux[0], at::kFloat, n, "Prodigy s");
+            require(step.aux[1], at::kFloat, n, "Prodigy starting point");
+            require(step.scratch[0], at::kFloat, slots, "tensor scratch");
+            const auto* table = reinterpret_cast<const long long*>(step.table.const_data_ptr<std::int64_t>());
+            float* s = f32(step.aux[0]);
+            float* slot_scale = f32(step.scratch[0]);
+            // The second moment and s; the step-size statistics from them
+            // (they read z before it moves); each tensor's update scale;
+            // then the new d for the next step and the parameters.
+            prodigy_sf_moments_kernel<<<elements, kThreads, 0, stream>>>(g, v, s, table, slots, n, derived,
+                                                                          rate2, rate3);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            prodigy_sf_statistics_kernel<<<c.blocks, kThreads, 0, stream>>>(
+                g, m, step.aux[1].const_data_ptr<float>(), s, table, slots, n, c.blocks, derived, partial);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            prodigy_sf_scale_kernel<<<static_cast<unsigned>(slots), kThreads, 0, stream>>>(
+                g, v, table, derived, eps, slot_scale);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            finalize_kernel<<<1, 1, 0, stream>>>(c, 2, partial, hyper, scalars, status, loss, derived);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            prodigy_sf_apply_kernel<<<elements, kThreads, 0, stream>>>(p, g, m, v, decay, rate, table, slots,
+                                                                        slot_scale, n, derived, eps, weight_decay);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            average();
+            return;
+        }
         default:
             break;
     }

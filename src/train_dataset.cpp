@@ -263,6 +263,12 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     } else if (out.optimizer.name == "adafactor" || out.optimizer.name == "came") {
         out.optimizer.eps = 1e-30;
         out.optimizer.weight_decay = 0.0;
+    } else if (out.optimizer.name == "prodigy_schedulefree") {
+        // The reference's: and no gradient clipping, which it warns against
+        // (its update is already scaled per tensor).
+        out.optimizer.beta2 = 0.99;
+        out.optimizer.weight_decay = 0.0;
+        out.optimizer.max_grad_norm = 0.0;
     }
     out.optimizer.beta3 = field<double>(optimizer, "beta3", out.optimizer.beta3);
     out.optimizer.eps2 = field<double>(optimizer, "eps2", out.optimizer.eps2);
@@ -368,7 +374,8 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     if (out.optimizer.llm_lr < 0.0 || out.optimizer.llm_lr > 1.0) bad("LLM-adapter learning rate out of range");
     if (out.optimizer.ema_decay < 0.0 || out.optimizer.ema_decay >= 1.0) bad("ema must be a decay in [0, 1)");
     if (out.optimizer.name != "adamw" && out.optimizer.name != "adamw_schedulefree" &&
-        out.optimizer.name != "prodigy" && out.optimizer.name != "adopt" &&
+        out.optimizer.name != "prodigy" && out.optimizer.name != "prodigy_schedulefree" &&
+        out.optimizer.name != "adopt" &&
         out.optimizer.name != "adafactor" && out.optimizer.name != "came")
         bad("unknown optimizer '" + out.optimizer.name + "'");
     if (!(out.optimizer.d0 > 0.0) || !(out.optimizer.d_coef > 0.0) || out.optimizer.growth_rate < 0.0)

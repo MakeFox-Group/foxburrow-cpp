@@ -113,6 +113,55 @@ def prodigy(steps, lr, d0=1e-6, d_coef=1.0, growth_rate=math.inf,
     return p
 
 
+def prodigy_schedulefree(steps, lr, beta1=0.9, beta2=0.99, d0=1e-6, d_coef=1.0, eps=1e-8):
+    """ProdigyPlusScheduleFree.step_param_schedulefree with its defaults except
+    factored=False: StableAdamW scaling per tensor, the d limiter, one d for
+    all tensors, weight decay multiplied by the step, every 11th element of
+    each tensor for the step-size statistics. The two tensors of the problem
+    are elements [0, 32) and [32, 64)."""
+    y, target, c = problem()
+    z = y.copy()
+    v = np.zeros_like(y)
+    tensors = [(0, 32), (32, 64)]
+    index = np.concatenate([np.arange(begin, end, 11) for begin, end in tensors])
+    p0 = y[index].copy()
+    s = np.zeros(len(index))
+    beta3 = math.sqrt(beta2)
+    d, numerator, weight_sum = d0, 0.0, 0.0
+    for _ in range(steps):
+        g = c * (y - target)
+        dlr = d * lr
+        v = beta2 * v + (1 - beta2) * d * d * g * g
+        update = (g * d) / (np.sqrt(v) + d * eps)
+        for begin, end in tensors:
+            piece = update[begin:end]
+            rms = max(float(np.linalg.norm(piece)) / math.sqrt(end - begin), 1.0)
+            update[begin:end] = piece * rms ** -0.5
+        d_update = d * d / math.sqrt(d0)
+        x0_dot = float(np.dot(g[index], p0 - z[index]))
+        s = s * beta3 + d_update * g[index]
+        denominator = float(np.abs(s).sum())
+        proposed = d_update * x0_dot
+        weight = dlr * dlr
+        new_weight_sum = weight_sum + weight
+        ckp1 = weight / new_weight_sum if new_weight_sum else 0.0
+        xy_step = 1 - beta1 * (1 - ckp1)
+        update = update + DECAY * y
+        moved = y + (z - y) * ckp1
+        z = z - dlr * update
+        y = moved - dlr * xy_step * update
+        # on_end_step: update_d_stats_and_reset, calculate_d.
+        grown = d > d0
+        numerator *= beta3
+        if grown or proposed > 0:
+            numerator += proposed
+        if denominator > 0:
+            d_hat = min(d * 2 ** 0.25, numerator / denominator)
+            d = max(d, d_hat * d_coef)
+        weight_sum = new_weight_sum
+    return y + (z - y) * (1 - 1 / beta1)
+
+
 def adopt(steps, lr, beta2=0.9999, eps=1e-6):
     """iShohei220/adopt, _single_tensor_adopt, decouple=True, clip_lambda = step ** 0.25."""
     p, target, c = problem()
@@ -210,6 +259,7 @@ def main() -> int:
         "adamw_ema": lambda steps: adamw(steps, 1e-2, ema=0.98),
         "adamw_schedulefree_ema": lambda steps: adamw_schedulefree(steps, 1e-2, 20, ema=0.98),
         "prodigy": lambda steps: prodigy(steps, 1.0),
+        "prodigy_schedulefree": lambda steps: prodigy_schedulefree(steps, 1.0),
         "prodigy_bias_safeguard_growth": lambda steps: prodigy(
             steps, 1.0, d_coef=2.0, growth_rate=1.02, use_bias_correction=True, safeguard_warmup=True),
     }

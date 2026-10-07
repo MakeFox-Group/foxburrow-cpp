@@ -77,4 +77,22 @@ EfficientAttentionStorage efficient_attention_storage(
     std::int64_t value_width, std::int64_t query_tokens,
     std::int64_t key_tokens, bool has_mask);
 
+// The same for the native backward (K-12): the kernel the installed
+// dispatcher takes for this geometry -- its candidates in its order, its
+// compatibility tests, its key-splitting heuristic -- and from that kernel's
+// own parameter block what the operator allocates around the launch: whether
+// the kernel computes the output-gradient dot product itself (the operator
+// otherwise forms it with stock operators on the host side of the launch),
+// and the bytes of its accumulation workspace. No dropout, no variable
+// lengths; q, k and v dense in [batch, heads, tokens, width].
+struct EfficientAttentionBackwardStorage {
+    bool supported = false;
+    bool kernel_computes_delta = false;
+    std::int64_t workspace_bytes = 0;
+};
+EfficientAttentionBackwardStorage efficient_attention_backward_storage(
+    int cuda_index, c10::ScalarType dtype, std::int64_t batch, std::int64_t heads,
+    std::int64_t query_tokens, std::int64_t key_tokens, std::int64_t query_width,
+    std::int64_t value_width);
+
 }  // namespace foxburrow

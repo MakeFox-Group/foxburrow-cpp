@@ -422,15 +422,44 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
                 saved->seed = std::get<2>(result); saved->offset = std::get<3>(result);
                 return {saved->out};
             },
-            [saved, geometry, scale](const std::vector<at::Tensor>&) -> train::Backward {
-                return [saved, geometry, scale](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+            [saved, geometry, scale, device](const std::vector<at::Tensor>&) -> train::Backward {
+                return [saved, geometry, scale, device](const std::vector<at::Tensor>& grads)
+                           -> std::vector<at::Tensor> {
                     if (saved->q.is_meta()) {
                         auto* scope = MetaOperatorPlanningScope::current();
                         if (!scope) throw std::logic_error("metadata efficient backward requires native planning");
                         ++scope->plan().operator_invocations;
                         scope->plan().compute_operations += 8.0 * geometry.batch * geometry.heads
                             * geometry.query_tokens * geometry.key_tokens * geometry.query_width;
-                        return {at::empty_like(saved->q), at::empty_like(saved->k), at::empty_like(saved->v)};
+                        // What the native operator allocates, in its order
+                        // and for as long (K-12): the output gradient made
+                        // dense in its [batch, tokens, heads, width] view,
+                        // the three gradients, the dot product of the output
+                        // and its gradient (the kernel's own, or stock
+                        // operators before the launch), and the selected
+                        // kernel's accumulation workspace.
+                        const auto storage = efficient_attention_backward_storage(device, geometry.dtype,
+                            geometry.batch, geometry.heads, geometry.query_tokens, geometry.key_tokens,
+                            geometry.query_width, geometry.value_width);
+                        if (!storage.supported)
+                            throw std::logic_error("no native efficient-attention backward kernel for this geometry");
+                        const auto upstream = grads.at(0).transpose(1, 2).contiguous();
+                        const auto options = saved->q.options();
+                        auto grad_q = at::empty({geometry.batch, geometry.query_tokens, geometry.heads,
+                                                 geometry.query_width}, options);
+                        auto grad_k = at::empty({geometry.batch, geometry.key_tokens, geometry.heads,
+                                                 geometry.query_width}, options);
+                        auto grad_v = at::empty({geometry.batch, geometry.key_tokens, geometry.heads,
+                                                 geometry.value_width}, options);
+                        const auto delta = storage.kernel_computes_delta
+                            ? at::empty({geometry.batch, geometry.heads, geometry.query_tokens},
+                                        options.dtype(at::kFloat))
+                            : (upstream.to(at::kFloat) * saved->out.transpose(1, 2).to(at::kFloat))
+                                  .sum(-1).transpose(-2, -1).contiguous();
+                        at::Tensor workspace;
+                        if (storage.workspace_bytes)
+                            workspace = at::empty({storage.workspace_bytes}, options.dtype(at::kByte));
+                        return {grad_q.transpose(1, 2), grad_k.transpose(1, 2), grad_v.transpose(1, 2)};
                     }
                     auto result = at::_scaled_dot_product_efficient_attention_backward(grads.at(0),
                         saved->q, saved->k, saved->v, saved->bias, saved->out, saved->lse,

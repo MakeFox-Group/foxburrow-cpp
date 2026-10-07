@@ -2825,3 +2825,16 @@ while it served production traffic; the training card is exclusive to the job.)
   a segment in every run). The step is launch-bound, so it moves with what
   the host is doing for the other card; which part of that (processor time
   or the driver's lock) is not isolated.
+- 2026-10-07, 30be9408 (final build of this round; generation testset 278/278,
+  0 tripwires on it). The same two requests as above, back to back, normal
+  plan selection, production traffic on both cards:
+  - SDXL style, 1920 steps, RTX 5080 (the scheduler's choice of card):
+    **545.1 s** wall, twelve 160-step segments at 199.3-225.9 ms/step, nine
+    uncaptured and three captured (the two forms measure the same there).
+  - Anima character, 1600 steps, RTX 5090: **620.8 s** wall, eight 200-step
+    segments at 285.8-309.7 ms/step (one at 391.0), three captured.
+  No overdraft; round trips 722 and 448 adapters, worst relative error
+  1.2e-6. Previews read at full size: the style run redraws all three
+  prompts in the dataset's flat inked look; the character holds (blue fur,
+  goggles, red jacket with star patches, yellow scarf, braids) in three
+  unseen scenes, against a baseline that shows none of it.

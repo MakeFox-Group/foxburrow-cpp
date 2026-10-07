@@ -39,7 +39,8 @@ struct TrainAdapterSpec {
     // conv (the residual blocks' and resamplers' convolutions; a low-rank
     // pair with the layer's own kernel, lora and locon types only) and te
     // (both text encoders' attention and MLP linears; they then run inside
-    // every step instead of being cached).
+    // every step instead of being cached); for Anima llm (the linears of the
+    // DiT's LLM adapter blocks, which likewise then runs inside every step).
     std::vector<std::string> targets{"attn", "ff", "proj"};
     int conv_rank = 0;                     // 0 = rank
     double conv_alpha = 0.0;               // 0 = alpha
@@ -50,6 +51,7 @@ struct TrainOptimizerSpec {
     std::string name = "adamw";
     double lr = 1e-4;                      // prodigy: a multiplier of its own step size, normally 1
     double te_lr = 0.0;                    // text-encoder adapters' rate; 0 = lr
+    double llm_lr = 0.0;                   // Anima LLM-adapter adapters' rate; 0 = lr
     double weight_decay = 0.01;
     // Defaults are AdamW's; a request that leaves them out gets the named
     // optimizer's own (ADOPT: beta2 0.9999, eps 1e-6; Adafactor and CAME:

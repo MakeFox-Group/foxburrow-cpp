@@ -26,14 +26,18 @@ std::int64_t elements(const std::vector<std::int64_t>& shape) {
 struct Hyper {
     at::Tensor lr, correction1, correction2, prodigy_correction, first, adopt_clip, factor_decay;
     at::Tensor inverse_scale32, lr32, correction1_32, correction2_32;
-    Hyper(const at::Tensor& hyper, const at::Tensor& status)
+    // The step each element takes: lr32, times the element's own rate where
+    // tensors train at different rates (`rate` is then per element).
+    at::Tensor step32, rate;
+    Hyper(const at::Tensor& hyper, const at::Tensor& status, const at::Tensor& element_rate)
         : lr(hyper.select(0, kHyperLr)), correction1(hyper.select(0, kHyperCorrection1)),
           correction2(hyper.select(0, kHyperCorrection2)), prodigy_correction(hyper.select(0, kHyperProdigy)),
           first(hyper.select(0, kHyperFirst)), adopt_clip(hyper.select(0, kHyperAdoptClip)),
           factor_decay(hyper.select(0, kHyperFactorDecay)),
           inverse_scale32(status.select(0, kStatusLossScale).reciprocal().to(at::kFloat)),
           lr32(lr.to(at::kFloat)), correction1_32(correction1.to(at::kFloat)),
-          correction2_32(correction2.to(at::kFloat)) {}
+          correction2_32(correction2.to(at::kFloat)),
+          step32(element_rate.defined() ? lr32 * element_rate : lr32), rate(element_rate) {}
 };
 
 // Schedule-free AdamW (facebookresearch/schedule_free, AdamWScheduleFree.step
@@ -56,9 +60,9 @@ void schedulefree_update(const TrainOptimizerSpec& spec, DeviceState& device, co
     if (spec.weight_decay > 0.0) normalized.add_(y * device.decay, spec.weight_decay);
     // y <- lerp(y, z, c) + lr (beta1 (1 - c) - 1) n ;  z <- z - lr n
     const auto moved = (device.m - y) * ckp1
-        + normalized * (((1.0 - ckp1) * spec.beta1 - 1.0) * hyper.lr32);
+        + normalized * (((1.0 - ckp1) * spec.beta1 - 1.0) * hyper.step32);
     y.add_(moved * finite);
-    device.m.sub_(normalized * (finite * hyper.lr32));
+    device.m.sub_(normalized * (finite * hyper.step32));
     lr_max.add_((new_lr_max - lr_max) * gate);
     weight_sum.add_(weight * gate);
 }
@@ -82,11 +86,15 @@ void prodigy_update(const TrainOptimizerSpec& spec, DeviceState& device, const H
     const auto dlr32 = dlr.to(at::kFloat);
     const auto ratio = d / spec.d0;
 
+    // A tensor training at a multiple of the rate has that multiple in its
+    // d lr: in its term of the numerator, in what s gains, and in its step.
+    const auto product = g * (p0 - p);
     const auto new_numerator = numerator * beta3
-        + ratio * dlr * (g * (p0 - p)).sum().to(at::kDouble);
+        + ratio * dlr * (hyper.rate.defined() ? product * hyper.rate : product).sum().to(at::kDouble);
     device.m.add_((g * d32 - device.m) * finite, 1.0 - spec.beta1);
     device.v.add_((g * g * (d32 * d32) - device.v) * finite, 1.0 - spec.beta2);
-    const auto s_gain = (ratio * (spec.safeguard_warmup ? d : dlr)).to(at::kFloat);
+    auto s_gain = (ratio * (spec.safeguard_warmup ? d : dlr)).to(at::kFloat);
+    if (hyper.rate.defined() && !spec.safeguard_warmup) s_gain = s_gain * hyper.rate;
     s.add_((g * s_gain - s * (1.0 - beta3)) * finite);
     const auto denominator_sum = s.abs().sum().to(at::kDouble);
     // No signal yet (every gradient so far was zero): the reference returns
@@ -105,7 +113,8 @@ void prodigy_update(const TrainOptimizerSpec& spec, DeviceState& device, const H
     const auto denominator = device.v.sqrt().add_((new_d * spec.eps).to(at::kFloat));
     auto update = device.m / denominator;
     if (spec.weight_decay > 0.0) update.add_(p * device.decay, spec.weight_decay);
-    p.add_(update * (dlr32 * live32), -1.0);
+    const auto step = dlr32 * live32;
+    p.add_(update * (hyper.rate.defined() ? step * hyper.rate : step), -1.0);
 
     numerator.add_((new_numerator - numerator) * live);
     d_max.add_((new_d_max - d_max) * live);
@@ -121,7 +130,7 @@ void adopt_update(const TrainOptimizerSpec& spec, DeviceState& device, const Hyp
     auto p = device.params.detach();
     const auto first = hyper.first.to(at::kFloat);
     const auto later = 1.0 - first;
-    const auto step = finite * hyper.lr32 * later;
+    const auto step = finite * hyper.step32 * later;
     const auto square = g * g;
     if (spec.weight_decay > 0.0) p.sub_(p * device.decay * (step * spec.weight_decay));
     const auto denominator = device.v.sqrt().clamp_min_(spec.eps);
@@ -165,9 +174,10 @@ void factored_update(const TrainOptimizerSpec& spec, const TrainState& layout, D
     // Adafactor's second-moment rate comes from the step; CAME's is fixed.
     const auto rate = came ? finite * (1.0 - spec.beta2)
                            : finite * (1.0 - hyper.factor_decay).to(at::kFloat);
-    const auto step = finite * hyper.lr32;
+    const auto common_step = finite * hyper.lr32;
     std::int64_t row_base = 0, col_base = 0;
     for (const auto& slot : layout.slots) {
+        const auto step = hyper.rate.defined() ? common_step * static_cast<float>(slot.lr_scale) : common_step;
         const auto geometry = factor_geometry(slot);
         auto row_shape = slot.shape, col_shape = slot.shape;
         row_shape.pop_back();
@@ -303,7 +313,7 @@ void set_step_hyper(const TrainOptimizerSpec& spec, DeviceState& device, double 
 
 void optimizer_step_reference(const TrainOptimizerSpec& spec, DeviceState& device, const at::Tensor& loss) {
     at::AutoGradMode no_grad(false);
-    const Hyper hyper(device.hyper, device.status);
+    const Hyper hyper(device.hyper, device.status, device.rate);
     auto& g = device.grads;
     // 1 when every element is finite. A non-finite gradient is replaced by
     // zero and the whole update is multiplied by 0, so the step is a no-op
@@ -333,7 +343,7 @@ void optimizer_step_reference(const TrainOptimizerSpec& spec, DeviceState& devic
         const auto denominator = (device.v / hyper.correction2_32).sqrt_().add_(spec.eps);
         auto update = (device.m / hyper.correction1_32).div_(denominator);
         if (spec.weight_decay > 0.0) update.add_(device.params.detach() * device.decay, spec.weight_decay);
-        device.params.detach().sub_(update * (finite * hyper.lr32));
+        device.params.detach().sub_(update * (finite * hyper.step32));
     }
     g.zero_();
     record_step(device, loss, finite);
@@ -357,6 +367,7 @@ void optimizer_step(const TrainOptimizerSpec& spec, DeviceState& device, const a
         step.m = device.m;
         step.v = device.v;
         step.decay = device.decay;
+        step.rate = device.rate;
         step.hyper = device.hyper;
         step.status = device.status;
         step.partial = device.partial;

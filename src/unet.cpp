@@ -511,6 +511,21 @@ TORCH_MODULE(Upsample);
 // this implementation was the canonical one and became the shared body verbatim,
 // including its frequency cache, so SDXL stays bit-identical.)
 
+torch::Tensor make_size_cond(
+    const torch::Device& device,
+    int64_t orig_h, int64_t orig_w,
+    int64_t crop_top, int64_t crop_left,
+    int64_t target_h, int64_t target_w)
+{
+    auto host_ids = torch::tensor(
+        {(double)orig_h, (double)orig_w, (double)crop_top, (double)crop_left, (double)target_h, (double)target_w},
+        torch::TensorOptions().dtype(torch::kFloat32));
+    auto ids = transfer_prepared_tensor(host_ids, device);
+    // Each id -> 256-dim sincos.
+    auto emb = sinusoidal_timestep_embedding(ids, 256);   // [6, 256]
+    return emb.view({1, 6 * 256});
+}
+
 torch::Tensor make_added_cond(
     const torch::Tensor& pooled,
     int64_t orig_h, int64_t orig_w,
@@ -518,14 +533,8 @@ torch::Tensor make_added_cond(
     int64_t target_h, int64_t target_w)
 {
     const auto B = pooled.size(0);
-    auto device = pooled.device();
-    auto host_ids = torch::tensor(
-        {(double)orig_h, (double)orig_w, (double)crop_top, (double)crop_left, (double)target_h, (double)target_w},
-        torch::TensorOptions().dtype(torch::kFloat32));
-    auto ids = transfer_prepared_tensor(host_ids, device);
-    // Each id -> 256-dim sincos.
-    auto emb = sinusoidal_timestep_embedding(ids, 256);   // [6, 256]
-    auto flat = emb.view({1, 6 * 256}).expand({B, -1});
+    auto flat = make_size_cond(pooled.device(), orig_h, orig_w, crop_top, crop_left, target_h, target_w)
+        .expand({B, -1});
     // SDXL expects pooled in front: [pooled (1280), sincos (1536)] = 2816.
     auto pooled_f = pooled.to(torch::kFloat32);
     return torch::cat({pooled_f, flat}, /*dim=*/-1);
@@ -838,7 +847,9 @@ torch::Tensor SDXLUNetImpl::forward(
     skips.reserve(N);
 
     // A training step whose plan checkpoints its blocks keeps only each
-    // block's input alive and re-runs the block during backward.
+    // block's input alive and re-runs the block during backward. The time
+    // embedding and the context are inputs of every block too: they carry a
+    // gradient when the request trains the text encoders.
     const bool checkpoint = train::CheckpointingScope::enabled() && at::GradMode::is_enabled();
 
     auto run_input_block = [&](std::size_t i) {
@@ -847,9 +858,9 @@ torch::Tensor SDXLUNetImpl::forward(
             // input_blocks.0 is a plain Sequential containing the initial conv.
             h = child->as<torch::nn::SequentialImpl>()->forward(h);
         } else if (checkpoint) {
-            h = train::checkpoint_block("sdxl_input_block", *child, {h},
-                [child, emb, context](const std::vector<at::Tensor>& inputs) {
-                    return child->as<TimestepEmbedSequentialImpl>()->forward(inputs[0], emb, context);
+            h = train::checkpoint_block("sdxl_input_block", *child, {h, emb, context},
+                [child](const std::vector<at::Tensor>& inputs) {
+                    return child->as<TimestepEmbedSequentialImpl>()->forward(inputs[0], inputs[1], inputs[2]);
                 });
         } else {
             h = child->as<TimestepEmbedSequentialImpl>()->forward(h, emb, context);
@@ -869,9 +880,10 @@ torch::Tensor SDXLUNetImpl::forward(
             up_hw = std::vector<int64_t>{skips.back().size(2), skips.back().size(3)};
         if (checkpoint) {
             auto child = output_blocks[i];
-            h = train::checkpoint_block("sdxl_output_block", *child, {h},
-                [child, emb, context, up_hw](const std::vector<at::Tensor>& inputs) {
-                    return child->as<TimestepEmbedSequentialImpl>()->forward(inputs[0], emb, context, up_hw);
+            h = train::checkpoint_block("sdxl_output_block", *child, {h, emb, context},
+                [child, up_hw](const std::vector<at::Tensor>& inputs) {
+                    return child->as<TimestepEmbedSequentialImpl>()->forward(inputs[0], inputs[1], inputs[2],
+                                                                            up_hw);
                 });
             return;
         }
@@ -889,10 +901,10 @@ torch::Tensor SDXLUNetImpl::forward(
             const auto mid = i - 2 - N;
             if (checkpoint) {
                 auto child = middle_block[mid];
-                h = train::checkpoint_block("sdxl_middle_block", *child, {h},
-                    [child, mid, emb, context](const std::vector<at::Tensor>& inputs) {
-                        return mid == 1 ? child->as<SpatialTransformerImpl>()->forward(inputs[0], context)
-                                        : child->as<ResBlockImpl>()->forward(inputs[0], emb);
+                h = train::checkpoint_block("sdxl_middle_block", *child, {h, emb, context},
+                    [child, mid](const std::vector<at::Tensor>& inputs) {
+                        return mid == 1 ? child->as<SpatialTransformerImpl>()->forward(inputs[0], inputs[2])
+                                        : child->as<ResBlockImpl>()->forward(inputs[0], inputs[1]);
                     });
                 return;
             }

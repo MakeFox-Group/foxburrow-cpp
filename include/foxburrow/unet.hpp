@@ -134,5 +134,13 @@ torch::Tensor make_added_cond(
     int64_t orig_h, int64_t orig_w,
     int64_t crop_top, int64_t crop_left,
     int64_t target_h, int64_t target_w);
+// The size conditioning alone, fp32 [1, 1536] on `device`: what a caller that
+// computes the pooled embedding itself (a step that trains the text encoders)
+// appends to it.
+torch::Tensor make_size_cond(
+    const torch::Device& device,
+    int64_t orig_h, int64_t orig_w,
+    int64_t crop_top, int64_t crop_left,
+    int64_t target_h, int64_t target_w);
 
 }  // namespace foxburrow

@@ -1,5 +1,7 @@
 #include "foxburrow/train_state.hpp"
 
+#include "foxburrow/clip_g.hpp"
+#include "foxburrow/clip_l.hpp"
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
@@ -40,7 +42,9 @@ bool linear_targeted(const TrainParams& params, const std::string& path) {
         return false;
     }
     if (params.family == ModelFamily::Anima) {
-        if (path.rfind("blocks.", 0) != 0) return false;   // the DiT blocks; not the LLM adapter
+        // The LLM adapter's blocks are a target group of their own.
+        if (path.rfind("llm_adapter.blocks.", 0) == 0) return wants(params, "llm");
+        if (path.rfind("blocks.", 0) != 0) return false;   // the DiT blocks
         if (contains(path, ".self_attn.") || contains(path, ".cross_attn.")) return wants(params, "attn");
         if (contains(path, ".mlp.")) return wants(params, "ff");
         if (contains(path, ".adaln_modulation_")) return wants(params, "proj");
@@ -83,11 +87,33 @@ std::pair<std::int64_t, std::int64_t> lokr_split(std::int64_t dimension, int fac
 
 }  // namespace
 
-void layout_adapters(torch::nn::Module& denoiser, const TrainParams& params, TrainState& state) {
+bool trains_text_encoders(const TrainParams& params) {
+    return params.family == ModelFamily::SDXL && wants(params, "te");
+}
+
+bool trains_llm_adapter(const TrainParams& params) {
+    return params.family == ModelFamily::Anima && wants(params, "llm");
+}
+
+std::string adapter_key(const TrainAdapterEntry& entry) {
+    switch (entry.component) {
+        case TrainComponent::ClipL: return "te1:" + entry.module;
+        case TrainComponent::ClipG: return "te2:" + entry.module;
+        default: return entry.module;
+    }
+}
+
+void layout_adapters(const TrainModules& modules, const TrainParams& params, TrainState& state) {
+    if (!modules.denoiser) throw std::logic_error("adapter layout needs the denoiser");
+    auto& denoiser = *modules.denoiser;
     state.slots.clear();
     state.adapters.clear();
     state.numel = 0;
     const auto rank = static_cast<std::int64_t>(params.adapter.rank);
+    // A text encoder's adapters train at optimizer.te_lr, the adapters of
+    // Anima's LLM adapter at optimizer.llm_lr.
+    const double text_rate = params.optimizer.te_lr > 0.0 ? params.optimizer.te_lr / params.optimizer.lr : 1.0;
+    const double llm_rate = params.optimizer.llm_lr > 0.0 ? params.optimizer.llm_lr / params.optimizer.lr : 1.0;
     const auto add_slot = [&](TrainAdapterEntry& entry, const char* role, const std::string& suffix,
                               std::vector<std::int64_t> shape, bool decay) {
         TrainSlot slot;
@@ -95,44 +121,19 @@ void layout_adapters(torch::nn::Module& denoiser, const TrainParams& params, Tra
         slot.shape = std::move(shape);
         slot.offset = state.numel;
         slot.decay = decay;
+        slot.lr_scale = entry.component != TrainComponent::Denoiser ? text_rate
+            : entry.module.rfind("llm_adapter.", 0) == 0 ? llm_rate : 1.0;
         state.numel += elements(slot.shape);
         entry.slots.emplace(role, state.slots.size());
         state.slots.push_back(std::move(slot));
     };
-    for (const auto& item : denoiser.named_modules()) {
-        if (auto* conv = dynamic_cast<nn::Conv2dImpl*>(item.value().get())) {
-            if (!conv_targeted(params, item.key()) || conv->groups_ != 1) continue;
-            const auto in = conv->in_channels_, out = conv->out_channels_;
-            const auto conv_rank = static_cast<std::int64_t>(
-                params.adapter.conv_rank > 0 ? params.adapter.conv_rank : params.adapter.rank);
-            const double conv_alpha = params.adapter.conv_alpha > 0.0 ? params.adapter.conv_alpha
-                : params.adapter.conv_rank > 0 ? static_cast<double>(params.adapter.conv_rank)
-                : params.adapter.alpha;
-            TrainAdapterEntry entry;
-            entry.module = item.key();
-            entry.stem = file_stem(item.key());
-            entry.in = in;
-            entry.out = out;
-            entry.kernel = conv->kernel_size_;
-            entry.stride = conv->stride_;
-            entry.padding = conv->padding_;
-            entry.dilation = conv->dilation_;
-            const auto r = std::min({conv_rank, in, out});
-            entry.kind = Adapter::Kind::LoCon;
-            entry.scale = params.adapter.rslora ? conv_alpha / std::sqrt(static_cast<double>(r))
-                                                : conv_alpha / static_cast<double>(r);
-            entry.alpha = entry.scale * static_cast<double>(r);
-            add_slot(entry, "down", ".lora_down.weight", {r, in, entry.kernel, entry.kernel}, true);
-            add_slot(entry, "up", ".lora_up.weight", {out, r, 1, 1}, true);
-            state.adapters.push_back(std::move(entry));
-            continue;
-        }
-        auto* linear = dynamic_cast<nn::LinearImpl*>(item.value().get());
-        if (!linear || !linear_targeted(params, item.key())) continue;
-        const auto in = linear->in_features_, out = linear->out_features_;
+    // One adapter of the requested type on a linear layer [out, in].
+    const auto add_linear = [&](TrainComponent component, const std::string& module, const std::string& stem,
+                                std::int64_t in, std::int64_t out) {
         TrainAdapterEntry entry;
-        entry.module = item.key();
-        entry.stem = file_stem(item.key());
+        entry.component = component;
+        entry.module = module;
+        entry.stem = stem;
         entry.in = in;
         entry.out = out;
         entry.alpha = params.adapter.alpha;
@@ -171,10 +172,89 @@ void layout_adapters(torch::nn::Module& denoiser, const TrainParams& params, Tra
         if (params.adapter.dora)
             add_slot(entry, "magnitude", ".dora_scale", {out, 1}, false);
         state.adapters.push_back(std::move(entry));
+    };
+    for (const auto& item : denoiser.named_modules()) {
+        if (auto* conv = dynamic_cast<nn::Conv2dImpl*>(item.value().get())) {
+            if (!conv_targeted(params, item.key()) || conv->groups_ != 1) continue;
+            const auto in = conv->in_channels_, out = conv->out_channels_;
+            const auto conv_rank = static_cast<std::int64_t>(
+                params.adapter.conv_rank > 0 ? params.adapter.conv_rank : params.adapter.rank);
+            const double conv_alpha = params.adapter.conv_alpha > 0.0 ? params.adapter.conv_alpha
+                : params.adapter.conv_rank > 0 ? static_cast<double>(params.adapter.conv_rank)
+                : params.adapter.alpha;
+            TrainAdapterEntry entry;
+            entry.module = item.key();
+            entry.stem = file_stem(item.key());
+            entry.in = in;
+            entry.out = out;
+            entry.kernel = conv->kernel_size_;
+            entry.stride = conv->stride_;
+            entry.padding = conv->padding_;
+            entry.dilation = conv->dilation_;
+            const auto r = std::min({conv_rank, in, out});
+            entry.kind = Adapter::Kind::LoCon;
+            entry.scale = params.adapter.rslora ? conv_alpha / std::sqrt(static_cast<double>(r))
+                                                : conv_alpha / static_cast<double>(r);
+            entry.alpha = entry.scale * static_cast<double>(r);
+            add_slot(entry, "down", ".lora_down.weight", {r, in, entry.kernel, entry.kernel}, true);
+            add_slot(entry, "up", ".lora_up.weight", {out, r, 1, 1}, true);
+            state.adapters.push_back(std::move(entry));
+            continue;
+        }
+        auto* linear = dynamic_cast<nn::LinearImpl*>(item.value().get());
+        if (!linear || !linear_targeted(params, item.key())) continue;
+        add_linear(TrainComponent::Denoiser, item.key(), file_stem(item.key()),
+                   linear->in_features_, linear->out_features_);
+    }
+    // The text encoders (SDXL `te`): every attention projection and MLP
+    // linear of both, under the names the LoRA loader reads them by. CLIP-G
+    // keeps q, k and v as one fused projection; they are three adapters.
+    if (trains_text_encoders(params)) {
+        if (!modules.clip_l || !modules.clip_g)
+            throw std::logic_error("text-encoder adapters were requested without the text encoders");
+        const auto underscored = [](std::string path) {
+            std::replace(path.begin(), path.end(), '.', '_');
+            return path;
+        };
+        const auto* clip_l = dynamic_cast<const CLIPLEncoderImpl*>(modules.clip_l);
+        if (!clip_l) throw std::logic_error("text-encoder adapters were given a CLIP-L of another type");
+        const int last_clip_l_layer = clip_l->num_layers_ - 1;
+        for (const auto& item : modules.clip_l->named_modules()) {
+            auto* linear = dynamic_cast<nn::LinearImpl*>(item.value().get());
+            if (!linear || item.key().rfind("encoder.layers.", 0) != 0) continue;
+            // SDXL reads CLIP-L's penultimate hidden state: the last layer
+            // never runs, and an adapter on it would never train.
+            if (item.key().rfind("encoder.layers." + std::to_string(last_clip_l_layer) + ".", 0) == 0) continue;
+            add_linear(TrainComponent::ClipL, item.key(), "lora_te1_text_model_" + underscored(item.key()),
+                       linear->in_features_, linear->out_features_);
+        }
+        const std::string resblocks = "transformer.resblocks.";
+        for (const auto& item : modules.clip_g->named_modules()) {
+            if (item.key().rfind(resblocks, 0) != 0) continue;
+            const auto dot = item.key().find('.', resblocks.size());
+            if (dot == std::string::npos) continue;
+            const auto layer = item.key().substr(resblocks.size(), dot - resblocks.size());
+            const auto rest = item.key().substr(dot + 1);
+            const std::string stem = "lora_te2_text_model_encoder_layers_" + layer + "_";
+            if (auto* attention = dynamic_cast<CLIPGAttentionImpl*>(item.value().get())) {
+                const std::int64_t hidden = attention->in_proj_weight.size(1);
+                for (const char* part : {"q", "k", "v"})
+                    add_linear(TrainComponent::ClipG, item.key() + "#" + part,
+                               stem + "self_attn_" + part + "_proj", hidden, hidden);
+                continue;
+            }
+            auto* linear = dynamic_cast<nn::LinearImpl*>(item.value().get());
+            if (!linear) continue;
+            const char* name = rest == "attn.out_proj" ? "self_attn_out_proj"
+                : rest == "mlp.c_fc" ? "mlp_fc1" : rest == "mlp.c_proj" ? "mlp_fc2" : nullptr;
+            if (name) add_linear(TrainComponent::ClipG, item.key(), stem + name,
+                                 linear->in_features_, linear->out_features_);
+        }
     }
     if (state.adapters.empty())
         throw std::runtime_error("invalid training request: adapter targets match no layer of this model");
 }
+
 
 void initialise_state(TrainState& state, const TrainOptimizerSpec& spec, std::uint64_t seed) {
     if (state.numel <= 0) throw std::logic_error("training state has no layout");
@@ -355,6 +435,13 @@ DeviceState make_device_state(const TrainState& state, const TrainOptimizerSpec&
     for (const auto& slot : state.slots)
         if (slot.decay) decay.narrow(0, slot.offset, elements(slot.shape)).fill_(1.0);
     result.decay = transfer_prepared_tensor(decay, device);
+    if (std::any_of(state.slots.begin(), state.slots.end(),
+                    [](const TrainSlot& slot) { return slot.lr_scale != 1.0; })) {
+        auto rate = at::ones({state.numel}, at::kFloat);
+        for (const auto& slot : state.slots)
+            rate.narrow(0, slot.offset, elements(slot.shape)).fill_(slot.lr_scale);
+        result.rate = transfer_prepared_tensor(rate, device);
+    }
     result.params.set_requires_grad(true);
     result.params.mutable_grad() = result.grads;
     return result;
@@ -382,6 +469,9 @@ DeviceState make_meta_state(const TrainState& state, const TrainOptimizerSpec& s
         result.table = at::empty({static_cast<std::int64_t>(state.slots.size()), kTableColumns},
                                  options.dtype(at::kLong));
     result.decay = at::empty({state.numel}, options);
+    if (std::any_of(state.slots.begin(), state.slots.end(),
+                    [](const TrainSlot& slot) { return slot.lr_scale != 1.0; }))
+        result.rate = at::empty({state.numel}, options);
     result.params.set_requires_grad(true);
     result.params.mutable_grad() = result.grads;
     return result;
@@ -421,14 +511,27 @@ void commit_device_state(TrainState& state, const DeviceState& device) {
     state.loss_ema = status.loss_ema;
 }
 
-std::unordered_map<std::string, const void*> adapter_modules(torch::nn::Module& denoiser,
+std::unordered_map<std::string, const void*> adapter_modules(const TrainModules& modules,
                                                               const TrainState& state) {
     std::unordered_map<std::string, const void*> wanted;
-    for (const auto& entry : state.adapters) wanted.emplace(entry.module, nullptr);
-    for (const auto& item : denoiser.named_modules()) {
-        const auto found = wanted.find(item.key());
-        if (found != wanted.end()) found->second = item.value().get();
-    }
+    for (const auto& entry : state.adapters) wanted.emplace(adapter_key(entry), nullptr);
+    const auto resolve = [&](torch::nn::Module* root, const std::string& prefix) {
+        if (!root) return;
+        for (const auto& item : root->named_modules()) {
+            if (const auto found = wanted.find(prefix + item.key()); found != wanted.end())
+                found->second = item.value().get();
+            // CLIP-G's fused projection: one lookup object per part.
+            if (auto* attention = dynamic_cast<CLIPGAttentionImpl*>(item.value().get())) {
+                const char* parts[3] = {"#q", "#k", "#v"};
+                for (int part = 0; part < 3; ++part)
+                    if (const auto found = wanted.find(prefix + item.key() + parts[part]); found != wanted.end())
+                        found->second = &attention->adapter_tags[static_cast<std::size_t>(part)];
+            }
+        }
+    };
+    resolve(modules.denoiser, "");
+    resolve(modules.clip_l, "te1:");
+    resolve(modules.clip_g, "te2:");
     for (const auto& [path, module] : wanted)
         if (!module) throw std::logic_error("training adapter target is missing from the model: " + path);
     return wanted;
@@ -501,7 +604,7 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
                 adapter.base_norm_sq = device.base_norm_sq.narrow(0, norm_place, entry.out);
             norm_place += entry.out;
         }
-        table.emplace(modules.at(entry.module), std::move(adapter));
+        table.emplace(modules.at(adapter_key(entry)), std::move(adapter));
     }
     return table;
 }
@@ -518,13 +621,21 @@ void prepare_dora(const TrainState& state, const TrainOptimizerSpec& spec, Devic
     for (const auto& entry : state.adapters) {
         const auto found = entry.slots.find("magnitude");
         if (found == entry.slots.end()) continue;
-        const auto* linear = dynamic_cast<const nn::LinearImpl*>(
-            static_cast<const torch::nn::Module*>(modules.at(entry.module)));
-        if (!linear) throw std::logic_error("DoRA adapter on a module that is not a linear layer: " + entry.module);
-        // The layer's dense weight, or its dequantised one where the base is
-        // held quantised (transient: one layer at a time).
-        const bool dense = linear->weight.defined() && linear->weight.dim() == 2 && linear->weight.numel() > 0;
-        const auto weight = dense ? linear->weight.to(at::kFloat) : linear->true_weight_fp32();
+        at::Tensor weight;
+        if (entry.component == TrainComponent::ClipG && entry.module.find('#') != std::string::npos) {
+            // One part of CLIP-G's fused projection: its rows of the weight.
+            const auto* tag = static_cast<const CLIPGAttentionImpl::AdapterTag*>(modules.at(adapter_key(entry)));
+            const auto hidden = tag->owner->in_proj_weight.size(1);
+            weight = tag->owner->in_proj_weight.narrow(0, tag->part * hidden, hidden).to(at::kFloat);
+        } else {
+            const auto* linear = dynamic_cast<const nn::LinearImpl*>(
+                static_cast<const torch::nn::Module*>(modules.at(adapter_key(entry))));
+            if (!linear) throw std::logic_error("DoRA adapter on a module that is not a linear layer: " + entry.module);
+            // The layer's dense weight, or its dequantised one where the base
+            // is held quantised (transient: one layer at a time).
+            const bool dense = linear->weight.defined() && linear->weight.dim() == 2 && linear->weight.numel() > 0;
+            weight = dense ? linear->weight.to(at::kFloat) : linear->true_weight_fp32();
+        }
         if (!weight.defined() || weight.dim() != 2)
             throw std::runtime_error("invalid training request: DoRA needs the base weight of " + entry.module
                 + ", which this model's stored format does not give");

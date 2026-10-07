@@ -51,6 +51,12 @@ __device__ __forceinline__ float prepared(float g, float factor) {
     return isfinite(g) ? mul(g, factor) : 0.f;
 }
 
+// An element's step: the step's, times the element's own rate where tensors
+// train at different rates (`rate` is null when they all train at one).
+__device__ __forceinline__ float element_step(float step, const float* rate, long long i) {
+    return rate ? mul(step, rate[i]) : step;
+}
+
 // Sum of one double per thread over the block, in a fixed order.
 __device__ __forceinline__ double block_sum(double value, double* scratch) {
     scratch[threadIdx.x] = value;
@@ -66,8 +72,9 @@ __device__ __forceinline__ double block_sum(double value, double* scratch) {
 
 // Launch 1. Block b reduces elements [b n / blocks, (b + 1) n / blocks):
 // squared norm of the finite gradient elements, how many are not finite, and
-// (Prodigy) the inner product of the gradient with p0 - p.
-__global__ void reduce_gradient_kernel(const float* g, const float* p, const float* p0,
+// (Prodigy) the inner product of the gradient with p0 - p, each element's term
+// weighted by its rate.
+__global__ void reduce_gradient_kernel(const float* g, const float* p, const float* p0, const float* rate,
                                        long long n, int blocks, double* partial) {
     __shared__ double scratch[kThreads];
     const long long begin = n * blockIdx.x / blocks, end = n * (blockIdx.x + 1) / blocks;
@@ -79,7 +86,10 @@ __global__ void reduce_gradient_kernel(const float* g, const float* p, const flo
             continue;
         }
         squares += static_cast<double>(value) * static_cast<double>(value);
-        if (p0) inner += static_cast<double>(value) * static_cast<double>(sub(p0[i], p[i]));
+        if (p0) {
+            const double term = static_cast<double>(value) * static_cast<double>(sub(p0[i], p[i]));
+            inner += rate ? term * static_cast<double>(rate[i]) : term;
+        }
     }
     squares = block_sum(squares, scratch);
     bad = block_sum(bad, scratch);
@@ -222,13 +232,14 @@ __global__ void finalize_kernel(Constants c, int phase, const double* partial, c
 }
 
 // AdamW with decoupled weight decay.
-__global__ void adamw_kernel(float* p, float* g, float* m, float* v, const float* decay, long long n,
-                             const double* derived, float rate1, float rate2, float eps, float weight_decay) {
+__global__ void adamw_kernel(float* p, float* g, float* m, float* v, const float* decay, const float* rate,
+                             long long n, const double* derived, float rate1, float rate2, float eps,
+                             float weight_decay) {
     const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
     if (i >= n) return;
     const float finite = static_cast<float>(derived[kFinite]);
     const float gradient = prepared(g[i], static_cast<float>(derived[kGradientFactor]));
-    const float step = static_cast<float>(derived[kStep]);
+    const float step = element_step(static_cast<float>(derived[kStep]), rate, i);
     const float correction1 = static_cast<float>(derived[kWord3]);
     const float correction2 = static_cast<float>(derived[kWord4]);
     // A skipped step must not decay the moments either.
@@ -244,9 +255,9 @@ __global__ void adamw_kernel(float* p, float* g, float* m, float* v, const float
 }
 
 // Schedule-free AdamW: p is y, m is z.
-__global__ void schedulefree_kernel(float* y, float* g, float* z, float* v, const float* decay, long long n,
-                                    const double* derived, float beta1, float rate2, float eps,
-                                    float weight_decay) {
+__global__ void schedulefree_kernel(float* y, float* g, float* z, float* v, const float* decay,
+                                    const float* rate, long long n, const double* derived, float beta1,
+                                    float rate2, float eps, float weight_decay) {
     const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
     if (i >= n) return;
     const float finite = static_cast<float>(derived[kFinite]);
@@ -259,7 +270,7 @@ __global__ void schedulefree_kernel(float* y, float* g, float* z, float* v, cons
     float normalized = gradient / denominator;
     if (weight_decay > 0.f) normalized = add(normalized, mul(mul(y[i], decay[i]), weight_decay));
     // y <- lerp(y, z, c) + lr (beta1 (1 - c) - 1) n ;  z <- z - lr n
-    const float full_lr = finite != 0.f ? lr : 0.f;
+    const float full_lr = finite != 0.f ? element_step(lr, rate, i) : 0.f;
     const float moved = add(mul(sub(z[i], y[i]), ckp1),
                             mul(normalized, mul(sub(mul(1.f - ckp1, beta1), 1.f), full_lr)));
     v[i] = second;
@@ -268,15 +279,18 @@ __global__ void schedulefree_kernel(float* y, float* g, float* z, float* v, cons
     g[i] = 0.f;
 }
 
-// Prodigy, first half: the moments (scaled by d and d^2) and s.
-__global__ void prodigy_moments_kernel(const float* g, float* m, float* v, float* s, long long n,
-                                       const double* derived, float rate1, float rate2, float rate3) {
+// Prodigy, first half: the moments (scaled by d and d^2) and s. `rate` scales
+// what s gains where that is the step (null under safeguard_warmup, where it
+// is d alone).
+__global__ void prodigy_moments_kernel(const float* g, float* m, float* v, float* s, const float* rate,
+                                       long long n, const double* derived, float rate1, float rate2,
+                                       float rate3) {
     const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
     if (i >= n) return;
     const float finite = static_cast<float>(derived[kFinite]);
     const float gradient = prepared(g[i], static_cast<float>(derived[kGradientFactor]));
     const float d = static_cast<float>(derived[kWord3]);
-    const float gain = static_cast<float>(derived[kWord4]);
+    const float gain = element_step(static_cast<float>(derived[kWord4]), rate, i);
     m[i] = add(m[i], mul(mul(sub(mul(gradient, d), m[i]), finite), rate1));
     v[i] = add(v[i], mul(mul(sub(mul(mul(gradient, gradient), mul(d, d)), v[i]), finite), rate2));
     s[i] = add(s[i], mul(sub(mul(gradient, gain), mul(s[i], rate3)), finite));
@@ -284,11 +298,12 @@ __global__ void prodigy_moments_kernel(const float* g, float* m, float* v, float
 
 // Prodigy, second half: the parameters, with the d the reduction settled on.
 __global__ void prodigy_apply_kernel(float* p, float* g, const float* m, const float* v, const float* decay,
-                                     long long n, const double* derived, float weight_decay) {
+                                     const float* rate, long long n, const double* derived,
+                                     float weight_decay) {
     const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
     if (i >= n) return;
     const float floor = static_cast<float>(derived[kWord6]);   // d eps
-    const float step = static_cast<float>(derived[kWord7]);    // d lr, or 0
+    const float step = element_step(static_cast<float>(derived[kWord7]), rate, i);    // d lr, or 0
     const float denominator = add(sqrtf(v[i]), floor);
     float update = m[i] / denominator;
     if (weight_decay > 0.f) update = add(update, mul(mul(p[i], decay[i]), weight_decay));
@@ -297,13 +312,14 @@ __global__ void prodigy_apply_kernel(float* p, float* g, const float* m, const f
 }
 
 // ADOPT. Its first step only seeds the second moment.
-__global__ void adopt_kernel(float* p, float* g, float* m, float* v, const float* decay, long long n,
-                             const double* derived, float rate1, float rate2, float eps, float weight_decay) {
+__global__ void adopt_kernel(float* p, float* g, float* m, float* v, const float* decay, const float* rate,
+                             long long n, const double* derived, float rate1, float rate2, float eps,
+                             float weight_decay) {
     const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
     if (i >= n) return;
     const float finite = static_cast<float>(derived[kFinite]);
     const float gradient = prepared(g[i], static_cast<float>(derived[kGradientFactor]));
-    const float step = static_cast<float>(derived[kStep]);
+    const float step = element_step(static_cast<float>(derived[kStep]), rate, i);
     const bool first = derived[kWord3] != 0.0;
     const float clip = static_cast<float>(derived[kWord4]);
     const float square = mul(gradient, gradient);
@@ -482,12 +498,12 @@ __device__ __forceinline__ Position locate(const long long* table, int slots, lo
 }
 
 // Adafactor (relative_step and scale_parameter off, no first moment).
-__global__ void adafactor_apply_kernel(Factored f, float* p, float* g, const float* decay, long long n,
-                                       const double* derived, float weight_decay) {
+__global__ void adafactor_apply_kernel(Factored f, float* p, float* g, const float* decay, const float* rate,
+                                       long long n, const double* derived, float weight_decay) {
     const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
     if (i >= n) return;
-    const float step = static_cast<float>(derived[kStep]);
-    if (step != 0.f) {
+    if (derived[kStep] != 0.0) {
+        const float step = element_step(static_cast<float>(derived[kStep]), rate, i);
         const Position at = locate(f.table, f.slots, i);
         const float update = clipped_update(f, at.slot, at.index, at.lead, at.r, at.c, gradient_factor(f));
         float value = p[i];
@@ -508,12 +524,12 @@ __global__ void came_moment_kernel(Factored f, float* m, long long n, const doub
 
 // CAME: the parameters, from the first moment scaled by the factored
 // instability statistics (`row`, `col`, `group` of `f` are those here).
-__global__ void came_apply_kernel(Factored f, float* p, float* g, const float* decay, long long n,
-                                  const double* derived, float weight_decay) {
+__global__ void came_apply_kernel(Factored f, float* p, float* g, const float* decay, const float* rate,
+                                  long long n, const double* derived, float weight_decay) {
     const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
     if (i >= n) return;
-    const float step = static_cast<float>(derived[kStep]);
-    if (step != 0.f) {
+    if (derived[kStep] != 0.0) {
+        const float step = element_step(static_cast<float>(derived[kStep]), rate, i);
         const Position at = locate(f.table, f.slots, i);
         const Slot& slot = at.slot;
         const float update = direction(f.row[slot.row_base + at.lead * slot.rows + at.r],
@@ -584,6 +600,11 @@ void fused_optimizer_step(const FusedOptimizer& step) {
     float* m = f32(step.m);
     float* v = f32(step.v);
     const float* decay = step.decay.const_data_ptr<float>();
+    const float* rate = nullptr;
+    if (step.rate.defined()) {
+        require(step.rate, at::kFloat, n, "learning-rate multiples");
+        rate = step.rate.const_data_ptr<float>();
+    }
     double* partial = step.partial.mutable_data_ptr<double>();
     double* derived = step.derived.mutable_data_ptr<double>();
     double* status = step.status.mutable_data_ptr<double>();
@@ -604,38 +625,39 @@ void fused_optimizer_step(const FusedOptimizer& step) {
         require(step.aux[1], at::kFloat, n, "Prodigy starting point");
         p0 = step.aux[1].const_data_ptr<float>();
     }
-    reduce_gradient_kernel<<<c.blocks, kThreads, 0, stream>>>(g, p, p0, n, c.blocks, partial);
+    reduce_gradient_kernel<<<c.blocks, kThreads, 0, stream>>>(g, p, p0, rate, n, c.blocks, partial);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     finalize_kernel<<<1, 1, 0, stream>>>(c, 0, partial, hyper, scalars, status, loss, derived);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     switch (c.optimizer) {
         case kAdamW:
-            adamw_kernel<<<elements, kThreads, 0, stream>>>(p, g, m, v, decay, n, derived, rate1, rate2, eps,
-                                                             weight_decay);
+            adamw_kernel<<<elements, kThreads, 0, stream>>>(p, g, m, v, decay, rate, n, derived, rate1, rate2,
+                                                             eps, weight_decay);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         case kScheduleFree:
-            schedulefree_kernel<<<elements, kThreads, 0, stream>>>(p, g, m, v, decay, n, derived, beta1, rate2,
-                                                                    eps, weight_decay);
+            schedulefree_kernel<<<elements, kThreads, 0, stream>>>(p, g, m, v, decay, rate, n, derived, beta1,
+                                                                    rate2, eps, weight_decay);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         case kProdigy: {
             float* s = f32(step.aux[0]);
-            prodigy_moments_kernel<<<elements, kThreads, 0, stream>>>(g, m, v, s, n, derived, rate1, rate2,
-                                                                       rate3);
+            prodigy_moments_kernel<<<elements, kThreads, 0, stream>>>(
+                g, m, v, s, step.safeguard_warmup ? nullptr : rate, n, derived, rate1, rate2, rate3);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             reduce_abs_kernel<<<c.blocks, kThreads, 0, stream>>>(s, n, c.blocks, partial);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             finalize_kernel<<<1, 1, 0, stream>>>(c, 1, partial, hyper, scalars, status, loss, derived);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
-            prodigy_apply_kernel<<<elements, kThreads, 0, stream>>>(p, g, m, v, decay, n, derived, weight_decay);
+            prodigy_apply_kernel<<<elements, kThreads, 0, stream>>>(p, g, m, v, decay, rate, n, derived,
+                                                                     weight_decay);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case kAdopt:
-            adopt_kernel<<<elements, kThreads, 0, stream>>>(p, g, m, v, decay, n, derived, rate1, rate2, eps,
-                                                             weight_decay);
+            adopt_kernel<<<elements, kThreads, 0, stream>>>(p, g, m, v, decay, rate, n, derived, rate1, rate2,
+                                                             eps, weight_decay);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         default:
@@ -689,7 +711,7 @@ void fused_optimizer_step(const FusedOptimizer& step) {
                                                                 static_cast<float>(step.clip_threshold));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (!came) {
-        adafactor_apply_kernel<<<elements, kThreads, 0, stream>>>(f, p, g, decay, n, derived, weight_decay);
+        adafactor_apply_kernel<<<elements, kThreads, 0, stream>>>(f, p, g, decay, rate, n, derived, weight_decay);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
     }
@@ -706,7 +728,8 @@ void fused_optimizer_step(const FusedOptimizer& step) {
     instability.col = step.aux[3].const_data_ptr<float>();
     group_means_kernel<<<grid_for(groups), kThreads, 0, stream>>>(f.table, slots, instability.row, group, groups);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    came_apply_kernel<<<elements, kThreads, 0, stream>>>(instability, p, g, decay, n, derived, weight_decay);
+    came_apply_kernel<<<elements, kThreads, 0, stream>>>(instability, p, g, decay, rate, n, derived,
+                                                          weight_decay);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

@@ -475,6 +475,28 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_group_norm_backward_meta(
     return {std::move(grad_input), std::move(grad_weight), std::move(grad_bias)};
 }
 
+// Stock elementwise operators this libtorch gives no Meta kernel, which the
+// engine's own backward formulas run (clamp's is where(lower & upper, grad,
+// 0)). Each mirrors what the CUDA kernel allocates.
+
+// logical_and.out: the result in the broadcast shape, written into `out`
+// (which is an operand for the in-place form); no scratch.
+at::Tensor& logical_and_out_meta(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
+    const auto shape = at::infer_size(self.sizes(), other.sizes());
+    if (out.sizes() != at::IntArrayRef(shape)) out.resize_(shape);
+    return out;
+}
+
+// where.self: the result in the broadcast shape and the operands' common
+// dtype; an operand of another dtype is first cast to it, as the kernel does.
+at::Tensor where_self_meta(const at::Tensor& condition, const at::Tensor& self, const at::Tensor& other) {
+    const auto dtype = at::result_type(self, other);
+    [[maybe_unused]] const auto self_cast = self.scalar_type() == dtype ? self : self.to(dtype);
+    [[maybe_unused]] const auto other_cast = other.scalar_type() == dtype ? other : other.to(dtype);
+    const auto shape = at::infer_size(at::infer_size(condition.sizes(), self.sizes()), other.sizes());
+    return at::empty(shape, self.options().dtype(dtype));
+}
+
 }  // namespace
 
 void install_training_operators() {
@@ -489,6 +511,8 @@ void install_training_operators() {
         meta->impl("convolution_backward", TORCH_FN(convolution_backward_managed));
         meta->impl("native_layer_norm_backward", TORCH_FN(native_layer_norm_backward_meta));
         meta->impl("native_group_norm_backward", TORCH_FN(native_group_norm_backward_meta));
+        meta->impl("logical_and.out", TORCH_FN(logical_and_out_meta));
+        meta->impl("where.self", TORCH_FN(where_self_meta));
     });
 }
 

@@ -17,10 +17,10 @@ CLIPGAttentionImpl::CLIPGAttentionImpl(int hidden_size, int num_heads)
     }
     in_proj_weight = register_parameter(
         "in_proj_weight",
-        torch::empty({3 * hidden_size, hidden_size}), /*requires_grad=*/false);
+        nn::construction_empty({3 * hidden_size, hidden_size}), /*requires_grad=*/false);
     in_proj_bias = register_parameter(
         "in_proj_bias",
-        torch::empty({3 * hidden_size}), /*requires_grad=*/false);
+        nn::construction_empty({3 * hidden_size}), /*requires_grad=*/false);
     out_proj = register_module("out_proj", foxburrow::nn::Linear(hidden_size, hidden_size));
 }
 
@@ -49,9 +49,18 @@ torch::Tensor CLIPGAttentionImpl::forward(const torch::Tensor& x) {
         }
     }
 
-    auto q = qkv.slice(-1, 0,    H).contiguous().view({B, T, num_heads_, head_dim_}).transpose(1, 2);
-    auto k = qkv.slice(-1, H,  2*H).contiguous().view({B, T, num_heads_, head_dim_}).transpose(1, 2);
-    auto v = qkv.slice(-1, 2*H, 3*H).contiguous().view({B, T, num_heads_, head_dim_}).transpose(1, 2);
+    // Each part of the fused projection, with its training adapter for this
+    // step (none on every inference path).
+    const auto part = [&](int index) {
+        auto slice = qkv.slice(-1, index * H, (index + 1) * H);
+        if (const auto* adapter = train::AdapterScope::find(&adapter_tags[static_cast<std::size_t>(index)]))
+            slice = train::apply_linear_adapter(*adapter, x, slice,
+                in_proj_weight.narrow(0, index * H, H), in_proj_bias.narrow(0, index * H, H));
+        return slice.contiguous().view({B, T, num_heads_, head_dim_}).transpose(1, 2);
+    };
+    auto q = part(0);
+    auto k = part(1);
+    auto v = part(2);
 
     auto out = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/true);
@@ -109,14 +118,14 @@ CLIPGEncoderImpl::CLIPGEncoderImpl(int hidden_size, int num_heads, int ffn_size,
         foxburrow::nn::Embedding(vocab_size, hidden_size));
     positional_embedding = register_parameter(
         "positional_embedding",
-        torch::empty({max_pos, hidden_size}), /*requires_grad=*/false);
+        nn::construction_empty({max_pos, hidden_size}), /*requires_grad=*/false);
     transformer = register_module("transformer",
         CLIPGTransformer(hidden_size, num_heads, ffn_size, num_layers));
     ln_final = register_module("ln_final",
         foxburrow::nn::LayerNorm(static_cast<int64_t>(hidden_size), 1e-5));
     text_projection = register_parameter(
         "text_projection",
-        torch::empty({hidden_size, hidden_size}), /*requires_grad=*/false);
+        nn::construction_empty({hidden_size, hidden_size}), /*requires_grad=*/false);
 }
 
 std::pair<torch::Tensor, torch::Tensor>
@@ -156,6 +165,27 @@ CLIPGEncoderImpl::forward(const torch::Tensor& input_ids, int return_layer) {
 
     if (!seq_out.defined()) seq_out = h;  // safety, shouldn't happen
     return {seq_out, pooled};
+}
+
+std::pair<torch::Tensor, torch::Tensor>
+CLIPGEncoderImpl::forward_masked(const torch::Tensor& input_ids, const torch::Tensor& eos_mask,
+                                 int return_layer) {
+    if (stream_host) throw std::logic_error("CLIP-G training forward requires a resident encoder");
+    const auto T = input_ids.size(-1);
+    const int n = num_layers_;
+    const int target = (return_layer < 0) ? (n + return_layer + 1) : return_layer;
+    if (target < 1 || target > n) throw std::out_of_range("CLIP-G return_layer out of range");
+    if (eos_mask.dim() != 3 || eos_mask.size(0) != input_ids.size(0) || eos_mask.size(1) != T
+        || eos_mask.size(2) != 1)
+        throw std::invalid_argument("CLIP-G EOS mask must be [B, T, 1]");
+    auto h = token_embedding->forward(input_ids) + positional_embedding.slice(0, 0, T).unsqueeze(0);
+    torch::Tensor seq_out;
+    for (int i = 0; i < n; ++i) {
+        h = transformer->resblocks[static_cast<std::size_t>(i)]->as<CLIPGResBlockImpl>()->forward(h);
+        if (i + 1 == target) seq_out = h;
+    }
+    const auto eos_features = (ln_final->forward(h) * eos_mask).sum(std::vector<std::int64_t>{1});
+    return {seq_out, torch::matmul(eos_features, text_projection)};
 }
 
 // ---------- Build helper ----------

@@ -94,7 +94,10 @@ enum class FusedOptimizerKind : int { AdamW = 0, ScheduleFree, Prodigy, Adopt, A
 struct FusedOptimizer {
     FusedOptimizerKind kind = FusedOptimizerKind::AdamW;
     at::Tensor params, grads, m, v, decay;
-    at::Tensor hyper;                      // fp64 [kHyperWords]
+    // Each element's learning rate as a multiple of the step's; undefined
+    // when every element trains at the step's rate.
+    at::Tensor rate;
+    at::Tensor hyper;                     // fp64 [kHyperWords]
     at::Tensor status;                     // fp64 [kStatusWords]
     at::Tensor partial, derived;           // fp64 working storage
     at::Tensor scalars;                    // fp64: schedule-free {weight sum, lr max}; Prodigy {d, d max, numerator}

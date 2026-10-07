@@ -269,6 +269,8 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.optimizer.clip_threshold = field<double>(optimizer, "clip_threshold", out.optimizer.clip_threshold);
     out.optimizer.decay_rate = field<double>(optimizer, "decay_rate", out.optimizer.decay_rate);
     out.optimizer.lr = field<double>(optimizer, "lr", out.optimizer.lr);
+    out.optimizer.te_lr = field<double>(optimizer, "te_lr", 0.0);
+    out.optimizer.llm_lr = field<double>(optimizer, "llm_lr", 0.0);
     out.optimizer.weight_decay = field<double>(optimizer, "weight_decay", out.optimizer.weight_decay);
     out.optimizer.beta1 = field<double>(optimizer, "beta1", out.optimizer.beta1);
     out.optimizer.beta2 = field<double>(optimizer, "beta2", out.optimizer.beta2);
@@ -346,8 +348,13 @@ TrainParams parse_train_params(const nlohmann::json& p) {
         out.adapter.type != "loha" && out.adapter.type != "lokr") bad("unknown adapter type");
     if (out.adapter.targets.empty()) bad("adapter targets are empty");
     for (const auto& target : out.adapter.targets) {
-        if (target != "attn" && target != "ff" && target != "proj" && target != "conv")
+        if (target != "attn" && target != "ff" && target != "proj" && target != "conv" && target != "te"
+            && target != "llm")
             bad("unknown adapter target '" + target + "'");
+        if (target == "llm" && out.family != ModelFamily::Anima)
+            bad("the llm adapter target exists only for Anima");
+        if (target == "te" && out.family != ModelFamily::SDXL)
+            bad("the te adapter target exists only for SDXL");
         if (target == "conv" && out.family != ModelFamily::SDXL)
             bad("the conv adapter target exists only for SDXL");
         if (target == "conv" && out.adapter.type != "lora" && out.adapter.type != "locon")
@@ -356,6 +363,8 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     if (out.adapter.conv_rank < 0 || out.adapter.conv_rank > 512) bad("adapter conv_rank out of range");
     if (out.adapter.conv_alpha < 0.0) bad("adapter conv_alpha must not be negative");
     if (!(out.optimizer.lr > 0.0) || out.optimizer.lr > 1.0) bad("learning rate out of range");
+    if (out.optimizer.te_lr < 0.0 || out.optimizer.te_lr > 1.0) bad("text-encoder learning rate out of range");
+    if (out.optimizer.llm_lr < 0.0 || out.optimizer.llm_lr > 1.0) bad("LLM-adapter learning rate out of range");
     if (out.optimizer.name != "adamw" && out.optimizer.name != "adamw_schedulefree" &&
         out.optimizer.name != "prodigy" && out.optimizer.name != "adopt" &&
         out.optimizer.name != "adafactor" && out.optimizer.name != "came")

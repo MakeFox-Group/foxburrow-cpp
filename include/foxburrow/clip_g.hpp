@@ -5,6 +5,7 @@
 
 #include <torch/torch.h>
 
+#include <array>
 #include <utility>
 
 namespace foxburrow {
@@ -40,6 +41,15 @@ struct CLIPGAttentionImpl : torch::nn::Module {
     // row_offset/row_size selects the q ([0:H]), k ([H:2H]) or v ([2H:3H]) slice
     // of the [.., 3H] qkv tensor. Folded in forward() exactly like LinearImpl.
     std::vector<foxburrow::nn::LinearImpl::LoraRec> qkv_loras;
+
+    // Training adapters of the fused projection: q, k and v are three
+    // adapters, and each finds itself in the step's AdapterScope by one of
+    // these (the fused projection is not a module of its own to key by).
+    struct AdapterTag {
+        CLIPGAttentionImpl* owner = nullptr;
+        int part = 0;                      // 0 q, 1 k, 2 v
+    };
+    std::array<AdapterTag, 3> adapter_tags{{{this, 0}, {this, 1}, {this, 2}}};
 
     int num_heads_;
     int head_dim_;
@@ -87,6 +97,14 @@ struct CLIPGEncoderImpl : torch::nn::Module {
     //   .second = pooled feature (1280-d), from last layer + ln_final + select(EOS) + text_projection.
     std::pair<torch::Tensor, torch::Tensor>
     forward(const torch::Tensor& input_ids, int return_layer = -2);
+
+    // The same for a training step: the EOS row is selected by `eos_mask`, a
+    // one-hot [B, T, 1] in the activation dtype built on the host from the
+    // token ids, with a multiply and a sum instead of an argmax and a gather,
+    // so the selection is differentiable through stock operators a planning
+    // replay can run. Resident encoder only.
+    std::pair<torch::Tensor, torch::Tensor>
+    forward_masked(const torch::Tensor& input_ids, const torch::Tensor& eos_mask, int return_layer = -2);
 
     foxburrow::nn::Embedding token_embedding{nullptr};
     torch::Tensor positional_embedding;   // [max_pos, hidden]

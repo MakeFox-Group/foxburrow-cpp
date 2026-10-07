@@ -487,9 +487,9 @@ void prewarm_pool(const std::vector<std::size_t>& sizes, const at::TensorOptions
         held.push_back(at::empty({static_cast<std::int64_t>(bytes)}, where.dtype(at::kByte)));
 }
 
-// Runs optimizer steps [begin, end) of a job on `denoiser`. `make_inputs`
-// builds one scheduled step's device tensors and `loss` computes the scalar
-// loss from them, with gradients recorded on this thread and the step's
+// Runs optimizer steps [begin, end) of a job on the resident frozen `models`.
+// `make_inputs` builds one scheduled step's device tensors and `objective`
+// predicts from them, with gradients recorded on this thread and the step's
 // adapters bound. Uploads the committed state first and commits the stepped
 // state to the host master at the end.
 //
@@ -498,15 +498,18 @@ void prewarm_pool(const std::vector<std::size_t>& sizes, const at::TensorOptions
 // scaler does. The host learns of it when it next reads the status words --
 // every tenth step and at the end of the segment -- which is also the only
 // time it waits for the card.
-void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const torch::Device& device,
+void run_training_steps(const TrainJob& job, const train::TrainModules& models, const torch::Device& device,
     c10::ScalarType dtype, int begin, int end, int cuda_index,
     const std::function<StepInputs(const TrainStep&)>& make_inputs, const StepObjective& objective) {
     const auto& params = job.train();
     const auto& run = job.run();
     const auto& dataset = *run->dataset;
-    for (const auto& parameter : denoiser.parameters())
-        if (parameter.requires_grad())
-            throw std::logic_error("frozen base parameter still records gradients");
+    for (const auto* model : {models.denoiser, models.clip_l, models.clip_g}) {
+        if (!model) continue;
+        for (const auto& parameter : model->parameters())
+            if (parameter.requires_grad())
+                throw std::logic_error("frozen base parameter still records gradients");
+    }
     TrainState host;
     {
         std::lock_guard lock(run->mu);
@@ -517,7 +520,7 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
     // fp16 gradients underflow without a loss scale; bf16 and fp32 need none.
     const bool scaled = dtype == at::kHalf;
     auto state = train::make_device_state(host, params.optimizer, device, scaled);
-    const auto modules = train::adapter_modules(denoiser, host);
+    const auto modules = train::adapter_modules(models, host);
     train::prepare_dora(host, params.optimizer, state, modules, /*initialise=*/begin == 0);
     // The pool the committed plan starts with (a segment of several shapes).
     if (const auto plan = StageResourcePlanScope::current())
@@ -538,7 +541,7 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
     const auto record_use = [&](ShapeGraph& graph) {
         auto& allocator = fb::FbCudaAllocator::instance();
         std::vector<const at::Tensor*> tensors{&state.params, &state.grads, &state.m, &state.v,
-                                               &state.decay, &state.scalars, &state.hyper,
+                                               &state.decay, &state.rate, &state.scalars, &state.hyper,
                                                &state.status, &state.partial, &state.derived,
                                                &state.table, &state.base_norm_sq};
         for (const auto& aux : state.aux) tensors.push_back(&aux);
@@ -682,6 +685,35 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
                  job.id(), begin, end, elapsed_ms, run->segment_step_ms.back(), cuda_index, digest);
 }
 
+// Shape twins of SDXL's two text encoders for a layout or a planning replay
+// (a request that trains them): every tensor on Meta in the compute dtype, as
+// the resident encoders hold them.
+struct SdxlClipShapes {
+    CLIPLEncoder clip_l{nullptr};
+    CLIPGEncoder clip_g{nullptr};
+};
+
+SdxlClipShapes make_sdxl_clip_shapes(c10::ScalarType dtype) {
+    ShapeModuleConstructionScope construction;
+    at::NoGradGuard no_grad;
+    SdxlClipShapes shapes{CLIPLEncoder(), CLIPGEncoder()};
+    const auto bind = [&](torch::nn::Module& module) {
+        const auto each = [&](auto entries) {
+            for (auto& entry : entries) {
+                auto& target = entry.value();
+                if (!target.defined() || !target.numel()) continue;
+                bind_inference_tensor(target, at::empty(target.sizes(),
+                    at::TensorOptions().device(at::kMeta).dtype(dtype)));
+            }
+        };
+        each(module.named_parameters(true));
+        each(module.named_buffers(true));
+    };
+    bind(*shapes.clip_l);
+    bind(*shapes.clip_g);
+    return shapes;
+}
+
 // ---------------------------------------------------------------------------
 // Dataset preparation (CPU lane): decode, resize and crop every image into its
 // bucket, build the caption variants, tokenise them, and lay out and
@@ -750,7 +782,12 @@ public:
                 ? make_sdxl_unet_shape(*prepared->unet_blocks, prepared->inference_dtype, prepared->unet_tuning)
                 : make_sdxl_unet_shape(*prepared->unet_representation, prepared->inference_dtype,
                                        prepared->unet_tuning);
-            train::layout_adapters(*shape, params, state);
+            if (train::trains_text_encoders(params)) {
+                auto clips = make_sdxl_clip_shapes(prepared->inference_dtype);
+                train::layout_adapters(train::TrainModules{&*shape, &*clips.clip_l, &*clips.clip_g}, params, state);
+            } else {
+                train::layout_adapters(*shape, params, state);
+            }
             train::initialise_state(state, params.optimizer, params.seed);
             if (!params.resume_job.empty()) train::load_train_state(params, state);
             // One token preparation per distinct caption text, plus the empty
@@ -1061,6 +1098,145 @@ SDXLUNet sdxl_unet_plan_model(const PreparedSdxlWeights& prepared, const Gpu& ca
 }
 
 // ---------------------------------------------------------------------------
+// Text encoders inside the step (SDXL's `te` adapter target). The captions
+// are then not cached: every stage that conditions the UNet holds both
+// encoders beside it and encodes the token rows it needs itself, with the
+// step's adapters bound, so the previews show the encoders as trained.
+//
+// Captions are encoded as their tokens alone. The emphasis weights a prompt's
+// (parentheses:1.2) carry are applied by the cached path after the encoders;
+// here the syntax is still parsed out of the text but every token weighs 1,
+// as the reference trainers treat captions unless asked otherwise.
+// ---------------------------------------------------------------------------
+
+// Both text encoders of this card, resident and pinned for the stage and held
+// read-only like the UNet (ResidentSdxlUnet).
+class ResidentSdxlClips {
+public:
+    explicit ResidentSdxlClips(SDXLPipeline& pipeline)
+        : hold_(pipeline.ensure_vram_for_stage(0, {ComponentKind::CLIP_L, ComponentKind::CLIP_G})) {
+        clip_l_ = pipeline.get_clip_l();
+        clip_g_ = pipeline.get_clip_g();
+        for (const auto token : {pipeline.token_clip_l(), pipeline.token_clip_g()}) {
+            if (token == kNoTenant) throw std::logic_error("training text encoder load published no residency token");
+            hold_.adopt(pipeline.device().index(), token);
+            if (!hold_.holds(token))
+                throw std::runtime_error("training text encoder residency retired before execution pin");
+        }
+        access_l_ = pipeline.access_clip_l({});
+        access_g_ = pipeline.access_clip_g({});
+        if (clip_l_->stream_host || clip_g_->stream_host)
+            throw std::logic_error("training requires resident text encoders");
+    }
+    CLIPLEncoder& clip_l() { return clip_l_; }
+    CLIPGEncoder& clip_g() { return clip_g_; }
+private:
+    TenancyPins hold_;
+    CLIPLEncoder clip_l_{nullptr};
+    CLIPGEncoder clip_g_{nullptr};
+    LoraScope access_l_, access_g_;
+};
+
+// What a plan that also holds both encoders adds to one that holds the UNet:
+// their resident bytes and upload, as the text-encode stage's plan declares
+// them for the same prepared weights.
+void add_sdxl_clip_residency(StageResourcePlan& plan, const PreparedSdxlWeights& prepared, const Gpu& card,
+                             const std::vector<ContentKey>& clip_keys) {
+    const auto text = sdxl_text_resource_plans(prepared, PreparedSdxlPrompts{}, card, clip_keys);
+    if (text.empty() || text.front().streamed)
+        throw std::logic_error("SDXL text-encoder plan has no resident alternative");
+    const auto& resident = text.front();
+    plan.retained_components.insert(plan.retained_components.end(), resident.retained_components.begin(),
+                                    resident.retained_components.end());
+    plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, resident.resident_weights_bytes);
+    plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, resident.initial_h2d_bytes);
+    plan.transient_load_bytes = std::max(plan.transient_load_bytes, resident.transient_load_bytes);
+}
+
+// The components a stage that conditions the UNet keeps on its card.
+std::vector<ModelSubkind> sdxl_training_components(bool text_encoders) {
+    if (!text_encoders) return {ModelSubkind::SdxlUnet};
+    return {ModelSubkind::SdxlUnet, ModelSubkind::SdxlClipL, ModelSubkind::SdxlClipG};
+}
+
+std::vector<ContentKey> sdxl_clip_keys(const Stage& stage) {
+    return identity_keys(stage, {ModelSubkind::SdxlClipL, ModelSubkind::SdxlClipG});
+}
+
+constexpr std::int64_t kClipTokens = 77;
+
+// Host token rows of `texts`, each as exactly `chunks` 77-token windows (a
+// short text is padded with the empty prompt's window, a long one cut):
+// row = text * chunks + window.
+struct SdxlTokenRows {
+    torch::Tensor ids_l, ids_g;            // int64 [rows, 77]
+    torch::Tensor eos;                     // fp32 [rows, 77, 1], 1 at CLIP-G's end-of-text token
+};
+
+SdxlTokenRows sdxl_token_rows(const PreparedSdxlPrompts& prompts, const std::vector<std::string>& texts,
+                              int chunks) {
+    const auto& empty = prompts.by_text.at("");
+    if (empty.clip_l.empty() || empty.clip_g.empty())
+        throw std::logic_error("the empty caption has no token window");
+    const auto rows = static_cast<std::int64_t>(texts.size()) * chunks;
+    SdxlTokenRows out;
+    out.ids_l = torch::zeros({rows, kClipTokens}, torch::kLong);
+    out.ids_g = torch::zeros({rows, kClipTokens}, torch::kLong);
+    out.eos = torch::zeros({rows, kClipTokens, 1}, torch::kFloat32);
+    auto* left = out.ids_l.data_ptr<std::int64_t>();
+    auto* right = out.ids_g.data_ptr<std::int64_t>();
+    auto* eos = out.eos.data_ptr<float>();
+    for (std::size_t text = 0; text < texts.size(); ++text) {
+        const auto found = prompts.by_text.find(texts[text]);
+        if (found == prompts.by_text.end()) throw std::logic_error("a training text was not tokenised");
+        const auto& prepared = found->second;
+        for (int window = 0; window < chunks; ++window) {
+            const bool own = static_cast<std::size_t>(window) < prepared.clip_l.size();
+            const auto& l = own ? prepared.clip_l[static_cast<std::size_t>(window)] : empty.clip_l.front();
+            const auto& g = own ? prepared.clip_g[static_cast<std::size_t>(window)] : empty.clip_g.front();
+            if (l.tokens.size() != static_cast<std::size_t>(kClipTokens) || g.tokens.size() != l.tokens.size())
+                throw std::logic_error("a prepared CLIP window is not 77 tokens");
+            const auto row = static_cast<std::int64_t>(text) * chunks + window;
+            // End of text is the largest id of CLIP-G's window (it pads with
+            // 0); the first one, as the encoder's own argmax picks it.
+            std::int64_t last = 0;
+            for (std::int64_t token = 0; token < kClipTokens; ++token) {
+                left[row * kClipTokens + token] = l.tokens[static_cast<std::size_t>(token)];
+                right[row * kClipTokens + token] = g.tokens[static_cast<std::size_t>(token)];
+                if (g.tokens[static_cast<std::size_t>(token)] > g.tokens[static_cast<std::size_t>(last)]) last = token;
+            }
+            eos[row * kClipTokens + last] = 1.0f;
+        }
+    }
+    return out;
+}
+
+// How many windows a text's own tokens take.
+int sdxl_text_chunks(const PreparedSdxlPrompts& prompts, const std::string& text) {
+    return static_cast<int>(prompts.by_text.at(text).clip_l.size());
+}
+
+// Both encoders over token rows of `batch` texts: the cross-attention context
+// [batch, windows * 77, 2048] (CLIP-L's and CLIP-G's penultimate states side
+// by side, a text's windows end to end) and each text's pooled embedding
+// [batch, 1280], which is its first window's. `eos` is in the compute dtype.
+struct SdxlTextOutput {
+    at::Tensor context, pooled;
+};
+
+SdxlTextOutput sdxl_encode_token_rows(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g, const at::Tensor& ids_l,
+    const at::Tensor& ids_g, const at::Tensor& eos, std::int64_t batch) {
+    if (batch <= 0 || ids_l.size(0) % batch || ids_l.sizes() != ids_g.sizes())
+        throw std::logic_error("text token rows do not divide into the batch");
+    const auto windows = ids_l.size(0) / batch;
+    const auto left = clip_l->forward(ids_l, /*return_layer=*/-2);
+    const auto right = clip_g->forward_masked(ids_g, eos, /*return_layer=*/-2);
+    const auto context = at::cat({left, right.first}, -1)
+        .view({batch, windows * kClipTokens, left.size(-1) + right.first.size(-1)});
+    return {context, right.second.view({batch, windows, right.second.size(-1)}).select(1, 0)};
+}
+
+// ---------------------------------------------------------------------------
 // One optimizer step of SDXL. The same expressions run on the resident UNet
 // during a segment and on the Meta shape module while planning it.
 // ---------------------------------------------------------------------------
@@ -1089,6 +1265,34 @@ StepObjective sdxl_objective(SDXLUNet& unet, bool v_prediction, c10::ScalarType 
     objective.predict = [&unet](const at::Tensor& noised, const StepInputs& inputs) {
         if (inputs.size() != kSdxlInputs) throw std::logic_error("SDXL training step expects seven inputs");
         return unet->forward(noised, inputs[kSdxlTimestep], inputs[kSdxlContext], inputs[kSdxlAdded], nullptr);
+    };
+    return objective;
+}
+
+// The same step with the text encoders inside it: the inputs carry token rows
+// in place of a cached context and pooled embedding, and the size
+// conditioning the pooled embedding is joined with.
+enum SdxlTextStepInput : std::size_t {
+    kSdxlIdsL = kStepCommon,   // int64 [B * windows, 77]
+    kSdxlIdsG,                 // int64 [B * windows, 77]
+    kSdxlEos,                  // compute dtype [B * windows, 77, 1]
+    kSdxlSize,                 // fp32 [B, 1536]
+    kSdxlTextTimestep,         // fp32 [B]
+    kSdxlTextInputs
+};
+
+StepObjective sdxl_text_objective(SDXLUNet& unet, CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
+                                  bool v_prediction, c10::ScalarType dtype) {
+    StepObjective objective;
+    objective.kind = v_prediction ? train::Prediction::Velocity : train::Prediction::Epsilon;
+    objective.input_dtype = dtype;
+    objective.predict = [&unet, &clip_l, &clip_g, dtype](const at::Tensor& noised, const StepInputs& inputs) {
+        if (inputs.size() != kSdxlTextInputs)
+            throw std::logic_error("SDXL text-encoder training step expects nine inputs");
+        const auto text = sdxl_encode_token_rows(clip_l, clip_g, inputs[kSdxlIdsL], inputs[kSdxlIdsG],
+                                                 inputs[kSdxlEos], noised.size(0));
+        const auto added = at::cat({text.pooled.to(at::kFloat), inputs[kSdxlSize]}, -1).to(dtype);
+        return unet->forward(noised, inputs[kSdxlTextTimestep], text.context, added, nullptr);
     };
     return objective;
 }
@@ -1176,7 +1380,9 @@ std::vector<std::size_t> segment_pool_prewarm(const TrainDataset& dataset, int b
 std::vector<std::pair<bool, bool>> train_plan_modes(const TrainParams& params) {
     std::vector<std::pair<bool, bool>> modes;
     if (params.deterministic) return {{false, true}};
-    if (training_tuning().cuda_graph) {
+    // (No captured step with Anima's LLM adapter in it: the text rows a step
+    // reads are as long as its captions, and a graph's inputs are fixed.)
+    if (training_tuning().cuda_graph && !train::trains_llm_adapter(params)) {
         modes.emplace_back(true, false);
         modes.emplace_back(true, true);
     }
@@ -1193,17 +1399,28 @@ std::vector<std::pair<bool, bool>> train_plan_modes(const TrainParams& params) {
 // graph's durable storage, plus the fixed inputs each graph reads. The eager
 // workspace stays in the plan: a step runs eagerly whenever its capture has
 // to wait, and a card must be able to hold both.
+//
+// `meta_inputs(shape, variant)` gives a step's inputs. A family whose steps
+// of one batch shape differ in the sizes of other inputs (Anima with its LLM
+// adapter in the step: every caption has its own token counts) names
+// `variants` input sets that between them bound every such step, and each
+// replayed step runs all of them; a captured graph has no such freedom, so
+// that family offers none.
 void replay_training_plan(const TrainDataset& dataset, int begin, int end,
     const TrainOptimizerSpec& optimizer, const TrainState& layout, train::DeviceState& device,
     const std::unordered_map<std::string, const void*>& modules, c10::ScalarType dtype, bool graph,
-    const std::function<StepInputs(const TrainBatchShape&)>& meta_inputs, const StepObjective& objective) {
+    const std::function<StepInputs(const TrainBatchShape&, int)>& meta_inputs, const StepObjective& objective,
+    int variants = 1) {
     auto* scope = MetaOperatorPlanningScope::current();
     if (!scope) throw std::logic_error("a training plan replays inside an operator-planning scope");
+    if (graph && variants != 1) throw std::logic_error("a captured training step has one input geometry");
     auto& plan = scope->plan();
     const auto step = [&](const TrainBatchShape& shape) {
-        const auto inputs = meta_inputs(shape);
-        train::set_step_hyper(optimizer, device, optimizer.lr, 0);
-        train_step(optimizer, layout, device, modules, dtype, inputs, objective);
+        for (int variant = 0; variant < variants; ++variant) {
+            const auto inputs = meta_inputs(shape, variant);
+            train::set_step_hyper(optimizer, device, optimizer.lr, 0);
+            train_step(optimizer, layout, device, modules, dtype, inputs, objective);
+        }
     };
     {
         // The pool the segment starts with (several shapes only): found in a
@@ -1219,7 +1436,7 @@ void replay_training_plan(const TrainDataset& dataset, int begin, int end,
     int replayed = 0;
     replay_segment_schedule(dataset, begin, end, [&](const TrainBatchShape& shape) {
         step(shape);
-        ++replayed;
+        replayed += variants;
     });
     if (training_tuning().pool_trace) {
         // Free slots only: the state vectors hold theirs for the whole stage.
@@ -1244,7 +1461,7 @@ void replay_training_plan(const TrainDataset& dataset, int begin, int end,
     std::vector<StepInputs> fixed_inputs;
     std::size_t storage = 0;
     for (const auto& shape : shapes) {
-        const auto inputs = meta_inputs(shape);
+        const auto inputs = meta_inputs(shape, 0);
         StepInputs fixed;
         for (const auto& input : inputs) fixed.push_back(at::empty_like(input));
         MetaAllocationTraceScope pool(512, true);
@@ -1266,7 +1483,7 @@ void replay_training_plan(const TrainDataset& dataset, int begin, int end,
 // Replays complete optimizer steps (forward, loss, backward, update) of the
 // segment on Meta, with the trainable state inside the trace.
 std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeights& prepared,
-    const TrainJob& job, const Gpu& card, int begin, int end) {
+    const TrainJob& job, const Gpu& card, int begin, int end, const std::vector<ContentKey>& clip_keys) {
     const auto& params = job.train();
     const auto& run = *job.run();
     TrainState layout;
@@ -1279,6 +1496,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
     }
     const auto dtype = prepared.inference_dtype;
     const std::int64_t tokens = 77LL * params.max_chunks;
+    const bool text_encoders = train::trains_text_encoders(params);
     std::vector<StageResourcePlan> alternatives;
     // Alternatives, each replayed exactly: every block's activations kept for
     // backward, or blocks checkpointed (less memory, one more forward); and
@@ -1291,7 +1509,14 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
             + ":adapter=" + params.adapter.type + ":rank=" + std::to_string(params.adapter.rank)
             + kCheckpointTag + (checkpoint ? "1" : "0") + kGraphTag + (graph ? "1" : "0");
         plan.forward_count = static_cast<std::uint64_t>(std::max(1, end - begin));
-        const auto modules = train::adapter_modules(*model, layout);
+        SdxlClipShapes clips;
+        if (text_encoders) {
+            clips = make_sdxl_clip_shapes(dtype);
+            add_sdxl_clip_residency(plan, prepared, card, clip_keys);
+            plan.representation += ":te=1";
+        }
+        const auto modules = train::adapter_modules(train::TrainModules{&*model,
+            text_encoders ? &*clips.clip_l : nullptr, text_encoders ? &*clips.clip_g : nullptr}, layout);
         train::CheckpointingScope checkpointing(checkpoint);
         train::DeterministicScope deterministic(params.deterministic);
         MetaAllocationTraceScope trace(512, true);
@@ -1300,8 +1525,25 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
         const auto meta = at::TensorOptions().device(at::kMeta);
         auto device = train::make_meta_state(layout, params.optimizer);
         train::prepare_dora(layout, params.optimizer, device, modules, /*initialise=*/begin == 0);
-        const auto meta_inputs = [&](const TrainBatchShape& shape) {
+        const auto meta_inputs = [&](const TrainBatchShape& shape, int) -> StepInputs {
             const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
+            if (text_encoders) {
+                const std::int64_t rows = batch * params.max_chunks;
+                std::vector<at::Tensor> sizes;
+                for (std::int64_t row = 0; row < batch; ++row)
+                    sizes.push_back(make_size_cond(torch::Device(at::kMeta), shape.height, shape.width, 0, 0,
+                                                   shape.height, shape.width));
+                // In SdxlTextStepInput order.
+                return {at::empty({batch, 4, h, w}, meta.dtype(at::kFloat)),        // latents
+                        at::empty({batch, 4, h, w}, meta.dtype(at::kFloat)),        // noise
+                        at::empty({batch}, meta.dtype(at::kFloat)),                 // sigma
+                        at::empty({batch}, meta.dtype(at::kFloat)),                 // weight
+                        at::empty({rows, kClipTokens}, meta.dtype(at::kLong)),      // CLIP-L ids
+                        at::empty({rows, kClipTokens}, meta.dtype(at::kLong)),      // CLIP-G ids
+                        at::empty({rows, kClipTokens, 1}, meta.dtype(dtype)),       // end-of-text mask
+                        at::cat(sizes, 0),                                          // size conditioning
+                        at::empty({batch}, meta.dtype(at::kFloat))};                // timestep
+            }
             SdxlTrainBatch inputs;
             inputs.latents = at::empty({batch, 4, h, w}, meta.dtype(at::kFloat));
             inputs.context = at::empty({batch, tokens, 2048}, meta.dtype(dtype));
@@ -1316,7 +1558,9 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
             inputs.weight = at::empty({batch}, meta.dtype(at::kFloat));
             return inputs.tensors();
         };
-        const auto objective = sdxl_objective(model, prepared.checkpoint->v_pred, dtype);
+        const auto objective = text_encoders
+            ? sdxl_text_objective(model, clips.clip_l, clips.clip_g, prepared.checkpoint->v_pred, dtype)
+            : sdxl_objective(model, prepared.checkpoint->v_pred, dtype);
         replay_training_plan(*run.dataset, begin, end, params.optimizer, layout, device, modules, dtype,
                              graph, meta_inputs, objective);
         const auto separated = plan.library_workspace_bytes;
@@ -1332,14 +1576,14 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
 class SdxlTrainSegmentStage final : public Stage {
 public:
     SdxlTrainSegmentStage(JobId job, SchedulingClass scheduling, ModelRef model,
-                          const std::vector<OutputRef>& after, int begin, int end)
+                          const std::vector<OutputRef>& after, int begin, int end, bool text_encoders)
         : Stage(std::move(job), "train_sdxl_segment", scheduling, std::move(model)),
-          begin_(begin), end_(end) {
+          begin_(begin), end_(end), text_encoders_(text_encoders) {
         for (const auto& ref : after) declare_after(ref);
     }
     StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return identity_keys(*this, {ModelSubkind::SdxlUnet});
+        return identity_keys(*this, sdxl_training_components(text_encoders_));
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
@@ -1353,7 +1597,7 @@ public:
             + ":" + std::to_string(at::globalContext().deterministicCuDNN())
             + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
         return cached_resource_plans(key, [&] {
-            return sdxl_train_segment_plans(*prepared, *job, card, begin_, end_);
+            return sdxl_train_segment_plans(*prepared, *job, card, begin_, end_, sdxl_clip_keys(*this));
         });
     }
 
@@ -1385,15 +1629,32 @@ public:
         const bool v_prediction = prepared->checkpoint->v_pred;
         const std::int64_t tokens = 77LL * params.max_chunks;
 
+        // A request that trains the text encoders runs them inside the step.
+        std::optional<ResidentSdxlClips> clips;
+        std::shared_ptr<const PreparedSdxlPrompts> prompts;
+        if (text_encoders_) {
+            clips.emplace(*pipeline);
+            std::lock_guard lock(run->mu);
+            prompts = run->sdxl_prompts;
+            if (!prompts) throw std::logic_error("training segment lost its tokenised captions");
+        }
+        const train::TrainModules models{&*unet, clips ? &*clips->clip_l() : nullptr,
+                                         clips ? &*clips->clip_g() : nullptr};
+        const auto objective = clips
+            ? sdxl_text_objective(unet, clips->clip_l(), clips->clip_g(), v_prediction, dtype)
+            : sdxl_objective(unet, v_prediction, dtype);
+
         train::CheckpointingScope checkpointing(committed_plan_checkpoints());
         train::DeterministicScope deterministic(params.deterministic);
-        run_training_steps(*job, *unet, device, dtype, begin_, end_, lane.card().cuda_index(),
+        run_training_steps(*job, models, device, dtype, begin_, end_, lane.card().cuda_index(),
                            [&](const TrainStep& step) -> StepInputs {
             const auto& bucket = dataset.buckets[static_cast<std::size_t>(step.bucket)];
             const auto batch = static_cast<std::int64_t>(step.images.size());
 
-            // Host side of the step: gather cached rows, sample timesteps.
+            // Host side of the step: gather cached rows (or, with the text
+            // encoders in the step, each row's caption), sample timesteps.
             std::vector<torch::Tensor> latents, sequences, pooled;
+            std::vector<std::string> captions;
             std::vector<float> sigmas, timesteps, weights;
             std::mt19937_64 rng(step.seed ^ 0x7153d5a5ULL);
             {
@@ -1403,6 +1664,11 @@ public:
                     const bool flipped = step.flipped[row] && run->latents_flipped.size() > image
                         && run->latents_flipped[image].defined();
                     latents.push_back(flipped ? run->latents_flipped[image] : run->latents[image]);
+                    if (clips) {
+                        captions.push_back(step.variants[row] < 0 ? std::string()
+                            : run->caption_variants[image].at(static_cast<std::size_t>(step.variants[row])));
+                        continue;
+                    }
                     const auto& text = step.variants[row] < 0 ? run->empty_text
                         : run->text[image].at(static_cast<std::size_t>(step.variants[row]));
                     sequences.push_back(text.sequence);
@@ -1428,6 +1694,26 @@ public:
                 weights.push_back(static_cast<float>(weight));
             }
 
+            if (clips) {
+                const auto rows = sdxl_token_rows(*prompts, captions, params.max_chunks);
+                std::vector<at::Tensor> sizes;
+                for (std::size_t row = 0; row < step.images.size(); ++row) {
+                    const auto& image = dataset.images[static_cast<std::size_t>(step.images[row])];
+                    sizes.push_back(make_size_cond(device, image.height, image.width, image.crop_top,
+                                                   image.crop_left, bucket.height, bucket.width));
+                }
+                const auto clean = transfer_prepared_tensor(torch::stack(latents, 0), device).to(at::kFloat);
+                // In SdxlTextStepInput order.
+                return {clean,
+                        training_noise(params.noise, clean.sizes(), step, device),
+                        transfer_prepared_tensor(torch::tensor(sigmas), device),
+                        transfer_prepared_tensor(torch::tensor(weights), device),
+                        transfer_prepared_tensor(rows.ids_l, device),
+                        transfer_prepared_tensor(rows.ids_g, device),
+                        transfer_prepared_tensor(rows.eos.to(dtype), device),
+                        at::cat(sizes, 0),
+                        transfer_prepared_tensor(torch::tensor(timesteps), device)};
+            }
             SdxlTrainBatch inputs;
             inputs.latents = transfer_prepared_tensor(torch::stack(latents, 0), device).to(at::kFloat);
             inputs.context = transfer_prepared_tensor(torch::stack(sequences, 0), device).to(dtype);
@@ -1446,10 +1732,11 @@ public:
             inputs.timestep = transfer_prepared_tensor(torch::tensor(timesteps), device);
             inputs.weight = transfer_prepared_tensor(torch::tensor(weights), device);
             return inputs.tensors();
-        }, sdxl_objective(unet, v_prediction, dtype));
+        }, objective);
     }
 private:
     int begin_, end_;
+    bool text_encoders_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1471,15 +1758,15 @@ at::Tensor sdxl_sample_model(SDXLUNet& unet, const at::Tensor& x, const at::Tens
 class SdxlTrainSampleStage final : public Stage {
 public:
     SdxlTrainSampleStage(JobId job, SchedulingClass scheduling, ModelRef model,
-                         const std::vector<OutputRef>& after, int sample, bool baseline)
+                         const std::vector<OutputRef>& after, int sample, bool baseline, bool text_encoders)
         : Stage(std::move(job), "train_sdxl_preview", scheduling, std::move(model)),
-          sample_(sample), baseline_(baseline) {
+          sample_(sample), baseline_(baseline), text_encoders_(text_encoders) {
         for (const auto& ref : after) declare_after(ref);
         declare_output({0, 1});
     }
     StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return identity_keys(*this, {ModelSubkind::SdxlUnet});
+        return identity_keys(*this, sdxl_training_components(text_encoders_));
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
@@ -1493,9 +1780,16 @@ public:
         {
             std::lock_guard lock(job->run()->mu);
             const auto& run = *job->run();
-            if (run.sample_text.size() <= static_cast<std::size_t>(sample_) || !run.state.initialised)
-                return {};
-            tokens = run.sample_text[static_cast<std::size_t>(sample_)].positive.sequence.size(0);
+            if (!run.state.initialised) return {};
+            if (text_encoders_) {
+                // The prompts are encoded here: their own token windows.
+                if (!run.sdxl_prompts) return {};
+                tokens = kClipTokens * std::max(sdxl_text_chunks(*run.sdxl_prompts, sample.prompt),
+                                                sdxl_text_chunks(*run.sdxl_prompts, sample.negative));
+            } else {
+                if (run.sample_text.size() <= static_cast<std::size_t>(sample_)) return {};
+                tokens = run.sample_text[static_cast<std::size_t>(sample_)].positive.sequence.size(0);
+            }
             layout.slots = run.state.slots;
             layout.adapters = run.state.adapters;
             layout.numel = run.state.numel;
@@ -1503,6 +1797,7 @@ public:
         const auto key = card.uuid() + ":train-preview:" + request.prepared_sdxl->commitment()
             + ":" + std::to_string(sample.width) + "x" + std::to_string(sample.height)
             + ":" + std::to_string(tokens) + ":" + std::to_string(baseline_)
+            + ":" + std::to_string(text_encoders_)
             + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
             + ":" + std::to_string(at::globalContext().deterministicCuDNN())
             + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
@@ -1512,7 +1807,14 @@ public:
             plan.representation = "sdxl-train-preview:" + plan.representation;
             plan.forward_count = static_cast<std::uint64_t>(sample.steps);
             const auto dtype = prepared->inference_dtype;
-            const auto modules = train::adapter_modules(*model, layout);
+            SdxlClipShapes clips;
+            if (text_encoders_) {
+                clips = make_sdxl_clip_shapes(dtype);
+                add_sdxl_clip_residency(plan, *prepared, card, sdxl_clip_keys(*this));
+                plan.representation += ":te=1";
+            }
+            const auto modules = train::adapter_modules(train::TrainModules{&*model,
+                text_encoders_ ? &*clips.clip_l : nullptr, text_encoders_ ? &*clips.clip_g : nullptr}, layout);
             torch::NoGradGuard no_grad;
             MetaAllocationTraceScope trace(512, true);
             MetaOperatorPlanningScope operators(card.cuda_index(), plan,
@@ -1526,11 +1828,24 @@ public:
                 table = train::bind_adapters(layout, device, modules, dtype);
             }
             train::AdapterScope scope(baseline_ ? nullptr : &table);
-            const auto context = at::empty({2, tokens, 2048}, meta.dtype(dtype));
+            at::Tensor context, pooled;
+            if (text_encoders_) {
+                // Both prompts through both encoders, as the stage does.
+                const std::int64_t rows = 2 * tokens / kClipTokens;
+                const auto text = sdxl_encode_token_rows(clips.clip_l, clips.clip_g,
+                    at::empty({rows, kClipTokens}, meta.dtype(at::kLong)),
+                    at::empty({rows, kClipTokens}, meta.dtype(at::kLong)),
+                    at::empty({rows, kClipTokens, 1}, meta.dtype(dtype)), 2);
+                context = text.context;
+                pooled = text.pooled;
+            } else {
+                context = at::empty({2, tokens, 2048}, meta.dtype(dtype));
+                pooled = at::empty({2, 1280}, meta.dtype(dtype));
+            }
             const auto added = at::cat({
-                make_added_cond(at::empty({1, 1280}, meta.dtype(dtype)), sample.height, sample.width, 0, 0,
+                make_added_cond(pooled.narrow(0, 0, 1), sample.height, sample.width, 0, 0,
                                 sample.height, sample.width),
-                make_added_cond(at::empty({1, 1280}, meta.dtype(dtype)), sample.height, sample.width, 0, 0,
+                make_added_cond(pooled.narrow(0, 1, 1), sample.height, sample.width, 0, 0,
                                 sample.height, sample.width)}, 0).to(dtype);
             auto x = at::empty({1, 4, h, w}, meta.dtype(at::kFloat));
             const auto timestep = at::empty({2}, meta.dtype(at::kFloat));
@@ -1561,20 +1876,27 @@ public:
         const auto dtype = pipeline->inference_dtype();
         ResidentSdxlUnet resident(*pipeline);
         auto& unet = resident.unet();
+        std::optional<ResidentSdxlClips> clips;
+        if (text_encoders_) clips.emplace(*pipeline);
 
         TrainState host;
         TrainRun::SampleText text;
+        std::shared_ptr<const PreparedSdxlPrompts> prompts;
         {
             std::lock_guard lock(run->mu);
             host = run->state;
-            text = run->sample_text.at(static_cast<std::size_t>(sample_));
+            if (clips) prompts = run->sdxl_prompts;
+            else text = run->sample_text.at(static_cast<std::size_t>(sample_));
         }
+        if (clips && !prompts) throw std::logic_error("training preview lost its tokenised prompts");
         train::DeviceState state;
         train::AdapterTable table;
         if (!baseline_) {
             state.params = transfer_prepared_tensor(
                 train::inference_params(job->train().optimizer, host), device);
-            table = train::bind_adapters(host, state, train::adapter_modules(*unet, host), dtype);
+            const train::TrainModules models{&*unet, clips ? &*clips->clip_l() : nullptr,
+                                             clips ? &*clips->clip_g() : nullptr};
+            table = train::bind_adapters(host, state, train::adapter_modules(models, host), dtype);
         }
         train::AdapterScope scope(baseline_ ? nullptr : &table);
 
@@ -1586,10 +1908,25 @@ public:
         const bool v_prediction = prepared->checkpoint->v_pred;
         const auto sigmas = build_sigmas(SigmaScheduler::Karras, sample.steps, schedule,
                                          torch::Device(torch::kCPU)).to(torch::kFloat32);
-        const auto context = transfer_prepared_tensor(
-            torch::stack({text.negative.sequence, text.positive.sequence}, 0), device).to(dtype);
-        const auto pooled = transfer_prepared_tensor(
-            torch::stack({text.negative.pooled, text.positive.pooled}, 0), device);
+        at::Tensor context, pooled;
+        if (clips) {
+            // The unconditional and conditional prompts through the encoders
+            // as they now are (as they were, for the baseline), padded to the
+            // longer of the two.
+            const int windows = std::max(sdxl_text_chunks(*prompts, sample.prompt),
+                                         sdxl_text_chunks(*prompts, sample.negative));
+            const auto rows = sdxl_token_rows(*prompts, {sample.negative, sample.prompt}, windows);
+            const auto encoded = sdxl_encode_token_rows(clips->clip_l(), clips->clip_g(),
+                transfer_prepared_tensor(rows.ids_l, device), transfer_prepared_tensor(rows.ids_g, device),
+                transfer_prepared_tensor(rows.eos.to(dtype), device), 2);
+            context = encoded.context;
+            pooled = encoded.pooled;
+        } else {
+            context = transfer_prepared_tensor(
+                torch::stack({text.negative.sequence, text.positive.sequence}, 0), device).to(dtype);
+            pooled = transfer_prepared_tensor(
+                torch::stack({text.negative.pooled, text.positive.pooled}, 0), device);
+        }
         const auto added = at::cat({
             make_added_cond(pooled.narrow(0, 0, 1), sample.height, sample.width, 0, 0, sample.height, sample.width),
             make_added_cond(pooled.narrow(0, 1, 1), sample.height, sample.width, 0, 0, sample.height, sample.width)},
@@ -1618,6 +1955,7 @@ public:
 private:
     int sample_;
     bool baseline_;
+    bool text_encoders_;
 };
 
 class SdxlTrainSampleDecodeStage final : public Stage {
@@ -1966,6 +2304,78 @@ StepObjective anima_objective(AnimaDiT& dit) {
     return objective;
 }
 
+// ---------------------------------------------------------------------------
+// The LLM adapter inside the step (Anima's `llm` adapter target). The context
+// is then not cached: a step's inputs are, after the common four, each
+// sample's text rows as the text cache holds them -- the Qwen3 hidden states
+// [1, Nq, 1024], the T5 ids [1, Nt] and their weights [1, Nt], every caption
+// at its own lengths -- and the adapter turns them into the context there,
+// with the step's adapters bound. Previews do the same for their prompts.
+// ---------------------------------------------------------------------------
+constexpr std::size_t kAnimaTextRowInputs = 3;
+
+// The contexts of text rows starting at inputs[first], one sample each.
+at::Tensor anima_contexts(AnimaDiT& dit, const StepInputs& inputs, std::size_t first, std::int64_t batch) {
+    if (inputs.size() != first + kAnimaTextRowInputs * static_cast<std::size_t>(batch))
+        throw std::logic_error("Anima LLM-adapter step expects three text inputs per sample");
+    std::vector<at::Tensor> contexts;
+    for (std::int64_t row = 0; row < batch; ++row) {
+        const auto at_row = first + kAnimaTextRowInputs * static_cast<std::size_t>(row);
+        contexts.push_back(dit->compute_context(inputs[at_row], inputs[at_row + 1], inputs[at_row + 2]));
+    }
+    return contexts.size() == 1 ? contexts.front() : at::cat(contexts, 0);
+}
+
+StepObjective anima_llm_objective(AnimaDiT& dit) {
+    StepObjective objective;
+    objective.kind = train::Prediction::Flow;
+    objective.input_dtype = at::kFloat;
+    objective.predict = [&dit](const at::Tensor& noised, const StepInputs& inputs) {
+        return dit->forward_with_context(noised, inputs[kStepSigma],
+                                         anima_contexts(dit, inputs, kStepCommon, noised.size(0)));
+    };
+    return objective;
+}
+
+// Token counts (Qwen3, T5) of a prepared prompt: the lengths of its text rows.
+using AnimaTextLengths = std::pair<std::int64_t, std::int64_t>;
+
+AnimaTextLengths anima_text_lengths(const PreparedAnimaText& prompts, std::size_t prompt) {
+    const auto& prepared = prompts.prompts.at(prompt);
+    return {static_cast<std::int64_t>(prepared.qwen_ids.size()), static_cast<std::int64_t>(prepared.t5_ids.size())};
+}
+
+// Meta text rows of one sample at `lengths`, in the order a step carries them.
+void append_meta_text_rows(StepInputs& inputs, const AnimaTextLengths& lengths) {
+    const auto meta = at::TensorOptions().device(at::kMeta);
+    inputs.push_back(at::empty({1, lengths.first, 1024}, meta.dtype(at::kBFloat16)));
+    inputs.push_back(at::empty({1, lengths.second}, meta.dtype(at::kLong)));
+    inputs.push_back(at::empty({1, lengths.second}, meta.dtype(at::kFloat)));
+}
+
+// A sample's text rows on the card, likewise.
+void append_text_rows(StepInputs& inputs, const TrainRun::AnimaTextRow& row, const torch::Device& device) {
+    if (!row.qh.defined() || !row.t5.defined() || !row.t5w.defined())
+        throw std::logic_error("Anima LLM-adapter step lost its cached text rows");
+    inputs.push_back(transfer_prepared_tensor(row.qh, device));
+    inputs.push_back(transfer_prepared_tensor(row.t5, device));
+    inputs.push_back(transfer_prepared_tensor(row.t5w, device));
+}
+
+// Declares the LLM adapter's attention geometries for every text length in
+// `lengths` (an undeclared geometry is refused at execution), in a pool of
+// its own so the caller's replay is not disturbed. Run as a training step
+// runs it: the attention a step takes is not the one generation may take.
+void declare_llm_adapter_geometries(AnimaDiT& dit, const std::set<AnimaTextLengths>& lengths) {
+    train::StageThreadAutograd autograd;
+    MetaAllocationTraceScope pool(512, true);
+    const auto meta = at::TensorOptions().device(at::kMeta);
+    for (const auto& [qwen, t5] : lengths)
+        [[maybe_unused]] const auto context = dit->compute_context(
+            at::empty({1, qwen, 1024}, meta.dtype(at::kBFloat16)),
+            at::empty({1, t5}, meta.dtype(at::kLong)), at::empty({1, t5}, meta.dtype(at::kFloat)));
+}
+
 class AnimaTrainSegmentStage final : public Stage {
 public:
     AnimaTrainSegmentStage(JobId job, SchedulingClass scheduling, ModelRef model,
@@ -1996,8 +2406,32 @@ public:
         const auto shape_key = train_segment_shape_key(dataset, begin_, end_);
         const auto request = train_request(*job, this);
         const auto& params = job->train();
+        // With the LLM adapter in the step: the text lengths of every caption
+        // a step may read (the empty one included). Two input sets bound them
+        // all: the longest of each, and the longest Qwen3 row with the
+        // shortest T5 row, whose context has the most padding appended.
+        const bool llm = train::trains_llm_adapter(params);
+        std::set<AnimaTextLengths> lengths;
+        if (llm) {
+            std::lock_guard lock(job->run()->mu);
+            const auto& run = *job->run();
+            if (!run.anima_prompts) return {};
+            lengths.insert(anima_text_lengths(*run.anima_prompts, run.anima_empty_prompt));
+            for (const auto& variants : run.anima_variant_prompt)
+                for (const auto prompt : variants) lengths.insert(anima_text_lengths(*run.anima_prompts, prompt));
+        }
+        AnimaTextLengths longest{0, 0}, most_padded{0, 0};
+        if (llm) {
+            most_padded.second = lengths.begin()->second;
+            for (const auto& [qwen, t5] : lengths) {
+                longest.first = std::max(longest.first, qwen);
+                longest.second = std::max(longest.second, t5);
+                most_padded.second = std::min(most_padded.second, t5);
+            }
+            most_padded.first = longest.first;
+        }
         return with_anima_dit_weights(cached_resource_plans(anima_plan_key(card, *host, "train-segment" + shape_key
-            + ":" + params.adapter.type + ":" + std::to_string(params.adapter.rank)), [&] {
+            + ":" + params.adapter.type + ":" + std::to_string(params.adapter.rank) + ":llm=" + std::to_string(llm)), [&] {
             std::vector<StageResourcePlan> alternatives;
             for (const auto& [graph, checkpoint] : train_plan_modes(params)) {
             AnimaPipeline::ComponentPlanRequest components;
@@ -2016,17 +2450,33 @@ public:
                 const auto meta = at::TensorOptions().device(at::kMeta);
                 auto device = train::make_meta_state(layout, params.optimizer);
                 train::prepare_dora(layout, params.optimizer, device, modules, /*initialise=*/begin_ == 0);
-                const auto meta_inputs = [&](const TrainBatchShape& shape) -> StepInputs {
+                const auto meta_inputs = [&](const TrainBatchShape& shape, int variant) -> StepInputs {
                     const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
-                    return {at::empty({batch, 16, h, w}, meta.dtype(at::kFloat)),       // x0
-                            at::empty({batch, 16, h, w}, meta.dtype(at::kFloat)),       // noise
-                            at::empty({batch}, meta.dtype(at::kFloat)),                 // sigma
-                            at::empty({batch}, meta.dtype(at::kFloat)),                 // weight
-                            at::empty({batch, 512, 1024}, meta.dtype(at::kBFloat16))};  // context
+                    StepInputs inputs{at::empty({batch, 16, h, w}, meta.dtype(at::kFloat)),       // x0
+                                      at::empty({batch, 16, h, w}, meta.dtype(at::kFloat)),       // noise
+                                      at::empty({batch}, meta.dtype(at::kFloat)),                 // sigma
+                                      at::empty({batch}, meta.dtype(at::kFloat))};                // weight
+                    if (!llm) {
+                        inputs.push_back(at::empty({batch, 512, 1024}, meta.dtype(at::kBFloat16)));   // context
+                        return inputs;
+                    }
+                    for (std::int64_t row = 0; row < batch; ++row)
+                        append_meta_text_rows(inputs, variant == 0 ? longest : most_padded);
+                    return inputs;
                 };
-                const auto objective = anima_objective(dit);
+                if (llm) {
+                    // Every caption's own lengths, for the adapter's attention.
+                    auto& plan = MetaOperatorPlanningScope::current()->plan();
+                    const auto operations = plan.compute_operations;
+                    const auto invocations = plan.operator_invocations;
+                    declare_llm_adapter_geometries(dit, lengths);
+                    plan.compute_operations = operations;
+                    plan.operator_invocations = invocations;
+                }
+                const auto objective = llm ? anima_llm_objective(dit) : anima_objective(dit);
                 replay_training_plan(dataset, begin_, end_, params.optimizer, layout, device, modules,
-                                     at::kBFloat16, graph, meta_inputs, objective);
+                                     at::kBFloat16, graph, meta_inputs, objective,
+                                     llm && longest != most_padded ? 2 : 1);
                 graph_storage = MetaOperatorPlanningScope::current()->plan().graph_storage_bytes;
                 prewarm = MetaOperatorPlanningScope::current()->plan().workspace_prewarm;
             };
@@ -2056,12 +2506,14 @@ public:
         record_module_stream(*dit, pipeline->device());
         const auto device = pipeline->device();
         const auto dtype = pipeline->inference_dtype();
+        const bool llm = train::trains_llm_adapter(params);
         train::CheckpointingScope checkpointing(committed_plan_checkpoints());
         train::DeterministicScope deterministic(params.deterministic);
-        run_training_steps(*job, *dit, device, dtype, begin_, end_, lane.card().cuda_index(),
+        run_training_steps(*job, train::TrainModules{&*dit}, device, dtype, begin_, end_, lane.card().cuda_index(),
                            [&](const TrainStep& step) -> StepInputs {
             const auto batch = static_cast<std::int64_t>(step.images.size());
             std::vector<torch::Tensor> latents, contexts;
+            std::vector<TrainRun::AnimaTextRow> text_rows;
             {
                 std::lock_guard lock(run->mu);
                 for (std::size_t row = 0; row < step.images.size(); ++row) {
@@ -2069,6 +2521,13 @@ public:
                     const bool flipped = step.flipped[row] && run->latents_flipped.size() > image
                         && run->latents_flipped[image].defined();
                     latents.push_back(flipped ? run->latents_flipped[image] : run->latents[image]);
+                    if (llm) {
+                        // The caption's text-encoder rows; the adapter runs in the step.
+                        const auto prompt = step.variants[row] < 0 ? run->anima_empty_prompt
+                            : run->anima_variant_prompt.at(image).at(static_cast<std::size_t>(step.variants[row]));
+                        text_rows.push_back(run->anima_text_rows.at(prompt));
+                        continue;
+                    }
                     const auto& text = step.variants[row] < 0 ? run->empty_text
                         : run->text[image].at(static_cast<std::size_t>(step.variants[row]));
                     contexts.push_back(text.sequence);
@@ -2091,7 +2550,8 @@ public:
                 sigmas.push_back(static_cast<float>(sigma));
             }
             const auto x0 = transfer_prepared_tensor(torch::stack(latents, 0), device).to(at::kFloat);
-            const auto context = transfer_prepared_tensor(torch::stack(contexts, 0), device).to(dtype);
+            at::Tensor context;
+            if (!llm) context = transfer_prepared_tensor(torch::stack(contexts, 0), device).to(dtype);
             const auto noise = training_noise(params.noise, x0.sizes(), step, device);
             const auto sigma = transfer_prepared_tensor(torch::tensor(sigmas), device);
             // Every sample weighs the same, but for regularisation images.
@@ -2100,8 +2560,14 @@ public:
                 weights.push_back(run->dataset->images[static_cast<std::size_t>(image)].regularisation
                     ? static_cast<float>(params.prior_weight) : 1.0f);
             const auto weight = transfer_prepared_tensor(torch::tensor(weights), device);
-            return {x0, noise, sigma, weight, context};
-        }, anima_objective(dit));
+            StepInputs inputs{x0, noise, sigma, weight};
+            if (llm) {
+                for (const auto& row : text_rows) append_text_rows(inputs, row, device);
+                return inputs;
+            }
+            inputs.push_back(context);
+            return inputs;
+        }, llm ? anima_llm_objective(dit) : anima_objective(dit));
     }
 private:
     int begin_, end_;
@@ -2127,6 +2593,10 @@ public:
         const auto host = anima_host(*this);
         if (!host || !host->anima_dit_weights || !host->anima_dit_weights->snapshot()) return {};
         const auto& sample = job->train().samples.at(static_cast<std::size_t>(sample_));
+        // With the LLM adapter trained, the stage computes both prompts'
+        // contexts itself, at their own text lengths.
+        const bool llm = train::trains_llm_adapter(job->train());
+        AnimaTextLengths positive{0, 0}, negative{0, 0};
         TrainState layout;
         {
             std::lock_guard lock(job->run()->mu);
@@ -2135,11 +2605,20 @@ public:
             layout.slots = run.state.slots;
             layout.adapters = run.state.adapters;
             layout.numel = run.state.numel;
+            if (llm) {
+                if (!run.anima_prompts || run.anima_sample_prompt.size() <= static_cast<std::size_t>(sample_))
+                    return {};
+                const auto& prompts = run.anima_sample_prompt[static_cast<std::size_t>(sample_)];
+                positive = anima_text_lengths(*run.anima_prompts, prompts.first);
+                negative = anima_text_lengths(*run.anima_prompts, prompts.second);
+            }
         }
         const auto request = train_request(*job, this);
         return with_anima_dit_weights(cached_resource_plans(anima_plan_key(card, *host, "train-preview:"
             + std::to_string(sample.width) + "x" + std::to_string(sample.height)
-            + ":" + std::to_string(baseline_)), [&] {
+            + ":" + std::to_string(baseline_) + ":llm=" + std::to_string(llm)
+            + ":" + std::to_string(positive.first) + "," + std::to_string(positive.second)
+            + ":" + std::to_string(negative.first) + "," + std::to_string(negative.second)), [&] {
             AnimaPipeline::ComponentPlanRequest components;
             components.label = op_tag();
             components.dit = true;
@@ -2156,10 +2635,20 @@ public:
                 }
                 train::AdapterScope scope(baseline_ ? nullptr : &table);
                 auto x = at::empty({1, 16, sample.height / 8, sample.width / 8}, meta.dtype(at::kFloat));
-                const auto context = at::empty({1, 512, 1024}, meta.dtype(at::kBFloat16));
+                at::Tensor context, negative_context;
+                if (llm) {
+                    StepInputs rows;
+                    append_meta_text_rows(rows, positive);
+                    append_meta_text_rows(rows, negative);
+                    context = dit->compute_context(rows[0], rows[1], rows[2]);
+                    negative_context = dit->compute_context(rows[3], rows[4], rows[5]);
+                } else {
+                    context = at::empty({1, 512, 1024}, meta.dtype(at::kBFloat16));
+                    negative_context = context;
+                }
                 const auto sigma = at::empty({1}, meta.dtype(at::kFloat));
                 const auto conditional = dit->forward_with_context(x, sigma, context);
-                const auto unconditional = dit->forward_with_context(x, sigma, context);
+                const auto unconditional = dit->forward_with_context(x, sigma, negative_context);
                 x = x + (unconditional + (conditional - unconditional) * sample.cfg) * 1.0;
                 output = x;
             };
@@ -2182,12 +2671,20 @@ public:
         record_module_stream(*dit, pipeline->device());
         const auto device = pipeline->device();
         const auto dtype = pipeline->inference_dtype();
+        const bool llm = train::trains_llm_adapter(job->train());
         TrainState host;
         TrainRun::SampleText text;
+        TrainRun::AnimaTextRow positive_rows, negative_rows;
         {
             std::lock_guard lock(run->mu);
             host = run->state;
-            text = run->sample_text.at(static_cast<std::size_t>(sample_));
+            if (llm) {
+                const auto& prompts = run->anima_sample_prompt.at(static_cast<std::size_t>(sample_));
+                positive_rows = run->anima_text_rows.at(prompts.first);
+                negative_rows = run->anima_text_rows.at(prompts.second);
+            } else {
+                text = run->sample_text.at(static_cast<std::size_t>(sample_));
+            }
         }
         train::DeviceState state;
         train::AdapterTable table;
@@ -2197,8 +2694,19 @@ public:
             table = train::bind_adapters(host, state, train::adapter_modules(*dit, host), dtype);
         }
         train::AdapterScope scope(baseline_ ? nullptr : &table);
-        const auto positive = transfer_prepared_tensor(text.positive.sequence.unsqueeze(0), device).to(dtype);
-        const auto negative = transfer_prepared_tensor(text.negative.sequence.unsqueeze(0), device).to(dtype);
+        at::Tensor positive, negative;
+        if (llm) {
+            // Both prompts through the LLM adapter as it now is (as it was,
+            // for the baseline).
+            StepInputs rows;
+            append_text_rows(rows, positive_rows, device);
+            append_text_rows(rows, negative_rows, device);
+            positive = dit->compute_context(rows[0], rows[1], rows[2]);
+            negative = dit->compute_context(rows[3], rows[4], rows[5]);
+        } else {
+            positive = transfer_prepared_tensor(text.positive.sequence.unsqueeze(0), device).to(dtype);
+            negative = transfer_prepared_tensor(text.negative.sequence.unsqueeze(0), device).to(dtype);
+        }
         // The model's schedule: t linear from 1 to the shifted floor, s =
         // shift * t / (1 + (shift - 1) t) with shift 3, then a final 0.
         const auto shifted = [](double t) { return 3.0 * t / (1.0 + 2.0 * t); };
@@ -2334,7 +2842,27 @@ void verify_export(const TrainJob& job, const std::filesystem::path& path, const
         auto& base = bases[shape];
         if (!base.defined())
             base = dora && !conv ? torch::randn(shape, generator) * 0.05 : torch::zeros(shape);
-        const auto loaded = baked_lora_row_delta(lora, "lora_unet_", entry.module + ".weight", base);
+        // The row the loader merges this adapter into, by the component's own
+        // key. One part of CLIP-G's fused projection is merged as rows of the
+        // whole [3H, H] weight: the stand-in weight goes in as those rows
+        // (the other parts zero) and the same rows are read back.
+        torch::Tensor loaded;
+        if (const auto part = entry.module.find('#'); part != std::string::npos) {
+            const auto index = std::string("qkv").find(entry.module.at(part + 1));
+            if (entry.component != TrainComponent::ClipG || index == std::string::npos || entry.in != entry.out)
+                throw std::logic_error("training export: malformed fused-projection adapter " + entry.module);
+            const auto place = static_cast<std::int64_t>(index) * entry.out;
+            auto fused = torch::zeros({3 * entry.out, entry.in});
+            fused.narrow(0, place, entry.out).copy_(base);
+            const auto merged_rows = baked_lora_row_delta(lora, "",
+                entry.module.substr(0, part) + ".in_proj_weight", fused, /*clip_g=*/true);
+            if (merged_rows.defined()) loaded = merged_rows.narrow(0, place, entry.out);
+        } else if (entry.component == TrainComponent::ClipG) {
+            loaded = baked_lora_row_delta(lora, "", entry.module + ".weight", base, /*clip_g=*/true);
+        } else {
+            loaded = baked_lora_row_delta(lora, entry.component == TrainComponent::ClipL
+                ? "lora_te1_text_model_" : "lora_unet_", entry.module + ".weight", base);
+        }
         if (!loaded.defined())
             throw std::runtime_error("training export: the LoRA loader does not recognise the adapter of "
                 + entry.module);
@@ -2469,6 +2997,7 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
     };
     const auto denoiser = anima ? ModelSubkind::AnimaDit : ModelSubkind::SdxlUnet;
     const auto vae = anima ? ModelSubkind::AnimaVae : ModelSubkind::SdxlVae;
+    const bool text_encoders = train::trains_text_encoders(train_);
 
     // Stage 0 is the base model's host preparation (the storage preparations
     // above order after index 0).
@@ -2489,9 +3018,14 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
     if (anima) {
         const int text = push_gpu(std::make_shared<AnimaTrainCacheTextStage>(ctx.job_id, scheduling,
             ref(ModelSubkind::AnimaQwen3), OutputRef{prep, 0}));
-        caches.push_back({push_gpu(std::make_shared<AnimaTrainCacheContextStage>(ctx.job_id, scheduling,
+        // (With the LLM adapter in the step the context is not cached:
+        // segments and previews compute it from the text rows.)
+        if (train::trains_llm_adapter(train_)) caches.push_back({text, 0});
+        else caches.push_back({push_gpu(std::make_shared<AnimaTrainCacheContextStage>(ctx.job_id, scheduling,
             ref(denoiser), OutputRef{text, 0})), 0});
-    } else {
+    } else if (!text_encoders) {
+        // (With the text encoders in the step there is nothing to cache:
+        // segments and previews encode their own token rows.)
         caches.push_back({push_gpu(std::make_shared<SdxlTrainCacheTextStage>(ctx.job_id, scheduling,
             ref(ModelSubkind::SdxlClipL), OutputRef{prep, 0})), 0});
     }
@@ -2507,7 +3041,7 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
                 ? push_gpu(std::make_shared<AnimaTrainSampleStage>(ctx.job_id, scheduling, ref(denoiser),
                     after, sample, baseline))
                 : push_gpu(std::make_shared<SdxlTrainSampleStage>(ctx.job_id, scheduling, ref(denoiser),
-                    after, sample, baseline));
+                    after, sample, baseline, text_encoders));
             denoises.push_back({denoise, 0});
             finals.push_back({anima
                 ? push_gpu(std::make_shared<AnimaTrainSampleDecodeStage>(ctx.job_id, scheduling, ref(vae),
@@ -2541,7 +3075,7 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
             ? push_gpu(std::make_shared<AnimaTrainSegmentStage>(ctx.job_id, scheduling, ref(denoiser),
                 ready, begin, end))
             : push_gpu(std::make_shared<SdxlTrainSegmentStage>(ctx.job_id, scheduling, ref(denoiser),
-                ready, begin, end));
+                ready, begin, end, text_encoders));
         ready = {OutputRef{segment, 0}};
         // Preview after the segment that completes a preview epoch, and after the last step.
         const int epochs_done = dataset.steps_per_epoch > 0 ? end / dataset.steps_per_epoch : 0;

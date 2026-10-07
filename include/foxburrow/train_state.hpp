@@ -14,11 +14,30 @@
 
 namespace foxburrow::train {
 
-// Decides which modules of `denoiser` get an adapter and lays every trainable
-// tensor out in the flat vector. Uses shapes only, so it gives the same
-// answer for the Meta shape module a plan replays and the resident module a
-// segment runs. Fills slots, adapters and numel; allocates nothing.
-void layout_adapters(torch::nn::Module& denoiser, const TrainParams& params, TrainState& state);
+// The frozen models of one family a request may adapt. The text encoders are
+// given only when the request trains them (SDXL's `te` target).
+struct TrainModules {
+    torch::nn::Module* denoiser = nullptr;
+    torch::nn::Module* clip_l = nullptr;
+    torch::nn::Module* clip_g = nullptr;
+};
+
+// Whether the request puts adapters on the text encoders, so that they run
+// inside every step instead of once into a cache.
+bool trains_text_encoders(const TrainParams& params);
+// Whether the request puts adapters on Anima's LLM adapter (the `llm` target),
+// so that the cross-attention context is computed inside every step from the
+// cached text-encoder rows instead of once into a cache.
+bool trains_llm_adapter(const TrainParams& params);
+
+// Decides which modules get an adapter and lays every trainable tensor out in
+// the flat vector. Uses shapes only, so it gives the same answer for the Meta
+// shape modules a plan replays and the resident modules a segment runs. Fills
+// slots, adapters and numel; allocates nothing.
+void layout_adapters(const TrainModules& modules, const TrainParams& params, TrainState& state);
+inline void layout_adapters(torch::nn::Module& denoiser, const TrainParams& params, TrainState& state) {
+    layout_adapters(TrainModules{&denoiser}, params, state);
+}
 
 // Allocates and initialises the host masters for a laid-out state (down
 // factors Kaiming-uniform, up factors zero, moments zero), from `seed`.
@@ -61,6 +80,9 @@ at::Tensor inference_params(const TrainOptimizerSpec& spec, const TrainState& st
 struct DeviceState {
     at::Tensor params, grads, m, v;
     at::Tensor decay;                      // 1 where weight decay applies, else 0
+    // Each element's learning rate as a multiple of the step's (TrainSlot::
+    // lr_scale); undefined when every tensor trains at the request's rate.
+    at::Tensor rate;
     std::vector<at::Tensor> aux;           // fp32, OptimizerLayout::aux (TrainState::aux)
     std::vector<at::Tensor> scratch;       // fp32, OptimizerLayout::scratch
     at::Tensor scalars;                    // fp64 [n] (TrainState::scalars); undefined when n is 0
@@ -105,8 +127,15 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
     const std::unordered_map<std::string, const void*>& modules, c10::ScalarType dtype,
     GradientSink* sink = nullptr);
 
-std::unordered_map<std::string, const void*> adapter_modules(torch::nn::Module& denoiser,
+// Every adapter's lookup object (what the base layer finds itself by in the
+// AdapterScope), keyed by adapter_key(entry).
+std::unordered_map<std::string, const void*> adapter_modules(const TrainModules& modules,
                                                               const TrainState& state);
+inline std::unordered_map<std::string, const void*> adapter_modules(torch::nn::Module& denoiser,
+                                                                     const TrainState& state) {
+    return adapter_modules(TrainModules{&denoiser}, state);
+}
+std::string adapter_key(const TrainAdapterEntry& entry);
 
 // DoRA, at the start of every segment (and in its plan's replay): the frozen
 // weights' squared norms per output feature into device.base_norm_sq, which

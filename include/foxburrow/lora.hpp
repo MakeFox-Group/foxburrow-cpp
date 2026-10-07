@@ -127,9 +127,11 @@ std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
 // CPU weight of the row's shape (left untouched). An undefined tensor when
 // the file does not touch that row. For adapter types whose delta does not
 // depend on the base weight. Used to check an exported file against the
-// loader that will later serve it.
+// loader that will later serve it. `clip_g`: the row belongs to SDXL's second
+// text encoder, whose keys and fused attention projection the bake maps
+// itself (the prefix is then unused).
 torch::Tensor baked_lora_row_delta(const std::shared_ptr<const Weights>& lora,
-    const std::string& prefix, const std::string& key, const torch::Tensor& zero);
+    const std::string& prefix, const std::string& key, const torch::Tensor& zero, bool clip_g = false);
 
 struct HostBakeComponentPlan;
 Weights bake_loras_into_component(const Weights& clean,

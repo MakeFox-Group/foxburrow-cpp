@@ -328,12 +328,13 @@ private:
 GenerateParams train_base_request(const TrainParams& params);
 
 struct TrainingTuning {
-    int segment_steps = 50;                // steps per segment before any step time is known
-    int segment_target_seconds = 120;
+    int segment_steps = 200;               // steps per segment before any step time is known
+    int segment_target_seconds = 300;
+    int commit_seconds = 60;               // a segment commits its state this often as it runs
     std::size_t dataset_max_bytes = 4ULL << 30;
     int max_images = 1000;
     int retention_hours = 72;              // unreleased datasets and job files are swept after this
-    bool cuda_graph = false;               // offer the captured-step alternatives ([training] cuda_graph)
+    bool cuda_graph = true;                // offer the captured-step alternatives ([training] cuda_graph)
     int cuda_graph_shapes = 3;             // batch shapes of a segment that get a graph
     std::size_t cuda_graph_unmeasured_bytes = 128ULL << 20;   // driver memory set aside for an unmeasured graph
     int cuda_graph_lifetime = 256;         // step graphs a card builds before it stops offering them

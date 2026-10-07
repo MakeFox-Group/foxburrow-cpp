@@ -769,8 +769,10 @@ max_output_edge = 2048
 # training job exists.
 # [training]
 # dir                    =        # datasets + per-job outputs; default <dirs.cache>/train
-# segment_steps          = 50     # optimizer steps per segment until a step time is observed
-# segment_target_seconds = 120    # 10-600
+# segment_steps          = 200    # optimizer steps per segment until a step time is observed
+#                                 # (a segment also ends wherever a preview is due)
+# segment_target_seconds = 300    # 10-600
+# commit_seconds         = 60     # 5-600: a segment commits its state this often as it runs
 # max_images             = 1000
 # dataset_max_mib        = 4096
 # retention_hours        = 72     # unreleased datasets and job files are removed after this
@@ -778,10 +780,10 @@ max_output_edge = 2048
 # optimizer_kernel       = true   # the optimizer update as a few fused kernels; false = stock operators
 # optimizer_check        = 0      # diagnostic: compare this many fused updates with the stock operators
 # step_digest            = false  # diagnostic: log a digest of every step's prediction and gradients
-# cuda_graph             = false  # offer plan alternatives with each batch shape's step captured as a
-#                                 # CUDA graph (SDXL on a 5090: 203 ms/step against 285; nothing for
-#                                 # Anima). Graphs live for one segment; see config.hpp
-# cuda_graph_shapes      = 3      # batch shapes of one segment that get a graph (each adds a step's pool)
+# cuda_graph             = true   # offer plan alternatives with each batch shape's step captured as a
+#                                 # CUDA graph (SDXL on a 5090: 115 ms/step against 157-250; nothing
+#                                 # for Anima). Graphs live for one segment; see config.hpp
+# cuda_graph_shapes      = 3      # batch shapes of one segment that get a graph
 # cuda_graph_unmeasured_mib = 128 # driver memory set aside for a graph not yet measured in this process
 # cuda_graph_lifetime    = 256    # graphs a card builds between restarts (each leaves ~0.5 MiB behind)
 # plan_only              =        # diagnostic: whole | checkpoint | whole+graph | checkpoint+graph

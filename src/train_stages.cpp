@@ -675,8 +675,11 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
         std::lock_guard lock(run->mu);
         host = run->state;
     }
-    if (host.step != begin)
-        throw std::logic_error("training segment does not start at the committed step");
+    // A segment commits as it goes ([training] commit_seconds), so a retry of
+    // one finds the committed step inside it and goes on from there.
+    if (host.step < begin || host.step >= end)
+        throw std::logic_error("the committed training step is not in this segment");
+    const int first = static_cast<int>(host.step);
     // fp16 gradients underflow without a loss scale; bf16 and fp32 need none.
     const bool scaled = dtype == at::kHalf;
     const auto modules = train::adapter_modules(models, host);
@@ -745,7 +748,7 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
     const auto leave_on_unwind = c10::make_scope_exit(leave_card);
     on_card([&] {
         state = train::make_device_state(host, params.optimizer, device, scaled);
-        train::prepare_dora(host, params.optimizer, state, modules, /*initialise=*/begin == 0);
+        train::prepare_dora(host, params.optimizer, state, modules, /*initialise=*/first == 0);
         // The pool the committed plan starts with (a segment of several shapes).
         if (const auto plan = StageResourcePlanScope::current())
             prewarm_pool(plan->workspace_prewarm, at::TensorOptions().device(device));
@@ -854,14 +857,35 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
         session->synchronize();
     };
 
-    for (int index = begin; index < end; ++index) {
+    // Commit: the host master becomes the state after the steps run so far.
+    // It goes to disk before it is published, so a claim that resumes this
+    // job never finds a step the file does not hold.
+    const auto commit = [&] {
+        on_card([&] { train::commit_device_state(host, state); });
+        train::write_train_state(job.id(), params, host);
+        std::lock_guard lock(run->mu);
+        if (std::find(run->files.begin(), run->files.end(), train::train_state_path(job.id())) == run->files.end())
+            run->files.push_back(train::train_state_path(job.id()));
+        run->state = host;
+    };
+    auto committed_at = segment_begin;
+    const auto commit_every = std::chrono::seconds(std::max(1, training_tuning().commit_seconds));
+
+    for (int index = first; index < end; ++index) {
         throw_if_cancelled();
         const auto& step = dataset.steps[static_cast<std::size_t>(index)];
         const double lr = train::learning_rate(params.optimizer, index, total_steps);
         on_card([&] { run_step(index, step, lr); });
         ++host.step;
         segment_samples += static_cast<std::int64_t>(step.images.size());
-        if ((index - begin) % 10 == 0 || index + 1 == end) on_card([&] {
+        // Inside a long segment the state is committed as it goes, so a
+        // burrow that stops loses at most that much work.
+        if (index + 1 < end && std::chrono::steady_clock::now() - committed_at >= commit_every) {
+            commit();
+            committed_at = std::chrono::steady_clock::now();
+            spdlog::info("[train] job={} committed step={}/{}", job.id(), host.step, total_steps);
+        }
+        if ((index - first) % 10 == 0 || index + 1 == end) on_card([&] {
             // The one place the host waits for the card and learns how the
             // steps since the last read went.
             const auto status = train::read_status(state);
@@ -899,7 +923,7 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
                 publish_train_progress(progress);
             }
         });
-        report_step(index + 1 - begin, end - begin);
+        report_step(index + 1 - begin, end - begin);   // of the whole segment, a resumed one included
     }
 
     if (training_tuning().pool_trace)
@@ -907,8 +931,7 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
             if (auto* arena = fb::FbCudaAllocator::instance().arena(device.index()))
                 log_pool_histogram("stage", job.id(), begin, end, arena->execution_pool_block_sizes(*owner));
 
-    // Commit: the host master becomes the state after this segment.
-    on_card([&] { train::commit_device_state(host, state); });
+    commit();
     const double elapsed_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - segment_begin).count();
     // The state, the graphs and their pool go now (the scope exit above is
@@ -926,18 +949,12 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
             graph_note = fmt::format(" graphs={} driver_free_mib={:.0f} arena_headroom_mib={:.0f}", captured,
                                      free_bytes / 1048576.0, arena->headroom_bytes() / 1048576.0);
     }
-    // The committed state goes to disk before it is published, so a claim
-    // that resumes this job never finds a step the file does not hold.
-    train::write_train_state(job.id(), params, host);
     const auto digest = tensor_digest({host.params});
     std::lock_guard lock(run->mu);
-    if (std::find(run->files.begin(), run->files.end(), train::train_state_path(job.id())) == run->files.end())
-        run->files.push_back(train::train_state_path(job.id()));
-    run->state = std::move(host);
-    run->segment_step_ms.push_back(elapsed_ms / std::max(1, end - begin));
+    run->segment_step_ms.push_back(elapsed_ms / std::max(1, end - first));
     note_train_step_ms(params, run->segment_step_ms.back());
     spdlog::info("[train] job={} segment steps={}..{} elapsed_ms={:.0f} ms_per_step={:.1f} cuda={} state={}{}",
-                 job.id(), begin, end, elapsed_ms, run->segment_step_ms.back(), cuda_index, digest, graph_note);
+                 job.id(), first, end, elapsed_ms, run->segment_step_ms.back(), cuda_index, digest, graph_note);
 }
 
 // Shape twins of SDXL's two text encoders for a layout or a planning replay
@@ -3503,8 +3520,15 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
         const auto previews = preview_set(ready, "final", false);
         ready.insert(ready.end(), previews.begin(), previews.end());
     }
-    for (int begin = first; begin < total; begin += segment_steps_) {
-        const int end = std::min(total, begin + segment_steps_);
+    // A segment ends where a preview is due (the last step of a preview
+    // epoch) and at the last step; the steps between two such points are cut
+    // into equal segments of at most segment_steps_.
+    const int preview_span = !train_.samples.empty() && train_.sample_every_epochs > 0
+        && dataset.steps_per_epoch > 0 ? train_.sample_every_epochs * dataset.steps_per_epoch : 0;
+    for (int begin = first, end = first; begin < total; begin = end) {
+        const int stop = preview_span > 0 ? std::min(total, (begin / preview_span + 1) * preview_span) : total;
+        const int pieces = (stop - begin + segment_steps_ - 1) / segment_steps_;
+        end = begin + (stop - begin + pieces - 1) / pieces;
         const int segment = anima
             ? push_gpu(std::make_shared<AnimaTrainSegmentStage>(ctx.job_id, scheduling, ref(denoiser),
                 ready, begin, end))

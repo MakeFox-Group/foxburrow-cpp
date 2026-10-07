@@ -2254,6 +2254,58 @@ what remains.
     SDXL LoRA whole graph **204 -> 186 ms/step**, with text encoders 281-312,
     LoCon 228-263, Anima 285. `train_adapter_check` has the combined form as
     a case of its own (2.3e-7).
+61. **Graph capture is on by default; a segment's graphs share one pool**
+    (2026-10-07; supersedes the storage and "not done" parts of 8.1.57).
+    - **One capture session per segment**: one stream and one pool that holds
+      the trained state, every step's inputs, the steps that run operator by
+      operator and every graph (`CudaGraphSession::run_in_pool`, and further
+      captures into the same pool on the same stream). A graph's temporaries
+      are blocks the next step of any kind reuses; the graphs replay one at a
+      time and none relies on a tensor another's replay could write (the state
+      is live throughout, and each graph's fixed inputs are refilled before
+      every replay). The alternative therefore costs what the uncaptured one
+      costs plus the fixed inputs: SDXL whole-graph with graphs is **13.1
+      GiB** at 1024 in three buckets (it was 31 GiB and fit no card). The
+      plan declares the replayed pool as graph storage and no workspace.
+    - **The arena cannot grow a pool while a capture is in progress** (it
+      maps no memory then). Anima's first capture needed a block and failed.
+      A shape's steps now run in full until one leaves the pool's block count
+      unchanged (`pool_block_count`), and the next is captured; a shape's
+      fixed inputs are made before its first step, in the plan's replay too.
+    - **A capture that fails** closes the session and with it the pool the
+      state lives in: the stage fails and is retried from the committed
+      state, and that request is offered no graph again in this process.
+    - **Segments are long and commit as they go.** Every segment builds its
+      graphs anew and each destroyed graph leaves driver memory behind
+      (8.1.57), so short segments were the wrong shape: the 5080 run of
+      8.3 was 39 segments. A segment now ends where a preview is due and at
+      the last step, and the steps between are cut into equal pieces of at
+      most `segment_steps` (default 200 before a step time is known,
+      `segment_target_seconds` 300 after). Inside a segment the state is
+      committed to the host master and to disk every `[training]
+      commit_seconds` (60), and a retry or a resumed job starts at the
+      committed step inside the segment. Verified by restarting the burrow in
+      the middle of a 240-step segment after three commits: the resumed job
+      ran 165..240, then the two remaining segments, and exported.
+    - Measured, RTX 5090, 1024 in three buckets, batch 1, rank 16: SDXL
+      **115-117 ms/step** over a 353-step segment (10,200-11,100 nodes per
+      graph, 26-28 MiB of driver memory each) against 157-250 without graphs;
+      the loss follows the uncaptured run of the same request to four digits
+      (0.09090 and 0.09091 against 0.09093 after 400 steps). Anima 294
+      against 284-300: bound by the card, as before. Seven other jobs (text
+      encoders, DoRA, LoCon, LLM adapter, batch 4, Prodigy schedule-free,
+      EMA) with every alternative offered: no overdraft, every export round
+      trip passes.
+    - Still true: a graph lives for one segment; a card builds at most
+      `cuda_graph_lifetime` graphs between restarts and runs without them
+      after that; graphs kept for a whole job (the pool as a tenant of the
+      card between stages) are not built.
+    - **A third outage while testing this, also mine**: 08:09:57-08:16:58
+      (7 minutes). My test script wrote `plan_only = graph` into the local
+      INI, which the daemon refuses, and then waited for a health answer
+      while systemd restarted a process that could not start. The script now
+      checks the value before writing it and stops at once when the daemon
+      is not running after a restart.
 
 ### 8.2 What exists
 
@@ -2286,7 +2338,8 @@ what remains.
 | K-1 GroupNorm(+SiLU) backward (tile mode), K-6 GEGLU backward | done; verified by `[training] kernel_check`. K-1 block mode and the forward rewrite: not started |
 | K-8 adapter as one operator writing into the flat gradient | done with the library's GEMMs: eight launches per low-rank adapter (8.1.60); an owned tensor-core GEMM is not started |
 | Device-side step values (learning rate, loss scale, bias corrections) | done |
-| WP-17 graph capture of a step | reworked (8.1.57): per-segment graphs destroyed synchronously, thread-local capture, driver memory claimed, lifetime cap; captures and replays on both cards; **opt-in** (`cuda_graph`). A shared pool and job-lifetime graphs are not built |
+| WP-17 graph capture of a step | done, on by default (8.1.57, 8.1.61): per-segment graphs in one pool shared with the segment's other work, destroyed synchronously, thread-local capture, driver memory claimed, lifetime cap. Graphs kept for a whole job are not built |
+| In-segment commits, preview-aligned segments | done (8.1.61): `commit_seconds`; a retry or resume starts at the committed step inside a segment |
 | K-11 noise/target and loss kernels | done (8.1.39); verified live on Anima (flow), SDXL epsilon and SDXL v-prediction |
 | fp8 frozen base (WP-14) | done for SDXL by per-layer decode + stock GEMM (8.1.41), same speed as the 16-bit base; Anima waits on generation planning its fp8 (8.1.42) |
 | Multi-shape segments' pool (8.1.27) | done by prewarming (8.1.40) |
@@ -2483,6 +2536,13 @@ while it served production traffic; the training card is exclusive to the job.)
   the dataset's flat inked style from epoch 2 on, the prompt without the
   trigger too; the Anima previews hold the character (colours, goggles,
   jacket, scarf, braids) across three unseen scenes.
+  **With graph capture on by default (8.1.61), RTX 5090, same requests:**
+  SDXL style **320.3 s** wall, twelve 160-step segments all whole-graph with
+  three graphs each, 122.2-125.3 ms/step (the first job after a restart: no
+  step time was known, so segments were 160 steps; with one known they are
+  480). Anima character **568.7 s**: the first segment with graphs at 294.4
+  ms/step, the scheduler then kept the uncaptured whole-graph plan at
+  286.8-289.7. No overdraft; round trips pass; previews as before.
   The SDXL step on the 5090 is not one number: 245-250 ms in the long run
   above, and on 640bdff0 an hour later 165.0-203.6 over 300 steps in 50-step
   segments (76.3 s wall) and **156.9 ms/step** over one 353-step segment

@@ -688,10 +688,17 @@ struct TrainingConfig {
     // Datasets and per-job outputs. Empty = <dirs.cache>/train.
     std::filesystem::path dir;
     // Optimizer steps per segment until a per-step time has been observed.
-    int segment_steps = 50;
+    // A segment also ends wherever a preview is due. Each segment builds its
+    // captured steps anew (cuda_graph), so segments are long and commit as
+    // they go (commit_seconds) rather than short.
+    int segment_steps = 200;
     // Target wall time of one segment. A running stage is reaped after
     // max(5 x its observed p95, 1800 s), so this stays well below that floor.
-    int segment_target_seconds = 120;
+    int segment_target_seconds = 300;
+    // Inside a segment the trained state is committed (to the host master and
+    // to disk) whenever this many seconds have passed since the last commit,
+    // so a burrow that stops loses at most about this much of a long segment.
+    int commit_seconds = 60;
     int max_images = 1000;
     int dataset_max_mib = 4096;
     // A dataset or job directory that was never released (a restart, a result
@@ -705,21 +712,22 @@ struct TrainingConfig {
     bool step_digest = false;              // log a digest of every step's prediction and gradients
     // One optimizer step per batch shape captured as a CUDA graph and
     // replayed, as plan alternatives beside the operator-by-operator step.
-    // Measured 2026-10-07 on an RTX 5090, SDXL at 1024 in three buckets: 203
-    // ms/step with checkpointed blocks and graphs, against 343 checkpointed
-    // and 285 whole without them. Nothing for Anima (424 against 417), whose
-    // step is bound by the card.
+    // Measured 2026-10-07 on an RTX 5090, SDXL LoRA at 1024 in three buckets:
+    // 115-117 ms/step against 157-250 without graphs. Nothing for Anima (294
+    // against 284-300), whose step is bound by the card.
     //
-    // Off by default. What makes it safe to turn on: a graph lives for one
-    // segment and is destroyed on the stage's thread before the stage returns
-    // (graphs left to deferred retirement starved the driver on 2026-10-06);
-    // its driver memory is claimed as the plan's external bytes; and a card
-    // stops building graphs after cuda_graph_lifetime of them, because the
-    // driver does not give back all of a destroyed graph's memory.
-    bool cuda_graph = false;
+    // A segment's graphs share one pool with everything else it puts on the
+    // card, so the alternative costs what the uncaptured one costs. A graph
+    // lives for one segment and is destroyed on the stage's thread before the
+    // stage returns (graphs left to deferred retirement starved the driver on
+    // 2026-10-06); its driver memory is claimed as the plan's external bytes;
+    // and a card stops building graphs after cuda_graph_lifetime of them,
+    // because the driver does not give back all of a destroyed graph's
+    // memory. Off: only the operator-by-operator alternatives are offered.
+    bool cuda_graph = true;
     // How many batch shapes of one segment get a captured graph (the shapes
     // with the most steps in it; the rest run operator by operator). Each
-    // graph has a pool of its own, so every shape adds one step's workspace.
+    // adds its graph's fixed inputs and driver memory.
     int cuda_graph_shapes = 3;
     // Step graphs one card may build between burrow restarts. 0.55 MiB of
     // driver memory stays behind for every SDXL or Anima step graph built and

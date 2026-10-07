@@ -1115,6 +1115,9 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->values.find("dir"); it != s->values.end()) c.training.dir = it->second;
         c.training.segment_steps          = get_or<int>(*s, "segment_steps",          c.training.segment_steps);
         c.training.segment_target_seconds = get_or<int>(*s, "segment_target_seconds", c.training.segment_target_seconds);
+        c.training.commit_seconds         = get_or<int>(*s, "commit_seconds",         c.training.commit_seconds);
+        if (c.training.commit_seconds < 5 || c.training.commit_seconds > 600)
+            throw std::runtime_error("training.commit_seconds must be between 5 and 600");
         c.training.max_images             = get_or<int>(*s, "max_images",             c.training.max_images);
         c.training.dataset_max_mib        = get_or<int>(*s, "dataset_max_mib",        c.training.dataset_max_mib);
         c.training.retention_hours        = get_or<int>(*s, "retention_hours",        c.training.retention_hours);

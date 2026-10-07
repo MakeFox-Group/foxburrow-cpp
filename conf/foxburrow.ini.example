@@ -780,6 +780,9 @@ max_output_edge = 2048
 # kernel_selftest        = false  # diagnostic: test the RMSNorm, SwiGLU and upsample kernels on the card
 #                                 # before the first segment after a start ([train-kernel-selftest] lines)
 # group_norm_cooperative = false  # a training step's group norms as one cooperative launch each
+# adapter_kernel         = false  # a low-rank adapter's two small GEMMs as one owned tensor-core kernel
+#                                 # in each direction, its factor gradients written straight into the
+#                                 # flat gradient: six launches an adapter instead of nine
 # optimizer_kernel       = true   # the optimizer update as a few fused kernels; false = stock operators
 # optimizer_check        = 0      # diagnostic: compare this many fused updates with the stock operators
 # step_digest            = false  # diagnostic: log a digest of every step's prediction and gradients
@@ -791,6 +794,8 @@ max_output_edge = 2048
 # cuda_graph_lifetime    = 256    # graphs a card builds between restarts (each leaves ~0.5 MiB behind)
 # plan_only              =        # diagnostic: whole | checkpoint | checkpoint2 | checkpoint4 |
 #                                 # checkpoint3of4 (every block, every second, every fourth, three of
-#                                 # every four), each optionally followed by +graph
+#                                 # every four) | micro1 | micro2 | micro4 (every block, in micro-batches
+#                                 # of that many samples), each optionally followed by +graph. A request
+#                                 # the named alternative does not exist for is offered all of them
 # pool_trace             = false  # diagnostic: log each segment's pool block sizes, plan and stage
 # pool_trace_mib         = 96     # with pool_trace: also log the call stack of every pool growth this large

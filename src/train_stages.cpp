@@ -320,7 +320,59 @@ struct StepObjective {
     train::Prediction kind = train::Prediction::Epsilon;
     c10::ScalarType input_dtype = at::kFloat;
     std::function<at::Tensor(const at::Tensor& noised, const StepInputs&)> predict;
+    // The inputs of samples [first, first + count) of a step of `batch`
+    // samples, for a step taken as micro-batches. Unset: every input's
+    // leading dimension is a whole number of rows per sample.
+    std::function<StepInputs(const StepInputs&, std::int64_t first, std::int64_t count, std::int64_t batch)> slice;
 };
+
+// A segment's plan alternatives also differ in how many samples of a step go
+// through the denoiser at once: all of them, or micro-batches of this many
+// whose gradients accumulate before the one update (WP-11: a batch a card
+// cannot hold whole still trains on it, as the same steps). 0 = the whole
+// batch. Set by the stage for the committed alternative and by its replay.
+thread_local int micro_batch_size = 0;
+
+class MicroBatchScope {
+public:
+    explicit MicroBatchScope(int size) noexcept : previous_(micro_batch_size) { micro_batch_size = size; }
+    ~MicroBatchScope() { micro_batch_size = previous_; }
+    MicroBatchScope(const MicroBatchScope&) = delete;
+    MicroBatchScope& operator=(const MicroBatchScope&) = delete;
+private:
+    int previous_;
+};
+
+constexpr const char* kMicroTag = ":micro=";
+
+int committed_plan_micro_batch() {
+    const auto plan = StageResourcePlanScope::current();
+    if (!plan) return 0;
+    const auto at = plan->representation.find(kMicroTag);
+    if (at == std::string::npos) return 0;
+    return std::atoi(plan->representation.c_str() + at + std::strlen(kMicroTag));
+}
+
+// Samples [first, first + count) of a step's inputs, with their loss weights
+// scaled by count / batch: a micro-batch's loss is a mean over its own
+// samples, so the micro-batches' losses and gradients then add up to the
+// whole batch's.
+StepInputs micro_batch_inputs(const StepObjective& objective, const StepInputs& inputs, std::int64_t first,
+                              std::int64_t count, std::int64_t batch) {
+    StepInputs part;
+    if (objective.slice) {
+        part = objective.slice(inputs, first, count, batch);
+    } else {
+        for (const auto& input : inputs) {
+            if (input.dim() < 1 || input.size(0) % batch)
+                throw std::logic_error("a step input does not divide into its batch");
+            const auto rows = input.size(0) / batch;
+            part.push_back(input.narrow(0, first * rows, count * rows));
+        }
+    }
+    part[kStepWeight] = part[kStepWeight] * (static_cast<double>(count) / static_cast<double>(batch));
+    return part;
+}
 
 // [training] kernel_check: the noise/target and loss kernels of one step
 // against the operator expressions they replace (autograd for the gradient).
@@ -493,7 +545,20 @@ void train_step(const TrainOptimizerSpec& optimizer, const TrainState& layout,
                              group.peak > 0.0 ? group.checkpoint / group.peak : 0.0);
         }
     }
-    const auto value = step_gradient(layout, state, modules, dtype, inputs, objective);
+    const auto batch = inputs[kStepClean].size(0);
+    at::Tensor value;
+    if (micro_batch_size <= 0 || micro_batch_size >= batch) {
+        value = step_gradient(layout, state, modules, dtype, inputs, objective);
+    } else {
+        // Micro-batches: each one's gradient accumulates into the step's
+        // flat gradient and its (already weighted) loss into the step's.
+        for (std::int64_t first = 0; first < batch; first += micro_batch_size) {
+            const auto count = std::min<std::int64_t>(micro_batch_size, batch - first);
+            const auto loss = step_gradient(layout, state, modules, dtype,
+                micro_batch_inputs(objective, inputs, first, count, batch), objective);
+            value = value.defined() ? value + loss : loss;
+        }
+    }
     train::optimizer_step(optimizer, state, value);
 }
 
@@ -532,7 +597,8 @@ std::vector<TrainBatchShape> train_graph_shapes(const TrainDataset& dataset, int
 // and batch shape (they fix the graph's nodes), and [training]
 // cuda_graph_unmeasured_mib until one has been built.
 std::string train_graph_key(const TrainParams& params, int checkpoint, const TrainBatchShape& shape) {
-    return params.request_digest + ":checkpoint=" + std::to_string(checkpoint) + ":" + std::to_string(shape.width)
+    return params.request_digest + ":checkpoint=" + std::to_string(checkpoint) + ":micro="
+        + std::to_string(micro_batch_size) + ":" + std::to_string(shape.width)
         + "x" + std::to_string(shape.height) + "x" + std::to_string(shape.batch);
 }
 
@@ -1745,8 +1811,14 @@ std::vector<std::size_t> segment_pool_prewarm(const TrainDataset& dataset, int b
     for (int index = begin; index < end; ++index) distinct.insert(train_step_shape(dataset, index));
     if (distinct.size() < 2) return {};
     std::vector<TrainBatchShape> shapes(distinct.begin(), distinct.end());
+    // Largest by what passes through the denoiser at once: of a step taken
+    // in micro-batches, its largest micro-batch. (Ordered by whole batches, a
+    // batch of four in a smaller bucket came before a batch of two in a
+    // larger one, whose micro-batch of two is the larger, and the pool grew
+    // both sets: 6.3 GiB against 3.1.)
     const auto elements = [](const TrainBatchShape& shape) {
-        return static_cast<std::int64_t>(shape.width) * shape.height * shape.batch;
+        const int together = micro_batch_size > 0 ? std::min(shape.batch, micro_batch_size) : shape.batch;
+        return static_cast<std::int64_t>(shape.width) * shape.height * together;
     };
     std::stable_sort(shapes.begin(), shapes.end(), [&](const TrainBatchShape& a, const TrainBatchShape& b) {
         return elements(a) > elements(b);
@@ -1778,33 +1850,64 @@ std::vector<std::size_t> segment_pool_prewarm(const TrainDataset& dataset, int b
 // keeps fewer blocks' activations and runs more blocks' forward twice, so
 // the ones between are what a card takes that cannot hold the whole graph
 // but can hold more than one block of it (WP-6c).
+//
+// Below every block checkpointed there is one more thing to give up: the
+// batch. With more than one sample a step, the same step is also offered as
+// micro-batches of half the batch, a quarter, down to one sample, whose
+// gradients accumulate before the one update (every block checkpointed: the
+// alternatives a card takes only when the whole batch fits it in no form).
 constexpr int kCheckpointPeriods[] = {0, 4, 2, -4, 1};
 
-std::vector<std::pair<bool, int>> train_plan_modes(const TrainParams& params, const Gpu& card,
-                                                   std::size_t graph_shapes) {
-    std::vector<std::pair<bool, int>> modes;
-    if (params.deterministic) return {{false, 1}};
+struct TrainPlanMode {
+    bool graph = false;
+    int checkpoint = 0;     // train::CheckpointingScope's period
+    int micro = 0;          // samples per micro-batch; 0 = the whole batch
+};
+
+std::vector<TrainPlanMode> train_plan_modes(const TrainParams& params, const Gpu& card,
+                                            std::size_t graph_shapes) {
+    std::vector<TrainPlanMode> modes;
+    if (params.deterministic) return {{false, 1, 0}};
     // (No captured step with Anima's LLM adapter in it: the text rows a step
     // reads are as long as its captions, and a graph's inputs are fixed. And
     // none once the card has built its lifetime's worth of graphs.)
-    if (training_tuning().cuda_graph && !train::trains_llm_adapter(params) && graph_shapes > 0
-        && train_graphs_available(card.cuda_index(), graph_shapes) && !train_graph_failed(params))
-        for (const int period : kCheckpointPeriods) modes.emplace_back(true, period);
-    for (const int period : kCheckpointPeriods) modes.emplace_back(false, period);
+    const bool graphs = training_tuning().cuda_graph && !train::trains_llm_adapter(params) && graph_shapes > 0
+        && train_graphs_available(card.cuda_index(), graph_shapes) && !train_graph_failed(params);
+    if (graphs)
+        for (const int period : kCheckpointPeriods) modes.push_back({true, period, 0});
+    for (const int period : kCheckpointPeriods) modes.push_back({false, period, 0});
+    for (int micro = params.batch / 2; micro >= 1; micro /= 2) {
+        if (graphs) modes.push_back({true, 1, micro});
+        modes.push_back({false, 1, micro});
+    }
     // Diagnostic ([training] plan_only): one alternative only, to measure it.
     // "whole", "checkpoint" (every block), "checkpoint2", "checkpoint4",
-    // "checkpoint3of4", each with "+graph" for the captured form.
+    // "checkpoint3of4", "micro1", "micro2" (every block checkpointed, in
+    // micro-batches of that many samples), each with "+graph" for the
+    // captured form.
     const auto& only = training_tuning().plan_only;
     if (!only.empty()) {
         // (A segment that is offered no graph -- no shape with enough steps,
         // or the card's lifetime of graphs used up -- runs the same choice
         // of checkpointing without one, rather than nothing.)
         const auto name = only.substr(0, only.find('+'));
-        const int checkpoint = name == "whole" ? 0 : name == "checkpoint" ? 1 : name == "checkpoint3of4" ? -4
-            : std::atoi(name.c_str() + std::strlen("checkpoint"));
+        const bool micro_form = name.rfind("micro", 0) == 0;
+        const int micro = micro_form ? std::atoi(name.c_str() + std::strlen("micro")) : 0;
+        const int checkpoint = micro_form || name == "checkpoint" ? 1 : name == "whole" ? 0
+            : name == "checkpoint3of4" ? -4 : std::atoi(name.c_str() + std::strlen("checkpoint"));
         const bool graph = only.find("graph") != std::string::npos
-            && std::any_of(modes.begin(), modes.end(), [](const auto& mode) { return mode.first; });
-        std::erase_if(modes, [&](const auto& mode) { return mode.first != graph || mode.second != checkpoint; });
+            && std::any_of(modes.begin(), modes.end(), [](const auto& mode) { return mode.graph; });
+        // A request the named alternative does not exist for (micro-batches
+        // of two, of a batch of two) keeps every alternative: a segment
+        // offered no plan is never placed, and holds its card while it waits.
+        const auto wanted = [&](const auto& mode) {
+            return mode.graph == graph && mode.checkpoint == checkpoint && mode.micro == micro;
+        };
+        if (std::any_of(modes.begin(), modes.end(), wanted))
+            std::erase_if(modes, [&](const auto& mode) { return !wanted(mode); });
+        else
+            spdlog::warn("[train] plan_only = {} names no alternative of this request (batch {}); offering all",
+                         only, params.batch);
     }
     return modes;
 }
@@ -1932,13 +2035,15 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
     // backward, or blocks checkpointed (less memory, one more forward); and
     // each of those with the step of every batch shape captured as a CUDA
     // graph (its pool is extra durable storage), or run operator by operator.
-    for (const auto& [graph, checkpoint] : train_plan_modes(params, card,
+    for (const auto& [graph, checkpoint, micro] : train_plan_modes(params, card,
              train_graph_shapes(*run.dataset, begin, end).size())) {
+        MicroBatchScope micro_batches(micro);
         StageResourcePlan plan;
         auto model = sdxl_unet_plan_model(prepared, card, plan);
         plan.representation = "sdxl-train:" + plan.representation
             + ":adapter=" + params.adapter.type + ":rank=" + std::to_string(params.adapter.rank)
-            + kCheckpointTag + std::to_string(checkpoint) + kGraphTag + (graph ? "1" : "0");
+            + kCheckpointTag + std::to_string(checkpoint) + kGraphTag + (graph ? "1" : "0")
+            + kMicroTag + std::to_string(micro);
         plan.forward_count = static_cast<std::uint64_t>(std::max(1, end - begin));
         SdxlClipShapes clips;
         if (text_encoders) {
@@ -2091,6 +2196,7 @@ public:
             : sdxl_objective(unet, v_prediction, dtype);
 
         train::CheckpointingScope checkpointing(committed_plan_checkpoints());
+        MicroBatchScope micro_batches(committed_plan_micro_batch());
         train::DeterministicScope deterministic(params.deterministic);
         run_training_steps(*job, models, device, dtype, begin_, end_, lane.card().cuda_index(),
                            [&](const TrainStep& step) -> StepInputs {
@@ -2134,6 +2240,12 @@ public:
                     const double clipped = std::min(snr, params.noise.min_snr_gamma);
                     weight = v_prediction ? clipped / (snr + 1.0) : clipped / snr;
                 }
+                // The reference trainer caps the SNR these three read at 1000.
+                const double capped = std::min(1.0 / (sigma * sigma), 1000.0);
+                if (params.noise.scale_v_pred_loss && v_prediction) weight *= capped / (capped + 1.0);
+                if (params.noise.v_pred_like_loss > 0.0 && !v_prediction)
+                    weight += weight / (capped / (capped + 1.0)) * params.noise.v_pred_like_loss;
+                if (params.noise.debiased) weight *= v_prediction ? 1.0 / (capped + 1.0) : 1.0 / std::sqrt(capped);
                 // Regularisation images count at the request's prior weight.
                 if (dataset.images[static_cast<std::size_t>(step.images[static_cast<std::size_t>(row)])].regularisation)
                     weight *= params.prior_weight;
@@ -2787,6 +2899,16 @@ StepObjective anima_llm_objective(AnimaDiT& dit) {
         return dit->forward_with_context(noised, inputs[kStepSigma],
                                          anima_contexts(dit, inputs, kStepCommon, noised.size(0)));
     };
+    // (After the common four the inputs are three per sample, not rows.)
+    objective.slice = [](const StepInputs& inputs, std::int64_t first, std::int64_t count, std::int64_t) {
+        StepInputs part;
+        for (std::size_t input = 0; input < kStepCommon; ++input)
+            part.push_back(inputs[input].narrow(0, first, count));
+        for (std::int64_t row = first; row < first + count; ++row)
+            for (std::size_t field = 0; field < kAnimaTextRowInputs; ++field)
+                part.push_back(inputs[kStepCommon + kAnimaTextRowInputs * static_cast<std::size_t>(row) + field]);
+        return part;
+    };
     return objective;
 }
 
@@ -2886,11 +3008,11 @@ public:
         return with_anima_dit_weights(cached_resource_plans(anima_plan_key(card, *host, "train-segment" + shape_key
             + ":" + params.adapter.type + ":" + std::to_string(params.adapter.rank) + ":llm=" + std::to_string(llm)), [&] {
             std::vector<StageResourcePlan> alternatives;
-            for (const auto& [graph, checkpoint] : train_plan_modes(params, card,
+            for (const auto& [graph, checkpoint, micro] : train_plan_modes(params, card,
                      train_graph_shapes(dataset, begin_, end_).size())) {
             AnimaPipeline::ComponentPlanRequest components;
             components.label = op_tag() + kCheckpointTag + std::to_string(checkpoint)
-                + kGraphTag + (graph ? "1" : "0");
+                + kGraphTag + (graph ? "1" : "0") + kMicroTag + std::to_string(micro);
             components.dit = true;
             components.record_gradients = true;
             components.resident_only = true;
@@ -2898,6 +3020,7 @@ public:
             std::vector<std::size_t> prewarm;
             components.body = [&](AnimaPipeline& pipeline, torch::Tensor&, AnimaPipeline::InpaintConditioning&) {
                 train::CheckpointingScope checkpointing(checkpoint);
+                MicroBatchScope micro_batches(micro);
                 train::DeterministicScope deterministic(params.deterministic);
                 auto dit = pipeline.load_dit();
                 const auto modules = train::adapter_modules(*dit, layout);
@@ -2971,6 +3094,7 @@ public:
         const auto dtype = pipeline->inference_dtype();
         const bool llm = train::trains_llm_adapter(params);
         train::CheckpointingScope checkpointing(committed_plan_checkpoints());
+        MicroBatchScope micro_batches(committed_plan_micro_batch());
         train::DeterministicScope deterministic(params.deterministic);
         run_training_steps(*job, train::TrainModules{&*dit}, device, dtype, begin_, end_, lane.card().cuda_index(),
                            [&](const TrainStep& step) -> StepInputs {
@@ -3002,26 +3126,50 @@ public:
             std::mt19937_64 rng(step.seed ^ 0x7153d5a5ULL);
             std::normal_distribution<double> normal(0.0, 1.0);
             std::uniform_real_distribution<double> uniform(0.0, 1.0);
-            std::vector<float> sigmas;
+            // "flux_shift": the sigmoid draw pushed through exp(mu) / (exp(mu)
+            // + 1/s - 1), mu linear in the batch's patch count (0.5 at 256,
+            // 1.15 at 4096). "logit_normal" and "mode" draw u with that
+            // density and take the model's training level of index
+            // floor(1000 u): the thousand levels run from 1 down to 0.001,
+            // through the flow shift. An image's timestep_offset moves its
+            // normal draw (sigmoid, shift, flux_shift).
+            const auto& sampler = params.noise.timestep;
+            const auto shifted = [&](double s) {
+                return params.noise.shift * s / (1.0 + (params.noise.shift - 1.0) * s);
+            };
+            const double patches = static_cast<double>((latents.front().size(-2) / 2) * (latents.front().size(-1) / 2));
+            const double mu = 0.5 + (1.15 - 0.5) / (4096.0 - 256.0) * (patches - 256.0);
+            std::vector<float> sigmas, weights;
             for (std::int64_t row = 0; row < batch; ++row) {
+                const auto& image = run->dataset->images[static_cast<std::size_t>(step.images[static_cast<std::size_t>(row)])];
                 double sigma = uniform(rng);
-                if (params.noise.timestep != "uniform") {
-                    sigma = 1.0 / (1.0 + std::exp(-params.noise.sigmoid_scale * normal(rng)));
-                    if (params.noise.timestep == "shift")
-                        sigma = params.noise.shift * sigma / (1.0 + (params.noise.shift - 1.0) * sigma);
+                if (sampler == "logit_normal" || sampler == "mode") {
+                    double u = sigma;
+                    if (sampler == "logit_normal")
+                        u = 1.0 / (1.0 + std::exp(-(params.noise.logit_mean + params.noise.logit_std * normal(rng))));
+                    else
+                        u = 1.0 - u - params.noise.mode_scale * (std::pow(std::cos(M_PI * u / 2.0), 2) - 1.0 + u);
+                    const int index = std::clamp(static_cast<int>(u * 1000.0), 0, 999);
+                    sigma = shifted(static_cast<double>(1000 - index) / 1000.0);
+                } else if (sampler != "uniform") {
+                    sigma = 1.0 / (1.0 + std::exp(-params.noise.sigmoid_scale * (normal(rng) + image.timestep_offset)));
+                    if (sampler == "shift") sigma = shifted(sigma);
+                    if (sampler == "flux_shift") sigma = std::exp(mu) / (std::exp(mu) + (1.0 / sigma - 1.0));
                 }
                 sigmas.push_back(static_cast<float>(sigma));
+                // Loss weight by noise level, then the prior weight of a
+                // regularisation image.
+                double weight = 1.0;
+                if (params.noise.weighting == "sigma_sqrt") weight = 1.0 / (sigma * sigma);
+                if (params.noise.weighting == "cosmap") weight = 2.0 / (M_PI * (1.0 - 2.0 * sigma + 2.0 * sigma * sigma));
+                if (image.regularisation) weight *= params.prior_weight;
+                weights.push_back(static_cast<float>(weight));
             }
             const auto x0 = transfer_prepared_tensor(torch::stack(latents, 0), device).to(at::kFloat);
             at::Tensor context;
             if (!llm) context = transfer_prepared_tensor(torch::stack(contexts, 0), device).to(dtype);
             const auto noise = training_noise(params.noise, x0.sizes(), step, device);
             const auto sigma = transfer_prepared_tensor(torch::tensor(sigmas), device);
-            // Every sample weighs the same, but for regularisation images.
-            std::vector<float> weights;
-            for (const int image : step.images)
-                weights.push_back(run->dataset->images[static_cast<std::size_t>(image)].regularisation
-                    ? static_cast<float>(params.prior_weight) : 1.0f);
             const auto weight = transfer_prepared_tensor(torch::tensor(weights), device);
             StepInputs inputs{x0, noise, sigma, weight};
             if (llm) {

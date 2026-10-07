@@ -80,7 +80,9 @@ std::vector<std::pair<int, int>> bucket_shapes(const TrainParams& params, int gr
     };
     const int square = (params.resolution / grid) * grid;
     add(square, square);
-    for (int width = params.bucket_min; width <= params.bucket_max; width += grid) {
+    // A coarser step still starts from a width on the grid.
+    const int step = params.bucket_step > 0 ? params.bucket_step : grid;
+    for (int width = ((params.bucket_min + grid - 1) / grid) * grid; width <= params.bucket_max; width += step) {
         const int height = static_cast<int>((area / width) / grid) * grid;
         if (height <= 0) continue;
         add(width, height);
@@ -300,8 +302,19 @@ TrainParams parse_train_params(const nlohmann::json& p) {
         out.family == ModelFamily::Anima ? "sigmoid" : "uniform");
     out.noise.sigmoid_scale = field<double>(noise, "sigmoid_scale", 1.0);
     out.noise.shift = field<double>(noise, "shift", 3.0);
+    out.noise.logit_mean = field<double>(noise, "logit_mean", out.noise.logit_mean);
+    out.noise.logit_std = field<double>(noise, "logit_std", out.noise.logit_std);
+    out.noise.mode_scale = field<double>(noise, "mode_scale", out.noise.mode_scale);
+    out.noise.weighting = field<std::string>(noise, "weighting", out.noise.weighting);
+    out.noise.debiased = field<bool>(noise, "debiased", false);
+    out.noise.v_pred_like_loss = field<double>(noise, "v_pred_like_loss", 0.0);
+    out.noise.scale_v_pred_loss = field<bool>(noise, "scale_v_pred_loss", false);
+    out.optimizer.restarts = field<int>(optimizer, "restarts", out.optimizer.restarts);
+    out.bucket_step = field<int>(bucket, "step", 0);
+    out.allow_fp8_base = field<bool>(section(p, "precision"), "allow_fp8_base", true);
 
     const auto& caption = section(p, "caption");
+    out.caption_mode = field<std::string>(caption, "mode", out.caption_mode);
     out.trigger = field<std::string>(caption, "trigger", "");
     out.shuffle_tags = field<bool>(caption, "shuffle", true);
     out.keep_tokens = field<int>(caption, "keep_tokens", 0);
@@ -391,6 +404,33 @@ TrainParams parse_train_params(const nlohmann::json& p) {
         bad("optimizer weight_decay and max_grad_norm must not be negative");
     if (out.optimizer.schedule != "constant" && out.optimizer.schedule != "cosine" &&
         out.optimizer.schedule != "linear") bad("unknown learning-rate schedule");
+    if (out.optimizer.restarts < 1 || out.optimizer.restarts > 1000) bad("schedule restarts out of range");
+    {
+        const bool anima = out.family == ModelFamily::Anima;
+        const auto& sampler = out.noise.timestep;
+        if (anima ? sampler != "sigmoid" && sampler != "uniform" && sampler != "shift" && sampler != "flux_shift"
+                    && sampler != "logit_normal" && sampler != "mode"
+                  : sampler != "uniform")
+            bad("unknown timestep sampler '" + sampler + "'");
+        const auto& weighting = out.noise.weighting;
+        if (weighting != "none" && (!anima || (weighting != "sigma_sqrt" && weighting != "cosmap")))
+            bad("unknown loss weighting '" + weighting + "'");
+        if (!(out.noise.sigmoid_scale > 0.0) || !(out.noise.shift > 0.0) || !(out.noise.logit_std > 0.0))
+            bad("sigmoid_scale, shift and logit_std must be positive");
+        if (!std::isfinite(out.noise.logit_mean) || out.noise.mode_scale < -2.0 || out.noise.mode_scale > 2.0)
+            bad("logit_mean or mode_scale out of range");
+        if (out.noise.v_pred_like_loss < 0.0 || out.noise.v_pred_like_loss > 100.0)
+            bad("v_pred_like_loss out of range");
+        if (anima && (out.noise.debiased || out.noise.v_pred_like_loss > 0.0 || out.noise.scale_v_pred_loss))
+            bad("debiased, v_pred_like_loss and scale_v_pred_loss are SDXL options");
+    }
+    {
+        const int grid = out.family == ModelFamily::SDXL ? 64 : 16;
+        if (out.bucket_step < 0 || out.bucket_step > 1024 || out.bucket_step % grid)
+            bad("bucket step must be a multiple of the model's pixel grid (" + std::to_string(grid) + ")");
+    }
+    if (out.caption_mode != "tags" && out.caption_mode != "natural" && out.caption_mode != "both")
+        bad("unknown caption mode '" + out.caption_mode + "'");
     if (out.caption_variants < 1 || out.caption_variants > 64) bad("caption variants out of range");
     if (out.caption_dropout < 0.0 || out.caption_dropout >= 1.0) bad("caption dropout out of range");
     if (out.max_chunks < 1 || out.max_chunks > 8) bad("max_chunks out of range");
@@ -439,6 +479,13 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
         else if (const auto caption = entry.find("caption"); caption != entry.end() && caption->is_string())
             image.captions.push_back(caption->get<std::string>());
         if (image.captions.empty()) image.captions.emplace_back();
+        if (const auto natural = entry.find("natural"); natural != entry.end() && natural->is_array())
+            image.natural = natural->get<std::vector<std::string>>();
+        else if (natural != entry.end() && natural->is_string())
+            image.natural.push_back(natural->get<std::string>());
+        image.timestep_offset = field<double>(entry, "timestep_offset", 0.0);
+        if (!std::isfinite(image.timestep_offset) || std::abs(image.timestep_offset) > 16.0)
+            throw std::runtime_error("invalid training dataset: timestep_offset is out of range");
         if (image.length == 0 || image.offset > blob_size || image.length > blob_size - image.offset)
             throw std::runtime_error("invalid training dataset: image bytes are out of range");
         if (image.width < 64 || image.height < 64 || image.width > 16384 || image.height > 16384)
@@ -557,12 +604,29 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
 // the kept leading tags, cycling through the image's alternative captions.
 std::vector<std::string> train_caption_variants(const TrainParams& params, const TrainImage& image,
                                                 std::uint64_t image_index) {
+    // The captions the variants cycle through, and whether each is a tag
+    // list: a sentence is never split at its commas. An image without
+    // natural captions trains on its tags in every mode.
+    std::vector<std::pair<const std::string*, bool>> bases;
+    const bool sentences = params.caption_mode != "tags" && !image.natural.empty();
+    const bool tagged = image.captions.size() > 1 || !image.captions.front().empty();
+    if (sentences && (params.caption_mode == "natural" || !tagged)) {
+        for (const auto& caption : image.natural) bases.emplace_back(&caption, false);
+    } else if (sentences) {
+        for (std::size_t i = 0; i < std::max(image.captions.size(), image.natural.size()); ++i) {
+            bases.emplace_back(&image.captions[i % image.captions.size()], true);
+            bases.emplace_back(&image.natural[i % image.natural.size()], false);
+        }
+    } else {
+        for (const auto& caption : image.captions) bases.emplace_back(&caption, true);
+    }
     std::vector<std::string> variants;
     for (int variant = 0; variant < params.caption_variants; ++variant) {
-        const auto& base = image.captions[static_cast<std::size_t>(variant) % image.captions.size()];
-        auto tags = split_tags(base);
+        const auto& [caption, is_tags] = bases[static_cast<std::size_t>(variant) % bases.size()];
+        const auto& base = *caption;
+        auto tags = is_tags ? split_tags(base) : std::vector<std::string>{};
         const bool tag_caption = tags.size() > 1;
-        if (params.shuffle_tags && tag_caption && variant >= static_cast<int>(image.captions.size())) {
+        if (params.shuffle_tags && tag_caption && variant >= static_cast<int>(bases.size())) {
             const auto keep = std::min<std::size_t>(tags.size(),
                 static_cast<std::size_t>(std::max(0, params.keep_tokens)));
             std::mt19937_64 rng(mix(params.seed ^ mix(image_index * 131ULL + static_cast<std::uint64_t>(variant))));

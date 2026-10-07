@@ -36,6 +36,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/convolution_plan.hpp"
+#include "foxburrow/train_adapter.hpp"
 #include "foxburrow/train_autograd.hpp"
 #include "foxburrow/train_state.hpp"
 #include "foxburrow/train_job.hpp"
@@ -975,6 +976,7 @@ int main(int argc, char** argv) {
                 ini.training.pool_trace ? static_cast<std::size_t>(ini.training.pool_trace_mib) << 20 : 0);
             foxburrow::train::set_kernel_checks(ini.training.kernel_check);
             foxburrow::train::set_group_norm_cooperative(ini.training.group_norm_cooperative);
+            foxburrow::train::set_adapter_kernel(ini.training.adapter_kernel);
             training.optimizer_kernel = ini.training.optimizer_kernel;
             training.step_digest = ini.training.step_digest;
             foxburrow::train::set_optimizer_checks(ini.training.optimizer_check);

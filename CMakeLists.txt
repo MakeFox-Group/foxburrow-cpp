@@ -479,6 +479,7 @@ add_library(foxburrow_core STATIC
     src/tiled_vae.cpp
     src/tokenization.cpp
     src/train_adapter.cpp
+    src/train_adapter_gemm.cu
     src/train_autograd.cpp
     src/train_dataset.cpp
     src/train_loss.cu

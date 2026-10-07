@@ -6,6 +6,7 @@
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/train_adapter.hpp"
+#include "foxburrow/train_adapter_gemm.hpp"
 #include "foxburrow/train_loss.hpp"
 
 #include <ATen/ATen.h>
@@ -514,6 +515,72 @@ bool run_kernel_selftest(const torch::Device& device) {
                 }
         test.line(fmt::format("group_norm one-launch forms == three launches ({} cases, bit for bit)", cases),
                   different, 0.0);
+    }
+    // K-8: the low-rank chain kernel against the library's two GEMMs in each
+    // direction (same rounding points, so they differ by the order of an
+    // fp32 sum at most), and the mixed-precision product into a flat fp32
+    // vector against the same product in fp32.
+    {
+        struct Shape { std::int64_t m, in, out, r; };
+        for (const auto dtype : {at::kBFloat16, at::kHalf}) {
+            double worst_forward = 0.0, worst_backward = 0.0, worst_product = 0.0;
+            int cases = 0;
+            for (const auto& shape : {Shape{1, 16, 16, 2}, Shape{37, 64, 48, 4}, Shape{64, 320, 640, 8},
+                                      Shape{200, 1280, 1280, 16}, Shape{129, 640, 320, 24},
+                                      Shape{70, 2048, 2048, 128}, Shape{513, 320, 320, 6},
+                                      Shape{4096, 640, 640, 16}}) {
+                const auto x = at::randn({shape.m, shape.in}, on(at::kFloat)).to(dtype);
+                const auto down = at::randn({shape.r, shape.in}, on(at::kFloat)).mul_(0.1).to(dtype);
+                const auto up = at::randn({shape.out, shape.r}, on(at::kFloat)).mul_(0.1).to(dtype);
+                const auto y0 = at::randn({shape.m, shape.out}, on(at::kFloat)).to(dtype);
+                const auto g = at::randn({shape.m, shape.out}, on(at::kFloat)).to(dtype);
+                const auto dx0 = at::randn({shape.m, shape.in}, on(at::kFloat)).to(dtype);
+                const double scale = 0.7;
+                if (!lowrank_chain_supported(x, shape.r, shape.out) || !lowrank_chain_supported(g, shape.r, shape.in))
+                    continue;
+                ++cases;
+                // Forward.
+                auto y = y0.clone();
+                const auto middle = lowrank_forward(x, down, up, y, scale);
+                const auto want_middle = at::linear(x, down);
+                auto want_y = y0.clone();
+                want_y.addmm_(want_middle, up.t(), 1.0, scale);
+                worst_forward = std::max({worst_forward, relative_difference(middle, want_middle),
+                                          relative_difference(y, want_y)});
+                // Backward, adding to an input gradient and writing one.
+                auto dx = dx0.clone();
+                const auto by_rank = lowrank_backward(g, down, up, scale, dx, /*accumulate=*/true);
+                auto want_rank = at::empty({shape.m, shape.r}, g.options());
+                want_rank.addmm_(g, up, 0.0, scale);
+                auto want_dx = dx0.clone();
+                want_dx.addmm_(want_rank, down);
+                auto written = at::empty_like(dx0);
+                (void)lowrank_backward(g, down, up, scale, written, /*accumulate=*/false);
+                worst_backward = std::max({worst_backward, relative_difference(by_rank, want_rank),
+                                           relative_difference(dx, want_dx),
+                                           relative_difference(written, at::mm(want_rank, down))});
+                // The two factor gradients, straight into a flat fp32 vector.
+                const std::int64_t offset = 5;
+                auto flat = at::randn({offset + shape.out * shape.r + shape.r * shape.in + 3}, on(at::kFloat));
+                auto want_flat = flat.clone();
+                const bool taken = accumulate_product(flat, offset, g, middle, scale)
+                    && accumulate_product(flat, offset + shape.out * shape.r, by_rank, x, 1.0);
+                if (!taken) { worst_product = -1.0; continue; }
+                want_flat.narrow(0, offset, shape.out * shape.r).view({shape.out, shape.r})
+                    .add_(at::mm(g.to(at::kFloat).t(), middle.to(at::kFloat)), scale);
+                want_flat.narrow(0, offset + shape.out * shape.r, shape.r * shape.in).view({shape.r, shape.in})
+                    .add_(at::mm(by_rank.to(at::kFloat).t(), x.to(at::kFloat)));
+                worst_product = std::max(worst_product, relative_difference(flat, want_flat));
+            }
+            const auto name = std::string(c10::toString(dtype));
+            test.line(fmt::format("low-rank chain forward {} ({} shapes)", name, cases), worst_forward, 2e-2);
+            test.line(fmt::format("low-rank chain backward {} ({} shapes)", name, cases), worst_backward, 2e-2);
+            if (worst_product < 0.0)
+                spdlog::info("[train-kernel-selftest] mixed-precision product {}: the library refuses the "
+                             "combination (the form through a temporary is taken)", name);
+            else
+                test.line("mixed-precision product " + name, worst_product, 1e-4);
+        }
     }
     spdlog::info("[train-kernel-selftest] {}", test.failed ? "FAILED" : "all kernels agree");
     return test.failed == 0;

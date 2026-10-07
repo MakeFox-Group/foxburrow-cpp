@@ -5,7 +5,8 @@
   run    <dataset.fbds> <params.json> [--url ...] [--out result.safetensors]
 
 A caption for image `x.png` is read from `x.txt` (one caption per line; several
-lines are alternative captions). `run` uploads the dataset by content hash,
+lines are alternative captions); natural-language captions from
+`x.natural.txt` the same way, and a timestep offset from `x.offset`. `run` uploads the dataset by content hash,
 claims a `train` job over the WebSocket, prints progress events and saves the
 result.
 """
@@ -49,6 +50,12 @@ def pack(image_dir: Path, out: Path, regularisation_dir: Path | None = None) -> 
             if caption_file.exists() else [""]
         entry = {"offset": len(blob), "length": len(data), "width": width,
                  "height": height, "captions": captions}
+        natural_file = path.with_suffix(".natural.txt")
+        if natural_file.exists():
+            entry["natural"] = [line.strip() for line in natural_file.read_text().splitlines() if line.strip()]
+        offset_file = path.with_suffix(".offset")
+        if offset_file.exists():
+            entry["timestep_offset"] = float(offset_file.read_text().strip())
         if regularisation:
             entry["regularisation"] = True
         images.append(entry)

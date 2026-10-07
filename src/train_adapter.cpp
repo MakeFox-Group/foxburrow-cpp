@@ -1,10 +1,13 @@
 #include "foxburrow/train_adapter.hpp"
 
+#include "foxburrow/train_adapter_gemm.hpp"
 #include "foxburrow/train_autograd.hpp"
 #include "foxburrow/train_loss.hpp"
 
 #include <ATen/ATen.h>
 
+#include <atomic>
+#include <cstdint>
 #include <stdexcept>
 
 namespace foxburrow::train {
@@ -100,6 +103,13 @@ struct Bound {
         accumulate_gradient(flat, place, gradient, scale);
     }
 
+    // scale * a^T b into the flat gradient at `place`: by the library in
+    // mixed precision, with no temporary, where it takes the combination.
+    void add_product(std::int64_t place, const at::Tensor& a, const at::Tensor& b, double scale) const {
+        if (place < 0) throw std::logic_error("adapter gradient has no place in the flat gradient");
+        if (!accumulate_product(flat, place, a, b, scale)) accumulate_gradient(flat, place, at::mm(a.t(), b), scale);
+    }
+
     // Two of them in one launch.
     void add_pair(std::int64_t first_place, const at::Tensor& first, double first_scale,
                   std::int64_t second_place, const at::Tensor& second, double second_scale) const {
@@ -161,6 +171,22 @@ struct Bound {
 // strided view of the whole and cannot.)
 bool accumulates_in_place(const at::Tensor& base) {
     return base.dim() >= 2 && base.is_contiguous() && base.is_floating_point();
+}
+
+// [training] adapter_kernel.
+std::atomic<bool> adapter_kernel{false};
+
+// Whether the low-rank chain kernel (K-8) takes `rows` through this adapter
+// into `dest`: in the forward direction rows is the layer's input and dest
+// its output, in the backward direction rows is the output's gradient and
+// dest the input's (only its width matters when it is not written).
+bool chain_takes(const at::Tensor& rows, const Adapter& adapter, const at::Tensor& dest) {
+    return adapter_kernel.load(std::memory_order_relaxed) && low_rank(adapter) && adapter.down.dim() == 2
+        && adapter.up.dim() == 2 && dest.defined() && dest.dim() >= 1 && accumulates_in_place(dest)
+        && lowrank_chain_supported(rows, adapter.down.size(0), dest.size(-1))
+        && adapter.down.scalar_type() == rows.scalar_type() && adapter.up.scalar_type() == rows.scalar_type()
+        && dest.scalar_type() == rows.scalar_type() && adapter.down.is_contiguous() && adapter.up.is_contiguous()
+        && (dest.is_meta() || reinterpret_cast<std::uintptr_t>(dest.const_data_ptr()) % 4 == 0);
 }
 
 // The adapter of a linear layer as one recorded operator.
@@ -358,6 +384,8 @@ at::Tensor adapter_conv_recorded(const Adapter& adapter, const GradientSink& sin
 
 }  // namespace
 
+void set_adapter_kernel(bool enabled) { adapter_kernel.store(enabled); }
+
 bool adapter_sinks_directly(const Adapter& adapter, const GradientSink* sink) {
     bool any = false;
     for (const auto* tensor : trained_tensors(adapter)) {
@@ -390,6 +418,11 @@ at::Tensor adapted_linear_recorded(const Adapter& adapter, const at::Tensor& inp
         [&]() -> std::vector<at::Tensor> {
             const auto& bound = saved->bound.adapter;
             auto out = at::linear(saved->input, weight, bias);
+            if (chain_takes(saved->input, bound, out)) {
+                // The low-rank path as one launch (train_adapter_gemm.hpp).
+                saved->projected = lowrank_forward(saved->input, bound.down, bound.up, out, bound.scale);
+                return {out};
+            }
             saved->projected = at::linear(saved->input, bound.down);
             if (accumulates_in_place(out)) {
                 out.view({-1, out.size(-1)}).addmm_(
@@ -406,11 +439,25 @@ at::Tensor adapted_linear_recorded(const Adapter& adapter, const at::Tensor& inp
                 const auto rank = adapter.down.size(0);
                 const auto upstream_rows = upstream.reshape({-1, upstream.size(-1)});
                 const auto input_rows = saved->input.reshape({-1, saved->input.size(-1)});
+                if (chain_takes(upstream_rows, adapter, input_rows)) {
+                    // G W by the library, then s U = s G B and (s U) A added
+                    // to it as one launch; and the two factor gradients by
+                    // the library straight into the flat gradient.
+                    at::Tensor input_gradient;
+                    if (saved->input_needs) input_gradient = at::mm(upstream_rows, saved->weight);
+                    const auto by_rank = lowrank_backward(upstream_rows, adapter.down, adapter.up, adapter.scale,
+                                                          input_gradient, /*accumulate=*/true);
+                    bound.add_product(bound.up, upstream_rows, saved->projected.reshape({-1, rank}), adapter.scale);
+                    bound.add_product(bound.down, by_rank, input_rows, 1.0);
+                    if (!saved->input_needs) return {at::Tensor()};
+                    return {input_gradient.view(saved->input.sizes())};
+                }
                 auto by_rank = at::empty({upstream_rows.size(0), rank}, upstream_rows.options());
                 by_rank.addmm_(upstream_rows, adapter.up, 0.0, adapter.scale);             // s U [M, r]
-                bound.add_pair(
-                    bound.up, at::mm(upstream_rows.t(), saved->projected.reshape({-1, rank})), adapter.scale,
-                    bound.down, at::mm(by_rank.t(), input_rows), 1.0);
+                // dB = s G^T T and dA = (s U)^T x, each by the library
+                // straight into the flat gradient.
+                bound.add_product(bound.up, upstream_rows, saved->projected.reshape({-1, rank}), adapter.scale);
+                bound.add_product(bound.down, by_rank, input_rows, 1.0);
                 if (!saved->input_needs) return {at::Tensor()};
                 // G W, then (s U) A accumulated into it by the library.
                 auto input_gradient = at::mm(upstream_rows, saved->weight);
@@ -433,6 +480,10 @@ at::Tensor apply_linear_adapter(const Adapter& adapter, const at::Tensor& input,
     if (!at::GradMode::is_enabled() && low_rank(adapter) && !adapter.magnitude.defined()
         && accumulates_in_place(base_out)) {
         auto out = base_out;
+        if (chain_takes(input, adapter, out)) {
+            (void)lowrank_forward(input, adapter.down, adapter.up, out, adapter.scale);
+            return out;
+        }
         out.view({-1, out.size(-1)}).addmm_(
             at::linear(input, adapter.down).reshape({-1, adapter.down.size(0)}), adapter.up.t(), 1.0,
             adapter.scale);

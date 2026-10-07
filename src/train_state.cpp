@@ -789,7 +789,12 @@ double learning_rate(const TrainOptimizerSpec& spec, std::int64_t step, std::int
         static_cast<double>(step - spec.warmup_steps) / static_cast<double>(span), 0.0, 1.0);
     // Schedule-free replaces the schedule with its own averaging.
     if (spec.name == "adamw_schedulefree" || spec.name == "prodigy_schedulefree") return spec.lr;
-    if (spec.schedule == "cosine") return spec.lr * 0.5 * (1.0 + std::cos(M_PI * progress));
+    if (spec.schedule == "cosine") {
+        // With restarts the decay runs that many times, each from the full
+        // rate; the run still ends at zero.
+        const double cycle = progress >= 1.0 ? 1.0 : std::fmod(progress * spec.restarts, 1.0);
+        return spec.lr * 0.5 * (1.0 + std::cos(M_PI * cycle));
+    }
     if (spec.schedule == "linear") return spec.lr * (1.0 - progress);
     return spec.lr;
 }

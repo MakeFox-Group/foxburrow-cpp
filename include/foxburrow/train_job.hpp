@@ -65,6 +65,7 @@ struct TrainOptimizerSpec {
     double clip_threshold = 1.0, decay_rate = -0.8;
     std::string schedule = "cosine";       // constant | cosine | linear (schedule-free: warmup only)
     int warmup_steps = 0;
+    int restarts = 1;                      // cosine: this many full decays over the run, each from lr
     double max_grad_norm = 1.0;            // 0 disables clipping
     // Prodigy (names as in the reference implementation).
     double d0 = 1e-6, d_coef = 1.0;
@@ -84,9 +85,23 @@ struct TrainNoiseSpec {
     int multires_iterations = 0;
     double multires_discount = 0.3;
     double min_snr_gamma = 5.0;            // SDXL; 0 disables
-    std::string timestep = "uniform";      // SDXL: uniform. Anima: sigmoid | uniform | shift
-    double sigmoid_scale = 1.0;            // Anima sigmoid sampler
-    double shift = 3.0;                    // Anima flow shift for the "shift" sampler
+    // SDXL: uniform. Anima: sigmoid | uniform | shift | flux_shift |
+    // logit_normal | mode. The first four draw the noise level directly
+    // (flux_shift shifts by the batch's latent area); the last two draw one of
+    // the model's thousand shifted training levels with that density.
+    std::string timestep = "uniform";
+    double sigmoid_scale = 1.0;            // Anima sigmoid / shift / flux_shift samplers
+    double shift = 3.0;                    // Anima flow shift: "shift", "logit_normal", "mode"
+    double logit_mean = 0.0, logit_std = 1.0;   // Anima "logit_normal"
+    double mode_scale = 1.29;              // Anima "mode"
+    std::string weighting = "none";        // Anima loss weight by noise level: none | sigma_sqrt | cosmap
+    // SDXL. Debiased estimation weighs a sample 1/sqrt(SNR) (epsilon) or
+    // 1/(SNR + 1) (v). `v_pred_like_loss` adds that fraction of the loss as a
+    // v-prediction objective would weigh it, to an epsilon model's loss;
+    // `scale_v_pred_loss` weighs a v model's loss as an epsilon objective would.
+    bool debiased = false;
+    double v_pred_like_loss = 0.0;
+    bool scale_v_pred_loss = false;
 };
 
 // A preview image rendered inside the training job with the adapter applied
@@ -119,11 +134,16 @@ struct TrainParams {
     int batch = 1;
     int resolution = 1024;                 // bucket area is resolution^2
     int bucket_min = 512, bucket_max = 2048;
+    int bucket_step = 0;                   // pixels between bucket widths; 0 = the model's pixel grid
     bool flip = false;
     std::string trigger;                   // prepended to every caption, never shuffled
     bool shuffle_tags = true;
     int keep_tokens = 0;                   // leading tags (after the trigger) kept in place
     int caption_variants = 4;              // shuffled variants cached per image
+    // Which of an image's captions train it: "tags" (its tag captions,
+    // shuffled), "natural" (its sentences, as written) or "both" (variants
+    // alternate between the two).
+    std::string caption_mode = "tags";
     double caption_dropout = 0.05;
     int max_chunks = 3;                    // SDXL: 77-token chunks per caption
     std::uint64_t seed = 0;
@@ -131,6 +151,9 @@ struct TrainParams {
     // take their order-independent variant (train::DeterministicScope). The
     // steps a run takes are fixed by `seed` either way.
     bool deterministic = false;
+    // The frozen base may stay fp8 where the burrow keeps it so. A request
+    // that says no is refused by a burrow whose base is fp8.
+    bool allow_fp8_base = true;
     int segment_steps = 0;                 // 0 = from [training] / observed step time
     std::vector<TrainSample> samples;
     bool sample_baseline = true;           // also render every sample without the adapter
@@ -150,7 +173,11 @@ struct TrainImage {
     std::uint64_t offset = 0, length = 0;  // within the dataset blob
     int width = 0, height = 0;             // source pixels
     std::vector<std::string> captions;
+    std::vector<std::string> natural;      // natural-language captions, for caption modes natural / both
     int repeats = 0;                       // 0 = TrainParams::repeats
+    // Added to this image's normal draw before the sigmoid of Anima's
+    // sigmoid / shift / flux_shift samplers: above 0 it trains noisier levels.
+    double timestep_offset = 0.0;
     // A regularisation (prior-preservation) image: trained with its own
     // caption, without the trigger, at TrainParams::prior_weight.
     bool regularisation = false;

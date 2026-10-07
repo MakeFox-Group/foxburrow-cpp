@@ -716,7 +716,12 @@ struct TrainingConfig {
     // launch each instead of three launches. Same bits. Off: measured, see
     // LORA-TRAINING-TODO.md 8.1.62.
     bool group_norm_cooperative = false;
-    bool optimizer_kernel = true;        // the fused optimizer update; off = stock operators
+    // A plain low-rank adapter's two small GEMMs as one owned tensor-core
+    // kernel in each direction, and its factor gradients written by the
+    // library straight into the flat gradient (K-8): six launches an adapter
+    // instead of nine. Off = the library's GEMMs throughout.
+    bool adapter_kernel = false;
+    bool optimizer_kernel = true;       // the fused optimizer update; off = stock operators
     int optimizer_check = 0;               // compare this many fused updates with the operator form
     bool step_digest = false;              // log a digest of every step's prediction and gradients
     // One optimizer step per batch shape captured as a CUDA graph and

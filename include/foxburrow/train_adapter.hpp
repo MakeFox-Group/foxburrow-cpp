@@ -76,6 +76,12 @@ private:
     const GradientSink* previous_sink_;
 };
 
+// [training] adapter_kernel: a plain low-rank adapter's two small GEMMs as
+// one owned tensor-core kernel in each direction, and its factor gradients
+// written by the library straight into the flat gradient (K-8,
+// train_adapter_gemm.hpp), wherever the kernel takes the layer.
+void set_adapter_kernel(bool enabled);
+
 // Whether this adapter's backward puts its gradients straight into `sink`
 // (every tensor it trains has a place there) instead of returning them
 // through the engine.

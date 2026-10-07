@@ -1124,6 +1124,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.training.kernel_check           = get_or<int>(*s, "kernel_check",           c.training.kernel_check);
         c.training.kernel_selftest        = get_or<bool>(*s, "kernel_selftest",       c.training.kernel_selftest);
         c.training.group_norm_cooperative = get_or<bool>(*s, "group_norm_cooperative", c.training.group_norm_cooperative);
+        c.training.adapter_kernel         = get_or<bool>(*s, "adapter_kernel",        c.training.adapter_kernel);
         c.training.optimizer_kernel       = get_or<bool>(*s, "optimizer_kernel",      c.training.optimizer_kernel);
         c.training.optimizer_check        = get_or<int>(*s, "optimizer_check",        c.training.optimizer_check);
         c.training.step_digest            = get_or<bool>(*s, "step_digest",           c.training.step_digest);
@@ -1136,10 +1137,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             const auto name = c.training.plan_only.substr(0, c.training.plan_only.find('+'));
             const auto rest = c.training.plan_only.substr(name.size());
             if ((name != "whole" && name != "checkpoint" && name != "checkpoint2" && name != "checkpoint4"
-                 && name != "checkpoint3of4")
+                 && name != "checkpoint3of4" && name != "micro1" && name != "micro2" && name != "micro4")
                 || (!rest.empty() && rest != "+graph"))
-                throw std::runtime_error("training.plan_only must be whole, checkpoint, checkpoint2, "
-                                         "checkpoint4 or checkpoint3of4, optionally followed by +graph");
+                throw std::runtime_error("training.plan_only must be whole, checkpoint, checkpoint2, checkpoint4, "
+                                         "checkpoint3of4, micro1, micro2 or micro4, optionally followed by +graph");
         }
         c.training.pool_trace             = get_or<bool>(*s, "pool_trace",            c.training.pool_trace);
         c.training.pool_trace_mib         = std::clamp(get_or<int>(*s, "pool_trace_mib", c.training.pool_trace_mib), 1, 1 << 20);

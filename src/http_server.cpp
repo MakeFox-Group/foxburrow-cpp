@@ -2256,6 +2256,12 @@ void ws_handle_claim(WSSession& session,
             // the whole step schedule here, so the job's stage graph and every
             // plan know their shapes before anything is decoded.
             auto train = foxburrow::parse_train_params(params);
+            // SDXL trains against the UNet generation keeps resident, fp8
+            // where [sdxl] fp8 promotes it. Anima's base is never fp8 here.
+            if (!train.allow_fp8_base && train.family == foxburrow::ModelFamily::SDXL
+                && foxburrow::runtime_tuning().sdxl.fp8_enabled)
+                throw std::runtime_error("invalid training request: this burrow keeps the SDXL base in fp8 "
+                                         "and the request does not allow an fp8 base");
             // The job id names a directory; refuse one that is not a plain name.
             (void)foxburrow::train_job_directory(job_id);
             {

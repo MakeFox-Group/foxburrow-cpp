@@ -214,6 +214,29 @@ void log_training_plans(const TrainJob& job, const char* op, const Gpu& card,
                      plan.operator_invocations);
 }
 
+// A latent cache stage offers one encode, not generation's whole ladder of
+// tile sizes: a tiled encode is a different latent from the whole-image one,
+// and the scheduler picks among tiles by what the card holds at that moment,
+// so two runs of one request cached different latents (8.1.45). The card is
+// the job's own, so the choice depends on the card alone: the whole image
+// when its plan fits the card, else the largest tile (and tile batch) that
+// does. With nothing fitting, the ladder is returned and placement refuses.
+std::vector<StageResourcePlan> least_tiled_plan(const Gpu& card, std::vector<StageResourcePlan> plans) {
+    const StageResourcePlan* chosen = nullptr;
+    const auto better = [](const StageResourcePlan& a, const StageResourcePlan& b) {
+        const bool a_whole = a.tile_width == 0, b_whole = b.tile_width == 0;
+        if (a_whole != b_whole) return a_whole;
+        if (a.tile_width != b.tile_width) return a.tile_width > b.tile_width;
+        return a.tile_batch > b.tile_batch;
+    };
+    for (const auto& plan : plans) {
+        if (!plan.complete || plan.total_bytes() > card.arena_total_vram()) continue;
+        if (!chosen || better(plan, *chosen)) chosen = &plan;
+    }
+    if (!chosen) return plans;
+    return {*chosen};
+}
+
 // Writes one preview image into the job's directory, records it for the job's
 // release, and announces it (a `train_preview` frame names it; the image is
 // read from the job's preview route).
@@ -1225,9 +1248,9 @@ public:
             pixels->encode_image = at::empty({1, 3, height_, width_},
                 at::TensorOptions().dtype(prepared->inference_dtype));
             request.prepared_inpaint = std::move(pixels);
-            return sdxl_vae_resource_plans(*prepared, card, keep_set(card), width_, height_,
+            return least_tiled_plan(card, sdxl_vae_resource_plans(*prepared, card, keep_set(card), width_, height_,
                 /*encode=*/true, request.vae_tile_overlap, max_batch, request.vae_tile_size, request,
-                /*source_prepared_pixels=*/true);
+                /*source_prepared_pixels=*/true));
         });
     }
     void run(Lane& lane, StageBus&) override {
@@ -2592,7 +2615,8 @@ public:
                 output = pipeline.encode_latent(at::empty({1, 3, height_, width_},
                     at::TensorOptions().device(at::kMeta).dtype(at::kFloat)));
             };
-            return AnimaPipeline::component_plans(*this, card, request, width_, height_, components);
+            return least_tiled_plan(card,
+                AnimaPipeline::component_plans(*this, card, request, width_, height_, components));
         });
     }
     void run(Lane& lane, StageBus&) override {

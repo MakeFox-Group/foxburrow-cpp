@@ -2003,7 +2003,14 @@ what remains.
     produce the same file, because their caches differ. On one card, in one
     process, SDXL's latent and text caches came out as one of two byte
     patterns per bucket across runs and Anima's latents differed every run
-    (contexts were identical). Not yet traced. The guarantee is the one §6
+    (contexts were identical). **Traced and fixed (2026-10-07):** the latent
+    stage offered generation's whole ladder of VAE tile sizes and the
+    scheduler took whichever suited the card at that moment (whole image,
+    77, 64, 38 or 32 latent pixels in three runs of one request), and a
+    tiled encode is a different latent. A latent cache stage now offers one
+    plan, the least tiled one the card can hold (`least_tiled_plan`): the
+    whole image on every card tested. Three runs of one Anima request then
+    cache identical latents in all three buckets. The guarantee is the one §6
     asks for: a retry of a segment from the same committed state and the same
     host caches gives the same bytes.
 46. **Logged for comparison**: every cache stage logs a digest of what it

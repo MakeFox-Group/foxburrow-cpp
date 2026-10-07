@@ -1776,6 +1776,9 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
                 }
             }
         }
+        // Training adapter for this step (none on every inference path).
+        if (const auto* adapter = train::AdapterScope::find(this))
+            out = train::apply_conv_adapter(*adapter, conv_input, out, stride_, padding_, dilation_);
         return out;
     }
 

@@ -51,6 +51,9 @@ struct DeviceState {
     // The update reads them from here, never from host values, so a step
     // captured as a CUDA graph replays with each step's own.
     at::Tensor hyper;
+    // DoRA: fp32, the frozen weights' squared norms per output feature, one
+    // run per magnitude in adapter order (prepare_dora); undefined otherwise.
+    at::Tensor base_norm_sq;
 };
 DeviceState make_device_state(const TrainState& state, const torch::Device& device);
 // Meta twin for planning: same tensors, no payload.
@@ -70,12 +73,15 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
 std::unordered_map<std::string, const void*> adapter_modules(torch::nn::Module& denoiser,
                                                               const TrainState& state);
 
-// DoRA: every magnitude starts as its layer's weight norm per output feature,
+// DoRA, at the start of every segment (and in its plan's replay): the frozen
+// weights' squared norms per output feature into device.base_norm_sq, which
+// the step's norm of each adapted weight is formed from. With `initialise`
+// (the first segment) every magnitude also starts as its layer's weight norm,
 // which makes the adapted layer exactly the base layer until training moves
-// it. The frozen weights are only on the card, so the first segment does this
-// before its first step (and its plan replays it). No-op without DoRA.
-void initialise_magnitudes(const TrainState& state, const TrainOptimizerSpec& spec, DeviceState& device,
-    const std::unordered_map<std::string, const void*>& modules);
+// it; the frozen weights are only on the card, so this cannot happen earlier.
+// No-op without DoRA.
+void prepare_dora(const TrainState& state, const TrainOptimizerSpec& spec, DeviceState& device,
+    const std::unordered_map<std::string, const void*>& modules, bool initialise);
 
 // The committed state on disk: <job directory>/state.safetensors, replaced
 // whole at every segment commit. It holds the three flat vectors and, as

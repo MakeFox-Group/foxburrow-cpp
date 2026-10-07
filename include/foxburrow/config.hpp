@@ -717,6 +717,7 @@ struct TrainingConfig {
     // Diagnostic: log the block sizes of each segment's workspace pool, from
     // the plan's replay and from the stage ([train-pool] lines).
     bool pool_trace = false;
+    int pool_trace_mib = 96;               // with pool_trace: log the call stack of pool growths this large
 };
 
 struct MinimaxH3Config_ {

@@ -10,11 +10,18 @@ namespace foxburrow::train {
 
 namespace {
 
+// What the production loader adds to the norm (finfo(float32).eps).
+constexpr double kDoraEps = 1.1920929e-07;
+
 at::Tensor factor(const at::Tensor& whole, const at::Tensor& a, const at::Tensor& b) {
     if (whole.defined()) return whole;
     if (!a.defined() || !b.defined())
         throw std::logic_error("training adapter factor is incomplete");
     return at::mm(a, b);
+}
+
+bool low_rank(const Adapter& adapter) {
+    return adapter.kind == Adapter::Kind::Lora || adapter.kind == Adapter::Kind::LoCon;
 }
 
 // The weight delta of the forms that are not a plain low-rank pair, as a
@@ -33,9 +40,25 @@ at::Tensor delta_weight(const Adapter& adapter) {
     }
 }
 
-}  // namespace
-
-namespace {
+// DoRA: the norm of the adapted weight W + s dW per output feature, fp32 [out].
+// A low-rank pair with the frozen weight's own squared norms at hand never
+// forms the [out, in] sum:
+//   |W + s B A|^2 = |W|^2 + 2 s rowsum(B * (W A^T)) + s^2 rowsum((B (A A^T)) * B).
+at::Tensor adapted_weight_norm(const Adapter& adapter, const at::Tensor& weight) {
+    if (!weight.defined() || weight.dim() != 2)
+        throw std::logic_error("DoRA requires the frozen dense weight of its layer");
+    if (low_rank(adapter) && adapter.base_norm_sq.defined()) {
+        const auto up = adapter.up.to(at::kFloat), down = adapter.down.to(at::kFloat);
+        const auto across = at::mm(weight, adapter.down.to(weight.scalar_type()).t()).to(at::kFloat);
+        const auto cross = (up * across).sum(std::vector<std::int64_t>{1});
+        const auto square = (at::mm(up, at::mm(down, down.t())) * up).sum(std::vector<std::int64_t>{1});
+        return (adapter.base_norm_sq + cross * (2.0 * adapter.scale)
+                + square * (adapter.scale * adapter.scale)).clamp_min_(0.0).sqrt_();
+    }
+    const auto delta = low_rank(adapter) ? at::mm(adapter.up, adapter.down) : delta_weight(adapter);
+    return (weight.to(at::kFloat) + adapter.scale * delta.to(at::kFloat))
+        .norm(2, std::vector<std::int64_t>{1}, false);
+}
 
 // Where a bound adapter tensor sits in the step's flat gradient, or -1.
 std::int64_t sink_offset(const GradientSink* sink, const at::Tensor& tensor) {
@@ -44,64 +67,250 @@ std::int64_t sink_offset(const GradientSink* sink, const at::Tensor& tensor) {
     return found == sink->offsets.end() ? -1 : found->second;
 }
 
-}  // namespace
-
-bool adapter_sinks_directly(const Adapter& adapter, const GradientSink* sink) {
-    return (adapter.kind == Adapter::Kind::Lora || adapter.kind == Adapter::Kind::LoCon)
-        && !adapter.magnitude.defined() && adapter.down.dim() == 2 && adapter.up.dim() == 2
-        && sink_offset(sink, adapter.down) >= 0 && sink_offset(sink, adapter.up) >= 0;
+std::vector<const at::Tensor*> trained_tensors(const Adapter& adapter) {
+    return {&adapter.down, &adapter.up, &adapter.w1, &adapter.w1a, &adapter.w1b,
+            &adapter.w2, &adapter.w2a, &adapter.w2b, &adapter.magnitude};
 }
 
-namespace {
+// One adapter as its recorded operator keeps it: the tensors detached (the
+// operator computes their gradients itself) and each one's place in the flat
+// gradient.
+struct Bound {
+    Adapter adapter;
+    at::Tensor flat;
+    std::int64_t down = -1, up = -1, w1 = -1, w1a = -1, w1b = -1, w2 = -1, w2a = -1, w2b = -1,
+                 magnitude = -1;
 
-// The low-rank adapter of a linear layer as one recorded operator:
-//   T = x A^T,  Y = base + s T B^T        (A = down [r, in], B = up [out, r])
-// and for an upstream gradient G of Y:
-//   U = G B,  dB = s G^T T,  dA = s U^T x,  dX = s U A,  dBase = G.
-// dA and dB are final here (only this layer reads A and B), so they go into
-// the step's flat gradient at once. Left to the engine they would be two small
-// tensors per layer held until the step's graph finishes, each sitting in
-// whatever pool block happened to be free -- storage a plan cannot place.
-at::Tensor lora_linear_recorded(const Adapter& adapter, const GradientSink& sink,
-    const at::Tensor& input, const at::Tensor& base_out) {
+    Bound(const Adapter& source, const GradientSink& sink) : adapter(source), flat(sink.flat) {
+        const auto take = [&](at::Tensor& tensor, std::int64_t& place) {
+            if (!tensor.defined()) return;
+            place = sink_offset(&sink, tensor);
+            tensor = tensor.detach();
+        };
+        take(adapter.down, down); take(adapter.up, up);
+        take(adapter.w1, w1); take(adapter.w1a, w1a); take(adapter.w1b, w1b);
+        take(adapter.w2, w2); take(adapter.w2a, w2a); take(adapter.w2b, w2b);
+        take(adapter.magnitude, magnitude);
+    }
+
+    // gradient * scale into the flat gradient at `place`.
+    void add(std::int64_t place, const at::Tensor& gradient, double scale = 1.0) const {
+        if (place < 0) throw std::logic_error("adapter gradient has no place in the flat gradient");
+        flat.narrow(0, place, gradient.numel()).add_(gradient.reshape({-1}).to(at::kFloat), scale);
+    }
+
+    // A factor's gradient from the gradient of its product, or the whole's.
+    void add_factored(std::int64_t whole, std::int64_t a, std::int64_t b, const at::Tensor& wa,
+                      const at::Tensor& wb, const at::Tensor& gradient, double scale) const {
+        if (whole >= 0) {
+            add(whole, gradient, scale);
+            return;
+        }
+        add(a, at::mm(gradient, wb.t()), scale);
+        add(b, at::mm(wa.t(), gradient), scale);
+    }
+
+    // The gradients of a dense-delta form's factors from the gradient of its
+    // [out, in] delta (before the adapter scale).
+    void add_dense(const at::Tensor& delta_gradient) const {
+        const double s = adapter.scale;
+        switch (adapter.kind) {
+            case Adapter::Kind::LoHa: {
+                // dW = (w1a w1b) * (w2a w2b): each product's gradient is the
+                // delta's gradient times the other product.
+                const auto first = at::mm(adapter.w1a, adapter.w1b), second = at::mm(adapter.w2a, adapter.w2b);
+                add_factored(-1, w1a, w1b, adapter.w1a, adapter.w1b, delta_gradient * second, s);
+                add_factored(-1, w2a, w2b, adapter.w2a, adapter.w2b, delta_gradient * first, s);
+                return;
+            }
+            case Adapter::Kind::LoKr: {
+                // dW[(a o), (b p)] = w1[a, b] w2[o, p]: with the gradient laid
+                // out as [(a b), (o p)], each factor's gradient is its product
+                // with the other factor, flattened.
+                const auto first = factor(adapter.w1, adapter.w1a, adapter.w1b);
+                const auto second = factor(adapter.w2, adapter.w2a, adapter.w2b);
+                const auto o1 = first.size(0), i1 = first.size(1), o2 = second.size(0), i2 = second.size(1);
+                const auto blocks = delta_gradient.reshape({o1, o2, i1, i2}).permute({0, 2, 1, 3})
+                    .reshape({o1 * i1, o2 * i2});
+                const auto first_gradient = at::mv(blocks, second.reshape({-1})).view({o1, i1});
+                const auto second_gradient = at::mv(blocks.t(), first.reshape({-1})).view({o2, i2});
+                add_factored(w1, w1a, w1b, adapter.w1a, adapter.w1b, first_gradient, s);
+                add_factored(w2, w2a, w2b, adapter.w2a, adapter.w2b, second_gradient, s);
+                return;
+            }
+            case Adapter::Kind::Full:
+                add(w1, delta_gradient, s);
+                return;
+            default:
+                throw std::logic_error("training adapter kind has no dense weight delta");
+        }
+    }
+};
+
+// The adapter of a linear layer as one recorded operator.
+//
+// Low-rank pair (A = down [r, in], B = up [out, r]):
+//   T = x A^T,  D = T B^T                and for an upstream gradient G of D:
+//   U = G B,  dB = G^T T,  dA = U^T x,  dX = U A.
+// Dense forms (LoHa, LoKr, full): D = x dW^T with dW built from the factors;
+//   d(dW) = G^T x, chained into the factors (Bound::add_dense);  dX = G dW.
+// Without DoRA:  Y = base + s D,  dBase = G.
+// With DoRA (magnitude m, n = |W + s dW| per output feature, detached as the
+// reference does):  Y = (base - bias + s D) m / n + bias, so
+//   dm = colsum(G * (base - bias + s D)) / n,  and the rest sees G m / n.
+//
+// Every trained tensor's gradient is final here (only this layer reads it),
+// so it goes into the step's flat gradient at once. Left to the engine it
+// would be a small tensor per factor per layer held until the step's graph
+// finishes, each sitting in whatever pool block happened to be free --
+// storage a plan cannot place.
+at::Tensor adapter_linear_recorded(const Adapter& adapter, const GradientSink& sink,
+    const at::Tensor& input, const at::Tensor& base_out, const at::Tensor& weight,
+    const at::Tensor& bias) {
     struct Saved {
-        at::Tensor input, projected, down, up, flat;
-        std::int64_t down_offset = 0, up_offset = 0;
-        double scale = 1.0;
+        Bound bound;
+        at::Tensor input, projected, combined, ratio, inverse_norm;
         bool input_needs = false;
+        Saved(const Adapter& adapter, const GradientSink& sink) : bound(adapter, sink) {}
     };
-    const auto saved = std::make_shared<Saved>();
+    const auto saved = std::make_shared<Saved>(adapter, sink);
     saved->input = input.detach();
-    saved->down = adapter.down.detach();
-    saved->up = adapter.up.detach();
-    saved->flat = sink.flat;
-    saved->down_offset = sink_offset(&sink, adapter.down);
-    saved->up_offset = sink_offset(&sink, adapter.up);
-    saved->scale = adapter.scale;
     saved->input_needs = input.requires_grad();
-    return differentiable("lora_linear", {input, base_out},
+    const bool dora = adapter.magnitude.defined();
+    return differentiable("adapter_linear", {input, base_out},
         [&]() -> std::vector<at::Tensor> {
-            saved->projected = at::linear(saved->input, saved->down);
-            return {base_out.detach() + adapter.scale * at::linear(saved->projected, saved->up)};
+            const auto& bound = saved->bound.adapter;
+            at::Tensor delta;
+            if (low_rank(bound)) {
+                saved->projected = at::linear(saved->input, bound.down);
+                delta = at::linear(saved->projected, bound.up);
+            } else {
+                delta = at::linear(saved->input, delta_weight(bound));
+            }
+            const auto base = base_out.detach();
+            if (!dora) return {base + bound.scale * delta};
+            saved->inverse_norm = (adapted_weight_norm(bound, weight) + kDoraEps).reciprocal_();
+            saved->ratio = (bound.magnitude.to(at::kFloat) * saved->inverse_norm).to(base.scalar_type());
+            const bool biased = bias.defined() && bias.numel();
+            // The bias is outside the magnitude: only x W'^T is rescaled.
+            saved->combined = biased ? base - bias + bound.scale * delta : base + bound.scale * delta;
+            auto out = saved->combined * saved->ratio;
+            if (biased) out.add_(bias);
+            return {out};
         },
-        [saved](const std::vector<at::Tensor>&) -> Backward {
-            return [saved](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
-                const auto& upstream = grads.at(0);
-                const auto rank = saved->down.size(0);
-                const auto by_rank = at::matmul(upstream, saved->up);                    // U [..., r]
-                const auto upstream_rows = upstream.reshape({-1, upstream.size(-1)});
-                const auto projected_rows = saved->projected.reshape({-1, rank});
-                const auto by_rank_rows = by_rank.reshape({-1, rank});
+        [saved, dora](const std::vector<at::Tensor>&) -> Backward {
+            return [saved, dora](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+                const auto& bound = saved->bound;
+                const auto& adapter = bound.adapter;
+                auto upstream = grads.at(0);
+                const auto out = upstream.size(-1);
+                if (dora) {
+                    const auto by_feature = (upstream * saved->combined).reshape({-1, out})
+                        .sum(std::vector<std::int64_t>{0}, false, at::kFloat);
+                    bound.add(bound.magnitude, by_feature * saved->inverse_norm);
+                    upstream = upstream * saved->ratio;
+                }
+                const auto upstream_rows = upstream.reshape({-1, out});
                 const auto input_rows = saved->input.reshape({-1, saved->input.size(-1)});
-                const auto up_gradient = at::mm(upstream_rows.t(), projected_rows);     // [out, r]
-                const auto down_gradient = at::mm(by_rank_rows.t(), input_rows);        // [r, in]
-                saved->flat.narrow(0, saved->up_offset, up_gradient.numel())
-                    .add_(up_gradient.reshape({-1}).to(at::kFloat), saved->scale);
-                saved->flat.narrow(0, saved->down_offset, down_gradient.numel())
-                    .add_(down_gradient.reshape({-1}).to(at::kFloat), saved->scale);
                 at::Tensor input_gradient;
-                if (saved->input_needs)
-                    input_gradient = at::matmul(by_rank, saved->down) * saved->scale;
+                if (low_rank(adapter)) {
+                    const auto rank = adapter.down.size(0);
+                    const auto by_rank = at::matmul(upstream, adapter.up);               // U [..., r]
+                    bound.add(bound.up, at::mm(upstream_rows.t(), saved->projected.reshape({-1, rank})),
+                              adapter.scale);
+                    bound.add(bound.down, at::mm(by_rank.reshape({-1, rank}).t(), input_rows),
+                              adapter.scale);
+                    if (saved->input_needs) input_gradient = at::matmul(by_rank, adapter.down) * adapter.scale;
+                } else {
+                    bound.add_dense(at::mm(upstream_rows.t(), input_rows));
+                    if (saved->input_needs)
+                        input_gradient = at::matmul(upstream, delta_weight(adapter)) * adapter.scale;
+                }
+                return {input_gradient, upstream};
+            };
+        }, /*always_record=*/true).at(0);
+}
+
+// A channel-first tensor as rows of channels: [N, C, H, W] -> [N, H, W, C],
+// a view when the tensor is stored channels-last.
+at::Tensor channel_rows(const at::Tensor& tensor) { return tensor.permute({0, 2, 3, 1}); }
+
+// The low-rank adapter of a convolution as one recorded operator (LoCon):
+//   T = conv(x, A)  (A = down [r, in, kh, kw], the layer's geometry),
+//   D = T B^T over channels  (B = up [out, r, 1, 1]),  Y = base + s D.
+// For an upstream gradient G:  U = G B over channels,  dB = G^T T,
+//   dA[., ., ky, kx] = U^T x shifted by (ky, kx)  -- one GEMM per kernel tap,
+//   which needs no convolution filter-gradient algorithm --
+//   dX = conv_transpose(U, A),  dBase = G.
+at::Tensor adapter_conv_recorded(const Adapter& adapter, const GradientSink& sink,
+    const at::Tensor& input, const at::Tensor& base_out, std::int64_t stride,
+    std::int64_t padding, std::int64_t dilation) {
+    struct Saved {
+        Bound bound;
+        at::Tensor input, kernel, projected;
+        bool input_needs = false;
+        Saved(const Adapter& adapter, const GradientSink& sink) : bound(adapter, sink) {}
+    };
+    const auto saved = std::make_shared<Saved>(adapter, sink);
+    saved->input = input.detach();
+    saved->input_needs = input.requires_grad();
+    const bool channels_last = input.is_contiguous(at::MemoryFormat::ChannelsLast)
+        && !input.is_contiguous();
+    return differentiable("adapter_conv", {input, base_out},
+        [&]() -> std::vector<at::Tensor> {
+            const auto& bound = saved->bound.adapter;
+            saved->kernel = channels_last ? bound.down.contiguous(at::MemoryFormat::ChannelsLast) : bound.down;
+            saved->projected = at::conv2d(saved->input, saved->kernel, {}, {stride, stride},
+                                          {padding, padding}, {dilation, dilation});
+            const auto up = bound.up.reshape({bound.up.size(0), bound.up.size(1)});
+            const auto delta = at::linear(channel_rows(saved->projected), up).permute({0, 3, 1, 2});
+            return {base_out.detach() + bound.scale * delta};
+        },
+        [saved, stride, padding, dilation](const std::vector<at::Tensor>&) -> Backward {
+            return [saved, stride, padding, dilation](const std::vector<at::Tensor>& grads)
+                       -> std::vector<at::Tensor> {
+                const auto& bound = saved->bound;
+                const auto& adapter = bound.adapter;
+                const auto& upstream = grads.at(0);
+                const auto rank = adapter.down.size(0), channels = adapter.down.size(1);
+                const auto kernel_h = adapter.down.size(2), kernel_w = adapter.down.size(3);
+                const auto out_h = upstream.size(2), out_w = upstream.size(3);
+                const auto up = adapter.up.reshape({adapter.up.size(0), rank});
+                const auto upstream_rows = channel_rows(upstream).reshape({-1, upstream.size(1)});
+                const auto by_rank = at::mm(upstream_rows, up);                           // U [N*H*W, r]
+                bound.add(bound.up, at::mm(upstream_rows.t(),
+                              channel_rows(saved->projected).reshape({-1, rank})), adapter.scale);
+                // The input as zero-padded rows of channels; each kernel tap
+                // reads a strided window of it.
+                auto padded = channel_rows(saved->input);
+                if (padding > 0)
+                    padded = at::constant_pad_nd(padded, {0, 0, padding, padding, padding, padding}, 0);
+                std::vector<at::Tensor> taps;
+                taps.reserve(static_cast<std::size_t>(kernel_h * kernel_w));
+                const auto transposed = by_rank.t();
+                for (std::int64_t ky = 0; ky < kernel_h; ++ky) {
+                    for (std::int64_t kx = 0; kx < kernel_w; ++kx) {
+                        const auto window = padded
+                            .slice(1, ky * dilation, ky * dilation + (out_h - 1) * stride + 1, stride)
+                            .slice(2, kx * dilation, kx * dilation + (out_w - 1) * stride + 1, stride)
+                            .reshape({-1, channels});
+                        taps.push_back(at::mm(transposed, window));                        // [r, in]
+                    }
+                }
+                bound.add(bound.down, at::stack(taps, 2), adapter.scale);                 // [r, in, kh*kw]
+                at::Tensor input_gradient;
+                if (saved->input_needs) {
+                    auto columns = by_rank.reshape({upstream.size(0), out_h, out_w, rank}).permute({0, 3, 1, 2});
+                    if (saved->kernel.is_contiguous(at::MemoryFormat::ChannelsLast) && !saved->kernel.is_contiguous())
+                        columns = columns.contiguous(at::MemoryFormat::ChannelsLast);
+                    const auto extra_h = saved->input.size(2)
+                        - ((out_h - 1) * stride - 2 * padding + dilation * (kernel_h - 1) + 1);
+                    const auto extra_w = saved->input.size(3)
+                        - ((out_w - 1) * stride - 2 * padding + dilation * (kernel_w - 1) + 1);
+                    input_gradient = at::convolution(columns, saved->kernel, {}, {stride, stride},
+                        {padding, padding}, {dilation, dilation}, /*transposed=*/true,
+                        {extra_h, extra_w}, 1) * adapter.scale;
+                }
                 return {input_gradient, upstream};
             };
         }, /*always_record=*/true).at(0);
@@ -109,37 +318,55 @@ at::Tensor lora_linear_recorded(const Adapter& adapter, const GradientSink& sink
 
 }  // namespace
 
+bool adapter_sinks_directly(const Adapter& adapter, const GradientSink* sink) {
+    bool any = false;
+    for (const auto* tensor : trained_tensors(adapter)) {
+        if (!tensor->defined()) continue;
+        if (sink_offset(sink, *tensor) < 0) return false;
+        any = true;
+    }
+    return any;
+}
+
 at::Tensor apply_linear_adapter(const Adapter& adapter, const at::Tensor& input,
                                 const at::Tensor& base_out, const at::Tensor& weight,
                                 const at::Tensor& bias) {
+    if (adapter.down.defined() && adapter.down.dim() != 2)
+        throw std::logic_error("a convolution adapter is bound to a linear layer");
     if (at::GradMode::is_enabled() && adapter_sinks_directly(adapter, active_gradient_sink))
-        return lora_linear_recorded(adapter, *active_gradient_sink, input, base_out);
-    at::Tensor delta;
-    if (adapter.kind == Adapter::Kind::Lora || adapter.kind == Adapter::Kind::LoCon) {
-        delta = at::linear(at::linear(input, adapter.down), adapter.up);
-    } else {
-        delta = at::linear(input, delta_weight(adapter));
-    }
-    if (adapter.magnitude.defined()) {
-        // DoRA: W' = m * (W + s dW) / ||W + s dW||, norm per output feature.
-        // The norm is detached, as the DoRA reference does: the gradient
-        // reaches the direction through the numerator only.
-        if (!weight.defined() || weight.dim() != 2)
-            throw std::logic_error("DoRA requires the frozen dense weight of its layer");
-        at::Tensor adapted_weight;
-        if (adapter.kind == Adapter::Kind::Lora || adapter.kind == Adapter::Kind::LoCon)
-            adapted_weight = at::mm(adapter.up, adapter.down);
-        else
-            adapted_weight = delta_weight(adapter);
-        const auto norm = (weight.to(at::kFloat) + adapter.scale * adapted_weight.to(at::kFloat))
-            .norm(2, std::vector<std::int64_t>{1}, false).detach();
-        const auto ratio = (adapter.magnitude.to(at::kFloat) / norm).to(base_out.scalar_type());
-        // The bias is outside the magnitude: only x W'^T is rescaled.
-        if (bias.defined() && bias.numel())
-            return (base_out - bias + adapter.scale * delta) * ratio + bias;
-        return (base_out + adapter.scale * delta) * ratio;
-    }
-    return base_out + adapter.scale * delta;
+        return adapter_linear_recorded(adapter, *active_gradient_sink, input, base_out, weight, bias);
+    // No gradients (previews, the export check) or no sink: the expression.
+    const auto delta = low_rank(adapter)
+        ? at::linear(at::linear(input, adapter.down), adapter.up)
+        : at::linear(input, delta_weight(adapter));
+    if (!adapter.magnitude.defined()) return base_out + adapter.scale * delta;
+    // DoRA: W' = m * (W + s dW) / |W + s dW|, norm per output feature, detached
+    // as the DoRA reference does: the gradient reaches the direction through
+    // the numerator only.
+    const auto norm = adapted_weight_norm(adapter, weight).detach();
+    const auto ratio = (adapter.magnitude.to(at::kFloat) / (norm + kDoraEps)).to(base_out.scalar_type());
+    // The bias is outside the magnitude: only x W'^T is rescaled.
+    if (bias.defined() && bias.numel())
+        return (base_out - bias + adapter.scale * delta) * ratio + bias;
+    return (base_out + adapter.scale * delta) * ratio;
+}
+
+at::Tensor apply_conv_adapter(const Adapter& adapter, const at::Tensor& input,
+                              const at::Tensor& base_out, std::int64_t stride,
+                              std::int64_t padding, std::int64_t dilation) {
+    if (!low_rank(adapter) || !adapter.down.defined() || adapter.down.dim() != 4)
+        throw std::logic_error("a convolution adapter must be a low-rank pair");
+    if (adapter.magnitude.defined())
+        throw std::logic_error("DoRA is not applied to convolution adapters");
+    if (at::GradMode::is_enabled() && adapter_sinks_directly(adapter, active_gradient_sink))
+        return adapter_conv_recorded(adapter, *active_gradient_sink, input, base_out, stride,
+                                     padding, dilation);
+    const bool channels_last = input.is_contiguous(at::MemoryFormat::ChannelsLast) && !input.is_contiguous();
+    const auto kernel = channels_last ? adapter.down.contiguous(at::MemoryFormat::ChannelsLast) : adapter.down;
+    const auto projected = at::conv2d(input, kernel, {}, {stride, stride}, {padding, padding},
+                                      {dilation, dilation});
+    const auto up = adapter.up.reshape({adapter.up.size(0), adapter.up.size(1)});
+    return base_out + adapter.scale * at::linear(channel_rows(projected), up).permute({0, 3, 1, 2});
 }
 
 }  // namespace foxburrow::train

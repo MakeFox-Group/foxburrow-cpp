@@ -3,6 +3,7 @@
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/host_tensor_allocation.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
 // foxburrow-cpp daemon entry point.
 //
@@ -962,6 +963,8 @@ int main(int argc, char** argv) {
             training.cuda_graph = ini.training.cuda_graph;
             training.pool_trace = ini.training.pool_trace;
             foxburrow::train::set_pool_probe(ini.training.pool_trace);
+            foxburrow::pool_growth_trace_bytes.store(
+                ini.training.pool_trace ? static_cast<std::size_t>(ini.training.pool_trace_mib) << 20 : 0);
             foxburrow::train::set_kernel_checks(ini.training.kernel_check);
             foxburrow::set_train_data_root(ini.training.dir.empty()
                 ? ini.dirs.cache / "train" : ini.training.dir);

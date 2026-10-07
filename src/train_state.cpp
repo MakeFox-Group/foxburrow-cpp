@@ -31,7 +31,7 @@ bool ends_with(const std::string& text, const std::string& suffix) {
 }
 
 // Which Linear modules of a denoiser the requested target groups name.
-bool targeted(const TrainParams& params, const std::string& path) {
+bool linear_targeted(const TrainParams& params, const std::string& path) {
     if (params.family == ModelFamily::SDXL) {
         const bool block = contains(path, "transformer_blocks.");
         if (block && (contains(path, ".attn1.") || contains(path, ".attn2."))) return wants(params, "attn");
@@ -47,6 +47,15 @@ bool targeted(const TrainParams& params, const std::string& path) {
         return false;
     }
     return false;
+}
+
+// Which Conv2d modules of a denoiser the conv target names: the residual
+// blocks' convolutions and shortcuts and the resamplers. The model's first
+// and last convolutions are never adapted.
+bool conv_targeted(const TrainParams& params, const std::string& path) {
+    if (params.family != ModelFamily::SDXL || !wants(params, "conv")) return false;
+    return contains(path, ".in_layers.") || contains(path, ".out_layers.")
+        || ends_with(path, ".skip_connection") || ends_with(path, ".op") || ends_with(path, ".conv");
 }
 
 std::string file_stem(const std::string& path) {
@@ -91,8 +100,35 @@ void layout_adapters(torch::nn::Module& denoiser, const TrainParams& params, Tra
         state.slots.push_back(std::move(slot));
     };
     for (const auto& item : denoiser.named_modules()) {
+        if (auto* conv = dynamic_cast<nn::Conv2dImpl*>(item.value().get())) {
+            if (!conv_targeted(params, item.key()) || conv->groups_ != 1) continue;
+            const auto in = conv->in_channels_, out = conv->out_channels_;
+            const auto conv_rank = static_cast<std::int64_t>(
+                params.adapter.conv_rank > 0 ? params.adapter.conv_rank : params.adapter.rank);
+            const double conv_alpha = params.adapter.conv_alpha > 0.0 ? params.adapter.conv_alpha
+                : params.adapter.conv_rank > 0 ? static_cast<double>(params.adapter.conv_rank)
+                : params.adapter.alpha;
+            TrainAdapterEntry entry;
+            entry.module = item.key();
+            entry.stem = file_stem(item.key());
+            entry.in = in;
+            entry.out = out;
+            entry.kernel = conv->kernel_size_;
+            entry.stride = conv->stride_;
+            entry.padding = conv->padding_;
+            entry.dilation = conv->dilation_;
+            const auto r = std::min({conv_rank, in, out});
+            entry.kind = Adapter::Kind::LoCon;
+            entry.scale = params.adapter.rslora ? conv_alpha / std::sqrt(static_cast<double>(r))
+                                                : conv_alpha / static_cast<double>(r);
+            entry.alpha = entry.scale * static_cast<double>(r);
+            add_slot(entry, "down", ".lora_down.weight", {r, in, entry.kernel, entry.kernel}, true);
+            add_slot(entry, "up", ".lora_up.weight", {out, r, 1, 1}, true);
+            state.adapters.push_back(std::move(entry));
+            continue;
+        }
         auto* linear = dynamic_cast<nn::LinearImpl*>(item.value().get());
-        if (!linear || !targeted(params, item.key())) continue;
+        if (!linear || !linear_targeted(params, item.key())) continue;
         const auto in = linear->in_features_, out = linear->out_features_;
         TrainAdapterEntry entry;
         entry.module = item.key();
@@ -155,7 +191,9 @@ void initialise_state(TrainState& state, const TrainOptimizerSpec& spec, std::ui
     // output, so the adapter starts as an exact no-op.
     const auto kaiming = [&](std::size_t slot) {
         auto target = slice(slot);
-        const double bound = 1.0 / std::sqrt(static_cast<double>(target.size(-1)));
+        // fan_in: the input features, times the kernel taps for a convolution.
+        const double fan_in = static_cast<double>(target.numel()) / static_cast<double>(target.size(0));
+        const double bound = 1.0 / std::sqrt(fan_in);
         target.uniform_(-bound, bound, generator);
     };
     for (const auto& entry : state.adapters) {
@@ -332,6 +370,7 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
             sink->offsets.emplace(views[index].unsafeGetTensorImpl(), state.slots[index].offset);
     }
     AdapterTable table;
+    std::int64_t norm_place = 0;
     for (const auto& entry : state.adapters) {
         Adapter adapter;
         adapter.kind = entry.kind;
@@ -348,15 +387,24 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
             if (sink)
                 sink->offsets.emplace(adapter.magnitude.unsafeGetTensorImpl(),
                                       state.slots[entry.slots.at("magnitude")].offset);
+            if (device.base_norm_sq.defined())
+                adapter.base_norm_sq = device.base_norm_sq.narrow(0, norm_place, entry.out);
+            norm_place += entry.out;
         }
         table.emplace(modules.at(entry.module), std::move(adapter));
     }
     return table;
 }
 
-void initialise_magnitudes(const TrainState& state, const TrainOptimizerSpec& spec, DeviceState& device,
-    const std::unordered_map<std::string, const void*>& modules) {
+void prepare_dora(const TrainState& state, const TrainOptimizerSpec& spec, DeviceState& device,
+    const std::unordered_map<std::string, const void*>& modules, bool initialise) {
     at::AutoGradMode no_grad(false);
+    std::int64_t features = 0;
+    for (const auto& entry : state.adapters)
+        if (entry.slots.count("magnitude")) features += entry.out;
+    if (!features) return;
+    device.base_norm_sq = at::empty({features}, device.params.options().dtype(at::kFloat).requires_grad(false));
+    std::int64_t place = 0;
     for (const auto& entry : state.adapters) {
         const auto found = entry.slots.find("magnitude");
         if (found == entry.slots.end()) continue;
@@ -365,7 +413,11 @@ void initialise_magnitudes(const TrainState& state, const TrainOptimizerSpec& sp
         if (!linear || !linear->weight.defined() || linear->weight.dim() != 2)
             throw std::logic_error("DoRA requires the dense weight of " + entry.module);
         const auto& slot = state.slots[found->second];
-        const auto norm = linear->weight.to(at::kFloat).norm(2, std::vector<std::int64_t>{1}, false);
+        auto squared = device.base_norm_sq.narrow(0, place, entry.out);
+        place += entry.out;
+        squared.copy_(linear->weight.to(at::kFloat).square().sum(std::vector<std::int64_t>{1}));
+        if (!initialise) continue;
+        const auto norm = squared.sqrt();
         device.params.detach().narrow(0, slot.offset, entry.out).copy_(norm);
         // The optimizer's own record of where the parameters started.
         if (spec.name == "adamw_schedulefree") device.m.narrow(0, slot.offset, entry.out).copy_(norm);

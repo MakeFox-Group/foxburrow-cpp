@@ -2,9 +2,11 @@
 
 #include "foxburrow/cuda_arena.hpp"
 
+#include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/stage_profiler.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
+#include <c10/util/Backtrace.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -3036,6 +3038,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             out.span = block.span;
             return out;
         }
+        if (pool.execution_workspace)
+            if (const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
+                threshold && bytes >= threshold)
+                spdlog::info("[pool-growth] side=stage bytes={} stack:\n{}", bytes, c10::get_backtrace(1, 40));
         if (!pool.execution_workspace) lt = Lifetime::Pool;
     }
 

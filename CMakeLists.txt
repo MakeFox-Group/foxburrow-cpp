@@ -674,6 +674,15 @@ target_link_libraries(train_optim_check PRIVATE
     Threads::Threads
 )
 
+# train_adapter_check — the recorded adapter operators (LoRA, LoHa, LoKr, DoRA,
+# LoCon) against autograd over the expressions they replace. Host-only.
+add_executable(train_adapter_check EXCLUDE_FROM_ALL tools/train_adapter_check.cpp)
+target_link_libraries(train_adapter_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 # ledger_check — acceptance for the Ledger core (redesign P1). HOST-ONLY: the
 # core is pure address arithmetic, no CUDA context, no files. Default target
 # for the same reason as layout_check: a test that must be asked for is a test

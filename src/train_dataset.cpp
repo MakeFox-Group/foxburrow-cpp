@@ -246,6 +246,8 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.adapter.rslora = field<bool>(adapter, "rslora", false);
     out.adapter.dora = field<bool>(adapter, "dora", false);
     out.adapter.lokr_factor = field<int>(adapter, "lokr_factor", out.adapter.lokr_factor);
+    out.adapter.conv_rank = field<int>(adapter, "conv_rank", 0);
+    out.adapter.conv_alpha = field<double>(adapter, "conv_alpha", 0.0);
     if (const auto targets = adapter.find("targets"); targets != adapter.end() && targets->is_array())
         out.adapter.targets = targets->get<std::vector<std::string>>();
 
@@ -319,6 +321,16 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     if (out.adapter.type != "lora" && out.adapter.type != "locon" &&
         out.adapter.type != "loha" && out.adapter.type != "lokr") bad("unknown adapter type");
     if (out.adapter.targets.empty()) bad("adapter targets are empty");
+    for (const auto& target : out.adapter.targets) {
+        if (target != "attn" && target != "ff" && target != "proj" && target != "conv")
+            bad("unknown adapter target '" + target + "'");
+        if (target == "conv" && out.family != ModelFamily::SDXL)
+            bad("the conv adapter target exists only for SDXL");
+        if (target == "conv" && out.adapter.type != "lora" && out.adapter.type != "locon")
+            bad("the conv adapter target needs the lora or locon adapter type");
+    }
+    if (out.adapter.conv_rank < 0 || out.adapter.conv_rank > 512) bad("adapter conv_rank out of range");
+    if (out.adapter.conv_alpha < 0.0) bad("adapter conv_alpha must not be negative");
     if (!(out.optimizer.lr > 0.0) || out.optimizer.lr > 1.0) bad("learning rate out of range");
     if (out.optimizer.name != "adamw" && out.optimizer.name != "adamw_schedulefree" &&
         out.optimizer.name != "prodigy") bad("unknown optimizer '" + out.optimizer.name + "'");

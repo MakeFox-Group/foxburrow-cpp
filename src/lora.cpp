@@ -9,6 +9,7 @@
 #include "foxburrow/cpu_preparation_scope.hpp"
 #include "foxburrow/lora_bake.hpp"
 #include "foxburrow/size_class.hpp"   // aligned_device_tensor_bytes (GPU bake plan headroom)
+#include <c10/util/Backtrace.h>
 #include "foxburrow/pipeline.hpp"
 
 #include "foxburrow/gpus.hpp"        // arena-true available_bytes for the bake budget
@@ -93,6 +94,10 @@ public:
                 trace.slot_sizes.push_back(bytes);
                 spdlog::debug("[meta-pool] trace={} grow={} total={} live={} slots={}",
                     static_cast<const void*>(&trace), bytes, trace.graph_pool, trace.live, trace.graph_slots);
+                if (const auto threshold = pool_growth_trace_bytes.load(std::memory_order_relaxed);
+                    threshold && bytes >= threshold)
+                    spdlog::info("[pool-growth] side=plan bytes={} slots={} stack:\n{}", bytes,
+                                 trace.graph_slots, c10::get_backtrace(1, 40));
             } else {
                 bytes = *selected;
                 trace.free_slots.erase(selected);

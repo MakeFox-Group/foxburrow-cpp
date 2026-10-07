@@ -329,7 +329,7 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
         throw std::logic_error("training segment does not start at the committed step");
     auto state = train::make_device_state(host, device);
     const auto modules = train::adapter_modules(denoiser, host);
-    if (begin == 0) train::initialise_magnitudes(host, params.optimizer, state, modules);
+    train::prepare_dora(host, params.optimizer, state, modules, /*initialise=*/begin == 0);
     // fp16 gradients underflow without a loss scale; bf16 and fp32 need none.
     const bool scaled = dtype == at::kHalf;
     if (!scaled) host.loss_scale = 1.0;
@@ -349,7 +349,8 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
     const auto record_use = [&](ShapeGraph& graph) {
         auto& allocator = fb::FbCudaAllocator::instance();
         std::vector<const at::Tensor*> tensors{&state.params, &state.grads, &state.m, &state.v,
-                                               &state.decay, &state.scalars, &state.hyper};
+                                               &state.decay, &state.scalars, &state.hyper,
+                                               &state.base_norm_sq};
         for (const auto& aux : state.aux) tensors.push_back(&aux);
         for (const auto& input : graph.inputs) tensors.push_back(&input);
         for (const auto* tensor : tensors) {
@@ -1065,7 +1066,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
             fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
         const auto meta = at::TensorOptions().device(at::kMeta);
         auto device = train::make_meta_state(layout, params.optimizer);
-        if (begin == 0) train::initialise_magnitudes(layout, params.optimizer, device, modules);
+        train::prepare_dora(layout, params.optimizer, device, modules, /*initialise=*/begin == 0);
         const auto meta_inputs = [&](const TrainBatchShape& shape) {
             const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
             SdxlTrainBatch inputs;
@@ -1770,7 +1771,7 @@ public:
                 const auto modules = train::adapter_modules(*dit, layout);
                 const auto meta = at::TensorOptions().device(at::kMeta);
                 auto device = train::make_meta_state(layout, params.optimizer);
-                if (begin_ == 0) train::initialise_magnitudes(layout, params.optimizer, device, modules);
+                train::prepare_dora(layout, params.optimizer, device, modules, /*initialise=*/begin_ == 0);
                 const auto meta_inputs = [&](const TrainBatchShape& shape) -> StepInputs {
                     const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
                     return {at::empty({batch, 16, h, w}, meta.dtype(at::kFloat)),       // x0
@@ -2052,18 +2053,19 @@ void verify_export(const TrainJob& job, const std::filesystem::path& path, const
     if (stems.size() != state.adapters.size())
         throw std::runtime_error("training export carries " + std::to_string(stems.size())
             + " adapter(s) by the loader's reading, trained " + std::to_string(state.adapters.size()));
-    if (job.train().adapter.dora) {
-        // DoRA's merged weight depends on the base weight, which this stage
-        // does not hold; its deltas are not compared here.
-        spdlog::warn("[train] job={} export round trip: {} DoRA adapter(s) recognised, deltas not compared",
-                     job.id(), stems.size());
-        return;
-    }
     double worst = 0.0;
     std::string worst_module;
     constexpr std::int64_t kProbes = 8;
     auto generator = at::make_generator<at::CPUGeneratorImpl>(0x7a11'5eedULL);
-    std::map<std::pair<std::int64_t, std::int64_t>, torch::Tensor> zeros;
+    // The weight the adapter is merged into. Without DoRA the merge is
+    // additive, so a zero weight shows the delta alone. DoRA's merged weight
+    // depends on the base weight, which this stage does not hold: both sides
+    // are given the same stand-in weight (fixed pseudo-random values), which
+    // checks the loader's reconstruction against the training forward for
+    // that weight as it would for the real one. One per layer shape, shared:
+    // the bake copies its input.
+    const bool dora = job.train().adapter.dora;
+    std::map<std::vector<std::int64_t>, torch::Tensor> bases;
     for (const auto& entry : state.adapters) {
         train::Adapter adapter;
         adapter.kind = entry.kind;
@@ -2076,19 +2078,36 @@ void verify_export(const TrainJob& job, const std::filesystem::path& path, const
         adapter.down = get("down"); adapter.up = get("up");
         adapter.w1 = get("w1"); adapter.w1a = get("w1a"); adapter.w1b = get("w1b");
         adapter.w2 = get("w2"); adapter.w2a = get("w2a"); adapter.w2b = get("w2b");
-        // One zero weight per layer shape, shared: the bake copies its input.
-        auto& zero = zeros[{entry.out, entry.in}];
-        if (!zero.defined()) zero = torch::zeros({entry.out, entry.in});
-        const auto loaded = baked_lora_row_delta(lora, "lora_unet_", entry.module + ".weight", zero);
+        if (auto magnitude = get("magnitude"); magnitude.defined()) adapter.magnitude = magnitude.view({-1});
+        const bool conv = entry.kernel > 0;
+        const std::vector<std::int64_t> shape = conv
+            ? std::vector<std::int64_t>{entry.out, entry.in, entry.kernel, entry.kernel}
+            : std::vector<std::int64_t>{entry.out, entry.in};
+        auto& base = bases[shape];
+        if (!base.defined())
+            base = dora && !conv ? torch::randn(shape, generator) * 0.05 : torch::zeros(shape);
+        const auto loaded = baked_lora_row_delta(lora, "lora_unet_", entry.module + ".weight", base);
         if (!loaded.defined())
             throw std::runtime_error("training export: the LoRA loader does not recognise the adapter of "
                 + entry.module);
         // The two are compared through what they do to a few random inputs:
-        // x @ dW^T from the merged weight, and the adapter's own output for x.
-        const auto probes = torch::randn({kProbes, entry.in}, generator);
-        const auto trained = train::apply_linear_adapter(adapter, probes,
-            torch::zeros({kProbes, entry.out}), {}, {});
-        const auto merged = torch::linear(probes, loaded);
+        // the merged weight applied to x, and the adapter's own output for x
+        // on top of the base weight's.
+        torch::Tensor trained, merged;
+        if (conv) {
+            const auto probes = torch::randn({1, entry.in, 6, 6}, generator);
+            const auto through = [&](const torch::Tensor& weight) {
+                return torch::conv2d(probes, weight, {}, {entry.stride, entry.stride},
+                                     {entry.padding, entry.padding}, {entry.dilation, entry.dilation});
+            };
+            trained = train::apply_conv_adapter(adapter, probes, through(base), entry.stride,
+                                                entry.padding, entry.dilation);
+            merged = through(loaded);
+        } else {
+            const auto probes = torch::randn({kProbes, entry.in}, generator);
+            trained = train::apply_linear_adapter(adapter, probes, torch::linear(probes, base), base, {});
+            merged = torch::linear(probes, loaded);
+        }
         const double reference = trained.abs().max().item<double>();
         const double error = (merged - trained).abs().max().item<double>();
         const double relative = reference > 0.0 ? error / reference : error;

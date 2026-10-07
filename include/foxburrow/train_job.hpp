@@ -35,8 +35,12 @@ struct TrainAdapterSpec {
     bool rslora = false;                   // scale = alpha / sqrt(rank)
     bool dora = false;                     // learned per-output magnitude
     int lokr_factor = 8;
-    // Which base modules receive an adapter: attn, ff, proj.
+    // Which base modules receive an adapter: attn, ff, proj, and for SDXL
+    // conv (the residual blocks' and resamplers' convolutions; a low-rank
+    // pair with the layer's own kernel, lora and locon types only).
     std::vector<std::string> targets{"attn", "ff", "proj"};
+    int conv_rank = 0;                     // 0 = rank
+    double conv_alpha = 0.0;               // 0 = alpha
 };
 
 struct TrainOptimizerSpec {
@@ -182,6 +186,8 @@ struct TrainAdapterEntry {
     std::string module;                    // module path inside the denoiser
     std::string stem;                      // file key stem
     std::int64_t in = 0, out = 0;          // the adapted layer's weight is [out, in]
+    std::int64_t kernel = 0;               // convolution: [out, in, kernel, kernel]; 0 for a linear layer
+    std::int64_t stride = 1, padding = 0, dilation = 1;   // convolution geometry
     train::Adapter::Kind kind = train::Adapter::Kind::Lora;
     double scale = 1.0;
     double alpha = 0.0;

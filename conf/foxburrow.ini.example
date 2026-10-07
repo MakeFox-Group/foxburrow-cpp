@@ -779,3 +779,4 @@ max_output_edge = 2048
 #                                 # card that serves anything else: the graphs take driver memory no
 #                                 # plan declares and starved the driver on 2026-10-06 (see config.hpp)
 # pool_trace             = false  # diagnostic: log each segment's pool block sizes, plan and stage
+# pool_trace_mib         = 96     # with pool_trace: also log the call stack of every pool growth this large

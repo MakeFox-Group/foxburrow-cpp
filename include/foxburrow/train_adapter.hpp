@@ -29,6 +29,11 @@ struct Adapter {
     at::Tensor w1, w1a, w1b, w2, w2a, w2b;
     // DoRA magnitude, one value per output feature; undefined when off.
     at::Tensor magnitude;
+    // DoRA: the frozen weight's squared norm per output feature, fp32 [out].
+    // With it the norm of the adapted weight of a low-rank pair is formed from
+    // the factors ([out, r] products) instead of the dense [out, in] sum.
+    // Constant; may be undefined (the dense form is used then).
+    at::Tensor base_norm_sq;
     double scale = 1.0;
 };
 
@@ -72,8 +77,8 @@ private:
 };
 
 // Whether this adapter's backward puts its gradients straight into `sink`
-// (a plain low-rank pair whose tensors the sink knows) instead of returning
-// them through the engine.
+// (every tensor it trains has a place there) instead of returning them
+// through the engine.
 bool adapter_sinks_directly(const Adapter& adapter, const GradientSink* sink);
 
 // base_out + delta(input). `weight` and `bias` are the frozen dense layer
@@ -81,5 +86,12 @@ bool adapter_sinks_directly(const Adapter& adapter, const GradientSink* sink);
 at::Tensor apply_linear_adapter(const Adapter& adapter, const at::Tensor& input,
                                 const at::Tensor& base_out, const at::Tensor& weight,
                                 const at::Tensor& bias);
+
+// The same for a 2-D convolution with a low-rank pair (LoCon): down is the
+// layer's own kernel geometry at rank r, up is 1x1. `input` is the tensor the
+// base convolution read; stride, padding and dilation are the layer's.
+at::Tensor apply_conv_adapter(const Adapter& adapter, const at::Tensor& input,
+                              const at::Tensor& base_out, std::int64_t stride,
+                              std::int64_t padding, std::int64_t dilation);
 
 }  // namespace foxburrow::train

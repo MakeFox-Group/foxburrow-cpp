@@ -11,10 +11,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1374,6 +1376,34 @@ bool Arena::ensure_ring(RingOwner owner, LayoutKey key, std::uint32_t depth,
     if (got.fail == VmmSpace::Fail::va_exhausted &&
         reap_free_slots_locked_(/*hard=*/true) > 0)
         got = allocate();
+    // The ring belongs to a committed plan, so its bytes are on the card;
+    // they can still be parked: an evicted tenant's or a finished stage's
+    // storage waits behind stream events and vacate fences, and another
+    // thread's graph capture stops all mapping for a moment. Failing here
+    // fails the job ("committed streaming ring could not be materialized":
+    // an LTX text encode on glucose 2026-10-07 11:27:20, one stage after a
+    // 1.3 GiB tenant was evicted, and 21 times before it in that log). Wait
+    // for what is parked, bounded, while there is something to wait for.
+    if (got.fail != VmmSpace::Fail::ok && got.fail != VmmSpace::Fail::poisoned) {
+        const auto begun = std::chrono::steady_clock::now();
+        while (got.fail != VmmSpace::Fail::ok && got.fail != VmmSpace::Fail::poisoned
+               && !abandoned_.load(std::memory_order_relaxed)
+               && (!pending_blocks_.empty() || !slot_fences_.empty() || VmmSpace::capture_gate_up())
+               && std::chrono::steady_clock::now() - begun < std::chrono::seconds(2)) {
+            lk.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            lk.lock();
+            (void)drain_pending_locked_(/*block=*/false);
+            if (!slot_fences_.empty()) sweep_slot_fences_locked_();
+            (void)reap_free_slots_locked_();
+            if (auto* ring = existing()) return compatible(*ring);
+            got = allocate();
+        }
+        if (got.fail == VmmSpace::Fail::ok)
+            spdlog::info("[ring-rescue] dev={} ring of {} MiB served {:.1f} ms after its first refusal",
+                         device_, want >> 20, std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - begun).count());
+    }
     if (abandoned_.load(std::memory_order_relaxed) ||
         got.fail != VmmSpace::Fail::ok) return false;
     if (auto* ring = existing()) {

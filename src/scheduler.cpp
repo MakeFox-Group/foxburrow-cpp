@@ -704,6 +704,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             const bool structural = allowed_edge && card_structurally_fits(static_cast<int>(i));
             if (structural) { deferred_busy = true; ++structural_fits; }
             else if (allowed_edge) { ++structural_misses; structural_miss_lane = static_cast<int>(i); }
+            // A training stage is only ever offered to its job's card. When
+            // that card can never hold it, say so, and the driver moves the job.
+            if (!structural && allowed_edge && sch.sched_class == SchedulingClass::Train) {
+                g.note_training_misfit(sch.job_id + "@" + std::to_string(sch.attempt_id));
+                deferred_busy = true;
+            }
             last_reason = lane_tag(gpus, static_cast<int>(i))
                         + (!allowed_edge ? " exceeds configured output edge"
                            : structural ? " has no complete currently admissible execution plan"

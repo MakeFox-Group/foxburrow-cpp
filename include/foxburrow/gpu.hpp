@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -252,6 +253,14 @@ public:
     // Whether a GPU stage of this training attempt may be admitted here now:
     // the card is designated to it and holds no other job's reservation.
     [[nodiscard]] bool accepts_training_job(const std::string& job, std::uint64_t attempt) const;
+    // A training attempt one of whose stages has no execution plan that fits
+    // this card's arena at all (not merely not now). Placement records it;
+    // the driver then stops designating this card to that attempt, so the job
+    // moves to a card that can hold it instead of starving on one that never
+    // will. The driver forgets attempts that are no longer live.
+    void note_training_misfit(const std::string& job_key) const;
+    [[nodiscard]] bool training_misfit(const std::string& job_key) const;
+    void retain_training_misfits(const std::set<std::string>& live_job_keys);
     void set_video_demanded(bool value) { video_demanded_.store(value, std::memory_order_release); }
     [[nodiscard]] bool video_demanded() const {
         return video_demanded_.load(std::memory_order_acquire);
@@ -657,6 +666,7 @@ private:
     std::atomic<bool> video_demanded_{false};
     mutable std::mutex stage_claim_mu_;
     std::string training_owner_;                    // guarded by stage_claim_mu_
+    mutable std::set<std::string> training_misfits_;   // guarded by stage_claim_mu_
     struct StageClaim {
         std::string stage, job, family, model;
         std::uint64_t attempt = 0;

@@ -1778,6 +1778,74 @@ what remains.
     `segment_target_seconds` over the step time last observed on this burrow
     for the same family, batch and resolution, else `[training]
     segment_steps`.
+21. **Anima region kernels** (`anima_fused.{hpp,cu}`, §4.12 K-2, K-4, K-5).
+    `layer_norm_mod` (LayerNorm + adaLN modulate), `residual_layer_norm_mod`
+    (the gated residual ahead of it fused in; generation only -- a training
+    step keeps the residual as a stock operator), `qk_norm_rope` (per-head
+    RMSNorm, weight, RoPE, written as [B, H, L, Dh]). Each rounds where the
+    operator chain rounds. Backward kernels for the first and third are
+    recorded through `train::differentiable` in `cosmos_dit.cpp`.
+    `[anima] fused_kernels` switches them; `fused_kernels_check = N` compares N
+    live calls with the chains.
+22. **SDXL training runs the same fused forwards generation runs**, with
+    backward kernels: `geglu_fused_backward`, `group_norm_nhwc_backward` (tile
+    mode; the forward now returns its per-group statistics and the backward
+    recomputes the activation from them). `[training] kernel_check = N`
+    compares N live backward calls with autograd over the operators.
+23. **The low-rank adapter of a linear layer is one recorded operator**
+    (`lora_linear_recorded`, `train_adapter.cpp`): `T = x A^T`, `Y = base + s T
+    B^T`; backward `U = G B`, `dB = s G^T T`, `dA = s U^T x`, `dX = s U A`, with
+    dA and dB added straight into the step's flat gradient. This is K-8's
+    structure with stock GEMMs. It replaced four autograd nodes per layer and,
+    more importantly, the two small gradients per layer the engine held until
+    the end of the step. LoHa, LoKr and DoRA still go through autograd.
+24. **A step is its inputs plus `train_step`.** A family supplies
+    `make_inputs(step)` (uploads, noise, timesteps: eager) and
+    `loss(inputs)`; `train_step` is forward, loss, backward, update, and reads
+    everything that changes per step from device tensors (`DeviceState::hyper`
+    holds the learning rate, 1/loss scale and bias corrections, written by
+    `set_step_hyper`). The stage and its plan replay run the same function.
+25. **Graph capture (WP-17) is built and off.** `[training] cuda_graph`
+    adds plan alternatives in which each batch shape's `train_step` is
+    captured once (first step of the shape warms the graph's pool, second is
+    captured, the rest replay), with the graph's pool priced by its own replay
+    and the plan's cost figures set to one submission per step. It ran: SDXL
+    218-223 ms/step against 300-340 eager at the time, same losses. **It then
+    took glucose down** (2026-10-06 22:21, about 20 s): the second captured
+    Anima segment ended in `CUDA_ERROR_OUT_OF_MEMORY` from
+    `cuModuleGetFunction`, `CUBLAS_STATUS_INTERNAL_ERROR`, exit 75. An
+    instantiated graph takes driver memory outside the arena that no plan
+    declares, and the graphs were rebuilt for every segment with the old ones
+    retired lazily. Before it is turned on anywhere that serves other work:
+    graphs kept for the job (one per shape, not per segment), their driver
+    memory measured and declared as the plan's external bytes, and a bound on
+    the number of shapes captured. Anima gains nothing from it (its step is
+    bound by the card).
+26. **Plan diagnostics.** `[training] pool_trace` logs the block-size
+    histogram of a segment's pool from the plan's replay and from the stage
+    (`[train-pool]`), the live blocks after the first forward on both sides,
+    and probes through the cross-attention path (`[train-probe]`). Arena has
+    read-only accessors for them.
+27. **What the pool model can and cannot promise.** A stage's workspace is
+    one best-fit pool that never splits a block. Which block a small tensor
+    lands in depends on what happens to be free, so two runs that allocate
+    the same tensors in a slightly different order end with different pools;
+    a plan is exact only while the replay and the stage make the same choices.
+    Two measures removed the differences found (long-lived small gradients:
+    8.1.12, 8.1.23; the flash mirror's two small outputs). An experiment with
+    exact-size reuse plus a fresh pool per batch shape gave smaller,
+    order-independent plans (Anima unchecked 13.7 GiB against 19.4) but showed
+    the library mirrors are not exact per size (a 64 MiB block per pool the
+    replay does not have), and was backed out rather than change the
+    production allocator further. It is the direction to take if overdrafts
+    return: exact-size reuse for training pools, per-shape pools bounded by
+    the largest, and per-size mirrors for the library calls.
+28. **A training job leaves a card that can never hold it.** When none of a
+    stage's plans fits the designated card's arena, placement records it on
+    the card and the driver designates another training card.
+29. **DoRA magnitudes** start as each layer's weight norm, written on the card
+    by the first segment (the frozen weights are only there) and mirrored in
+    that segment's plan. They started at zero before, which zeroed the layer.
 
 ### 8.2 What exists
 
@@ -1804,12 +1872,19 @@ what remains.
 | Committed state on disk, resume, file release, retention sweep | done |
 | Prodigy and schedule-free AdamW (`train_optim_check` against float64 references) | done |
 | Segment length from observed step time | done |
-| Batch sizes above 1 | done (batch 4 validated on both families) |
+| Batch sizes above 1 | runs on both families at batch 4; the Anima batch-4 plan was 61 MB short before 8.1.23 and has not been re-measured |
+| K-2 / K-4 / K-5 Anima region kernels, forward (generation and training) and backward | done; `[anima] fused_kernels`, verified by `fused_kernels_check` |
+| K-1 GroupNorm(+SiLU) backward (tile mode), K-6 GEGLU backward | done; verified by `[training] kernel_check`. K-1 block mode and the forward rewrite: not started |
+| K-8 adapter as one operator writing into the flat gradient | done with stock GEMMs; the owned tensor-core GEMM is not started |
+| Device-side step values (learning rate, loss scale, bias corrections) | done |
+| WP-17 graph capture of a step | built, works, **off** (8.1.25): needs job-lifetime graphs and declared driver memory |
+| K-3 RMSNorm changes, K-7 fp8 quantise, K-9 fp8-weight GEMM, K-10 optimizer kernel, K-11 loss/noise kernel, K-12 SageBwd, K-13 | not started |
 | CAME, Adafactor | not started (need the K-10 optimizer kernel) |
-| fp8 frozen base, K-series kernels, graph capture | not started |
+| fp8 frozen base | not started |
 | LoCon (3x3 conv) adapters: needs the backward-filter plan | not started |
 | Text-encoder adapters | not started |
-| DoRA: trains, export recognised; merged deltas not yet compared | partial |
+| DoRA: magnitudes initialised from the layer's weight norm on the card; trains, export recognised; merged deltas not yet compared, and not run end to end since the initialisation fix | partial |
+| A training job moves off a card none of its plans fit | built (`Gpu::note_training_misfit`), not yet exercised |
 | Host RAM funding of caches through the model pool | not started |
 | RTX 3090 Ti / 4090 and 12 GiB cards | not run (no such card on glucose); Anima's checkpointed plan is 6.3-7.1 GiB and SDXL's 8.9 GiB at 1024, batch 1 |
 
@@ -1858,7 +1933,10 @@ while it served production traffic; the training card is exclusive to the job.)
 - 2026-10-06, fa68e86a, RTX 5090. Batch 4: Anima 24 steps, 1576-1790
   ms/step (2.1 samples/s, same as batch 1: bound by the card), plan 9.5-11.0
   GiB workspace; SDXL 18 steps, 688-717 ms/step (5.9 samples/s against 3.3
-  at batch 1), plan 10.1 GiB. No overdraft, round trips pass.
+  at batch 1), plan 10.1 GiB. Round trips pass. SDXL had no overdraft; **the
+  Anima run finished 60.8 MB over its plan in one allocation** (this entry
+  first said none: the check filtered the log on `job=`, and overdraft lines
+  carry `owner=`). Not re-run since 8.1.23.
 - 2026-10-06, 4ebab624, RTX 5090. Anima 200 steps, rank 8, one final preview:
   schedule-free AdamW (3e-4, 20 warmup) 110 s wall, 474 ms/step, the preview
   already shows the character; Prodigy (lr 1, bias correction, safeguard
@@ -1867,3 +1945,26 @@ while it served production traffic; the training card is exclusive to the job.)
   quadratic 45x less than the defaults in `train_optim_check`).
 - 2026-10-06, 4ebab624, RTX 5090. Client cancel after the first segment: card
   released 3 s later, files and dataset removed.
+- 2026-10-06, 5272074d, RTX 5090. Anima region kernels. Generation, 30 steps
+  at 1024, same seeds: **about 5.9 s -> 4.75 s wall** per job
+  (`fused_kernels` false / true). `fused_kernels_check`: values differ from
+  the operator chains on at most 0.014% of elements, by one rounding unit;
+  the fused residual is bit-identical; backward kernels agree with autograd
+  over the chains at bf16 rounding (thousands of live calls each). Images:
+  same composition and quality, small content drift (ancestral sampling
+  amplifies last-bit differences; two chain runs differ less). Training:
+  **475 -> 353 ms/step unchecked** (the unchecked plan fell from 28-37 GiB to
+  19 GiB and now fits), 422 checkpointed. Canonical inference testset on this
+  build: 278 ok, 0 tripwires.
+- 2026-10-06, 5fff8704, RTX 5090. SDXL GEGLU / GroupNorm backward kernels:
+  `kernel_check` over 2,616 live calls, worst difference 1.1e-3 of the peak
+  value (fp16 rounding). Step time unchanged (the step was bound by the host).
+- 2026-10-06, e8afdf99, RTX 5090, graph capture off. Anima 160 steps in 3
+  buckets: **309-318 ms/step unchecked, 410 checkpointed**, no overdraft on any
+  segment, round trip 448/448, 69.7 s wall. SDXL 360 steps in 3 buckets:
+  **239-258 ms/step unchecked, 300 checkpointed**, no overdraft, round trip
+  722/722, 109.7 s wall. RTX 5080 (one run, 086ee26d..e8afdf99 in between):
+  Anima checkpointed 755-765 ms/step.
+- 2026-10-06 22:21, working tree before e8afdf99, RTX 5090. **Outage**: graph
+  capture starved the driver and the burrow exited 75; down about 20 s,
+  restarted by hand with `cuda_graph = false`. See 8.1.25.

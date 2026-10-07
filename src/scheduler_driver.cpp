@@ -492,6 +492,7 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
     if (!Gpus::initialised()) return;
     auto& gpus = Gpus::instance();
     std::unordered_map<int, std::string> owners;   // cuda index -> job key
+    std::set<std::string> live_keys;
     const auto lane_allows = [&](Gpu& card, const std::string& op, std::optional<int> pin) {
         for (const int lane : card.lane_indices())
             if ((!pin || *pin == lane) && gpu_op_allowed(lane, op)) return true;
@@ -504,11 +505,12 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
         const auto* job = dynamic_cast<const GenerateJob*>(base.get());
         if (!job) continue;
         const auto key = job->id() + "@" + std::to_string(job->attempt_id());
+        live_keys.insert(key);
         const auto op = "train_" + std::string(family_to_string(job->family())) + "_segment";
         const auto pin = job->pinned_gpu();
         const auto eligible = [&](Gpu& card) {
             return card.power_status() == Gpu::Power::Online && !card.defragging()
-                && lane_allows(card, op, pin);
+                && lane_allows(card, op, pin) && !card.training_misfit(key);
         };
         Gpu* chosen = nullptr;
         // Keep the card this job already has, as long as it can still train there.
@@ -530,6 +532,7 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
     for (auto* card : gpus.all()) {
         const auto found = owners.find(card->cuda_index());
         card->set_training_owner(found == owners.end() ? std::string{} : found->second);
+        card->retain_training_misfits(live_keys);
     }
 }
 

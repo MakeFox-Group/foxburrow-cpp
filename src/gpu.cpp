@@ -1531,6 +1531,23 @@ std::string Gpu::training_owner() const {
     return training_owner_;
 }
 
+void Gpu::note_training_misfit(const std::string& job_key) const {
+    std::lock_guard lk(stage_claim_mu_);
+    if (training_misfits_.insert(job_key).second)
+        spdlog::info("[train-card] cuda={} cannot hold '{}': no plan of one of its stages fits this card",
+                     cuda_index_, job_key);
+}
+
+bool Gpu::training_misfit(const std::string& job_key) const {
+    std::lock_guard lk(stage_claim_mu_);
+    return training_misfits_.count(job_key) != 0;
+}
+
+void Gpu::retain_training_misfits(const std::set<std::string>& live_job_keys) {
+    std::lock_guard lk(stage_claim_mu_);
+    std::erase_if(training_misfits_, [&](const std::string& key) { return !live_job_keys.count(key); });
+}
+
 bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) const {
     const auto own = job + "@" + std::to_string(attempt);
     std::lock_guard lk(stage_claim_mu_);

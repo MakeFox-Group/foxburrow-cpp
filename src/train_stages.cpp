@@ -208,14 +208,22 @@ int committed_plan_checkpoints() {
 
 void log_training_plans(const TrainJob& job, const char* op, const Gpu& card,
                         const std::vector<StageResourcePlan>& plans) {
+    // budget_mib is what a plan has to fit: the arena's budget as sealed at
+    // boot (the card less its driver fence and the native footprint measured
+    // then), not the carved size. The carved size was printed here as
+    // card_mib, and read as "fits" for a plan the budget cannot hold: on an
+    // RTX 5070 the two are 11,352 and 9,592 MiB.
+    auto* arena = fb::FbCudaAllocator::instance().arena(card.cuda_index());
+    const double budget = arena ? arena->space_stats().budget / 1048576.0 : 0.0;
     for (const auto& plan : plans)
         spdlog::info("[train-plan] job={} op={} cuda={} representation={} resident_mib={:.0f} "
-                     "workspace_mib={:.0f} live_peak_mib={:.0f} total_mib={:.0f} card_mib={:.0f} operators={}",
+                     "workspace_mib={:.0f} live_peak_mib={:.0f} total_mib={:.0f} budget_mib={:.0f} fits={} "
+                     "operators={}",
                      job.id(), op, card.cuda_index(), plan.representation,
                      plan.resident_weights_bytes / 1048576.0, plan.workspace_bytes() / 1048576.0,
                      (plan.activation_bytes + plan.output_bytes) / 1048576.0,
-                     plan.total_bytes() / 1048576.0, card.arena_total_vram() / 1048576.0,
-                     plan.operator_invocations);
+                     plan.total_bytes() / 1048576.0, budget,
+                     plan.total_bytes() / 1048576.0 <= budget ? "yes" : "no", plan.operator_invocations);
 }
 
 // A latent cache stage offers one encode, not generation's whole ladder of

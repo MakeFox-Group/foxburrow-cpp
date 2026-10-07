@@ -2855,7 +2855,12 @@ while it served production traffic; the training card is exclusive to the job.)
   Graphs were captured on the Ada card (11,110-11,793 nodes) and measured
   slower there (407.5 against 390), so the uncaptured plan was kept. The
   5070 is the slower card in generation too (median SDXL base denoise 4.1-4.8
-  s against 3.7 s on the 4070 Ti, mixed jobs). Open: the 5070 took every-block
-  checkpointing for Anima although the three-of-four plan (10.3 GiB) fits its
-  11.35 GiB arena; why that plan was not admissible there was not established.
+  s against 3.7 s on the 4070 Ti, mixed jobs). The 5070 took every-block
+  checkpointing for Anima because the three-of-four plan (10,297 MiB) does
+  not fit it: the arena's budget sealed at boot is 9,592 MiB on the 5070s
+  (2,273 MiB of the card excluded: driver fence plus the native footprint
+  measured then) against 10,424 MiB on the 4070 Ti (1,530 MiB excluded),
+  where the same plan fits by 109 MiB. The plan log printed the carved size
+  (11,352 MiB) as `card_mib`, which read as "fits"; it now prints the sealed
+  budget and a fits column.
   First runs on Ada and on 12 GiB cards (the "not run" row of 8.2).

@@ -752,8 +752,10 @@ struct TrainingConfig {
     // Measured 2026-10-07 on an RTX 5090: 52 MiB for an SDXL step of 19,939
     // nodes.
     int cuda_graph_unmeasured_mib = 128;
-    // Diagnostic: offer one segment plan alternative only ("whole",
-    // "checkpoint", "whole+graph", "checkpoint+graph"), to measure it.
+    // Diagnostic: offer one segment plan alternative only, to measure it:
+    // "whole", "checkpoint" (every block), "checkpoint2" or "checkpoint4"
+    // (every second or fourth block), "checkpoint3of4" (three of every
+    // four), each optionally followed by "+graph".
     std::string plan_only;
     // Diagnostic: log the block sizes of each segment's workspace pool, from
     // the plan's replay and from the stage ([train-pool] lines).

@@ -120,7 +120,7 @@ std::vector<at::Tensor> differentiable(const char* name,
 
 namespace {
 
-thread_local bool checkpointing_enabled = false;
+thread_local int checkpointing_period = 0;
 
 // The tensors of one adapter, in a fixed order.
 std::vector<at::Tensor*> adapter_fields(Adapter& adapter) {
@@ -519,11 +519,18 @@ bool run_kernel_selftest(const torch::Device& device) {
     return test.failed == 0;
 }
 
-CheckpointingScope::CheckpointingScope(bool enabled) noexcept : previous_(checkpointing_enabled) {
-    checkpointing_enabled = enabled;
+CheckpointingScope::CheckpointingScope(int period) noexcept : previous_(checkpointing_period) {
+    checkpointing_period = period == -1 ? 0 : period;
 }
-CheckpointingScope::~CheckpointingScope() { checkpointing_enabled = previous_; }
-bool CheckpointingScope::enabled() noexcept { return checkpointing_enabled; }
+CheckpointingScope::~CheckpointingScope() { checkpointing_period = previous_; }
+bool CheckpointingScope::enabled() noexcept { return checkpointing_period != 0; }
+int CheckpointingScope::period() noexcept { return checkpointing_period; }
+bool CheckpointingScope::applies(std::size_t block) noexcept {
+    if (checkpointing_period == 0) return false;
+    if (checkpointing_period == 1) return true;
+    if (checkpointing_period > 1) return block % static_cast<std::size_t>(checkpointing_period) == 0;
+    return block % static_cast<std::size_t>(-checkpointing_period) != 0;
+}
 
 at::Tensor checkpoint_block(const char* name, torch::nn::Module& block,
     const std::vector<at::Tensor>& inputs,

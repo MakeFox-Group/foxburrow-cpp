@@ -1132,9 +1132,15 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.training.cuda_graph_unmeasured_mib = std::clamp(get_or<int>(*s, "cuda_graph_unmeasured_mib", c.training.cuda_graph_unmeasured_mib), 1, 4096);
         c.training.cuda_graph_lifetime    = std::clamp(get_or<int>(*s, "cuda_graph_lifetime", c.training.cuda_graph_lifetime), 0, 1 << 20);
         c.training.plan_only              = get_or<std::string>(*s, "plan_only",             c.training.plan_only);
-        if (!c.training.plan_only.empty() && c.training.plan_only != "whole" && c.training.plan_only != "checkpoint"
-            && c.training.plan_only != "whole+graph" && c.training.plan_only != "checkpoint+graph")
-            throw std::runtime_error("training.plan_only must be whole, checkpoint, whole+graph or checkpoint+graph");
+        if (!c.training.plan_only.empty()) {
+            const auto name = c.training.plan_only.substr(0, c.training.plan_only.find('+'));
+            const auto rest = c.training.plan_only.substr(name.size());
+            if ((name != "whole" && name != "checkpoint" && name != "checkpoint2" && name != "checkpoint4"
+                 && name != "checkpoint3of4")
+                || (!rest.empty() && rest != "+graph"))
+                throw std::runtime_error("training.plan_only must be whole, checkpoint, checkpoint2, "
+                                         "checkpoint4 or checkpoint3of4, optionally followed by +graph");
+        }
         c.training.pool_trace             = get_or<bool>(*s, "pool_trace",            c.training.pool_trace);
         c.training.pool_trace_mib         = std::clamp(get_or<int>(*s, "pool_trace_mib", c.training.pool_trace_mib), 1, 1 << 20);
         if (c.training.retention_hours < 1)

@@ -857,14 +857,21 @@ torch::Tensor SDXLUNetImpl::forward(
     // block's input alive and re-runs the block during backward. The time
     // embedding and the context are inputs of every block too: they carry a
     // gradient when the request trains the text encoders.
-    const bool checkpoint = train::CheckpointingScope::enabled() && at::GradMode::is_enabled();
+    // The checkpointable blocks are numbered in forward order: input blocks
+    // 1.., then the three middle blocks, then the output blocks.
+    const bool recording = train::CheckpointingScope::enabled() && at::GradMode::is_enabled();
+    const auto checkpointed = [recording](std::size_t block) {
+        return recording && train::CheckpointingScope::applies(block);
+    };
+    const std::size_t middle_first = input_blocks->size() - 1;
+    const std::size_t output_first = middle_first + middle_block->size();
 
     auto run_input_block = [&](std::size_t i) {
         auto child = input_blocks[i];
         if (i == 0) {
             // input_blocks.0 is a plain Sequential containing the initial conv.
             h = child->as<torch::nn::SequentialImpl>()->forward(h);
-        } else if (checkpoint) {
+        } else if (checkpointed(i - 1)) {
             h = train::checkpoint_block("sdxl_input_block", *child, {h, emb, context},
                 [child](const std::vector<at::Tensor>& inputs) {
                     return child->as<TimestepEmbedSequentialImpl>()->forward(inputs[0], inputs[1], inputs[2]);
@@ -885,7 +892,7 @@ torch::Tensor SDXLUNetImpl::forward(
         c10::optional<std::vector<int64_t>> up_hw;
         if (!skips.empty())
             up_hw = std::vector<int64_t>{skips.back().size(2), skips.back().size(3)};
-        if (checkpoint) {
+        if (checkpointed(output_first + i)) {
             auto child = output_blocks[i];
             h = train::checkpoint_block("sdxl_output_block", *child, {h, emb, context},
                 [child, up_hw](const std::vector<at::Tensor>& inputs) {
@@ -906,7 +913,7 @@ torch::Tensor SDXLUNetImpl::forward(
 
         run(2 + N, 5 + N, [&](std::size_t i) {
             const auto mid = i - 2 - N;
-            if (checkpoint) {
+            if (checkpointed(middle_first + mid)) {
                 auto child = middle_block[mid];
                 h = train::checkpoint_block("sdxl_middle_block", *child, {h, emb, context},
                     [child, mid](const std::vector<at::Tensor>& inputs) {

@@ -119,17 +119,25 @@ at::Tensor checkpoint_block(const char* name, torch::nn::Module& block,
     const std::vector<at::Tensor>& inputs,
     std::function<at::Tensor(const std::vector<at::Tensor>&)> forward);
 
-// Whether the running training step checkpoints its blocks. Set by the stage
-// for the committed plan alternative; false everywhere else.
+// Which blocks the running training step checkpoints. Set by the stage for
+// the committed plan alternative; none everywhere else. The period is 0 for
+// none, 1 for every block, N > 1 for every N-th block, and -N for every
+// block but each N-th (WP-6c: a block kept whole costs its activations and
+// saves its second forward, so the periods between are plan alternatives for
+// a card that cannot hold the whole graph but can hold more than one
+// block's). A denoiser numbers its checkpointable blocks from 0 in forward
+// order and asks applies().
 class CheckpointingScope {
 public:
-    explicit CheckpointingScope(bool enabled) noexcept;
+    explicit CheckpointingScope(int period) noexcept;
     ~CheckpointingScope();
     CheckpointingScope(const CheckpointingScope&) = delete;
     CheckpointingScope& operator=(const CheckpointingScope&) = delete;
     static bool enabled() noexcept;
+    static int period() noexcept;
+    static bool applies(std::size_t block) noexcept;
 private:
-    bool previous_;
+    int previous_;
 };
 
 // A training request's `deterministic`: while set on a thread, operators that

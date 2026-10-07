@@ -193,13 +193,17 @@ void log_text_cache(const TrainJob& job, const char* what, const std::vector<std
     spdlog::info("[train] job={} cached {} rows={} digest={}", job.id(), what, cached.size(), tensor_digest(cached));
 }
 
-// A segment's plan alternatives differ in whether blocks are checkpointed; the
-// committed plan's representation says which one the stage must run.
+// A segment's plan alternatives differ in which blocks are checkpointed
+// (train::CheckpointingScope's period: 0 none, 1 every block, N every N-th);
+// the committed plan's representation says which the stage must run.
 constexpr const char* kCheckpointTag = ":checkpoint=";
 
-bool committed_plan_checkpoints() {
+int committed_plan_checkpoints() {
     const auto plan = StageResourcePlanScope::current();
-    return plan && plan->representation.find(std::string(kCheckpointTag) + "1") != std::string::npos;
+    if (!plan) return 0;
+    const auto at = plan->representation.find(kCheckpointTag);
+    if (at == std::string::npos) return 0;
+    return std::atoi(plan->representation.c_str() + at + std::strlen(kCheckpointTag));
 }
 
 void log_training_plans(const TrainJob& job, const char* op, const Gpu& card,
@@ -527,8 +531,8 @@ std::vector<TrainBatchShape> train_graph_shapes(const TrainDataset& dataset, int
 // what this process measured for a graph of the same request, plan alternative
 // and batch shape (they fix the graph's nodes), and [training]
 // cuda_graph_unmeasured_mib until one has been built.
-std::string train_graph_key(const TrainParams& params, bool checkpoint, const TrainBatchShape& shape) {
-    return params.request_digest + (checkpoint ? ":checkpoint:" : ":whole:") + std::to_string(shape.width)
+std::string train_graph_key(const TrainParams& params, int checkpoint, const TrainBatchShape& shape) {
+    return params.request_digest + ":checkpoint=" + std::to_string(checkpoint) + ":" + std::to_string(shape.width)
         + "x" + std::to_string(shape.height) + "x" + std::to_string(shape.batch);
 }
 
@@ -758,7 +762,7 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
         if (const auto plan = StageResourcePlanScope::current())
             prewarm_pool(plan->workspace_prewarm, at::TensorOptions().device(device));
     });
-    const bool checkpointed = train::CheckpointingScope::enabled();
+    const int checkpointed = train::CheckpointingScope::period();
     // Driver memory for a graph, charged to this stage's execution so the
     // arena gives that much back to the driver. False when it cannot.
     const auto claim_driver_memory = [&](ShapeGraph& graph, std::size_t bytes) {
@@ -1768,27 +1772,36 @@ std::vector<std::size_t> segment_pool_prewarm(const TrainDataset& dataset, int b
 // a retry must not take another; and the matrix-form attention such a request
 // runs keeps a [heads, tokens, tokens] fp32 matrix per attention, which only
 // one block at a time can afford.
-std::vector<std::pair<bool, bool>> train_plan_modes(const TrainParams& params, const Gpu& card,
-                                                    std::size_t graph_shapes) {
-    std::vector<std::pair<bool, bool>> modes;
-    if (params.deterministic) return {{false, true}};
+//
+// Checkpointing is a period (train::CheckpointingScope): no block, every
+// fourth, every second, three of every four, every block. Each step down
+// keeps fewer blocks' activations and runs more blocks' forward twice, so
+// the ones between are what a card takes that cannot hold the whole graph
+// but can hold more than one block of it (WP-6c).
+constexpr int kCheckpointPeriods[] = {0, 4, 2, -4, 1};
+
+std::vector<std::pair<bool, int>> train_plan_modes(const TrainParams& params, const Gpu& card,
+                                                   std::size_t graph_shapes) {
+    std::vector<std::pair<bool, int>> modes;
+    if (params.deterministic) return {{false, 1}};
     // (No captured step with Anima's LLM adapter in it: the text rows a step
     // reads are as long as its captions, and a graph's inputs are fixed. And
     // none once the card has built its lifetime's worth of graphs.)
     if (training_tuning().cuda_graph && !train::trains_llm_adapter(params) && graph_shapes > 0
-        && train_graphs_available(card.cuda_index(), graph_shapes) && !train_graph_failed(params)) {
-        modes.emplace_back(true, false);
-        modes.emplace_back(true, true);
-    }
-    modes.emplace_back(false, false);
-    modes.emplace_back(false, true);
+        && train_graphs_available(card.cuda_index(), graph_shapes) && !train_graph_failed(params))
+        for (const int period : kCheckpointPeriods) modes.emplace_back(true, period);
+    for (const int period : kCheckpointPeriods) modes.emplace_back(false, period);
     // Diagnostic ([training] plan_only): one alternative only, to measure it.
+    // "whole", "checkpoint" (every block), "checkpoint2", "checkpoint4",
+    // "checkpoint3of4", each with "+graph" for the captured form.
     const auto& only = training_tuning().plan_only;
     if (!only.empty()) {
         // (A segment that is offered no graph -- no shape with enough steps,
         // or the card's lifetime of graphs used up -- runs the same choice
         // of checkpointing without one, rather than nothing.)
-        const bool checkpoint = only.find("checkpoint") != std::string::npos;
+        const auto name = only.substr(0, only.find('+'));
+        const int checkpoint = name == "whole" ? 0 : name == "checkpoint" ? 1 : name == "checkpoint3of4" ? -4
+            : std::atoi(name.c_str() + std::strlen("checkpoint"));
         const bool graph = only.find("graph") != std::string::npos
             && std::any_of(modes.begin(), modes.end(), [](const auto& mode) { return mode.first; });
         std::erase_if(modes, [&](const auto& mode) { return mode.first != graph || mode.second != checkpoint; });
@@ -1814,7 +1827,7 @@ void replay_training_plan(const TrainDataset& dataset, int begin, int end,
     const TrainOptimizerSpec& optimizer, const TrainState& layout, train::DeviceState& device,
     const std::unordered_map<std::string, const void*>& modules, c10::ScalarType dtype, bool graph,
     const std::function<StepInputs(const TrainBatchShape&, int)>& meta_inputs, const StepObjective& objective,
-    const TrainParams& params, bool checkpoint, int variants = 1) {
+    const TrainParams& params, int checkpoint, int variants = 1) {
     auto* scope = MetaOperatorPlanningScope::current();
     if (!scope) throw std::logic_error("a training plan replays inside an operator-planning scope");
     if (graph && variants != 1) throw std::logic_error("a captured training step has one input geometry");
@@ -1925,7 +1938,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
         auto model = sdxl_unet_plan_model(prepared, card, plan);
         plan.representation = "sdxl-train:" + plan.representation
             + ":adapter=" + params.adapter.type + ":rank=" + std::to_string(params.adapter.rank)
-            + kCheckpointTag + (checkpoint ? "1" : "0") + kGraphTag + (graph ? "1" : "0");
+            + kCheckpointTag + std::to_string(checkpoint) + kGraphTag + (graph ? "1" : "0");
         plan.forward_count = static_cast<std::uint64_t>(std::max(1, end - begin));
         SdxlClipShapes clips;
         if (text_encoders) {
@@ -2876,7 +2889,7 @@ public:
             for (const auto& [graph, checkpoint] : train_plan_modes(params, card,
                      train_graph_shapes(dataset, begin_, end_).size())) {
             AnimaPipeline::ComponentPlanRequest components;
-            components.label = op_tag() + kCheckpointTag + (checkpoint ? "1" : "0")
+            components.label = op_tag() + kCheckpointTag + std::to_string(checkpoint)
                 + kGraphTag + (graph ? "1" : "0");
             components.dit = true;
             components.record_gradients = true;

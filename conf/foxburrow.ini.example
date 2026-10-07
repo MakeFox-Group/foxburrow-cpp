@@ -789,6 +789,8 @@ max_output_edge = 2048
 # cuda_graph_shapes      = 3      # batch shapes of one segment that get a graph
 # cuda_graph_unmeasured_mib = 128 # driver memory set aside for a graph not yet measured in this process
 # cuda_graph_lifetime    = 256    # graphs a card builds between restarts (each leaves ~0.5 MiB behind)
-# plan_only              =        # diagnostic: whole | checkpoint | whole+graph | checkpoint+graph
+# plan_only              =        # diagnostic: whole | checkpoint | checkpoint2 | checkpoint4 |
+#                                 # checkpoint3of4 (every block, every second, every fourth, three of
+#                                 # every four), each optionally followed by +graph
 # pool_trace             = false  # diagnostic: log each segment's pool block sizes, plan and stage
 # pool_trace_mib         = 96     # with pool_trace: also log the call stack of every pool growth this large

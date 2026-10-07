@@ -340,7 +340,8 @@ struct TrainingTuning {
     std::size_t cuda_graph_unmeasured_bytes = 128ULL << 20;   // driver memory set aside for an unmeasured graph
     int cuda_graph_lifetime = 256;         // step graphs a card builds before it stops offering them
     // Diagnostic: offer one segment alternative only -- "whole", "checkpoint",
-    // "whole+graph" or "checkpoint+graph" -- so it can be measured. Empty: all.
+    // "checkpoint2", "checkpoint4" or "checkpoint3of4", optionally "+graph"
+    // -- so it can be measured. Empty: all.
     std::string plan_only;
     bool pool_trace = false;               // diagnostic: [train-pool] block-size histograms, plan and stage
     bool optimizer_kernel = true;          // the fused optimizer update on a card ([training] optimizer_kernel)

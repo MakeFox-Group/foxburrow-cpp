@@ -771,7 +771,7 @@ torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
             // block's input alive and re-runs the block during backward. The
             // context is an input of every block too: it carries a gradient
             // when the request trains the LLM adapter that produced it.
-            if (train::CheckpointingScope::enabled() && at::GradMode::is_enabled()) {
+            if (train::CheckpointingScope::applies(index) && at::GradMode::is_enabled()) {
                 tokens = train::checkpoint_block("anima_block", *block, {tokens, context},
                     [block, emb, adaln_lora, rc, rs](const std::vector<at::Tensor>& inputs) {
                         return block->forward(inputs[0], emb, adaln_lora, inputs[1], rc, rs);

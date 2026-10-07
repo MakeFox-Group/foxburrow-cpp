@@ -2363,7 +2363,58 @@ what remains.
     and the slot's vacate fence), and only asks of 256 MiB or more had a
     waiting rung. An ask of any size that a tenant was just evicted for now
     takes the bounded settle and then polls for up to 2 s
-    (`cuda_allocator.cpp`, `[evict-rescue]`).
+    (`cuda_allocator.cpp`, `[evict-rescue]`). The next testset run passed
+    278 of 278 with no eviction in it, so the new rung itself has not been
+    seen to fire yet.
+64. **K-12, the efficient-attention backward is mirrored exactly**
+    (`attention_kernel_plan.cu`, `efficient_attention_backward_storage`):
+    the installed dispatcher's backward candidates in its order (eleven for
+    fp16 and bf16, six for fp32, the extra 128x64 k96 kernel on sm_86 and
+    sm_89), its compatibility tests and its key-splitting heuristic, with the
+    workspace taken from the selected kernel's own parameter block. The Meta
+    replay then allocates what the operator allocates, in its order: the
+    output gradient made dense, the three gradients, the output/gradient dot
+    product (the kernel's own on these cards for 16-bit dtypes, stock
+    operators before the launch for fp32) and the accumulation workspace. It
+    allocated the three gradients only. Text-encoder jobs, which take this
+    backend for CLIP's masked attention: no overdraft, as before.
+65. **Selective checkpointing (WP-6c).** The checkpointing scope is a period:
+    no block, every fourth, every second, three of every four, every block
+    (`train::CheckpointingScope`, the denoisers number their blocks in forward
+    order). Each is a plan alternative, with and without graphs; the plan
+    tag is `checkpoint=0|4|2|-4|1`. Measured without graphs, 1024 in three
+    buckets, batch 1, rank 16:
+
+    | | RTX 5090 plan, ms/step | |
+    |---|---|---|
+    | | SDXL | Anima |
+    | none | 12.8 GiB, 157-204 | 17.8 GiB, 284-300 |
+    | every 4th | 11.8 GiB, 175-186 | 16.1 GiB, 314 |
+    | every 2nd | 10.8 GiB, 185-188 | 14.4 GiB, 341 |
+    | 3 of 4 | - | 11.0 GiB (5080: 681-699) |
+    | every | 7.8 GiB, 214 | 6.1 GiB, 395 (5080: 732-738) |
+
+    The saving is not linear in the number of blocks (the pool keeps whole
+    blocks and is prewarmed for three shapes). What it gives today: Anima on
+    the RTX 5080 takes three-of-four on its own, 681-699 ms/step against
+    732-738 with every block checkpointed (the every-second plan is 14.4 GiB
+    and is not admissible on that card beside what it must keep). SDXL on a
+    12 GiB card would take every-second (10.8 GiB) instead of every block.
+    Not built: per-operation selective checkpointing inside a block, and
+    offloading checkpoint inputs to the host (a block's input is one token or
+    feature tensor; with every block checkpointed the inputs come to a few
+    hundred MiB, which no card here is short of).
+66. **A captured step no longer fails the other card's allocations.** While
+    a capture is in progress the arena maps no memory on any card (the
+    process-wide gate of `VmmSpace`), and an allocation that needed new
+    granules was refused `capture_gated`, walked the eviction ladder for
+    bytes the card already had, and was retried at once into the same gate:
+    on 2026-10-07 10:55:22 a production tag stage on the just-restarted 5090
+    was refused six times in 10 ms with 29 GiB free while a step was being
+    captured on the 5080, and its job was reassigned. Such an allocation now
+    waits for the other thread's capture to end (at most 2 s, four rounds)
+    and asks again, before any eviction (`wait_out_capture`). A capture this
+    thread is making itself is not waited for.
 
 ### 8.2 What exists
 
@@ -2372,7 +2423,7 @@ what remains.
 | Frozen base parameters (`requires_grad=false` at registration) | done for the shared layers, CLIP-G, Qwen3 RMSNorm, Anima VAE; other families' private layers still default |
 | `StageThreadAutograd`, `differentiable` | done |
 | Managed `convolution_backward` (input gradient), CUDA + Meta | done |
-| Flash / Efficient attention with recorded backward + Meta mirrors; Math out-of-place | done (Efficient backward workspace mirror is approximate) |
+| Flash / Efficient attention with recorded backward + Meta mirrors; Math out-of-place | done; the Efficient backward is mirrored from the installed kernels (8.1.64) |
 | Training adapter scope in `nn::Linear` and `nn::Conv2d`; LoRA / LoHa / LoKr / DoRA / LoCon, each one recorded operator (`train_adapter_check`) | done |
 | GroupNorm / GEGLU under gradients | fused forward with backward kernels (8.1.22) |
 | Dataset container, upload route, bucketing, schedule, caption variants | done |
@@ -2384,7 +2435,7 @@ what remains.
 | Anima training (text, context and latent caches, rectified-flow segments, previews) | done |
 | In-job sampling (baseline, per-epoch, final) | done |
 | Export round trip through the production LoRA bake | done, DoRA and convolution adapters included (DoRA against a stand-in base weight given to both sides) |
-| Gradient checkpointing per block, as a plan alternative | done |
+| Gradient checkpointing per block, as plan alternatives | done: no block, every fourth, every second, three of four, every block (8.1.65). Per-operation checkpointing and host offload of block inputs: not built |
 | Segment plans exact (zero overdraft), both families, batch 1 and 4, every adapter form | done on the 5090 after 8.1.33/34 (4ba067a0) and on the 5080 at 444e73df (checkpointed plans; text-encoder and LLM-adapter steps included) |
 | Progress in `job_event`, `train_preview` frames, dataset query | done |
 | Committed state on disk, resume, file release, retention sweep | done |

@@ -2445,3 +2445,34 @@ while it served production traffic; the training card is exclusive to the job.)
   Anima. 128 graphs built and destroyed in one process after the thread-local
   change: no driver error, no overdraft, driver memory outside the arena
   96 -> 26 MiB. The two outages of this work are in 8.1.59.
+- 2026-10-07, 640bdff0, RTX 5090. DoRA after the one-GEMM forward: Anima
+  DoRA 349.5-375.0 ms/step (350.6-356.6 before: no measurable change), SDXL
+  DoRA with text encoders 597.7, SDXL DoRA with `ema` 467.9-795.5 over two
+  4-step segments; Anima DoRA with `llm` on the RTX 5080 743.7. Round trips
+  pass (448, 980, 722 and 284 adapters), no overdraft.
+  `train_adapter_check`: 16 forms agree with autograd.
+- 2026-10-07, full-length runs, graph capture off (the shipped default),
+  under production traffic on the other card. LoRA rank 16, 1024 in three
+  buckets, batch 1, cosine schedule, a baseline and four preview rounds of
+  four images each.
+  - SDXL style, 24 images, 1920 steps, `xavier_v10`, 85.4 MB.
+    RTX 5090, f553912a: **600.2 s** wall, 256-335 ms/step.
+    RTX 5090, 3cfc745c: **585.2 s**, first segment checkpointed at 343.7
+    ms/step, the other five whole-graph at 245.5-250.5.
+    RTX 5080, 640bdff0: **617.8 s**, 38 of 39 segments whole-graph at
+    200.7-223.9 ms/step (one at 293.7). The whole-graph plan fits this card
+    since 8.1.60; before it the card ran checkpointed at 392.
+  - Anima character, 20 images, 1600 steps, `homosimileAnima_v10`, 69.4 MB.
+    RTX 5090, f553912a: **607.6 s**, 301-303 ms/step (last segment 415).
+    RTX 5090, 3cfc745c: **599.5 s**, 284.1-299.3 ms/step (one segment 335.3).
+    RTX 5080, 640bdff0: **1502.9 s**, checkpointed (the whole-graph plan is
+    17.9 GiB, the card 15.2), 743.4-796.6 ms/step.
+  No overdraft in any of them; every export passes the loader round trip
+  (722 and 448 adapters, worst relative error 1.2e-6). The SDXL previews take
+  the dataset's flat inked style from epoch 2 on, the prompt without the
+  trigger too; the Anima previews hold the character (colours, goggles,
+  jacket, scarf, braids) across three unseen scenes.
+  Open: the long SDXL run on the 5090 steps slower (245-250 ms) than a short
+  job on the same build (186) and slower than the 5080 (about 208), flat
+  within a segment. The step is launch-bound, so the card is not what sets
+  it; the cause is not found.

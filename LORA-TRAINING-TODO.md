@@ -1846,6 +1846,90 @@ what remains.
 29. **DoRA magnitudes** start as each layer's weight norm, written on the card
     by the first segment (the frozen weights are only there) and mirrored in
     that segment's plan. They started at zero before, which zeroed the layer.
+30. **Every adapter form is one recorded operator** (`adapter_linear_recorded`,
+    `adapter_conv_recorded`, `train_adapter.cpp`): LoRA, LoHa, LoKr, a full
+    delta, each with or without DoRA, and LoCon. Each computes its own
+    gradients and adds them to the step's flat gradient; none leaves tensors
+    with the autograd engine. `tools/train_adapter_check` compares all of them
+    with autograd over the plain expressions (14 cases, worst 6e-7 relative).
+    This supersedes 8.1.23's "LoHa, LoKr and DoRA still go through autograd".
+31. **DoRA's norm is formed from the factors.** `|W + s B A|^2 = |W|^2 +
+    2 s rowsum(B * (W A^T)) + s^2 rowsum((B (A A^T)) * B)`: two `[out, r]`
+    products per layer instead of a dense `[out, in]` fp32 sum. `|W|^2` per
+    output feature is computed once per segment (`prepare_dora`,
+    `DeviceState::base_norm_sq`). The magnitude gradient is a GEMM with a row
+    of ones. DoRA went from 519 to 384-395 ms/step (Anima, 5090).
+32. **LoCon.** SDXL target `conv` (with `conv_rank`, `conv_alpha`): the residual
+    blocks' convolutions and shortcuts and the resamplers take a low-rank pair
+    with the layer's own kernel. Forward is the managed convolution with the
+    rank-r kernel and a GEMM over channels. The **filter gradient is one GEMM
+    per kernel tap** (the input's strided window against `U^T`), so no
+    backward-filter algorithm or plan is needed; this supersedes "LoCon needs
+    the backward-filter plan" (8.1.7, §4.12 K-13). The input gradient is the
+    managed transposed convolution. DoRA is not applied to convolution adapters.
+33. **The stock reductions' hidden storage is planned.** The installed CUDA
+    `sum`, `mean` and vector norm take staging buffers from the allocator
+    whenever one output is reduced by more than one block (`gpu_reduce_kernel`'s
+    global reduce): up to the input's element count in fp32. A Meta replay
+    declared only the output. A training step cannot avoid the stock
+    operators, because the autograd engine sums a broadcast operand's gradient
+    back to its shape with them (`InputMetadata::reduce_grad`). Inside a
+    step's replay (`StockReductionMirror`) their Meta kernels now replay the
+    same buffers through the `reduction_plan` machinery inference already uses
+    for its own reductions; outside one they behave as before, so inference
+    plans are unchanged. The result's shape and dtype come from the operators'
+    own structured meta functions either way. **This was the batch-4 Anima
+    shortfall**: 32 MiB at batch 1 was absorbed by free blocks, 128 MiB at
+    batch 4 was not. Earlier "exact" batch-1 plans were exact by that margin.
+34. **A training step uses the differentiable attention in every pass.** A
+    checkpointed Anima block ran the quantised Sage attention in its first
+    pass (nothing is recorded there) and the exact one in the recorded re-run:
+    the gradient was taken at slightly different activations than the forward
+    produced, and the two passes used different workspace.
+    `StageThreadAutograd::active()` is what model code asks.
+35. **Finding a plan shortfall**: `[training] pool_trace_mib` logs the call
+    stack of every pool growth at least that large, on the planning replay
+    (`[pool-growth] side=plan`) and in the stage (`side=stage`). The stage-side
+    stack that has no plan-side twin names the unplanned allocation. It found
+    33 and 34 in one run each. (It logs for every pooled planning trace in the
+    process, generation plans included, and symbolising is slow: diagnostic
+    only.)
+36. **The optimizer update is a handful of kernels** (§4.12 K-10,
+    `train_optimizer.{hpp,cu,cpp}`): one reduction over the gradient, one
+    single-thread launch that derives the clip, the finite gate and the
+    optimizer's scalars and records the step, and the update. Prodigy has a
+    second reduction between two element launches; Adafactor adds four small
+    launches over rows, columns and tensors, CAME eight. No allocation: the
+    partial sums, derived values and per-row scratch live in `DeviceState`.
+    `[training] optimizer_kernel = false` runs the operator form instead
+    (also what the host tool and a plan replay with the switch off run), and
+    `optimizer_check = N` compares N live fused updates with it.
+37. **ADOPT, Adafactor and CAME** are implemented, both as kernels and as
+    operators. Adafactor is the transformers form with `relative_step` and
+    `scale_parameter` off and no first moment (how it is run for adapters);
+    statistics are per row and column of each trained tensor's last two
+    dimensions, as the references keep them. All seven optimizer
+    configurations pass `train_optim_check | optim_reference.py` against
+    float64 references written from the reference sources.
+38. **The host no longer waits for each step.** The loss scale, its growth
+    counter, the loss average and the taken/skipped counters are device words
+    (`DeviceState::status`) the update itself maintains. The host reads them
+    every tenth step and at the end of a segment. **Behaviour change**: a step
+    whose gradient is not finite is skipped and the schedule moves on (what a
+    gradient scaler does); it used to be retried at half the scale. On bf16 a
+    skipped step still fails the job, at the next read.
+39. **The step's two ends are kernels** (§4.12 K-11, `train_loss.{hpp,cu}`).
+    `noise_inputs` writes the noised input (in the dtype the denoiser reads)
+    and the fp32 target for epsilon, v or flow prediction in one launch.
+    `weighted_mse` writes the gradient at the model's output, already times
+    the loss scale, and the loss (two-stage sum in a fixed order). Backward
+    starts at the prediction with that gradient: there is no loss graph. A
+    family now supplies a `StepObjective` (parameterisation, input dtype,
+    `predict`) instead of a loss function, and every family's step inputs
+    begin with the same four (clean latents, noise, noise level, weight).
+    `[training] kernel_check` compares them with the operator expressions.
+    Noise offset stays in the wrapper that builds a step's inputs; multires
+    noise is not a request option and is not built.
 
 ### 8.2 What exists
 
@@ -1855,8 +1939,8 @@ what remains.
 | `StageThreadAutograd`, `differentiable` | done |
 | Managed `convolution_backward` (input gradient), CUDA + Meta | done |
 | Flash / Efficient attention with recorded backward + Meta mirrors; Math out-of-place | done (Efficient backward workspace mirror is approximate) |
-| Training adapter scope in `nn::Linear`; LoRA / LoHa / LoKr / DoRA math | done (conv adapters not yet) |
-| GroupNorm / GEGLU under gradients | stock differentiable ops for now (K-1/K-6 kernels not yet) |
+| Training adapter scope in `nn::Linear` and `nn::Conv2d`; LoRA / LoHa / LoKr / DoRA / LoCon, each one recorded operator (`train_adapter_check`) | done |
+| GroupNorm / GEGLU under gradients | fused forward with backward kernels (8.1.22) |
 | Dataset container, upload route, bucketing, schedule, caption variants | done |
 | `TrainJob`, SDXL stages (prep, latent cache per bucket, text cache, segments, export) | done |
 | AdamW on the flat vector, fp16 dynamic loss scale, min-SNR, noise offset | done |
@@ -1865,25 +1949,26 @@ what remains.
 | Claim kind `train` | done |
 | Anima training (text, context and latent caches, rectified-flow segments, previews) | done |
 | In-job sampling (baseline, per-epoch, final) | done |
-| Export round trip through the production LoRA bake | done (DoRA deltas not compared) |
+| Export round trip through the production LoRA bake | done, DoRA and convolution adapters included (DoRA against a stand-in base weight given to both sides) |
 | Gradient checkpointing per block, as a plan alternative | done |
-| Segment plans exact (zero overdraft) on 5090 and 5080, both families | done |
+| Segment plans exact (zero overdraft), both families, batch 1 and 4, every adapter form | done on the 5090 after 8.1.33/34 (4ba067a0); the 5080 was last run before them |
 | Progress in `job_event`, `train_preview` frames, dataset query | done |
 | Committed state on disk, resume, file release, retention sweep | done |
-| Prodigy and schedule-free AdamW (`train_optim_check` against float64 references) | done |
+| AdamW, schedule-free AdamW, Prodigy, ADOPT, Adafactor, CAME (`train_optim_check` against float64 references) | done |
+| K-10 optimizer kernels, loss scale and skip-on-overflow on the device, no per-step host read | done; `optimizer_check` compares live. EMA of the weights is not built (no request asks for one) |
 | Segment length from observed step time | done |
-| Batch sizes above 1 | runs on both families at batch 4; the Anima batch-4 plan was 61 MB short before 8.1.23 and has not been re-measured |
+| Batch sizes above 1 | done at batch 4 on both families, plans exact |
 | K-2 / K-4 / K-5 Anima region kernels, forward (generation and training) and backward | done; `[anima] fused_kernels`, verified by `fused_kernels_check` |
 | K-1 GroupNorm(+SiLU) backward (tile mode), K-6 GEGLU backward | done; verified by `[training] kernel_check`. K-1 block mode and the forward rewrite: not started |
 | K-8 adapter as one operator writing into the flat gradient | done with stock GEMMs; the owned tensor-core GEMM is not started |
 | Device-side step values (learning rate, loss scale, bias corrections) | done |
 | WP-17 graph capture of a step | built, works, **off** (8.1.25): needs job-lifetime graphs and declared driver memory |
-| K-3 RMSNorm changes, K-7 fp8 quantise, K-9 fp8-weight GEMM, K-10 optimizer kernel, K-11 loss/noise kernel, K-12 SageBwd, K-13 | not started |
-| CAME, Adafactor | not started (need the K-10 optimizer kernel) |
+| K-11 noise/target and loss kernels | done (8.1.39); verified live on Anima (flow), SDXL epsilon and SDXL v-prediction |
+| K-3 RMSNorm changes, K-7 fp8 quantise, K-9 fp8-weight GEMM, K-12 SageBwd, K-13 | not started |
 | fp8 frozen base | not started |
-| LoCon (3x3 conv) adapters: needs the backward-filter plan | not started |
+| LoCon (SDXL convolutions, any kernel) | done (8.1.32); no backward-filter plan needed |
 | Text-encoder adapters | not started |
-| DoRA: magnitudes initialised from the layer's weight norm on the card; trains, export recognised; merged deltas not yet compared, and not run end to end since the initialisation fix | partial |
+| DoRA (linear layers) | done: trains, plan exact, merged deltas compared at export |
 | A training job moves off a card none of its plans fit | built (`Gpu::note_training_misfit`), not yet exercised |
 | Host RAM funding of caches through the model pool | not started |
 | RTX 3090 Ti / 4090 and 12 GiB cards | not run (no such card on glucose); Anima's checkpointed plan is 6.3-7.1 GiB and SDXL's 8.9 GiB at 1024, batch 1 |

@@ -37,6 +37,7 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/train_autograd.hpp"
+#include "foxburrow/train_state.hpp"
 #include "foxburrow/train_job.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/lora_bake.hpp"
@@ -966,6 +967,8 @@ int main(int argc, char** argv) {
             foxburrow::pool_growth_trace_bytes.store(
                 ini.training.pool_trace ? static_cast<std::size_t>(ini.training.pool_trace_mib) << 20 : 0);
             foxburrow::train::set_kernel_checks(ini.training.kernel_check);
+            training.optimizer_kernel = ini.training.optimizer_kernel;
+            foxburrow::train::set_optimizer_checks(ini.training.optimizer_check);
             foxburrow::set_train_data_root(ini.training.dir.empty()
                 ? ini.dirs.cache / "train" : ini.training.dir);
             // No job survives a restart, so nothing is live: whatever the last

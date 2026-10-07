@@ -97,8 +97,98 @@ def prodigy(steps, lr, d0=1e-6, d_coef=1.0, growth_rate=math.inf,
     return p
 
 
+def adopt(steps, lr, beta2=0.9999, eps=1e-6):
+    """iShohei220/adopt, _single_tensor_adopt, decouple=True, clip_lambda = step ** 0.25."""
+    p, target, c = problem()
+    m = np.zeros_like(p)
+    v = np.zeros_like(p)
+    for k in range(steps):
+        g = c * (p - target)
+        if k == 0:
+            v = v + g * g
+            continue
+        p = p - lr * DECAY * p
+        normed = g / np.maximum(np.sqrt(v), eps)
+        clip = k ** 0.25
+        normed = np.clip(normed, -clip, clip)
+        m = m + (1 - BETA1) * (normed - m)
+        p = p - lr * m
+        v = beta2 * v + (1 - beta2) * g * g
+    return p
+
+
+# The tool lays the 64 parameters out as two trained tensors.
+TENSORS = [(0, (4, 8)), (32, (8, 4))]
+
+
+def approx_sq_grad(row, col):
+    r = 1.0 / np.sqrt(row / row.mean(axis=-1, keepdims=True))
+    return r[..., None] * (1.0 / np.sqrt(col))[..., None, :]
+
+
+def rms(x):
+    return np.linalg.norm(x) / math.sqrt(x.size)
+
+
+def adafactor(steps, lr, eps=1e-30, clip_threshold=1.0, decay_rate=-0.8):
+    """transformers Adafactor with relative_step=False, scale_parameter=False, beta1=None."""
+    p, target, c = problem()
+    state = {offset: (np.zeros(shape[:-1]), np.zeros(shape[:-2] + shape[-1:])) for offset, shape in TENSORS}
+    for k in range(steps):
+        g_all = c * (p - target)
+        beta2t = 1.0 - (k + 1) ** decay_rate
+        for offset, shape in TENSORS:
+            size = int(np.prod(shape))
+            g = g_all[offset:offset + size].reshape(shape)
+            row, col = state[offset]
+            update = g * g + eps
+            row = beta2t * row + (1 - beta2t) * update.mean(axis=-1)
+            col = beta2t * col + (1 - beta2t) * update.mean(axis=-2)
+            state[offset] = (row, col)
+            update = approx_sq_grad(row, col) * g
+            update = update / max(1.0, rms(update) / clip_threshold)
+            update = update * lr
+            view = p[offset:offset + size].reshape(shape)
+            view = view - DECAY * lr * view
+            p[offset:offset + size] = (view - update).reshape(-1)
+    return p
+
+
+def came(steps, lr, eps=(1e-30, 1e-16), clip_threshold=1.0, betas=(0.9, 0.999, 0.9999)):
+    """yangluo7/CAME, CAME.step."""
+    p, target, c = problem()
+    state = {}
+    for offset, shape in TENSORS:
+        state[offset] = dict(m=np.zeros(shape),
+                             row=np.zeros(shape[:-1]), col=np.zeros(shape[:-2] + shape[-1:]),
+                             res_row=np.zeros(shape[:-1]), res_col=np.zeros(shape[:-2] + shape[-1:]))
+    for _ in range(steps):
+        g_all = c * (p - target)
+        for offset, shape in TENSORS:
+            size = int(np.prod(shape))
+            g = g_all[offset:offset + size].reshape(shape)
+            s = state[offset]
+            update = g * g + eps[0]
+            s["row"] = betas[1] * s["row"] + (1 - betas[1]) * update.mean(axis=-1)
+            s["col"] = betas[1] * s["col"] + (1 - betas[1]) * update.mean(axis=-2)
+            update = approx_sq_grad(s["row"], s["col"]) * g
+            update = update / max(1.0, rms(update) / clip_threshold)
+            s["m"] = betas[0] * s["m"] + (1 - betas[0]) * update
+            res = (update - s["m"]) ** 2 + eps[1]
+            s["res_row"] = betas[2] * s["res_row"] + (1 - betas[2]) * res.mean(axis=-1)
+            s["res_col"] = betas[2] * s["res_col"] + (1 - betas[2]) * res.mean(axis=-2)
+            update = approx_sq_grad(s["res_row"], s["res_col"]) * s["m"]
+            view = p[offset:offset + size].reshape(shape)
+            view = view - DECAY * lr * view
+            p[offset:offset + size] = (view - lr * update).reshape(-1)
+    return p
+
+
 def main() -> int:
     references = {
+        "adopt": lambda steps: adopt(steps, 1e-2),
+        "adafactor": lambda steps: adafactor(steps, 1e-2),
+        "came": lambda steps: came(steps, 1e-2),
         "adamw": lambda steps: adamw(steps, 1e-2),
         "adamw_schedulefree": lambda steps: adamw_schedulefree(steps, 1e-2, 20),
         "prodigy": lambda steps: prodigy(steps, 1.0),

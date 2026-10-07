@@ -227,23 +227,59 @@ void initialise_optimizer_state(TrainState& state, const TrainOptimizerSpec& spe
     // The optimizer's own start. Schedule-free: z starts at the parameters and
     // the weight sum and largest rate at zero. Prodigy: s at zero, p0 the
     // starting point, and d, d_max at d0 with a zero numerator.
+    // Adafactor and CAME: zero row and column statistics (CAME keeps a second
+    // pair for its instability estimate).
     state.m = torch::zeros({state.numel}, torch::kFloat32);
     state.v = torch::zeros({state.numel}, torch::kFloat32);
     state.aux.clear();
     state.scalars.clear();
+    const auto layout = optimizer_layout(spec, state);
+    for (const auto length : layout.aux) state.aux.push_back(torch::zeros({length}, torch::kFloat32));
     if (spec.name == "adamw_schedulefree") {
         state.m = state.params.clone();
         state.scalars = {0.0, 0.0};
     } else if (spec.name == "prodigy") {
-        state.aux = {torch::zeros({state.numel}, torch::kFloat32), state.params.clone()};
+        state.aux.at(1) = state.params.clone();
         state.scalars = {spec.d0, spec.d0, 0.0};
     }
 }
 
-OptimizerLayout optimizer_layout(const TrainOptimizerSpec& spec) {
-    if (spec.name == "adamw_schedulefree") return {0, 2};
-    if (spec.name == "prodigy") return {2, 3};
-    return {0, 0};
+FactorGeometry factor_geometry(const TrainSlot& slot) {
+    if (slot.shape.size() < 2)
+        throw std::logic_error("a trained tensor has fewer than two dimensions: " + slot.key);
+    FactorGeometry geometry;
+    geometry.cols = slot.shape.back();
+    geometry.rows = slot.shape[slot.shape.size() - 2];
+    geometry.lead = elements(slot.shape) / (geometry.rows * geometry.cols);
+    return geometry;
+}
+
+OptimizerLayout optimizer_layout(const TrainOptimizerSpec& spec, const TrainState& state) {
+    OptimizerLayout layout;
+    if (spec.name == "adamw_schedulefree") {
+        layout.scalars = 2;
+    } else if (spec.name == "prodigy") {
+        layout.aux = {state.numel, state.numel};
+        layout.scalars = 3;
+    } else if (spec.name == "adafactor" || spec.name == "came") {
+        std::int64_t rows = 0, cols = 0, groups = 0;
+        for (const auto& slot : state.slots) {
+            const auto geometry = factor_geometry(slot);
+            rows += geometry.lead * geometry.rows;
+            cols += geometry.lead * geometry.cols;
+            groups += geometry.lead;
+        }
+        layout.aux = {rows, cols};
+        if (spec.name == "came") {
+            layout.aux.push_back(rows);
+            layout.aux.push_back(cols);
+        }
+        // Mean row statistic per (tensor, lead) group; squared update per
+        // row; clip per tensor.
+        layout.scratch = {groups, rows, static_cast<std::int64_t>(state.slots.size())};
+        layout.factored = true;
+    }
+    return layout;
 }
 
 at::Tensor inference_params(const TrainOptimizerSpec& spec, const TrainState& state) {
@@ -253,20 +289,68 @@ at::Tensor inference_params(const TrainOptimizerSpec& spec, const TrainState& st
     return state.params;
 }
 
-DeviceState make_device_state(const TrainState& state, const torch::Device& device) {
+namespace {
+
+// One row per trained tensor: where it sits in the flat vectors and where its
+// row, column and group statistics sit in theirs (train_optimizer.hpp).
+torch::Tensor slot_table(const TrainState& state) {
+    auto table = torch::zeros({static_cast<std::int64_t>(state.slots.size()), kTableColumns}, torch::kLong);
+    auto* row = table.data_ptr<std::int64_t>();
+    std::int64_t rows = 0, cols = 0, groups = 0;
+    for (const auto& slot : state.slots) {
+        const auto geometry = factor_geometry(slot);
+        row[kTableOffset] = slot.offset;
+        row[kTableNumel] = elements(slot.shape);
+        row[kTableLead] = geometry.lead;
+        row[kTableRows] = geometry.rows;
+        row[kTableCols] = geometry.cols;
+        row[kTableRowBase] = rows;
+        row[kTableColBase] = cols;
+        row[kTableGroupBase] = groups;
+        rows += geometry.lead * geometry.rows;
+        cols += geometry.lead * geometry.cols;
+        groups += geometry.lead;
+        row += kTableColumns;
+    }
+    return table;
+}
+
+}  // namespace
+
+DeviceState make_device_state(const TrainState& state, const TrainOptimizerSpec& spec,
+                              const torch::Device& device, bool scaled) {
     if (!state.initialised) throw std::logic_error("training state was not initialised");
     DeviceState result;
     at::AutoGradMode no_grad(false);
     const auto options = at::TensorOptions().device(device).dtype(at::kFloat);
+    const auto layout = optimizer_layout(spec, state);
+    if (state.aux.size() != layout.aux.size()
+        || static_cast<int>(state.scalars.size()) != layout.scalars)
+        throw std::logic_error("training state does not hold this optimizer's vectors");
+    result.scaled = scaled;
+    result.layout = &state;
     result.params = transfer_prepared_tensor(state.params, device);
     result.m = transfer_prepared_tensor(state.m, device);
     result.v = transfer_prepared_tensor(state.v, device);
-    for (const auto& aux : state.aux) result.aux.push_back(transfer_prepared_tensor(aux, device));
+    for (std::size_t index = 0; index < state.aux.size(); ++index) {
+        if (state.aux[index].numel() != layout.aux[index])
+            throw std::logic_error("training state holds an optimizer vector of the wrong length");
+        result.aux.push_back(transfer_prepared_tensor(state.aux[index], device));
+    }
+    for (const auto length : layout.scratch) result.scratch.push_back(at::zeros({length}, options));
     if (!state.scalars.empty())
         result.scalars = transfer_prepared_tensor(
             torch::tensor(state.scalars, torch::kFloat64), device);
     result.grads = at::zeros({state.numel}, options);
-    result.hyper = at::zeros({5}, options.dtype(at::kDouble));
+    result.hyper = at::zeros({kHyperWords}, options.dtype(at::kDouble));
+    std::vector<double> status(kStatusWords, 0.0);
+    status[kStatusLossScale] = scaled ? state.loss_scale : 1.0;
+    status[kStatusGrowth] = scaled ? static_cast<double>(state.scale_growth) : 0.0;
+    status[kStatusLossEma] = state.loss_ema;
+    result.status = transfer_prepared_tensor(torch::tensor(status, torch::kFloat64), device);
+    result.partial = at::zeros({kReduceBlocks * kPartialWords}, options.dtype(at::kDouble));
+    result.derived = at::zeros({kDerivedWords}, options.dtype(at::kDouble));
+    if (layout.factored) result.table = transfer_prepared_tensor(slot_table(state), device);
     auto decay = at::zeros({state.numel}, at::kFloat);
     for (const auto& slot : state.slots)
         if (slot.decay) decay.narrow(0, slot.offset, elements(slot.shape)).fill_(1.0);
@@ -280,19 +364,41 @@ DeviceState make_meta_state(const TrainState& state, const TrainOptimizerSpec& s
     DeviceState result;
     at::AutoGradMode no_grad(false);
     const auto options = at::TensorOptions().device(at::kMeta).dtype(at::kFloat);
+    const auto layout = optimizer_layout(spec, state);
+    // The same tensors in the order make_device_state creates them.
+    result.layout = &state;
     result.params = at::empty({state.numel}, options);
     result.m = at::empty({state.numel}, options);
     result.v = at::empty({state.numel}, options);
-    const auto extra = optimizer_layout(spec);
-    for (int index = 0; index < extra.aux; ++index)
-        result.aux.push_back(at::empty({state.numel}, options));
-    if (extra.scalars) result.scalars = at::empty({extra.scalars}, options.dtype(at::kDouble));
-    result.hyper = at::empty({5}, options.dtype(at::kDouble));
+    for (const auto length : layout.aux) result.aux.push_back(at::empty({length}, options));
+    for (const auto length : layout.scratch) result.scratch.push_back(at::empty({length}, options));
+    if (layout.scalars) result.scalars = at::empty({layout.scalars}, options.dtype(at::kDouble));
     result.grads = at::empty({state.numel}, options);
+    result.hyper = at::empty({kHyperWords}, options.dtype(at::kDouble));
+    result.status = at::empty({kStatusWords}, options.dtype(at::kDouble));
+    result.partial = at::empty({kReduceBlocks * kPartialWords}, options.dtype(at::kDouble));
+    result.derived = at::empty({kDerivedWords}, options.dtype(at::kDouble));
+    if (layout.factored)
+        result.table = at::empty({static_cast<std::int64_t>(state.slots.size()), kTableColumns},
+                                 options.dtype(at::kLong));
     result.decay = at::empty({state.numel}, options);
     result.params.set_requires_grad(true);
     result.params.mutable_grad() = result.grads;
     return result;
+}
+
+StepStatus read_status(const DeviceState& device) {
+    at::AutoGradMode no_grad(false);
+    const auto words = transfer_prepared_tensor(device.status, torch::Device(torch::kCPU));
+    const auto* value = words.const_data_ptr<double>();
+    StepStatus status;
+    status.loss_scale = value[kStatusLossScale];
+    status.growth = static_cast<std::int64_t>(value[kStatusGrowth]);
+    status.loss_ema = value[kStatusLossEma];
+    status.loss = value[kStatusLoss];
+    status.skipped = static_cast<std::int64_t>(value[kStatusSkipped]);
+    status.taken = static_cast<std::int64_t>(value[kStatusTaken]);
+    return status;
 }
 
 void commit_device_state(TrainState& state, const DeviceState& device) {
@@ -309,6 +415,10 @@ void commit_device_state(TrainState& state, const DeviceState& device) {
         for (std::int64_t index = 0; index < scalars.numel(); ++index)
             state.scalars.push_back(scalars[index].item<double>());
     }
+    const auto status = read_status(device);
+    state.loss_scale = status.loss_scale;
+    state.scale_growth = static_cast<int>(status.growth);
+    state.loss_ema = status.loss_ema;
 }
 
 std::unordered_map<std::string, const void*> adapter_modules(torch::nn::Module& denoiser,
@@ -496,19 +606,19 @@ void load_train_state(const TrainParams& params, TrainState& state) {
     if (state_field(*file, "request_digest") != params.request_digest
         || state_field(*file, "layout_digest") != layout_digest(state))
         throw std::runtime_error("the committed training state does not match this training's layout");
-    const auto take = [&](const char* name) {
+    const auto take = [&](const std::string& name, std::int64_t length) {
         auto value = file->materialize(name).to(torch::kFloat32).clone();
-        if (value.dim() != 1 || value.numel() != state.numel)
+        if (value.dim() != 1 || value.numel() != length)
             throw std::runtime_error("the committed training state has the wrong size");
         return value;
     };
-    state.params = take("params");
-    state.m = take("m");
-    state.v = take("v");
-    const auto extra = optimizer_layout(params.optimizer);
+    state.params = take("params", state.numel);
+    state.m = take("m", state.numel);
+    state.v = take("v", state.numel);
+    const auto extra = optimizer_layout(params.optimizer, state);
     state.aux.clear();
-    for (int index = 0; index < extra.aux; ++index)
-        state.aux.push_back(take(("aux" + std::to_string(index)).c_str()));
+    for (std::size_t index = 0; index < extra.aux.size(); ++index)
+        state.aux.push_back(take("aux" + std::to_string(index), extra.aux[index]));
     state.scalars.clear();
     {
         std::istringstream scalars(state_field(*file, "optimizer_scalars"));
@@ -533,160 +643,6 @@ double learning_rate(const TrainOptimizerSpec& spec, std::int64_t step, std::int
     if (spec.schedule == "cosine") return spec.lr * 0.5 * (1.0 + std::cos(M_PI * progress));
     if (spec.schedule == "linear") return spec.lr * (1.0 - progress);
     return spec.lr;
-}
-
-namespace {
-
-// Schedule-free AdamW (facebookresearch/schedule_free, AdamWScheduleFree.step
-// with r = 0, weight_lr_power = 2, no inner momentum). params is y, m is z.
-// The per-step values every update reads from device.hyper (see
-// set_step_hyper): fp64 scalars and their fp32 casts.
-struct Hyper {
-    at::Tensor lr, inverse_scale, correction1, correction2, prodigy_correction;
-    at::Tensor lr32, inverse_scale32, correction1_32, correction2_32;
-    explicit Hyper(const at::Tensor& hyper)
-        : lr(hyper.select(0, 0)), inverse_scale(hyper.select(0, 1)),
-          correction1(hyper.select(0, 2)), correction2(hyper.select(0, 3)),
-          prodigy_correction(hyper.select(0, 4)),
-          lr32(lr.to(at::kFloat)), inverse_scale32(inverse_scale.to(at::kFloat)),
-          correction1_32(correction1.to(at::kFloat)), correction2_32(correction2.to(at::kFloat)) {}
-};
-
-void schedulefree_update(const TrainOptimizerSpec& spec, DeviceState& device, const Hyper& hyper,
-                         const at::Tensor& finite) {
-    const auto& g = device.grads;
-    auto y = device.params.detach();
-    auto weight_sum = device.scalars.select(0, 0);
-    auto lr_max = device.scalars.select(0, 1);
-    const auto gate = finite.to(at::kDouble);
-    const auto new_lr_max = at::maximum(lr_max, hyper.lr);
-    const auto weight = new_lr_max * new_lr_max;
-    const auto new_weight_sum = weight_sum + weight;
-    const auto ckp1 = (weight / new_weight_sum).to(at::kFloat);
-
-    device.v.add_((g * g - device.v) * finite, 1.0 - spec.beta2);
-    const auto denominator = (device.v / hyper.correction2_32).sqrt_().add_(spec.eps);
-    auto normalized = g / denominator;
-    if (spec.weight_decay > 0.0) normalized.add_(y * device.decay, spec.weight_decay);
-    // y <- lerp(y, z, c) + lr (beta1 (1 - c) - 1) n ;  z <- z - lr n
-    const auto moved = (device.m - y) * ckp1
-        + normalized * (((1.0 - ckp1) * spec.beta1 - 1.0) * hyper.lr32);
-    y.add_(moved * finite);
-    device.m.sub_(normalized * (finite * hyper.lr32));
-    lr_max.add_((new_lr_max - lr_max) * gate);
-    weight_sum.add_(weight * gate);
-}
-
-// Prodigy (konstmish/prodigy, Prodigy.step with decoupled weight decay and
-// slice_p = 1). m and v are its exp_avg and exp_avg_sq, already scaled by d
-// and d^2; aux[0] is s and aux[1] the starting point p0.
-void prodigy_update(const TrainOptimizerSpec& spec, DeviceState& device, const Hyper& hyper,
-                    const at::Tensor& finite) {
-    const auto& g = device.grads;
-    const double beta3 = std::sqrt(spec.beta2);
-    auto p = device.params.detach();
-    auto& s = device.aux.at(0);
-    const auto& p0 = device.aux.at(1);
-    auto d = device.scalars.select(0, 0);
-    auto d_max = device.scalars.select(0, 1);
-    auto numerator = device.scalars.select(0, 2);
-    const auto gate = finite.to(at::kDouble);
-    const auto d32 = d.to(at::kFloat);
-    const auto dlr = d * (hyper.lr * hyper.prodigy_correction);   // with the d this step started from
-    const auto dlr32 = dlr.to(at::kFloat);
-    const auto ratio = d / spec.d0;
-
-    const auto new_numerator = numerator * beta3
-        + ratio * dlr * (g * (p0 - p)).sum().to(at::kDouble);
-    device.m.add_((g * d32 - device.m) * finite, 1.0 - spec.beta1);
-    device.v.add_((g * g * (d32 * d32) - device.v) * finite, 1.0 - spec.beta2);
-    const auto s_gain = (ratio * (spec.safeguard_warmup ? d : dlr)).to(at::kFloat);
-    s.add_((g * s_gain - s * (1.0 - beta3)) * finite);
-    const auto denominator_sum = s.abs().sum().to(at::kDouble);
-    // No signal yet (every gradient so far was zero): the reference returns
-    // before touching d or the parameters.
-    const auto live = gate * (denominator_sum > 0).to(at::kDouble);
-
-    const auto d_hat = new_numerator * spec.d_coef / denominator_sum.clamp_min(1e-300);
-    const auto first = (d == spec.d0).to(at::kDouble);
-    const auto raised = at::maximum(d, d_hat) * first + d * (1.0 - first);
-    const auto new_d_max = at::maximum(d_max, d_hat);
-    // d <- min(d_max, d * growth_rate); with no growth limit that is d_max.
-    const auto new_d = spec.growth_rate > 0.0
-        ? at::minimum(new_d_max, raised * spec.growth_rate) : new_d_max;
-
-    const auto live32 = live.to(at::kFloat);
-    const auto denominator = device.v.sqrt().add_((new_d * spec.eps).to(at::kFloat));
-    auto update = device.m / denominator;
-    if (spec.weight_decay > 0.0) update.add_(p * device.decay, spec.weight_decay);
-    p.add_(update * (dlr32 * live32), -1.0);
-
-    numerator.add_((new_numerator - numerator) * live);
-    d_max.add_((new_d_max - d_max) * live);
-    d.add_((new_d - d) * live);
-}
-
-}  // namespace
-
-void set_step_hyper(const TrainOptimizerSpec& spec, DeviceState& device, double lr,
-                    std::int64_t step, double loss_scale) {
-    at::AutoGradMode no_grad(false);
-    const double t = static_cast<double>(step + 1);
-    const double correction1 = 1.0 - std::pow(spec.beta1, t);
-    const double correction2 = 1.0 - std::pow(spec.beta2, t);
-    const std::vector<double> values{
-        lr, 1.0 / loss_scale, correction1, correction2,
-        spec.bias_correction ? std::sqrt(correction2) / correction1 : 1.0};
-    const auto host = torch::tensor(values, torch::kFloat64);
-    if (!device.hyper.defined()) throw std::logic_error("training device state has no step values");
-    if (device.hyper.is_meta()) {
-        // The staged upload the device path makes.
-        [[maybe_unused]] const auto staged = at::empty({5}, device.hyper.options());
-        return;
-    }
-    // Into the same device words every step: a captured update reads them there.
-    device.hyper.copy_(device.hyper.is_cuda() ? transfer_prepared_tensor(host, device.hyper.device()) : host);
-}
-
-void optimizer_step(const TrainOptimizerSpec& spec, DeviceState& device, double lr,
-                    std::int64_t step, double loss_scale, at::Tensor& finite) {
-    set_step_hyper(spec, device, lr, step, loss_scale);
-    optimizer_step(spec, device, finite);
-}
-
-void optimizer_step(const TrainOptimizerSpec& spec, DeviceState& device, at::Tensor& finite) {
-    at::AutoGradMode no_grad(false);
-    const Hyper hyper(device.hyper);
-    auto& g = device.grads;
-    // 1 when every element is finite. A non-finite gradient is replaced by
-    // zero and the whole update is multiplied by 0, so the step is a no-op
-    // without a host read.
-    finite = at::isfinite(g).all().to(at::kFloat);
-    g.nan_to_num_(0.0, 0.0, 0.0);
-    g.mul_(hyper.inverse_scale32);
-    if (spec.max_grad_norm > 0.0) {
-        const auto norm = g.norm();
-        g.mul_((spec.max_grad_norm / (norm + 1e-6)).clamp_max(1.0));
-    }
-    g.mul_(finite);
-    if (spec.name == "adamw_schedulefree") {
-        schedulefree_update(spec, device, hyper, finite);
-        g.zero_();
-        return;
-    }
-    if (spec.name == "prodigy") {
-        prodigy_update(spec, device, hyper, finite);
-        g.zero_();
-        return;
-    }
-    // A skipped step must not decay the moments either: m' = m + f*(1-b1)*(g-m).
-    device.m.add_((g - device.m) * finite, 1.0 - spec.beta1);
-    device.v.add_((g * g - device.v) * finite, 1.0 - spec.beta2);
-    const auto denominator = (device.v / hyper.correction2_32).sqrt_().add_(spec.eps);
-    auto update = (device.m / hyper.correction1_32).div_(denominator);
-    if (spec.weight_decay > 0.0) update.add_(device.params.detach() * device.decay, spec.weight_decay);
-    device.params.detach().sub_(update * (finite * hyper.lr32));
-    g.zero_();
 }
 
 }  // namespace foxburrow::train

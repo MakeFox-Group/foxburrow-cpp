@@ -700,6 +700,8 @@ struct TrainingConfig {
     // Diagnostic: compare this many backward-kernel calls with autograd over
     // the operators they replace ([train-kernel-check] lines). 0 = off.
     int kernel_check = 0;
+    bool optimizer_kernel = true;          // the fused optimizer update; off = stock operators
+    int optimizer_check = 0;               // compare this many fused updates with the operator form
     // One optimizer step per batch shape captured as a CUDA graph and
     // replayed, as a plan alternative beside the operator-by-operator step.
     //

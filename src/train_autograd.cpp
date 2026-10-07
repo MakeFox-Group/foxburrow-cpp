@@ -120,8 +120,8 @@ std::vector<at::Tensor*> adapter_fields(Adapter& adapter) {
 }  // namespace
 
 namespace {
-
 std::atomic<int> kernel_checks_remaining{0};
+}  // namespace
 
 bool take_kernel_check(const at::Tensor& sample) {
     if (sample.is_meta()) return false;
@@ -130,6 +130,8 @@ bool take_kernel_check(const at::Tensor& sample) {
         if (kernel_checks_remaining.compare_exchange_weak(left, left - 1)) return true;
     return false;
 }
+
+namespace {
 
 // A backward kernel's result against autograd over the operator expression
 // it replaces, for the same input and upstream gradient.

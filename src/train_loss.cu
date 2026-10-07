@@ -1,0 +1,204 @@
+// Noise/target and loss kernels of a training step. See train_loss.hpp.
+
+#include "foxburrow/train_loss.hpp"
+
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+#include <stdexcept>
+
+namespace foxburrow::train {
+
+namespace {
+
+constexpr int kThreads = 256;
+
+template <typename T>
+__device__ __forceinline__ float to_f32(T v);
+template <> __device__ __forceinline__ float to_f32<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
+template <> __device__ __forceinline__ float to_f32<__half>(__half v) { return __half2float(v); }
+template <> __device__ __forceinline__ float to_f32<float>(float v) { return v; }
+
+template <typename T>
+__device__ __forceinline__ T from_f32(float v);
+template <> __device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(float v) { return __float2bfloat16(v); }
+template <> __device__ __forceinline__ __half from_f32<__half>(float v) { return __float2half(v); }
+template <> __device__ __forceinline__ float from_f32<float>(float v) { return v; }
+
+// The stock operators compute each product and sum as its own fp32 operator;
+// these keep the compiler from contracting them.
+__device__ __forceinline__ float mul(float a, float b) { return __fmul_rn(a, b); }
+__device__ __forceinline__ float add(float a, float b) { return __fadd_rn(a, b); }
+__device__ __forceinline__ float sub(float a, float b) { return __fsub_rn(a, b); }
+
+template <typename T>
+__global__ void noise_inputs_kernel(int kind, const float* x0, const float* noise, const float* sigma,
+                                    long long n, long long per_sample, T* input, float* target) {
+    const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+    if (i >= n) return;
+    const float s = sigma[i / per_sample];
+    const float clean = x0[i], e = noise[i];
+    if (kind == static_cast<int>(Prediction::Flow)) {
+        input[i] = from_f32<T>(add(mul(clean, sub(1.f, s)), mul(e, s)));
+        target[i] = sub(e, clean);
+        return;
+    }
+    const float scale = rsqrtf(add(mul(s, s), 1.f));
+    input[i] = from_f32<T>(mul(add(clean, mul(e, s)), scale));
+    target[i] = kind == static_cast<int>(Prediction::Velocity) ? mul(sub(e, mul(s, clean)), scale) : e;
+}
+
+// Sum of one double per thread over the block, in a fixed order.
+__device__ __forceinline__ double block_sum(double value, double* scratch) {
+    scratch[threadIdx.x] = value;
+    __syncthreads();
+    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) scratch[threadIdx.x] += scratch[threadIdx.x + stride];
+        __syncthreads();
+    }
+    return scratch[0];
+}
+
+// gradient = (prediction - target) * 2 w_b scale / (elements per sample * batch);
+// partial[block] = sum of w_b (prediction - target)^2 over the block.
+template <typename T>
+__global__ void weighted_mse_kernel(const T* prediction, const float* target, const float* weight,
+                                    const double* scale, long long n, long long per_sample,
+                                    T* gradient, double* partial) {
+    __shared__ double scratch[kThreads];
+    const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+    double square = 0.0;
+    if (i < n) {
+        const float w = weight ? weight[i / per_sample] : 1.f;
+        const float difference = sub(to_f32<T>(prediction[i]), target[i]);
+        const double factor = 2.0 * static_cast<double>(w) * (scale ? *scale : 1.0) / static_cast<double>(n);
+        gradient[i] = from_f32<T>(mul(difference, static_cast<float>(factor)));
+        square = static_cast<double>(w) * static_cast<double>(difference) * static_cast<double>(difference);
+    }
+    const double total = block_sum(square, scratch);
+    if (threadIdx.x == 0) partial[blockIdx.x] = total;
+}
+
+__global__ void finish_mse_kernel(const double* partial, int blocks, long long n, float* loss) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    double total = 0.0;
+    for (int block = 0; block < blocks; ++block) total += partial[block];
+    loss[0] = static_cast<float>(total / static_cast<double>(n));
+}
+
+unsigned grid_for(long long threads) {
+    const long long blocks = (threads + kThreads - 1) / kThreads;
+    if (blocks > 0x7fffffffLL) throw std::overflow_error("training loss: too many elements for one launch");
+    return static_cast<unsigned>(blocks > 0 ? blocks : 1);
+}
+
+void check_inputs(const at::Tensor& x0, const at::Tensor& noise, const at::Tensor& sigma) {
+    if (x0.dim() < 2 || x0.scalar_type() != at::kFloat || noise.scalar_type() != at::kFloat
+        || noise.sizes() != x0.sizes() || sigma.scalar_type() != at::kFloat || sigma.dim() != 1
+        || sigma.size(0) != x0.size(0) || x0.numel() == 0)
+        throw std::logic_error("noise_inputs: expected fp32 x0 and noise [B, ...] and fp32 sigma [B]");
+}
+
+std::vector<std::int64_t> per_sample_shape(const at::Tensor& like) {
+    std::vector<std::int64_t> shape(static_cast<std::size_t>(like.dim()), 1);
+    shape[0] = like.size(0);
+    return shape;
+}
+
+}  // namespace
+
+NoisedInput noise_inputs(Prediction kind, const at::Tensor& x0, const at::Tensor& noise,
+                         const at::Tensor& sigma, c10::ScalarType dtype) {
+    check_inputs(x0, noise, sigma);
+    if (!x0.is_cuda() && !x0.is_meta()) {
+        // The same arithmetic as stock operators.
+        const auto s = sigma.view(per_sample_shape(x0));
+        if (kind == Prediction::Flow)
+            return {(x0 * (1.0 - s) + noise * s).to(dtype), noise - x0};
+        const auto scale = (s * s + 1.0).rsqrt();
+        return {((x0 + noise * s) * scale).to(dtype),
+                kind == Prediction::Velocity ? (noise - s * x0) * scale : noise.clone()};
+    }
+    const auto clean = x0.contiguous(), e = noise.contiguous(), s = sigma.contiguous();
+    NoisedInput out;
+    out.input = at::empty(clean.sizes(), clean.options().dtype(dtype));
+    out.target = at::empty(clean.sizes(), clean.options());
+    if (clean.is_meta()) return out;
+    c10::cuda::CUDAGuard guard(clean.device());
+    const auto stream = at::cuda::getCurrentCUDAStream(clean.device().index()).stream();
+    const long long n = clean.numel(), per_sample = n / clean.size(0);
+    const auto launch = [&](auto element) {
+        using T = decltype(element);
+        noise_inputs_kernel<T><<<grid_for(n), kThreads, 0, stream>>>(static_cast<int>(kind),
+            clean.const_data_ptr<float>(), e.const_data_ptr<float>(), s.const_data_ptr<float>(), n, per_sample,
+            reinterpret_cast<T*>(out.input.mutable_data_ptr()), out.target.mutable_data_ptr<float>());
+    };
+    switch (dtype) {
+        case at::kBFloat16: launch(__nv_bfloat16{}); break;
+        case at::kHalf:     launch(__half{}); break;
+        case at::kFloat:    launch(0.f); break;
+        default: throw std::logic_error("noise_inputs: unsupported compute dtype");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+LossGradient weighted_mse(const at::Tensor& prediction, const at::Tensor& target,
+                          const at::Tensor& weight, const at::Tensor& scale) {
+    if (prediction.dim() < 2 || prediction.sizes() != target.sizes() || target.scalar_type() != at::kFloat
+        || prediction.numel() == 0
+        || (weight.defined() && (weight.scalar_type() != at::kFloat || weight.dim() != 1
+                                 || weight.size(0) != prediction.size(0)))
+        || (scale.defined() && (scale.scalar_type() != at::kDouble || scale.numel() != 1)))
+        throw std::logic_error("weighted_mse: expected a prediction and fp32 target [B, ...], fp32 weight [B], "
+                               "fp64 scalar scale");
+    if (!prediction.is_cuda() && !prediction.is_meta()) {
+        const auto shape = per_sample_shape(prediction);
+        const auto difference = prediction.to(at::kFloat) - target;
+        const auto n = static_cast<double>(prediction.numel());
+        at::Tensor weighted = difference * difference, gradient = difference * (2.0 / n);
+        if (weight.defined()) {
+            weighted = weighted * weight.view(shape);
+            gradient = gradient * weight.view(shape);
+        }
+        if (scale.defined()) gradient = gradient * scale.to(at::kFloat).reshape({});
+        return {(weighted.sum() / n).reshape({1}), gradient.to(prediction.scalar_type())};
+    }
+    const auto predicted = prediction.contiguous(), wanted = target.contiguous();
+    const long long n = predicted.numel(), per_sample = n / predicted.size(0);
+    const unsigned blocks = grid_for(n);
+    LossGradient out;
+    out.gradient = at::empty(predicted.sizes(), predicted.options());
+    out.loss = at::empty({1}, predicted.options().dtype(at::kFloat));
+    const auto partial = at::empty({static_cast<std::int64_t>(blocks)}, predicted.options().dtype(at::kDouble));
+    if (predicted.is_meta()) return out;
+    const auto weights = weight.defined() ? weight.contiguous() : at::Tensor();
+    c10::cuda::CUDAGuard guard(predicted.device());
+    const auto stream = at::cuda::getCurrentCUDAStream(predicted.device().index()).stream();
+    const float* weight_data = weights.defined() ? weights.const_data_ptr<float>() : nullptr;
+    const double* scale_data = scale.defined() ? scale.const_data_ptr<double>() : nullptr;
+    const auto launch = [&](auto element) {
+        using T = decltype(element);
+        weighted_mse_kernel<T><<<blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<const T*>(predicted.const_data_ptr()), wanted.const_data_ptr<float>(),
+            weight_data, scale_data, n, per_sample, reinterpret_cast<T*>(out.gradient.mutable_data_ptr()),
+            partial.mutable_data_ptr<double>());
+    };
+    switch (predicted.scalar_type()) {
+        case at::kBFloat16: launch(__nv_bfloat16{}); break;
+        case at::kHalf:     launch(__half{}); break;
+        case at::kFloat:    launch(0.f); break;
+        default: throw std::logic_error("weighted_mse: unsupported prediction dtype");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    finish_mse_kernel<<<1, 1, 0, stream>>>(partial.const_data_ptr<double>(), static_cast<int>(blocks), n,
+                                           out.loss.mutable_data_ptr<float>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+}  // namespace foxburrow::train

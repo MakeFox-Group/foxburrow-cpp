@@ -481,6 +481,9 @@ add_library(foxburrow_core STATIC
     src/train_adapter.cpp
     src/train_autograd.cpp
     src/train_dataset.cpp
+    src/train_loss.cu
+    src/train_optimizer.cpp
+    src/train_optimizer.cu
     src/train_stages.cpp
     src/train_state.cpp
     src/unet.cpp

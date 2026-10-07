@@ -72,6 +72,8 @@ std::vector<at::Tensor> differentiable(const char* name,
 // difference logged as [train-kernel-check]. The reference's temporaries are
 // outside the stage's plan, so a checked stage may log an overdraft.
 void set_kernel_checks(int count);
+// Takes one of those checks for a call on `sample` (never for a Meta tensor).
+bool take_kernel_check(const at::Tensor& sample);
 // Diagnostic ([training] pool_trace): logs how many blocks of exactly `bytes`
 // the running stage's pool (or, for a Meta tensor, the plan's replay pool)
 // holds live at this point, for the first `budget` calls from each side.

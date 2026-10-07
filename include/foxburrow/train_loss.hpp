@@ -1,0 +1,48 @@
+#pragma once
+
+// The two ends of a training step around the denoiser, each as one kernel
+// (LORA-TRAINING-TODO.md 4.12, K-11).
+//
+// Before the model: the noised input and the regression target from the
+// clean latent, the noise and each sample's noise level. After it: the
+// weighted mean squared error and its gradient with respect to the
+// prediction, already multiplied by the loss scale. Backward then starts at
+// the model's output with that gradient; there is no loss graph, and the
+// loss is a device scalar the optimizer's status words record.
+//
+// CUDA tensors run the kernels. Meta tensors return outputs of the right
+// shape and allocate exactly what the CUDA path allocates, so a planning
+// replay sees the same storage. Host tensors run the same arithmetic as
+// stock operators.
+//
+// (C++17: also included by the device compiler.)
+
+#include <ATen/core/Tensor.h>
+
+namespace foxburrow::train {
+
+// What the denoiser is trained to predict.
+//   Epsilon   x_t = (x0 + s n) / sqrt(s^2 + 1)    target = n
+//   Velocity  the same x_t                        target = (n - s x0) / sqrt(s^2 + 1)
+//   Flow      x_t = (1 - s) x0 + s n              target = n - x0
+// x0 and n are fp32 [B, ...]; s is fp32 [B], one noise level per sample.
+enum class Prediction : int { Epsilon = 0, Velocity, Flow };
+
+struct NoisedInput {
+    at::Tensor input;      // x_t in `dtype`, shaped like x0
+    at::Tensor target;     // fp32, shaped like x0
+};
+NoisedInput noise_inputs(Prediction kind, const at::Tensor& x0, const at::Tensor& noise,
+                         const at::Tensor& sigma, c10::ScalarType dtype);
+
+struct LossGradient {
+    at::Tensor loss;       // fp32 [1]: mean over samples of weight_b * mean((prediction_b - target_b)^2)
+    at::Tensor gradient;   // d loss / d prediction, times `scale`; the prediction's dtype and shape
+};
+// `weight` is fp32 [B], or undefined for 1. `scale` is a device scalar (the
+// fp16 loss scale, read where the optimizer keeps it), or undefined for 1.
+// The sum is taken in a fixed order.
+LossGradient weighted_mse(const at::Tensor& prediction, const at::Tensor& target,
+                          const at::Tensor& weight, const at::Tensor& scale);
+
+}  // namespace foxburrow::train

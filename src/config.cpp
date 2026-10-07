@@ -1119,6 +1119,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.training.dataset_max_mib        = get_or<int>(*s, "dataset_max_mib",        c.training.dataset_max_mib);
         c.training.retention_hours        = get_or<int>(*s, "retention_hours",        c.training.retention_hours);
         c.training.kernel_check           = get_or<int>(*s, "kernel_check",           c.training.kernel_check);
+        c.training.optimizer_kernel       = get_or<bool>(*s, "optimizer_kernel",      c.training.optimizer_kernel);
+        c.training.optimizer_check        = get_or<int>(*s, "optimizer_check",        c.training.optimizer_check);
         c.training.cuda_graph             = get_or<bool>(*s, "cuda_graph",            c.training.cuda_graph);
         c.training.pool_trace             = get_or<bool>(*s, "pool_trace",            c.training.pool_trace);
         c.training.pool_trace_mib         = std::clamp(get_or<int>(*s, "pool_trace_mib", c.training.pool_trace_mib), 1, 1 << 20);

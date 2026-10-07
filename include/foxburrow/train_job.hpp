@@ -44,11 +44,19 @@ struct TrainAdapterSpec {
 };
 
 struct TrainOptimizerSpec {
-    // adamw | adamw_schedulefree | prodigy
+    // adamw | adamw_schedulefree | prodigy | adopt | adafactor | came
     std::string name = "adamw";
     double lr = 1e-4;                      // prodigy: a multiplier of its own step size, normally 1
     double weight_decay = 0.01;
+    // Defaults are AdamW's; a request that leaves them out gets the named
+    // optimizer's own (ADOPT: beta2 0.9999, eps 1e-6; Adafactor and CAME:
+    // eps 1e-30). Adafactor has no beta1 and derives beta2 from the step.
     double beta1 = 0.9, beta2 = 0.999, eps = 1e-8;
+    // CAME: the instability average and its regulariser. Adafactor / CAME:
+    // the root-mean-square a tensor's update is clipped to, and Adafactor's
+    // decay exponent (beta2_t = 1 - t^decay_rate).
+    double beta3 = 0.9999, eps2 = 1e-16;
+    double clip_threshold = 1.0, decay_rate = -0.8;
     std::string schedule = "cosine";       // constant | cosine | linear (schedule-free: warmup only)
     int warmup_steps = 0;
     double max_grad_norm = 1.0;            // 0 disables clipping
@@ -201,10 +209,13 @@ struct TrainState {
     std::vector<TrainAdapterEntry> adapters;
     std::int64_t numel = 0;
     torch::Tensor params, m, v;            // CPU fp32 [numel]
-    // What an optimizer keeps beyond two moments. adamw: nothing.
+    // What an optimizer keeps beyond two moments (train::optimizer_layout).
+    // adamw, adopt: nothing.
     // adamw_schedulefree: `m` is its z sequence; scalars {weight_sum, lr_max}.
     // prodigy: aux {s, p0}; scalars {d, d_max, d_numerator}.
-    std::vector<torch::Tensor> aux;        // CPU fp32 [numel] each
+    // adafactor: aux {row, column statistics}. came: `m` is its first moment;
+    // aux {row, column statistics, instability row, instability column}.
+    std::vector<torch::Tensor> aux;        // CPU fp32, lengths per optimizer
     std::vector<double> scalars;
     std::int64_t step = 0;                 // committed optimizer steps
     double loss_scale = 65536.0;           // fp16 dynamic loss scale
@@ -279,6 +290,7 @@ struct TrainingTuning {
     int retention_hours = 72;              // unreleased datasets and job files are swept after this
     bool cuda_graph = false;               // offer the captured-step alternatives ([training] cuda_graph)
     bool pool_trace = false;               // diagnostic: [train-pool] block-size histograms, plan and stage
+    bool optimizer_kernel = true;          // the fused optimizer update on a card ([training] optimizer_kernel)
 };
 TrainingTuning& training_tuning();
 

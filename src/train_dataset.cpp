@@ -253,6 +253,18 @@ TrainParams parse_train_params(const nlohmann::json& p) {
 
     const auto& optimizer = section(p, "optimizer");
     out.optimizer.name = field<std::string>(optimizer, "name", out.optimizer.name);
+    // Each optimizer's own defaults where they differ from AdamW's.
+    if (out.optimizer.name == "adopt") {
+        out.optimizer.beta2 = 0.9999;
+        out.optimizer.eps = 1e-6;
+    } else if (out.optimizer.name == "adafactor" || out.optimizer.name == "came") {
+        out.optimizer.eps = 1e-30;
+        out.optimizer.weight_decay = 0.0;
+    }
+    out.optimizer.beta3 = field<double>(optimizer, "beta3", out.optimizer.beta3);
+    out.optimizer.eps2 = field<double>(optimizer, "eps2", out.optimizer.eps2);
+    out.optimizer.clip_threshold = field<double>(optimizer, "clip_threshold", out.optimizer.clip_threshold);
+    out.optimizer.decay_rate = field<double>(optimizer, "decay_rate", out.optimizer.decay_rate);
     out.optimizer.lr = field<double>(optimizer, "lr", out.optimizer.lr);
     out.optimizer.weight_decay = field<double>(optimizer, "weight_decay", out.optimizer.weight_decay);
     out.optimizer.beta1 = field<double>(optimizer, "beta1", out.optimizer.beta1);
@@ -333,11 +345,20 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     if (out.adapter.conv_alpha < 0.0) bad("adapter conv_alpha must not be negative");
     if (!(out.optimizer.lr > 0.0) || out.optimizer.lr > 1.0) bad("learning rate out of range");
     if (out.optimizer.name != "adamw" && out.optimizer.name != "adamw_schedulefree" &&
-        out.optimizer.name != "prodigy") bad("unknown optimizer '" + out.optimizer.name + "'");
+        out.optimizer.name != "prodigy" && out.optimizer.name != "adopt" &&
+        out.optimizer.name != "adafactor" && out.optimizer.name != "came")
+        bad("unknown optimizer '" + out.optimizer.name + "'");
     if (!(out.optimizer.d0 > 0.0) || !(out.optimizer.d_coef > 0.0) || out.optimizer.growth_rate < 0.0)
         bad("prodigy parameters out of range");
     if (!(out.optimizer.beta1 > 0.0) || out.optimizer.beta1 >= 1.0 ||
-        !(out.optimizer.beta2 > 0.0) || out.optimizer.beta2 >= 1.0) bad("optimizer betas out of range");
+        !(out.optimizer.beta2 > 0.0) || out.optimizer.beta2 >= 1.0 ||
+        !(out.optimizer.beta3 > 0.0) || out.optimizer.beta3 >= 1.0) bad("optimizer betas out of range");
+    if (!(out.optimizer.eps > 0.0) || !(out.optimizer.eps2 > 0.0)) bad("optimizer eps must be positive");
+    if (!(out.optimizer.clip_threshold > 0.0)) bad("optimizer clip_threshold must be positive");
+    if (!(out.optimizer.decay_rate < 0.0) || out.optimizer.decay_rate < -1.0)
+        bad("adafactor decay_rate must be in [-1, 0)");
+    if (out.optimizer.weight_decay < 0.0 || out.optimizer.max_grad_norm < 0.0)
+        bad("optimizer weight_decay and max_grad_norm must not be negative");
     if (out.optimizer.schedule != "constant" && out.optimizer.schedule != "cosine" &&
         out.optimizer.schedule != "linear") bad("unknown learning-rate schedule");
     if (out.caption_variants < 1 || out.caption_variants > 64) bad("caption variants out of range");

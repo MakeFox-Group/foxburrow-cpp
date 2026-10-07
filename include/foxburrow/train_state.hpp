@@ -5,6 +5,7 @@
 
 #include "foxburrow/train_adapter.hpp"
 #include "foxburrow/train_job.hpp"
+#include "foxburrow/train_optimizer.hpp"
 
 #include <torch/torch.h>
 
@@ -24,41 +25,75 @@ void layout_adapters(torch::nn::Module& denoiser, const TrainParams& params, Tra
 void initialise_state(TrainState& state, const TrainOptimizerSpec& spec, std::uint64_t seed);
 
 // The optimizer's part of that: moments, extra vectors and scalars for
-// `spec`, from state.params and state.numel.
+// `spec`, from state.params, state.slots and state.numel.
 void initialise_optimizer_state(TrainState& state, const TrainOptimizerSpec& spec);
 
-// How many extra flat vectors and scalars an optimizer keeps (TrainState::aux
-// and ::scalars), so a plan can lay the device state out from the request.
-struct OptimizerLayout {
-    int aux = 0, scalars = 0;
+// A trained tensor as the factored optimizers (Adafactor, CAME) see it: its
+// last two dimensions are rows and columns, everything before them is `lead`
+// independent matrices. The second moment is kept as one value per row and
+// one per column of each matrix.
+struct FactorGeometry {
+    std::int64_t lead = 1, rows = 1, cols = 1;
 };
-OptimizerLayout optimizer_layout(const TrainOptimizerSpec& spec);
+FactorGeometry factor_geometry(const TrainSlot& slot);
+
+// What an optimizer keeps beyond the two flat moment vectors, so a plan can
+// lay the device state out from the request and the layout.
+//   aux      committed vectors (TrainState::aux), fp32, by length
+//   scratch  per-step device vectors that are never committed, fp32, by length
+//   scalars  committed fp64 scalars (TrainState::scalars)
+struct OptimizerLayout {
+    std::vector<std::int64_t> aux, scratch;
+    int scalars = 0;
+    bool factored = false;                 // needs the slot table on the device
+};
+OptimizerLayout optimizer_layout(const TrainOptimizerSpec& spec, const TrainState& state);
 
 // The parameters a forward outside training reads (previews, the exported
 // file). They are the trained vector itself except for schedule-free, which
 // trains at one point and is evaluated at another.
 at::Tensor inference_params(const TrainOptimizerSpec& spec, const TrainState& state);
 
-// The device copy a segment steps. All four are fp32 [numel]; `params` is the
-// autograd leaf whose gradient accumulates in place into `grads`.
+// The device copy a segment steps. (The words of `hyper` and `status` and the
+// layout of the fused update's storage are in train_optimizer.hpp.) params, grads, m, v and decay are fp32
+// [numel]; `params` is the autograd leaf whose gradient accumulates in place
+// into `grads`.
 struct DeviceState {
     at::Tensor params, grads, m, v;
     at::Tensor decay;                      // 1 where weight decay applies, else 0
-    std::vector<at::Tensor> aux;           // fp32 [numel] each (TrainState::aux)
+    std::vector<at::Tensor> aux;           // fp32, OptimizerLayout::aux (TrainState::aux)
+    std::vector<at::Tensor> scratch;       // fp32, OptimizerLayout::scratch
     at::Tensor scalars;                    // fp64 [n] (TrainState::scalars); undefined when n is 0
-    // fp64 [5], rewritten before every step by set_step_hyper: learning rate,
-    // 1 / loss scale, the two Adam bias corrections, Prodigy's correction.
-    // The update reads them from here, never from host values, so a step
-    // captured as a CUDA graph replays with each step's own.
-    at::Tensor hyper;
+    at::Tensor hyper;                      // fp64 [kHyperWords]
+    at::Tensor status;                     // fp64 [kStatusWords]
+    // The fused update's own working storage: per-block partial sums of its
+    // reductions and the values derived from them (fp64), and for a factored
+    // optimizer the slot table (int64 [slots, kTableColumns]).
+    at::Tensor partial, derived, table;
     // DoRA: fp32, the frozen weights' squared norms per output feature, one
     // run per magnitude in adapter order (prepare_dora); undefined otherwise.
     at::Tensor base_norm_sq;
+    // fp16 steps run under a dynamic loss scale; bf16 and fp32 at scale 1.
+    bool scaled = false;
+    // The layout this state was made from (its slots; the factored
+    // optimizers' operator form walks them). It must outlive the state.
+    const TrainState* layout = nullptr;
 };
-DeviceState make_device_state(const TrainState& state, const torch::Device& device);
+// `scaled`: the compute dtype is fp16.
+DeviceState make_device_state(const TrainState& state, const TrainOptimizerSpec& spec,
+                              const torch::Device& device, bool scaled);
 // Meta twin for planning: same tensors, no payload.
 DeviceState make_meta_state(const TrainState& state, const TrainOptimizerSpec& spec);
+// The stepped state back into the host master, with the loss scale and the
+// loss average the device kept.
 void commit_device_state(TrainState& state, const DeviceState& device);
+
+// The device's status words, read back (a synchronising download).
+struct StepStatus {
+    double loss_scale = 1.0, loss_ema = 0.0, loss = 0.0;
+    std::int64_t growth = 0, skipped = 0, taken = 0;
+};
+StepStatus read_status(const DeviceState& device);
 
 // Binds this step's adapters. The flat parameters are cast once to the compute
 // dtype and each adapter reads views of that cast; the recorded backward
@@ -99,18 +134,31 @@ void load_train_state(const TrainParams& params, TrainState& state);
 // Learning rate of optimizer step `step` (0-based) out of `total`.
 double learning_rate(const TrainOptimizerSpec& spec, std::int64_t step, std::int64_t total);
 
+// The host values of step `step` written to the device (an upload, outside
+// any capture).
+void set_step_hyper(const TrainOptimizerSpec& spec, DeviceState& device, double lr, std::int64_t step);
+
 // One update of the requested optimizer from the accumulated gradient:
-// unscales by `loss_scale`, clips by global norm, updates the optimizer state
-// and the parameters in place, zeroes the gradient. `finite` receives a device
-// scalar that is 1 when every gradient element was finite; a non-finite
-// gradient leaves parameters and optimizer state untouched. Everything stays
-// on the device: no value is read back to decide anything.
-void optimizer_step(const TrainOptimizerSpec& spec, DeviceState& device, double lr,
-                    std::int64_t step, double loss_scale, at::Tensor& finite);
-// The same in two parts: the host values of step `step` written to the device
-// (an upload, outside any capture), and the update that reads them.
-void set_step_hyper(const TrainOptimizerSpec& spec, DeviceState& device, double lr,
-                    std::int64_t step, double loss_scale);
-void optimizer_step(const TrainOptimizerSpec& spec, DeviceState& device, at::Tensor& finite);
+// unscales by the loss scale, clips by global norm, updates the optimizer
+// state and the parameters in place, zeroes the gradient, and records the
+// step in device.status (`loss` is the step's loss as a device scalar). A
+// non-finite gradient leaves parameters and optimizer state untouched, counts
+// a skipped step and, under a loss scale, halves it. Everything stays on the
+// device: no value is read back to decide anything.
+//
+// On a card this is the fused update (train_optimizer.hpp) unless [training]
+// optimizer_kernel is off; otherwise, and on the host, the operator form
+// below. A planning replay of the fused update allocates nothing, as it does.
+void optimizer_step(const TrainOptimizerSpec& spec, DeviceState& device, const at::Tensor& loss);
+// The same update as stock operators on any device: the reference the fused
+// update is checked against, and what tools/train_optim_check runs.
+void optimizer_step_reference(const TrainOptimizerSpec& spec, DeviceState& device, const at::Tensor& loss);
+
+// Diagnostic ([training] optimizer_check): the next `count` fused updates on
+// a card are also computed by the operator form on a copy of the state, and
+// the largest difference of every state vector is logged as
+// [train-optimizer-check]. The copy is outside the stage's plan, so a checked
+// stage may log an overdraft.
+void set_optimizer_checks(int count);
 
 }  // namespace foxburrow::train

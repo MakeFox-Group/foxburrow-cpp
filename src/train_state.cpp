@@ -520,12 +520,18 @@ void prepare_dora(const TrainState& state, const TrainOptimizerSpec& spec, Devic
         if (found == entry.slots.end()) continue;
         const auto* linear = dynamic_cast<const nn::LinearImpl*>(
             static_cast<const torch::nn::Module*>(modules.at(entry.module)));
-        if (!linear || !linear->weight.defined() || linear->weight.dim() != 2)
-            throw std::logic_error("DoRA requires the dense weight of " + entry.module);
+        if (!linear) throw std::logic_error("DoRA adapter on a module that is not a linear layer: " + entry.module);
+        // The layer's dense weight, or its dequantised one where the base is
+        // held quantised (transient: one layer at a time).
+        const bool dense = linear->weight.defined() && linear->weight.dim() == 2 && linear->weight.numel() > 0;
+        const auto weight = dense ? linear->weight.to(at::kFloat) : linear->true_weight_fp32();
+        if (!weight.defined() || weight.dim() != 2)
+            throw std::runtime_error("invalid training request: DoRA needs the base weight of " + entry.module
+                + ", which this model's stored format does not give");
         const auto& slot = state.slots[found->second];
         auto squared = device.base_norm_sq.narrow(0, place, entry.out);
         place += entry.out;
-        squared.copy_(linear->weight.to(at::kFloat).square().sum(std::vector<std::int64_t>{1}));
+        squared.copy_(weight.square().sum(std::vector<std::int64_t>{1}));
         if (!initialise) continue;
         const auto norm = squared.sqrt();
         device.params.detach().narrow(0, slot.offset, entry.out).copy_(norm);

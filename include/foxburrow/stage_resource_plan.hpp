@@ -102,6 +102,14 @@ struct StageResourcePlan {
     // This ephemeral execution pool stays in the workspace population and
     // retains its own stream completion obligations after logical release.
     std::size_t workspace_reuse_bytes = 0;
+    // Block sizes the stage grows its workspace pool to before it runs, in
+    // the order the replay grew them (the replay did the same first, so
+    // workspace_reuse_bytes includes them). Empty for every stage that lets
+    // its pool grow as it goes. A training segment of several batch shapes
+    // fills this with the pool its largest shapes need: a best-fit pool that
+    // never splits a block otherwise ends up holding a full set per shape
+    // whenever a smaller shape happens to run first.
+    std::vector<std::size_t> workspace_prewarm;
     std::size_t retained_input_bytes = 0;
     std::size_t input_copy_bytes = 0;
     std::size_t output_bytes = 0;

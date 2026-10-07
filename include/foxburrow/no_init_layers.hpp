@@ -321,7 +321,10 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // Native fp8 E4M3 GEMM (Anima DiT large-M compute-bound path). See fp8_forward:
             // calibration gen records the per-layer activation scale, steady state uses a
             // frozen RAM scale + a single-pass bf16→fp8 cast (the win). Toggled by the loader.
-            out = fp8_forward(input);
+            // Inside a training step: the same GEMM with a recorded backward and
+            // without touching calibration (every pass of the step, also a
+            // checkpointed block's first, so both compute the same values).
+            out = train::StageThreadAutograd::active() ? fp8_forward_recorded(input) : fp8_forward(input);
         } else {
             // Streamed models keep weight_fp8 as STORAGE only — the BlockPrefetcher dequants
             // fp8→bf16 into `weight`, which at::linear reads (fp8_gemm_ stays false, no native
@@ -396,9 +399,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 }
             }
         }
-        // Training adapter for this step (none on every inference path).
-        if (const auto* adapter = train::AdapterScope::find(this))
-            out = train::apply_linear_adapter(*adapter, input, out, weight, bias);
+        // Training adapter for this step (none on every inference path). DoRA
+        // reads the frozen weight; a promoted layer holds none dense, so it
+        // gets the dequantised one for the length of the call.
+        if (const auto* adapter = train::AdapterScope::find(this)) {
+            const bool dense = weight.defined() && weight.dim() == 2 && weight.numel() > 0;
+            out = train::apply_linear_adapter(*adapter, input, out,
+                dense || !adapter->magnitude.defined() ? weight : true_weight_fp32(), bias);
+        }
         return out;
     }
 
@@ -437,6 +445,85 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // shared-quantise path, which never calls this function and so was
         // invisible from here. Tracing in both places would double-count.
         return fp8_gemm_pre_(QuantAct{x_fp8, x_scale, sizes, work_dt}, /*count=*/false);
+    }
+
+    // The promoted linear inside a training step: the frozen fp8 base with a
+    // recorded backward (LORA-TRAINING-TODO.md WP-14).
+    //
+    // Forward: the activation quantised with a per-call scale computed on the
+    // device, then the fp8 GEMM generation runs. Never quantize_act_: its
+    // calibration branch keeps a running maximum and a freeze counter on the
+    // shared module, and a training step must leave both alone.
+    //
+    // Backward: the weight is frozen, so there is only the input's gradient,
+    //     dX = (dY * r) W8 * s
+    // with W8 the stored e4m3 weight read in the compute dtype (exact: every
+    // e4m3 value is a bf16 and an fp16 value), s the weight scale and r the
+    // per-output residual scale where there is one. The 16-bit copy of the
+    // weight is step workspace for the length of one GEMM. Quantising the
+    // activation is treated as the identity (straight through), as every
+    // trainer on a quantised base does.
+    torch::Tensor fp8_forward_recorded(const torch::Tensor& input) {
+        const int64_t K = input.size(-1);
+        const auto in_dt = input.scalar_type();
+        const auto work_dt = (in_dt == torch::kHalf || in_dt == torch::kBFloat16)
+                                 ? in_dt : torch::kBFloat16;
+        const auto sizes = input.sizes().vec();
+        const bool per_ch = weight_scale_res.defined() && weight_scale_res.numel() > 0;
+        const auto w_scale_f32 = weight_scale.scalar_type() == at::kFloat
+                                     ? weight_scale.reshape({1})
+                                     : weight_scale.reshape({1}).to(torch::kFloat32);
+        const auto detached = input.detach();
+        return train::differentiable("frozen_fp8_linear", {input},
+            [&]() -> std::vector<at::Tensor> {
+                const auto x = (in_dt == work_dt ? detached : detached.to(work_dt)).reshape({-1, K});
+                const auto q = foxburrow::fp8::quantize_dynamic(x);
+                const bool has_bias = bias.defined() && bias.numel() > 0;
+                std::optional<at::Tensor> bias_opt;
+                if (has_bias && !per_ch) bias_opt = bias.scalar_type() == work_dt ? bias : bias.to(work_dt);
+                auto sizes_out = q.x_fp8.sizes().vec();
+                sizes_out.back() = weight_fp8.size(0);
+                at::Tensor out2 = q.x_fp8.is_meta()
+                    ? at::empty(sizes_out, q.x_fp8.options().dtype(work_dt))
+                    : at::_scaled_mm(q.x_fp8, weight_fp8.t(), q.scale, w_scale_f32, bias_opt, std::nullopt,
+                                     work_dt, /*use_fast_accum=*/kFp8FastAccum);
+                if (per_ch) {
+                    const auto r = (weight_scale_res.scalar_type() == work_dt
+                                        ? weight_scale_res : weight_scale_res.to(work_dt)).reshape({1, -1});
+                    if (has_bias) {
+                        const auto b = (bias.scalar_type() == work_dt ? bias : bias.to(work_dt)).reshape({1, -1});
+                        out2 = at::addcmul(b, out2, r);
+                    } else {
+                        out2 = out2.mul_(r);
+                    }
+                }
+                auto shape = sizes;
+                shape.back() = weight_fp8.size(0);
+                return {out2.reshape(shape)};
+            },
+            [this, sizes, in_dt, work_dt, per_ch, w_scale_f32](const std::vector<at::Tensor>&) -> train::Backward {
+                return [this, sizes, in_dt, work_dt, per_ch, w_scale_f32](const std::vector<at::Tensor>& grads)
+                           -> std::vector<at::Tensor> {
+                    auto upstream = grads.at(0).reshape({-1, weight_fp8.size(0)});
+                    if (upstream.scalar_type() != work_dt) upstream = upstream.to(work_dt);
+                    if (per_ch)
+                        upstream = upstream * (weight_scale_res.scalar_type() == work_dt
+                            ? weight_scale_res : weight_scale_res.to(work_dt)).reshape({1, -1});
+                    auto gradient = at::mm(upstream, foxburrow::fp8::decode_e4m3(weight_fp8, work_dt));
+                    foxburrow::fp8::scale_inplace(gradient, w_scale_f32);
+                    if (train::take_kernel_check(gradient)) {
+                        // [training] kernel_check: against the dequantised weight in fp32.
+                        const auto reference = at::mm(
+                            grads.at(0).reshape({-1, weight_fp8.size(0)}).to(torch::kFloat32), true_weight_fp32());
+                        const double peak = reference.abs().max().item<float>();
+                        const double error = (gradient.to(torch::kFloat32) - reference).abs().max().item<float>();
+                        spdlog::info("[train-kernel-check] frozen fp8 linear d/dx shape={} max_abs_diff={:.3e} "
+                                     "reference_max={:.3e}", c10::str(gradient.sizes()), error, peak);
+                    }
+                    gradient = gradient.reshape(sizes);
+                    return {in_dt == work_dt ? gradient : gradient.to(in_dt)};
+                };
+            }).at(0);
     }
 
     // A quantised activation, detached from the layer that produced it, so ONE quantise
@@ -1644,6 +1731,13 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     [[nodiscard]] static at::Tensor calib_observable_(const at::Tensor& scale) {
         const float kSentinel =
             1.0f / static_cast<float>(foxburrow::fp8::kE4M3Max);
+        if (scale.is_meta()) {
+            // A planning replay: the same three tensors (the stock where()
+            // has no Meta kernel).
+            const auto mask = scale.ne(kSentinel);
+            const auto zero = at::zeros_like(scale);
+            return at::empty_like(scale);
+        }
         return at::where(scale.ne(kSentinel), scale,
                          at::zeros_like(scale));
     }

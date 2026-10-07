@@ -1930,6 +1930,57 @@ what remains.
     `[training] kernel_check` compares them with the operator expressions.
     Noise offset stays in the wrapper that builds a step's inputs; multires
     noise is not a request option and is not built.
+40. **A segment of several batch shapes starts with a prewarmed pool**
+    (`segment_pool_prewarm`, `StageResourcePlan::workspace_prewarm`). Left to
+    grow as steps arrive, the best-fit pool that never splits a block ends up
+    holding a full set of blocks per shape whenever a smaller shape runs
+    before a larger one: three Anima buckets of one resolution planned at
+    32 GiB against 19 GiB for the largest alone, did not fit the 5090, and
+    the segment fell back to checkpointing (430 against 318 ms/step). The plan
+    now replays the shapes largest first in a pool of its own, records the
+    blocks that pool grew, and both the replay and the stage allocate and
+    release exactly those blocks before the first step. Measured after:
+    Anima three buckets 19.2 GiB unchecked on every segment; SDXL three
+    buckets 13.7 GiB (was 17.0); Anima batch 4 checkpointed 6.8 GiB (was
+    10.1-11.6). This is the order-independence 8.1.27 asked for, without
+    touching the allocator.
+41. **The frozen fp8 base trains** (WP-14, option (b)):
+    `LinearImpl::fp8_forward_recorded`. Inside a training step a promoted
+    linear quantises its activation with a per-call scale computed on the
+    device (never the calibration branch, whose running maximum and counter
+    are shared module state), runs the same fp8 GEMM, and records
+    `dX = (dY * r) W8 * s`: the e4m3 weight decoded to the compute dtype by
+    one kernel (`fp8::decode_e4m3`, exact), a stock GEMM, and the weight scale
+    applied in fp32 on the device (`fp8::scale_inplace`). SDXL's shared
+    quantise for q/k/v is bypassed inside a step. DoRA on a promoted layer
+    reads the dequantised weight. Verified on SDXL with `[sdxl] fp8 = true`:
+    3,262 live backward checks against the fp32 weight, worst 1.25e-3 of the
+    peak (fp16 rounding); resident base 3,205 MiB against 4,897; plans exact
+    at batch 1 and 4; 313-344 ms/step, the same as the 16-bit base.
+    Option (a) (a transposed fp8 copy and a quantised gradient) is not
+    offered. Option (c), the owned GEMM that reads e4m3 directly (K-9),
+    would save the transient 16-bit copy of one weight; not built.
+42. **Three faults in the fp8 path found on the way, all in generation
+    code** (fp8 is off on the fleet, so none was live):
+    - `quantize_sdxl_host_tensor` called the stock full maximum in its
+      planning replay, which has no Meta kernel: every fp8 SDXL load failed.
+    - The same function divided by a host number, which the CPU and the Meta
+      replay wrap in a different number of tensors: the replay sized the
+      scratch 256 bytes short and the load failed its funded layout.
+    - `calib_observable_` called the stock `where` on Meta: every plan that
+      forwards a calibrating UNet failed.
+    - **Anima fp8 is not plannable**: `AnimaPipeline::component_plans` marks
+      every denoise plan incomplete when `[anima] fp8` is on (since a8cad493),
+      and placement drops incomplete plans, so no Anima stage can be placed.
+      Not changed here; the training path for a promoted Anima linear is the
+      same code as SDXL's and will run once generation plans it.
+43. **`Arena::drain_pool_caches_locked_` no longer walks a pool whose
+    remaining blocks are all live.** A finished stage's pool stays registered
+    while anything allocated in it is alive; fp8 calibration keeps one small
+    tensor per promoted layer on its module. The drain runs on every pool
+    free and walked those blocks each time: a training step frees about
+    twenty thousand tensors, and fp8 training ran at 920-1,120 ms/step
+    against 290. With the check it is 313-344.
 
 ### 8.2 What exists
 
@@ -1964,8 +2015,9 @@ what remains.
 | Device-side step values (learning rate, loss scale, bias corrections) | done |
 | WP-17 graph capture of a step | built, works, **off** (8.1.25): needs job-lifetime graphs and declared driver memory |
 | K-11 noise/target and loss kernels | done (8.1.39); verified live on Anima (flow), SDXL epsilon and SDXL v-prediction |
-| K-3 RMSNorm changes, K-7 fp8 quantise, K-9 fp8-weight GEMM, K-12 SageBwd, K-13 | not started |
-| fp8 frozen base | not started |
+| fp8 frozen base (WP-14) | done for SDXL by per-layer decode + stock GEMM (8.1.41), same speed as the 16-bit base; Anima waits on generation planning its fp8 (8.1.42) |
+| Multi-shape segments' pool (8.1.27) | done by prewarming (8.1.40) |
+| K-3 RMSNorm changes, K-7 fp8 quantise in two launches, K-9 owned fp8-weight GEMM, K-12 SageBwd, K-13 | not started |
 | LoCon (SDXL convolutions, any kernel) | done (8.1.32); no backward-filter plan needed |
 | Text-encoder adapters | not started |
 | DoRA (linear layers) | done: trains, plan exact, merged deltas compared at export |

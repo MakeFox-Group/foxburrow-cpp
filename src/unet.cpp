@@ -326,7 +326,10 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
                         // at-output record, so an adapted projection takes that branch.
                         && !train::AdapterScope::find(to_q.get())
                         && !train::AdapterScope::find(to_k.get())
-                        && !train::AdapterScope::find(to_v.get());
+                        && !train::AdapterScope::find(to_v.get())
+                        // A training step differentiates through every projection,
+                        // adapted or not: forward() records the frozen GEMM's backward.
+                        && !train::StageThreadAutograd::active();
     if (fp8_share) {
         auto qx = to_q->fp8_prequantize(x);
         // Same storage => same bytes => reuse rather than re-quantise. Self-attention

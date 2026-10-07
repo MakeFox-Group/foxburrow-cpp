@@ -46,6 +46,18 @@ struct DynQuant {
 // then a fused quantise. No .item(), so no host sync anywhere on this path.
 DynQuant quantize_dynamic(const at::Tensor& x);
 
+// An e4m3 tensor as bf16 or fp16, exactly, in one launch. (The stock dtype
+// conversion of an fp8 tensor on a card goes through the generic per-element
+// dynamic cast: correct, and several times slower than the weights' bytes can
+// be read.) The same allocation on Meta.
+at::Tensor decode_e4m3(const at::Tensor& values, c10::ScalarType dtype);
+
+// values <- values * scale in place, for a bf16 or fp16 tensor and one fp32
+// scale on the same card (an fp8 weight scale, say): the product is formed in
+// fp32 and rounded once, with the scale read on the device. A Meta tensor is
+// left alone (nothing is allocated either way).
+void scale_inplace(at::Tensor& values, const at::Tensor& scale);
+
 // ---------------------------------------------------------------------------
 // NaN birthplace trace — diagnostic, OFF unless armed
 // ---------------------------------------------------------------------------

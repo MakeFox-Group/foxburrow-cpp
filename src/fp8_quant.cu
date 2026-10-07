@@ -265,6 +265,85 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
     return {out, scale};
 }
 
+namespace {
+
+__device__ __forceinline__ void narrow(__nv_bfloat16& out, float v) { out = __float2bfloat16(v); }
+__device__ __forceinline__ void narrow(__half& out, float v)        { out = __float2half(v); }
+
+// values <- values * scale, the product formed in fp32 and rounded once. The
+// scale is read from the device: a 16-bit copy of it would carry a relative
+// error of up to 2^-9 into every element alike.
+template <typename T>
+__global__ void scale_inplace_kernel(T* values, const float* scale, int64_t n) {
+    const float s = *scale;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+        narrow(values[i], widen(values[i]) * s);
+}
+
+}  // namespace
+
+namespace {
+
+__device__ __forceinline__ float e4m3_to_float(__nv_fp8_storage_t v) {
+    return __half2float(__half(__nv_cvt_fp8_to_halfraw(v, __NV_E4M3)));
+}
+
+// One e4m3 byte per element to a 16-bit float, exactly (every e4m3 value is
+// an fp16 and a bf16 value).
+template <typename T>
+__global__ void decode_e4m3_kernel(const __nv_fp8_storage_t* __restrict__ in, T* __restrict__ out, int64_t n) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+        narrow(out[i], e4m3_to_float(in[i]));
+}
+
+}  // namespace
+
+at::Tensor decode_e4m3(const at::Tensor& values, c10::ScalarType dtype) {
+    TORCH_CHECK(values.scalar_type() == at::kFloat8_e4m3fn, "fp8::decode_e4m3: expected an e4m3 tensor");
+    TORCH_CHECK(dtype == at::kBFloat16 || dtype == at::kHalf, "fp8::decode_e4m3: unsupported dtype ", dtype);
+    const auto in = values.contiguous();
+    auto out = at::empty(in.sizes(), in.options().dtype(dtype));
+    if (in.is_meta() || in.numel() == 0) return out;
+    TORCH_CHECK(in.is_cuda(), "fp8::decode_e4m3: expected a CUDA tensor");
+    const c10::cuda::CUDAGuard g(in.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int64_t n = in.numel();
+    const int blocks = blocks_for(n);
+    const auto* source = reinterpret_cast<const __nv_fp8_storage_t*>(in.const_data_ptr());
+    if (dtype == at::kBFloat16)
+        decode_e4m3_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+            source, reinterpret_cast<__nv_bfloat16*>(out.mutable_data_ptr()), n);
+    else
+        decode_e4m3_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+            source, reinterpret_cast<__half*>(out.mutable_data_ptr()), n);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+void scale_inplace(at::Tensor& values, const at::Tensor& scale) {
+    TORCH_CHECK(scale.numel() == 1 && scale.scalar_type() == at::kFloat,
+                "fp8::scale_inplace: the scale must be one fp32 value");
+    if (values.is_meta() || values.numel() == 0) return;
+    TORCH_CHECK(values.is_cuda() && values.is_contiguous() && scale.device() == values.device(),
+                "fp8::scale_inplace: expected contiguous CUDA values and a scale on the same card");
+    const c10::cuda::CUDAGuard g(values.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int64_t n = values.numel();
+    const int blocks = blocks_for(n);
+    if (values.scalar_type() == at::kBFloat16) {
+        scale_inplace_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<__nv_bfloat16*>(values.mutable_data_ptr()), scale.const_data_ptr<float>(), n);
+    } else if (values.scalar_type() == at::kHalf) {
+        scale_inplace_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<__half*>(values.mutable_data_ptr()), scale.const_data_ptr<float>(), n);
+    } else {
+        TORCH_CHECK(false, "fp8::scale_inplace: unsupported dtype ", values.scalar_type());
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace foxburrow::fp8
 
 namespace foxburrow::fp8 {

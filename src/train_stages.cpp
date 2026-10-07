@@ -378,6 +378,16 @@ struct ShapeGraph {
     bool abandoned = false;
 };
 
+// Grows the current workspace pool to hold blocks of `sizes`: allocates them
+// all, then releases them into the pool's cache. The same on a card and in a
+// planning replay (see segment_pool_prewarm).
+void prewarm_pool(const std::vector<std::size_t>& sizes, const at::TensorOptions& where) {
+    std::vector<at::Tensor> held;
+    held.reserve(sizes.size());
+    for (const auto bytes : sizes)
+        held.push_back(at::empty({static_cast<std::int64_t>(bytes)}, where.dtype(at::kByte)));
+}
+
 // Runs optimizer steps [begin, end) of a job on `denoiser`. `make_inputs`
 // builds one scheduled step's device tensors and `loss` computes the scalar
 // loss from them, with gradients recorded on this thread and the step's
@@ -410,6 +420,9 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
     auto state = train::make_device_state(host, params.optimizer, device, scaled);
     const auto modules = train::adapter_modules(denoiser, host);
     train::prepare_dora(host, params.optimizer, state, modules, /*initialise=*/begin == 0);
+    // The pool the committed plan starts with (a segment of several shapes).
+    if (const auto plan = StageResourcePlanScope::current())
+        prewarm_pool(plan->workspace_prewarm, at::TensorOptions().device(device));
     const auto total_steps = static_cast<std::int64_t>(dataset.steps.size());
     const auto segment_begin = std::chrono::steady_clock::now();
     std::int64_t segment_samples = 0;
@@ -1011,6 +1024,41 @@ void replay_segment_schedule(const TrainDataset& dataset, int begin, int end,
     }
 }
 
+// The workspace pool a segment of several batch shapes should start with.
+//
+// Left to grow as steps arrive, the pool depends on their order: a shape's
+// blocks serve a later, smaller shape (best fit finds each tensor a block at
+// least its size), but not a later, larger one, which grows a full set of its
+// own beside them. Three Anima buckets of one resolution came to 32 GiB that
+// way against 19 GiB for the largest alone, and the segment fell back to
+// checkpointing. Replays the shapes largest first, each until it leaves the
+// pool unchanged, in a pool of its own, and returns the blocks that pool
+// grew. Empty for a segment of one shape. Must run inside the segment's
+// pooled Meta trace (the state vectors it steps live there).
+std::vector<std::size_t> segment_pool_prewarm(const TrainDataset& dataset, int begin, int end,
+    const std::function<void(const TrainBatchShape&)>& step) {
+    std::set<TrainBatchShape> distinct;
+    for (int index = begin; index < end; ++index) distinct.insert(train_step_shape(dataset, index));
+    if (distinct.size() < 2) return {};
+    std::vector<TrainBatchShape> shapes(distinct.begin(), distinct.end());
+    const auto elements = [](const TrainBatchShape& shape) {
+        return static_cast<std::int64_t>(shape.width) * shape.height * shape.batch;
+    };
+    std::stable_sort(shapes.begin(), shapes.end(), [&](const TrainBatchShape& a, const TrainBatchShape& b) {
+        return elements(a) > elements(b);
+    });
+    MetaAllocationTraceScope pool(512, true);
+    for (const auto& shape : shapes) {
+        // A step that leaves the pool as it found it will do so again.
+        for (int pass = 0; pass < 16; ++pass) {
+            const auto before = current_meta_pool_state();
+            step(shape);
+            if (before == current_meta_pool_state()) break;
+        }
+    }
+    return current_meta_pool_slot_sizes();
+}
+
 // The alternatives a segment offers, fastest first: {graph, checkpoint}.
 // A captured step is one submission instead of thousands of launches, which
 // is worth more than the forward that checkpointing repeats.
@@ -1040,11 +1088,25 @@ void replay_training_plan(const TrainDataset& dataset, int begin, int end,
     auto* scope = MetaOperatorPlanningScope::current();
     if (!scope) throw std::logic_error("a training plan replays inside an operator-planning scope");
     auto& plan = scope->plan();
-    int replayed = 0;
-    replay_segment_schedule(dataset, begin, end, [&](const TrainBatchShape& shape) {
+    const auto step = [&](const TrainBatchShape& shape) {
         const auto inputs = meta_inputs(shape);
         train::set_step_hyper(optimizer, device, optimizer.lr, 0);
         train_step(optimizer, layout, device, modules, dtype, inputs, objective);
+    };
+    {
+        // The pool the segment starts with (several shapes only): found in a
+        // pool of its own, then grown in the segment's, as the stage does.
+        // Its steps are not the segment's: their cost figures are dropped.
+        const auto operations = plan.compute_operations;
+        const auto invocations = plan.operator_invocations;
+        plan.workspace_prewarm = segment_pool_prewarm(dataset, begin, end, step);
+        plan.compute_operations = operations;
+        plan.operator_invocations = invocations;
+        prewarm_pool(plan.workspace_prewarm, at::TensorOptions().device(at::kMeta));
+    }
+    int replayed = 0;
+    replay_segment_schedule(dataset, begin, end, [&](const TrainBatchShape& shape) {
+        step(shape);
         ++replayed;
     });
     if (training_tuning().pool_trace) {
@@ -1824,6 +1886,7 @@ public:
             components.record_gradients = true;
             components.resident_only = true;
             std::size_t graph_storage = 0;
+            std::vector<std::size_t> prewarm;
             components.body = [&](AnimaPipeline& pipeline, torch::Tensor&, AnimaPipeline::InpaintConditioning&) {
                 train::CheckpointingScope checkpointing(checkpoint);
                 auto dit = pipeline.load_dit();
@@ -1843,10 +1906,12 @@ public:
                 replay_training_plan(dataset, begin_, end_, params.optimizer, layout, device, modules,
                                      at::kBFloat16, graph, meta_inputs, objective);
                 graph_storage = MetaOperatorPlanningScope::current()->plan().graph_storage_bytes;
+                prewarm = MetaOperatorPlanningScope::current()->plan().workspace_prewarm;
             };
             auto plans = AnimaPipeline::component_plans(*this, card, request, 0, 0, components);
             for (auto& plan : plans) {
                 plan.graph_storage_bytes = graph_storage;
+                plan.workspace_prewarm = prewarm;
                 plan.forward_count = static_cast<std::uint64_t>(std::max(1, end_ - begin_));
                 alternatives.push_back(std::move(plan));
             }

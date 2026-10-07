@@ -334,18 +334,30 @@ std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor& sour
     torch::Tensor rows;
     double scale = 1;
     if (rowwise) {
-        rows = fp32.abs().amax(1, true).div_(fp8::kE4M3Max).clamp_min(1e-12);
-        const auto maximum = rows.max();
+        // (A tensor divisor here too; see below.)
+        const auto limit = torch::full({1}, fp8::kE4M3Max, fp32.options());
+        rows = fp32.abs().amax(1, true).div_(limit).clamp_min(1e-12);
+        // (The stock full maximum has no Meta kernel: a planning replay
+        // declares its one-element result itself.)
+        const auto maximum = source.is_meta() ? torch::empty({}, rows.options()) : rows.max();
         if (!source.is_meta()) scale = maximum.item<double>();
     } else if (!source.is_meta()) {
         const auto maximum = fp32.abs().max().item<double>();
         scale = maximum > 0 ? maximum / fp8::kE4M3Max : 1;
-    } else { const auto maximum = fp32.abs().max(); (void)maximum; }
+    } else {
+        const auto magnitude = fp32.abs();
+        const auto maximum = torch::empty({}, magnitude.options());
+        (void)maximum;
+    }
     if (!(scale > 0)) scale = 1;
-    auto matrix = (rowwise ? fp32 / rows : fp32 / scale)
-        .clamp(-fp8::kE4M3Max, fp8::kE4M3Max).to(torch::kFloat8_e4m3fn).contiguous();
+    // The divisor as an fp32 tensor, not a host number: dividing by a number
+    // wraps it in tensors, and how many differs between the CPU and the Meta
+    // replay that sizes this expression's scratch (the replay came up 256
+    // bytes short and every fp8 preparation failed its funded layout).
     auto scalar = torch::full({1}, scale, source.options().dtype(torch::kFloat32));
-    auto residual = rowwise ? (rows / scale).reshape({-1}).to(torch::kBFloat16).contiguous()
+    auto matrix = (rowwise ? fp32 / rows : fp32 / scalar)
+        .clamp(-fp8::kE4M3Max, fp8::kE4M3Max).to(torch::kFloat8_e4m3fn).contiguous();
+    auto residual = rowwise ? (rows / scalar).reshape({-1}).to(torch::kBFloat16).contiguous()
                             : torch::Tensor{};
     return std::array<torch::Tensor,3>{matrix, scalar, residual};
 

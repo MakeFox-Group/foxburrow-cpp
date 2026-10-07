@@ -2871,6 +2871,17 @@ void Arena::drain_pool_caches_locked_() noexcept {
             ++pit;
             continue;
         }
+        // Every block it still holds is live: nothing here can retire until
+        // one of them is freed (which runs this again). A finished stage's
+        // pool can stay in that state for as long as something outlives the
+        // stage -- fp8 calibration keeps one small tensor per promoted layer
+        // on its module -- and this function runs on every pool free:
+        // walking those blocks each time cost a training step that frees
+        // twenty thousand tensors about 700 ms.
+        if (pool.live_blocks == pool.blocks.size()) {
+            ++pit;
+            continue;
+        }
         for (auto bit = pool.blocks.begin(); bit != pool.blocks.end();) {
             const auto base = *bit;
             auto& block = pool_blocks_.at(base);

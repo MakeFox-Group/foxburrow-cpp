@@ -272,6 +272,7 @@ DeviceState clone_state(const DeviceState& device) {
     for (auto& aux : copy.aux) aux = aux.clone();
     for (auto& scratch : copy.scratch) scratch = scratch.clone();
     if (copy.scalars.defined()) copy.scalars = copy.scalars.clone();
+    if (copy.ema.defined()) copy.ema = copy.ema.clone();
     copy.status = device.status.clone();
     return copy;
 }
@@ -300,6 +301,9 @@ void set_step_hyper(const TrainOptimizerSpec& spec, DeviceState& device, double 
     values[kHyperFirst] = step == 0 ? 1.0 : 0.0;
     values[kHyperAdoptClip] = std::pow(static_cast<double>(step), 0.25);
     values[kHyperFactorDecay] = 1.0 - std::pow(t, spec.decay_rate);
+    // The average's decay rises to the request's as steps accumulate, so its
+    // start does not weigh for thousands of steps.
+    values[kHyperEmaRate] = spec.ema_decay > 0.0 ? 1.0 - std::min(spec.ema_decay, (1.0 + t) / (10.0 + t)) : 0.0;
     const auto host = torch::tensor(values, torch::kFloat64);
     if (!device.hyper.defined()) throw std::logic_error("training device state has no step values");
     if (device.hyper.is_meta()) {
@@ -345,6 +349,13 @@ void optimizer_step_reference(const TrainOptimizerSpec& spec, DeviceState& devic
         if (spec.weight_decay > 0.0) update.add_(device.params.detach() * device.decay, spec.weight_decay);
         device.params.detach().sub_(update * (finite * hyper.step32));
     }
+    if (device.ema.defined()) {
+        // The average of what an inference reads (train::inference_params).
+        const auto p = device.params.detach();
+        const auto value = spec.name == "adamw_schedulefree"
+            ? p + (device.m - p) * (1.0 - 1.0 / spec.beta1) : p;
+        device.ema.add_((value - device.ema) * (finite * device.hyper.select(0, kHyperEmaRate).to(at::kFloat)));
+    }
     g.zero_();
     record_step(device, loss, finite);
 }
@@ -368,6 +379,7 @@ void optimizer_step(const TrainOptimizerSpec& spec, DeviceState& device, const a
         step.v = device.v;
         step.decay = device.decay;
         step.rate = device.rate;
+        step.ema = device.ema;
         step.hyper = device.hyper;
         step.status = device.status;
         step.partial = device.partial;
@@ -405,6 +417,8 @@ void optimizer_step(const TrainOptimizerSpec& spec, DeviceState& device, const a
         extra += fmt::format(" aux{}={:.2e}", index, relative_difference(device.aux[index], reference.aux[index]));
     if (device.scalars.defined())
         extra += fmt::format(" scalars={:.2e}", relative_difference(device.scalars, reference.scalars));
+    if (device.ema.defined())
+        extra += fmt::format(" average={:.2e}", relative_difference(device.ema, reference.ema));
     spdlog::info("[train-optimizer-check] optimizer={} relative difference params={:.2e} m={:.2e} v={:.2e} "
                  "status={:.2e}{} gradient_left={:.2e}",
                  spec.name, relative_difference(device.params, reference.params),

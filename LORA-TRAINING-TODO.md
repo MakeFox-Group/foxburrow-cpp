@@ -2013,6 +2013,64 @@ what remains.
     quantises; block 0 writes the scale) instead of four. A maximum does not
     depend on order, so the bytes are unchanged. Also used by generation
     (LTX, Gemma, fp8 calibration).
+48. **Text-encoder adapters** (SDXL, adapter target `te`). Every attention
+    projection and MLP linear of both encoders gets an adapter of the
+    requested type, under the keys the loader already reads
+    (`lora_te1_text_model_encoder_layers_N_...`, `lora_te2_...`). CLIP-L's
+    last layer gets none: SDXL reads the penultimate state, so that layer
+    never runs. CLIP-G keeps q, k and v as one fused projection; they are
+    three adapters, each found in the step's scope by a tag of the attention
+    module (`CLIPGAttentionImpl::adapter_tags`).
+    The captions are then **not cached**. There is no text-cache stage;
+    every stage that conditions the UNet (segments, and previews including
+    the baseline) keeps both encoders resident beside it and encodes token
+    rows itself. A step's inputs carry the token ids of `batch x max_chunks`
+    windows, a one-hot end-of-text mask and the size conditioning, instead
+    of a context and a pooled embedding. CLIP-G picks its pooled row with
+    that mask (`forward_masked`: multiply and sum) rather than argmax and a
+    gather, so the selection is stock differentiable operators a replay can
+    run. The plan adds the encoders' resident bytes from the text stage's own
+    plan and replays Meta twins of both encoders in the step.
+    Emphasis: a caption's `(text:1.2)` syntax is still parsed out of the
+    text, but in this mode every token weighs 1 (the cached path applies the
+    weights after the encoders).
+    Checkpointed UNet blocks now take the time embedding and the context as
+    inputs of the recorded node, so their gradients reach the encoders; with
+    nothing upstream needing one they cost nothing.
+49. **Per-group learning rates**: `optimizer.te_lr` (SDXL text encoders) and
+    `optimizer.llm_lr` (Anima LLM adapter), 0 meaning the request's `lr`. A
+    slot carries its rate as a multiple of the step's (`TrainSlot::lr_scale`);
+    when any differs from 1 the device state holds one fp32 value per element
+    (`DeviceState::rate`) and every update multiplies its step by it -- the
+    fused kernels and the operator form alike (`optimizer_check` agrees to
+    rounding for all six optimizers). The decoupled weight decay scales with
+    it, as a parameter group's does. Schedule-free's averaging weight is a
+    ratio of rates and is unchanged. Prodigy: a group's rate is in its `d lr`,
+    which enters its term of the numerator, what `s` gains (not under
+    `safeguard_warmup`, where that is `d` alone) and its step.
+50. **Anima LLM-adapter adapters** (adapter target `llm`): the linears of the
+    DiT's six LLM-adapter blocks (attention projections and MLP), named
+    `lora_unet_llm_adapter_blocks_N_...` as the reference trainer names them.
+    The context is then not cached: there is no context stage, the text rows
+    (Qwen3 hidden states, T5 ids and weights) stay on the host, and segments
+    and previews run the adapter themselves, each caption at its own token
+    counts. A step's inputs are the common four and three text tensors per
+    sample.
+    Planning: the adapter's attention geometry follows the caption's token
+    counts, so the segment plan declares it for every caption's lengths (a
+    forward of the adapter alone, in a pool of its own, run as a training
+    step runs it -- generation may take another attention there). The step
+    itself is replayed for two input sets per batch shape that bound every
+    caption: the longest Qwen3 and T5 rows, and the longest Qwen3 row with
+    the shortest T5 row (the context is padded to 512 tokens, so the
+    shortest T5 row has the largest padding tensor). No captured-graph
+    alternative is offered: a graph's inputs are fixed.
+    Checkpointed DiT blocks take the context as an input of the recorded
+    node, as above.
+51. **Meta kernels for `logical_and.out` and `where.self`**, which this
+    libtorch lacks and the engine's backward of `clamp` runs (the LLM
+    adapter saturates its weighted output). They are registered for Meta
+    process-wide: a planning replay that reached either used to throw.
 
 ### 8.2 What exists
 

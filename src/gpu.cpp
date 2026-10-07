@@ -1543,6 +1543,11 @@ bool Gpu::training_misfit(const std::string& job_key) const {
     return training_misfits_.count(job_key) != 0;
 }
 
+std::size_t Gpu::training_misfit_count() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return training_misfits_.size();
+}
+
 void Gpu::retain_training_misfits(const std::set<std::string>& live_job_keys) {
     std::lock_guard lk(stage_claim_mu_);
     std::erase_if(training_misfits_, [&](const std::string& key) { return !live_job_keys.count(key); });

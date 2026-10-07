@@ -271,6 +271,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.optimizer.lr = field<double>(optimizer, "lr", out.optimizer.lr);
     out.optimizer.te_lr = field<double>(optimizer, "te_lr", 0.0);
     out.optimizer.llm_lr = field<double>(optimizer, "llm_lr", 0.0);
+    out.optimizer.ema_decay = field<double>(p, "ema", 0.0);
     out.optimizer.weight_decay = field<double>(optimizer, "weight_decay", out.optimizer.weight_decay);
     out.optimizer.beta1 = field<double>(optimizer, "beta1", out.optimizer.beta1);
     out.optimizer.beta2 = field<double>(optimizer, "beta2", out.optimizer.beta2);
@@ -365,6 +366,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     if (!(out.optimizer.lr > 0.0) || out.optimizer.lr > 1.0) bad("learning rate out of range");
     if (out.optimizer.te_lr < 0.0 || out.optimizer.te_lr > 1.0) bad("text-encoder learning rate out of range");
     if (out.optimizer.llm_lr < 0.0 || out.optimizer.llm_lr > 1.0) bad("LLM-adapter learning rate out of range");
+    if (out.optimizer.ema_decay < 0.0 || out.optimizer.ema_decay >= 1.0) bad("ema must be a decay in [0, 1)");
     if (out.optimizer.name != "adamw" && out.optimizer.name != "adamw_schedulefree" &&
         out.optimizer.name != "prodigy" && out.optimizer.name != "adopt" &&
         out.optimizer.name != "adafactor" && out.optimizer.name != "came")

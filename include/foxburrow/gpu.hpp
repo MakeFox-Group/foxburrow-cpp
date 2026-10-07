@@ -260,6 +260,7 @@ public:
     // will. The driver forgets attempts that are no longer live.
     void note_training_misfit(const std::string& job_key) const;
     [[nodiscard]] bool training_misfit(const std::string& job_key) const;
+    [[nodiscard]] std::size_t training_misfit_count() const;
     void retain_training_misfits(const std::set<std::string>& live_job_keys);
     void set_video_demanded(bool value) { video_demanded_.store(value, std::memory_order_release); }
     [[nodiscard]] bool video_demanded() const {

@@ -421,6 +421,46 @@ void train_step(const TrainOptimizerSpec& optimizer, const TrainState& layout,
         state.grads.zero_();
         spdlog::info("[train-step-digest] {} repeatable={}{}", first, first == second,
                      first == second ? "" : " (second pass: " + second + ")");
+        if (!train::CheckpointingScope::enabled()) {
+            // The same gradient with every block checkpointed, against the
+            // one autograd keeps whole: the largest difference per group of
+            // adapters, over that group's largest gradient, beside the same
+            // figure for two whole passes (what the card's own run-to-run
+            // differences come to). A checkpointed block that failed to hand
+            // a gradient on shows as a difference of 1 in the group upstream
+            // of it. (Three copies of the gradient outside the stage's plan.)
+            const auto gradient = [&](bool checkpointed) {
+                train::CheckpointingScope checkpointing(checkpointed);
+                step_gradient(layout, state, modules, dtype, inputs, objective);
+                auto copy = state.grads.clone();
+                state.grads.zero_();
+                return copy;
+            };
+            const auto whole = gradient(false), again = gradient(false), checkpointed = gradient(true);
+            struct Group { double peak = 0.0, repeat = 0.0, checkpoint = 0.0; };
+            std::map<std::string, Group> groups;
+            at::AutoGradMode no_grad(false);
+            for (const auto& entry : layout.adapters) {
+                auto& group = groups[entry.component != TrainComponent::Denoiser ? "text_encoders"
+                    : entry.module.rfind("llm_adapter.", 0) == 0 ? "llm_adapter" : "denoiser"];
+                for (const auto& [role, index] : entry.slots) {
+                    const auto& slot = layout.slots[index];
+                    const auto take = [&](const at::Tensor& flat) {
+                        return flat.narrow(0, slot.offset, elements(slot.shape));
+                    };
+                    group.peak = std::max<double>(group.peak, take(whole).abs().max().item<float>());
+                    group.repeat = std::max<double>(group.repeat,
+                        (take(again) - take(whole)).abs().max().item<float>());
+                    group.checkpoint = std::max<double>(group.checkpoint,
+                        (take(checkpointed) - take(whole)).abs().max().item<float>());
+                }
+            }
+            for (const auto& [name, group] : groups)
+                spdlog::info("[train-step-digest] checkpointing group={} gradient_peak={:.3e} "
+                             "repeat_difference={:.3e} checkpoint_difference={:.3e}",
+                             name, group.peak, group.peak > 0.0 ? group.repeat / group.peak : 0.0,
+                             group.peak > 0.0 ? group.checkpoint / group.peak : 0.0);
+        }
     }
     const auto value = step_gradient(layout, state, modules, dtype, inputs, objective);
     train::optimizer_step(optimizer, state, value);
@@ -541,7 +581,7 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
     const auto record_use = [&](ShapeGraph& graph) {
         auto& allocator = fb::FbCudaAllocator::instance();
         std::vector<const at::Tensor*> tensors{&state.params, &state.grads, &state.m, &state.v,
-                                               &state.decay, &state.rate, &state.scalars, &state.hyper,
+                                               &state.decay, &state.rate, &state.ema, &state.scalars, &state.hyper,
                                                &state.status, &state.partial, &state.derived,
                                                &state.table, &state.base_norm_sq};
         for (const auto& aux : state.aux) tensors.push_back(&aux);
@@ -2762,6 +2802,12 @@ public:
             inputs.front().options().device(torch::kMeta));
         components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, AnimaPipeline::InpaintConditioning&) {
             output = pipeline.stage_vae_decode(request, latent);
+            // This stage also packs the image (generation does that in a
+            // stage of its own): stage_pack_image's clamped copy and its
+            // bytes. With the smallest tiles the decode leaves no free block
+            // that large, and the copy was 12 MiB the plan did not have.
+            const auto normalized = output.clamp(-1.0, 1.0);
+            [[maybe_unused]] const auto bytes = normalized.to(torch::kByte);
         };
         return AnimaPipeline::component_plans(*this, card, request, sample.width, sample.height, components);
     }

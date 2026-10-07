@@ -314,7 +314,18 @@ void SchedulerDriver::loop() {
         }
         reconcile_train_demand(wq);
         reconcile_video_demand(wq);
+        // Placement may find that a training job's card can never hold one of
+        // its stages. The job is moved by the next reconcile: run it now, not
+        // at the next heartbeat.
+        const auto misfits = [] {
+            std::size_t count = 0;
+            if (Gpus::initialised())
+                for (const auto* card : Gpus::instance().all()) count += card->training_misfit_count();
+            return count;
+        };
+        const auto misfits_before = misfits();
         run_stage_pool_tick(wq);
+        if (misfits() > misfits_before) wake();
         if (auto* d = dispatcher_for_generate()) d->host_warmer().pump();
         wq.reap_terminal(reap_ttl_);
         if (auto n = wq.reap_stalled(stall_deadline_))
@@ -498,14 +509,22 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
             if ((!pin || *pin == lane) && gpu_op_allowed(lane, op)) return true;
         return false;
     };
-    for (const auto& base : wq.list_jobs()) {
-        if (base->kind() != JobKind::Train) continue;
+    const auto jobs = wq.list_jobs();
+    const auto live_training = [](const std::shared_ptr<Job>& base) -> const GenerateJob* {
+        if (base->kind() != JobKind::Train) return nullptr;
         const auto state = base->state();
-        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) continue;
-        const auto* job = dynamic_cast<const GenerateJob*>(base.get());
+        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) return nullptr;
+        return dynamic_cast<const GenerateJob*>(base.get());
+    };
+    // Every live attempt first: a card still designated to an attempt that
+    // has just ended is free in this same pass, not one heartbeat later.
+    for (const auto& base : jobs)
+        if (const auto* job = live_training(base))
+            live_keys.insert(job->id() + "@" + std::to_string(job->attempt_id()));
+    for (const auto& base : jobs) {
+        const auto* job = live_training(base);
         if (!job) continue;
         const auto key = job->id() + "@" + std::to_string(job->attempt_id());
-        live_keys.insert(key);
         const auto op = "train_" + std::string(family_to_string(job->family())) + "_segment";
         const auto pin = job->pinned_gpu();
         const auto eligible = [&](Gpu& card) {
@@ -522,12 +541,32 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
             // training job's nor a queued video's drain target.
             for (auto* card : gpus.all()) {
                 if (!eligible(*card) || owners.count(card->cuda_index())) continue;
-                if (!card->training_owner().empty() && card->training_owner() != key) continue;
+                if (const auto owner = card->training_owner(); owner != key && live_keys.count(owner)) continue;
                 if (card->video_demanded()) continue;
                 if (!chosen || card->arena_total_vram() > chosen->arena_total_vram()) chosen = card;
             }
         }
-        if (chosen) owners.emplace(chosen->cuda_index(), key);
+        if (chosen) {
+            owners.emplace(chosen->cuda_index(), key);
+            continue;
+        }
+        // No card. When every card that may train this job has already said
+        // that no plan of one of its stages fits, nothing on this burrow will
+        // change that: answer now, as a capacity refusal another burrow can
+        // serve, instead of leaving the job between stages until the stall
+        // watchdog fails it minutes later.
+        bool any_allowed = false, all_misfit = true;
+        for (auto* card : gpus.all()) {
+            if (!lane_allows(*card, op, pin)) continue;
+            any_allowed = true;
+            if (!card->training_misfit(key)) all_misfit = false;
+        }
+        if (any_allowed && all_misfit) {
+            spdlog::warn("[train-card] job={} attempt={} fits no card of this burrow that may train it",
+                         job->id(), job->attempt_id());
+            wq.on_job_failed(*base, "accept: no card of this burrow that may train this request can hold it "
+                                    "(no resource plan of one of its stages fits)");
+        }
     }
     for (auto* card : gpus.all()) {
         const auto found = owners.find(card->cuda_index());

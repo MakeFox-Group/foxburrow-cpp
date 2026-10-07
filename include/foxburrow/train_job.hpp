@@ -69,6 +69,11 @@ struct TrainOptimizerSpec {
     double d0 = 1e-6, d_coef = 1.0;
     double growth_rate = 0.0;              // 0 = unlimited
     bool bias_correction = false, safeguard_warmup = false;
+    // The request's `ema`: an exponential average of the weights an
+    // inference reads, kept beside them and updated after every taken step
+    // with decay min(ema_decay, (1 + t) / (10 + t)). Previews and the
+    // exported file then use the average. 0 = none.
+    double ema_decay = 0.0;
 };
 
 struct TrainNoiseSpec {
@@ -249,6 +254,7 @@ struct TrainState {
     // aux {row, column statistics, instability row, instability column}.
     std::vector<torch::Tensor> aux;        // CPU fp32, lengths per optimizer
     std::vector<double> scalars;
+    torch::Tensor ema;                     // CPU fp32 [numel]; only with optimizer.ema_decay
     std::int64_t step = 0;                 // committed optimizer steps
     double loss_scale = 65536.0;           // fp16 dynamic loss scale
     int scale_growth = 0;                  // consecutive finite steps since the last change

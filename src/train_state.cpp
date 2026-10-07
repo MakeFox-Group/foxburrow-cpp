@@ -322,6 +322,8 @@ void initialise_optimizer_state(TrainState& state, const TrainOptimizerSpec& spe
         state.aux.at(1) = state.params.clone();
         state.scalars = {spec.d0, spec.d0, 0.0};
     }
+    // The weight average starts at the weights.
+    state.ema = spec.ema_decay > 0.0 ? state.params.clone() : torch::Tensor();
 }
 
 FactorGeometry factor_geometry(const TrainSlot& slot) {
@@ -363,6 +365,11 @@ OptimizerLayout optimizer_layout(const TrainOptimizerSpec& spec, const TrainStat
 }
 
 at::Tensor inference_params(const TrainOptimizerSpec& spec, const TrainState& state) {
+    // The average, where one is kept, is an average of exactly these.
+    if (spec.ema_decay > 0.0) {
+        if (!state.ema.defined()) throw std::logic_error("training state has no weight average");
+        return state.ema;
+    }
     // Schedule-free trains at y and is evaluated at x = y + (z - y)(1 - 1/beta1).
     if (spec.name == "adamw_schedulefree")
         return state.params + (state.m - state.params) * (1.0 - 1.0 / spec.beta1);
@@ -442,6 +449,11 @@ DeviceState make_device_state(const TrainState& state, const TrainOptimizerSpec&
             rate.narrow(0, slot.offset, elements(slot.shape)).fill_(slot.lr_scale);
         result.rate = transfer_prepared_tensor(rate, device);
     }
+    if (spec.ema_decay > 0.0) {
+        if (!state.ema.defined() || state.ema.numel() != state.numel)
+            throw std::logic_error("training state does not hold the weight average");
+        result.ema = transfer_prepared_tensor(state.ema, device);
+    }
     result.params.set_requires_grad(true);
     result.params.mutable_grad() = result.grads;
     return result;
@@ -472,6 +484,7 @@ DeviceState make_meta_state(const TrainState& state, const TrainOptimizerSpec& s
     if (std::any_of(state.slots.begin(), state.slots.end(),
                     [](const TrainSlot& slot) { return slot.lr_scale != 1.0; }))
         result.rate = at::empty({state.numel}, options);
+    if (spec.ema_decay > 0.0) result.ema = at::empty({state.numel}, options);
     result.params.set_requires_grad(true);
     result.params.mutable_grad() = result.grads;
     return result;
@@ -499,6 +512,7 @@ void commit_device_state(TrainState& state, const DeviceState& device) {
     state.v = transfer_prepared_tensor(device.v, host);
     state.aux.clear();
     for (const auto& aux : device.aux) state.aux.push_back(transfer_prepared_tensor(aux, host));
+    if (device.ema.defined()) state.ema = transfer_prepared_tensor(device.ema, host);
     state.scalars.clear();
     if (device.scalars.defined()) {
         const auto scalars = transfer_prepared_tensor(device.scalars, host);
@@ -649,6 +663,7 @@ void prepare_dora(const TrainState& state, const TrainOptimizerSpec& spec, Devic
         // The optimizer's own record of where the parameters started.
         if (spec.name == "adamw_schedulefree") device.m.narrow(0, slot.offset, entry.out).copy_(norm);
         if (spec.name == "prodigy") device.aux.at(1).narrow(0, slot.offset, entry.out).copy_(norm);
+        if (device.ema.defined()) device.ema.narrow(0, slot.offset, entry.out).copy_(norm);
     }
 }
 
@@ -688,6 +703,7 @@ void write_train_state(const std::string& job_id, const TrainParams& params, con
     std::map<std::string, torch::Tensor> tensors{{"params", state.params}, {"m", state.m}, {"v", state.v}};
     for (std::size_t index = 0; index < state.aux.size(); ++index)
         tensors["aux" + std::to_string(index)] = state.aux[index];
+    if (state.ema.defined()) tensors["ema"] = state.ema;
     // The optimizer's scalars as text with every significant digit: Prodigy
     // compares d with d0 for equality.
     std::ostringstream scalars;
@@ -736,6 +752,7 @@ void load_train_state(const TrainParams& params, TrainState& state) {
     state.aux.clear();
     for (std::size_t index = 0; index < extra.aux.size(); ++index)
         state.aux.push_back(take("aux" + std::to_string(index), extra.aux[index]));
+    state.ema = params.optimizer.ema_decay > 0.0 ? take("ema", state.numel) : torch::Tensor();
     state.scalars.clear();
     {
         std::istringstream scalars(state_field(*file, "optimizer_scalars"));

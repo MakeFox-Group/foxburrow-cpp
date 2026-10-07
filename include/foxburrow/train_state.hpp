@@ -70,7 +70,8 @@ OptimizerLayout optimizer_layout(const TrainOptimizerSpec& spec, const TrainStat
 
 // The parameters a forward outside training reads (previews, the exported
 // file). They are the trained vector itself except for schedule-free, which
-// trains at one point and is evaluated at another.
+// trains at one point and is evaluated at another; and their average where
+// the request keeps one (optimizer.ema_decay).
 at::Tensor inference_params(const TrainOptimizerSpec& spec, const TrainState& state);
 
 // The device copy a segment steps. (The words of `hyper` and `status` and the
@@ -83,6 +84,8 @@ struct DeviceState {
     // Each element's learning rate as a multiple of the step's (TrainSlot::
     // lr_scale); undefined when every tensor trains at the request's rate.
     at::Tensor rate;
+    // The average of the weights (TrainState::ema); undefined without one.
+    at::Tensor ema;
     std::vector<at::Tensor> aux;           // fp32, OptimizerLayout::aux (TrainState::aux)
     std::vector<at::Tensor> scratch;       // fp32, OptimizerLayout::scratch
     at::Tensor scalars;                    // fp64 [n] (TrainState::scalars); undefined when n is 0

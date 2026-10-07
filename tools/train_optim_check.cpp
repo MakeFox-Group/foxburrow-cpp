@@ -58,6 +58,7 @@ void run(const std::string& label, foxburrow::TrainOptimizerSpec spec) {
     device.status = torch::zeros({train::kStatusWords}, torch::kFloat64);
     device.status[train::kStatusLossScale] = 1.0;
     for (const auto& aux : host.aux) device.aux.push_back(aux.clone());
+    if (host.ema.defined()) device.ema = host.ema.clone();
     if (!host.scalars.empty()) device.scalars = torch::tensor(host.scalars, torch::kFloat64);
 
     for (int step = 0; step < kSteps; ++step) {
@@ -69,6 +70,7 @@ void run(const std::string& label, foxburrow::TrainOptimizerSpec spec) {
     }
     host.params = device.params;
     host.m = device.m;
+    host.ema = device.ema;
     const auto result = train::inference_params(spec, host);
     std::printf("{\"optimizer\":\"%s\",\"steps\":%d,\"params\":[", label.c_str(), kSteps);
     for (std::int64_t index = 0; index < kElements; ++index)
@@ -95,6 +97,14 @@ int main() {
     schedulefree.lr = 1e-2;
     schedulefree.warmup_steps = 20;
     run("adamw_schedulefree", schedulefree);
+
+    // The weight average, of the weights and of schedule-free's evaluation point.
+    auto adamw_ema = adamw;
+    adamw_ema.ema_decay = 0.98;
+    run("adamw_ema", adamw_ema);
+    auto schedulefree_ema = schedulefree;
+    schedulefree_ema.ema_decay = 0.98;
+    run("adamw_schedulefree_ema", schedulefree_ema);
 
     auto prodigy = base;
     prodigy.name = "prodigy";

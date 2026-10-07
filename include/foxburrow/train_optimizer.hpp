@@ -50,6 +50,7 @@ enum HyperWord : int {
     kHyperFirst,            // 1 on the first optimizer step, else 0 (ADOPT)
     kHyperAdoptClip,        // ADOPT's clip, t^0.25
     kHyperFactorDecay,      // Adafactor's beta2_t = 1 - t^decay_rate
+    kHyperEmaRate,          // the weight average's 1 - decay_t (0 without one)
     kHyperWords
 };
 
@@ -97,6 +98,9 @@ struct FusedOptimizer {
     // Each element's learning rate as a multiple of the step's; undefined
     // when every element trains at the step's rate.
     at::Tensor rate;
+    // The exponential average of the weights an inference reads, updated
+    // after a taken step in one more launch; undefined when none is kept.
+    at::Tensor ema;
     at::Tensor hyper;                     // fp64 [kHyperWords]
     at::Tensor status;                     // fp64 [kStatusWords]
     at::Tensor partial, derived;           // fp64 working storage

@@ -542,6 +542,19 @@ __global__ void came_apply_kernel(Factored f, float* p, float* g, const float* d
     g[i] = 0.f;
 }
 
+// The average of the weights an inference reads, after the update: those are
+// the parameters, or for schedule-free (`z` given) the point between its two
+// sequences, y + (z - y) `evaluate` with evaluate = 1 - 1 / beta1. A skipped
+// step leaves the average alone.
+__global__ void average_kernel(const float* p, const float* z, float* average, long long n,
+                               const double* derived, const double* hyper, float evaluate) {
+    const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+    if (i >= n || derived[kFinite] == 0.0) return;
+    float value = p[i];
+    if (z) value = add(value, mul(sub(z[i], value), evaluate));
+    average[i] = add(average[i], mul(sub(value, average[i]), static_cast<float>(hyper[kHyperEmaRate])));
+}
+
 unsigned grid_for(long long threads) {
     const long long blocks = (threads + kThreads - 1) / kThreads;
     if (blocks > 0x7fffffffLL) throw std::overflow_error("fused optimizer: too many elements for one launch");
@@ -630,16 +643,28 @@ void fused_optimizer_step(const FusedOptimizer& step) {
     finalize_kernel<<<1, 1, 0, stream>>>(c, 0, partial, hyper, scalars, status, loss, derived);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
+    // After the update, whichever it is: the weight average, when one is kept.
+    if (step.ema.defined()) require(step.ema, at::kFloat, n, "weight average");
+    const auto average = [&] {
+        if (!step.ema.defined()) return;
+        const bool schedule_free = c.optimizer == kScheduleFree;
+        average_kernel<<<elements, kThreads, 0, stream>>>(p, schedule_free ? m : nullptr, f32(step.ema), n,
+            derived, hyper, static_cast<float>(1.0 - 1.0 / step.beta1));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    };
+
     switch (c.optimizer) {
         case kAdamW:
             adamw_kernel<<<elements, kThreads, 0, stream>>>(p, g, m, v, decay, rate, n, derived, rate1, rate2,
                                                              eps, weight_decay);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
+            average();
             return;
         case kScheduleFree:
             schedulefree_kernel<<<elements, kThreads, 0, stream>>>(p, g, m, v, decay, rate, n, derived, beta1,
                                                                     rate2, eps, weight_decay);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
+            average();
             return;
         case kProdigy: {
             float* s = f32(step.aux[0]);
@@ -653,12 +678,14 @@ void fused_optimizer_step(const FusedOptimizer& step) {
             prodigy_apply_kernel<<<elements, kThreads, 0, stream>>>(p, g, m, v, decay, rate, n, derived,
                                                                      weight_decay);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
+            average();
             return;
         }
         case kAdopt:
             adopt_kernel<<<elements, kThreads, 0, stream>>>(p, g, m, v, decay, rate, n, derived, rate1, rate2,
                                                              eps, weight_decay);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
+            average();
             return;
         default:
             break;
@@ -713,6 +740,7 @@ void fused_optimizer_step(const FusedOptimizer& step) {
     if (!came) {
         adafactor_apply_kernel<<<elements, kThreads, 0, stream>>>(f, p, g, decay, rate, n, derived, weight_decay);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
+        average();
         return;
     }
     // CAME: the first moment of the clipped update, the instability
@@ -731,6 +759,7 @@ void fused_optimizer_step(const FusedOptimizer& step) {
     came_apply_kernel<<<elements, kThreads, 0, stream>>>(instability, p, g, decay, rate, n, derived,
                                                           weight_decay);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    average();
 }
 
 }  // namespace foxburrow::train

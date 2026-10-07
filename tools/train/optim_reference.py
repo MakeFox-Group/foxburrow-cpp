@@ -28,24 +28,36 @@ def problem():
     return start, target, curvature
 
 
-def adamw(steps, lr):
+def averaged(average, value, k, decay):
+    """The weight average after step k (0-based): decay rises to `decay` as
+    min(decay, (1 + t) / (10 + t)) with t = k + 1 (the warm-up of
+    diffusers' EMAModel)."""
+    t = k + 1
+    rate = 1 - min(decay, (1 + t) / (10 + t))
+    return average + (value - average) * rate
+
+
+def adamw(steps, lr, ema=0.0):
     p, target, c = problem()
     m = np.zeros_like(p)
     v = np.zeros_like(p)
+    average = p.copy()
     for k in range(steps):
         g = c * (p - target)
         m = BETA1 * m + (1 - BETA1) * g
         v = BETA2 * v + (1 - BETA2) * g * g
         update = (m / (1 - BETA1 ** (k + 1))) / (np.sqrt(v / (1 - BETA2 ** (k + 1))) + EPS)
         p = p - lr * (update + DECAY * p)
-    return p
+        average = averaged(average, p, k, ema)
+    return average if ema else p
 
 
-def adamw_schedulefree(steps, lr, warmup):
+def adamw_schedulefree(steps, lr, warmup, ema=0.0):
     y, target, c = problem()
     z = y.copy()
     v = np.zeros_like(y)
     weight_sum, lr_max = 0.0, -1.0
+    average = y.copy()
     for k in range(steps):
         g = c * (y - target)
         sched = (k + 1) / warmup if k < warmup else 1.0
@@ -60,6 +72,10 @@ def adamw_schedulefree(steps, lr, warmup):
         y = y + (z - y) * ckp1
         y = y + normalized * (step_lr * (BETA1 * (1 - ckp1) - 1))
         z = z - normalized * step_lr
+        # The average is of what eval() reads.
+        average = averaged(average, y + (z - y) * (1 - 1 / BETA1), k, ema)
+    if ema:
+        return average
     # eval(): p.lerp_(z, 1 - 1/beta1)
     return y + (z - y) * (1 - 1 / BETA1)
 
@@ -191,6 +207,8 @@ def main() -> int:
         "came": lambda steps: came(steps, 1e-2),
         "adamw": lambda steps: adamw(steps, 1e-2),
         "adamw_schedulefree": lambda steps: adamw_schedulefree(steps, 1e-2, 20),
+        "adamw_ema": lambda steps: adamw(steps, 1e-2, ema=0.98),
+        "adamw_schedulefree_ema": lambda steps: adamw_schedulefree(steps, 1e-2, 20, ema=0.98),
         "prodigy": lambda steps: prodigy(steps, 1.0),
         "prodigy_bias_safeguard_growth": lambda steps: prodigy(
             steps, 1.0, d_coef=2.0, growth_rate=1.02, use_bias_correction=True, safeguard_warmup=True),

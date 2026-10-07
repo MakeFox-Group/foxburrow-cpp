@@ -121,6 +121,16 @@ int main() {
         adapter.down = torch::randn({rank, in}) * 0.2;
         adapter.up = torch::randn({out, rank}) * 0.2;
         ok &= check("lora", adapter, x, base, linear);
+        // The same adapter as one operator with the frozen layer under it
+        // (what a recording step runs); the base output is only added on, so
+        // the comparison still covers its gradient.
+        const auto owned = [&](const Adapter& bound, const at::Tensor& input, const at::Tensor& base_out) {
+            if (foxburrow::train::adapter_owns_base(bound, input))
+                return foxburrow::train::adapted_linear_recorded(bound, input, weight, bias) + base_out;
+            return foxburrow::train::apply_linear_adapter(bound, input, torch::linear(input, weight, bias),
+                                                          weight, bias) + base_out;
+        };
+        ok &= check("lora with its frozen layer", adapter, x, base, owned);
         adapter.magnitude = magnitude();
         ok &= check("lora + dora (dense norm)", adapter, x, base, linear);
         adapter.base_norm_sq = weight.square().sum(std::vector<std::int64_t>{1});

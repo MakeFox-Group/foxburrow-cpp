@@ -87,6 +87,18 @@ at::Tensor apply_linear_adapter(const Adapter& adapter, const at::Tensor& input,
                                 const at::Tensor& base_out, const at::Tensor& weight,
                                 const at::Tensor& bias);
 
+// A plain low-rank adapter together with the frozen dense layer under it, as
+// one recorded operator (K-8): Y = x W^T + b + s (x A^T) B^T, and for an
+// upstream gradient G: dX = G W + (s G B) A, with the factors' gradients
+// written into the step's flat gradient. Taken apart, the frozen layer is a
+// node of its own, the adapter another, and the engine adds their two input
+// gradients: one more launch and one more node for every adapted layer.
+// `adapter_owns_base` says when this form applies: a recording step whose
+// sink has a place for both factors, no DoRA, and an input of rows.
+bool adapter_owns_base(const Adapter& adapter, const at::Tensor& input);
+at::Tensor adapted_linear_recorded(const Adapter& adapter, const at::Tensor& input,
+                                   const at::Tensor& weight, const at::Tensor& bias);
+
 // The same for a 2-D convolution with a low-rank pair (LoCon): down is the
 // layer's own kernel geometry at rank r, up is 1x1. `input` is the tensor the
 // base convolution read; stride, padding and dilation are the layer's.

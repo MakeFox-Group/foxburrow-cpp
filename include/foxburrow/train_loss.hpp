@@ -52,5 +52,10 @@ LossGradient weighted_mse(const at::Tensor& prediction, const at::Tensor& target
 // an add: two launches for each of the two factors of every adapter.
 void accumulate_gradient(const at::Tensor& flat, std::int64_t offset, const at::Tensor& gradient,
                          double scale);
+// Two such writes as one launch: the two factors of a low-rank adapter. The
+// gradients share a dtype and are dense.
+void accumulate_gradients(const at::Tensor& flat, std::int64_t first_offset, const at::Tensor& first,
+                          double first_scale, std::int64_t second_offset, const at::Tensor& second,
+                          double second_scale);
 
 }  // namespace foxburrow::train

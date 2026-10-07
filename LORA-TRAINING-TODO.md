@@ -2231,6 +2231,18 @@ what remains.
     **285 -> 204 ms/step**, with text encoders 384-400 -> 316-335, LoCon
     290-370 -> 250-298, Anima 303 -> 291. The eager SDXL step is now as fast
     as the checkpointed step replayed from a graph.
+    Then two more launches and one engine node per adapter:
+    - the frozen dense layer is part of the adapter's operator
+      (`adapted_linear_recorded`, taken in `LinearImpl::forward` when
+      `adapter_owns_base` holds): `dX = G W` and `(s U) A` accumulated into it
+      by the library, where the frozen layer was a node of its own and the
+      engine added the two input gradients;
+    - both factors' gradients go into the flat gradient in one launch
+      (`accumulate_gradients`).
+    An adapted linear layer is now three launches forward and six backward.
+    SDXL LoRA whole graph **204 -> 186 ms/step**, with text encoders 281-312,
+    LoCon 228-263, Anima 285. `train_adapter_check` has the combined form as
+    a case of its own (2.3e-7).
 
 ### 8.2 What exists
 

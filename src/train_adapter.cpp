@@ -100,6 +100,14 @@ struct Bound {
         accumulate_gradient(flat, place, gradient, scale);
     }
 
+    // Two of them in one launch.
+    void add_pair(std::int64_t first_place, const at::Tensor& first, double first_scale,
+                  std::int64_t second_place, const at::Tensor& second, double second_scale) const {
+        if (first_place < 0 || second_place < 0)
+            throw std::logic_error("adapter gradient has no place in the flat gradient");
+        accumulate_gradients(flat, first_place, first, first_scale, second_place, second, second_scale);
+    }
+
     // A factor's gradient from the gradient of its product, or the whole's.
     void add_factored(std::int64_t whole, std::int64_t a, std::int64_t b, const at::Tensor& wa,
                       const at::Tensor& wb, const at::Tensor& gradient, double scale) const {
@@ -240,9 +248,9 @@ at::Tensor adapter_linear_recorded(const Adapter& adapter, const GradientSink& s
                     const auto rank = adapter.down.size(0);
                     auto by_rank = at::empty({upstream_rows.size(0), rank}, upstream_rows.options());
                     by_rank.addmm_(upstream_rows, adapter.up, 0.0, adapter.scale);         // s U [M, r]
-                    bound.add(bound.up, at::mm(upstream_rows.t(), saved->projected.reshape({-1, rank})),
-                              adapter.scale);
-                    bound.add(bound.down, at::mm(by_rank.t(), input_rows));
+                    bound.add_pair(
+                        bound.up, at::mm(upstream_rows.t(), saved->projected.reshape({-1, rank})), adapter.scale,
+                        bound.down, at::mm(by_rank.t(), input_rows), 1.0);
                     if (saved->input_needs)
                         input_gradient = at::mm(by_rank, adapter.down).view(saved->input.sizes());
                 } else {
@@ -350,6 +358,58 @@ bool adapter_sinks_directly(const Adapter& adapter, const GradientSink* sink) {
         any = true;
     }
     return any;
+}
+
+bool adapter_owns_base(const Adapter& adapter, const at::Tensor& input) {
+    return at::GradMode::is_enabled() && low_rank(adapter) && !adapter.magnitude.defined()
+        && adapter.down.dim() == 2 && input.dim() >= 2 && input.is_floating_point()
+        && adapter_sinks_directly(adapter, active_gradient_sink);
+}
+
+at::Tensor adapted_linear_recorded(const Adapter& adapter, const at::Tensor& input,
+                                   const at::Tensor& weight, const at::Tensor& bias) {
+    struct Saved {
+        Bound bound;
+        at::Tensor input, projected, weight;
+        bool input_needs = false;
+        Saved(const Adapter& adapter, const GradientSink& sink) : bound(adapter, sink) {}
+    };
+    const auto saved = std::make_shared<Saved>(adapter, *active_gradient_sink);
+    saved->input = input.detach();
+    saved->input_needs = input.requires_grad();
+    saved->weight = weight;
+    return differentiable("adapted_linear", {input},
+        [&]() -> std::vector<at::Tensor> {
+            const auto& bound = saved->bound.adapter;
+            auto out = at::linear(saved->input, weight, bias);
+            saved->projected = at::linear(saved->input, bound.down);
+            if (accumulates_in_place(out)) {
+                out.view({-1, out.size(-1)}).addmm_(
+                    saved->projected.reshape({-1, bound.down.size(0)}), bound.up.t(), 1.0, bound.scale);
+                return {out};
+            }
+            return {out + bound.scale * at::linear(saved->projected, bound.up)};
+        },
+        [saved](const std::vector<at::Tensor>&) -> Backward {
+            return [saved](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+                const auto& bound = saved->bound;
+                const auto& adapter = bound.adapter;
+                const auto& upstream = grads.at(0);
+                const auto rank = adapter.down.size(0);
+                const auto upstream_rows = upstream.reshape({-1, upstream.size(-1)});
+                const auto input_rows = saved->input.reshape({-1, saved->input.size(-1)});
+                auto by_rank = at::empty({upstream_rows.size(0), rank}, upstream_rows.options());
+                by_rank.addmm_(upstream_rows, adapter.up, 0.0, adapter.scale);             // s U [M, r]
+                bound.add_pair(
+                    bound.up, at::mm(upstream_rows.t(), saved->projected.reshape({-1, rank})), adapter.scale,
+                    bound.down, at::mm(by_rank.t(), input_rows), 1.0);
+                if (!saved->input_needs) return {at::Tensor()};
+                // G W, then (s U) A accumulated into it by the library.
+                auto input_gradient = at::mm(upstream_rows, saved->weight);
+                input_gradient.addmm_(by_rank, adapter.down);
+                return {input_gradient.view(saved->input.sizes())};
+            };
+        }, /*always_record=*/true).at(0);
 }
 
 at::Tensor apply_linear_adapter(const Adapter& adapter, const at::Tensor& input,

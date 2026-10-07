@@ -329,6 +329,13 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // Streamed models keep weight_fp8 as STORAGE only — the BlockPrefetcher dequants
             // fp8→bf16 into `weight`, which at::linear reads (fp8_gemm_ stays false, no native
             // GEMM). Per-tensor native fp8 at B=1 loses on our cards; MXFP8 removed 2026-05-22.
+            // A training step's plain low-rank adapter takes this frozen
+            // layer with it, as one recorded operator (none on any inference
+            // path, and never beside at-output LoRA factors).
+            if (loras.empty())
+                if (const auto* adapter = train::AdapterScope::find(this);
+                    adapter && train::adapter_owns_base(*adapter, input))
+                    return train::adapted_linear_recorded(*adapter, input, weight, bias);
             out = at::linear(input, weight, bias);
         }
 

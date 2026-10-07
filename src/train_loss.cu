@@ -99,6 +99,21 @@ __global__ void accumulate_kernel(float* flat, const T* gradient, long long n, f
     flat[i] = __fadd_rn(flat[i], __fmul_rn(to_f32<T>(gradient[i]), scale));
 }
 
+// The same for two gradients in one launch: threads [0, first_n) take the
+// first, the rest the second.
+template <typename T>
+__global__ void accumulate_pair_kernel(float* first_flat, const T* first, long long first_n, float first_scale,
+                                       float* second_flat, const T* second, long long second_n,
+                                       float second_scale) {
+    const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+    if (i < first_n) {
+        first_flat[i] = __fadd_rn(first_flat[i], __fmul_rn(to_f32<T>(first[i]), first_scale));
+    } else if (i - first_n < second_n) {
+        const long long k = i - first_n;
+        second_flat[k] = __fadd_rn(second_flat[k], __fmul_rn(to_f32<T>(second[k]), second_scale));
+    }
+}
+
 unsigned grid_for(long long threads) {
     const long long blocks = (threads + kThreads - 1) / kThreads;
     if (blocks > 0x7fffffffLL) throw std::overflow_error("training loss: too many elements for one launch");
@@ -237,6 +252,40 @@ void accumulate_gradient(const at::Tensor& flat, std::int64_t offset, const at::
         case at::kHalf:     launch(__half{}); break;
         case at::kFloat:    launch(0.f); break;
         default: throw std::logic_error("accumulate_gradient: unsupported gradient dtype");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void accumulate_gradients(const at::Tensor& flat, std::int64_t first_offset, const at::Tensor& first,
+                          double first_scale, std::int64_t second_offset, const at::Tensor& second,
+                          double second_scale) {
+    // Anything but two dense gradients of one dtype on a card: one at a time.
+    if (!flat.is_cuda() || first.scalar_type() != second.scalar_type() || !first.is_contiguous()
+        || !second.is_contiguous() || first.numel() == 0 || second.numel() == 0) {
+        accumulate_gradient(flat, first_offset, first, first_scale);
+        accumulate_gradient(flat, second_offset, second, second_scale);
+        return;
+    }
+    const auto first_n = first.numel(), second_n = second.numel();
+    if (flat.dim() != 1 || flat.scalar_type() != at::kFloat || first_offset < 0 || second_offset < 0
+        || first_offset > flat.numel() - first_n || second_offset > flat.numel() - second_n
+        || flat.device() != first.device() || flat.device() != second.device())
+        throw std::logic_error("accumulate_gradients: a gradient has no place in the flat gradient");
+    c10::cuda::CUDAGuard guard(flat.device());
+    const auto stream = at::cuda::getCurrentCUDAStream(flat.device().index()).stream();
+    float* base = flat.mutable_data_ptr<float>();
+    const auto launch = [&](auto element) {
+        using T = decltype(element);
+        accumulate_pair_kernel<T><<<grid_for(first_n + second_n), kThreads, 0, stream>>>(
+            base + first_offset, reinterpret_cast<const T*>(first.const_data_ptr()), first_n,
+            static_cast<float>(first_scale), base + second_offset,
+            reinterpret_cast<const T*>(second.const_data_ptr()), second_n, static_cast<float>(second_scale));
+    };
+    switch (first.scalar_type()) {
+        case at::kBFloat16: launch(__nv_bfloat16{}); break;
+        case at::kHalf:     launch(__half{}); break;
+        case at::kFloat:    launch(0.f); break;
+        default: throw std::logic_error("accumulate_gradients: unsupported gradient dtype");
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

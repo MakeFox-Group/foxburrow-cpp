@@ -20,6 +20,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <functional>
 #include <mutex>
 #include <stdexcept>
 
@@ -581,6 +583,53 @@ bool run_kernel_selftest(const torch::Device& device) {
             else
                 test.line("mixed-precision product " + name, worst_product, 1e-4);
         }
+    }
+    // What attention costs at the two families' largest geometries at 1024:
+    // the ceiling of any faster attention (K-12). Each figure is the mean of
+    // eight launches, read back once.
+    struct Geometry { const char* name; std::int64_t heads, queries, keys, width; };
+    for (const auto& g : {Geometry{"anima self", 16, 4096, 4096, 128}, Geometry{"anima cross", 16, 4096, 512, 128},
+                          Geometry{"sdxl self 64x64", 10, 4096, 4096, 64},
+                          Geometry{"sdxl self 32x32", 20, 1024, 1024, 64}}) {
+        const auto q = at::randn({1, g.heads, g.queries, g.width}, on(at::kFloat)).to(at::kBFloat16);
+        const auto k = at::randn({1, g.heads, g.keys, g.width}, on(at::kFloat)).to(at::kBFloat16);
+        const auto v = at::randn({1, g.heads, g.keys, g.width}, on(at::kFloat)).to(at::kBFloat16);
+        const auto upstream = at::randn({1, g.heads, g.queries, g.width}, on(at::kFloat)).to(at::kBFloat16);
+        const auto settle = [](const at::Tensor& t) { (void)t.flatten()[0].to(at::kFloat).item<float>(); };
+        const auto mean_ms = [&](const std::function<at::Tensor()>& launch) {
+            settle(launch());
+            const auto start = std::chrono::steady_clock::now();
+            at::Tensor last;
+            for (int pass = 0; pass < 8; ++pass) last = launch();
+            settle(last);
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / 8.0;
+        };
+        const auto flash = at::_scaled_dot_product_flash_attention(q, k, v, 0.0, false, false, std::nullopt);
+        const double flash_forward = mean_ms([&] {
+            return std::get<0>(at::_scaled_dot_product_flash_attention(q, k, v, 0.0, false, false, std::nullopt));
+        });
+        const double flash_backward = mean_ms([&] {
+            return std::get<0>(at::_scaled_dot_product_flash_attention_backward(
+                upstream, q, k, v, std::get<0>(flash), std::get<1>(flash), std::get<2>(flash), std::get<3>(flash),
+                std::get<4>(flash).expect_int(), std::get<5>(flash).expect_int(), 0.0, false,
+                std::get<6>(flash), std::get<7>(flash), std::nullopt));
+        });
+        const auto efficient = at::_scaled_dot_product_efficient_attention(q, k, v, std::nullopt, true, 0.0, false,
+                                                                           std::nullopt);
+        const double efficient_forward = mean_ms([&] {
+            return std::get<0>(at::_scaled_dot_product_efficient_attention(q, k, v, std::nullopt, true, 0.0, false,
+                                                                           std::nullopt));
+        });
+        const double efficient_backward = mean_ms([&] {
+            return std::get<0>(at::_scaled_dot_product_efficient_attention_backward(
+                upstream, q, k, v, at::Tensor(), std::get<0>(efficient), std::get<1>(efficient),
+                std::get<2>(efficient), std::get<3>(efficient), 0.0, {true, true, true, false}, false,
+                std::nullopt));
+        });
+        spdlog::info("[train-kernel-selftest] attention {} bf16 heads={} queries={} keys={} width={}: flash "
+                     "forward={:.3f} ms backward={:.3f} ms; efficient forward={:.3f} ms backward={:.3f} ms",
+                     g.name, g.heads, g.queries, g.keys, g.width, flash_forward, flash_backward,
+                     efficient_forward, efficient_backward);
     }
     spdlog::info("[train-kernel-selftest] {}", test.failed ? "FAILED" : "all kernels agree");
     return test.failed == 0;

@@ -777,8 +777,10 @@ max_output_edge = 2048
 # dataset_max_mib        = 4096
 # retention_hours        = 72     # unreleased datasets and job files are removed after this
 # kernel_check           = 0      # diagnostic: compare this many backward-kernel calls with autograd
-# kernel_selftest        = false  # diagnostic: test the RMSNorm, SwiGLU and upsample kernels on the card
-#                                 # before the first segment after a start ([train-kernel-selftest] lines)
+# kernel_selftest        = false  # diagnostic: test the RMSNorm, SwiGLU, upsample, GroupNorm and adapter
+#                                 # kernels on the card before the first segment after a start, and time
+#                                 # attention there ([train-kernel-selftest] lines). Its allocations are
+#                                 # outside the segment's plan: expect an [execution-overdraft] line
 # group_norm_cooperative = false  # a training step's group norms as one cooperative launch each
 # adapter_kernel         = false  # a low-rank adapter's two small GEMMs as one owned tensor-core kernel
 #                                 # in each direction, its factor gradients written straight into the

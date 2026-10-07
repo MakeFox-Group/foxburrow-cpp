@@ -2490,6 +2490,38 @@ what remains.
     `plan_only` that names no alternative of a request now offers all of
     them and logs it.
 
+72. **K-12 SageBwd and WP-16b are not built, on a measurement.** The
+    self-test now times attention at the largest geometries of a 1024 step
+    (RTX 5090, bf16, mean of eight launches):
+
+    | Geometry | Flash forward / backward | Efficient forward / backward |
+    |---|---|---|
+    | Anima self, 16 heads, 4096 x 4096, width 128 | 0.83 / 1.77 ms | 1.70 / 7.93 ms |
+    | Anima cross, 4096 x 512 | 0.12 / 0.33 ms | 0.24 / 1.12 ms |
+    | SDXL self 64x64, 10 heads, width 64 | 0.20 / 0.52 ms | 0.46 / 1.41 ms |
+    | SDXL self 32x32, 20 heads | 0.03 / 0.08 ms | 0.08 / 0.20 ms |
+
+    Anima's 28 blocks spend about 85 ms of a 287 ms step in Flash attention,
+    forward and backward. The paper's 1.67x, reached in full, would save 34
+    ms, 12% of the step; it is measured against the same Flash kernels on an
+    RTX 4090, and the one owned tensor-core kernel written here (8.1.68)
+    came out four times slower than the library it replaced. SDXL's
+    attention is a few milliseconds of a 120 ms step. Flash is the backend
+    training takes; Efficient is 2-4.5x slower at these geometries.
+
+73. **A deadlock inside the NVIDIA libraries stopped glucose for 20
+    minutes** (2026-10-07 12:47:40-13:07:21, 62 s after a restart, no
+    training running). One lane spun in `cublasLtMatmulAlgoGetHeuristic` ->
+    `cuOccupancyMaxActiveBlocksPerMultiprocessor` (an H3 `linear` on the
+    5090) while a plan replay on the 5080 waited for the context's write
+    lock in `cublasLtCreate`, called by cuDNN's engine heuristics
+    (`prepare_convolution`); every other lane then waited for the read
+    lock. No foxburrow lock is in the stacks
+    (`/home/makefoxbot/dev/tmp/hang_2026-10-07_1300_bt80.txt`). SIGTERM did
+    not end the process. Not fixed: one occurrence, and the cause is inside
+    the libraries. It is a risk of every restart, of which this work made
+    many.
+
 ### 8.2 What exists
 
 | Area | State |
@@ -2531,7 +2563,7 @@ what remains.
 | Multi-shape segments' pool (8.1.27) | done by prewarming (8.1.40) |
 | Regularisation images, multires noise, `max_steps`, `deterministic` (8.1.44, 8.1.45) | done |
 | K-7 fp8 quantise in two launches | done (8.1.47) |
-| K-9 owned fp8-weight GEMM, K-12 SageBwd | not built: K-9 would save at most 26 MiB of transient (8.1.68); SageBwd not started |
+| K-9 owned fp8-weight GEMM, K-12 SageBwd | not built: K-9 would save at most 26 MiB of transient (8.1.68); SageBwd's ceiling is 12% of the Anima step (8.1.72) |
 | Per-group learning rates (denoiser / text encoder / LLM adapter) | done (8.1.49): `te_lr`, `llm_lr`, every optimizer, fused and operator form |
 | LoCon (SDXL convolutions, any kernel) | done (8.1.32); no backward-filter plan needed |
 | Text-encoder adapters (SDXL `te`) | done (8.1.48): CLIP-L and CLIP-G in the step, every adapter type, plans exact, export round trip through the loader's CLIP paths |

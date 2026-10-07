@@ -2,6 +2,7 @@
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/group_norm_nhwc.hpp"
 #include "foxburrow/train_adapter.hpp"
+#include "foxburrow/train_autograd.hpp"
 
 // foxburrow::nn::{Linear, Conv2d, LayerNorm, GroupNorm, Embedding}
 //
@@ -1878,9 +1879,6 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
             !input.numel() || !input.is_contiguous(at::MemoryFormat::ChannelsLast) ||
             (input.scalar_type() != at::kHalf && input.scalar_type() != at::kBFloat16) ||
             !loras.empty()) return false;
-        // The fused kernel records no backward; a training graph takes the
-        // native group norm, which does.
-        if (at::GradMode::is_enabled() && input.requires_grad()) return false;
         for (const auto& parameter : {weight, bias})
             if (parameter.defined() && (parameter.scalar_type() != input.scalar_type() ||
                 !parameter.is_contiguous())) return false;
@@ -1888,14 +1886,15 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
     }
 
     torch::Tensor forward_silu(const torch::Tensor& input) {
+        // (A training step records the kernel's backward.)
         if (uses_nhwc(input))
-            return fused::group_norm_nhwc(input, weight, bias, num_groups_, eps_, true);
+            return train::group_norm_nhwc_recorded(input, weight, bias, num_groups_, eps_, true);
         return at::silu(forward(input));
     }
 
     torch::Tensor forward(const torch::Tensor& input) {
         if (uses_nhwc(input))
-            return fused::group_norm_nhwc(input, weight, bias, num_groups_, eps_, false);
+            return train::group_norm_nhwc_recorded(input, weight, bias, num_groups_, eps_, false);
         // (As LayerNorm above: a recorded graph uses the differentiable operator.)
         if (input.is_meta() && !(at::GradMode::is_enabled() && input.requires_grad())) {
             const auto contiguous = input.contiguous();

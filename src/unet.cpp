@@ -365,11 +365,8 @@ GEGLUImpl::GEGLUImpl(int dim_in, int dim_out) : dim_out_(dim_out) {
 
 torch::Tensor GEGLUImpl::forward(const torch::Tensor& x) {
     auto h = proj->forward(x);                         // [..., 2*dim_out]
-    // The fused kernel records no backward; a training graph takes the same
-    // expression as differentiable operators.
-    if (at::GradMode::is_enabled() && h.requires_grad())
-        return h.narrow(-1, 0, dim_out_) * at::gelu(h.narrow(-1, dim_out_, dim_out_));
-    return fused::geglu_fused(h, dim_out_);
+    // One kernel; a training step records its backward kernel.
+    return train::geglu_recorded(h, dim_out_);
 }
 
 struct FeedForwardImpl : torch::nn::Module {

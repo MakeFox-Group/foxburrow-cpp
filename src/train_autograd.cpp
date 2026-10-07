@@ -1,5 +1,7 @@
 #include "foxburrow/train_autograd.hpp"
 
+#include "foxburrow/fused_norm.hpp"
+#include "foxburrow/group_norm_nhwc.hpp"
 #include "foxburrow/train_adapter.hpp"
 
 #include <ATen/ATen.h>
@@ -9,6 +11,10 @@
 #include <torch/csrc/autograd/variable.h>
 #include <torch/library.h>
 
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <stdexcept>
 
@@ -97,6 +103,89 @@ std::vector<at::Tensor*> adapter_fields(Adapter& adapter) {
 }
 
 }  // namespace
+
+namespace {
+
+std::atomic<int> kernel_checks_remaining{0};
+
+bool take_kernel_check(const at::Tensor& sample) {
+    if (sample.is_meta()) return false;
+    int left = kernel_checks_remaining.load(std::memory_order_relaxed);
+    while (left > 0)
+        if (kernel_checks_remaining.compare_exchange_weak(left, left - 1)) return true;
+    return false;
+}
+
+// A backward kernel's result against autograd over the operator expression
+// it replaces, for the same input and upstream gradient.
+void report_kernel_check(const char* what, const at::Tensor& got, const at::Tensor& input,
+    const at::Tensor& upstream, const std::function<at::Tensor(const at::Tensor&)>& expression) {
+    at::Tensor want;
+    {
+        at::AutoGradMode record(true);
+        const auto leaf = input.detach().requires_grad_(true);
+        want = torch::autograd::grad({expression(leaf)}, {leaf}, {upstream.to(input.scalar_type())}).at(0);
+    }
+    at::AutoGradMode no_grad(false);
+    const auto a = got.detach().to(at::kFloat), b = want.detach().to(at::kFloat);
+    const auto difference = (a - b).abs();
+    spdlog::info("[train-kernel-check] {} shape={} max_abs_diff={:.3e} reference_max={:.3e} "
+                 "mean_abs_diff={:.3e} reference_mean_abs={:.3e}",
+                 what, c10::str(got.sizes()), difference.max().item<float>(), b.abs().max().item<float>(),
+                 difference.mean().item<float>(), b.abs().mean().item<float>());
+}
+
+}  // namespace
+
+void set_kernel_checks(int count) { kernel_checks_remaining.store(std::max(0, count)); }
+
+at::Tensor geglu_recorded(const at::Tensor& h, std::int64_t ffn) {
+    if (!needs_grad({h})) return fused::geglu_fused(h, ffn);
+    // Host tensors keep the operator expression, which autograd differentiates.
+    if (!h.is_cuda() && !h.is_meta())
+        return h.narrow(-1, 0, ffn) * at::gelu(h.narrow(-1, ffn, ffn));
+    const auto input = h.detach();
+    return differentiable("geglu", {h},
+        [&]() -> std::vector<at::Tensor> { return {fused::geglu_fused(input, ffn)}; },
+        [input, ffn](const std::vector<at::Tensor>&) -> Backward {
+            return [input, ffn](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+                auto result = fused::geglu_fused_backward(input, grads.at(0), ffn);
+                if (take_kernel_check(input))
+                    report_kernel_check("geglu d/dh", result, input, grads.at(0), [ffn](const at::Tensor& x) {
+                        return x.narrow(-1, 0, ffn) * at::gelu(x.narrow(-1, ffn, ffn));
+                    });
+                return {result};
+            };
+        }).at(0);
+}
+
+at::Tensor group_norm_nhwc_recorded(const at::Tensor& input, const at::Tensor& weight,
+    const at::Tensor& bias, std::int64_t groups, double eps, bool silu) {
+    if (!needs_grad({input})) return fused::group_norm_nhwc(input, weight, bias, groups, eps, silu);
+    struct Saved { at::Tensor input, statistics; };
+    const auto saved = std::make_shared<Saved>();
+    saved->input = input.detach();
+    return differentiable("group_norm_nhwc", {input},
+        [&]() -> std::vector<at::Tensor> {
+            return {fused::group_norm_nhwc(saved->input, weight, bias, groups, eps, silu,
+                                           &saved->statistics)};
+        },
+        [saved, weight, bias, groups, eps, silu](const std::vector<at::Tensor>&) -> Backward {
+            return [saved, weight, bias, groups, eps, silu](const std::vector<at::Tensor>& grads)
+                       -> std::vector<at::Tensor> {
+                auto result = fused::group_norm_nhwc_backward(saved->input, weight, bias,
+                                                              saved->statistics, grads.at(0), groups, silu);
+                if (take_kernel_check(saved->input))
+                    report_kernel_check(silu ? "group_norm+silu d/dx" : "group_norm d/dx", result,
+                        saved->input, grads.at(0), [&](const at::Tensor& x) {
+                            const auto normalised = at::group_norm(x, groups, weight, bias, eps,
+                                                                   /*cudnn_enabled=*/true);
+                            return silu ? at::silu(normalised) : normalised;
+                        });
+                return {result};
+            };
+        }).at(0);
+}
 
 CheckpointingScope::CheckpointingScope(bool enabled) noexcept : previous_(checkpointing_enabled) {
     checkpointing_enabled = enabled;

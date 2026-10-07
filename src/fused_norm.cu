@@ -262,7 +262,72 @@ __global__ void geglu_kernel(const T* __restrict__ h, T* __restrict__ out,
     }
 }
 
+// d/dh of geglu_kernel's out = value * gelu(gate), h = [value | gate]:
+//   dValue = dY * gelu(gate)            (gelu rounded as the forward stores it)
+//   dGate  = dY * value * (Phi(gate) + gate * phi(gate))
+// One thread per output element writes both halves of its row.
+template <typename T>
+__global__ void geglu_backward_kernel(const T* __restrict__ h, const T* __restrict__ grad,
+                                      T* __restrict__ out, long long total, int width)
+{
+    const long long stride = static_cast<long long>(blockDim.x) * gridDim.x;
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total; i += stride) {
+        const long long row = i / width;
+        const long long source = row * width + i;
+        const float value = to_f32<T>(h[source]);
+        const float gate = to_f32<T>(h[source + width]);
+        const float upstream = to_f32<T>(grad[i]);
+        constexpr float alpha = 0.70710678118654752440f;       // 1 / sqrt(2)
+        constexpr float density = 0.39894228040143267794f;     // 1 / sqrt(2 pi)
+        const float cumulative = 0.5f * (1.f + erff(gate * alpha));
+        const float activated = to_f32<T>(from_f32<T>(gate * cumulative));
+        out[source] = from_f32<T>(upstream * activated);
+        out[source + width] = from_f32<T>(
+            upstream * value * (cumulative + gate * density * expf(-0.5f * gate * gate)));
+    }
+}
+
 }  // namespace
+
+torch::Tensor geglu_fused_backward(const torch::Tensor& h, const torch::Tensor& grad, int64_t ffn)
+{
+    TORCH_CHECK(h.dim() > 0 && ffn > 0 && ffn <= INT_MAX / 2 && h.size(-1) == 2 * ffn
+                && grad.numel() * 2 == h.numel(),
+                "geglu_fused_backward: expected h [..., 2*ffn] and grad [..., ffn]");
+    TORCH_CHECK(h.is_cuda() || h.is_meta(), "geglu_fused_backward: CUDA or Meta only");
+    c10::cuda::OptionalCUDAGuard guard;
+    if (h.is_cuda()) guard.set_device(h.device());
+    const auto input = h.contiguous();
+    const auto upstream = grad.to(h.scalar_type()).contiguous();
+    auto output = torch::empty_like(input);
+    if (h.is_meta() || output.numel() == 0) return output;
+    const auto stream = at::cuda::getCurrentCUDAStream(h.get_device());
+    const auto total = upstream.numel();
+    const auto blocks = static_cast<int>(std::min<int64_t>((total + kThreads - 1) / kThreads, 65535));
+    switch (h.scalar_type()) {
+        case torch::kHalf:
+            geglu_backward_kernel<__half><<<blocks, kThreads, 0, stream.stream()>>>(
+                reinterpret_cast<const __half*>(input.const_data_ptr()),
+                reinterpret_cast<const __half*>(upstream.const_data_ptr()),
+                reinterpret_cast<__half*>(output.mutable_data_ptr()), total, static_cast<int>(ffn));
+            break;
+        case torch::kBFloat16:
+            geglu_backward_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream.stream()>>>(
+                reinterpret_cast<const __nv_bfloat16*>(input.const_data_ptr()),
+                reinterpret_cast<const __nv_bfloat16*>(upstream.const_data_ptr()),
+                reinterpret_cast<__nv_bfloat16*>(output.mutable_data_ptr()), total, static_cast<int>(ffn));
+            break;
+        case torch::kFloat:
+            geglu_backward_kernel<float><<<blocks, kThreads, 0, stream.stream()>>>(
+                input.const_data_ptr<float>(), upstream.const_data_ptr<float>(),
+                output.mutable_data_ptr<float>(), total, static_cast<int>(ffn));
+            break;
+        default: TORCH_CHECK(false, "geglu_fused_backward: unsupported dtype ", h.scalar_type());
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return output;
+}
 
 torch::Tensor geglu_fused(const torch::Tensor& h, int64_t ffn)
 {

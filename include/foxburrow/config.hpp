@@ -697,6 +697,9 @@ struct TrainingConfig {
     // A dataset or job directory that was never released (a restart, a result
     // never acknowledged, a failure never resumed) is removed after this.
     int retention_hours = 72;
+    // Diagnostic: compare this many backward-kernel calls with autograd over
+    // the operators they replace ([train-kernel-check] lines). 0 = off.
+    int kernel_check = 0;
 };
 
 struct MinimaxH3Config_ {

@@ -28,5 +28,8 @@ torch::Tensor swiglu_fused(const torch::Tensor& h, int64_t ffn);
 // Preserve the GELU intermediate's input-dtype rounding before multiplying.
 // Metadata planning and execution both allocate only the final output.
 torch::Tensor geglu_fused(const torch::Tensor& h, int64_t ffn);
+// d/dh of geglu_fused given the gradient of its output: [..., 2*ffn], one
+// kernel. Launches only; the caller records it.
+torch::Tensor geglu_fused_backward(const torch::Tensor& h, const torch::Tensor& grad, int64_t ffn);
 
 }  // namespace foxburrow::fused

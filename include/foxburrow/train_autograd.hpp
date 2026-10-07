@@ -51,6 +51,19 @@ std::vector<at::Tensor> differentiable(const char* name,
     const std::function<std::vector<at::Tensor>()>& forward,
     const std::function<Backward(const std::vector<at::Tensor>& outputs)>& make_backward);
 
+// The fused forward kernels of the frozen base with their backward kernels
+// recorded. With nothing to differentiate they are the plain kernels.
+//   geglu:       h[..., :ffn] * gelu(h[..., ffn:])         (fused_norm.hpp)
+//   group norm:  NHWC GroupNorm, optionally with SiLU       (group_norm_nhwc.hpp)
+// Diagnostic ([training] kernel_check): the next `count` backward-kernel
+// calls are also computed by autograd over the operator expression and the
+// difference logged as [train-kernel-check]. The reference's temporaries are
+// outside the stage's plan, so a checked stage may log an overdraft.
+void set_kernel_checks(int count);
+at::Tensor geglu_recorded(const at::Tensor& h, std::int64_t ffn);
+at::Tensor group_norm_nhwc_recorded(const at::Tensor& input, const at::Tensor& weight,
+    const at::Tensor& bias, std::int64_t groups, double eps, bool silu);
+
 // Gradient checkpointing of one block of a frozen denoiser.
 //
 // Runs `forward(inputs)` without recording the block's internals, so only the

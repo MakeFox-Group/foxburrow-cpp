@@ -7,6 +7,7 @@
 #include <fstream>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 
 namespace foxburrow {
 
@@ -94,6 +95,23 @@ std::vector<std::pair<int, int>> bucket_shapes(const TrainParams& params, int gr
 TrainingTuning& training_tuning() {
     static TrainingTuning tuning;
     return tuning;
+}
+
+namespace {
+std::mutex g_step_time_mu;
+std::map<std::tuple<ModelFamily, int, int>, double> g_step_time_ms;
+}  // namespace
+
+void note_train_step_ms(const TrainParams& params, double ms_per_step) {
+    if (!(ms_per_step > 0.0)) return;
+    std::lock_guard lock(g_step_time_mu);
+    g_step_time_ms[{params.family, params.batch, params.resolution}] = ms_per_step;
+}
+
+double observed_train_step_ms(const TrainParams& params) {
+    std::lock_guard lock(g_step_time_mu);
+    const auto found = g_step_time_ms.find({params.family, params.batch, params.resolution});
+    return found == g_step_time_ms.end() ? 0.0 : found->second;
 }
 
 void set_train_data_root(std::filesystem::path root) {
@@ -241,6 +259,11 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.optimizer.schedule = field<std::string>(optimizer, "schedule", out.optimizer.schedule);
     out.optimizer.warmup_steps = field<int>(optimizer, "warmup_steps", 0);
     out.optimizer.max_grad_norm = field<double>(optimizer, "max_grad_norm", out.optimizer.max_grad_norm);
+    out.optimizer.d0 = field<double>(optimizer, "d0", out.optimizer.d0);
+    out.optimizer.d_coef = field<double>(optimizer, "d_coef", out.optimizer.d_coef);
+    out.optimizer.growth_rate = field<double>(optimizer, "growth_rate", out.optimizer.growth_rate);
+    out.optimizer.bias_correction = field<bool>(optimizer, "use_bias_correction", out.optimizer.bias_correction);
+    out.optimizer.safeguard_warmup = field<bool>(optimizer, "safeguard_warmup", out.optimizer.safeguard_warmup);
 
     const auto& noise = section(p, "noise");
     out.noise.offset = field<double>(noise, "offset", 0.0);
@@ -297,7 +320,12 @@ TrainParams parse_train_params(const nlohmann::json& p) {
         out.adapter.type != "loha" && out.adapter.type != "lokr") bad("unknown adapter type");
     if (out.adapter.targets.empty()) bad("adapter targets are empty");
     if (!(out.optimizer.lr > 0.0) || out.optimizer.lr > 1.0) bad("learning rate out of range");
-    if (out.optimizer.name != "adamw") bad("unknown optimizer '" + out.optimizer.name + "'");
+    if (out.optimizer.name != "adamw" && out.optimizer.name != "adamw_schedulefree" &&
+        out.optimizer.name != "prodigy") bad("unknown optimizer '" + out.optimizer.name + "'");
+    if (!(out.optimizer.d0 > 0.0) || !(out.optimizer.d_coef > 0.0) || out.optimizer.growth_rate < 0.0)
+        bad("prodigy parameters out of range");
+    if (!(out.optimizer.beta1 > 0.0) || out.optimizer.beta1 >= 1.0 ||
+        !(out.optimizer.beta2 > 0.0) || out.optimizer.beta2 >= 1.0) bad("optimizer betas out of range");
     if (out.optimizer.schedule != "constant" && out.optimizer.schedule != "cosine" &&
         out.optimizer.schedule != "linear") bad("unknown learning-rate schedule");
     if (out.caption_variants < 1 || out.caption_variants > 64) bad("caption variants out of range");

@@ -140,7 +140,7 @@ void layout_adapters(torch::nn::Module& denoiser, const TrainParams& params, Tra
         throw std::runtime_error("invalid training request: adapter targets match no layer of this model");
 }
 
-void initialise_state(TrainState& state, std::uint64_t seed) {
+void initialise_state(TrainState& state, const TrainOptimizerSpec& spec, std::uint64_t seed) {
     if (state.numel <= 0) throw std::logic_error("training state has no layout");
     state.params = torch::zeros({state.numel}, torch::kFloat32);
     state.m = torch::zeros({state.numel}, torch::kFloat32);
@@ -180,8 +180,39 @@ void initialise_state(TrainState& state, std::uint64_t seed) {
                 break;
         }
     }
+    initialise_optimizer_state(state, spec);
     state.step = 0;
     state.initialised = true;
+}
+
+void initialise_optimizer_state(TrainState& state, const TrainOptimizerSpec& spec) {
+    // The optimizer's own start. Schedule-free: z starts at the parameters and
+    // the weight sum and largest rate at zero. Prodigy: s at zero, p0 the
+    // starting point, and d, d_max at d0 with a zero numerator.
+    state.m = torch::zeros({state.numel}, torch::kFloat32);
+    state.v = torch::zeros({state.numel}, torch::kFloat32);
+    state.aux.clear();
+    state.scalars.clear();
+    if (spec.name == "adamw_schedulefree") {
+        state.m = state.params.clone();
+        state.scalars = {0.0, 0.0};
+    } else if (spec.name == "prodigy") {
+        state.aux = {torch::zeros({state.numel}, torch::kFloat32), state.params.clone()};
+        state.scalars = {spec.d0, spec.d0, 0.0};
+    }
+}
+
+OptimizerLayout optimizer_layout(const TrainOptimizerSpec& spec) {
+    if (spec.name == "adamw_schedulefree") return {0, 2};
+    if (spec.name == "prodigy") return {2, 3};
+    return {0, 0};
+}
+
+at::Tensor inference_params(const TrainOptimizerSpec& spec, const TrainState& state) {
+    // Schedule-free trains at y and is evaluated at x = y + (z - y)(1 - 1/beta1).
+    if (spec.name == "adamw_schedulefree")
+        return state.params + (state.m - state.params) * (1.0 - 1.0 / spec.beta1);
+    return state.params;
 }
 
 DeviceState make_device_state(const TrainState& state, const torch::Device& device) {
@@ -192,6 +223,10 @@ DeviceState make_device_state(const TrainState& state, const torch::Device& devi
     result.params = transfer_prepared_tensor(state.params, device);
     result.m = transfer_prepared_tensor(state.m, device);
     result.v = transfer_prepared_tensor(state.v, device);
+    for (const auto& aux : state.aux) result.aux.push_back(transfer_prepared_tensor(aux, device));
+    if (!state.scalars.empty())
+        result.scalars = transfer_prepared_tensor(
+            torch::tensor(state.scalars, torch::kFloat64), device);
     result.grads = at::zeros({state.numel}, options);
     auto decay = at::zeros({state.numel}, at::kFloat);
     for (const auto& slot : state.slots)
@@ -202,13 +237,17 @@ DeviceState make_device_state(const TrainState& state, const torch::Device& devi
     return result;
 }
 
-DeviceState make_meta_state(const TrainState& state) {
+DeviceState make_meta_state(const TrainState& state, const TrainOptimizerSpec& spec) {
     DeviceState result;
     at::AutoGradMode no_grad(false);
     const auto options = at::TensorOptions().device(at::kMeta).dtype(at::kFloat);
     result.params = at::empty({state.numel}, options);
     result.m = at::empty({state.numel}, options);
     result.v = at::empty({state.numel}, options);
+    const auto extra = optimizer_layout(spec);
+    for (int index = 0; index < extra.aux; ++index)
+        result.aux.push_back(at::empty({state.numel}, options));
+    if (extra.scalars) result.scalars = at::empty({extra.scalars}, options.dtype(at::kDouble));
     result.grads = at::empty({state.numel}, options);
     result.decay = at::empty({state.numel}, options);
     result.params.set_requires_grad(true);
@@ -222,6 +261,14 @@ void commit_device_state(TrainState& state, const DeviceState& device) {
     state.params = transfer_prepared_tensor(device.params.detach(), host);
     state.m = transfer_prepared_tensor(device.m, host);
     state.v = transfer_prepared_tensor(device.v, host);
+    state.aux.clear();
+    for (const auto& aux : device.aux) state.aux.push_back(transfer_prepared_tensor(aux, host));
+    state.scalars.clear();
+    if (device.scalars.defined()) {
+        const auto scalars = transfer_prepared_tensor(device.scalars, host);
+        for (std::int64_t index = 0; index < scalars.numel(); ++index)
+            state.scalars.push_back(scalars[index].item<double>());
+    }
 }
 
 std::unordered_map<std::string, const void*> adapter_modules(torch::nn::Module& denoiser,
@@ -338,7 +385,16 @@ void write_train_state(const std::string& job_id, const TrainParams& params, con
     std::ostringstream ema;
     ema.precision(17);
     ema << state.loss_ema;
-    safetensors_write(path, {{"params", state.params}, {"m", state.m}, {"v", state.v}}, {
+    std::map<std::string, torch::Tensor> tensors{{"params", state.params}, {"m", state.m}, {"v", state.v}};
+    for (std::size_t index = 0; index < state.aux.size(); ++index)
+        tensors["aux" + std::to_string(index)] = state.aux[index];
+    // The optimizer's scalars as text with every significant digit: Prodigy
+    // compares d with d0 for equality.
+    std::ostringstream scalars;
+    scalars.precision(17);
+    for (const auto value : state.scalars) scalars << value << ' ';
+    safetensors_write(path, tensors, {
+        {"optimizer_scalars", scalars.str()},
         {"step", std::to_string(state.step)},
         {"loss_scale", scale.str()},
         {"scale_growth", std::to_string(state.scale_growth)},
@@ -376,6 +432,17 @@ void load_train_state(const TrainParams& params, TrainState& state) {
     state.params = take("params");
     state.m = take("m");
     state.v = take("v");
+    const auto extra = optimizer_layout(params.optimizer);
+    state.aux.clear();
+    for (int index = 0; index < extra.aux; ++index)
+        state.aux.push_back(take(("aux" + std::to_string(index)).c_str()));
+    state.scalars.clear();
+    {
+        std::istringstream scalars(state_field(*file, "optimizer_scalars"));
+        for (double value = 0.0; scalars >> value;) state.scalars.push_back(value);
+        if (static_cast<int>(state.scalars.size()) != extra.scalars)
+            throw std::runtime_error("the committed training state has the wrong optimizer scalars");
+    }
     state.step = std::stoll(state_field(*file, "step"));
     state.loss_scale = std::stod(state_field(*file, "loss_scale"));
     state.scale_growth = std::stoi(state_field(*file, "scale_growth"));
@@ -388,13 +455,98 @@ double learning_rate(const TrainOptimizerSpec& spec, std::int64_t step, std::int
     const auto span = std::max<std::int64_t>(1, total - spec.warmup_steps);
     const double progress = std::clamp(
         static_cast<double>(step - spec.warmup_steps) / static_cast<double>(span), 0.0, 1.0);
+    // Schedule-free replaces the schedule with its own averaging.
+    if (spec.name == "adamw_schedulefree") return spec.lr;
     if (spec.schedule == "cosine") return spec.lr * 0.5 * (1.0 + std::cos(M_PI * progress));
     if (spec.schedule == "linear") return spec.lr * (1.0 - progress);
     return spec.lr;
 }
 
-void adamw_step(const TrainOptimizerSpec& spec, DeviceState& device, double lr,
-                std::int64_t step, double loss_scale, at::Tensor& finite) {
+namespace {
+
+// Schedule-free AdamW (facebookresearch/schedule_free, AdamWScheduleFree.step
+// with r = 0, weight_lr_power = 2, no inner momentum). params is y, m is z.
+void schedulefree_update(const TrainOptimizerSpec& spec, DeviceState& device, double lr,
+                         std::int64_t step, const at::Tensor& finite) {
+    const auto& g = device.grads;
+    const double t = static_cast<double>(step + 1);
+    auto y = device.params.detach();
+    auto weight_sum = device.scalars.select(0, 0);
+    auto lr_max = device.scalars.select(0, 1);
+    const auto gate = finite.to(at::kDouble);
+    const auto new_lr_max = lr_max.clamp_min(lr);
+    const auto weight = new_lr_max * new_lr_max;
+    const auto new_weight_sum = weight_sum + weight;
+    const auto ckp1 = (weight / new_weight_sum).to(at::kFloat);
+
+    device.v.add_((g * g - device.v) * finite, 1.0 - spec.beta2);
+    const auto denominator = (device.v / (1.0 - std::pow(spec.beta2, t))).sqrt_().add_(spec.eps);
+    auto normalized = g / denominator;
+    if (spec.weight_decay > 0.0) normalized.add_(y * device.decay, spec.weight_decay);
+    // y <- lerp(y, z, c) + lr (beta1 (1 - c) - 1) n ;  z <- z - lr n
+    const auto moved = (device.m - y) * ckp1 + normalized * ((1.0 - ckp1) * spec.beta1 - 1.0) * lr;
+    y.add_(moved * finite);
+    device.m.add_(normalized * finite, -lr);
+    lr_max.add_((new_lr_max - lr_max) * gate);
+    weight_sum.add_(weight * gate);
+}
+
+// Prodigy (konstmish/prodigy, Prodigy.step with decoupled weight decay and
+// slice_p = 1). m and v are its exp_avg and exp_avg_sq, already scaled by d
+// and d^2; aux[0] is s and aux[1] the starting point p0.
+void prodigy_update(const TrainOptimizerSpec& spec, DeviceState& device, double lr,
+                    std::int64_t step, const at::Tensor& finite) {
+    const auto& g = device.grads;
+    const double t = static_cast<double>(step + 1);
+    const double beta3 = std::sqrt(spec.beta2);
+    const double correction = spec.bias_correction
+        ? std::sqrt(1.0 - std::pow(spec.beta2, t)) / (1.0 - std::pow(spec.beta1, t)) : 1.0;
+    auto p = device.params.detach();
+    auto& s = device.aux.at(0);
+    const auto& p0 = device.aux.at(1);
+    auto d = device.scalars.select(0, 0);
+    auto d_max = device.scalars.select(0, 1);
+    auto numerator = device.scalars.select(0, 2);
+    const auto gate = finite.to(at::kDouble);
+    const auto d32 = d.to(at::kFloat);
+    const auto dlr = d * (lr * correction);              // with the d this step started from
+    const auto dlr32 = dlr.to(at::kFloat);
+    const auto ratio = d / spec.d0;
+
+    const auto new_numerator = numerator * beta3
+        + ratio * dlr * (g * (p0 - p)).sum().to(at::kDouble);
+    device.m.add_((g * d32 - device.m) * finite, 1.0 - spec.beta1);
+    device.v.add_((g * g * (d32 * d32) - device.v) * finite, 1.0 - spec.beta2);
+    const auto s_gain = (ratio * (spec.safeguard_warmup ? d : dlr)).to(at::kFloat);
+    s.add_((g * s_gain - s * (1.0 - beta3)) * finite);
+    const auto denominator_sum = s.abs().sum().to(at::kDouble);
+    // No signal yet (every gradient so far was zero): the reference returns
+    // before touching d or the parameters.
+    const auto live = gate * (denominator_sum > 0).to(at::kDouble);
+
+    const auto d_hat = new_numerator * spec.d_coef / denominator_sum.clamp_min(1e-300);
+    const auto first = (d == spec.d0).to(at::kDouble);
+    const auto raised = at::maximum(d, d_hat) * first + d * (1.0 - first);
+    const auto new_d_max = at::maximum(d_max, d_hat);
+    // d <- min(d_max, d * growth_rate); with no growth limit that is d_max.
+    const auto new_d = spec.growth_rate > 0.0
+        ? at::minimum(new_d_max, raised * spec.growth_rate) : new_d_max;
+
+    const auto live32 = live.to(at::kFloat);
+    const auto denominator = device.v.sqrt().add_((new_d * spec.eps).to(at::kFloat));
+    auto update = device.m / denominator;
+    if (spec.weight_decay > 0.0) update.add_(p * device.decay, spec.weight_decay);
+    p.add_(update * (dlr32 * live32), -1.0);
+
+    numerator.add_((new_numerator - numerator) * live);
+    d_max.add_((new_d_max - d_max) * live);
+    d.add_((new_d - d) * live);
+}
+
+}  // namespace
+
+void optimizer_step(const TrainOptimizerSpec& spec, DeviceState& device, double lr,
+                    std::int64_t step, double loss_scale, at::Tensor& finite) {
     at::AutoGradMode no_grad(false);
     auto& g = device.grads;
     // 1 when every element is finite. A non-finite gradient is replaced by
@@ -408,6 +560,16 @@ void adamw_step(const TrainOptimizerSpec& spec, DeviceState& device, double lr,
         g.mul_((spec.max_grad_norm / (norm + 1e-6)).clamp_max(1.0));
     }
     g.mul_(finite);
+    if (spec.name == "adamw_schedulefree") {
+        schedulefree_update(spec, device, lr, step, finite);
+        g.zero_();
+        return;
+    }
+    if (spec.name == "prodigy") {
+        prodigy_update(spec, device, lr, step, finite);
+        g.zero_();
+        return;
+    }
     const double t = static_cast<double>(step + 1);
     const double correction1 = 1.0 - std::pow(spec.beta1, t);
     const double correction2 = 1.0 - std::pow(spec.beta2, t);

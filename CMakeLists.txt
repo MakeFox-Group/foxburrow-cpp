@@ -663,6 +663,16 @@ target_link_libraries(lycoris_check PRIVATE
     Threads::Threads
 )
 
+# train_optim_check — the training optimizers (AdamW, schedule-free AdamW,
+# Prodigy) stepped on the CPU on a small quadratic; its output is compared with
+# float64 references by tools/train/optim_reference.py. Host-only.
+add_executable(train_optim_check EXCLUDE_FROM_ALL tools/train_optim_check.cpp)
+target_link_libraries(train_optim_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 # ledger_check — acceptance for the Ledger core (redesign P1). HOST-ONLY: the
 # core is pure address arithmetic, no CUDA context, no files. Default target
 # for the same reason as layout_check: a test that must be asked for is a test

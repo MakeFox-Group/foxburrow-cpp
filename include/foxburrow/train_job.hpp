@@ -40,13 +40,18 @@ struct TrainAdapterSpec {
 };
 
 struct TrainOptimizerSpec {
+    // adamw | adamw_schedulefree | prodigy
     std::string name = "adamw";
-    double lr = 1e-4;
+    double lr = 1e-4;                      // prodigy: a multiplier of its own step size, normally 1
     double weight_decay = 0.01;
     double beta1 = 0.9, beta2 = 0.999, eps = 1e-8;
-    std::string schedule = "cosine";       // constant | cosine | linear
+    std::string schedule = "cosine";       // constant | cosine | linear (schedule-free: warmup only)
     int warmup_steps = 0;
     double max_grad_norm = 1.0;            // 0 disables clipping
+    // Prodigy (names as in the reference implementation).
+    double d0 = 1e-6, d_coef = 1.0;
+    double growth_rate = 0.0;              // 0 = unlimited
+    bool bias_correction = false, safeguard_warmup = false;
 };
 
 struct TrainNoiseSpec {
@@ -190,6 +195,11 @@ struct TrainState {
     std::vector<TrainAdapterEntry> adapters;
     std::int64_t numel = 0;
     torch::Tensor params, m, v;            // CPU fp32 [numel]
+    // What an optimizer keeps beyond two moments. adamw: nothing.
+    // adamw_schedulefree: `m` is its z sequence; scalars {weight_sum, lr_max}.
+    // prodigy: aux {s, p0}; scalars {d, d_max, d_numerator}.
+    std::vector<torch::Tensor> aux;        // CPU fp32 [numel] each
+    std::vector<double> scalars;
     std::int64_t step = 0;                 // committed optimizer steps
     double loss_scale = 65536.0;           // fp16 dynamic loss scale
     int scale_growth = 0;                  // consecutive finite steps since the last change
@@ -263,5 +273,12 @@ struct TrainingTuning {
     int retention_hours = 72;              // unreleased datasets and job files are swept after this
 };
 TrainingTuning& training_tuning();
+
+// Step time last observed on this burrow for a kind of step (family, batch,
+// resolution), 0 when none has run yet. The next job of that kind cuts its
+// segments to [training] segment_target_seconds from it; until then
+// segment_steps applies.
+void note_train_step_ms(const TrainParams& params, double ms_per_step);
+double observed_train_step_ms(const TrainParams& params);
 
 }  // namespace foxburrow

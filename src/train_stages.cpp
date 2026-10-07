@@ -76,8 +76,17 @@ TrainJob::TrainJob(JobId id, TrainParams params, std::shared_ptr<const TrainData
     run_->dataset = std::move(dataset);
     if (resume_step_ < 0 || resume_step_ > static_cast<std::int64_t>(run_->dataset->steps.size()))
         throw std::runtime_error("the committed training state is beyond this request's schedule");
-    segment_steps_ = train_.segment_steps > 0 ? train_.segment_steps
-                                              : std::max(1, training_tuning().segment_steps);
+    // The request's own figure; else the target segment time over the step
+    // time last observed for this kind of step; else the configured count.
+    const auto& tuning = training_tuning();
+    if (train_.segment_steps > 0) {
+        segment_steps_ = train_.segment_steps;
+    } else if (const double observed = observed_train_step_ms(train_); observed > 0.0) {
+        segment_steps_ = static_cast<int>(std::clamp(
+            tuning.segment_target_seconds * 1000.0 / observed, 1.0, 1000000.0));
+    } else {
+        segment_steps_ = std::max(1, tuning.segment_steps);
+    }
 }
 
 namespace {
@@ -234,7 +243,7 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
         }
         at::Tensor finite;
         const double lr = train::learning_rate(params.optimizer, host.step, total_steps);
-        train::adamw_step(params.optimizer, state, lr, host.step, host.loss_scale, finite);
+        train::optimizer_step(params.optimizer, state, lr, host.step, host.loss_scale, finite);
         const auto report = transfer_prepared_tensor(at::stack({value.detach(), finite}),
                                                      torch::Device(torch::kCPU));
         const double loss_value = report[0].item<float>();
@@ -294,6 +303,7 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
         run->files.push_back(train::train_state_path(job.id()));
     run->state = std::move(host);
     run->segment_step_ms.push_back(elapsed_ms / std::max(1, end - begin));
+    note_train_step_ms(params, run->segment_step_ms.back());
     spdlog::info("[train] job={} segment steps={}..{} elapsed_ms={:.0f} ms_per_step={:.1f} cuda={}",
                  job.id(), begin, end, elapsed_ms, run->segment_step_ms.back(), cuda_index);
 }
@@ -367,7 +377,7 @@ public:
                 : make_sdxl_unet_shape(*prepared->unet_representation, prepared->inference_dtype,
                                        prepared->unet_tuning);
             train::layout_adapters(*shape, params, state);
-            train::initialise_state(state, params.seed);
+            train::initialise_state(state, params.optimizer, params.seed);
             if (!params.resume_job.empty()) train::load_train_state(params, state);
             // One token preparation per distinct caption text, plus the empty
             // caption used for dropped captions and for padding short ones.
@@ -390,7 +400,7 @@ public:
             if (!host) throw std::logic_error("training preparation preceded base model preparation");
             auto shape = make_anima_dit_shape(*host);
             train::layout_adapters(*shape, params, state);
-            train::initialise_state(state, params.seed);
+            train::initialise_state(state, params.optimizer, params.seed);
             if (!params.resume_job.empty()) train::load_train_state(params, state);
             // One prompt list: the empty caption, every caption variant, then
             // every preview prompt and its negative.
@@ -783,7 +793,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
         MetaOperatorPlanningScope operators(card.cuda_index(), plan,
             fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
         const auto meta = at::TensorOptions().device(at::kMeta);
-        auto device = train::make_meta_state(layout);
+        auto device = train::make_meta_state(layout, params.optimizer);
         replay_segment_schedule(*run.dataset, begin, end, [&](const TrainBatchShape& shape) {
             const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
             SdxlTrainBatch inputs;
@@ -808,7 +818,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
                 (loss * 1.0).backward();
             }
             at::Tensor finite;
-            train::adamw_step(params.optimizer, device, params.optimizer.lr, 0, 1.0, finite);
+            train::optimizer_step(params.optimizer, device, params.optimizer.lr, 0, 1.0, finite);
             const auto report = at::stack({loss.detach(), finite});
         });
         const auto separated = plan.library_workspace_bytes;
@@ -1066,7 +1076,8 @@ public:
         train::DeviceState state;
         train::AdapterTable table;
         if (!baseline_) {
-            state.params = transfer_prepared_tensor(host.params, device);
+            state.params = transfer_prepared_tensor(
+                train::inference_params(job->train().optimizer, host), device);
             table = train::bind_adapters(host, state, train::adapter_modules(*unet, host), dtype);
         }
         train::AdapterScope scope(baseline_ ? nullptr : &table);
@@ -1488,7 +1499,7 @@ public:
                 auto dit = pipeline.load_dit();
                 const auto modules = train::adapter_modules(*dit, layout);
                 const auto meta = at::TensorOptions().device(at::kMeta);
-                auto device = train::make_meta_state(layout);
+                auto device = train::make_meta_state(layout, params.optimizer);
                 replay_segment_schedule(dataset, begin_, end_, [&](const TrainBatchShape& shape) {
                     const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
                     const auto latents = at::empty({batch, 16, h, w}, meta.dtype(at::kFloat));
@@ -1505,7 +1516,7 @@ public:
                         (loss * 1.0).backward();
                     }
                     at::Tensor finite;
-                    train::adamw_step(params.optimizer, device, params.optimizer.lr, 0, 1.0, finite);
+                    train::optimizer_step(params.optimizer, device, params.optimizer.lr, 0, 1.0, finite);
                     const auto report = at::stack({loss.detach(), finite});
                 });
             };
@@ -1664,7 +1675,8 @@ public:
         train::DeviceState state;
         train::AdapterTable table;
         if (!baseline_) {
-            state.params = transfer_prepared_tensor(host.params, device);
+            state.params = transfer_prepared_tensor(
+                train::inference_params(job->train().optimizer, host), device);
             table = train::bind_adapters(host, state, train::adapter_modules(*dit, host), dtype);
         }
         train::AdapterScope scope(baseline_ ? nullptr : &table);
@@ -1849,8 +1861,9 @@ public:
         if (state.step != static_cast<std::int64_t>(job->run()->dataset->steps.size()))
             throw std::logic_error("training export preceded the final optimizer step");
         std::map<std::string, torch::Tensor> tensors;
+        const auto trained = train::inference_params(params.optimizer, state);
         for (const auto& slot : state.slots)
-            tensors[slot.key] = state.params.narrow(0, slot.offset, elements(slot.shape))
+            tensors[slot.key] = trained.narrow(0, slot.offset, elements(slot.shape))
                 .view(slot.shape).to(torch::kHalf).contiguous();
         for (const auto& adapter : state.adapters)
             tensors[adapter.stem + ".alpha"] = torch::tensor(static_cast<float>(adapter.alpha)).to(torch::kHalf);

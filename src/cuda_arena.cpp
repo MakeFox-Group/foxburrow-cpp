@@ -2768,6 +2768,12 @@ std::vector<std::size_t> Arena::execution_pool_waiting_sizes(const std::string& 
     return sizes;
 }
 
+std::size_t Arena::pool_block_count(PoolId id) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = private_pools_.find(id);
+    return it == private_pools_.end() ? 0 : it->second.blocks.size();
+}
+
 int Arena::pool_use_count(PoolId id) const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     const auto it = private_pools_.find(id);

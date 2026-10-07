@@ -106,7 +106,13 @@ struct CudaGraphSession::Impl : fb::VmmSpace::DeferredRelease {
     const std::shared_ptr<CaptureStream> stream_owner;
     const c10::cuda::CUDAStream stream = c10::cuda::getStreamFromExternal(
         stream_owner->raw, stream_owner->device);
-    OwnedGraph<at::cuda::CUDAGraph> graph;
+    using Graph = OwnedGraph<at::cuda::CUDAGraph>;
+    // The capture in progress or the last one completed, and the ones
+    // completed before it, in capture order. They share the pool and the
+    // stream: each is captured after the one before it has ended, so what one
+    // freed is storage the next may use, and they replay one at a time.
+    std::unique_ptr<Graph> graph = std::make_unique<Graph>();
+    std::vector<std::unique_ptr<Graph>> earlier;
     const c10::DeviceIndex device = stream.device_index();
     const c10::MempoolId_t pool = at::cuda::graph_pool_handle();
     std::thread::id owner = std::this_thread::get_id();
@@ -217,10 +223,16 @@ struct CudaGraphSession::Impl : fb::VmmSpace::DeferredRelease {
                     return fail_cleanup(native_mark);
                 discarded_graph = nullptr;
             }
-            graph.detach_pool_cleanup();
-            if (graph.release_driver_handles() != cudaSuccess)
+            for (auto& completed : earlier) {
+                completed->detach_pool_cleanup();
+                if (completed->release_driver_handles() != cudaSuccess)
+                    return fail_cleanup(native_mark);
+                completed->reset();
+            }
+            graph->detach_pool_cleanup();
+            if (graph->release_driver_handles() != cudaSuccess)
                 return fail_cleanup(native_mark);
-            graph.reset();
+            graph->reset();
             at::cuda::clearCublasWorkspacesForStream(stream.stream());
             const bool marks_closed = allocator.close_capture_marks(device, pool, native_mark);
             native_mark = false;
@@ -341,19 +353,28 @@ bool CudaGraphSession::warmed() const noexcept { return impl_->warmed; }
 bool CudaGraphSession::try_capture_begin() {
     auto& state = *impl_;
     state.check_stream();
-    if (state.attempted || state.closed)
-        throw std::logic_error("capture session is single-use");
+    if (state.closed || state.barrier || (state.attempted && !state.ended))
+        throw std::logic_error("capture session has a capture in progress or is closed");
     state.barrier = std::make_unique<fb::VmmSpace::CaptureBarrier>();
     if (!*state.barrier) { state.barrier.reset(); return false; }
-    state.attempted = true;
     try {
+        if (state.ended) {
+            // A further graph of the same session, in the same pool.
+            auto next = std::make_unique<Impl::Graph>();
+            state.earlier.push_back(std::move(state.graph));
+            state.graph = std::move(next);
+            state.ended = false;
+            state.begin_completed = false;
+            state.end_attempted = false;
+        }
+        state.attempted = true;
         // Thread-local capture: only this thread is held to what a capture
         // permits. In the global mode (LibTorch's default) every thread of
         // the process is, and a stream synchronize on another card's lane
         // while a training step was being captured here failed with
         // CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, poisoned that card and took
         // the burrow down (glucose, 2026-10-07 05:05).
-        state.graph.capture_begin(state.pool, cudaStreamCaptureModeThreadLocal);
+        state.graph->capture_begin(state.pool, cudaStreamCaptureModeThreadLocal);
         state.begin_completed = true;
         state.pool_prepared = true;
         if (state.base_pool_owned) {
@@ -374,14 +395,14 @@ void CudaGraphSession::capture_end() {
         throw std::logic_error("capture session is not active");
     try {
         state.end_attempted = true;
-        state.graph.capture_end();
+        state.graph->capture_end();
         state.ended = true;
-        state.nodes = state.graph.nodes();
+        state.nodes = state.graph->nodes();
         // The executable graph is driver memory outside the arena: measured
         // here so whoever holds the session can account for it.
         std::size_t free_before = 0, free_after = 0, total = 0;
         const bool measured = cudaMemGetInfo(&free_before, &total) == cudaSuccess;
-        state.graph.instantiate();
+        state.graph->instantiate();
         if (measured && cudaMemGetInfo(&free_after, &total) == cudaSuccess && free_before > free_after)
             state.driver_bytes = free_before - free_after;
         state.leave_barrier();
@@ -408,6 +429,52 @@ bool CudaGraphSession::retire_now() noexcept {
     } catch (...) { return false; }
 }
 
+std::size_t CudaGraphSession::pool_block_count() const noexcept {
+    return impl_->arena.pool_block_count(impl_->pool);
+}
+
+std::size_t CudaGraphSession::graph_count() const noexcept {
+    return impl_->earlier.size() + (impl_->ended ? 1 : 0);
+}
+
+void CudaGraphSession::run_in_pool(const std::function<void()>& work) {
+    auto& state = *impl_;
+    state.check_stream();
+    if (state.closed || state.cleanup_failed)
+        throw std::logic_error("capture pool is closed");
+    auto& allocator = fb::FbCudaAllocator::instance();
+    try {
+        if (!state.pool_prepared) {
+            // The session's own reference, held until its first capture
+            // takes one (try_capture_begin) or the session closes.
+            allocator.createOrIncrefPool(state.device, state.pool, nullptr);
+            state.base_pool_owned = true;
+            state.pool_prepared = true;
+            allocator.retain_pool_resource(state.device, state.pool, state.stream_owner);
+        }
+        allocator.record_pool_use(state.device, state.pool, state.stream.stream());
+        allocator.beginAllocateToPool(state.device, state.pool,
+            [owner = state.owner](cudaStream_t) { return std::this_thread::get_id() == owner; });
+        work();
+        allocator.endAllocateToPool(state.device, state.pool);
+        allocator.releasePool(state.device, state.pool);
+    } catch (...) {
+        state.close();
+        throw;
+    }
+}
+
+void CudaGraphSession::replay(std::size_t index) {
+    auto& state = *impl_;
+    if (state.closed || index >= graph_count())
+        throw std::logic_error("capture session has no such completed graph");
+    auto device_claim = state.arena.device_claim();
+    if (!device_claim) throw std::runtime_error("graph replay device is unavailable");
+    fb::FbCudaAllocator::instance().record_pool_use(
+        state.device, state.pool, c10::cuda::getCurrentCUDAStream(state.device).stream());
+    (index < state.earlier.size() ? *state.earlier[index] : *state.graph).replay();
+}
+
 void CudaGraphSession::replay() {
     auto& state = *impl_;
     if (!state.ended || state.closed)
@@ -418,7 +485,7 @@ void CudaGraphSession::replay() {
     // pool fenced against every stream that could have submitted work.
     fb::FbCudaAllocator::instance().record_pool_use(
         state.device, state.pool, c10::cuda::getCurrentCUDAStream(state.device).stream());
-    state.graph.replay();
+    state.graph->replay();
 }
 
 } // namespace foxburrow

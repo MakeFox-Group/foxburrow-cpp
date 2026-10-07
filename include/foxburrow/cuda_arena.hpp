@@ -727,6 +727,9 @@ public:
     bool create_pool(PoolId id);
     bool release_pool(PoolId id) noexcept;
     [[nodiscard]] int pool_use_count(PoolId id) const noexcept;
+    // How many blocks a private pool holds (live or cached). A pool that held
+    // the same number before and after some work did not grow for it.
+    [[nodiscard]] std::size_t pool_block_count(PoolId id) const noexcept;
     // Diagnostic: the sizes of the blocks an execution owner's workspace pool
     // holds right now (live and cached). Empty when the owner has no pool.
     [[nodiscard]] std::vector<std::size_t> execution_pool_block_sizes(const std::string& owner,

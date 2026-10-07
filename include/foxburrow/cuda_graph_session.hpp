@@ -26,9 +26,26 @@ public:
     std::size_t publish_storage(const std::string& resource,
                                 const std::vector<std::uintptr_t>& io);
     // False means current contention. No native capture or pool mutation occurs.
+    // After a completed capture this begins a further graph of the session,
+    // in the same pool and on the same stream: storage the earlier graphs
+    // freed serves the next, so the graphs must replay one at a time and none
+    // may rely on a tensor of the pool that another's replay could write.
     [[nodiscard]] bool try_capture_begin();
     void capture_end();
+    // The last completed graph, or the index'th in capture order.
     void replay();
+    void replay(std::size_t index);
+    std::size_t graph_count() const noexcept;
+    // The blocks the session's pool holds. A capture cannot grow the pool
+    // (the arena maps no memory while one is in progress), so work is ready
+    // to be captured once running it in the pool leaves this unchanged.
+    std::size_t pool_block_count() const noexcept;
+    // Runs `work` on the capture stream with this thread's allocations taken
+    // from the session's pool: operator-by-operator work that shares storage
+    // with the captured graphs, or tensors the graphs read that must live as
+    // long as the pool. Not while a capture is in progress on another graph
+    // of the session; a capture may begin and end inside `work`.
+    void run_in_pool(const std::function<void()>& work);
     // What the completed graph cost outside the arena: the device's free
     // memory before its instantiation less after it (an instantiated graph
     // holds driver memory no arena block accounts for), and its node count.

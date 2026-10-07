@@ -777,6 +777,7 @@ max_output_edge = 2048
 # kernel_check           = 0      # diagnostic: compare this many backward-kernel calls with autograd
 # optimizer_kernel       = true   # the optimizer update as a few fused kernels; false = stock operators
 # optimizer_check        = 0      # diagnostic: compare this many fused updates with the stock operators
+# step_digest            = false  # diagnostic: log a digest of every step's prediction and gradients
 # cuda_graph             = false  # each batch shape's step captured as a CUDA graph. Keep OFF on a
 #                                 # card that serves anything else: the graphs take driver memory no
 #                                 # plan declares and starved the driver on 2026-10-06 (see config.hpp)

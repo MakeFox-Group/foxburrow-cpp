@@ -44,6 +44,16 @@ StageThreadAutograd::~StageThreadAutograd() {
 
 bool StageThreadAutograd::active() noexcept { return training_step_active; }
 
+namespace {
+thread_local bool deterministic_operators = false;
+}  // namespace
+
+DeterministicScope::DeterministicScope(bool enabled) noexcept : previous_(deterministic_operators) {
+    deterministic_operators = enabled;
+}
+DeterministicScope::~DeterministicScope() { deterministic_operators = previous_; }
+bool DeterministicScope::enabled() noexcept { return deterministic_operators; }
+
 bool needs_grad(const std::vector<at::Tensor>& inputs) {
     if (!at::GradMode::is_enabled()) return false;
     for (const auto& input : inputs)

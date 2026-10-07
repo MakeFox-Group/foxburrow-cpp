@@ -702,6 +702,7 @@ struct TrainingConfig {
     int kernel_check = 0;
     bool optimizer_kernel = true;          // the fused optimizer update; off = stock operators
     int optimizer_check = 0;               // compare this many fused updates with the operator form
+    bool step_digest = false;              // log a digest of every step's prediction and gradients
     // One optimizer step per batch shape captured as a CUDA graph and
     // replayed, as a plan alternative beside the operator-by-operator step.
     //

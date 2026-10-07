@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <algorithm>
 #include <cmath>
 #include <atomic>
 #include <cstdio>
@@ -58,24 +59,44 @@ __global__ void quant_static_kernel(const T* __restrict__ x,
 // zero, and a finite, plausible, wrong latent. Inactive lanes carry 0.0 instead, which
 // is the identity for a max over non-negative magnitudes, and every lane reaches the
 // shuffle.
+//
+// TWO LAUNCHES (LORA-TRAINING-TODO.md 4.12, K-7). This was four: a zero fill
+// of the running maximum, an atomicMax reduction into it, one thread deriving
+// the scale, and the quantise. Now each block of the first launch writes its
+// own maximum to a row of `partial` -- no atomics, so nothing to initialise --
+// and every block of the second finishes the maximum over those rows itself,
+// derives the scale and quantises its slice; block 0 writes the scale the
+// GEMM reads. A maximum does not depend on the order it is taken in, so the
+// scale and every quantised byte are what the four launches produced.
+
+// Rows of `partial`: one per thread of a quantising block, so finishing the
+// maximum there costs each thread one read.
+constexpr int kPartialBlocks = kThreads;
+
+// The maximum of one float per thread over the block; every thread gets it.
+__device__ __forceinline__ float block_max(float a, float* warp_max) {
+    for (int off = 16; off > 0; off >>= 1)
+        a = fmaxf(a, __shfl_down_sync(0xffffffffu, a, off));
+    if ((threadIdx.x & 31) == 0) warp_max[threadIdx.x >> 5] = a;
+    __syncthreads();
+    float total = 0.0f;
+    for (int warp = 0; warp < kThreads / 32; ++warp) total = fmaxf(total, warp_max[warp]);
+    return total;
+}
+
 template <typename T>
-__global__ void amax_kernel(const T* __restrict__ x, int* __restrict__ gmax_bits, int64_t n) {
+__global__ void block_amax_kernel(const T* __restrict__ x, float* __restrict__ partial, int64_t n) {
+    __shared__ float warp_max[kThreads / 32];
     const int64_t stride = (int64_t)gridDim.x * blockDim.x;
     float a = 0.0f;
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
         a = fmaxf(a, fabsf(widen(x[i])));
-    for (int off = 16; off > 0; off >>= 1)
-        a = fmaxf(a, __shfl_down_sync(0xffffffffu, a, off));
-    // amax is non-negative, so the int reinterpretation preserves ordering and atomicMax
-    // on the bit pattern is a correct max on the float.
-    if ((threadIdx.x & 31) == 0)
-        atomicMax(gmax_bits, __float_as_int(a));
+    a = block_max(a, warp_max);
+    if (threadIdx.x == 0) partial[blockIdx.x] = a;
 }
 
-__global__ void scale_from_amax_kernel(const int* __restrict__ gmax_bits,
-                                       float* __restrict__ scale,
-                                       float* __restrict__ inv) {
-    float gmax = __int_as_float(*gmax_bits);
+// The scale an activation maximum gives, and its reciprocal for the quantise.
+__device__ __forceinline__ float scale_from_amax(float gmax, float* inv) {
     // CLAMP DOWN AS WELL AS UP. This clamped only the bottom (1e-12, so an
     // all-zero activation cannot give a 0 scale) and let the top run away.
     //
@@ -96,16 +117,21 @@ __global__ void scale_from_amax_kernel(const int* __restrict__ gmax_bits,
     // which is the difference between one bad pixel and a dead generation.
     if (!isfinite(gmax) || gmax <= 0.0f) gmax = 1.0f;
     gmax = fmaxf(gmax, 1e-12f);
-    const float s    = gmax / kE4M3Max;
-    *scale = s;
-    *inv   = kE4M3Max / gmax;      // == 1/s, computed without a second division
+    *inv = kE4M3Max / gmax;        // == 1/s, computed without a second division
+    return gmax / kE4M3Max;
 }
 
 template <typename T>
 __global__ void quant_dynamic_kernel(const T* __restrict__ x,
                                      __nv_fp8_storage_t* __restrict__ out,
-                                     const float* __restrict__ inv, int64_t n) {
-    const float k = *inv;
+                                     const float* __restrict__ partial, int partial_blocks,
+                                     float* __restrict__ scale, int64_t n) {
+    __shared__ float warp_max[kThreads / 32];
+    // (Every thread reaches the reduction; see block_amax_kernel's note above.)
+    const float gmax = block_max(threadIdx.x < partial_blocks ? partial[threadIdx.x] : 0.0f, warp_max);
+    float k;
+    const float s = scale_from_amax(gmax, &k);
+    if (blockIdx.x == 0 && threadIdx.x == 0) *scale = s;
     const int64_t stride = (int64_t)gridDim.x * blockDim.x;
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
         out[i] = to_e4m3(widen(x[i]) * k);
@@ -123,7 +149,7 @@ __global__ void quant_dynamic_kernel(const T* __restrict__ x,
 template <typename T>
 __global__ void nan_first_kernel(const T* __restrict__ x, int64_t n, int idx,
                                  int* __restrict__ first_bad) {
-    // NO EARLY RETURN before the reduction, for the reason amax_kernel documents:
+    // NO EARLY RETURN before the reduction, for the reason block_amax_kernel documents:
     // a thread that has exited is still named by a full-mask shuffle, which is UB.
     bool bad = false;
     const int64_t stride = (int64_t)gridDim.x * blockDim.x;
@@ -213,8 +239,8 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
     if (x_in.is_meta()) {
         const auto x = x_in.contiguous();
         const auto out = at::empty(x.sizes(), x.options().dtype(c10::kFloat8_e4m3fn));
-        const auto scalars = at::zeros({3}, x.options().dtype(at::kFloat));
-        return {out, scalars.narrow(0, 2, 1)};
+        const auto scratch = at::empty({kPartialBlocks + 1}, x.options().dtype(at::kFloat));
+        return {out, scratch.narrow(0, kPartialBlocks, 1)};
     }
     check_in(x_in);
     auto x = x_in.contiguous();
@@ -225,41 +251,36 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     const int64_t n = x.numel();
-    const int blocks = blocks_for(n);
+    const int partial_blocks = std::min(blocks_for(n), kPartialBlocks);
+    // The quantising blocks each finish the maximum first (one read and a
+    // block reduction per thread), so a thread there takes several elements
+    // rather than one.
+    const int quant_blocks = blocks_for((n + 7) / 8);
 
-    // One invocation owns all three scalar addresses. The returned scale view
-    // retains this allocation until its last GEMM consumer has completed; no
-    // thread-local storage or fixed-size reuse ring crosses stage boundaries.
-    auto scalars = at::zeros({3}, f32);
-    auto gmax = scalars.narrow(0, 0, 1).view(at::kInt);
-    auto inv = scalars.narrow(0, 1, 1);
-    auto scale = scalars.narrow(0, 2, 1);
-
-    if (x.scalar_type() == at::kBFloat16) {
-        amax_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()),
-            gmax.data_ptr<int>(), n);
-    } else {
-        amax_kernel<__half><<<blocks, kThreads, 0, stream>>>(
-            reinterpret_cast<const __half*>(x.const_data_ptr()),
-            gmax.data_ptr<int>(), n);
-    }
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-
-    scale_from_amax_kernel<<<1, 1, 0, stream>>>(
-        gmax.const_data_ptr<int>(), scale.data_ptr<float>(), inv.data_ptr<float>());
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    // One invocation owns the rows of per-block maxima and the scale. The
+    // returned scale view retains this allocation until its last GEMM
+    // consumer has completed; no thread-local storage or fixed-size reuse
+    // ring crosses stage boundaries. Nothing here needs initialising: the
+    // first launch writes every row the second reads.
+    auto scratch = at::empty({kPartialBlocks + 1}, f32);
+    auto scale = scratch.narrow(0, kPartialBlocks, 1);
 
     if (x.scalar_type() == at::kBFloat16) {
-        quant_dynamic_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+        block_amax_kernel<__nv_bfloat16><<<partial_blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()), scratch.data_ptr<float>(), n);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        quant_dynamic_kernel<__nv_bfloat16><<<quant_blocks, kThreads, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()),
             reinterpret_cast<__nv_fp8_storage_t*>(out.data_ptr()),
-            inv.const_data_ptr<float>(), n);
+            scratch.const_data_ptr<float>(), partial_blocks, scale.data_ptr<float>(), n);
     } else {
-        quant_dynamic_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        block_amax_kernel<__half><<<partial_blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<const __half*>(x.const_data_ptr()), scratch.data_ptr<float>(), n);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        quant_dynamic_kernel<__half><<<quant_blocks, kThreads, 0, stream>>>(
             reinterpret_cast<const __half*>(x.const_data_ptr()),
             reinterpret_cast<__nv_fp8_storage_t*>(out.data_ptr()),
-            inv.const_data_ptr<float>(), n);
+            scratch.const_data_ptr<float>(), partial_blocks, scale.data_ptr<float>(), n);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {out, scale};
@@ -461,8 +482,7 @@ void count_nonfinite(const at::Tensor& t, at::Tensor& counter, int slot) {
 namespace foxburrow::fp8 {
 namespace {
 // Max |x| into out[slot], as an ordered int bit-pattern (amax is non-negative,
-// so atomicMax on the bits is a correct max on the float — same trick
-// amax_kernel uses).
+// so atomicMax on the bits is a correct max on the float).
 template <typename T>
 __global__ void amax_slot_kernel(const T* __restrict__ x, int64_t n, int slot,
                                  int* __restrict__ out) {

@@ -217,11 +217,14 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.dataset_sha256 = field<std::string>(p, "dataset_sha256", "");
     out.output_name = field<std::string>(p, "output_name", "");
     out.epochs = field<int>(p, "epochs", out.epochs);
+    out.max_steps = field<int>(p, "max_steps", 0);
+    out.prior_weight = field<double>(section(p, "regularisation"), "weight", out.prior_weight);
     out.repeats = field<int>(p, "repeats", out.repeats);
     out.batch = field<int>(p, "batch", out.batch);
     out.resolution = field<int>(p, "resolution", out.family == ModelFamily::Anima ? 1024 : 1024);
     out.flip = field<bool>(p, "flip", out.flip);
     out.seed = field<std::uint64_t>(p, "seed", 0);
+    out.deterministic = field<bool>(p, "deterministic", false);
     out.segment_steps = field<int>(p, "segment_steps", 0);
     out.resume_job = field<std::string>(section(p, "resume"), "job", "");
     {
@@ -281,6 +284,8 @@ TrainParams parse_train_params(const nlohmann::json& p) {
 
     const auto& noise = section(p, "noise");
     out.noise.offset = field<double>(noise, "offset", 0.0);
+    out.noise.multires_iterations = field<int>(noise, "multires_iterations", 0);
+    out.noise.multires_discount = field<double>(noise, "multires_discount", out.noise.multires_discount);
     out.noise.min_snr_gamma = field<double>(noise, "min_snr_gamma", out.noise.min_snr_gamma);
     out.noise.timestep = field<std::string>(noise, "timestep",
         out.family == ModelFamily::Anima ? "sigmoid" : "uniform");
@@ -323,6 +328,13 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     if (out.samples.size() > 16) bad("at most 16 sample prompts");
     if (out.sample_every_epochs < 0) bad("sample_every_epochs out of range");
     if (out.epochs < 1 || out.epochs > 10000) bad("epochs out of range");
+    if (out.max_steps < 0 || out.max_steps > 10000000) bad("max_steps out of range");
+    if (out.prior_weight < 0.0 || out.prior_weight > 100.0) bad("regularisation weight out of range");
+    if (out.noise.offset < 0.0 || out.noise.offset > 1.0) bad("noise offset out of range");
+    if (out.noise.multires_iterations < 0 || out.noise.multires_iterations > 16)
+        bad("multires_iterations out of range");
+    if (!(out.noise.multires_discount > 0.0) || out.noise.multires_discount > 1.0)
+        bad("multires_discount out of range");
     if (out.repeats < 1 || out.repeats > 1000) bad("repeats out of range");
     if (out.batch < 1 || out.batch > 64) bad("batch out of range");
     if (out.resolution < 256 || out.resolution > 2048) bad("resolution out of range");
@@ -403,6 +415,7 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
         image.width = field<int>(entry, "width", 0);
         image.height = field<int>(entry, "height", 0);
         image.repeats = field<int>(entry, "repeats", 0);
+        image.regularisation = field<bool>(entry, "regularisation", false);
         if (const auto captions = entry.find("captions"); captions != entry.end() && captions->is_array())
             image.captions = captions->get<std::vector<std::string>>();
         else if (const auto caption = entry.find("caption"); caption != entry.end() && caption->is_string())
@@ -448,18 +461,46 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
         dataset.buckets[static_cast<std::size_t>(slot->second)].images.push_back(static_cast<int>(index));
     }
 
+    // How often each image is used per epoch. Training images: their repeats.
+    // Regularisation images: together as many uses as the training images
+    // have, each first at its own repeats and then one more at a time in
+    // manifest order, as the reference trainers balance them.
+    std::vector<int> uses(dataset.images.size(), 0);
+    std::int64_t training_uses = 0;
+    for (std::size_t index = 0; index < dataset.images.size(); ++index) {
+        const auto& image = dataset.images[index];
+        if (image.regularisation) continue;
+        uses[index] = image.repeats > 0 ? image.repeats : params.repeats;
+        training_uses += uses[index];
+    }
+    if (training_uses == 0)
+        throw std::runtime_error("invalid training dataset: every image is a regularisation image");
+    if (params.prior_weight > 0.0) {
+        std::vector<std::size_t> regular;
+        for (std::size_t index = 0; index < dataset.images.size(); ++index)
+            if (dataset.images[index].regularisation) regular.push_back(index);
+        std::int64_t assigned = 0;
+        for (bool first = true; !regular.empty() && assigned < training_uses; first = false) {
+            for (const auto index : regular) {
+                const auto& image = dataset.images[index];
+                const int step = first ? (image.repeats > 0 ? image.repeats : params.repeats) : 1;
+                uses[index] += step;
+                assigned += step;
+                if (assigned >= training_uses) break;
+            }
+        }
+    }
+
     // The whole run's steps, fixed by the seed: which images, which caption
     // variant, which flips and which noise seed every optimizer step uses.
     std::uint64_t step_number = 0;
-    for (int epoch = 0; epoch < params.epochs; ++epoch) {
+    const auto wanted = static_cast<std::size_t>(std::max(0, params.max_steps));
+    for (int epoch = 0; wanted ? dataset.steps.size() < wanted : epoch < params.epochs; ++epoch) {
         std::vector<TrainStep> epoch_steps;
         for (std::size_t b = 0; b < dataset.buckets.size(); ++b) {
             std::vector<int> order;
-            for (const int image : dataset.buckets[b].images) {
-                const int repeats = dataset.images[static_cast<std::size_t>(image)].repeats > 0
-                    ? dataset.images[static_cast<std::size_t>(image)].repeats : params.repeats;
-                order.insert(order.end(), static_cast<std::size_t>(repeats), image);
-            }
+            for (const int image : dataset.buckets[b].images)
+                order.insert(order.end(), static_cast<std::size_t>(uses[static_cast<std::size_t>(image)]), image);
             std::mt19937_64 rng(mix(params.seed ^ mix(static_cast<std::uint64_t>(epoch) * 1000003ULL + b)));
             std::shuffle(order.begin(), order.end(), rng);
             for (std::size_t begin = 0; begin < order.size(); begin += static_cast<std::size_t>(params.batch)) {
@@ -489,6 +530,7 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
             ++step_number;
         }
     }
+    if (wanted && dataset.steps.size() > wanted) dataset.steps.resize(wanted);
     return dataset;
 }
 
@@ -509,7 +551,10 @@ std::vector<std::string> train_caption_variants(const TrainParams& params, const
             std::shuffle(tags.begin() + static_cast<std::ptrdiff_t>(keep), tags.end(), rng);
         }
         std::string text = tag_caption ? join_tags(tags) : base;
-        if (!params.trigger.empty()) text = text.empty() ? params.trigger : params.trigger + ", " + text;
+        // A regularisation image teaches what the class looks like without
+        // the trigger: its caption stays as supplied.
+        if (!params.trigger.empty() && !image.regularisation)
+            text = text.empty() ? params.trigger : params.trigger + ", " + text;
         variants.push_back(std::move(text));
     }
     return variants;

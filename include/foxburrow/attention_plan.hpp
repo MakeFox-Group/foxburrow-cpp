@@ -22,6 +22,9 @@ struct AttentionGeometry {
     // Storage for normalizing non-contiguous inputs is explicitly funded.
     bool normalize_inputs = true;
     bool requires_lse = false;
+    // A training request's `deterministic` (train::DeterministicScope): the
+    // memory-efficient backend is not offered.
+    bool deterministic = false;
 };
 
 enum class AttentionBackend { Empty, Flash, Efficient, Math };

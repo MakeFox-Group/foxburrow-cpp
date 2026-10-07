@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive a LoRA training job through the burrow's real protocol.
 
-  pack   <image-dir> <out.fbds>     build a dataset container from images + captions
+  pack   <image-dir> <out.fbds> [--reg <dir>]   build a dataset container from images + captions
   run    <dataset.fbds> <params.json> [--url ...] [--out result.safetensors]
 
 A caption for image `x.png` is read from `x.txt` (one caption per line; several
@@ -25,10 +25,13 @@ MAGIC = b"FBDS1\n"
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
-def pack(image_dir: Path, out: Path) -> str:
+def pack(image_dir: Path, out: Path, regularisation_dir: Path | None = None) -> str:
     from PIL import Image
     images, blob = [], bytearray()
-    for path in sorted(image_dir.iterdir()):
+    sources = [(path, False) for path in sorted(image_dir.iterdir())]
+    if regularisation_dir:
+        sources += [(path, True) for path in sorted(regularisation_dir.iterdir())]
+    for path, regularisation in sources:
         if path.suffix.lower() not in IMAGE_SUFFIXES:
             continue
         data = path.read_bytes()
@@ -44,8 +47,11 @@ def pack(image_dir: Path, out: Path) -> str:
         caption_file = path.with_suffix(".txt")
         captions = [line.strip() for line in caption_file.read_text().splitlines() if line.strip()] \
             if caption_file.exists() else [""]
-        images.append({"offset": len(blob), "length": len(data), "width": width,
-                       "height": height, "captions": captions})
+        entry = {"offset": len(blob), "length": len(data), "width": width,
+                 "height": height, "captions": captions}
+        if regularisation:
+            entry["regularisation"] = True
+        images.append(entry)
         blob.extend(data)
     if not images:
         raise SystemExit(f"no images in {image_dir}")
@@ -170,6 +176,8 @@ def main() -> int:
     p = sub.add_parser("pack")
     p.add_argument("image_dir", type=Path)
     p.add_argument("out", type=Path)
+    p.add_argument("--reg", type=Path, default=None, metavar="DIR",
+                   help="regularisation (prior-preservation) images, captioned the same way")
     r = sub.add_parser("run")
     r.add_argument("dataset", type=Path)
     r.add_argument("params", type=Path)
@@ -181,7 +189,7 @@ def main() -> int:
                    help="continue from the committed state of this job id")
     args = parser.parse_args()
     if args.command == "pack":
-        pack(args.image_dir, args.out)
+        pack(args.image_dir, args.out, args.reg)
         return 0
     endpoint = urlparse(args.url)
     digest = upload(args.dataset, f"http://{endpoint.netloc}")

@@ -37,7 +37,9 @@ struct TrainAdapterSpec {
     int lokr_factor = 8;
     // Which base modules receive an adapter: attn, ff, proj, and for SDXL
     // conv (the residual blocks' and resamplers' convolutions; a low-rank
-    // pair with the layer's own kernel, lora and locon types only).
+    // pair with the layer's own kernel, lora and locon types only) and te
+    // (both text encoders' attention and MLP linears; they then run inside
+    // every step instead of being cached).
     std::vector<std::string> targets{"attn", "ff", "proj"};
     int conv_rank = 0;                     // 0 = rank
     double conv_alpha = 0.0;               // 0 = alpha
@@ -47,6 +49,7 @@ struct TrainOptimizerSpec {
     // adamw | adamw_schedulefree | prodigy | adopt | adafactor | came
     std::string name = "adamw";
     double lr = 1e-4;                      // prodigy: a multiplier of its own step size, normally 1
+    double te_lr = 0.0;                    // text-encoder adapters' rate; 0 = lr
     double weight_decay = 0.01;
     // Defaults are AdamW's; a request that leaves them out gets the named
     // optimizer's own (ADOPT: beta2 0.9999, eps 1e-6; Adafactor and CAME:
@@ -67,7 +70,11 @@ struct TrainOptimizerSpec {
 };
 
 struct TrainNoiseSpec {
-    double offset = 0.0;                   // SDXL noise offset
+    double offset = 0.0;                   // noise offset: per-channel constant added to the noise
+    // Multi-resolution ("pyramid") noise: this many coarser noise fields are
+    // upsampled onto the noise, each weighted discount^level; 0 = off.
+    int multires_iterations = 0;
+    double multires_discount = 0.3;
     double min_snr_gamma = 5.0;            // SDXL; 0 disables
     std::string timestep = "uniform";      // SDXL: uniform. Anima: sigmoid | uniform | shift
     double sigmoid_scale = 1.0;            // Anima sigmoid sampler
@@ -94,6 +101,12 @@ struct TrainParams {
     TrainOptimizerSpec optimizer;
     TrainNoiseSpec noise;
     int epochs = 10;
+    // When set, the run is this many optimizer steps: as many epochs as that
+    // takes, the last one cut short. `epochs` is then ignored.
+    int max_steps = 0;
+    // Loss weight of regularisation images. Each epoch uses as many of them
+    // (cycled in manifest order) as it uses training images; 0 leaves them out.
+    double prior_weight = 1.0;
     int repeats = 1;                       // default per-image repeats
     int batch = 1;
     int resolution = 1024;                 // bucket area is resolution^2
@@ -106,6 +119,10 @@ struct TrainParams {
     double caption_dropout = 0.05;
     int max_chunks = 3;                    // SDXL: 77-token chunks per caption
     std::uint64_t seed = 0;
+    // The same request trains to the same bytes: operators with a choice
+    // take their order-independent variant (train::DeterministicScope). The
+    // steps a run takes are fixed by `seed` either way.
+    bool deterministic = false;
     int segment_steps = 0;                 // 0 = from [training] / observed step time
     std::vector<TrainSample> samples;
     bool sample_baseline = true;           // also render every sample without the adapter
@@ -126,6 +143,9 @@ struct TrainImage {
     int width = 0, height = 0;             // source pixels
     std::vector<std::string> captions;
     int repeats = 0;                       // 0 = TrainParams::repeats
+    // A regularisation (prior-preservation) image: trained with its own
+    // caption, without the trigger, at TrainParams::prior_weight.
+    bool regularisation = false;
     int bucket = -1;
     int crop_left = 0, crop_top = 0;       // in the resized image, for SDXL size conditioning
     int resized_width = 0, resized_height = 0;
@@ -188,10 +208,20 @@ struct TrainSlot {
     std::vector<std::int64_t> shape;
     std::int64_t offset = 0;               // elements into the flat vector
     bool decay = true;
+    // This tensor's learning rate as a multiple of the request's (a text
+    // encoder's adapters train at optimizer.te_lr).
+    double lr_scale = 1.0;
 };
 
+// Which frozen model of the family an adapter sits on.
+enum class TrainComponent : int { Denoiser = 0, ClipL = 1, ClipG = 2 };
+
 struct TrainAdapterEntry {
-    std::string module;                    // module path inside the denoiser
+    TrainComponent component = TrainComponent::Denoiser;
+    // Module path inside that component. CLIP-G keeps q, k and v as one fused
+    // projection: its three adapters are named by the attention module's path
+    // with "#q", "#k" or "#v" appended.
+    std::string module;
     std::string stem;                      // file key stem
     std::int64_t in = 0, out = 0;          // the adapted layer's weight is [out, in]
     std::int64_t kernel = 0;               // convolution: [out, in, kernel, kernel]; 0 for a linear layer
@@ -291,6 +321,7 @@ struct TrainingTuning {
     bool cuda_graph = false;               // offer the captured-step alternatives ([training] cuda_graph)
     bool pool_trace = false;               // diagnostic: [train-pool] block-size histograms, plan and stage
     bool optimizer_kernel = true;          // the fused optimizer update on a card ([training] optimizer_kernel)
+    bool step_digest = false;              // diagnostic: [train-step-digest] of every step's tensors
 };
 TrainingTuning& training_tuning();
 

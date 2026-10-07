@@ -106,8 +106,8 @@ struct NanTrace {
     // three of them were already covered: x_fp8 by the birthplace trace, and
     // both weight tensors by the WEIGHT SCAN. x_scale was not, and on the
     // CALIBRATING path it does not come from the epoch-guarded per-lane cache
-    // that DEVICE SCALE SCAN inspects -- it comes from quantize_dynamic's ring,
-    // written by scale_from_amax_kernel through shared gmax/inv buffers.
+    // that DEVICE SCALE SCAN inspects -- it comes from quantize_dynamic, which
+    // writes it from its quantising launch into that call's own allocation.
     //
     // So "weights clean, input clean, scales intact, NaN out" was never the
     // contradiction it read as: the one operand that could carry the corruption

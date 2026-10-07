@@ -109,6 +109,22 @@ private:
     bool previous_;
 };
 
+// A training request's `deterministic`: while set on a thread, operators that
+// have a choice take the variant whose result does not depend on scheduling
+// (cuDNN's deterministic convolution engines; never the memory-efficient
+// attention, whose backward accumulates with atomics). The planning replay
+// and the stage both run under it, so the plan declares what executes.
+class DeterministicScope {
+public:
+    explicit DeterministicScope(bool enabled) noexcept;
+    ~DeterministicScope();
+    DeterministicScope(const DeterministicScope&) = delete;
+    DeterministicScope& operator=(const DeterministicScope&) = delete;
+    static bool enabled() noexcept;
+private:
+    bool previous_;
+};
+
 // Registers the managed backward operators (convolution backward on CUDA and
 // Meta, and Meta mirrors of the stock backward kernels). Called once at boot,
 // beside install_managed_convolutions and install_meta_operator_planning.

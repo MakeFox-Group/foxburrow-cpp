@@ -1981,6 +1981,38 @@ what remains.
     free and walked those blocks each time: a training step frees about
     twenty thousand tensors, and fp8 training ran at 920-1,120 ms/step
     against 290. With the check it is 313-344.
+44. **Request options added from §2**: regularisation images (manifest flag
+    `regularisation`; each epoch uses as many of them as training images,
+    balanced as the reference trainers do; their captions get no trigger;
+    `regularisation.weight` is their loss weight, 0 leaves them out),
+    multi-resolution noise (`noise.multires_iterations`, `multires_discount`,
+    after the noise offset, as in the reference), and `max_steps` (the run is
+    that many steps; `epochs` is then ignored). `train_client.py pack --reg`.
+45. **`deterministic`** (`train::DeterministicScope`). Measured with
+    `[training] step_digest`, which runs a step's forward and backward three
+    times from one state and compares digests: the forward repeats bit for
+    bit; the backward did not, in either family. The cause is the attention
+    kernels' backward (flash and memory-efficient both accumulate with
+    atomics). A deterministic request therefore takes the matrix-form
+    attention, cuDNN's deterministic engines, and offers only the
+    checkpointed plan (the matrix form keeps a [heads, tokens, tokens] fp32
+    matrix per attention, and a retry must not land on another alternative).
+    With that every step is `repeatable=true` on SDXL and Anima. Cost: the
+    matrix-form attention is several times slower than flash.
+    **What it does not give**: two separate jobs of one request do not
+    produce the same file, because their caches differ. On one card, in one
+    process, SDXL's latent and text caches came out as one of two byte
+    patterns per bucket across runs and Anima's latents differed every run
+    (contexts were identical). Not yet traced. The guarantee is the one §6
+    asks for: a retry of a segment from the same committed state and the same
+    host caches gives the same bytes.
+46. **Logged for comparison**: every cache stage logs a digest of what it
+    cached and every segment a digest of the state it commits.
+47. **K-7**: `fp8::quantize_dynamic` is two launches (per-block maxima, then
+    each quantising block finishes the maximum, derives the scale and
+    quantises; block 0 writes the scale) instead of four. A maximum does not
+    depend on order, so the bytes are unchanged. Also used by generation
+    (LTX, Gemma, fp8 calibration).
 
 ### 8.2 What exists
 
@@ -2017,7 +2049,10 @@ what remains.
 | K-11 noise/target and loss kernels | done (8.1.39); verified live on Anima (flow), SDXL epsilon and SDXL v-prediction |
 | fp8 frozen base (WP-14) | done for SDXL by per-layer decode + stock GEMM (8.1.41), same speed as the 16-bit base; Anima waits on generation planning its fp8 (8.1.42) |
 | Multi-shape segments' pool (8.1.27) | done by prewarming (8.1.40) |
-| K-3 RMSNorm changes, K-7 fp8 quantise in two launches, K-9 owned fp8-weight GEMM, K-12 SageBwd, K-13 | not started |
+| Regularisation images, multires noise, `max_steps`, `deterministic` (8.1.44, 8.1.45) | done |
+| K-7 fp8 quantise in two launches | done (8.1.47) |
+| K-3 RMSNorm changes, K-9 owned fp8-weight GEMM, K-12 SageBwd, K-13 | not started |
+| Per-group learning rates (denoiser / text encoder / LLM adapter) | not started |
 | LoCon (SDXL convolutions, any kernel) | done (8.1.32); no backward-filter plan needed |
 | Text-encoder adapters | not started |
 | DoRA (linear layers) | done: trains, plan exact, merged deltas compared at export |

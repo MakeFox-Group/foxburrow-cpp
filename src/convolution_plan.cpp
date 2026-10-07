@@ -4,6 +4,7 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/shared_module_guard.hpp"
+#include "foxburrow/train_autograd.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -608,7 +609,8 @@ at::Tensor convolution(const at::Tensor& input, const at::Tensor& weight,
     geometry.input_alignment = convolution_tensor_alignment(input);
     geometry.weight_alignment = convolution_tensor_alignment(normalized_weight);
     geometry.padding = padding.vec(); geometry.stride = stride.vec(); geometry.dilation = dilation.vec();
-    geometry.groups = groups; geometry.dtype = input.scalar_type(); geometry.deterministic = deterministic;
+    geometry.groups = groups; geometry.dtype = input.scalar_type();
+    geometry.deterministic = deterministic || train::DeterministicScope::enabled();
     geometry.allow_tf32 = allow_tf32; geometry.transposed = transposed;
     geometry.output_padding = output_padding.empty() ? std::vector<std::int64_t>{0} : output_padding.vec();
     const auto device = input.device().index();

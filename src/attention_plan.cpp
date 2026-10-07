@@ -40,7 +40,7 @@ bool same_geometry(const AttentionGeometry& a, const AttentionGeometry& b) {
         a.query_width == b.query_width && a.value_width == b.value_width &&
         a.dtype == b.dtype && a.causal == b.causal && a.has_mask == b.has_mask &&
         a.boolean_mask == b.boolean_mask && a.gqa == b.gqa && a.mask_shape == b.mask_shape
-        && a.requires_lse == b.requires_lse;
+        && a.requires_lse == b.requires_lse && a.deterministic == b.deterministic;
 }
 std::vector<std::int64_t> mask_shape(const AttentionGeometry& g) {
     if (g.mask_shape.empty() || g.mask_shape.size() > 4)
@@ -215,6 +215,7 @@ AttentionGeometry geometry_of(const at::Tensor& q, const at::Tensor& k,
     result.query_tokens = q.size(2); result.key_tokens = k.size(2);
     result.query_width = q.size(3); result.value_width = v.size(3);
     result.dtype = q.scalar_type(); result.causal = causal; result.gqa = gqa;
+    result.deterministic = train::DeterministicScope::enabled();
     result.has_mask = mask && mask->defined();
     if (result.has_mask) {
         if (mask->device() != q.device()) throw std::invalid_argument("attention mask device mismatch");
@@ -270,7 +271,10 @@ std::shared_ptr<const AttentionPlan> prepare_attention(int device,
     const auto k = metadata(device, {g.batch, g.kv_heads, g.key_tokens, g.query_width}, g.dtype);
     const auto v = metadata(device, {g.batch, g.kv_heads, g.key_tokens, g.value_width}, g.dtype);
     sdp::sdp_params parameters{q, k, v, {}, 0.0, g.causal, g.gqa};
-    if (!g.has_mask && !query_tile && g.query_width == g.value_width &&
+    // (A deterministic request takes neither kernel backend: both accumulate
+    // their backward with atomics, measured as a step whose forward repeats
+    // bit for bit and whose gradient does not.)
+    if (!g.deterministic && !g.has_mask && !query_tile && g.query_width == g.value_width &&
         g.query_width % 8 == 0 && sdp::can_use_flash_attention(parameters, false)) {
         plan->backend_ = AttentionBackend::Flash;
         for (const auto count : flash_allocations(g, device)) reserve_buffer(count);
@@ -283,7 +287,8 @@ std::shared_ptr<const AttentionPlan> prepare_attention(int device,
     parameters.enable_gqa = false;
     const auto native = efficient_attention_storage(device, g.dtype, g.query_width,
         g.value_width, g.query_tokens, g.key_tokens, g.has_mask);
-    if (!query_tile && native.supported && sdp::can_use_mem_efficient_attention(parameters, false)) {
+    if (!query_tile && !g.deterministic && native.supported
+        && sdp::can_use_mem_efficient_attention(parameters, false)) {
         plan->backend_ = AttentionBackend::Efficient;
         if (native.accumulator)
             reserve_buffer(bytes({g.batch, g.heads, g.query_tokens, g.value_width}, sizeof(float)));

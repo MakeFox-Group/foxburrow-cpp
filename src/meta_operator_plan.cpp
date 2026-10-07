@@ -3,6 +3,7 @@
 #include "foxburrow/convolution_layout.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/size_class.hpp"
+#include "foxburrow/train_autograd.hpp"
 #include <ATen/ATen.h>
 #include <ATen/ScalarOps.h>
 #include <ATen/ops/resize_native.h>
@@ -269,7 +270,8 @@ at::Tensor convolution_meta_impl(const at::Tensor& input, const at::Tensor& weig
         geometry.dilation = dilation.vec(); geometry.output_padding = output_padding.vec();
         geometry.transposed = transposed; geometry.groups = groups;
         geometry.dtype = input.scalar_type();
-        geometry.deterministic = at::globalContext().deterministicCuDNN();
+        geometry.deterministic = at::globalContext().deterministicCuDNN()
+            || train::DeterministicScope::enabled();
         geometry.allow_tf32 = at::globalContext().allowTF32CuDNN();
         // PyTorch presents Conv1d to cuDNN as a 2-D convolution with a
         // singleton leading spatial axis.  The metadata boundary runs before

@@ -968,6 +968,7 @@ int main(int argc, char** argv) {
                 ini.training.pool_trace ? static_cast<std::size_t>(ini.training.pool_trace_mib) << 20 : 0);
             foxburrow::train::set_kernel_checks(ini.training.kernel_check);
             training.optimizer_kernel = ini.training.optimizer_kernel;
+            training.step_digest = ini.training.step_digest;
             foxburrow::train::set_optimizer_checks(ini.training.optimizer_check);
             foxburrow::set_train_data_root(ini.training.dir.empty()
                 ? ini.dirs.cache / "train" : ini.training.dir);

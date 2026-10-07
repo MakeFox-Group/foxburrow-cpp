@@ -150,6 +150,45 @@ std::int64_t elements(const std::vector<std::int64_t>& shape) {
     return count;
 }
 
+// A short digest of host tensors' bytes, in order: what two runs of one
+// request are compared by (the caches a run builds, the state each segment
+// commits). Undefined tensors are skipped.
+std::string tensor_digest(const std::vector<torch::Tensor>& tensors) {
+    std::string bytes;
+    for (const auto& tensor : tensors) {
+        if (!tensor.defined()) continue;
+        const auto host = tensor.contiguous();
+        bytes.append(static_cast<const char*>(host.const_data_ptr()), host.nbytes());
+    }
+    return payload_hash_of(bytes).digest.hex().substr(0, 16);
+}
+
+// One bucket's latent cache, as a line two runs can be compared by.
+void log_latent_cache(const TrainJob& job, const std::vector<int>& images, int width, int height) {
+    std::vector<torch::Tensor> cached;
+    {
+        std::lock_guard lock(job.run()->mu);
+        for (const int index : images) {
+            cached.push_back(job.run()->latents[static_cast<std::size_t>(index)]);
+            if (job.run()->latents_flipped.size() > static_cast<std::size_t>(index))
+                cached.push_back(job.run()->latents_flipped[static_cast<std::size_t>(index)]);
+        }
+    }
+    spdlog::info("[train] job={} cached latents {}x{} images={} digest={}", job.id(), width, height,
+                 images.size(), tensor_digest(cached));
+}
+
+// The text rows a cache stage produced, likewise.
+void log_text_cache(const TrainJob& job, const char* what, const std::vector<std::vector<TrainRun::TextRow>>& text) {
+    std::vector<torch::Tensor> cached;
+    for (const auto& variants : text)
+        for (const auto& row : variants) {
+            cached.push_back(row.sequence);
+            cached.push_back(row.pooled);
+        }
+    spdlog::info("[train] job={} cached {} rows={} digest={}", job.id(), what, cached.size(), tensor_digest(cached));
+}
+
 // A segment's plan alternatives differ in whether blocks are checkpointed; the
 // committed plan's representation says which one the stage must run.
 constexpr const char* kCheckpointTag = ":checkpoint=";
@@ -305,13 +344,13 @@ void check_loss_kernels(const StepObjective& objective, const StepInputs& inputs
 // (state.status), so the same launches serve every step of one batch shape
 // and the host waits for none of them. That makes this the region a CUDA
 // graph captures, and it is the one body a plan replays and a segment runs.
-void train_step(const TrainOptimizerSpec& optimizer, const TrainState& layout,
-    train::DeviceState& state, const std::unordered_map<std::string, const void*>& modules,
-    c10::ScalarType dtype, const StepInputs& inputs, const StepObjective& objective) {
-    if (inputs.size() < kStepCommon) throw std::logic_error("a training step is missing its common inputs");
-    // The stock reductions a step runs (the engine's own included) take
-    // staging storage on the card; a replay declares it.
-    StockReductionMirror reductions;
+//
+// step_gradient is everything before the update: it leaves the step's
+// gradient in state.grads and returns the loss. `digests`, when given,
+// receives digests of the prediction and of that gradient.
+at::Tensor step_gradient(const TrainState& layout, train::DeviceState& state,
+    const std::unordered_map<std::string, const void*>& modules, c10::ScalarType dtype,
+    const StepInputs& inputs, const StepObjective& objective, std::string* digests = nullptr) {
     at::Tensor value;
     {
         train::StageThreadAutograd autograd;
@@ -354,7 +393,36 @@ void train_step(const TrainOptimizerSpec& optimizer, const TrainState& layout,
         if (!prediction.requires_grad())
             throw std::logic_error("a training step's prediction does not depend on any adapter");
         prediction.backward(result.gradient);
+        if (digests) {
+            const torch::Device cpu(torch::kCPU);
+            *digests = "prediction=" + tensor_digest({transfer_prepared_tensor(prediction.detach(), cpu)})
+                + " gradient=" + tensor_digest({transfer_prepared_tensor(state.grads, cpu)});
+        }
     }
+    return value;
+}
+
+void train_step(const TrainOptimizerSpec& optimizer, const TrainState& layout,
+    train::DeviceState& state, const std::unordered_map<std::string, const void*>& modules,
+    c10::ScalarType dtype, const StepInputs& inputs, const StepObjective& objective) {
+    if (inputs.size() < kStepCommon) throw std::logic_error("a training step is missing its common inputs");
+    // The stock reductions a step runs (the engine's own included) take
+    // staging storage on the card; a replay declares it.
+    StockReductionMirror reductions;
+    if (training_tuning().step_digest && !inputs[kStepClean].is_meta()) {
+        // [training] step_digest: the step's forward and backward run three
+        // times from the same state and inputs. The digests say whether two
+        // runs of one request agree step by step, and `repeatable` whether
+        // the step itself gives the same bytes twice on this card.
+        std::string first, second;
+        step_gradient(layout, state, modules, dtype, inputs, objective, &first);
+        state.grads.zero_();
+        step_gradient(layout, state, modules, dtype, inputs, objective, &second);
+        state.grads.zero_();
+        spdlog::info("[train-step-digest] {} repeatable={}{}", first, first == second,
+                     first == second ? "" : " (second pass: " + second + ")");
+    }
+    const auto value = step_gradient(layout, state, modules, dtype, inputs, objective);
     train::optimizer_step(optimizer, state, value);
 }
 
@@ -377,6 +445,37 @@ struct ShapeGraph {
     bool ready = false;
     bool abandoned = false;
 };
+
+// A step's noise for latents of `sizes` (fp32 on the card), from the step's
+// seed: unit Gaussian, plus the request's noise offset (one constant per
+// sample and channel) and multi-resolution noise (coarser Gaussian fields
+// upsampled onto it, weighted discount^level, the sum rescaled to unit
+// deviation), in that order, as the reference trainers apply them.
+at::Tensor training_noise(const TrainNoiseSpec& spec, at::IntArrayRef sizes, const TrainStep& step,
+                          const torch::Device& device) {
+    auto generator = make_job_generator(device, step.seed);
+    const auto fp32 = at::TensorOptions().device(device).dtype(at::kFloat);
+    auto noise = at::randn(sizes, generator, fp32);
+    const auto batch = sizes[0], channels = sizes[1], height = sizes[2], width = sizes[3];
+    if (spec.offset > 0.0)
+        noise = noise + spec.offset * at::randn({batch, channels, 1, 1}, generator, fp32);
+    if (spec.multires_iterations > 0) {
+        // Each level is coarser by a factor drawn between 2 and 4 per level.
+        std::mt19937_64 rng(step.seed ^ 0x9d2c5680a11ce5ULL);
+        std::uniform_real_distribution<double> factor(2.0, 4.0);
+        for (int level = 0; level < spec.multires_iterations; ++level) {
+            const double shrink = std::pow(factor(rng), level);
+            const auto h = std::max<std::int64_t>(1, static_cast<std::int64_t>(static_cast<double>(height) / shrink));
+            const auto w = std::max<std::int64_t>(1, static_cast<std::int64_t>(static_cast<double>(width) / shrink));
+            const auto coarse = at::randn({batch, channels, h, w}, generator, fp32);
+            noise = noise + at::upsample_bilinear2d(coarse, {height, width}, /*align_corners=*/false)
+                * std::pow(spec.multires_discount, level);
+            if (h == 1 || w == 1) break;
+        }
+        noise = noise / noise.std();
+    }
+    return noise;
+}
 
 // Grows the current workspace pool to hold blocks of `sizes`: allocates them
 // all, then releases them into the pool's cache. The same on a card and in a
@@ -572,14 +671,15 @@ void run_training_steps(const TrainJob& job, torch::nn::Module& denoiser, const 
     // The committed state goes to disk before it is published, so a claim
     // that resumes this job never finds a step the file does not hold.
     train::write_train_state(job.id(), params, host);
+    const auto digest = tensor_digest({host.params});
     std::lock_guard lock(run->mu);
     if (std::find(run->files.begin(), run->files.end(), train::train_state_path(job.id())) == run->files.end())
         run->files.push_back(train::train_state_path(job.id()));
     run->state = std::move(host);
     run->segment_step_ms.push_back(elapsed_ms / std::max(1, end - begin));
     note_train_step_ms(params, run->segment_step_ms.back());
-    spdlog::info("[train] job={} segment steps={}..{} elapsed_ms={:.0f} ms_per_step={:.1f} cuda={}",
-                 job.id(), begin, end, elapsed_ms, run->segment_step_ms.back(), cuda_index);
+    spdlog::info("[train] job={} segment steps={}..{} elapsed_ms={:.0f} ms_per_step={:.1f} cuda={} state={}",
+                 job.id(), begin, end, elapsed_ms, run->segment_step_ms.back(), cuda_index, digest);
 }
 
 // ---------------------------------------------------------------------------
@@ -738,6 +838,8 @@ public:
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         const auto job = train_job_for(*this);
+        // A deterministic request's latents are encoded deterministically too.
+        train::DeterministicScope deterministic(job->train().deterministic);
         auto request = train_request(*job);
         const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
         if (!prepared || !prepared->metadata_ready) return {};
@@ -772,6 +874,7 @@ public:
     }
     void run(Lane& lane, StageBus&) override {
         const auto job = train_job_for(*this);
+        train::DeterministicScope deterministic(job->train().deterministic);
         const auto& run = job->run();
         auto request = train_request(*job);
         auto* pipeline = sdxl_pipeline_for(lane, request);
@@ -810,6 +913,7 @@ public:
             run->pixels[static_cast<std::size_t>(index)] = torch::Tensor();
             report_step(++done, static_cast<int>(images.size()));
         }
+        log_latent_cache(*job, images, width_, height_);
     }
 private:
     int bucket_, width_, height_;
@@ -888,6 +992,7 @@ public:
             };
             samples.push_back({padded(positive), padded(negative)});
         }
+        log_text_cache(*job, "text", text);
         std::lock_guard lock(run->mu);
         run->text = std::move(text);
         run->empty_text = fixed(empty);
@@ -1062,8 +1167,15 @@ std::vector<std::size_t> segment_pool_prewarm(const TrainDataset& dataset, int b
 // The alternatives a segment offers, fastest first: {graph, checkpoint}.
 // A captured step is one submission instead of thousands of launches, which
 // is worth more than the forward that checkpointing repeats.
-std::vector<std::pair<bool, bool>> train_plan_modes() {
+//
+// A deterministic request offers one: checkpointed and uncaptured. Which
+// alternative a card takes depends on what else it holds at that moment, and
+// a retry must not take another; and the matrix-form attention such a request
+// runs keeps a [heads, tokens, tokens] fp32 matrix per attention, which only
+// one block at a time can afford.
+std::vector<std::pair<bool, bool>> train_plan_modes(const TrainParams& params) {
     std::vector<std::pair<bool, bool>> modes;
+    if (params.deterministic) return {{false, true}};
     if (training_tuning().cuda_graph) {
         modes.emplace_back(true, false);
         modes.emplace_back(true, true);
@@ -1172,7 +1284,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
     // backward, or blocks checkpointed (less memory, one more forward); and
     // each of those with the step of every batch shape captured as a CUDA
     // graph (its pool is extra durable storage), or run operator by operator.
-    for (const auto& [graph, checkpoint] : train_plan_modes()) {
+    for (const auto& [graph, checkpoint] : train_plan_modes(params)) {
         StageResourcePlan plan;
         auto model = sdxl_unet_plan_model(prepared, card, plan);
         plan.representation = "sdxl-train:" + plan.representation
@@ -1181,6 +1293,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
         plan.forward_count = static_cast<std::uint64_t>(std::max(1, end - begin));
         const auto modules = train::adapter_modules(*model, layout);
         train::CheckpointingScope checkpointing(checkpoint);
+        train::DeterministicScope deterministic(params.deterministic);
         MetaAllocationTraceScope trace(512, true);
         MetaOperatorPlanningScope operators(card.cuda_index(), plan,
             fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
@@ -1273,6 +1386,7 @@ public:
         const std::int64_t tokens = 77LL * params.max_chunks;
 
         train::CheckpointingScope checkpointing(committed_plan_checkpoints());
+        train::DeterministicScope deterministic(params.deterministic);
         run_training_steps(*job, *unet, device, dtype, begin_, end_, lane.card().cuda_index(),
                            [&](const TrainStep& step) -> StepInputs {
             const auto& bucket = dataset.buckets[static_cast<std::size_t>(step.bucket)];
@@ -1308,6 +1422,9 @@ public:
                     const double clipped = std::min(snr, params.noise.min_snr_gamma);
                     weight = v_prediction ? clipped / (snr + 1.0) : clipped / snr;
                 }
+                // Regularisation images count at the request's prior weight.
+                if (dataset.images[static_cast<std::size_t>(step.images[static_cast<std::size_t>(row)])].regularisation)
+                    weight *= params.prior_weight;
                 weights.push_back(static_cast<float>(weight));
             }
 
@@ -1324,12 +1441,7 @@ public:
                     image.height, image.width, image.crop_top, image.crop_left, bucket.height, bucket.width));
             }
             inputs.added = at::cat(rows, 0).to(dtype);
-            auto generator = make_job_generator(device, step.seed);
-            const auto fp32 = at::TensorOptions().device(device).dtype(at::kFloat);
-            inputs.noise = at::randn(inputs.latents.sizes(), generator, fp32);
-            if (params.noise.offset > 0.0)
-                inputs.noise = inputs.noise + params.noise.offset
-                    * at::randn({batch, inputs.latents.size(1), 1, 1}, generator, fp32);
+            inputs.noise = training_noise(params.noise, inputs.latents.sizes(), step, device);
             inputs.sigma = transfer_prepared_tensor(torch::tensor(sigmas), device);
             inputs.timestep = transfer_prepared_tensor(torch::tensor(timesteps), device);
             inputs.weight = transfer_prepared_tensor(torch::tensor(weights), device);
@@ -1739,6 +1851,12 @@ public:
             report_step(static_cast<int>(index + 1), static_cast<int>(rows.size()));
         }
         const auto row_of = [&](std::size_t prompt) { return TrainRun::TextRow{contexts.at(prompt), {}, {}}; };
+        spdlog::info("[train] job={} cached contexts rows={} digest={} (text encoder rows digest={})", job->id(),
+                     contexts.size(), tensor_digest(contexts), [&] {
+                         std::vector<torch::Tensor> encoded;
+                         for (const auto& row : rows) encoded.push_back(row.qh);
+                         return tensor_digest(encoded);
+                     }());
         std::lock_guard lock(run->mu);
         run->text.assign(run->anima_variant_prompt.size(), {});
         for (std::size_t image = 0; image < run->anima_variant_prompt.size(); ++image)
@@ -1769,6 +1887,7 @@ public:
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         const auto job = train_job_for(*this);
+        train::DeterministicScope deterministic(job->train().deterministic);
         const auto host = anima_host(*this);
         if (!host) return {};
         const auto request = train_request(*job, this);
@@ -1788,6 +1907,7 @@ public:
     }
     void run(Lane& lane, StageBus&) override {
         const auto job = train_job_for(*this);
+        train::DeterministicScope deterministic(job->train().deterministic);
         const auto& run = job->run();
         auto request = train_request(*job, this);
         auto* pipeline = anima_pipeline_for(lane, request);
@@ -1824,6 +1944,7 @@ public:
             run->pixels[static_cast<std::size_t>(index)] = torch::Tensor();
             report_step(++done, static_cast<int>(images.size()));
         }
+        log_latent_cache(*job, images, width_, height_);
     }
 private:
     int bucket_, width_, height_;
@@ -1878,7 +1999,7 @@ public:
         return with_anima_dit_weights(cached_resource_plans(anima_plan_key(card, *host, "train-segment" + shape_key
             + ":" + params.adapter.type + ":" + std::to_string(params.adapter.rank)), [&] {
             std::vector<StageResourcePlan> alternatives;
-            for (const auto& [graph, checkpoint] : train_plan_modes()) {
+            for (const auto& [graph, checkpoint] : train_plan_modes(params)) {
             AnimaPipeline::ComponentPlanRequest components;
             components.label = op_tag() + kCheckpointTag + (checkpoint ? "1" : "0")
                 + kGraphTag + (graph ? "1" : "0");
@@ -1889,6 +2010,7 @@ public:
             std::vector<std::size_t> prewarm;
             components.body = [&](AnimaPipeline& pipeline, torch::Tensor&, AnimaPipeline::InpaintConditioning&) {
                 train::CheckpointingScope checkpointing(checkpoint);
+                train::DeterministicScope deterministic(params.deterministic);
                 auto dit = pipeline.load_dit();
                 const auto modules = train::adapter_modules(*dit, layout);
                 const auto meta = at::TensorOptions().device(at::kMeta);
@@ -1935,6 +2057,7 @@ public:
         const auto device = pipeline->device();
         const auto dtype = pipeline->inference_dtype();
         train::CheckpointingScope checkpointing(committed_plan_checkpoints());
+        train::DeterministicScope deterministic(params.deterministic);
         run_training_steps(*job, *dit, device, dtype, begin_, end_, lane.card().cuda_index(),
                            [&](const TrainStep& step) -> StepInputs {
             const auto batch = static_cast<std::int64_t>(step.images.size());
@@ -1969,13 +2092,14 @@ public:
             }
             const auto x0 = transfer_prepared_tensor(torch::stack(latents, 0), device).to(at::kFloat);
             const auto context = transfer_prepared_tensor(torch::stack(contexts, 0), device).to(dtype);
-            auto generator = make_job_generator(device, step.seed);
-            const auto noise = at::randn(x0.sizes(), generator,
-                                         at::TensorOptions().device(device).dtype(at::kFloat));
+            const auto noise = training_noise(params.noise, x0.sizes(), step, device);
             const auto sigma = transfer_prepared_tensor(torch::tensor(sigmas), device);
-            // Every sample weighs the same.
-            const auto weight = transfer_prepared_tensor(
-                torch::ones({batch}, torch::kFloat32), device);
+            // Every sample weighs the same, but for regularisation images.
+            std::vector<float> weights;
+            for (const int image : step.images)
+                weights.push_back(run->dataset->images[static_cast<std::size_t>(image)].regularisation
+                    ? static_cast<float>(params.prior_weight) : 1.0f);
+            const auto weight = transfer_prepared_tensor(torch::tensor(weights), device);
             return {x0, noise, sigma, weight, context};
         }, anima_objective(dit));
     }

@@ -265,22 +265,32 @@ at::Tensor nearest_upsample_recorded(const at::Tensor& input, std::int64_t out_h
         }).at(0);
 }
 
+namespace {
+std::atomic<bool> group_norm_cooperative{false};
+}  // namespace
+
+void set_group_norm_cooperative(bool enabled) { group_norm_cooperative.store(enabled); }
+
 at::Tensor group_norm_nhwc_recorded(const at::Tensor& input, const at::Tensor& weight,
     const at::Tensor& bias, std::int64_t groups, double eps, bool silu) {
     if (!needs_grad({input})) return fused::group_norm_nhwc(input, weight, bias, groups, eps, silu);
     struct Saved { at::Tensor input, statistics; };
     const auto saved = std::make_shared<Saved>();
     saved->input = input.detach();
+    // [training] group_norm_cooperative: one launch per call in a recorded
+    // step, where the card is the job's own.
+    const auto form = group_norm_cooperative.load(std::memory_order_relaxed)
+        ? fused::GroupNormLaunch::Cooperative : fused::GroupNormLaunch::Automatic;
     return differentiable("group_norm_nhwc", {input},
         [&]() -> std::vector<at::Tensor> {
             return {fused::group_norm_nhwc(saved->input, weight, bias, groups, eps, silu,
-                                           &saved->statistics)};
+                                           &saved->statistics, form)};
         },
-        [saved, weight, bias, groups, eps, silu](const std::vector<at::Tensor>&) -> Backward {
-            return [saved, weight, bias, groups, eps, silu](const std::vector<at::Tensor>& grads)
+        [saved, weight, bias, groups, eps, silu, form](const std::vector<at::Tensor>&) -> Backward {
+            return [saved, weight, bias, groups, eps, silu, form](const std::vector<at::Tensor>& grads)
                        -> std::vector<at::Tensor> {
                 auto result = fused::group_norm_nhwc_backward(saved->input, weight, bias,
-                                                              saved->statistics, grads.at(0), groups, silu);
+                    saved->statistics, grads.at(0), groups, silu, form);
                 if (take_kernel_check(saved->input))
                     report_kernel_check(silu ? "group_norm+silu d/dx" : "group_norm d/dx", result,
                         saved->input, grads.at(0), [&](const at::Tensor& x) {
@@ -458,6 +468,52 @@ bool run_kernel_selftest(const torch::Device& device) {
                               return at::upsample_nearest2d(leaf, {height * ky, width * kx});
                           })), limit);
         }
+    }
+    // GroupNorm (K-1): the one-launch forms against the three launches, bit
+    // for bit, forward (output and statistics) and backward, and the forward
+    // against the stock operator.
+    {
+        struct Shape { std::int64_t n, c, h, w; };
+        const std::int64_t groups = 32;
+        int cases = 0, different = 0;
+        for (const auto dtype : {at::kHalf, at::kBFloat16})
+            for (const auto& shape : {Shape{2, 64, 8, 8}, Shape{1, 320, 16, 16}, Shape{1, 320, 32, 32},
+                                      Shape{2, 640, 24, 40}, Shape{1, 1280, 32, 32}})
+                for (const bool silu : {false, true}) {
+                    const auto x = at::randn({shape.n, shape.c, shape.h, shape.w}, on(at::kFloat)).to(dtype)
+                        .contiguous(at::MemoryFormat::ChannelsLast);
+                    const auto w = at::randn({shape.c}, on(at::kFloat)).add_(1.0).to(dtype);
+                    const auto b = at::randn({shape.c}, on(at::kFloat)).to(dtype);
+                    const auto upstream = at::randn(x.sizes(), on(at::kFloat)).to(dtype)
+                        .contiguous(at::MemoryFormat::ChannelsLast);
+                    at::Tensor statistics, other;
+                    const auto tiles = fused::group_norm_nhwc(x, w, b, groups, 1e-5, silu, &statistics,
+                                                              fused::GroupNormLaunch::Tiles);
+                    const auto gradient = fused::group_norm_nhwc_backward(x, w, b, statistics, upstream, groups,
+                                                                          silu, fused::GroupNormLaunch::Tiles);
+                    const bool one_tile = shape.h * shape.w * (shape.c / groups) <= 4096;
+                    for (const auto form : {fused::GroupNormLaunch::Block, fused::GroupNormLaunch::Cooperative}) {
+                        if (form == fused::GroupNormLaunch::Block && !one_tile) continue;
+                        ++cases;
+                        const auto forward = fused::group_norm_nhwc(x, w, b, groups, 1e-5, silu, &other, form);
+                        const auto backward = fused::group_norm_nhwc_backward(x, w, b, statistics, upstream,
+                                                                              groups, silu, form);
+                        if (!at::equal(forward, tiles) || !at::equal(other, statistics)
+                            || !at::equal(backward, gradient)) {
+                            ++different;
+                            spdlog::info("[train-kernel-selftest] group_norm form={} dtype={} shape=[{}, {}, {}, {}] "
+                                         "silu={} differs from the three launches", static_cast<int>(form),
+                                         c10::toString(dtype), shape.n, shape.c, shape.h, shape.w, silu);
+                        }
+                    }
+                    if (!silu && dtype == at::kBFloat16)
+                        test.line(fmt::format("group_norm forward BFloat16 [{}, {}, {}, {}]", shape.n, shape.c,
+                                              shape.h, shape.w),
+                                  relative_difference(tiles, at::group_norm(x.to(at::kFloat), groups,
+                                      w.to(at::kFloat), b.to(at::kFloat), 1e-5, /*cudnn_enabled=*/false)), 2e-2);
+                }
+        test.line(fmt::format("group_norm one-launch forms == three launches ({} cases, bit for bit)", cases),
+                  different, 0.0);
     }
     spdlog::info("[train-kernel-selftest] {}", test.failed ? "FAILED" : "all kernels agree");
     return test.failed == 0;

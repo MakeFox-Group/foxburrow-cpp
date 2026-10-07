@@ -86,6 +86,9 @@ at::Tensor nearest_upsample_recorded(const at::Tensor& input, std::int64_t out_h
 at::Tensor geglu_recorded(const at::Tensor& h, std::int64_t ffn);
 at::Tensor group_norm_nhwc_recorded(const at::Tensor& input, const at::Tensor& weight,
     const at::Tensor& bias, std::int64_t groups, double eps, bool silu);
+// [training] group_norm_cooperative: recorded group norms (forward and
+// backward) as one cooperative launch each instead of three launches.
+void set_group_norm_cooperative(bool enabled);
 //   rms norm:    with a weight, and with the adaLN modulate    (fused_norm.hpp)
 //   swiglu:      silu(h[..., :ffn]) * h[..., ffn:]             (fused_norm.hpp)
 // (K-3: no family that trains today runs these; they are what a family whose

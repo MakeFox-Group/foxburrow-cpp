@@ -974,6 +974,7 @@ int main(int argc, char** argv) {
             foxburrow::pool_growth_trace_bytes.store(
                 ini.training.pool_trace ? static_cast<std::size_t>(ini.training.pool_trace_mib) << 20 : 0);
             foxburrow::train::set_kernel_checks(ini.training.kernel_check);
+            foxburrow::train::set_group_norm_cooperative(ini.training.group_norm_cooperative);
             training.optimizer_kernel = ini.training.optimizer_kernel;
             training.step_digest = ini.training.step_digest;
             foxburrow::train::set_optimizer_checks(ini.training.optimizer_check);

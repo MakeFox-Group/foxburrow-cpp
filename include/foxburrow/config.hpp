@@ -712,7 +712,11 @@ struct TrainingConfig {
     // upsample backward) against autograd, and the narrow RMSNorm forward
     // against the wide one bit for bit ([train-kernel-selftest] lines).
     bool kernel_selftest = false;
-    bool optimizer_kernel = true;         // the fused optimizer update; off = stock operators
+    // A training step's group norms (forward and backward) as one cooperative
+    // launch each instead of three launches. Same bits. Off: measured, see
+    // LORA-TRAINING-TODO.md 8.1.62.
+    bool group_norm_cooperative = false;
+    bool optimizer_kernel = true;        // the fused optimizer update; off = stock operators
     int optimizer_check = 0;               // compare this many fused updates with the operator form
     bool step_digest = false;              // log a digest of every step's prediction and gradients
     // One optimizer step per batch shape captured as a CUDA graph and

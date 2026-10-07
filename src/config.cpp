@@ -1123,6 +1123,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.training.retention_hours        = get_or<int>(*s, "retention_hours",        c.training.retention_hours);
         c.training.kernel_check           = get_or<int>(*s, "kernel_check",           c.training.kernel_check);
         c.training.kernel_selftest        = get_or<bool>(*s, "kernel_selftest",       c.training.kernel_selftest);
+        c.training.group_norm_cooperative = get_or<bool>(*s, "group_norm_cooperative", c.training.group_norm_cooperative);
         c.training.optimizer_kernel       = get_or<bool>(*s, "optimizer_kernel",      c.training.optimizer_kernel);
         c.training.optimizer_check        = get_or<int>(*s, "optimizer_check",        c.training.optimizer_check);
         c.training.step_digest            = get_or<bool>(*s, "step_digest",           c.training.step_digest);

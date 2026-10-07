@@ -4,10 +4,25 @@
 #include <ATen/cuda/detail/IntegerDivider.cuh>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
+#include <cooperative_groups.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <climits>
 #include <cmath>
+#include <map>
+#include <mutex>
+#include <utility>
+
+// Forward and backward each have three phases -- per-tile sums, the tiles of
+// a (sample, group) combined, the elementwise pass -- written once as device
+// functions and run in one of three ways (K-1):
+//   tiles        three launches, any geometry;
+//   block        one launch, one block per (sample, group), when a group is a
+//                single tile: the phases are separated by a block barrier;
+//   cooperative  one launch for any geometry the card can hold co-resident:
+//                the phases are separated by a grid barrier.
+// The arithmetic and the order of every sum are the same in all three, so
+// they give the same bits.
 
 namespace foxburrow::fused {
 namespace {
@@ -45,6 +60,8 @@ __device__ Moments block_reduce(Moments value) {
         value = lane < kThreads / 32 ? Moments{mean[lane], m2[lane], count[lane]} : Moments{0,0,0};
         value = warp_reduce(value);
     }
+    // (A caller may run this again, or another reduction, in the same block.)
+    __syncthreads();
     return value;
 }
 template<class T> __device__ float read(T value);
@@ -54,25 +71,33 @@ template<class T> __device__ T rounded(float value);
 template<> __device__ __half rounded(float value) { return __float2half_rn(value); }
 template<> __device__ __nv_bfloat16 rounded(float value) { return __float2bfloat16_rn(value); }
 
+// The geometry every phase reads.
+template<class I>
+struct Geometry {
+    int64_t channels, spatial, groups, tiles, elements;
+    Divider<I> tile_div, group_div, width_div, channel_div, batch_div;
+};
+
+// Phase 1 of the forward: the moments of tile `item` of its (sample, group),
+// by this block's threads. `item` runs over [n * tiles * groups).
 template<class T, class I>
-__global__ void partial_moments(const T* input, float* partial,
-    int64_t channels, int64_t spatial, int64_t groups, int64_t tiles,
-    Divider<I> tile_div, Divider<I> group_div, Divider<I> width_div) {
+__device__ __forceinline__ void tile_moments(const T* input, float* partial, int64_t item,
+                                             const Geometry<I>& g) {
     // Neighboring blocks consume neighboring channel groups of the same
     // spatial tile, so their sector reads can share L2 cache lines.
-    const auto location = group_div.divmod(static_cast<I>(blockIdx.x));
+    const auto location = g.group_div.divmod(static_cast<I>(item));
     const int64_t group = location.mod;
-    const auto tile_row = tile_div.divmod(location.div);
+    const auto tile_row = g.tile_div.divmod(location.div);
     const int64_t batch = tile_row.div, tile = tile_row.mod;
-    const int64_t group_row = batch * groups + group;
-    const int64_t width = channels / groups, length = spatial * width;
+    const int64_t group_row = batch * g.groups + group;
+    const int64_t width = g.channels / g.groups, length = g.spatial * width;
     const int64_t begin = tile * kTile;
     Moments moments{0,0,0};
     for (int64_t position = begin + threadIdx.x;
          position < length && position < begin + kTile; position += kThreads) {
-        const auto coordinate = width_div.divmod(static_cast<I>(position));
+        const auto coordinate = g.width_div.divmod(static_cast<I>(position));
         const int64_t pixel = coordinate.div, channel = group * width + coordinate.mod;
-        const float value = read(input[(batch * spatial + pixel) * channels + channel]);
+        const float value = read(input[(batch * g.spatial + pixel) * g.channels + channel]);
         const float delta = value - moments.mean;
         ++moments.count;
         moments.mean += delta / moments.count;
@@ -80,16 +105,17 @@ __global__ void partial_moments(const T* input, float* partial,
     }
     moments = block_reduce(moments);
     if (!threadIdx.x) {
-        const int64_t index = (group_row * tiles + tile) * 3;
+        const int64_t index = (group_row * g.tiles + tile) * 3;
         partial[index] = moments.mean;
         partial[index + 1] = moments.m2;
         partial[index + 2] = static_cast<float>(moments.count);
     }
 }
 
-__global__ void finish_moments(const float* partial, float* statistics,
-    int64_t tiles, float eps) {
-    const int64_t row = blockIdx.x;
+// Phase 2: the tiles of (sample, group) `row` combined into its mean and
+// reciprocal deviation.
+__device__ __forceinline__ void finish_row(const float* partial, float* statistics, int64_t row,
+                                           int64_t tiles, float eps) {
     Moments moments{0,0,0};
     for (int64_t tile = threadIdx.x; tile < tiles; tile += kThreads) {
         const int64_t index = (row * tiles + tile) * 3;
@@ -103,18 +129,15 @@ __global__ void finish_moments(const float* partial, float* statistics,
     }
 }
 
+// Phase 3: one element.
 template<class T, bool Silu, class I>
-__global__ void apply_norm(const T* input, const T* weight, const T* bias,
-    const float* statistics, T* output, int64_t elements,
-    int64_t channels, int64_t spatial, int64_t groups,
-    Divider<I> channel_div, Divider<I> batch_div, Divider<I> group_div) {
-    const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= elements) return;
-    const int64_t channel = channel_div.mod(static_cast<I>(index));
-    const int64_t batch = batch_div.div(static_cast<I>(index));
-    const int64_t group = group_div.div(static_cast<I>(channel));
-    const float mean = statistics[(batch * groups + group) * 2];
-    const float rstd = statistics[(batch * groups + group) * 2 + 1];
+__device__ __forceinline__ void apply_element(const T* input, const T* weight, const T* bias,
+    const float* statistics, T* output, int64_t index, const Geometry<I>& g) {
+    const int64_t channel = g.channel_div.mod(static_cast<I>(index));
+    const int64_t batch = g.batch_div.div(static_cast<I>(index));
+    const int64_t group = g.width_div.div(static_cast<I>(channel));
+    const float mean = statistics[(batch * g.groups + group) * 2];
+    const float rstd = statistics[(batch * g.groups + group) * 2 + 1];
     const float scale = rstd * (weight ? read(weight[channel]) : 1.0f);
     const float shift = (bias ? read(bias[channel]) : 0.0f) - mean * scale;
     const T normalized = rounded<T>(read(input[index]) * scale + shift);
@@ -125,32 +148,59 @@ __global__ void apply_norm(const T* input, const T* weight, const T* bias,
 }
 
 template<class T, class I>
-void launch(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias,
-    at::Tensor& partial, at::Tensor& statistics, at::Tensor& output,
-    int64_t groups, int64_t tiles, double eps, bool silu) {
-    const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
-    const auto n = input.size(0), c = input.size(1), spatial = input.size(2) * input.size(3);
-    const auto* x = reinterpret_cast<const T*>(input.const_data_ptr());
-    const auto* w = weight.defined() ? reinterpret_cast<const T*>(weight.const_data_ptr()) : nullptr;
-    const auto* b = bias.defined() ? reinterpret_cast<const T*>(bias.const_data_ptr()) : nullptr;
-    auto* y = reinterpret_cast<T*>(output.mutable_data_ptr());
-    const Divider<I> channel_div(static_cast<I>(c)), batch_div(static_cast<I>(spatial * c));
-    const Divider<I> width_div(static_cast<I>(c / groups));
-    partial_moments<T,I><<<static_cast<unsigned>(n * groups * tiles), kThreads, 0, stream>>>(
-        x, partial.data_ptr<float>(), c, spatial, groups, tiles,
-        Divider<I>(static_cast<I>(tiles)), Divider<I>(static_cast<I>(groups)), width_div);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    finish_moments<<<static_cast<unsigned>(n * groups), kThreads, 0, stream>>>(
-        partial.data_ptr<float>(), statistics.data_ptr<float>(), tiles, static_cast<float>(eps));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const auto blocks = static_cast<unsigned>((input.numel() + kThreads - 1) / kThreads);
-    if (silu) apply_norm<T,true,I><<<blocks,kThreads,0,stream>>>(
-        x,w,b,statistics.data_ptr<float>(),y,input.numel(),c,spatial,groups,
-        channel_div,batch_div,width_div);
-    else apply_norm<T,false,I><<<blocks,kThreads,0,stream>>>(
-        x,w,b,statistics.data_ptr<float>(),y,input.numel(),c,spatial,groups,
-        channel_div,batch_div,width_div);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+__global__ void partial_moments(const T* input, float* partial, Geometry<I> g) {
+    tile_moments<T, I>(input, partial, blockIdx.x, g);
+}
+
+__global__ void finish_moments(const float* partial, float* statistics, int64_t tiles, float eps) {
+    finish_row(partial, statistics, blockIdx.x, tiles, eps);
+}
+
+template<class T, bool Silu, class I>
+__global__ void apply_norm(const T* input, const T* weight, const T* bias,
+    const float* statistics, T* output, Geometry<I> g) {
+    const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= g.elements) return;
+    apply_element<T, Silu, I>(input, weight, bias, statistics, output, index, g);
+}
+
+// One block per (sample, group) whose elements are one tile: all three phases
+// in the block, which then applies to the elements it summed.
+template<class T, bool Silu, class I>
+__global__ void norm_block(const T* input, const T* weight, const T* bias, float* partial,
+    float* statistics, T* output, Geometry<I> g, float eps) {
+    tile_moments<T, I>(input, partial, blockIdx.x, g);      // tiles == 1: item == group row order below
+    __syncthreads();
+    // (With one tile the items are [batch][group]: the item is the row.)
+    const auto location = g.group_div.divmod(static_cast<I>(blockIdx.x));
+    const int64_t group = location.mod, batch = location.div;
+    const int64_t row = batch * g.groups + group;
+    finish_row(partial, statistics, row, 1, eps);
+    __syncthreads();
+    const int64_t width = g.channels / g.groups, length = g.spatial * width;
+    for (int64_t position = threadIdx.x; position < length; position += kThreads) {
+        const auto coordinate = g.width_div.divmod(static_cast<I>(position));
+        const int64_t pixel = coordinate.div, channel = group * width + coordinate.mod;
+        apply_element<T, Silu, I>(input, weight, bias, statistics, output,
+                                  (batch * g.spatial + pixel) * g.channels + channel, g);
+    }
+}
+
+// One launch for any geometry: every block takes its share of each phase and
+// the grid meets between them.
+template<class T, bool Silu, class I>
+__global__ void norm_cooperative(const T* input, const T* weight, const T* bias, float* partial,
+    float* statistics, T* output, Geometry<I> g, int64_t rows, float eps) {
+    auto grid = cooperative_groups::this_grid();
+    for (int64_t item = blockIdx.x; item < rows * g.tiles; item += gridDim.x)
+        tile_moments<T, I>(input, partial, item, g);
+    grid.sync();
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x)
+        finish_row(partial, statistics, row, g.tiles, eps);
+    grid.sync();
+    for (int64_t index = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x; index < g.elements;
+         index += static_cast<int64_t>(gridDim.x) * kThreads)
+        apply_element<T, Silu, I>(input, weight, bias, statistics, output, index, g);
 }
 
 // ---------------------------------------------------------------------------
@@ -161,7 +211,7 @@ void launch(const at::Tensor& input, const at::Tensor& weight, const at::Tensor&
 //   dX = rstd * (gh - S1 / m - xh * S2 / m).
 // n is recomputed from x and the forward's statistics, so the forward keeps
 // nothing but those. Three phases as the forward: per-tile sums, combine,
-// apply; no block waits on another.
+// apply.
 // ---------------------------------------------------------------------------
 __device__ float block_sum(float value, float* scratch) {
     for (int offset = 16; offset; offset /= 2) value += __shfl_down_sync(0xffffffff, value, offset);
@@ -192,25 +242,23 @@ __device__ __forceinline__ void element_backward(float x, float dy, float mean, 
 }
 
 template<class T, bool Silu, class I>
-__global__ void partial_backward_sums(const T* input, const T* grad, const T* weight, const T* bias,
-    const float* statistics, float* partial,
-    int64_t channels, int64_t spatial, int64_t groups, int64_t tiles,
-    Divider<I> tile_div, Divider<I> group_div, Divider<I> width_div) {
-    __shared__ float scratch[kThreads / 32];
-    const auto location = group_div.divmod(static_cast<I>(blockIdx.x));
+__device__ __forceinline__ void tile_backward_sums(const T* input, const T* grad, const T* weight,
+    const T* bias, const float* statistics, float* partial, int64_t item, const Geometry<I>& g,
+    float* scratch) {
+    const auto location = g.group_div.divmod(static_cast<I>(item));
     const int64_t group = location.mod;
-    const auto tile_row = tile_div.divmod(location.div);
+    const auto tile_row = g.tile_div.divmod(location.div);
     const int64_t batch = tile_row.div, tile = tile_row.mod;
-    const int64_t group_row = batch * groups + group;
-    const int64_t width = channels / groups, length = spatial * width;
+    const int64_t group_row = batch * g.groups + group;
+    const int64_t width = g.channels / g.groups, length = g.spatial * width;
     const int64_t begin = tile * kTile;
     const float mean = statistics[group_row * 2], rstd = statistics[group_row * 2 + 1];
     float s1 = 0.0f, s2 = 0.0f;
     for (int64_t position = begin + threadIdx.x;
          position < length && position < begin + kTile; position += kThreads) {
-        const auto coordinate = width_div.divmod(static_cast<I>(position));
+        const auto coordinate = g.width_div.divmod(static_cast<I>(position));
         const int64_t pixel = coordinate.div, channel = group * width + coordinate.mod;
-        const int64_t index = (batch * spatial + pixel) * channels + channel;
+        const int64_t index = (batch * g.spatial + pixel) * g.channels + channel;
         float gh, xh;
         element_backward<T, Silu>(read(input[index]), read(grad[index]), mean, rstd,
             weight ? read(weight[channel]) : 1.0f, bias ? read(bias[channel]) : 0.0f, gh, xh);
@@ -220,15 +268,14 @@ __global__ void partial_backward_sums(const T* input, const T* grad, const T* we
     s1 = block_sum(s1, scratch);
     s2 = block_sum(s2, scratch);
     if (!threadIdx.x) {
-        const int64_t index = (group_row * tiles + tile) * 2;
+        const int64_t index = (group_row * g.tiles + tile) * 2;
         partial[index] = s1;
         partial[index + 1] = s2;
     }
 }
 
-__global__ void finish_backward_sums(const float* partial, float* sums, int64_t tiles) {
-    __shared__ float scratch[kThreads / 32];
-    const int64_t row = blockIdx.x;
+__device__ __forceinline__ void finish_backward_row(const float* partial, float* sums, int64_t row,
+                                                    int64_t tiles, float* scratch) {
     float s1 = 0.0f, s2 = 0.0f;
     for (int64_t tile = threadIdx.x; tile < tiles; tile += kThreads) {
         s1 += partial[(row * tiles + tile) * 2];
@@ -243,16 +290,13 @@ __global__ void finish_backward_sums(const float* partial, float* sums, int64_t 
 }
 
 template<class T, bool Silu, class I>
-__global__ void apply_backward(const T* input, const T* grad, const T* weight, const T* bias,
-    const float* statistics, const float* sums, T* output, int64_t elements,
-    int64_t channels, int64_t groups, float group_elements,
-    Divider<I> channel_div, Divider<I> batch_div, Divider<I> group_div) {
-    const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= elements) return;
-    const int64_t channel = channel_div.mod(static_cast<I>(index));
-    const int64_t batch = batch_div.div(static_cast<I>(index));
-    const int64_t group = group_div.div(static_cast<I>(channel));
-    const int64_t row = batch * groups + group;
+__device__ __forceinline__ void apply_backward_element(const T* input, const T* grad, const T* weight,
+    const T* bias, const float* statistics, const float* sums, T* output, int64_t index,
+    float group_elements, const Geometry<I>& g) {
+    const int64_t channel = g.channel_div.mod(static_cast<I>(index));
+    const int64_t batch = g.batch_div.div(static_cast<I>(index));
+    const int64_t group = g.width_div.div(static_cast<I>(channel));
+    const int64_t row = batch * g.groups + group;
     const float mean = statistics[row * 2], rstd = statistics[row * 2 + 1];
     float gh, xh;
     element_backward<T, Silu>(read(input[index]), read(grad[index]), mean, rstd,
@@ -261,10 +305,149 @@ __global__ void apply_backward(const T* input, const T* grad, const T* weight, c
                                        - xh * sums[row * 2 + 1] / group_elements));
 }
 
+template<class T, bool Silu, class I>
+__global__ void partial_backward_sums(const T* input, const T* grad, const T* weight, const T* bias,
+    const float* statistics, float* partial, Geometry<I> g) {
+    __shared__ float scratch[kThreads / 32];
+    tile_backward_sums<T, Silu, I>(input, grad, weight, bias, statistics, partial, blockIdx.x, g, scratch);
+}
+
+__global__ void finish_backward_sums(const float* partial, float* sums, int64_t tiles) {
+    __shared__ float scratch[kThreads / 32];
+    finish_backward_row(partial, sums, blockIdx.x, tiles, scratch);
+}
+
+template<class T, bool Silu, class I>
+__global__ void apply_backward(const T* input, const T* grad, const T* weight, const T* bias,
+    const float* statistics, const float* sums, T* output, float group_elements, Geometry<I> g) {
+    const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= g.elements) return;
+    apply_backward_element<T, Silu, I>(input, grad, weight, bias, statistics, sums, output, index,
+                                       group_elements, g);
+}
+
+template<class T, bool Silu, class I>
+__global__ void backward_block(const T* input, const T* grad, const T* weight, const T* bias,
+    const float* statistics, float* partial, float* sums, T* output, float group_elements, Geometry<I> g) {
+    __shared__ float scratch[kThreads / 32];
+    tile_backward_sums<T, Silu, I>(input, grad, weight, bias, statistics, partial, blockIdx.x, g, scratch);
+    __syncthreads();
+    const auto location = g.group_div.divmod(static_cast<I>(blockIdx.x));
+    const int64_t group = location.mod, batch = location.div;
+    finish_backward_row(partial, sums, batch * g.groups + group, 1, scratch);
+    __syncthreads();
+    const int64_t width = g.channels / g.groups, length = g.spatial * width;
+    for (int64_t position = threadIdx.x; position < length; position += kThreads) {
+        const auto coordinate = g.width_div.divmod(static_cast<I>(position));
+        const int64_t pixel = coordinate.div, channel = group * width + coordinate.mod;
+        apply_backward_element<T, Silu, I>(input, grad, weight, bias, statistics, sums, output,
+            (batch * g.spatial + pixel) * g.channels + channel, group_elements, g);
+    }
+}
+
+template<class T, bool Silu, class I>
+__global__ void backward_cooperative(const T* input, const T* grad, const T* weight, const T* bias,
+    const float* statistics, float* partial, float* sums, T* output, float group_elements,
+    Geometry<I> g, int64_t rows) {
+    __shared__ float scratch[kThreads / 32];
+    auto grid = cooperative_groups::this_grid();
+    for (int64_t item = blockIdx.x; item < rows * g.tiles; item += gridDim.x)
+        tile_backward_sums<T, Silu, I>(input, grad, weight, bias, statistics, partial, item, g, scratch);
+    grid.sync();
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x)
+        finish_backward_row(partial, sums, row, g.tiles, scratch);
+    grid.sync();
+    for (int64_t index = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x; index < g.elements;
+         index += static_cast<int64_t>(gridDim.x) * kThreads)
+        apply_backward_element<T, Silu, I>(input, grad, weight, bias, statistics, sums, output, index,
+                                           group_elements, g);
+}
+
+template<class I>
+Geometry<I> geometry_of(const at::Tensor& input, int64_t groups, int64_t tiles) {
+    const auto c = input.size(1), spatial = input.size(2) * input.size(3);
+    return {c, spatial, groups, tiles, input.numel(),
+            Divider<I>(static_cast<I>(tiles)), Divider<I>(static_cast<I>(groups)),
+            Divider<I>(static_cast<I>(c / groups)), Divider<I>(static_cast<I>(c)),
+            Divider<I>(static_cast<I>(spatial * c))};
+}
+
+// How many blocks of `kernel` the card runs at once: the largest grid a
+// cooperative launch of it may have. Found once per kernel and card.
+unsigned cooperative_grid(const void* kernel, int device) {
+    static std::mutex mu;
+    static std::map<std::pair<const void*, int>, unsigned> known;
+    std::lock_guard lock(mu);
+    const auto found = known.find({kernel, device});
+    if (found != known.end()) return found->second;
+    int per_processor = 0;
+    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_processor, kernel, kThreads, 0));
+    const auto blocks = static_cast<unsigned>(std::max(0, per_processor))
+        * static_cast<unsigned>(at::cuda::getDeviceProperties(device)->multiProcessorCount);
+    known.emplace(std::pair<const void*, int>{kernel, device}, blocks);
+    return blocks;
+}
+
+// The form a call takes when it names none: one block per group where a
+// group is one tile, else the three launches. (The cooperative form is taken
+// only by a caller that asks for it: its grid must be co-resident on the
+// card, which a card running several lanes does not promise.)
+GroupNormLaunch resolve(GroupNormLaunch form, int64_t tiles) {
+    if (form != GroupNormLaunch::Automatic) return form;
+    return tiles == 1 ? GroupNormLaunch::Block : GroupNormLaunch::Tiles;
+}
+
+template<class T, class I>
+void launch(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias,
+    at::Tensor& partial, at::Tensor& statistics, at::Tensor& output,
+    int64_t groups, int64_t tiles, double eps, bool silu, GroupNormLaunch form) {
+    const auto device = static_cast<int>(input.get_device());
+    const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
+    const auto n = input.size(0);
+    const auto* x = reinterpret_cast<const T*>(input.const_data_ptr());
+    const auto* w = weight.defined() ? reinterpret_cast<const T*>(weight.const_data_ptr()) : nullptr;
+    const auto* b = bias.defined() ? reinterpret_cast<const T*>(bias.const_data_ptr()) : nullptr;
+    auto* y = reinterpret_cast<T*>(output.mutable_data_ptr());
+    auto* part = partial.data_ptr<float>();
+    auto* stats = statistics.data_ptr<float>();
+    auto g = geometry_of<I>(input, groups, tiles);
+    auto e = static_cast<float>(eps);
+    int64_t rows = n * groups;
+    form = resolve(form, tiles);
+    if (form == GroupNormLaunch::Block) {
+        TORCH_CHECK(tiles == 1, "NHWC group norm: the block form needs groups of one tile");
+        if (silu) norm_block<T,true,I><<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(x,w,b,part,stats,y,g,e);
+        else norm_block<T,false,I><<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(x,w,b,part,stats,y,g,e);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
+    if (form == GroupNormLaunch::Cooperative) {
+        void* kernel = silu ? reinterpret_cast<void*>(&norm_cooperative<T,true,I>)
+                            : reinterpret_cast<void*>(&norm_cooperative<T,false,I>);
+        const auto wanted = static_cast<unsigned>((input.numel() + kThreads - 1) / kThreads);
+        const auto blocks = std::min(wanted, cooperative_grid(kernel, device));
+        if (blocks > 0) {
+            void* arguments[] = {&x, &w, &b, &part, &stats, &y, &g, &rows, &e};
+            C10_CUDA_CHECK(cudaLaunchCooperativeKernel(kernel, dim3(blocks), dim3(kThreads), arguments, 0, stream));
+            return;
+        }
+        // (No block of it fits the card: the three launches.)
+    }
+    partial_moments<T,I><<<static_cast<unsigned>(rows * tiles), kThreads, 0, stream>>>(x, part, g);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    finish_moments<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(part, stats, tiles, e);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    const auto blocks = static_cast<unsigned>((input.numel() + kThreads - 1) / kThreads);
+    if (silu) apply_norm<T,true,I><<<blocks,kThreads,0,stream>>>(x,w,b,stats,y,g);
+    else apply_norm<T,false,I><<<blocks,kThreads,0,stream>>>(x,w,b,stats,y,g);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 template<class T, class I>
 void launch_backward(const at::Tensor& input, const at::Tensor& grad, const at::Tensor& weight,
     const at::Tensor& bias, const at::Tensor& statistics, at::Tensor& partial, at::Tensor& sums,
-    at::Tensor& output, int64_t groups, int64_t tiles, bool silu) {
+    at::Tensor& output, int64_t groups, int64_t tiles, bool silu, GroupNormLaunch form) {
+    const auto device = static_cast<int>(input.get_device());
     const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
     const auto n = input.size(0), c = input.size(1), spatial = input.size(2) * input.size(3);
     const auto* x = reinterpret_cast<const T*>(input.const_data_ptr());
@@ -273,33 +456,50 @@ void launch_backward(const at::Tensor& input, const at::Tensor& grad, const at::
     const auto* b = bias.defined() ? reinterpret_cast<const T*>(bias.const_data_ptr()) : nullptr;
     auto* out = reinterpret_cast<T*>(output.mutable_data_ptr());
     const auto* stats = statistics.const_data_ptr<float>();
-    const Divider<I> channel_div(static_cast<I>(c)), batch_div(static_cast<I>(spatial * c));
-    const Divider<I> width_div(static_cast<I>(c / groups));
-    const Divider<I> tile_div(static_cast<I>(tiles)), group_div(static_cast<I>(groups));
-    const auto tile_blocks = static_cast<unsigned>(n * groups * tiles);
-    if (silu) partial_backward_sums<T,true,I><<<tile_blocks, kThreads, 0, stream>>>(
-        x, dy, w, b, stats, partial.data_ptr<float>(), c, spatial, groups, tiles, tile_div, group_div, width_div);
-    else partial_backward_sums<T,false,I><<<tile_blocks, kThreads, 0, stream>>>(
-        x, dy, w, b, stats, partial.data_ptr<float>(), c, spatial, groups, tiles, tile_div, group_div, width_div);
+    auto* part = partial.data_ptr<float>();
+    auto* sum = sums.data_ptr<float>();
+    auto g = geometry_of<I>(input, groups, tiles);
+    auto group_elements = static_cast<float>(spatial * (c / groups));
+    int64_t rows = n * groups;
+    form = resolve(form, tiles);
+    if (form == GroupNormLaunch::Block) {
+        TORCH_CHECK(tiles == 1, "NHWC group norm backward: the block form needs groups of one tile");
+        if (silu) backward_block<T,true,I><<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
+            x, dy, w, b, stats, part, sum, out, group_elements, g);
+        else backward_block<T,false,I><<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
+            x, dy, w, b, stats, part, sum, out, group_elements, g);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
+    if (form == GroupNormLaunch::Cooperative) {
+        void* kernel = silu ? reinterpret_cast<void*>(&backward_cooperative<T,true,I>)
+                            : reinterpret_cast<void*>(&backward_cooperative<T,false,I>);
+        const auto wanted = static_cast<unsigned>((input.numel() + kThreads - 1) / kThreads);
+        const auto blocks = std::min(wanted, cooperative_grid(kernel, device));
+        if (blocks > 0) {
+            void* arguments[] = {&x, &dy, &w, &b, &stats, &part, &sum, &out, &group_elements, &g, &rows};
+            C10_CUDA_CHECK(cudaLaunchCooperativeKernel(kernel, dim3(blocks), dim3(kThreads), arguments, 0, stream));
+            return;
+        }
+    }
+    const auto tile_blocks = static_cast<unsigned>(rows * tiles);
+    if (silu) partial_backward_sums<T,true,I><<<tile_blocks, kThreads, 0, stream>>>(x, dy, w, b, stats, part, g);
+    else partial_backward_sums<T,false,I><<<tile_blocks, kThreads, 0, stream>>>(x, dy, w, b, stats, part, g);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    finish_backward_sums<<<static_cast<unsigned>(n * groups), kThreads, 0, stream>>>(
-        partial.data_ptr<float>(), sums.data_ptr<float>(), tiles);
+    finish_backward_sums<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(part, sum, tiles);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     const auto blocks = static_cast<unsigned>((input.numel() + kThreads - 1) / kThreads);
-    const auto group_elements = static_cast<float>(spatial * (c / groups));
     if (silu) apply_backward<T,true,I><<<blocks, kThreads, 0, stream>>>(
-        x, dy, w, b, stats, sums.data_ptr<float>(), out, input.numel(), c, groups, group_elements,
-        channel_div, batch_div, width_div);
+        x, dy, w, b, stats, sum, out, group_elements, g);
     else apply_backward<T,false,I><<<blocks, kThreads, 0, stream>>>(
-        x, dy, w, b, stats, sums.data_ptr<float>(), out, input.numel(), c, groups, group_elements,
-        channel_div, batch_div, width_div);
+        x, dy, w, b, stats, sum, out, group_elements, g);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }
 
 at::Tensor group_norm_nhwc_backward(const at::Tensor& input, const at::Tensor& weight,
     const at::Tensor& bias, const at::Tensor& statistics, const at::Tensor& grad,
-    int64_t groups, bool silu) {
+    int64_t groups, bool silu, GroupNormLaunch form) {
     TORCH_CHECK((input.is_cuda() || input.is_meta()) && input.dim() == 4 &&
         input.is_contiguous(at::MemoryFormat::ChannelsLast) &&
         (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16) &&
@@ -317,17 +517,18 @@ at::Tensor group_norm_nhwc_backward(const at::Tensor& input, const at::Tensor& w
     c10::cuda::CUDAGuard guard(input.device());
     const bool narrow = input.numel() <= INT_MAX;
     if (input.scalar_type() == at::kHalf) {
-        if (narrow) launch_backward<__half,unsigned>(input,upstream,weight,bias,statistics,partial,sums,output,groups,tiles,silu);
-        else launch_backward<__half,int64_t>(input,upstream,weight,bias,statistics,partial,sums,output,groups,tiles,silu);
+        if (narrow) launch_backward<__half,unsigned>(input,upstream,weight,bias,statistics,partial,sums,output,groups,tiles,silu,form);
+        else launch_backward<__half,int64_t>(input,upstream,weight,bias,statistics,partial,sums,output,groups,tiles,silu,form);
     } else {
-        if (narrow) launch_backward<__nv_bfloat16,unsigned>(input,upstream,weight,bias,statistics,partial,sums,output,groups,tiles,silu);
-        else launch_backward<__nv_bfloat16,int64_t>(input,upstream,weight,bias,statistics,partial,sums,output,groups,tiles,silu);
+        if (narrow) launch_backward<__nv_bfloat16,unsigned>(input,upstream,weight,bias,statistics,partial,sums,output,groups,tiles,silu,form);
+        else launch_backward<__nv_bfloat16,int64_t>(input,upstream,weight,bias,statistics,partial,sums,output,groups,tiles,silu,form);
     }
     return output;
 }
 
 at::Tensor group_norm_nhwc(const at::Tensor& input, const at::Tensor& weight,
-    const at::Tensor& bias, int64_t groups, double eps, bool silu, at::Tensor* statistics_out) {
+    const at::Tensor& bias, int64_t groups, double eps, bool silu, at::Tensor* statistics_out,
+    GroupNormLaunch form) {
     TORCH_CHECK((input.is_cuda() || input.is_meta()) && input.dim() == 4 &&
         input.is_contiguous(at::MemoryFormat::ChannelsLast) &&
         (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16),
@@ -353,11 +554,11 @@ at::Tensor group_norm_nhwc(const at::Tensor& input, const at::Tensor& weight,
     // Larger tensors keep exact 64-bit indexing rather than truncate coordinates.
     const bool narrow = input.numel() <= INT_MAX;
     if (input.scalar_type() == at::kHalf) {
-        if (narrow) launch<__half,unsigned>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu);
-        else launch<__half,int64_t>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu);
+        if (narrow) launch<__half,unsigned>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu,form);
+        else launch<__half,int64_t>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu,form);
     } else {
-        if (narrow) launch<__nv_bfloat16,unsigned>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu);
-        else launch<__nv_bfloat16,int64_t>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu);
+        if (narrow) launch<__nv_bfloat16,unsigned>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu,form);
+        else launch<__nv_bfloat16,int64_t>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu,form);
     }
     return output;
 }

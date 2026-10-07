@@ -2838,3 +2838,24 @@ while it served production traffic; the training card is exclusive to the job.)
   prompts in the dataset's flat inked look; the character holds (blue fur,
   goggles, red jacket with star patches, yellow scarf, braids) in three
   unseen scenes, against a baseline that shows none of it.
+- 2026-10-07, 30be9408, **maltose** (rolled from f2f4f923 at 16:49; training
+  enabled on one RTX 4070 Ti and one RTX 5070, both 12 GiB, both serving
+  production beside it). Jobs submitted from glucose over the WebSocket. The
+  same two requests as above:
+
+  | Run | Card | Wall | ms/step | Plan taken |
+  |---|---|---|---|---|
+  | SDXL style, 1920 steps | RTX 4070 Ti (Ada) | 988.4 s | 390-408 | three of four blocks checkpointed (9.2 GiB) |
+  | SDXL style, 1920 steps | RTX 5070 (Blackwell) | 1069.3 s | 451-460 | three of four (9.1 GiB) |
+  | Anima character, 1600 steps | RTX 4070 Ti | 1984.7 s | 1023-1035 | three of four (10.3 GiB) |
+  | Anima character, 1600 steps | RTX 5070 | 2385.6 s | 1208-1273 | every block (6.1 GiB) |
+
+  No overdraft, no error line; every export passes the loader round trip;
+  previews from all four show the style and the character as on glucose.
+  Graphs were captured on the Ada card (11,110-11,793 nodes) and measured
+  slower there (407.5 against 390), so the uncaptured plan was kept. The
+  5070 is the slower card in generation too (median SDXL base denoise 4.1-4.8
+  s against 3.7 s on the 4070 Ti, mixed jobs). Open: the 5070 took every-block
+  checkpointing for Anima although the three-of-four plan (10.3 GiB) fits its
+  11.35 GiB arena; why that plan was not admissible there was not established.
+  First runs on Ada and on 12 GiB cards (the "not run" row of 8.2).

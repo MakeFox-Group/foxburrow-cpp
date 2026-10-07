@@ -778,8 +778,12 @@ max_output_edge = 2048
 # optimizer_kernel       = true   # the optimizer update as a few fused kernels; false = stock operators
 # optimizer_check        = 0      # diagnostic: compare this many fused updates with the stock operators
 # step_digest            = false  # diagnostic: log a digest of every step's prediction and gradients
-# cuda_graph             = false  # each batch shape's step captured as a CUDA graph. Keep OFF on a
-#                                 # card that serves anything else: the graphs take driver memory no
-#                                 # plan declares and starved the driver on 2026-10-06 (see config.hpp)
+# cuda_graph             = false  # offer plan alternatives with each batch shape's step captured as a
+#                                 # CUDA graph (SDXL on a 5090: 203 ms/step against 285; nothing for
+#                                 # Anima). Graphs live for one segment; see config.hpp
+# cuda_graph_shapes      = 3      # batch shapes of one segment that get a graph (each adds a step's pool)
+# cuda_graph_unmeasured_mib = 128 # driver memory set aside for a graph not yet measured in this process
+# cuda_graph_lifetime    = 256    # graphs a card builds between restarts (each leaves ~0.5 MiB behind)
+# plan_only              =        # diagnostic: whole | checkpoint | whole+graph | checkpoint+graph
 # pool_trace             = false  # diagnostic: log each segment's pool block sizes, plan and stage
 # pool_trace_mib         = 96     # with pool_trace: also log the call stack of every pool growth this large

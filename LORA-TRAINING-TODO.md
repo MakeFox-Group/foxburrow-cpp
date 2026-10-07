@@ -2131,6 +2131,83 @@ what remains.
     a float64 reference: 1.2e-3 after 300 steps, which is the amplification
     of fp32 rounding by the step-size adaptation (the same reference run in
     fp32 arithmetic differs from fp64 by 1.0e-3).
+57. **Graph capture (WP-17) reworked; still opt-in** (`[training]
+    cuda_graph`, default off). This supersedes 8.1.25. What changed:
+    - **A graph lives for one segment and is destroyed on the stage's thread
+      before the stage returns** (`CudaGraphSession::retire_now`). Graphs left
+      to deferred retirement were still alive when the next segment built its
+      own; that was the 2026-10-06 outage.
+    - **Thread-local capture.** LibTorch captures in CUDA's global mode,
+      which holds every thread of the process to what a capture permits. A
+      stream synchronize on the other card's lane while a step was being
+      captured failed with `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`, poisoned
+      that card and the burrow exited 75 (glucose, 2026-10-07 05:05, about
+      15 s). The session now captures in thread-local mode
+      (`cuda_graph_session.cpp`; LTX's capture uses the same session). 128
+      graphs captured under production traffic afterwards with no driver
+      error.
+    - **Driver memory is claimed.** An instantiated graph holds driver memory
+      outside the arena: 46-54 MiB for an SDXL step of 18,400-21,200 nodes,
+      0-30 MiB for an Anima step of 11,900-12,800 (the driver reuses what
+      earlier graphs of the process freed, so only the first of a kind
+      measures in full). The plan declares it as external bytes -- the figure
+      measured in this process for the same request, alternative and shape,
+      and `cuda_graph_unmeasured_mib` (128) until there is one -- and the
+      stage claims it (`Arena::claim_external`) before it captures, so the
+      arena hands that much back to the driver. A graph that measures larger
+      than could be funded is destroyed at once and its shape runs eagerly.
+    - **A bound on shapes**: the `cuda_graph_shapes` (3) shapes with the most
+      steps in the segment, and only shapes with at least three steps there.
+    - **A lifetime per card**: destroying a graph does not return all of its
+      driver memory. The driver's free memory beyond the arena's account fell
+      by 0.55 MiB per graph, linearly, over 128 graphs built and destroyed
+      (96 -> 26 MiB), and by nothing over the same segments run without
+      graphs; 512 raw streams and 512 graphs of 2,000 memset nodes left
+      nothing, graphs of kernel nodes did. A card therefore builds at most
+      `cuda_graph_lifetime` (256) graphs between burrow restarts and is
+      offered no graph alternative after that.
+    - **The graph's fixed inputs live in its own pool.** In the stage's
+      workspace they held blocks for the rest of the segment that later eager
+      steps of other shapes did not find free: 126 MiB over plan on the 5080
+      with one shape of three captured.
+    What it costs and gives (measured, 1024, three buckets, batch 1): each
+    graph has a pool of its own beside the eager workspace, so the whole-graph
+    alternative with graphs is 31 GiB for SDXL and fits no card here; the
+    checkpointed one is 11-16 GiB. RTX 5090, SDXL: **203 ms/step
+    checkpointed with graphs**, 343 checkpointed without, 285 whole without.
+    Anima: 424 against 417 and 303 (bound by the card; the scheduler keeps
+    the whole-graph eager plan). RTX 5080 with one shape of three captured:
+    SDXL 348-364 against 392, Anima 783-787 against 782.
+    **Not done:** one pool shared by all of a segment's graphs and its eager
+    steps (the whole-graph alternative would then cost what the eager plan
+    costs and should run SDXL well under 200 ms/step), and graphs that
+    outlive a segment (which needs the device state and that pool to be a
+    resident tenant of the job, and would spend the lifetime budget per job
+    instead of per segment).
+    `[training] plan_only` (diagnostic) offers one alternative only, to
+    measure it. Every segment's log line carries the driver's free memory
+    and the arena's headroom.
+    Two outages happened while doing this (8.1.59).
+58. **Host memory of a training attempt is funded through the model pool.**
+    Preparation reserves the attempt's working set in the pool the base
+    model's host masters live in (`ModelPool::reserve_host`, grown with
+    `top_up`) before it allocates: every image's pixels in bucket geometry,
+    then the latents (both orientations with flip), the text rows (SDXL: one
+    context and pooled row per caption variant at `max_chunks` windows, and
+    each preview prompt pair; Anima: each distinct prompt's Qwen3 states, T5
+    ids and weights, and its context; nothing where the encoders or the LLM
+    adapter run in the step), and the state twice (a commit builds the new
+    master while the old one is published). All from shapes. The pool makes
+    room by dropping idle masters or answers that it cannot, which reaches the
+    bot as a capacity refusal. The reservation is held by the run and given
+    back, with the caches themselves, when the attempt's files are released
+    (result acknowledged, cancelled, or failed beyond resuming).
+59. **Outages caused by this work on 2026-10-07, both mine.** 04:27:53: a
+    temporary probe at the end of a segment created raw CUDA streams, ran
+    operators on them and destroyed them; the arena later recorded an event
+    on a destroyed stream and the burrow died (SIGSEGV), back at 04:30:17.
+    05:05:50: the global-mode capture conflict of 8.1.57, exit 75, back at
+    05:06:05.
 
 ### 8.2 What exists
 
@@ -2163,7 +2240,7 @@ what remains.
 | K-1 GroupNorm(+SiLU) backward (tile mode), K-6 GEGLU backward | done; verified by `[training] kernel_check`. K-1 block mode and the forward rewrite: not started |
 | K-8 adapter as one operator writing into the flat gradient | done with stock GEMMs; the owned tensor-core GEMM is not started |
 | Device-side step values (learning rate, loss scale, bias corrections) | done |
-| WP-17 graph capture of a step | built, works, **off** (8.1.25): needs job-lifetime graphs and declared driver memory |
+| WP-17 graph capture of a step | reworked (8.1.57): per-segment graphs destroyed synchronously, thread-local capture, driver memory claimed, lifetime cap; captures and replays on both cards; **opt-in** (`cuda_graph`). A shared pool and job-lifetime graphs are not built |
 | K-11 noise/target and loss kernels | done (8.1.39); verified live on Anima (flow), SDXL epsilon and SDXL v-prediction |
 | fp8 frozen base (WP-14) | done for SDXL by per-layer decode + stock GEMM (8.1.41), same speed as the 16-bit base; Anima waits on generation planning its fp8 (8.1.42) |
 | Multi-shape segments' pool (8.1.27) | done by prewarming (8.1.40) |
@@ -2177,7 +2254,7 @@ what remains.
 | Weight average (`ema`) | done (8.1.52) |
 | DoRA (linear layers) | done: trains, plan exact, merged deltas compared at export |
 | A training job moves off a card none of its plans fit | done and exercised (8.1.53): a batch-4 text-encoder job designated to the 5080 moved to the 5090 when it came free; with no card left it is refused at once |
-| Host RAM funding of caches through the model pool | not started |
+| Host RAM funding of caches through the model pool | done (8.1.58) |
 | RTX 3090 Ti / 4090 and 12 GiB cards | not run (no such card on glucose); Anima's checkpointed plan is 6.3-7.1 GiB and SDXL's 8.9 GiB at 1024, batch 1 |
 
 ### 8.3 Validation log
@@ -2320,3 +2397,16 @@ while it served production traffic; the training card is exclusive to the job.)
   1.07e-4 by step 120 and held; loss average 0.116 -> 0.096; the preview has
   moved from the base model's rendering to the dataset's style and palette
   (plain Prodigy had not left the base model in 200 steps).
+- 2026-10-07, working tree after 1dc79107, graph capture (8.1.57), 1024,
+  three buckets, batch 1, rank 16, one alternative forced with `plan_only`.
+  RTX 5090: SDXL 96 steps in one segment, checkpointed with three graphs
+  **202.9 ms/step** (19.5 s), checkpointed eager 342.7, whole eager 285.1;
+  Anima 100 steps, checkpointed with three graphs 423.7, checkpointed eager
+  416.6, whole eager 303.1. RTX 5080 (one shape of three captured): SDXL
+  348.1-363.7 against 392.0 checkpointed eager; Anima 783.4-786.6 against
+  781.7. Graphs: 18,404-21,236 nodes and 46-54 MiB of driver memory for SDXL,
+  11,858-12,812 nodes and 0-30 MiB for Anima. With every alternative offered
+  the scheduler took the graph alternative for SDXL and whole-graph eager for
+  Anima. 128 graphs built and destroyed in one process after the thread-local
+  change: no driver error, no overdraft, driver memory outside the arena
+  96 -> 26 MiB. The two outages of this work are in 8.1.59.

@@ -51,11 +51,15 @@
 #include <torch/csrc/autograd/autograd.h>
 #include <spdlog/spdlog.h>
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <set>
+#include <thread>
 
 namespace foxburrow {
 
@@ -476,6 +480,78 @@ bool committed_plan_graphs() {
         && plan->representation.find(std::string(kGraphTag) + "1") != std::string::npos;
 }
 
+// The batch shapes of steps [begin, end) that get a captured graph: those
+// with the most steps there, at most [training] cuda_graph_shapes of them. A
+// shape's first step warms its graph's pool and its second is captured, so a
+// shape with fewer than three steps would gain nothing. The plan prices
+// exactly these and the stage captures exactly these.
+std::vector<TrainBatchShape> train_graph_shapes(const TrainDataset& dataset, int begin, int end) {
+    std::map<TrainBatchShape, int> steps;
+    for (int index = begin; index < end; ++index) ++steps[train_step_shape(dataset, index)];
+    std::vector<std::pair<TrainBatchShape, int>> ordered(steps.begin(), steps.end());
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::vector<TrainBatchShape> shapes;
+    const auto limit = static_cast<std::size_t>(std::max(1, training_tuning().cuda_graph_shapes));
+    for (const auto& [shape, count] : ordered)
+        if (count >= 3 && shapes.size() < limit) shapes.push_back(shape);
+    return shapes;
+}
+
+// An instantiated step graph holds driver memory outside the arena. A
+// segment's plan declares it as external bytes and the stage claims it before
+// it captures, so the arena hands that much back to the driver. The figure is
+// what this process measured for a graph of the same request, plan alternative
+// and batch shape (they fix the graph's nodes), and [training]
+// cuda_graph_unmeasured_mib until one has been built.
+std::string train_graph_key(const TrainParams& params, bool checkpoint, const TrainBatchShape& shape) {
+    return params.request_digest + (checkpoint ? ":checkpoint:" : ":whole:") + std::to_string(shape.width)
+        + "x" + std::to_string(shape.height) + "x" + std::to_string(shape.batch);
+}
+
+std::mutex graph_driver_mu;
+std::map<std::string, std::size_t> graph_driver_measured;   // guarded by graph_driver_mu
+
+std::size_t train_graph_driver_bytes(const std::string& key) {
+    std::lock_guard lock(graph_driver_mu);
+    const auto found = graph_driver_measured.find(key);
+    return found == graph_driver_measured.end() ? training_tuning().cuda_graph_unmeasured_bytes : found->second;
+}
+
+void note_train_graph_driver_bytes(const std::string& key, std::size_t bytes) {
+    std::lock_guard lock(graph_driver_mu);
+    // Bounded: one entry per request, alternative and shape ever captured.
+    if (graph_driver_measured.size() >= 4096) graph_driver_measured.clear();
+    auto& measured = graph_driver_measured[key];
+    measured = std::max(measured, bytes);
+}
+
+// How many step graphs each card has instantiated since the burrow started.
+// Destroying a graph does not return all of its driver memory: measured
+// 2026-10-07 on an RTX 5090 (CUDA 13), the driver's free memory beyond the
+// arena's account fell by 0.55 MiB for every SDXL or Anima step graph built
+// and destroyed, linearly over 128 graphs, and by nothing over the same
+// segments run without graphs. So a card builds at most [training]
+// cuda_graph_lifetime of them; after that its segments are offered no graph
+// alternative until the burrow restarts.
+constexpr int kGraphCountCards = 64;
+std::array<std::atomic<int>, kGraphCountCards> graphs_instantiated{};
+
+bool train_graphs_available(int cuda_index, std::size_t wanted) {
+    if (cuda_index < 0 || cuda_index >= kGraphCountCards) return false;
+    const auto built = graphs_instantiated[static_cast<std::size_t>(cuda_index)].load(std::memory_order_relaxed);
+    return static_cast<std::size_t>(built) + wanted <= static_cast<std::size_t>(training_tuning().cuda_graph_lifetime);
+}
+
+void note_train_graph_instantiated(int cuda_index) {
+    if (cuda_index < 0 || cuda_index >= kGraphCountCards) return;
+    const auto built = graphs_instantiated[static_cast<std::size_t>(cuda_index)].fetch_add(1) + 1;
+    if (built == training_tuning().cuda_graph_lifetime)
+        spdlog::warn("[train-graph] cuda={} has built {} step graphs since the burrow started; its training "
+                     "segments run without graphs from here on (each graph leaves driver memory behind)",
+                     cuda_index, built);
+}
+
 // One batch shape's captured step. The graph reads its inputs at fixed
 // addresses: they are copied into `inputs` before each replay.
 struct ShapeGraph {
@@ -484,6 +560,10 @@ struct ShapeGraph {
     StepInputs inputs;
     bool ready = false;
     bool abandoned = false;
+    // The driver memory claimed for the graph (external allocations of this
+    // stage's execution), and how much that is.
+    std::vector<std::uint64_t> claims;
+    std::size_t claimed = 0;
 };
 
 // A step's noise for latents of `sizes` (fp32 on the card), from the step's
@@ -575,6 +655,55 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
     // replayed, every later one is a replay.
     const bool graphs = committed_plan_graphs();
     std::map<TrainBatchShape, ShapeGraph> shape_graphs;
+    if (graphs)
+        for (const auto& shape : train_graph_shapes(dataset, begin, end)) shape_graphs[shape];
+    // A graph lives for this segment only and is destroyed here, on this
+    // thread, before the stage returns: an instantiated graph holds driver
+    // memory outside the arena, and graphs left to deferred retirement were
+    // still alive when the next segment built its own (2026-10-06: the
+    // driver ran out and the burrow exited).
+    auto* const arena = fb::FbCudaAllocator::instance().arena(device.index());
+    const auto drop_graph = [&](const TrainBatchShape& shape, ShapeGraph& graph) noexcept {
+        // The fixed inputs live in the graph's pool and go before it does.
+        graph.inputs.clear();
+        if (graph.session) {
+            // Destruction needs the capture gate; another lane's capture
+            // holds it for a moment at most.
+            bool retired = false;
+            for (int attempt = 0; attempt < 200 && !(retired = graph.session->retire_now()); ++attempt)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (!retired) {
+                try {
+                    spdlog::warn("[train-graph] job={} the graph for {}x{} batch {} could not be destroyed at "
+                                 "the end of its segment; left to deferred retirement",
+                                 job.id(), shape.width, shape.height, shape.batch);
+                } catch (...) {}
+            }
+            graph.session.reset();
+        }
+        if (arena)
+            for (const auto claim : graph.claims) arena->release_external(claim);
+        graph.claims.clear();
+        graph.claimed = 0;
+    };
+    const auto retire_graphs = c10::make_scope_exit([&] {
+        for (auto& [shape, graph] : shape_graphs) drop_graph(shape, graph);
+    });
+    const bool checkpointed = train::CheckpointingScope::enabled();
+    // Driver memory for a graph, charged to this stage's execution so the
+    // arena gives that much back to the driver. False when it cannot.
+    const auto claim_driver_memory = [&](ShapeGraph& graph, std::size_t bytes) {
+        if (!bytes) return true;
+        const auto& execution = fb::ExecutionScope::current();
+        if (!arena || !execution) return false;
+        const auto charge = arena->external_allocation_size(bytes);
+        const auto claim = arena->claim_external(charge, fb::current_alloc_owner().name + ":train-graph",
+                                                 *execution);
+        if (!claim) return false;
+        graph.claims.push_back(claim);
+        graph.claimed += charge;
+        return true;
+    };
     const auto lane_stream = at::cuda::getCurrentCUDAStream(device.index());
     // Tensors a graph reads or writes that were allocated on the lane's
     // stream: they are now also used on the graph's.
@@ -603,26 +732,52 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
         train::set_step_hyper(params.optimizer, state, lr, index);
 
         bool stepped = false;
-        auto* graph = graphs ? &shape_graphs[train_step_shape(dataset, index)] : nullptr;
+        const auto step_shape = train_step_shape(dataset, index);
+        const auto found_graph = shape_graphs.find(step_shape);
+        auto* graph = found_graph == shape_graphs.end() ? nullptr : &found_graph->second;
+        const auto graph_key = train_graph_key(params, checkpointed, step_shape);
         if (graph && !graph->abandoned) {
             if (!graph->session) {
-                graph->session = CudaGraphSession::try_create();
-                if (graph->session) graph->stream_owner = graph->session->stream_lifetime();
+                // The driver memory the plan declared for this graph is
+                // claimed before anything is captured.
+                if (!claim_driver_memory(*graph, train_graph_driver_bytes(graph_key))) {
+                    spdlog::warn("[train-graph] job={} no driver memory for the graph of {}x{} batch {}; "
+                                 "this shape runs eagerly", job.id(), step_shape.width, step_shape.height,
+                                 step_shape.batch);
+                    graph->abandoned = true;
+                } else {
+                    graph->session = CudaGraphSession::try_create();
+                    if (graph->session) graph->stream_owner = graph->session->stream_lifetime();
+                    else drop_graph(step_shape, *graph);   // the claim goes back; tried again next step
+                }
             }
             if (graph->session) {
-                // The graph's fixed inputs live on the lane's stream like the
-                // state; this step's values are copied into them there, and
-                // the graph's stream must then see all of it complete.
-                if (graph->inputs.empty())
-                    for (const auto& input : inputs) graph->inputs.push_back(at::empty_like(input));
-                for (std::size_t slot = 0; slot < inputs.size(); ++slot)
-                    graph->inputs[slot].copy_(inputs[slot]);
+                // This step's inputs were made on the lane's stream; the
+                // graph's stream must see them complete before it reads them.
                 lane_stream.synchronize();
-                bool warming = false;
+                bool warming = false, unfunded = false;
+                // The graph reads its inputs at fixed addresses. Those
+                // tensors live in the graph's own pool (made by the step
+                // that warms it), not in the stage's workspace, where a block
+                // they held for the rest of the segment would be one a later
+                // eager step of another shape did not find free. Each step's
+                // values are copied into them on the graph's stream.
+                const auto load_inputs = [&] {
+                    auto& allocator = fb::FbCudaAllocator::instance();
+                    for (std::size_t slot = 0; slot < inputs.size(); ++slot) {
+                        if (inputs[slot].is_cuda()) {
+                            auto& data = inputs[slot].storage().mutable_data_ptr();
+                            allocator.retain_allocation_resource(data, graph->stream_owner);
+                            allocator.recordStream(data, c10::cuda::getCurrentCUDAStream(device.index()));
+                        }
+                        graph->inputs[slot].copy_(inputs[slot]);
+                    }
+                };
                 try {
                     graph->session->on_capture_stream([&] {
                         record_use(*graph);
                         if (graph->ready) {
+                            load_inputs();
                             graph->session->replay();
                             graph->session->synchronize();
                             stepped = true;
@@ -631,6 +786,8 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
                         if (!graph->session->warmed()) {
                             warming = true;
                             graph->session->with_pool_warmup([&] {
+                                for (const auto& input : inputs) graph->inputs.push_back(at::empty_like(input));
+                                load_inputs();
                                 train_step(params.optimizer, host, state, modules, dtype, graph->inputs, objective);
                                 graph->session->synchronize();
                             });
@@ -640,19 +797,46 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
                         }
                         // Another capture holds the process-wide gate: run
                         // this step eagerly and capture at the next one.
+                        // (The values go in before the capture begins: the
+                        // copy is not part of the step.)
+                        load_inputs();
+                        graph->session->synchronize();
                         if (!graph->session->try_capture_begin()) return;
                         train_step(params.optimizer, host, state, modules, dtype, graph->inputs, objective);
                         graph->session->capture_end();
+                        // What the graph really took of the driver, for this
+                        // segment's claim and every later plan of this
+                        // request. One larger than claimed must be funded
+                        // now or it does not stay.
+                        const auto measured = graph->session->driver_bytes();
+                        // (The driver hands memory out in chunks, so the same
+                        // graph measures a chunk more or less from one build
+                        // to the next: later plans declare the largest seen
+                        // and one chunk beyond it.)
+                        note_train_graph_driver_bytes(graph_key,
+                            measured + (arena ? arena->external_allocation_size(1) : 0));
+                        note_train_graph_instantiated(cuda_index);
+                        spdlog::info("[train-graph] job={} captured the step for {}x{} batch {} nodes={} "
+                                     "driver_mib={:.1f} claimed_mib={:.1f}", job.id(), step_shape.width,
+                                     step_shape.height, step_shape.batch, graph->session->node_count(),
+                                     measured / 1048576.0, graph->claimed / 1048576.0);
+                        if (measured > graph->claimed && !claim_driver_memory(*graph, measured - graph->claimed)) {
+                            unfunded = true;
+                            return;
+                        }
                         graph->ready = true;
                         record_use(*graph);
                         graph->session->replay();
                         graph->session->synchronize();
                         stepped = true;
-                        spdlog::info("[train-graph] job={} captured the step for {}x{} batch {}", job.id(),
-                                     dataset.buckets[static_cast<std::size_t>(step.bucket)].width,
-                                     dataset.buckets[static_cast<std::size_t>(step.bucket)].height,
-                                     step.images.size());
                     });
+                    if (unfunded) {
+                        spdlog::warn("[train-graph] job={} the graph of {}x{} batch {} took more driver memory "
+                                     "than could be funded; destroyed, this shape runs eagerly", job.id(),
+                                     step_shape.width, step_shape.height, step_shape.batch);
+                        drop_graph(step_shape, *graph);
+                        graph->abandoned = true;
+                    }
                 } catch (const std::exception& error) {
                     // A warm-up step updates the state in place as it runs,
                     // so a failure inside it cannot be retried from here; a
@@ -661,7 +845,7 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
                     spdlog::warn("[train-graph] job={} capture failed, this shape runs eagerly: {}",
                                  job.id(), error.what());
                     graph->abandoned = true;
-                    graph->session.reset();
+                    drop_graph(step_shape, *graph);
                     stepped = false;
                 }
             }
@@ -719,6 +903,23 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
     train::commit_device_state(host, state);
     const double elapsed_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - segment_begin).count();
+    // The graphs go now (the scope exit above is for the paths that unwind).
+    // Logged with it: the driver's free memory beside the arena's own
+    // headroom. What the driver holds beyond the arena's account is their
+    // difference, and a difference that shrinks from segment to segment is
+    // driver memory that did not come back.
+    std::string graph_note;
+    {
+        int captured = 0;
+        for (auto& [shape, graph] : shape_graphs) {
+            captured += graph.ready ? 1 : 0;
+            drop_graph(shape, graph);
+        }
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (arena && cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess)
+            graph_note = fmt::format(" graphs={} driver_free_mib={:.0f} arena_headroom_mib={:.0f}", captured,
+                                     free_bytes / 1048576.0, arena->headroom_bytes() / 1048576.0);
+    }
     // The committed state goes to disk before it is published, so a claim
     // that resumes this job never finds a step the file does not hold.
     train::write_train_state(job.id(), params, host);
@@ -729,8 +930,8 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
     run->state = std::move(host);
     run->segment_step_ms.push_back(elapsed_ms / std::max(1, end - begin));
     note_train_step_ms(params, run->segment_step_ms.back());
-    spdlog::info("[train] job={} segment steps={}..{} elapsed_ms={:.0f} ms_per_step={:.1f} cuda={} state={}",
-                 job.id(), begin, end, elapsed_ms, run->segment_step_ms.back(), cuda_index, digest);
+    spdlog::info("[train] job={} segment steps={}..{} elapsed_ms={:.0f} ms_per_step={:.1f} cuda={} state={}{}",
+                 job.id(), begin, end, elapsed_ms, run->segment_step_ms.back(), cuda_index, digest, graph_note);
 }
 
 // Shape twins of SDXL's two text encoders for a layout or a planning replay
@@ -787,6 +988,30 @@ public:
         std::ifstream in(dataset.path, std::ios::binary);
         if (!in) throw std::runtime_error("training dataset disappeared before preparation");
 
+        // Host memory is funded before it is taken, through the pool the base
+        // model's host masters live in: first every image's pixels in bucket
+        // geometry, then (below, once the layout and the prompts are known)
+        // the latents, the text rows and the state. The pool makes room by
+        // dropping idle masters, or says it cannot, which is a capacity
+        // answer for the bot.
+        auto& pool = ModelCache::system().pool_for(ModelType::of(model_ref()));
+        std::size_t pixel_bytes = 0;
+        for (const auto& image : dataset.images) {
+            const auto& bucket = dataset.buckets[static_cast<std::size_t>(image.bucket)];
+            pixel_bytes = checked_resource_add(pixel_bytes,
+                static_cast<std::size_t>(bucket.width) * static_cast<std::size_t>(bucket.height) * 3);
+        }
+        const auto fund = [&](std::shared_ptr<ModelPool::HostReservation> held, std::size_t bytes) {
+            try {
+                return std::make_shared<ModelPool::HostReservation>(
+                    held ? pool.top_up(std::move(*held), bytes) : pool.reserve_host(bytes));
+            } catch (const HostCapacityUnavailable& blocked) {
+                throw std::runtime_error(std::string("host pool could not seat this stage now: training "
+                    "working set of ") + std::to_string(bytes >> 20) + " MiB (" + blocked.what() + ")");
+            }
+        };
+        auto funding = fund(nullptr, pixel_bytes);
+
         std::vector<torch::Tensor> pixels(dataset.images.size());
         std::vector<std::vector<std::string>> variants(dataset.images.size());
         std::vector<std::uint8_t> encoded;
@@ -821,6 +1046,8 @@ public:
         std::vector<std::vector<std::size_t>> anima_variants;
         std::size_t anima_empty = 0;
         std::vector<std::pair<std::size_t, std::size_t>> anima_samples;
+        // What the caches will hold, for the funding below.
+        std::size_t latent_channels = 0, latent_element = 0, text_bytes = 0;
         if (params.family == ModelFamily::SDXL) {
             const auto request = train_request(*job);
             const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
@@ -853,6 +1080,23 @@ public:
             for (const auto& image_variants : variants)
                 for (const auto& text : image_variants) add(text);
             for (const auto& sample : params.samples) { add(sample.prompt); add(sample.negative); }
+            // Latents in the inference dtype; and, unless the text encoders
+            // run in the step, one context and pooled row per caption variant
+            // (and the empty caption) at max_chunks windows, and each preview
+            // prompt pair at the longer of its two.
+            latent_channels = 4;
+            latent_element = c10::elementSize(prepared->inference_dtype);
+            if (!train::trains_text_encoders(params)) {
+                const auto row = [&](std::size_t windows) {
+                    return (windows * 77 * 2048 + 1280) * latent_element;
+                };
+                std::size_t rows = 1;
+                for (const auto& image_variants : variants) rows += image_variants.size();
+                text_bytes = rows * row(static_cast<std::size_t>(params.max_chunks));
+                for (const auto& sample : params.samples)
+                    text_bytes += 2 * row(std::max(prompts->by_text.at(sample.prompt).clip_l.size(),
+                                                   prompts->by_text.at(sample.negative).clip_l.size()));
+            }
         } else if (params.family == ModelFamily::Anima) {
             const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(model_identity());
             const auto host = identity ? identity->snapshot() : nullptr;
@@ -880,9 +1124,34 @@ public:
                 const auto positive = indices.at(next++);
                 anima_samples.emplace_back(positive, indices.at(next++));
             }
+            // fp32 latents of 16 channels; per distinct prompt its text rows
+            // (Qwen3 states in bf16, T5 ids and weights) and, unless the LLM
+            // adapter runs in the step, its context padded to 512 tokens.
+            latent_channels = 16;
+            latent_element = sizeof(float);
+            const bool llm = train::trains_llm_adapter(params);
+            for (const auto& prompt : anima_prompts->prompts) {
+                text_bytes += prompt.qwen_ids.size() * 1024 * 2
+                    + prompt.t5_ids.size() * (sizeof(std::int64_t) + sizeof(float));
+                if (!llm) text_bytes += std::max<std::size_t>(prompt.t5_ids.size(), 512) * 1024 * 2;
+            }
         } else {
             throw std::runtime_error("training for this model family is not implemented");
         }
+        // The latents (both orientations with flip), and the state twice: a
+        // segment's commit builds the new host master while the one it
+        // replaces is still published.
+        std::size_t latent_bytes = 0;
+        for (const auto& image : dataset.images) {
+            const auto& bucket = dataset.buckets[static_cast<std::size_t>(image.bucket)];
+            latent_bytes += latent_channels * static_cast<std::size_t>(bucket.width / 8)
+                * static_cast<std::size_t>(bucket.height / 8) * latent_element * (params.flip ? 2 : 1);
+        }
+        std::size_t state_bytes = state.params.nbytes() + state.m.nbytes() + state.v.nbytes();
+        for (const auto& aux : state.aux) state_bytes += aux.nbytes();
+        if (state.ema.defined()) state_bytes += state.ema.nbytes();
+        const auto working_set = pixel_bytes + latent_bytes + text_bytes + 2 * state_bytes;
+        funding = fund(std::move(funding), working_set);
 
         std::lock_guard lock(run->mu);
         run->pixels = std::move(pixels);
@@ -895,9 +1164,13 @@ public:
         run->anima_empty_prompt = anima_empty;
         run->anima_sample_prompt = std::move(anima_samples);
         run->state = std::move(state);
-        spdlog::info("[train] job={} prepared images={} buckets={} steps={} adapters={} parameters={}",
+        run->host_funding = std::move(funding);
+        spdlog::info("[train] job={} prepared images={} buckets={} steps={} adapters={} parameters={} "
+                     "host_mib={:.0f} (pixels {:.0f}, latents {:.0f}, text {:.0f}, state {:.0f})",
                      job->id(), dataset.images.size(), dataset.buckets.size(), dataset.steps.size(),
-                     run->state.adapters.size(), run->state.numel);
+                     run->state.adapters.size(), run->state.numel, working_set / 1048576.0,
+                     pixel_bytes / 1048576.0, latent_bytes / 1048576.0, text_bytes / 1048576.0,
+                     2 * state_bytes / 1048576.0);
     }
 };
 
@@ -1425,17 +1698,31 @@ std::vector<std::size_t> segment_pool_prewarm(const TrainDataset& dataset, int b
 // a retry must not take another; and the matrix-form attention such a request
 // runs keeps a [heads, tokens, tokens] fp32 matrix per attention, which only
 // one block at a time can afford.
-std::vector<std::pair<bool, bool>> train_plan_modes(const TrainParams& params) {
+std::vector<std::pair<bool, bool>> train_plan_modes(const TrainParams& params, const Gpu& card,
+                                                    std::size_t graph_shapes) {
     std::vector<std::pair<bool, bool>> modes;
     if (params.deterministic) return {{false, true}};
     // (No captured step with Anima's LLM adapter in it: the text rows a step
-    // reads are as long as its captions, and a graph's inputs are fixed.)
-    if (training_tuning().cuda_graph && !train::trains_llm_adapter(params)) {
+    // reads are as long as its captions, and a graph's inputs are fixed. And
+    // none once the card has built its lifetime's worth of graphs.)
+    if (training_tuning().cuda_graph && !train::trains_llm_adapter(params) && graph_shapes > 0
+        && train_graphs_available(card.cuda_index(), graph_shapes)) {
         modes.emplace_back(true, false);
         modes.emplace_back(true, true);
     }
     modes.emplace_back(false, false);
     modes.emplace_back(false, true);
+    // Diagnostic ([training] plan_only): one alternative only, to measure it.
+    const auto& only = training_tuning().plan_only;
+    if (!only.empty()) {
+        // (A segment that is offered no graph -- no shape with enough steps,
+        // or the card's lifetime of graphs used up -- runs the same choice
+        // of checkpointing without one, rather than nothing.)
+        const bool checkpoint = only.find("checkpoint") != std::string::npos;
+        const bool graph = only.find("graph") != std::string::npos
+            && std::any_of(modes.begin(), modes.end(), [](const auto& mode) { return mode.first; });
+        std::erase_if(modes, [&](const auto& mode) { return mode.first != graph || mode.second != checkpoint; });
+    }
     return modes;
 }
 
@@ -1458,18 +1745,19 @@ void replay_training_plan(const TrainDataset& dataset, int begin, int end,
     const TrainOptimizerSpec& optimizer, const TrainState& layout, train::DeviceState& device,
     const std::unordered_map<std::string, const void*>& modules, c10::ScalarType dtype, bool graph,
     const std::function<StepInputs(const TrainBatchShape&, int)>& meta_inputs, const StepObjective& objective,
-    int variants = 1) {
+    const TrainParams& params, bool checkpoint, int variants = 1) {
     auto* scope = MetaOperatorPlanningScope::current();
     if (!scope) throw std::logic_error("a training plan replays inside an operator-planning scope");
     if (graph && variants != 1) throw std::logic_error("a captured training step has one input geometry");
     auto& plan = scope->plan();
-    const auto step = [&](const TrainBatchShape& shape) {
-        for (int variant = 0; variant < variants; ++variant) {
-            const auto inputs = meta_inputs(shape, variant);
-            train::set_step_hyper(optimizer, device, optimizer.lr, 0);
-            train_step(optimizer, layout, device, modules, dtype, inputs, objective);
-        }
+    const auto run_step = [&](const StepInputs& inputs) {
+        train::set_step_hyper(optimizer, device, optimizer.lr, 0);
+        train_step(optimizer, layout, device, modules, dtype, inputs, objective);
     };
+    const auto step = [&](const TrainBatchShape& shape) {
+        for (int variant = 0; variant < variants; ++variant) run_step(meta_inputs(shape, variant));
+    };
+    const auto graph_shapes = graph ? train_graph_shapes(dataset, begin, end) : std::vector<TrainBatchShape>{};
     {
         // The pool the segment starts with (several shapes only): found in a
         // pool of its own, then grown in the segment's, as the stage does.
@@ -1504,28 +1792,43 @@ void replay_training_plan(const TrainDataset& dataset, int begin, int end,
     // The graph passes below declare the same geometries again; what they
     // launch is not what a replayed step costs.
     const auto compute_operations = plan.compute_operations;
-    std::set<TrainBatchShape> shapes;
-    for (int index = begin; index < end; ++index) shapes.insert(train_step_shape(dataset, index));
-    std::vector<StepInputs> fixed_inputs;
-    std::size_t storage = 0;
+    const auto& shapes = graph_shapes;
+    std::size_t storage = 0, driver = 0;
+    auto* const arena = fb::FbCudaAllocator::instance().arena(scope->cuda_index());
     for (const auto& shape : shapes) {
+        // The instantiated graph's driver memory, as the stage will claim it.
+        const auto graph_driver = train_graph_driver_bytes(train_graph_key(params, checkpoint, shape));
+        driver = checked_resource_add(driver, arena && graph_driver
+            ? arena->external_allocation_size(graph_driver) : graph_driver);
+        // The graph's own pool: its fixed inputs first (they live there, not
+        // in the stage's workspace, where a block they held would be one a
+        // later step of another shape did not find free), then the step that
+        // warms it and the step that is captured.
         const auto inputs = meta_inputs(shape, 0);
+        MetaAllocationTraceScope pool(512, true);
         StepInputs fixed;
         for (const auto& input : inputs) fixed.push_back(at::empty_like(input));
-        MetaAllocationTraceScope pool(512, true);
         for (int pass = 0; pass < 2; ++pass)
             train_step(optimizer, layout, device, modules, dtype, fixed, objective);
         storage = checked_resource_add(storage, pool.graph_pool_bytes());
         // A graph runs on a stream of its own, and the libraries keep one
         // workspace per stream: each graph's pool holds its own copy.
         storage = checked_resource_add(storage, plan.library_workspace_bytes);
-        fixed_inputs.push_back(std::move(fixed));
     }
     plan.graph_storage_bytes = storage;
+    plan.external_bytes = checked_resource_add(plan.external_bytes, driver);
     // A replay is one submission per step, whatever the step launches eagerly
-    // (the arithmetic, and so compute_operations, is unchanged).
+    // (the arithmetic, and so compute_operations, is unchanged); the steps of
+    // a shape without a graph still launch everything.
     plan.compute_operations = compute_operations;
-    plan.operator_invocations = static_cast<std::uint64_t>(std::max(1, end - begin));
+    int replayed_steps = 0;
+    for (int index = begin; index < end; ++index)
+        if (std::find(shapes.begin(), shapes.end(), train_step_shape(dataset, index)) != shapes.end())
+            ++replayed_steps;
+    const double all_steps = static_cast<double>(std::max(1, end - begin));
+    const double eager_share = (all_steps - replayed_steps) / all_steps;
+    plan.operator_invocations = static_cast<std::uint64_t>(replayed_steps)
+        + static_cast<std::uint64_t>(std::llround(static_cast<double>(plan.operator_invocations) * eager_share));
 }
 
 // Replays complete optimizer steps (forward, loss, backward, update) of the
@@ -1550,7 +1853,8 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
     // backward, or blocks checkpointed (less memory, one more forward); and
     // each of those with the step of every batch shape captured as a CUDA
     // graph (its pool is extra durable storage), or run operator by operator.
-    for (const auto& [graph, checkpoint] : train_plan_modes(params)) {
+    for (const auto& [graph, checkpoint] : train_plan_modes(params, card,
+             train_graph_shapes(*run.dataset, begin, end).size())) {
         StageResourcePlan plan;
         auto model = sdxl_unet_plan_model(prepared, card, plan);
         plan.representation = "sdxl-train:" + plan.representation
@@ -1610,7 +1914,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
             ? sdxl_text_objective(model, clips.clip_l, clips.clip_g, prepared.checkpoint->v_pred, dtype)
             : sdxl_objective(model, prepared.checkpoint->v_pred, dtype);
         replay_training_plan(*run.dataset, begin, end, params.optimizer, layout, device, modules, dtype,
-                             graph, meta_inputs, objective);
+                             graph, meta_inputs, objective, params, checkpoint);
         const auto separated = plan.library_workspace_bytes;
         plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
         plan.workspace_reuse_bytes = trace.graph_pool_bytes();
@@ -2481,14 +2785,15 @@ public:
         return with_anima_dit_weights(cached_resource_plans(anima_plan_key(card, *host, "train-segment" + shape_key
             + ":" + params.adapter.type + ":" + std::to_string(params.adapter.rank) + ":llm=" + std::to_string(llm)), [&] {
             std::vector<StageResourcePlan> alternatives;
-            for (const auto& [graph, checkpoint] : train_plan_modes(params)) {
+            for (const auto& [graph, checkpoint] : train_plan_modes(params, card,
+                     train_graph_shapes(dataset, begin_, end_).size())) {
             AnimaPipeline::ComponentPlanRequest components;
             components.label = op_tag() + kCheckpointTag + (checkpoint ? "1" : "0")
                 + kGraphTag + (graph ? "1" : "0");
             components.dit = true;
             components.record_gradients = true;
             components.resident_only = true;
-            std::size_t graph_storage = 0;
+            std::size_t graph_storage = 0, graph_driver = 0;
             std::vector<std::size_t> prewarm;
             components.body = [&](AnimaPipeline& pipeline, torch::Tensor&, AnimaPipeline::InpaintConditioning&) {
                 train::CheckpointingScope checkpointing(checkpoint);
@@ -2523,14 +2828,16 @@ public:
                 }
                 const auto objective = llm ? anima_llm_objective(dit) : anima_objective(dit);
                 replay_training_plan(dataset, begin_, end_, params.optimizer, layout, device, modules,
-                                     at::kBFloat16, graph, meta_inputs, objective,
+                                     at::kBFloat16, graph, meta_inputs, objective, params, checkpoint,
                                      llm && longest != most_padded ? 2 : 1);
                 graph_storage = MetaOperatorPlanningScope::current()->plan().graph_storage_bytes;
+                graph_driver = MetaOperatorPlanningScope::current()->plan().external_bytes;
                 prewarm = MetaOperatorPlanningScope::current()->plan().workspace_prewarm;
             };
             auto plans = AnimaPipeline::component_plans(*this, card, request, 0, 0, components);
             for (auto& plan : plans) {
                 plan.graph_storage_bytes = graph_storage;
+                plan.external_bytes = graph_driver;
                 plan.workspace_prewarm = prewarm;
                 plan.forward_count = static_cast<std::uint64_t>(std::max(1, end_ - begin_));
                 alternatives.push_back(std::move(plan));

@@ -962,6 +962,11 @@ int main(int argc, char** argv) {
             training.dataset_max_bytes = static_cast<std::size_t>(ini.training.dataset_max_mib) << 20;
             training.retention_hours = ini.training.retention_hours;
             training.cuda_graph = ini.training.cuda_graph;
+            training.cuda_graph_shapes = ini.training.cuda_graph_shapes;
+            training.cuda_graph_unmeasured_bytes =
+                static_cast<std::size_t>(ini.training.cuda_graph_unmeasured_mib) << 20;
+            training.plan_only = ini.training.plan_only;
+            training.cuda_graph_lifetime = ini.training.cuda_graph_lifetime;
             training.pool_trace = ini.training.pool_trace;
             foxburrow::train::set_pool_probe(ini.training.pool_trace);
             foxburrow::pool_growth_trace_bytes.store(

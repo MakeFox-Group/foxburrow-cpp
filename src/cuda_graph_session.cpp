@@ -73,6 +73,12 @@ public:
         if (this->graph_ != nullptr) this->has_graph_ = true;
     }
 
+    std::size_t nodes() const noexcept {
+        std::size_t count = 0;
+        if (this->graph_ == nullptr || cudaGraphGetNodes(this->graph_, nullptr, &count) != cudaSuccess) return 0;
+        return count;
+    }
+
     cudaError_t release_driver_handles() noexcept {
         if (this->graph_exec_ != nullptr) {
             const auto error = cudaGraphExecDestroy(this->graph_exec_);
@@ -114,6 +120,8 @@ struct CudaGraphSession::Impl : fb::VmmSpace::DeferredRelease {
     bool ended = false;
     bool closed = false;
     bool cleanup_failed = false;
+    std::size_t driver_bytes = 0;
+    std::size_t nodes = 0;
     cudaGraph_t discarded_graph = nullptr;
     Impl* next_retirement = nullptr;
     explicit Impl(fb::Arena& physical, c10::DeviceIndex index)
@@ -339,7 +347,13 @@ bool CudaGraphSession::try_capture_begin() {
     if (!*state.barrier) { state.barrier.reset(); return false; }
     state.attempted = true;
     try {
-        state.graph.capture_begin(state.pool);
+        // Thread-local capture: only this thread is held to what a capture
+        // permits. In the global mode (LibTorch's default) every thread of
+        // the process is, and a stream synchronize on another card's lane
+        // while a training step was being captured here failed with
+        // CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, poisoned that card and took
+        // the burrow down (glucose, 2026-10-07 05:05).
+        state.graph.capture_begin(state.pool, cudaStreamCaptureModeThreadLocal);
         state.begin_completed = true;
         state.pool_prepared = true;
         if (state.base_pool_owned) {
@@ -362,12 +376,36 @@ void CudaGraphSession::capture_end() {
         state.end_attempted = true;
         state.graph.capture_end();
         state.ended = true;
+        state.nodes = state.graph.nodes();
+        // The executable graph is driver memory outside the arena: measured
+        // here so whoever holds the session can account for it.
+        std::size_t free_before = 0, free_after = 0, total = 0;
+        const bool measured = cudaMemGetInfo(&free_before, &total) == cudaSuccess;
         state.graph.instantiate();
+        if (measured && cudaMemGetInfo(&free_after, &total) == cudaSuccess && free_before > free_after)
+            state.driver_bytes = free_before - free_after;
         state.leave_barrier();
     } catch (...) {
         state.close();
         throw;
     }
+}
+
+std::size_t CudaGraphSession::driver_bytes() const noexcept { return impl_->driver_bytes; }
+std::size_t CudaGraphSession::node_count() const noexcept { return impl_->nodes; }
+
+bool CudaGraphSession::retire_now() noexcept {
+    auto& state = *impl_;
+    if (state.closed) return true;
+    if (state.cleanup_failed || state.barrier) return false;
+    try {
+        auto device_claim = state.arena.device_claim();
+        if (!device_claim) return false;
+        c10::cuda::CUDAStreamGuard guard(state.stream);
+        // Nothing of the graph may still be executing when its handles go.
+        state.stream.synchronize();
+        return state.close();
+    } catch (...) { return false; }
 }
 
 void CudaGraphSession::replay() {

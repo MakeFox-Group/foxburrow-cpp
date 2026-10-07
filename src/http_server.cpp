@@ -1569,8 +1569,29 @@ void release_training_files(const std::shared_ptr<foxburrow::Job>& job) {
     try {
         std::vector<std::filesystem::path> files;
         {
-            std::lock_guard lock(train->run()->mu);
-            files = train->run()->files;
+            // The attempt's host working set goes with its files, and the
+            // host pool gets its reservation back.
+            auto& run = *train->run();
+            std::lock_guard lock(run.mu);
+            files = run.files;
+            // (Tensors are dropped in place and every container keeps its
+            // size: a stage of this attempt that is still unwinding finds an
+            // undefined tensor, which throws, not a missing element.)
+            for (auto* tensors : {&run.pixels, &run.latents, &run.latents_flipped})
+                for (auto& tensor : *tensors) tensor = torch::Tensor();
+            const auto drop = [](foxburrow::TrainRun::TextRow& row) { row = {}; };
+            for (auto& rows : run.text)
+                for (auto& row : rows) drop(row);
+            drop(run.empty_text);
+            for (auto& sample : run.sample_text) {
+                drop(sample.positive);
+                drop(sample.negative);
+            }
+            for (auto& row : run.anima_text_rows) row = {};
+            run.state.params = run.state.m = run.state.v = run.state.ema = torch::Tensor();
+            run.state.aux.clear();
+            run.state.initialised = false;
+            run.host_funding.reset();
         }
         foxburrow::remove_train_job_files(train->id(), files);
         const auto& dataset = train->train().dataset_sha256;

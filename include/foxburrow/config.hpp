@@ -704,19 +704,40 @@ struct TrainingConfig {
     int optimizer_check = 0;               // compare this many fused updates with the operator form
     bool step_digest = false;              // log a digest of every step's prediction and gradients
     // One optimizer step per batch shape captured as a CUDA graph and
-    // replayed, as a plan alternative beside the operator-by-operator step.
+    // replayed, as plan alternatives beside the operator-by-operator step.
+    // Measured 2026-10-07 on an RTX 5090, SDXL at 1024 in three buckets: 203
+    // ms/step with checkpointed blocks and graphs, against 343 checkpointed
+    // and 285 whole without them. Nothing for Anima (424 against 417), whose
+    // step is bound by the card.
     //
-    // OFF, and it must stay off on a card that serves anything else until two
-    // things are done. An instantiated graph takes driver memory outside the
-    // arena, which no plan declares; and the graphs are rebuilt for every
-    // segment, with the old ones retired lazily. On 2026-10-06 that starved
-    // the driver on glucose's 5090 (CUDA_ERROR_OUT_OF_MEMORY from
-    // cuModuleGetFunction, then CUBLAS_STATUS_INTERNAL_ERROR, exit 75) on the
-    // second captured Anima segment. Needed: graphs kept for the job rather
-    // than the segment, and their driver memory measured and declared as the
-    // plan's external bytes. Measured gain while it ran: SDXL 300-340 ->
-    // 218-223 ms/step on the 5090; none for Anima, which is bound by the card.
+    // Off by default. What makes it safe to turn on: a graph lives for one
+    // segment and is destroyed on the stage's thread before the stage returns
+    // (graphs left to deferred retirement starved the driver on 2026-10-06);
+    // its driver memory is claimed as the plan's external bytes; and a card
+    // stops building graphs after cuda_graph_lifetime of them, because the
+    // driver does not give back all of a destroyed graph's memory.
     bool cuda_graph = false;
+    // How many batch shapes of one segment get a captured graph (the shapes
+    // with the most steps in it; the rest run operator by operator). Each
+    // graph has a pool of its own, so every shape adds one step's workspace.
+    int cuda_graph_shapes = 3;
+    // Step graphs one card may build between burrow restarts. 0.55 MiB of
+    // driver memory stays behind for every SDXL or Anima step graph built and
+    // destroyed (measured over 128 graphs; none over the same segments run
+    // without graphs), so the default costs a card about 140 MiB at most.
+    int cuda_graph_lifetime = 256;
+    // Driver memory set aside for a step graph whose size this process has
+    // not measured yet (MiB). An instantiated graph holds driver memory
+    // outside the arena; a segment's plan declares it as external bytes, from
+    // the measured figure once a graph of that request and shape has been
+    // built here, and from this until then. A graph that turns out larger
+    // than could be funded is destroyed at once and its step runs eagerly.
+    // Measured 2026-10-07 on an RTX 5090: 52 MiB for an SDXL step of 19,939
+    // nodes.
+    int cuda_graph_unmeasured_mib = 128;
+    // Diagnostic: offer one segment plan alternative only ("whole",
+    // "checkpoint", "whole+graph", "checkpoint+graph"), to measure it.
+    std::string plan_only;
     // Diagnostic: log the block sizes of each segment's workspace pool, from
     // the plan's replay and from the stage ([train-pool] lines).
     bool pool_trace = false;

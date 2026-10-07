@@ -29,6 +29,17 @@ public:
     [[nodiscard]] bool try_capture_begin();
     void capture_end();
     void replay();
+    // What the completed graph cost outside the arena: the device's free
+    // memory before its instantiation less after it (an instantiated graph
+    // holds driver memory no arena block accounts for), and its node count.
+    // Zero until capture_end.
+    std::size_t driver_bytes() const noexcept;
+    std::size_t node_count() const noexcept;
+    // Destroys the graph, its driver handles and its pool now, on the calling
+    // thread, instead of leaving them to deferred retirement. False when that
+    // was not possible at this moment (another capture holds the gate); the
+    // deferred retirement then does it when the session is destroyed.
+    [[nodiscard]] bool retire_now() noexcept;
     // Nonblocking retirement progress, also called by the periodic reaper.
     static void settle_retirement() noexcept;
 

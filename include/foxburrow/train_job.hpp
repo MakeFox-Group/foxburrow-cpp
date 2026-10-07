@@ -292,6 +292,10 @@ struct TrainRun {
     struct SampleText { TextRow positive, negative; };
     std::vector<SampleText> sample_text;   // per TrainParams::samples entry
     std::vector<std::filesystem::path> files;   // every file this attempt wrote, for its release
+    // The host pool's reservation for this attempt's working set (pixels,
+    // latents, text rows, state): taken by preparation before it allocates,
+    // given back when the attempt's files are released.
+    std::shared_ptr<void> host_funding;
     TrainState state;
     std::vector<double> segment_step_ms;
 };
@@ -330,6 +334,12 @@ struct TrainingTuning {
     int max_images = 1000;
     int retention_hours = 72;              // unreleased datasets and job files are swept after this
     bool cuda_graph = false;               // offer the captured-step alternatives ([training] cuda_graph)
+    int cuda_graph_shapes = 3;             // batch shapes of a segment that get a graph
+    std::size_t cuda_graph_unmeasured_bytes = 128ULL << 20;   // driver memory set aside for an unmeasured graph
+    int cuda_graph_lifetime = 256;         // step graphs a card builds before it stops offering them
+    // Diagnostic: offer one segment alternative only -- "whole", "checkpoint",
+    // "whole+graph" or "checkpoint+graph" -- so it can be measured. Empty: all.
+    std::string plan_only;
     bool pool_trace = false;               // diagnostic: [train-pool] block-size histograms, plan and stage
     bool optimizer_kernel = true;          // the fused optimizer update on a card ([training] optimizer_kernel)
     bool step_digest = false;              // diagnostic: [train-step-digest] of every step's tensors

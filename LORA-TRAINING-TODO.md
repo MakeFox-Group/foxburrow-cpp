@@ -2306,6 +2306,64 @@ what remains.
       while systemd restarted a process that could not start. The script now
       checks the value before writing it and stops at once when the daemon
       is not running after a restart.
+62. **K-1, K-3 and K-13** (2026-10-07). All three change kernels inference
+    shares, so each keeps inference's bits, and that is checked on the card
+    by `[training] kernel_selftest` (run before the first segment after a
+    start; one `[train-kernel-selftest]` line per case).
+    - **K-1 GroupNorm.** The forward's and the backward's three phases
+      (per-tile sums, the tiles of a group combined, the elementwise pass) are
+      device functions, launched three ways: three launches (as before); one
+      launch with one block per (sample, group), separated by a block barrier,
+      when a group is a single tile; one cooperative launch whose blocks meet
+      at a grid barrier, for any geometry the card holds co-resident. The
+      arithmetic and the order of every sum are the same, so the bits are:
+      28 cases (two dtypes, five geometries, with and without SiLU; output,
+      statistics and input gradient) compare equal.
+      What it gives: a call that names no form takes the block form where it
+      applies, which is groups of at most 4,096 elements; SDXL's smallest
+      group at 1024 is 40,960, so SDXL takes the three launches as before.
+      The cooperative form is taken by recorded group norms under `[training]
+      group_norm_cooperative`. It captures and replays inside a step graph
+      (156 fewer nodes per graph) and measures no different on the RTX 5090:
+      eager 160-182 ms/step against 157-204, captured 121.5-122.9 against
+      122-125. It stays off, and it is never taken by inference, where a card
+      runs several lanes and a cooperative grid has to be co-resident.
+      Not done because it cannot keep the bits: vector loads in tile mode
+      (they change which thread sums which element, and with that the order
+      of the fp32 sums). The norm-adapter variant with weight and bias
+      gradients has no caller: no adapter type here targets a norm.
+    - **K-3 RMSNorm and SwiGLU** (`fused_norm.cu`; H3 and LTX call these).
+      The weight, and the modulate's scale and shift, are read in the dtype
+      they are stored in: converting them to fp32 was an allocation and a
+      launch per operand on every call. Rows of at most 256 elements take one
+      warp per row, eight rows per block, with the sum taken in the wide
+      kernel's order (a q/k norm has 64- or 128-wide rows and millions of
+      them, each of which had a 256-thread block): 189 geometries compare
+      equal, bit for bit, with the wide form. `rms_norm_backward` (plain and
+      modulated), SwiGLU's fp32 case and its backward, and recorded forms of
+      all three: forwards agree with the operator chains and backwards with
+      autograd over them to 1.7e-7 in fp32. No family that trains today runs
+      them.
+    - **K-13**: the SDXL UNet's nearest upsample is recorded with its own
+      backward, one launch on the channels-last gradient the convolution
+      hands back (`nearest_upsample_backward`); a ratio that is not a whole
+      number keeps the stock operator. It agrees exactly with autograd in
+      live steps (`kernel_check`: eight calls, difference 0). The other two
+      points of K-13 were already so: frozen convolutions take backward-data
+      only (8.1.32), and the plan prices the algorithm the managed
+      convolution chose.
+63. **A generation fault found by the testset on the way, fixed** (not a
+    training change). Three of 556 canonical testset jobs failed on
+    2026-10-07 with "stage allocation exceeds its committed resource plan ...
+    cannot fund the overdraft after reclaim" on a cold VAE or UNet load of a
+    few MiB (09:19:26, 09:40:20, 09:40:21); the same signature is in the log
+    on earlier days for H3 loads. Every one follows "1 tenant(s) evicted, 0
+    MiB settled": the allocator evicted a tenant for the allocation, retried
+    before the evicted storage had come back (it waits behind stream events
+    and the slot's vacate fence), and only asks of 256 MiB or more had a
+    waiting rung. An ask of any size that a tenant was just evicted for now
+    takes the bounded settle and then polls for up to 2 s
+    (`cuda_allocator.cpp`, `[evict-rescue]`).
 
 ### 8.2 What exists
 
@@ -2335,7 +2393,8 @@ what remains.
 | Segment length from observed step time | done |
 | Batch sizes above 1 | done at batch 4 on both families, plans exact |
 | K-2 / K-4 / K-5 Anima region kernels, forward (generation and training) and backward | done; `[anima] fused_kernels`, verified by `fused_kernels_check` |
-| K-1 GroupNorm(+SiLU) backward (tile mode), K-6 GEGLU backward | done; verified by `[training] kernel_check`. K-1 block mode and the forward rewrite: not started |
+| K-1 GroupNorm(+SiLU) forward and backward, K-6 GEGLU backward | done; verified by `[training] kernel_check` and `kernel_selftest`. K-1 has the block and cooperative one-launch forms (8.1.62); the cooperative form measures no gain and is off |
+| K-3 RMSNorm (stored-dtype operands, narrow rows, backward), SwiGLU fp32 and backward; K-13 upsample backward | done (8.1.62) |
 | K-8 adapter as one operator writing into the flat gradient | done with the library's GEMMs: eight launches per low-rank adapter (8.1.60); an owned tensor-core GEMM is not started |
 | Device-side step values (learning rate, loss scale, bias corrections) | done |
 | WP-17 graph capture of a step | done, on by default (8.1.57, 8.1.61): per-segment graphs in one pool shared with the segment's other work, destroyed synchronously, thread-local capture, driver memory claimed, lifetime cap. Graphs kept for a whole job are not built |
@@ -2345,7 +2404,7 @@ what remains.
 | Multi-shape segments' pool (8.1.27) | done by prewarming (8.1.40) |
 | Regularisation images, multires noise, `max_steps`, `deterministic` (8.1.44, 8.1.45) | done |
 | K-7 fp8 quantise in two launches | done (8.1.47) |
-| K-3 RMSNorm changes, K-9 owned fp8-weight GEMM, K-12 SageBwd, K-13 | not started |
+| K-9 owned fp8-weight GEMM, K-12 SageBwd | not started |
 | Per-group learning rates (denoiser / text encoder / LLM adapter) | done (8.1.49): `te_lr`, `llm_lr`, every optimizer, fused and operator form |
 | LoCon (SDXL convolutions, any kernel) | done (8.1.32); no backward-filter plan needed |
 | Text-encoder adapters (SDXL `te`) | done (8.1.48): CLIP-L and CLIP-G in the step, every adapter type, plans exact, export round trip through the loader's CLIP paths |

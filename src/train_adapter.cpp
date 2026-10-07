@@ -209,7 +209,7 @@ at::Tensor adapter_linear_recorded(const Adapter& adapter, const GradientSink& s
                         saved->projected.reshape({-1, bound.down.size(0)}), bound.up.t(), 1.0, bound.scale);
                     return {base};
                 }
-                delta = at::linear(saved->projected, bound.up);
+                if (!accumulates_in_place(base)) delta = at::linear(saved->projected, bound.up);
             } else {
                 delta = at::linear(saved->input, delta_weight(bound));
             }
@@ -218,7 +218,15 @@ at::Tensor adapter_linear_recorded(const Adapter& adapter, const GradientSink& s
             saved->ratio = (bound.magnitude.to(at::kFloat) * saved->inverse_norm).to(base.scalar_type());
             const bool biased = bias.defined() && bias.numel();
             // The bias is outside the magnitude: only x W'^T is rescaled.
-            saved->combined = biased ? base - bias + bound.scale * delta : base + bound.scale * delta;
+            if (delta.defined()) {
+                saved->combined = biased ? base - bias + bound.scale * delta : base + bound.scale * delta;
+            } else {
+                // Low rank on dense rows: the delta accumulates by one GEMM,
+                // as without DoRA.
+                saved->combined = biased ? base - bias : base;
+                saved->combined.view({-1, saved->combined.size(-1)}).addmm_(
+                    saved->projected.reshape({-1, bound.down.size(0)}), bound.up.t(), 1.0, bound.scale);
+            }
             auto out = saved->combined * saved->ratio;
             if (biased) out.add_(bias);
             return {out};

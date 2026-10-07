@@ -135,6 +135,12 @@ int main() {
         ok &= check("lora + dora (dense norm)", adapter, x, base, linear);
         adapter.base_norm_sq = weight.square().sum(std::vector<std::int64_t>{1});
         ok &= check("lora + dora (factored norm)", adapter, x, base, linear);
+        // A layer without a bias: the rescaled sum is formed in the frozen
+        // layer's own output.
+        ok &= check("lora + dora (no bias)", adapter, x, torch::linear(x, weight),
+            [&](const Adapter& bound, const at::Tensor& input, const at::Tensor& base_out) {
+                return foxburrow::train::apply_linear_adapter(bound, input, base_out, weight, at::Tensor());
+            });
     }
     {
         Adapter adapter;

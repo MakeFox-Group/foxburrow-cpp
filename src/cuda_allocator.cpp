@@ -427,6 +427,22 @@ void fb_note_oom_observer(tc::OutOfMemoryObserver ob) {
     oom_observers_mut().push_back(std::move(ob));
 }
 namespace {
+// Whether `refused` was refused only because another thread's graph capture
+// holds the process-wide gate, and that capture has now ended: waits for it,
+// for at most two seconds. False for any other refusal, for a capture this
+// thread is making itself (nothing to wait for), and when the gate is still
+// up at the deadline.
+bool wait_out_capture(const Arena::AllocOut& refused) {
+    if (refused.fail == VmmSpace::Fail::ok || refused.reason != VmmSpace::Reason::capture_gated
+        || VmmSpace::capture_gate_owned()) return false;
+    const auto begun = std::chrono::steady_clock::now();
+    while (VmmSpace::capture_gate_up()) {
+        if (std::chrono::steady_clock::now() - begun >= std::chrono::seconds(2)) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+    }
+    return true;
+}
+
 // One serve: tracer + stream affinity + DataPtr. Every successful return
 // from allocate() funnels through here so no path can lose the record_use
 // call again (the runs-204-206 NaN class rode exactly that gap).
@@ -623,6 +639,23 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
             if (out.error) std::rethrow_exception(out.error);
             if (out.fail == VmmSpace::Fail::ok)
                 return wrap_serve(a, dev, lt, *out.span, n);
+
+            // ANOTHER THREAD'S GRAPH CAPTURE IS NOT A SHORTAGE. While a
+            // capture is in progress no memory is mapped, on any card, so an
+            // allocation that needs new granules is refused capture_gated.
+            // It then walked the ladder below: evicted tenants for bytes the
+            // card already had, failed, and the runner retried it at once
+            // into the same gate (glucose 2026-10-07 10:55:22: a training
+            // step being captured on cuda:1, a tag stage on a just-started
+            // cuda:0 refused six times in 10 ms with 29 GiB free, and the job
+            // reassigned). A capture is a fraction of a second: wait for the
+            // gate, bounded, and ask again.
+            for (int round = 0; round < 4 && wait_out_capture(out); ++round) {
+                out = a->allocate(n, lt, current_lane(), pool, stream);
+                if (out.error) std::rethrow_exception(out.error);
+                if (out.fail == VmmSpace::Fail::ok)
+                    return wrap_serve(a, dev, lt, *out.span, n);
+            }
 
             if (out.fail == VmmSpace::Fail::poisoned) {
                 // Non-OOM device failure: drives the offline/abandon path,
@@ -908,6 +941,11 @@ void* FbCudaAllocator::raw_alloc_with_stream(size_t nbytes, cudaStream_t stream)
                 ? Lifetime::Workspace : Lifetime::Pool;
             auto out = a->allocate(nbytes, lt, current_lane(), pool, stream);
             if (out.error) std::rethrow_exception(out.error);
+            // (Another thread's capture: wait for it, as allocate() does.)
+            for (int round = 0; round < 4 && out.fail != VmmSpace::Fail::ok && wait_out_capture(out); ++round) {
+                out = a->allocate(nbytes, lt, current_lane(), pool, stream);
+                if (out.error) std::rethrow_exception(out.error);
+            }
             if (out.fail == VmmSpace::Fail::ok) {
                 Tracer::instance().on_alloc(dev, current_lane(), lt,
                                             out.span->base, nbytes);

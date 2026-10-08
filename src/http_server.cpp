@@ -1783,10 +1783,13 @@ std::string refused_for_training(const Dispatcher& dispatcher, const foxburrow::
         }
     } else if (job.kind() == foxburrow::JobKind::Upscale) {
         capability = "upscale";
+        model = job.primary_model().label;
     } else if (job.kind() == foxburrow::JobKind::Bgremove) {
         capability = "bgremove";
+        model = job.primary_model().label;
     } else if (job.kind() == foxburrow::JobKind::Caption) {
         capability = "vlm";
+        model = job.primary_model().label;
     }
     if (!dispatcher.held_by_training(capability, model, job.pinned_gpu())) return {};
     return "every card of this burrow that can run '" + capability + "' is training a LoRA";

@@ -377,7 +377,10 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.trigger = field<std::string>(caption, "trigger", "");
     out.shuffle_tags = field<bool>(caption, "shuffle", true);
     out.keep_tokens = field<int>(caption, "keep_tokens", 0);
-    out.caption_sections = field<bool>(caption, "sections", out.family == ModelFamily::Anima);
+    // (Off unless asked for, whatever the family: a request's captions must
+    // not change under a job that is resumed, and a resume is matched by the
+    // request as sent. The bot asks for it on Anima jobs.)
+    out.caption_sections = field<bool>(caption, "sections", false);
     out.caption_variants = field<int>(caption, "variants", out.caption_variants);
     out.caption_dropout = field<double>(caption, "dropout", out.caption_dropout);
     out.tag_dropout = field<double>(caption, "tag_dropout", out.tag_dropout);
@@ -706,8 +709,10 @@ int caption_section(const std::string& tag) {
 }
 
 // The caption text of every cached variant of one image. Variant 0 is the
-// caption as supplied; later variants shuffle the tags after the trigger and
-// the kept leading tags, cycling through the image's alternative captions.
+// caption as supplied (with at least eight variants; in Anima's section order
+// when the request asks for that); later variants shuffle the tags after the
+// trigger and the kept leading tags, cycling through the image's alternative
+// captions.
 std::vector<std::string> train_caption_variants(const TrainParams& params, const TrainImage& image,
                                                 std::uint64_t image_index) {
     // The captions the variants cycle through, and whether each is a tag
@@ -776,9 +781,13 @@ std::vector<std::string> train_caption_variants(const TrainParams& params, const
         // sections are moved back to the front in the order they came (after
         // the shuffle and the dropout, which then act within the general
         // tags as far as order goes), and the trigger takes the place of the
-        // character, series and artist: after the subject count.
+        // character, series and artist: after the subject count. Every
+        // variant, the one "as supplied" included (its tags are as supplied;
+        // the order is the model's). keep_tokens then holds within the
+        // general tags. A regularisation image's caption is left alone.
+        const bool sectioned = params.caption_sections && is_tags && !image.regularisation;
         std::size_t lead = 0;
-        if (params.caption_sections && is_tags) {
+        if (sectioned) {
             const auto first_general = std::stable_partition(tags.begin(), tags.end(),
                 [](const std::string& tag) { return caption_section(tag) < 2; });
             std::stable_sort(tags.begin(), first_general, [](const std::string& a, const std::string& b) {
@@ -790,7 +799,7 @@ std::vector<std::string> train_caption_variants(const TrainParams& params, const
         // the trigger: its caption stays as supplied.
         const bool triggered = !params.trigger.empty() && !image.regularisation;
         std::string text;
-        if (params.caption_sections && is_tags) {
+        if (sectioned) {
             if (triggered) tags.insert(tags.begin() + static_cast<std::ptrdiff_t>(lead), params.trigger);
             text = join_tags(tags);
         } else {

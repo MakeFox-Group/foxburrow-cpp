@@ -8,15 +8,10 @@
 // Host-only; exits non-zero when a variant breaks the order.
 #include "foxburrow/train_job.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
-
-namespace foxburrow {
-std::vector<std::string> train_caption_variants(const TrainParams& params, const TrainImage& image,
-                                                std::uint64_t image_index);
-int caption_section(const std::string& tag);
-}
 
 namespace {
 

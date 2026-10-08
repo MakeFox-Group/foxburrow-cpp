@@ -2907,13 +2907,14 @@ bool Dispatcher::held_by_training(const std::string& cap, const std::string& mod
     const char* defining = family_defining_stage(cap);
     bool training = false;
     for (const auto& w : workers_) {
-        // (the same cards total_for_capability counts)
-        if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        // (The cards total_for_capability counts, and those it leaves out for
+        // a moment only: a card that is warming up or being defragmented is
+        // not training, and work for it is not refused for thirty seconds.)
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         if (w->index < 0 || static_cast<std::size_t>(w->index) >= Gpus::instance().lane_count()) continue;
         if (pin && *pin != w->index) continue;
         const auto& card = Gpus::instance().lane(w->index).card();
-        if (card.power_status() != Gpu::Power::Online || card.defragging()) continue;
+        if (card.power_status() != Gpu::Power::Online) continue;
         {
             std::shared_lock lk(w->gpu_mu);
             if (!w->gpu.capabilities_derived.count(cap)) continue;

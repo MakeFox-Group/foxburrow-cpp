@@ -681,10 +681,12 @@ namespace {
 // What a pass waits for the replays it has just queued. Long enough for a
 // replay that only reads caches, far below anything a waiting job notices.
 constexpr auto kPlanReplayGrace = std::chrono::milliseconds(20);
-// How often a stage's replays may throw before the stage fails with the last
-// error. A replay that throws is asked again by the next pass (the card was
-// being defragmented, a source was not prepared yet); one that keeps throwing
-// is the stage's own, as it was when placement ran the replay itself.
+// How often in a row a stage's replay may throw on one card before that card
+// is given up for the stage. A replay that throws is asked again by the next
+// pass (the card was being defragmented, a source was not prepared yet); a
+// card that keeps throwing is left out of the stage's placement, and a stage
+// with no card left fails with the last error, as it did when placement ran
+// the replay itself.
 constexpr int kPlanReplayAttempts = 3;
 // A worker with nothing to replay for this long ends.
 constexpr auto kPlanWorkerIdle = std::chrono::seconds(30);
@@ -701,14 +703,9 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         // end of the stage.
         std::lock_guard lock(plan_mu_);
         for (auto& [id, build] : plan_builds_) {
-            if (build.failed.empty()) continue;
-            if (build.failures >= kPlanReplayAttempts) {
-                status.failed.emplace(id, build.error);
-                continue;
-            }
             if (const auto asked = plan_asked_.find(id); asked != plan_asked_.end())
-                for (const int cuda : build.failed) asked->second.erase(cuda);
-            build.failed.clear();
+                for (const int cuda : build.again) asked->second.erase(cuda);
+            build.again.clear();
         }
     }
     for (const auto& item : pending) {
@@ -734,6 +731,13 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             if (stage->oom_devices().count(card.cuda_index())) continue;
             if (!gpu_stage_allowed(lane, *stage)) continue;
             if (!training.empty() && card.training_owner() != training) continue;
+            // Only where placement would look (Scheduler::score_and_pick's
+            // card_accepts_job and its tagger test): a card that takes no new
+            // work of this kind now is replayed when it does again.
+            const bool tag = stage->sched_class() == SchedulingClass::Tag;
+            if (training.empty() && !card.accepts_job_family(stage->model_ref().family, owner->id(),
+                                                             owner->attempt_id(), tag)) continue;
+            if (tag && card.tagger_withheld()) continue;
             if (asked.count(card.cuda_index())) continue;
             if (!inputs) {
                 try { inputs = stage->retained_inputs(bus_); } catch (...) { break; }
@@ -793,8 +797,14 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     }
     bool again = false;
     for (auto& [id, build] : plan_builds_) {
-        if (!build.outstanding && build.failed.empty()) continue;
-        if (status.failed.count(id)) continue;
+        if (!build.outstanding && build.again.empty()) {
+            // Every replay of the stage has ended. It is placed on the cards
+            // that were replayed; with every card given up it has none.
+            if (build.given_up.empty()) continue;
+            if (build.cards.empty()) status.failed.emplace(id, build.error);
+            else status.given_up.emplace(id, build.given_up);
+            continue;
+        }
         // A replay that threw is asked again by the next pass, and the stage
         // is not placed without it. With none of its replays still running,
         // nothing else would bring that pass about.
@@ -830,7 +840,8 @@ void SchedulerDriver::plan_worker() {
         // was queued has no use for it: seconds of a segment's replay, and the
         // stage's inputs held for as long)
         const auto owner = WorkQueue::instance().get_job_for_stage(id);
-        if (task.stage->state() == StageState::Ready && owner && !terminal_job(owner)) {
+        const bool wanted = task.stage->state() == StageState::Ready && owner && !terminal_job(owner);
+        if (wanted) {
             try {
                 (void)task.stage->resource_plans_for_inputs(Gpus::instance().lane(task.lane).card(), task.inputs);
             } catch (const std::exception& error) {
@@ -849,15 +860,21 @@ void SchedulerDriver::plan_worker() {
         lock.lock();
         if (const auto found = plan_builds_.find(id); found != plan_builds_.end()) {
             auto& build = found->second;
-            if (failure.empty()) {
+            if (wanted && failure.empty()) {
                 build.cards[cuda] = true;
+                build.failures.erase(cuda);
             } else {
-                // Not built: the next pass asks again, or ends the stage
-                // (start_plan_builds). Never left for placement to replay.
+                // Not built, and never left for placement to replay: asked
+                // again by the next pass that still pools the stage, or, after
+                // enough throws in a row, the card is given up for the stage
+                // (start_plan_builds).
                 build.cards.erase(cuda);
-                build.failed.push_back(cuda);
-                ++build.failures;
-                build.error = failure;
+                if (!failure.empty() && ++build.failures[cuda] >= kPlanReplayAttempts) {
+                    build.given_up.insert(cuda);   // (stays asked: not queued again)
+                    build.error = failure;
+                } else {
+                    build.again.push_back(cuda);
+                }
             }
             if (--build.outstanding == 0) {
                 wake_tick = std::exchange(build.wake_on_done, false) || !failure.empty();
@@ -1043,6 +1060,17 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         }
         std::set<int> excluded = oom_excluded;
         std::set<int> claim_excluded;
+        // Cards whose plan replay kept throwing for this stage are not
+        // offered to placement, which would run the replay again here.
+        if (const auto given_up = plans.given_up.find(stage->id()); given_up != plans.given_up.end()) {
+            for (const int cuda : given_up->second) {
+                if (cuda < 0 || cuda >= static_cast<int>(Gpus::instance().card_count())) continue;
+                for (const int lane : Gpus::instance().card(cuda).lane_indices()) {
+                    excluded.insert(lane);
+                    claim_excluded.insert(lane);
+                }
+            }
+        }
         bool may_retry_oom_card = !oom_excluded.empty();
 
         // Coalescing precedes placement. Waiting after place() made the first

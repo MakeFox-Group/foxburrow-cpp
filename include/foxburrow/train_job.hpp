@@ -162,8 +162,8 @@ struct TrainParams {
     int keep_tokens = 0;                   // leading tags (after the trigger) kept in place
     // Tag captions are put in the order Anima's own captions had: quality /
     // meta / year / safety tags, the subject count, the trigger, then the
-    // general tags (train_caption_variants). The request's caption.sections;
-    // on for Anima unless the request says otherwise, off for SDXL.
+    // general tags (train_caption_variants). The request's caption.sections,
+    // off unless it asks.
     bool caption_sections = false;
     int caption_variants = 4;              // shuffled variants cached per image
     // Which of an image's captions train it: "tags" (its tag captions,
@@ -339,6 +339,7 @@ struct TrainRun {
     // beside training at any time. See leave_tagger_room (train_stages.cpp)
     // and Gpu::set_tagger_withheld for the cases it cannot.
     std::map<int, std::size_t> tagger_bytes;   // by cuda index
+    std::map<int, int> tagger_failures;        // by cuda index: times the sizing has thrown there
     // Per image, in bucket geometry. Pixels are dropped once their latent exists.
     std::vector<torch::Tensor> pixels;     // uint8 [H, W, 3]
     std::vector<torch::Tensor> latents;    // [C, h, w], inference dtype, CPU
@@ -431,8 +432,26 @@ double observed_train_step_ms(const TrainParams& params);
 // tagger cannot run beside this job there at all, in which case the card's
 // tagger is withheld for the job and every plan stays (train_stages.cpp, "THE
 // TAGGER COMES FIRST"). Called for every training stage by
-// Stage::resource_plans_for_inputs.
+// Stage::resource_plans_for_inputs, with the taggers training_taggers gave it.
+struct TrainingTaggers {
+    bool named = false;                               // a tagger this card may run is installed
+    std::vector<std::shared_ptr<ModelBase>> models;   // those of them that could be prepared
+};
+// The host copies of the taggers a training stage's card may run, for sizing
+// their room: nothing once the room on that card is known or the tagger is
+// withheld there. Reads them from disk when they are not in host memory, so
+// Stage::resource_plans_for_inputs calls it BEFORE it takes the card's device
+// claim (a defragmentation of the card waits for that claim), and lets the
+// copies go when it returns: the job has no use for them.
+TrainingTaggers training_taggers(const Stage& stage, const Gpu& card);
 std::vector<StageResourcePlan> training_plans_beside_tagger(const Stage& stage, const Gpu& card,
-                                                            std::vector<StageResourcePlan> plans);
+                                                            std::vector<StageResourcePlan> plans,
+                                                            const TrainingTaggers& taggers);
+
+// The caption text of every cached variant of one image, and which section of
+// an Anima caption a tag belongs in (train_dataset.cpp).
+std::vector<std::string> train_caption_variants(const TrainParams& params, const TrainImage& image,
+                                                std::uint64_t image_index);
+int caption_section(const std::string& tag);
 
 }  // namespace foxburrow

@@ -172,17 +172,21 @@ private:
         std::unordered_map<int, bool> cards;   // cuda index -> its replay has finished
         std::size_t outstanding = 0;           // replays queued or running
         bool wake_on_done = false;             // a tick passed over the stage: its last replay wakes the next
-        // Cards whose replay threw: asked again by the next pass (a card that
-        // was being defragmented, a file not yet prepared), and after
-        // kPlanReplayAttempts failures the stage fails with the last error.
-        std::vector<int> failed;
-        int failures = 0;
+        // Cards whose replay threw (or was skipped): asked again by the next
+        // pass (a card that was being defragmented, a file not yet prepared).
+        // A card whose replay has thrown kPlanReplayAttempts times running is
+        // given up for this stage, which is then placed on its other cards;
+        // with no card left it fails with the last error.
+        std::vector<int> again;
+        std::unordered_map<int, int> failures;   // cuda index -> throws in a row
+        std::unordered_set<int> given_up;        // cuda indices
         std::string error;
     };
     // What a pass does with each pooled stage's plans.
     struct PlanStatus {
         std::unordered_set<StageId> building;                // not placed by this pass
         std::unordered_map<StageId, std::string> failed;     // fails with this error
+        std::unordered_map<StageId, std::unordered_set<int>> given_up;   // cards (cuda) it is not placed on
     };
     struct PlanTask {
         std::shared_ptr<Stage> stage;

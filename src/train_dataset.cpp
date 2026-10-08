@@ -362,6 +362,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.keep_tokens = field<int>(caption, "keep_tokens", 0);
     out.caption_variants = field<int>(caption, "variants", out.caption_variants);
     out.caption_dropout = field<double>(caption, "dropout", out.caption_dropout);
+    out.tag_dropout = field<double>(caption, "tag_dropout", out.tag_dropout);
     out.max_chunks = field<int>(caption, "max_chunks", out.max_chunks);
 
     const auto bad = [](const std::string& what) {
@@ -475,6 +476,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
         bad("unknown caption mode '" + out.caption_mode + "'");
     if (out.caption_variants < 1 || out.caption_variants > 64) bad("caption variants out of range");
     if (out.caption_dropout < 0.0 || out.caption_dropout >= 1.0) bad("caption dropout out of range");
+    if (out.tag_dropout < 0.0 || out.tag_dropout > 0.9) bad("caption tag_dropout out of range (0 to 0.9)");
     if (out.max_chunks < 1 || out.max_chunks > 8) bad("max_chunks out of range");
     if (out.segment_steps < 0) bad("segment_steps out of range");
     return out;
@@ -668,11 +670,30 @@ std::vector<std::string> train_caption_variants(const TrainParams& params, const
         const auto& base = *caption;
         auto tags = is_tags ? split_tags(base) : std::vector<std::string>{};
         const bool tag_caption = tags.size() > 1;
-        if (params.shuffle_tags && tag_caption && variant >= static_cast<int>(bases.size())) {
+        const bool later = variant >= static_cast<int>(bases.size());
+        if (tag_caption && later && (params.shuffle_tags || params.tag_dropout > 0.0)) {
             const auto keep = std::min<std::size_t>(tags.size(),
                 static_cast<std::size_t>(std::max(0, params.keep_tokens)));
             std::mt19937_64 rng(mix(params.seed ^ mix(image_index * 131ULL + static_cast<std::uint64_t>(variant))));
-            std::shuffle(tags.begin() + static_cast<std::ptrdiff_t>(keep), tags.end(), rng);
+            if (params.shuffle_tags)
+                std::shuffle(tags.begin() + static_cast<std::ptrdiff_t>(keep), tags.end(), rng);
+            // TAG DROPOUT. A model trained only on full tag lists answers
+            // only to prompts that look like one: a 20-tag dataset trained a
+            // character that "trigger, solo, sitting, park bench, ..." drew
+            // exactly and "trigger, sitting on a park bench" did not draw at
+            // all. So the variants differ in length as prompts do: each
+            // draws its own rate between none and twice the setting (the
+            // setting is the mean), and drops each tag after the kept ones
+            // at that rate. One variant keeps nearly everything, another
+            // little more than the trigger.
+            if (params.tag_dropout > 0.0) {
+                std::uniform_real_distribution<double> unit(0.0, 1.0);
+                const double rate = std::min(0.95, 2.0 * params.tag_dropout * unit(rng));
+                std::vector<std::string> kept(tags.begin(), tags.begin() + static_cast<std::ptrdiff_t>(keep));
+                for (std::size_t i = keep; i < tags.size(); ++i)
+                    if (unit(rng) >= rate) kept.push_back(std::move(tags[i]));
+                tags = std::move(kept);
+            }
         }
         std::string text = tag_caption ? join_tags(tags) : base;
         // A regularisation image teaches what the class looks like without

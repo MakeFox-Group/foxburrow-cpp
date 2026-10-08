@@ -145,7 +145,10 @@ struct TrainParams {
     // alternate between the two).
     std::string caption_mode = "tags";
     double caption_dropout = 0.05;
-    int max_chunks = 3;                    // SDXL: 77-token chunks per caption
+    // Mean share of a tag caption's tags a shuffled variant leaves out (each
+    // variant draws its own rate between none and twice this); 0 = none.
+    double tag_dropout = 0.0;
+    int max_chunks = 3;                   // SDXL: 77-token chunks per caption
     std::uint64_t seed = 0;
     // The same request trains to the same bytes: operators with a choice
     // take their order-independent variant (train::DeterministicScope). The

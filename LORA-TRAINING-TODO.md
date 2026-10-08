@@ -2598,7 +2598,30 @@ what remains.
       feature is advertised as `lora_private`. A bot that predates it
       ignores the field and never learns of the files.
     - It lives only on the burrow that trained it. Nothing copies it to
-      the others, and nothing removes it.
+      the others.
+    - `DELETE /api/v1/loras/private/<sha256>` removes it (private LoRAs
+      only, by full hash). The bot calls it when a job is deleted or
+      trained again.
+    - The listings and REST routes that name files (`/loras`, its detail
+      and `/file`, `?include_unhashed`, registry stats) leave private LoRAs
+      out; the `loras` gate group covers them.
+
+78. **Tag dropout** (`caption.tag_dropout`, 0 to 0.9, default 0). Measured
+    on a 20-image character set captioned by the tagger (about 20 tags an
+    image after the shared ones were removed): the LoRA drew the character
+    exactly for "trigger, solo, sitting, park bench, outside, ..." and not
+    at all for "trigger, sitting on a park bench". A model trained only on
+    full tag lists answers only to prompts that look like one.
+    - Each shuffled variant of a tag caption now draws its own rate
+      between none and twice the setting, and leaves out each tag after
+      the kept ones at that rate. So one variant keeps nearly everything
+      and another little more than the trigger, as prompts do.
+    - kohya's `caption_tag_dropout_rate` is one fixed rate (0.1 is usual);
+      the spread is ours, for the short-prompt case above.
+    - The bot's trainer sends 0.35 over 8 variants by default, and leaves
+      out of the captions the tags at least 80% of the images share (the
+      subject's own features: with them left in, the same data trained a
+      LoRA whose trigger drew the base model's idea of the subject).
 
 ### 8.2 What exists
 

@@ -112,18 +112,30 @@ TrainingTuning& training_tuning() {
 
 namespace {
 std::mutex g_step_time_mu;
-std::map<std::tuple<ModelFamily, int, int>, double> g_step_time_ms;
+// By what sets a step's length: the family, the batch, the resolution, and
+// whether the text encoders (or Anima's LLM adapter) run inside the step. (A
+// job that trains them took its segment length from one that does not, and
+// the other way round: 327 ms a step against 290 on Anima.)
+using StepTimeKey = std::tuple<ModelFamily, int, int, bool>;
+std::map<StepTimeKey, double> g_step_time_ms;
+
+StepTimeKey step_time_key(const TrainParams& params) {
+    const auto& targets = params.adapter.targets;
+    const bool text_in_step = std::find(targets.begin(), targets.end(), "te") != targets.end()
+        || std::find(targets.begin(), targets.end(), "llm") != targets.end();
+    return {params.family, params.batch, params.resolution, text_in_step};
+}
 }  // namespace
 
 void note_train_step_ms(const TrainParams& params, double ms_per_step) {
     if (!(ms_per_step > 0.0)) return;
     std::lock_guard lock(g_step_time_mu);
-    g_step_time_ms[{params.family, params.batch, params.resolution}] = ms_per_step;
+    g_step_time_ms[step_time_key(params)] = ms_per_step;
 }
 
 double observed_train_step_ms(const TrainParams& params) {
     std::lock_guard lock(g_step_time_mu);
-    const auto found = g_step_time_ms.find({params.family, params.batch, params.resolution});
+    const auto found = g_step_time_ms.find(step_time_key(params));
     return found == g_step_time_ms.end() ? 0.0 : found->second;
 }
 

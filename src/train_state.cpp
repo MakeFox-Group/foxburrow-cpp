@@ -92,10 +92,6 @@ bool trains_text_encoders(const TrainParams& params) {
     return (params.family == ModelFamily::SDXL || params.family == ModelFamily::Anima) && wants(params, "te");
 }
 
-bool trains_llm_adapter(const TrainParams& params) {
-    return params.family == ModelFamily::Anima && wants(params, "llm");
-}
-
 bool anima_text_in_step(const TrainParams& params) {
     return params.family == ModelFamily::Anima && (wants(params, "te") || wants(params, "llm"));
 }

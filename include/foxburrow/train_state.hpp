@@ -28,8 +28,6 @@ struct TrainModules {
 // Whether the request puts adapters on the text encoders, so that they run
 // inside every step instead of once into a cache.
 bool trains_text_encoders(const TrainParams& params);
-// Whether the request puts adapters on Anima's LLM adapter (the `llm` target).
-bool trains_llm_adapter(const TrainParams& params);
 // Whether an Anima request's cross-attention context is computed inside every
 // step instead of once into a cache: it trains the text encoder (from each
 // caption's token ids) or the LLM adapter (from the cached text-encoder rows).

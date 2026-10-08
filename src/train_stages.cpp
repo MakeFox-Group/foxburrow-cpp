@@ -1836,13 +1836,23 @@ class ResidentAnimaQwen {
 public:
     explicit ResidentAnimaQwen(AnimaPipeline& pipeline) : pipeline_(pipeline) {
         pipeline_.release_qwen_handle();
-        qwen_ = pipeline_.load_qwen();
-        if (qwen_->streamer_.enabled()) throw std::logic_error("training requires a resident text encoder");
-        for (const auto& module : qwen_->modules(/*include_self=*/false))
-            if (const auto* linear = dynamic_cast<const nn::LinearImpl*>(module.get()); linear && !linear->loras.empty())
-                throw std::logic_error("training requires a text encoder without adapters of its own");
-        guard_.emplace(pipeline_.qwen_mutex(), pipeline_.device(), SharedModuleGuard::Mode::Shared);
-        record_module_stream(*qwen_, pipeline_.device());
+        // (A constructor that throws runs no destructor: the pipeline's hold
+        // on the encoder, which keeps the shared copy from being unloaded for
+        // every family that uses it, is let go here as well.)
+        try {
+            qwen_ = pipeline_.load_qwen();
+            if (qwen_->streamer_.enabled()) throw std::logic_error("training requires a resident text encoder");
+            for (const auto& module : qwen_->modules(/*include_self=*/false))
+                if (const auto* linear = dynamic_cast<const nn::LinearImpl*>(module.get());
+                    linear && !linear->loras.empty())
+                    throw std::logic_error("training requires a text encoder without adapters of its own");
+            guard_.emplace(pipeline_.qwen_mutex(), pipeline_.device(), SharedModuleGuard::Mode::Shared);
+            record_module_stream(*qwen_, pipeline_.device());
+        } catch (...) {
+            guard_.reset();
+            pipeline_.release_qwen_handle();
+            throw;
+        }
     }
     ~ResidentAnimaQwen() {
         guard_.reset();
@@ -2970,9 +2980,31 @@ std::vector<StageResourcePlan> with_anima_dit_weights(std::vector<StageResourceP
 // declares them for the same source (from the source's header, like every
 // text plan), and the adapter stack its load reads (the request's: none).
 // Empty until the base model's preparation has published that stack.
+//
+// Kept per stage by the adapter stack it was made for (`memo`), without the
+// stack itself, which is attached to every copy returned: a placement asks
+// for a stage's plans once a lane, and the residency is the same each time.
+struct AnimaEncoderResidencyMemo {
+    std::mutex mu;
+    std::string key;
+    StageResourcePlan plan;
+};
+
 std::optional<StageResourcePlan> anima_text_encoder_residency(const Stage& stage, const Gpu& card,
-                                                             const PreparedGenerateHost& host) {
-    if (!host.text_lora_factors || !host.text_lora_factors->snapshot()) return std::nullopt;
+    const PreparedGenerateHost& host, AnimaEncoderResidencyMemo& memo) {
+    // One snapshot: the stack is published by whichever storage preparation
+    // ran last and held weakly, so a second look may find it gone.
+    const auto factors = host.text_lora_factors ? host.text_lora_factors->snapshot() : nullptr;
+    if (!factors) return std::nullopt;
+    const auto key = card.uuid() + ":" + factors->key().hash.digest.hex();
+    const auto owned = [&](StageResourcePlan plan) {
+        plan.prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
+        return plan;
+    };
+    {
+        std::lock_guard lock(memo.mu);
+        if (memo.key == key) return owned(memo.plan);
+    }
     // (a text plan wants a prompt layout; the residency does not depend on it)
     auto layout = std::make_shared<PreparedAnimaText>();
     layout->prompts.push_back(PreparedAnimaPrompt{{}, {0}, {0}, {1.0f}});
@@ -2983,8 +3015,24 @@ std::optional<StageResourcePlan> anima_text_encoder_residency(const Stage& stage
     const auto resident = std::find_if(text.begin(), text.end(), [](const StageResourcePlan& plan) {
         return plan.complete && !plan.streamed;
     });
-    if (resident == text.end()) throw std::logic_error("Anima text-encoder plan has no resident alternative");
-    return *resident;
+    if (resident == text.end()) {
+        // The stack expired while the text plan was made (its plans are then
+        // all incomplete): not ready, like a stack never published.
+        if (!host.text_lora_factors->snapshot()) return std::nullopt;
+        throw std::logic_error("Anima text-encoder plan has no resident alternative");
+    }
+    // What is taken from it must be what a resident copy costs whatever the
+    // prompts: nothing uploaded per forward, nothing streamed.
+    if (resident->h2d_bytes_per_forward || !resident->streaming_layouts.empty())
+        throw std::logic_error("Anima text-encoder residency depends on its prompt layout");
+    auto plan = *resident;
+    plan.prepared_models.clear();
+    {
+        std::lock_guard lock(memo.mu);
+        memo.key = key;
+        memo.plan = plan;
+    }
+    return owned(std::move(plan));
 }
 
 // The components a stage that runs the DiT keeps on its card.
@@ -3413,7 +3461,7 @@ public:
         // The text encoder's residency, added to the cached plans per call.
         std::optional<StageResourcePlan> encoder;
         if (te) {
-            encoder = anima_text_encoder_residency(*this, card, *host);
+            encoder = anima_text_encoder_residency(*this, card, *host, encoder_residency_);
             if (!encoder) return {};
         }
         std::set<AnimaTextLengths> lengths;
@@ -3635,6 +3683,7 @@ public:
 private:
     int begin_, end_;
     bool text_encoder_;
+    mutable AnimaEncoderResidencyMemo encoder_residency_;
 };
 
 // Preview: Euler steps of the rectified flow over the model's shifted schedule.
@@ -3664,7 +3713,7 @@ public:
         const bool te = text_encoder_;
         std::optional<StageResourcePlan> encoder;
         if (te) {
-            encoder = anima_text_encoder_residency(*this, card, *host);
+            encoder = anima_text_encoder_residency(*this, card, *host, encoder_residency_);
             if (!encoder) return {};
         }
         AnimaTextLengths positive{0, 0}, negative{0, 0};
@@ -3814,6 +3863,7 @@ private:
     int sample_;
     bool baseline_;
     bool text_encoder_;
+    mutable AnimaEncoderResidencyMemo encoder_residency_;
 };
 
 class AnimaTrainSampleDecodeStage final : public Stage {

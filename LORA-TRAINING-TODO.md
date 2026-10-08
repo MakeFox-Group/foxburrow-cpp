@@ -2623,6 +2623,32 @@ what remains.
       subject's own features: with them left in, the same data trained a
       LoRA whose trigger drew the base model's idea of the subject).
 
+79. **A LoRA per preview epoch** (`save_epoch_loras`, default off). After
+    each preview epoch but the last, a host stage writes the adapter as it
+    stands (`epoch<N>.safetensors` in the job's directory, read back through
+    the loader as the result is), installs it as a private LoRA and
+    publishes `TrainCheckpoint`; the submitting session gets a
+    `train_checkpoint` frame (tag, epoch, step, sha256, bytes) and no file.
+    - The next segment waits for that stage, so the state it reads is that
+      epoch's.
+    - A snapshot that cannot be written or installed is logged and the job
+      goes on.
+    - Only at preview epochs: a job without preview prompts or with
+      `sample_every_epochs` 0 keeps none.
+    - `GET /api/v1/loras/private/<sha256>/file` sends a private LoRA to
+      whoever names its full hash (the bot passes an epoch's file through to
+      its user so).
+
+80. **Continuing a LoRA** (`init_lora`: the sha256 of a private LoRA on this
+    burrow). Preparation lays the adapter out and initialises it as always,
+    then replaces each trained tensor with the tensor of the same name from
+    that file. A file without one of them, or with another shape for it, is
+    another adapter (type, rank or layers) and the request is refused. The
+    optimizer starts anew from those weights; the schedule is this
+    request's. This is kohya's `network_weights`, not its `resume`: the
+    optimizer's moments are not carried over. (`resume.job` still restores
+    the whole committed state of an interrupted job.)
+
 ### 8.2 What exists
 
 | Area | State |

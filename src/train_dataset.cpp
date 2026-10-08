@@ -688,16 +688,22 @@ std::vector<std::string> train_caption_variants(const TrainParams& params, const
             // character that "trigger, solo, sitting, park bench, ..." drew
             // exactly and "trigger, sitting on a park bench" did not draw at
             // all. So the variants differ in length as prompts do: each
-            // draws its own rate between none and twice the setting (the
-            // setting is the mean), and drops each tag after the kept ones
-            // at that rate. One variant keeps nearly everything, another
-            // little more than the trigger.
-            if (params.tag_dropout > 0.0) {
+            // draws its own rate from the widest range centred on the
+            // setting (none to twice it for a setting up to a half, so the
+            // setting is the mean) and drops each tag after the kept ones at
+            // that rate. One variant keeps nearly everything, another little
+            // more than the trigger. A caption is never emptied (that is
+            // caption dropout's to do, and is counted there), and a
+            // regularisation image's caption is not thinned: it says what
+            // the class is.
+            if (params.tag_dropout > 0.0 && !image.regularisation) {
                 std::uniform_real_distribution<double> unit(0.0, 1.0);
-                const double rate = std::min(0.95, 2.0 * params.tag_dropout * unit(rng));
+                const double half = std::min(params.tag_dropout, 1.0 - params.tag_dropout);
+                const double rate = params.tag_dropout - half + 2.0 * half * unit(rng);
                 std::vector<std::string> kept(tags.begin(), tags.begin() + static_cast<std::ptrdiff_t>(keep));
                 for (std::size_t i = keep; i < tags.size(); ++i)
-                    if (unit(rng) >= rate) kept.push_back(std::move(tags[i]));
+                    if (unit(rng) >= rate) kept.push_back(tags[i]);
+                if (kept.empty()) kept.push_back(tags.front());
                 tags = std::move(kept);
             }
         }

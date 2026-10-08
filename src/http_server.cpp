@@ -2345,6 +2345,12 @@ void ws_handle_claim(WSSession& session,
                 try { resume_step = foxburrow::train::read_train_state_step(train); }
                 catch (const std::exception& e) { return err("no_resume_state", e.what()); }
             }
+            // A LoRA to continue must be here now: found missing only at
+            // preparation, the job would fail after loading the base model.
+            if (!train.init_lora.empty()
+                && dispatcher.registry().private_lora_files(train.init_lora).empty())
+                return err("no_init_lora", "the LoRA to continue from (sha256 " + train.init_lora
+                    + ") is not among this burrow's private LoRAs");
             job = std::make_shared<foxburrow::TrainJob>(job_id, std::move(train), std::move(dataset),
                                                         resume_step);
         }
@@ -5556,7 +5562,7 @@ void handle_one_request(
                         }
                         if (!failure.empty()) {
                             status = http::status::internal_server_error;
-                            body = {{"ok", false}, {"error", failure}, {"code", "io"}};
+                            body = {{"ok", false}, {"error", failure}, {"code", "io"}, {"removed", removed}};
                         } else if (removed == 0) {
                             status = http::status::not_found;
                             body = {{"ok", false}, {"error", "no such private lora"}, {"code", "not_found"}};

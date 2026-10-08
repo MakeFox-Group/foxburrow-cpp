@@ -875,7 +875,10 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
     const auto leave_on_unwind = c10::make_scope_exit(leave_card);
     on_card([&] {
         state = train::make_device_state(host, params.optimizer, device, scaled);
-        train::prepare_dora(host, params.optimizer, state, modules, /*initialise=*/first == 0);
+        // (A run that continues a LoRA starts from that file's magnitudes, as from
+        // its other tensors: they are not set to the base weights' norms again.)
+        train::prepare_dora(host, params.optimizer, state, modules,
+                            /*initialise=*/first == 0 && params.init_lora.empty());
         // The pool the committed plan starts with (a segment of several shapes).
         if (const auto plan = StageResourcePlanScope::current())
             prewarm_pool(plan->workspace_prewarm, at::TensorOptions().device(device));
@@ -2112,7 +2115,8 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
             fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
         const auto meta = at::TensorOptions().device(at::kMeta);
         auto device = train::make_meta_state(layout, params.optimizer);
-        train::prepare_dora(layout, params.optimizer, device, modules, /*initialise=*/begin == 0);
+        train::prepare_dora(layout, params.optimizer, device, modules,
+                            /*initialise=*/begin == 0 && params.init_lora.empty());
         const auto meta_inputs = [&](const TrainBatchShape& shape, int) -> StepInputs {
             const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
             if (text_encoders) {
@@ -3079,7 +3083,8 @@ public:
                 const auto modules = train::adapter_modules(*dit, layout);
                 const auto meta = at::TensorOptions().device(at::kMeta);
                 auto device = train::make_meta_state(layout, params.optimizer);
-                train::prepare_dora(layout, params.optimizer, device, modules, /*initialise=*/begin_ == 0);
+                train::prepare_dora(layout, params.optimizer, device, modules,
+                                    /*initialise=*/begin_ == 0 && params.init_lora.empty());
                 const auto meta_inputs = [&](const TrainBatchShape& shape, int variant) -> StepInputs {
                     const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
                     StepInputs inputs{at::empty({batch, 16, h, w}, meta.dtype(at::kFloat)),       // x0
@@ -3631,13 +3636,13 @@ public:
             std::lock_guard lock(job->run()->mu);
             state = job->run()->state;
         }
-        if (state.step != step_)
-            throw std::logic_error("training snapshot of step " + std::to_string(step_)
-                + " read the state of step " + std::to_string(state.step));
         const auto tag = "epoch" + std::to_string(epoch_);
         // A snapshot that cannot be kept does not end the training it is a
         // picture of: the job goes on, without that epoch to choose.
         try {
+            if (state.step != step_)
+                throw std::logic_error("the state read is of step " + std::to_string(state.step)
+                    + ", not step " + std::to_string(step_));
             const auto [path, count] = write_trained_lora(*job, state, tag + ".safetensors");
             const auto sha256 = install_private_lora(path);
             if (sha256.empty()) return;   // no private LoRA directory here: nothing to offer

@@ -788,8 +788,25 @@ void load_initial_adapter(const TrainParams& params, TrainState& state, const st
     std::set<std::string> present;
     for (const auto& key : file->keys()) present.insert(key);
     // Every trained tensor from the tensor of its own name: a LoRA of another
-    // rank, type or set of layers is not this adapter, and is refused whole
-    // rather than continued in part.
+    // rank, type, scale or set of layers is not this adapter, and is refused
+    // whole rather than continued in part. That holds both ways: a tensor of
+    // the file that this adapter does not train is a layer it would drop.
+    std::set<std::string> expected;
+    for (const auto& slot : state.slots) expected.insert(slot.key);
+    for (const auto& adapter : state.adapters) {
+        const auto key = adapter.stem + ".alpha";
+        expected.insert(key);
+        if (!present.count(key)) continue;
+        const double alpha = file->materialize(key).to(torch::kFloat32).item<float>();
+        if (std::abs(alpha - adapter.alpha) > 1e-3 * std::max(1.0, std::abs(adapter.alpha)))
+            throw std::runtime_error("the LoRA to continue from was trained with alpha "
+                + std::to_string(alpha) + ", this request asks for " + std::to_string(adapter.alpha)
+                + ": continue it with the alpha it has");
+    }
+    for (const auto& key : present)
+        if (!expected.count(key))
+            throw std::runtime_error("the LoRA to continue from has '" + key
+                + "', which this request does not train: it was trained with other adapter settings (layers or type)");
     for (const auto& slot : state.slots) {
         if (!present.count(slot.key))
             throw std::runtime_error("the LoRA to continue from has no '" + slot.key

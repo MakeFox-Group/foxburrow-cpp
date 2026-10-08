@@ -2577,6 +2577,29 @@ what remains.
       plan does the same) was priced by it until an ordinary stage
       finished. Captured plans no longer set that price.
 
+77. **A trained LoRA is usable at once, as a private LoRA** (owner,
+    2026-10-07). Every burrow creates `<loras>/private` at startup. The
+    export stage copies its result there as `<sha256>.safetensors`
+    (`install_private_lora`; under a `.partial` name until whole, so the
+    registry never hashes half a file), and the result still goes back to
+    whoever claimed the job.
+    - Nothing new resolves it: the registry walks the LoRA directory
+      recursively, so the file is hashed like any other and
+      `<lora:sha256=HEX:w>` finds it (`validate_models_ready`). There is no
+      owner check; whoever has the hash may use it, which is how one is
+      shared.
+    - What is new is that it is listed nowhere. The name listings
+      (`lora_names`, `list_loras_of_arch`, `list_lora_identities_of_arch`,
+      the `loras` model group, an `inventory_delta`'s `added`) leave out
+      every file under `<lora dir>/private`, since those are what a bot
+      catalogues and shows.
+    - A bot routes by the hashes instead: `inventory_done` and every
+      `inventory_delta` carry the whole set as `private_loras`, and the
+      feature is advertised as `lora_private`. A bot that predates it
+      ignores the field and never learns of the files.
+    - It lives only on the burrow that trained it. Nothing copies it to
+      the others, and nothing removes it.
+
 ### 8.2 What exists
 
 | Area | State |

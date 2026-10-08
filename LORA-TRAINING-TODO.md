@@ -2648,6 +2648,59 @@ what remains.
     request's. This is kohya's `network_weights`, not its `resume`: the
     optimizer's moments are not carried over. (`resume.job` still restores
     the whole committed state of an interrupted job.)
+81. **Captions are literal text** (2026-10-08, from a line-by-line comparison
+    with kohya sd-scripts and LyCORIS). SDXL and Anima training captions went
+    through the prompt emphasis parser, so `name (series)` lost its brackets
+    and trained at weight 1.1, and an unclosed bracket re-weighted the rest
+    of a caption. They are now tokenised as one literal fragment
+    (`prepare_sdxl_prompt_literal`, `prepare_anima_prompt_literal`; Anima's
+    cut at the 512 tokens its text adapter takes). Preview prompts keep
+    prompt syntax. With fewer than 8 caption variants every variant is
+    shuffled and thinned (the full unshuffled caption was a quarter of all
+    draws at 4, and one variant switched both off). Bucket heights are
+    clamped to the range as the reference does. The same comparison found
+    the step itself (noise, target, loss, min-SNR, clipping, AdamW, schedule,
+    key names) identical or equivalent to kohya's.
+82. **Stopping with the state kept, and a durable state file.** `cancel`
+    (websocket) and `DELETE /jobs/<id>` take `keep_training_state`: the
+    client lost contact or restarted and will claim again with `resume`, so
+    the committed state and dataset stay. `state.safetensors` is fsynced
+    before its rename and its directory after (`safetensors_write(...,
+    durable)`), so after a power loss it is the whole old state or the whole
+    new one. The bot uses both to pick a run up again after a restart or a
+    hard crash of either side (tested by `kill -9` of the bot at step 585 and
+    of the burrow at step 731 of 2,360: continued from steps 585 and 409).
+83. **OPEN: the graph lifetime limit makes training 5.7x slower after about
+    15 jobs a card.** A card stops being offered captured step graphs after
+    `[training] cuda_graph_lifetime` (256) of them, because each leaves
+    0.55 MiB of driver memory behind; a 2,360-step job builds about 18 (three
+    shapes in each of six segments). Measured 2026-10-08 on glucose: SDXL
+    rank 16 at 120 ms/step with graphs, 690 ms/step once the 5090 had used
+    its 256 (and the scheduler still placed jobs there rather than on the
+    5080, which had graphs left and runs at about 200 ms). A burrow restart
+    resets it. Options, none taken yet: keep a job's graphs across its
+    segments (about 3 a job instead of 18); price the uncaptured alternative
+    from its measured step time so the card with graphs left wins; raise the
+    limit (each 256 graphs cost about 141 MiB of driver memory until the next
+    restart).
+84. **Reference comparison and settings search (2026-10-08).** Three test
+    sets (style: 59 Hiroshige prints; concept: 32 "unicycle" pictures, which
+    the base model cannot draw; character: 41 pictures of a 2025 character it
+    does not know), base `xavier_v10`, each variant rendered on six prompts
+    and two seeds through the bot's generator and scored (DINOv2 and CLIP
+    similarity to the training set, CLIP similarity to the prompt, CLIP
+    similarity to the no-LoRA picture). kohya sd-scripts with our default
+    settings, same data, captions and seed: style 0.416 / ours 0.450 (before
+    item 81) and 0.410 (after); character 0.658 / ours 0.675; concept: both
+    draw the unicycle in every picture. Run-to-run noise is about 0.03-0.04
+    in those scores. What held beyond it: learning rate 1e-4, alpha at half
+    the rank, no tag dropout and no min-SNR weighting are worse for every
+    type; 1e-3 destroys the style run; a character loses a third of its
+    likeness at 3e-4; a concept follows prompts a little better at 3e-4 than
+    at 5e-4 (two seeds). DoRA, text-encoder training, Prodigy, rank 32,
+    convolution layers, flip and noise offset gave no gain worth their cost
+    (text encoders: +0.06 character likeness at three times the time). The
+    page's starting values per type follow from this.
 
 ### 8.2 What exists
 

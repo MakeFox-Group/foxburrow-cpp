@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -779,6 +780,31 @@ void load_train_state(const TrainParams& params, TrainState& state) {
     state.loss_scale = std::stod(state_field(*file, "loss_scale"));
     state.scale_growth = std::stoi(state_field(*file, "scale_growth"));
     state.loss_ema = std::stod(state_field(*file, "loss_ema"));
+}
+
+void load_initial_adapter(const TrainParams& params, TrainState& state, const std::filesystem::path& lora) {
+    const auto file = SafetensorsFile::open(lora);
+    if (!file) throw std::runtime_error("the LoRA to continue from cannot be read");
+    std::set<std::string> present;
+    for (const auto& key : file->keys()) present.insert(key);
+    // Every trained tensor from the tensor of its own name: a LoRA of another
+    // rank, type or set of layers is not this adapter, and is refused whole
+    // rather than continued in part.
+    for (const auto& slot : state.slots) {
+        if (!present.count(slot.key))
+            throw std::runtime_error("the LoRA to continue from has no '" + slot.key
+                + "': it was trained with other adapter settings (type, rank or layers)");
+        const auto value = file->materialize(slot.key).to(torch::kFloat32);
+        if (value.sizes().vec() != slot.shape)
+            throw std::runtime_error("the LoRA to continue from has another shape for '" + slot.key
+                + "': it was trained with other adapter settings (rank or type)");
+        state.params.narrow(0, slot.offset, elements(slot.shape)).view(slot.shape).copy_(value);
+    }
+    // The optimizer starts from these weights as it would from fresh ones
+    // (schedule-free and Prodigy keep copies of their starting point, and the
+    // weight average starts at the weights).
+    initialise_optimizer_state(state, params.optimizer);
+    state.step = 0;
 }
 
 double learning_rate(const TrainOptimizerSpec& spec, std::int64_t step, std::int64_t total) {

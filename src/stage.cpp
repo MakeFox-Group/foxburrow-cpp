@@ -208,6 +208,10 @@ void publish_train_preview(const TrainPreview& preview) {
     if (EventBus* bus = current_event_bus()) bus->publish(preview);
 }
 
+void publish_train_checkpoint(const TrainCheckpoint& checkpoint) {
+    if (EventBus* bus = current_event_bus()) bus->publish(checkpoint);
+}
+
 void add_lora_apply_us(std::int64_t us) {
     if (t_load_active && us > 0) t_lora_apply_us += us;
 }

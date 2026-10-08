@@ -107,6 +107,25 @@ std::shared_ptr<TrainJob> train_job_for(const Stage& stage) {
     return train;
 }
 
+// Where a freshly initialised state starts when the request does not start
+// from nothing: the committed state of the job it resumes, or the weights of
+// the private LoRA it continues.
+void load_starting_point(const TrainParams& params, TrainState& state) {
+    if (!params.resume_job.empty()) {
+        train::load_train_state(params, state);
+        return;
+    }
+    if (params.init_lora.empty()) return;
+    const auto* dispatcher = dispatcher_for_generate();
+    if (!dispatcher) throw std::logic_error("training preparation has no dispatcher");
+    const auto files = dispatcher->registry().private_lora_files(params.init_lora);
+    if (files.empty())
+        throw std::runtime_error("invalid training request: the LoRA to continue from (sha256 "
+            + params.init_lora + ") is not among this burrow's private LoRAs");
+    train::load_initial_adapter(params, state, files.front());
+    spdlog::info("[train] adapter continues from private lora sha256={}", params.init_lora);
+}
+
 // The base request as a generation stage would see it: dispatcher defaults
 // applied and the prepared identity's inputs attached.
 GenerateParams train_request(const TrainJob& job, const Stage* stage = nullptr) {
@@ -1195,7 +1214,7 @@ public:
                 train::layout_adapters(*shape, params, state);
             }
             train::initialise_state(state, params.optimizer, params.seed);
-            if (!params.resume_job.empty()) train::load_train_state(params, state);
+            load_starting_point(params, state);
             // One token preparation per distinct caption text, plus the empty
             // caption used for dropped captions and for padding short ones.
             prompts = std::make_shared<PreparedSdxlPrompts>();
@@ -1235,7 +1254,7 @@ public:
             auto shape = make_anima_dit_shape(*host);
             train::layout_adapters(*shape, params, state);
             train::initialise_state(state, params.optimizer, params.seed);
-            if (!params.resume_job.empty()) train::load_train_state(params, state);
+            load_starting_point(params, state);
             // One prompt list: the empty caption, every caption variant, then
             // every preview prompt and its negative.
             std::vector<std::string> texts{""};
@@ -3552,6 +3571,97 @@ void verify_export(const TrainJob& job, const std::filesystem::path& path, const
                  "worst relative delta error {:.2e}", job.id(), stems.size(), worst);
 }
 
+// The adapter as `state` holds it, written as a LoRA file named `file_name`
+// in the job's directory (recorded for the job's release) and read back
+// through the production loader. Returns the path and how many tensors.
+std::pair<std::filesystem::path, std::size_t> write_trained_lora(const TrainJob& job, const TrainState& state,
+                                                                 const std::string& file_name) {
+    const auto& params = job.train();
+    std::map<std::string, torch::Tensor> tensors;
+    const auto trained = train::inference_params(params.optimizer, state);
+    for (const auto& slot : state.slots)
+        tensors[slot.key] = trained.narrow(0, slot.offset, elements(slot.shape))
+            .view(slot.shape).to(torch::kHalf).contiguous();
+    for (const auto& adapter : state.adapters)
+        tensors[adapter.stem + ".alpha"] = torch::tensor(static_cast<float>(adapter.alpha)).to(torch::kHalf);
+    std::map<std::string, std::string> metadata{
+        {"ss_network_module", "networks.lora"},
+        {"ss_network_dim", std::to_string(params.adapter.rank)},
+        {"ss_network_alpha", std::to_string(params.adapter.alpha)},
+        {"ss_base_model", params.model},
+        {"ss_output_name", params.output_name},
+        {"ss_steps", std::to_string(state.step)},
+        {"ss_dataset_sha256", params.dataset_sha256},
+        {"modelspec.architecture", params.family == ModelFamily::SDXL
+            ? "stable-diffusion-xl-v1-base/lora" : "anima/lora"},
+    };
+    const auto directory = train_job_directory(job.id());
+    std::filesystem::create_directories(directory);
+    const auto path = directory / file_name;
+    safetensors_write(path, tensors, metadata);
+    {
+        std::lock_guard lock(job.run()->mu);
+        job.run()->files.push_back(path);
+    }
+    verify_export(job, path, state);
+    return {path, tensors.size()};
+}
+
+// The LoRA as it stands after a preview epoch, for a job that asked for its
+// epochs to be kept (save_epoch_loras): written, installed among the private
+// LoRAs and announced. The segment after it waits for this stage, so the
+// state it reads is the epoch's and no later step's.
+class TrainSnapshotStage final : public Stage {
+public:
+    TrainSnapshotStage(JobId job, SchedulingClass scheduling, ModelRef model,
+                       const std::vector<OutputRef>& after, int epoch, std::int64_t step)
+        : Stage(std::move(job), std::string("train_") + std::string(family_to_string(model.family)) + "_snapshot",
+                scheduling, model), epoch_(epoch), step_(step) {
+        for (const auto& ref : after) declare_after(ref);
+    }
+    StageRole role() const override { return StageRole::Prep; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&,
+        const std::vector<torch::Tensor>&) const override { return {host_plan("train-snapshot")}; }
+
+    void run(Lane&, StageBus&) override {
+        const auto job = train_job_for(*this);
+        TrainState state;
+        {
+            std::lock_guard lock(job->run()->mu);
+            state = job->run()->state;
+        }
+        if (state.step != step_)
+            throw std::logic_error("training snapshot of step " + std::to_string(step_)
+                + " read the state of step " + std::to_string(state.step));
+        const auto tag = "epoch" + std::to_string(epoch_);
+        // A snapshot that cannot be kept does not end the training it is a
+        // picture of: the job goes on, without that epoch to choose.
+        try {
+            const auto [path, count] = write_trained_lora(*job, state, tag + ".safetensors");
+            const auto sha256 = install_private_lora(path);
+            if (sha256.empty()) return;   // no private LoRA directory here: nothing to offer
+            TrainCheckpoint checkpoint;
+            checkpoint.job_id = job->id();
+            checkpoint.attempt_id = job->attempt_id();
+            checkpoint.tag = tag;
+            checkpoint.epoch = epoch_;
+            checkpoint.step = step_;
+            checkpoint.sha256 = sha256;
+            checkpoint.bytes = static_cast<std::size_t>(std::filesystem::file_size(path));
+            spdlog::info("[train] job={} {} saved as private lora sha256={} ({} tensors)", job->id(), tag,
+                         sha256, count);
+            publish_train_checkpoint(checkpoint);
+        } catch (const std::exception& error) {
+            spdlog::error("[train] job={} could not save {}: {}", job->id(), tag, error.what());
+        }
+    }
+
+private:
+    int epoch_;
+    std::int64_t step_;
+};
+
 class TrainExportStage final : public Stage {
 public:
     TrainExportStage(JobId job, SchedulingClass scheduling, ModelRef model,
@@ -3567,7 +3677,6 @@ public:
 
     void run(Lane&, StageBus&) override {
         const auto job = train_job_for(*this);
-        const auto& params = job->train();
         TrainState state;
         {
             std::lock_guard lock(job->run()->mu);
@@ -3575,39 +3684,13 @@ public:
         }
         if (state.step != static_cast<std::int64_t>(job->run()->dataset->steps.size()))
             throw std::logic_error("training export preceded the final optimizer step");
-        std::map<std::string, torch::Tensor> tensors;
-        const auto trained = train::inference_params(params.optimizer, state);
-        for (const auto& slot : state.slots)
-            tensors[slot.key] = trained.narrow(0, slot.offset, elements(slot.shape))
-                .view(slot.shape).to(torch::kHalf).contiguous();
-        for (const auto& adapter : state.adapters)
-            tensors[adapter.stem + ".alpha"] = torch::tensor(static_cast<float>(adapter.alpha)).to(torch::kHalf);
-        std::map<std::string, std::string> metadata{
-            {"ss_network_module", "networks.lora"},
-            {"ss_network_dim", std::to_string(params.adapter.rank)},
-            {"ss_network_alpha", std::to_string(params.adapter.alpha)},
-            {"ss_base_model", params.model},
-            {"ss_output_name", params.output_name},
-            {"ss_steps", std::to_string(state.step)},
-            {"ss_dataset_sha256", params.dataset_sha256},
-            {"modelspec.architecture", params.family == ModelFamily::SDXL
-                ? "stable-diffusion-xl-v1-base/lora" : "anima/lora"},
-        };
-        const auto directory = train_job_directory(job->id());
-        std::filesystem::create_directories(directory);
-        const auto path = directory / "result.safetensors";
-        safetensors_write(path, tensors, metadata);
-        {
-            std::lock_guard lock(job->run()->mu);
-            job->run()->files.push_back(path);
-        }
-        verify_export(*job, path, state);
+        const auto [path, count] = write_trained_lora(*job, state, "result.safetensors");
         std::ifstream in(path, std::ios::binary);
         JobResult result;
         result.content_type = "application/octet-stream";
         result.bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         if (result.bytes.empty()) throw std::runtime_error("training export produced an empty file");
-        spdlog::info("[train] job={} exported {} tensors bytes={} path={}", job->id(), tensors.size(),
+        spdlog::info("[train] job={} exported {} tensors bytes={} path={}", job->id(), count,
                      result.bytes.size(), path.string());
         // The result is usable on this burrow as <lora:sha256=HEX:w> from here
         // on. Not being able to install it does not lose the training: the
@@ -3756,6 +3839,10 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
             ready.insert(ready.end(), previews.begin(), previews.end());
             while (train_.sample_every_epochs > 0 && next_preview_epoch <= epochs_done)
                 next_preview_epoch += train_.sample_every_epochs;
+            // The LoRA those previews show, kept (the last one is the result).
+            if (train_.save_epoch_loras && !last)
+                ready.push_back({push_host(std::make_shared<TrainSnapshotStage>(ctx.job_id, scheduling,
+                    ref(denoiser), ready, epochs_done, end)), 0});
         }
     }
     finals.insert(finals.end(), ready.begin(), ready.end());

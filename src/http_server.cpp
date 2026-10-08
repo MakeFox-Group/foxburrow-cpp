@@ -5582,8 +5582,23 @@ void handle_one_request(
                     const std::string name =
                         path_only.substr(pfx, path_only.size() - pfx - 5);
                     std::optional<ModelEntry> entry;
-                    if (!name.empty()) entry = dispatcher.registry().find_lora(name);
-                    if (entry && dispatcher.registry().is_private_lora(entry->path)) entry.reset();
+                    static constexpr std::string_view kPrivate = "private/";
+                    if (name.rfind(kPrivate, 0) == 0) {
+                        // /loras/private/<sha256>/file: a private LoRA, to whoever
+                        // names its full hash (the bot fetches a chosen epoch so).
+                        const auto sha256 = name.substr(kPrivate.size());
+                        if (foxburrow::is_sha256_digest(sha256)) {
+                            const auto files = dispatcher.registry().private_lora_files(sha256);
+                            if (!files.empty()) {
+                                entry.emplace();
+                                entry->path = files.front();
+                            }
+                        }
+                    } else {
+                        // by name: the catalogue only
+                        if (!name.empty()) entry = dispatcher.registry().find_lora(name);
+                        if (entry && dispatcher.registry().is_private_lora(entry->path)) entry.reset();
+                    }
                     if (!entry) {
                         auto r = make_error_response(req.version(), req.keep_alive(),
                             http::status::not_found, "no such lora", "not_found");
@@ -7270,6 +7285,31 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     // immediately followed by the PNG as one binary frame (the same pairing
     // as result_ready). A preview that cannot be delivered is not retried:
     // the next one supersedes it and the job does not wait for a reader.
+    // TrainCheckpoint → a `train_checkpoint` frame to the submitting session:
+    // which epoch, and the hash of the LoRA saved for it. No file travels:
+    // the LoRA is a private LoRA of this burrow by then, usable and
+    // downloadable (GET /loras/private/<sha256>/file) by that hash.
+    bus.subscribe<TrainCheckpoint>([](const TrainCheckpoint& ev) {
+        std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        if (!j || j->attempt_id() != ev.attempt_id || terminal_job_state(j->state())) return;
+        const auto info = WSManager::get().find_submitter(ev.job_id);
+        const auto session = info ? info->session.lock() : nullptr;
+        if (!session) return;
+        nlohmann::json f;
+        f["type"]      = "train_checkpoint";
+        f["ts_ms"]     = foxburrow::now_utc_ms();
+        f["job_id"]    = ev.job_id;
+        f["tag"]       = ev.tag;
+        f["epoch"]     = ev.epoch;
+        f["step"]      = ev.step;
+        f["sha256"]    = ev.sha256;
+        f["bytes"]     = ev.bytes;
+        f["req_id"]    = info->req_id;
+        f["epoch_gen"] = info->epoch.gen;
+        f["epoch_seq"] = info->epoch.seq;
+        session->push_json(f);
+    });
     bus.subscribe<TrainPreview>([](const TrainPreview& ev) {
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);

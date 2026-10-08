@@ -495,6 +495,19 @@ struct TrainPreview {
     int           width = 0, height = 0;
 };
 
+// A LoRA saved part-way through a training job (at a preview epoch): it is
+// installed among the burrow's private LoRAs, so it is usable by its hash at
+// once and the bot is told only which hash it is.
+struct TrainCheckpoint {
+    std::string   job_id;
+    std::uint64_t attempt_id = 0;
+    std::string   tag;                // "epoch<N>"
+    int           epoch = 0;
+    std::int64_t  step = 0;
+    std::string   sha256;
+    std::size_t   bytes = 0;
+};
+
 // Emitted when a stage loads a model component onto its GPU — surfaced to the bot/web as a
 // "loading <component>" pseudo-stage (e.g. "loading checkpoint" for the cold disk read, "loading
 // UNet"/"VAE" for the H2D) so the otherwise-frozen card shows what it's loading instead of a 30-60s

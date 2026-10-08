@@ -2,6 +2,7 @@
 
 #include "foxburrow/checksum.hpp"
 #include "foxburrow/component_id.hpp"
+#include "foxburrow/content_digest.hpp"
 
 #include <unistd.h>
 
@@ -271,13 +272,18 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.deterministic = field<bool>(p, "deterministic", false);
     out.segment_steps = field<int>(p, "segment_steps", 0);
     out.resume_job = field<std::string>(section(p, "resume"), "job", "");
+    out.init_lora = field<std::string>(p, "init_lora", "");
+    out.save_epoch_loras = field<bool>(p, "save_epoch_loras", false);
+    if (!out.init_lora.empty() && !is_sha256_digest(out.init_lora))
+        throw std::runtime_error("invalid training request: init_lora is a full sha256 (64 lower-case hex characters)");
     {
         // What a step does is fixed by everything but these: where to resume
-        // from, the previews, and how the steps are cut into segments.
+        // from, the previews, what is saved along the way, and how the steps
+        // are cut into segments.
         auto defining = p;
         if (defining.is_object())
             for (const char* key : {"resume", "samples", "sample_baseline", "sample_every_epochs",
-                                    "segment_steps", "output_name"})
+                                    "segment_steps", "output_name", "save_epoch_loras"})
                 defining.erase(key);
         out.request_digest = payload_hash_of(defining.dump()).digest.hex();
     }

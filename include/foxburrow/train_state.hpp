@@ -9,6 +9,7 @@
 
 #include <torch/torch.h>
 
+#include <filesystem>
 #include <string>
 #include <unordered_map>
 
@@ -162,6 +163,12 @@ std::int64_t read_train_state_step(const TrainParams& params);
 // Preparation: replaces the freshly initialised vectors of a laid-out `state`
 // with the committed ones. Throws when the layout differs.
 void load_train_state(const TrainParams& params, TrainState& state);
+
+// Preparation, for a request that continues a LoRA (TrainParams::init_lora):
+// replaces the freshly initialised adapter weights of a laid-out `state` with
+// those of the LoRA file, tensor by tensor, and starts the optimizer from
+// them. Throws when the file is not this adapter (a name or shape differs).
+void load_initial_adapter(const TrainParams& params, TrainState& state, const std::filesystem::path& lora);
 
 // Learning rate of optimizer step `step` (0-based) out of `total`.
 double learning_rate(const TrainOptimizerSpec& spec, std::int64_t step, std::int64_t total);

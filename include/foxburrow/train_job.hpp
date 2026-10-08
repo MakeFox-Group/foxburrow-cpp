@@ -120,6 +120,15 @@ struct TrainParams {
     std::string model;                     // base checkpoint short name
     std::string dataset_sha256;
     std::string output_name;               // file stem of the result
+    // CONTINUING A LoRA: the full sha256 of a private LoRA on this burrow whose
+    // weights the adapter starts from, in place of a fresh initialisation. It
+    // must have this request's adapter (type, rank, targets): each trained
+    // tensor is taken from the tensor of the same name and shape. The
+    // optimizer starts anew.
+    std::string init_lora;
+    // Also save the LoRA at every preview epoch (as a private LoRA, announced
+    // by a `train_checkpoint` frame), so an earlier epoch can be chosen.
+    bool save_epoch_loras = false;
     TrainAdapterSpec adapter;
     TrainOptimizerSpec optimizer;
     TrainNoiseSpec noise;

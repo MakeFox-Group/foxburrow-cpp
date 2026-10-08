@@ -2,6 +2,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -69,7 +70,8 @@ std::string torch_dtype_to_safetensors(c10::ScalarType t) {
 
 void safetensors_write(const std::filesystem::path& path,
                        const std::map<std::string, torch::Tensor>& tensors,
-                       const std::map<std::string, std::string>& metadata) {
+                       const std::map<std::string, std::string>& metadata,
+                       bool durable) {
     // MATERIALISE FIRST, WRITE SECOND. Every tensor is pulled to contiguous CPU
     // before a byte of the file is opened, because the header has to carry the
     // exact offsets and a .to(kCPU) can throw (an evicted CUDA tensor, a device
@@ -169,11 +171,26 @@ void safetensors_write(const std::filesystem::path& path,
         f.flush();
         if (!f) throw std::runtime_error("safetensors_write: flush failed on " + tmp.string());
     }
+    // Forced to disk through a descriptor of its own (the stream has none to
+    // offer): the file's bytes before the rename, the directory's entry after.
+    const auto sync_path = [](const std::filesystem::path& what, int flags) {
+        const int fd = ::open(what.c_str(), flags | O_CLOEXEC);
+        if (fd < 0) return false;
+        const bool synced = ::fsync(fd) == 0;
+        ::close(fd);
+        return synced;
+    };
+    if (durable && !sync_path(tmp, O_RDONLY)) {
+        std::filesystem::remove(tmp, ec);
+        throw std::runtime_error("safetensors_write: could not force " + tmp.string() + " to disk");
+    }
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
         std::filesystem::remove(tmp, ec);
         throw std::runtime_error("safetensors_write: rename failed: " + ec.message());
     }
+    if (durable && !sync_path(path.parent_path(), O_RDONLY | O_DIRECTORY))
+        throw std::runtime_error("safetensors_write: could not force the directory of " + path.string() + " to disk");
     spdlog::info("[st-write] {} — {} tensors, {} MiB",
                  path.filename().string(), flat.size(), blob >> 20);
 }

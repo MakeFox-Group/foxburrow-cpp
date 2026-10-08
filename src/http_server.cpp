@@ -187,8 +187,11 @@ std::optional<foxburrow::Epoch> highest_claim_epoch_locked(const std::string& jo
     return std::nullopt;
 }
 
+// `keep_training_state`: the client stops this attempt but will claim again
+// with `resume` (it restarted, or lost its connection): a training job's
+// committed state and dataset stay for that claim.
 bool cancel_job_attempt(const std::string& id, const std::optional<foxburrow::Epoch>& epoch,
-                        std::string& reason) {
+                        std::string& reason, bool keep_training_state = false) {
     std::lock_guard delivery_lock(job_delivery_mutex(id));
     if (epoch) {
         std::lock_guard fence_lock(g_claim_fence_mu);
@@ -204,10 +207,11 @@ bool cancel_job_attempt(const std::string& id, const std::optional<foxburrow::Ep
         reason = "job completed or attempt replaced";
         return false;
     }
-    // The client gave the job up, so nothing will resume it. (A cancel the
-    // burrow issues itself -- shutdown, a card going offline -- keeps a
-    // training job's committed state and dataset for the claim that resumes.)
-    release_training_files(job);
+    // The client gave the job up, so nothing will resume it: unless it says
+    // it will. (A cancel the burrow issues itself -- shutdown, a card going
+    // offline -- keeps a training job's committed state and dataset for the
+    // claim that resumes, too.)
+    if (!keep_training_state) release_training_files(job);
     return true;
 }
 
@@ -4445,7 +4449,8 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         } else if (scope != "current" && !epoch) {
             reason = "cancel requires a valid attempt_epoch; operators may explicitly use scope=current";
         } else {
-            ok = cancel_job_attempt(jid, epoch, reason);
+            const auto keep = j.find("keep_training_state");
+            ok = cancel_job_attempt(jid, epoch, reason, keep != j.end() && keep->is_boolean() && keep->get<bool>());
         }
         // LOG THE RECEIPT. This handler used to ack silently, so a cancel that
         // arrived and a cancel that never did looked identical in the log --
@@ -6257,7 +6262,9 @@ void handle_one_request(
                         cancel_epoch = parsed;
                     }
                     std::string cancel_reason;
-                    if (!cancel_job_attempt(id, cancel_epoch, cancel_reason))
+                    const auto keep_state = cancel_query.find("keep_training_state");
+                    if (!cancel_job_attempt(id, cancel_epoch, cancel_reason,
+                                            keep_state != cancel_query.end() && keep_state->second == "1"))
                     {
                         auto r = make_error_response(req.version(), req.keep_alive(),
                             http::status::conflict,

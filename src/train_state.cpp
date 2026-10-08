@@ -735,7 +735,7 @@ void write_train_state(const std::string& job_id, const TrainParams& params, con
         {"loss_ema", ema.str()},
         {"request_digest", params.request_digest},
         {"layout_digest", layout_digest(state)},
-    });
+    }, /*durable=*/true);   // what a run is picked up from after a crash: never half a file
 }
 
 std::int64_t read_train_state_step(const TrainParams& params) {

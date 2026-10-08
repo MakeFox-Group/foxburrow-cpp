@@ -44,9 +44,16 @@ namespace foxburrow {
 //
 // Throws std::runtime_error on any I/O failure. Never leaves a partial file at
 // `path`.
+//
+// `durable`: the bytes are forced to disk before the file is published, and
+// the directory entry after, so `path` holds either the whole old file or the
+// whole new one even after a power loss or a kernel crash. For files nothing
+// can rebuild (a training job's committed state); a cache that can be
+// recomputed does not pay for it.
 void safetensors_write(const std::filesystem::path& path,
                        const std::map<std::string, torch::Tensor>& tensors,
-                       const std::map<std::string, std::string>& metadata = {});
+                       const std::map<std::string, std::string>& metadata = {},
+                       bool durable = false);
 
 // The safetensors dtype spelling for a ScalarType -- the inverse of
 // safetensors_dtype_to_torch. Throws std::invalid_argument for a type the

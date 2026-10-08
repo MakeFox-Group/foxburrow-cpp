@@ -2585,6 +2585,17 @@ ModelRegistry::PrivateLoras ModelRegistry::private_loras() const {
     return {{hashes.begin(), hashes.end()}, {names.begin(), names.end()}};
 }
 
+std::vector<std::filesystem::path> ModelRegistry::private_lora_files(std::string_view sha256) const {
+    const std::string wanted = to_lower(std::string(sha256));
+    std::vector<std::filesystem::path> files;
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : by_path_) {
+        if (e->kind != ModelKind::LoRA || e->status != HashStatus::Ready) continue;
+        if (e->sha256 == wanted && is_private_lora(e->path)) files.push_back(e->path);
+    }
+    return files;
+}
+
 std::vector<std::string> ModelRegistry::lora_names() const {
     std::vector<std::string> out;
     std::shared_lock lock(mu_);

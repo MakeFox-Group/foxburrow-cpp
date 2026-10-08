@@ -77,6 +77,7 @@
 #include <utility>
 #include <unordered_map>
 #include "foxburrow/config.hpp"   // gpu_allows_op (Finding 3: pin must respect deny_ops)
+#include "foxburrow/content_digest.hpp"
 #include <unordered_set>
 #include <vector>
 
@@ -5523,6 +5524,51 @@ void handle_one_request(
                 if (path_only == "/loras/sd15") {
                     if (!write_json(loras_json("sd15"))) break;
                     if (!req.keep_alive()) break;
+                    continue;
+                }
+                // DELETE /loras/private/<sha256> → remove that private LoRA's
+                // file(s) from this burrow. Private LoRAs only, and only by
+                // their full hash: a catalogued LoRA is never removed here.
+                // The registry sees the file go and the next inventory_delta
+                // carries the shorter private_loras.
+                if (req.method() == http::verb::delete_
+                    && path_only.rfind("/loras/private/", 0) == 0) {
+                    const std::string sha256 = path_only.substr(std::string("/loras/private/").size());
+                    nlohmann::json body;
+                    http::status status = http::status::ok;
+                    if (!foxburrow::is_sha256_digest(sha256)) {
+                        status = http::status::bad_request;
+                        body = {{"ok", false}, {"error", "a full sha256 (64 hex characters) is required"},
+                                {"code", "bad_args"}};
+                    } else {
+                        std::size_t removed = 0;
+                        std::string failure;
+                        for (const auto& path : dispatcher.registry().private_lora_files(sha256)) {
+                            std::error_code remove_error;
+                            if (std::filesystem::remove(path, remove_error)) {
+                                ++removed;
+                                spdlog::info("[lora] private lora sha256={} deleted on request ({})",
+                                             sha256, path.string());
+                            } else if (remove_error) {
+                                failure = remove_error.message();
+                                spdlog::error("[lora] cannot delete private lora {}: {}", path.string(), failure);
+                            }
+                        }
+                        if (!failure.empty()) {
+                            status = http::status::internal_server_error;
+                            body = {{"ok", false}, {"error", failure}, {"code", "io"}};
+                        } else if (removed == 0) {
+                            status = http::status::not_found;
+                            body = {{"ok", false}, {"error", "no such private lora"}, {"code", "not_found"}};
+                        } else {
+                            body = {{"ok", true}, {"removed", removed}};
+                        }
+                    }
+                    auto res = make_json_response<http::string_body>(req.version(), req.keep_alive(), body);
+                    res.result(status);
+                    res.prepare_payload();
+                    write_http(socket, res, ec);
+                    if (ec || !req.keep_alive()) break;
                     continue;
                 }
                 // /loras/<name>/file → stream the raw .safetensors bytes

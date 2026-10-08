@@ -321,6 +321,9 @@ public:
         std::vector<std::string> names;
     };
     PrivateLoras private_loras() const;
+    // The private LoRA file(s) with this full sha256 (lower-case hex): what a
+    // request to delete that LoRA removes.
+    std::vector<std::filesystem::path> private_lora_files(std::string_view sha256) const;
 
     // Rename a LoRA by stem (filename-only, same directory). Keeps the SAME
     // ModelEntry owner and classification hints. A changed file version clears

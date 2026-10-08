@@ -326,10 +326,6 @@ std::vector<StageResourcePlan> least_tiled_plan(const Gpu& card, std::vector<Sta
 // without a room for good (and an error there failed the training job, for a
 // tagger it does not use).
 //
-// The room is for every tag job the card can run at once beside the training
-// stage: the taggers' weights once, and a tag job's working memory for each
-// lane that can run one while the training stage holds a lane.
-//
 // How often the room's sizing may throw on a card before the tagger is
 // withheld there for the job. A throw is first the plan replay's (asked again:
 // the card may have been capturing a graph or being defragmented); one that
@@ -401,16 +397,18 @@ std::optional<std::size_t> tagger_room_bytes(const TrainJob& job, const Gpu& car
         if (failed(error.what())) return std::nullopt;
         throw;   // the replay is asked again (SchedulerDriver::plan_worker)
     }
-    // The training stage holds one of the card's lanes; a tag job can run on
-    // each of the others that may.
-    const auto beside = std::max<std::size_t>(1, tag_lanes.size() - 1);
-    std::size_t room = weights;
-    for (std::size_t job_index = 0; job_index < beside; ++job_index) room = checked_resource_add(room, working);
+    // ONE tag job's working memory, whatever the number of lanes that may run
+    // one. A tag job is done in some twenty milliseconds, so two that arrive
+    // together run one after the other within the second a tag stage is given
+    // for a card; room for one a lane (three more on a four-lane card) cost a
+    // training job its fastest plan, or the card its tagger, to keep free
+    // memory that tag jobs do not use.
+    const std::size_t room = checked_resource_add(weights, working);
     std::lock_guard lock(run.mu);
     run.tagger_bytes[card.cuda_index()] = room;
-    spdlog::info("[train-card] job={} cuda={} tagger room = {:.0f} MiB ({:.0f} MiB of weights and {} tag job(s) of "
+    spdlog::info("[train-card] job={} cuda={} tagger room = {:.0f} MiB ({:.0f} MiB of weights and a tag job's "
                  "{:.0f} MiB; left free by every plan of this job while the tagger stays)", job.id(),
-                 card.cuda_index(), room / 1048576.0, weights / 1048576.0, beside, working / 1048576.0);
+                 card.cuda_index(), room / 1048576.0, weights / 1048576.0, working / 1048576.0);
     return room;
 }
 
@@ -3982,18 +3980,27 @@ TrainingTaggers training_taggers(const Stage& stage, const Gpu& card) {
         if (run.tagger_bytes.count(card.cuda_index())
             || run.tagger_failures[card.cuda_index()] >= kTaggerSizingAttempts) return taggers;
     }
-    for (const auto& name : global_tagger_cache().available_names()) {
-        const bool allowed = std::ranges::any_of(tag_lanes, [&](const int lane) {
-            return gpu_model_allowed(lane, name);
-        });
-        if (!allowed) continue;
-        taggers.named = true;
+    // THE TAGGER TAG JOBS RUN WITH, not every tagger installed: a tag request
+    // names no tagger, and the burrow then takes JTP-3 when it has it, else
+    // the first it has (Dispatcher::resolve_tagger_name). Room for all of
+    // them was 2.8 GiB of weights on glucose (JTP-3 and Hydra-3.5) for a
+    // tagger no tag job loads, and a training job that had fitted beside
+    // JTP-3 took the card's tagger offline instead (2026-10-08, lt8a1r2).
+    auto names = global_tagger_cache().available_names();
+    std::erase_if(names, [&](const std::string& name) {
+        return std::ranges::none_of(tag_lanes, [&](const int lane) { return gpu_model_allowed(lane, name); });
+    });
+    if (const auto preferred = std::find(names.begin(), names.end(), "JTP-3"); preferred != names.end())
+        std::rotate(names.begin(), preferred, preferred + 1);
+    taggers.named = !names.empty();
+    for (const auto& name : names) {
         // One that cannot be prepared (a directory with no usable tagger in
-        // it) is passed over: no tag job runs with it either.
+        // it) is passed over for the next: no tag job runs with it either.
         try {
             taggers.models.push_back(global_tagger_cache().prepare(name));
+            break;
         } catch (const std::exception& error) {
-            spdlog::warn("[train-card] job={} cuda={} tagger '{}' cannot be prepared ({}); no room is left for it",
+            spdlog::warn("[train-card] job={} cuda={} tagger '{}' cannot be prepared ({})",
                          job->id(), card.cuda_index(), name, error.what());
         }
     }

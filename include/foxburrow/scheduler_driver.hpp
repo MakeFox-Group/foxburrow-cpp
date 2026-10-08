@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -119,9 +120,14 @@ private:
     void reconcile_video_demand(WorkQueue& wq);
     void reconcile_train_demand(WorkQueue& wq);
     void run_stage_pool_tick(WorkQueue& wq);   // all ready GPU stages use this dispatch path
-    // Replay every ready stage's resource plans on every eligible card in
-    // parallel before the serial placement pass, so place() finds them cached.
-    void prewarm_resource_plans(const std::vector<PooledStage>& pending);
+    // Has every ready stage's resource plans replayed on every eligible card
+    // by the plan workers, never on this thread. Returns the stages whose
+    // replay is still running: placement leaves them for the tick their last
+    // replay wakes.
+    std::unordered_set<StageId> start_plan_builds(const std::vector<PooledStage>& pending);
+    void plan_worker();
+    // Whether a plan worker has finished replaying this stage on this card.
+    bool plan_built(const StageId& stage, int cuda_index);
     void run_prep_on_cpu(const std::shared_ptr<Stage>& s,
                          std::shared_ptr<HostAdmissionTicket> ticket = {});  // off-GPU CPU bake (no set_busy/bump_pending)
     void wake();
@@ -165,6 +171,32 @@ private:
         std::function<bool()> transaction_can_admit;
     };
     std::unordered_map<StageId, HostDeferred> host_deferred_;
+    // PLAN REPLAYS RUN ON THEIR OWN THREADS. One stage's first plan on a card
+    // can take seconds (a training segment replays a whole optimiser step),
+    // and nothing else is placed while the tick is inside it: every tag job of
+    // the burrow waited 9.5 s at each segment boundary (glucose, 2026-10-08).
+    // The tick only queues replays and reads their results.
+    struct PlanBuild {
+        std::unordered_map<int, bool> cards;   // cuda index -> its replay has finished
+        std::size_t outstanding = 0;           // replays queued or running
+        bool wake_on_done = false;             // a tick passed over the stage: its last replay wakes the next
+    };
+    struct PlanTask {
+        std::shared_ptr<Stage> stage;
+        int lane = -1;
+        std::vector<torch::Tensor> inputs;
+    };
+    std::mutex               plan_mu_;        // a leaf: nothing else is taken under it
+    std::condition_variable  plan_cv_;        // the workers: a task is queued, or stop
+    std::condition_variable  plan_done_cv_;   // the tick: a stage's last replay has finished
+    std::unordered_map<StageId, PlanBuild> plan_builds_;
+    // The cards each pooled stage has been queued for (tick thread only), so
+    // that a tick decides what to queue without holding plan_mu_.
+    std::unordered_map<StageId, std::unordered_set<int>> plan_asked_;
+    std::deque<PlanTask>     plan_queue_;
+    std::vector<std::thread> plan_workers_;
+    std::size_t              plan_idle_ = 0;
+    bool                     plan_stop_ = false;
     std::unordered_set<StageId> lane_full_logged_;   // tick thread only
     std::unordered_map<StageId, long> stale_logged_;  // tick thread only: last 20 s bucket a [starving] line covered
     // Pre-first-stage card ownership for queued video attempts. The durable

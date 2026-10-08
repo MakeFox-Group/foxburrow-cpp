@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <string>
@@ -400,6 +401,8 @@ private:
     std::atomic<std::size_t> current_bytes_{0};
     mutable std::mutex resource_cache_mu_;
     mutable std::unordered_map<std::string, std::vector<StageResourcePlan>> resource_cache_;
+    mutable std::condition_variable resource_cache_cv_;            // a key's build has ended
+    mutable std::unordered_set<std::string> resource_building_;    // keys a thread is building now
     mutable std::mutex plan_mu_;
     mutable std::shared_ptr<const StageResourcePlan> committed_plan_;
     mutable int committed_plan_device_ = -1;

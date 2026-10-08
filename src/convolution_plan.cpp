@@ -317,6 +317,22 @@ struct CacheEntry {
 };
 std::mutex cache_mutex;
 std::map<std::string, CacheEntry> plan_cache;
+
+// ANOTHER THREAD'S CAPTURE IS NOT THIS CONVOLUTION'S FAILURE. No driver call
+// is legal on any thread while a CUDA graph is being captured anywhere in the
+// process, so the driver claim below is refused for that fraction of a second,
+// on every card. Refused, it used to throw, and the stage that happened to
+// need a new convolution at that moment failed with its job: a generation on
+// one card, because a training job on another was capturing its step
+// (glucose 2026-10-08 15:05, jobs 33134064 and 33134065; training captures a
+// graph for every bucket shape of every segment). It waits for the capture to
+// end instead. The capturing thread itself does not wait: what it executes
+// had to be prepared before its capture began, and that error stays.
+constexpr auto kForeignCaptureWait = std::chrono::seconds(10);
+void wait_out_foreign_capture() {
+    if (fb::VmmSpace::capture_gate_up())
+        (void)fb::VmmSpace::await_foreign_capture(std::chrono::steady_clock::now() + kForeignCaptureWait);
+}
 }
 
 struct ConvolutionPlan::Impl : fb::VmmSpace::DeferredRelease {
@@ -427,6 +443,7 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
     try {
         auto* arena = fb::FbCudaAllocator::instance().arena(device);
         if (!arena) throw std::logic_error("convolution plan requires a managed physical arena");
+        wait_out_foreign_capture();
         auto driver = arena->driver_claim();
         if (!driver) throw std::runtime_error("convolution planning device is unavailable or capturing");
         c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
@@ -566,6 +583,7 @@ at::Tensor ConvolutionPlan::execute(const at::Tensor& input, const at::Tensor& w
         if (it != state.executions.end()) execution = it->second;
     }
     if (!execution) {
+        wait_out_foreign_capture();
         auto driver = state.arena.driver_claim();
         if (!driver) throw std::runtime_error("convolution executable was not prepared before capture");
         execution = std::make_shared<Descriptor>(deserialize(state.device, state.serialized));

@@ -82,18 +82,36 @@ std::vector<StageResourcePlan> Stage::cached_resource_plans(const std::string& k
     const std::function<std::vector<StageResourcePlan>()>& builder) const {
     // The builder runs OUTSIDE the lock: placement replays one stage on every
     // candidate card in parallel (Scheduler::score_and_pick), and each card
-    // is its own key. Two threads racing the same key both build and the
-    // first insert wins; the loser's plans are identical metadata.
-    {
-        std::lock_guard lock(resource_cache_mu_);
-        if (const auto found = resource_cache_.find(key); found != resource_cache_.end())
-            return found->second;
+    // is its own key. ONE KEY IS BUILT ONCE: a thread that asks for a key
+    // another thread is building waits for that build. Both used to build,
+    // and placement asks once per LANE: the four lanes of an RTX 5090 ran a
+    // training segment's replay four times side by side, 9.7 s for what one
+    // replay does in a fraction of that (glucose, 2026-10-08). A build that
+    // throws leaves the key unbuilt, and each waiter then builds it and
+    // reports its own error.
+    std::unique_lock lock(resource_cache_mu_);
+    resource_cache_cv_.wait(lock, [&] {
+        return resource_cache_.count(key) || !resource_building_.count(key);
+    });
+    if (const auto found = resource_cache_.find(key); found != resource_cache_.end())
+        return found->second;
+    resource_building_.insert(key);
+    lock.unlock();
+    std::vector<StageResourcePlan> plans;
+    try {
+        plans = builder();
+        for (const auto& plan : plans)
+            if (!plan.prepared_models.empty())
+                throw std::logic_error("resource metadata cache cannot retain prepared host weights");
+    } catch (...) {
+        lock.lock();
+        resource_building_.erase(key);
+        resource_cache_cv_.notify_all();
+        throw;
     }
-    auto plans = builder();
-    for (const auto& plan : plans)
-        if (!plan.prepared_models.empty())
-            throw std::logic_error("resource metadata cache cannot retain prepared host weights");
-    std::lock_guard lock(resource_cache_mu_);
+    lock.lock();
+    resource_building_.erase(key);
+    resource_cache_cv_.notify_all();
     return resource_cache_.try_emplace(key, std::move(plans)).first->second;
 }
 

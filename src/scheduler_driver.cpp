@@ -146,6 +146,20 @@ void SchedulerDriver::stop() {
         cv_.notify_all();
     }
     if (thread_.joinable()) thread_.join();
+    // The tick was the only thread that queues plan replays or starts their
+    // workers. A replay already running finishes; the queued ones are dropped.
+    {
+        std::vector<std::thread> workers;
+        std::deque<PlanTask> dropped;
+        {
+            std::lock_guard lock(plan_mu_);
+            plan_stop_ = true;
+            workers.swap(plan_workers_);
+            dropped.swap(plan_queue_);
+        }
+        plan_cv_.notify_all();
+        for (auto& worker : workers) worker.join();
+    }
     // stop() is also used without an HTTP server, including startup unwind.
     // Accepted stages must not survive a scheduler that can no longer place
     // their successors. In-flight runners still own all asynchronous storage.
@@ -293,6 +307,16 @@ void SchedulerDriver::loop() {
             });
             if (stop_.load(std::memory_order_acquire)) break;
         }
+        // One thread places everything: a pass that takes long is a pass in
+        // which every ready stage waited, and it says where the time went.
+        const auto pass_started = std::chrono::steady_clock::now();
+        auto pass_mark = pass_started;
+        const auto pass_phase = [&pass_mark] {
+            const auto at = std::chrono::steady_clock::now();
+            const auto took = std::chrono::duration<double, std::milli>(at - pass_mark).count();
+            pass_mark = at;
+            return took;
+        };
         auto& wq = WorkQueue::instance();
         auto undecomposed = wq.jobs_needing_decomposition();
         // Video must establish its drain before a later image job can refill
@@ -312,8 +336,10 @@ void SchedulerDriver::loop() {
                 wq.on_job_failed(*job, std::string("decompose failed: ") + e.what());
             }
         }
+        const auto decompose_ms = pass_phase();
         reconcile_train_demand(wq);
         reconcile_video_demand(wq);
+        const auto reconcile_ms = pass_phase();
         // Placement may find that a training job's card can never hold one of
         // its stages. The job is moved by the next reconcile: run it now, not
         // at the next heartbeat.
@@ -325,12 +351,19 @@ void SchedulerDriver::loop() {
         };
         const auto misfits_before = misfits();
         run_stage_pool_tick(wq);
+        const auto placement_ms = pass_phase();
         if (misfits() > misfits_before) wake();
         if (auto* d = dispatcher_for_generate()) d->host_warmer().pump();
         wq.reap_terminal(reap_ttl_);
         if (auto n = wq.reap_stalled(stall_deadline_))
             spdlog::warn("scheduler: watchdog failed {} stalled jobs; executing stages retain their resources until completion", n);
         DemandTracker::instance().prune_all();
+        const auto upkeep_ms = pass_phase();
+        if (pass_mark - pass_started > std::chrono::milliseconds(250))
+            spdlog::warn("[tick-slow] a scheduler pass took {:.0f} ms: decompose={:.0f} reconcile={:.0f} "
+                         "placement={:.0f} upkeep={:.0f}",
+                         std::chrono::duration<double, std::milli>(pass_mark - pass_started).count(),
+                         decompose_ms, reconcile_ms, placement_ms, upkeep_ms);
     }
     spdlog::info("scheduler driver: stopped");
 }
@@ -378,6 +411,10 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             // is a structural test only: current occupants are precisely what
             // the drain is intended to stop replenishing.
             if (state == StageState::Ready) {
+                // The plans come from the plan workers (start_plan_builds),
+                // never from this thread. Until this card's replay has
+                // finished there is nothing to test, which rules no card out.
+                if (!plan_built(stage->id(), card.cuda_index())) return true;
                 try {
                     const auto inputs = stage->retained_inputs(bus_);
                     const auto alternatives = stage->resource_plans_for_inputs(card, inputs);
@@ -620,20 +657,43 @@ std::string stage_policy_family(const Job& job, const Stage& stage) {
 // parallel; this replays ALL ready stages' cards in parallel first, so the
 // serial decision pass only reads caches. Errors are swallowed here: place()
 // rebuilds and owns them.
-void SchedulerDriver::prewarm_resource_plans(const std::vector<PooledStage>& pending) {
-    struct Task { std::shared_ptr<Stage> stage; int lane; std::vector<torch::Tensor> inputs; };
-    std::vector<Task> tasks;
+//
+// AND THE TICK DOES NOT WAIT FOR THEM. That parallel replay was joined here,
+// and a lone replay was not handed over at all, so the tick still stood inside
+// the slowest plan of the pass: 250 ms and more on 15,000 passes of one
+// glucose log, and 9.5 s at every boundary of a training job, whose segment
+// replays a whole optimiser step (2026-10-08: each tag job of the burrow
+// queued for that long behind it). The replays now belong to the plan
+// workers. A pass queues what is missing, gives the replays it queued a
+// moment (a warm one is a cache read, and its stage is placed in this same
+// pass), and places only stages whose replays have all finished; a stage
+// still being replayed is placed by the pass its last replay wakes.
+namespace {
+// What a pass waits for the replays it has just queued. Long enough for a
+// replay that only reads caches, far below anything a waiting job notices.
+constexpr auto kPlanReplayGrace = std::chrono::milliseconds(20);
+}
+
+std::unordered_set<StageId> SchedulerDriver::start_plan_builds(const std::vector<PooledStage>& pending) {
+    std::vector<PlanTask> tasks;
+    std::unordered_set<StageId> pooled;
     auto& wq = WorkQueue::instance();
     auto& gpus = Gpus::instance();
     for (const auto& item : pending) {
         const auto& stage = item.stage;
-        if (!stage || item.status != ClaimStatus::Pooled || stage->state() != StageState::Ready) continue;
+        if (!stage) continue;
+        pooled.insert(stage->id());
+        if (item.status != ClaimStatus::Pooled || stage->state() != StageState::Ready) continue;
         const auto owner = wq.get_job_for_stage(stage->id());
         if (!owner || terminal_job(owner)) continue;
         const auto pin = owner->pinned_gpu();
-        std::vector<torch::Tensor> inputs;
-        try { inputs = stage->retained_inputs(bus_); } catch (...) { continue; }
-        std::unordered_set<int> seen_cards;   // the caches key on the card, not the lane
+        // A training stage is placed on its job's designated card and no
+        // other (Gpu::accepts_training_job): a segment's replay takes seconds,
+        // and on every other card it was built for nothing.
+        const auto training = stage->sched_class() == SchedulingClass::Train
+            ? owner->id() + "@" + std::to_string(owner->attempt_id()) : std::string{};
+        auto& asked = plan_asked_[stage->id()];   // the caches key on the card, not the lane
+        std::optional<std::vector<torch::Tensor>> inputs;
         for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
             const int lane = static_cast<int>(lane_index);
             if (pin && *pin != lane) continue;
@@ -641,32 +701,105 @@ void SchedulerDriver::prewarm_resource_plans(const std::vector<PooledStage>& pen
             if (card.power_status() != Gpu::Power::Online || card.defragging()) continue;
             if (stage->oom_devices().count(card.cuda_index())) continue;
             if (!gpu_stage_allowed(lane, *stage)) continue;
-            if (!seen_cards.insert(card.cuda_index()).second) continue;
-            tasks.push_back({stage, lane, inputs});
+            if (!training.empty() && card.training_owner() != training) continue;
+            if (asked.count(card.cuda_index())) continue;
+            if (!inputs) {
+                try { inputs = stage->retained_inputs(bus_); } catch (...) { break; }
+            }
+            asked.insert(card.cuda_index());
+            tasks.push_back({stage, lane, *inputs});
         }
     }
-    if (tasks.size() < 2) return;
-    const auto started = std::chrono::steady_clock::now();
-    std::atomic<std::size_t> next{0};
-    const auto worker = [&] {
-        for (std::size_t index = next.fetch_add(1); index < tasks.size(); index = next.fetch_add(1)) {
-            auto& task = tasks[index];
-            try {
-                (void)task.stage->resource_plans_for_inputs(gpus.lane(task.lane).card(), task.inputs);
-            } catch (...) {}
+    std::erase_if(plan_asked_, [&](const auto& entry) { return !pooled.count(entry.first); });
+
+    std::unordered_set<StageId> building;
+    const auto limit = std::max<std::size_t>(2, std::thread::hardware_concurrency());
+    std::unique_lock lock(plan_mu_);
+    std::erase_if(plan_builds_, [&](const auto& entry) {
+        return !entry.second.outstanding && !pooled.count(entry.first);
+    });
+    std::vector<StageId> queued;
+    auto idle = plan_idle_;
+    for (auto& task : tasks) {
+        auto& build = plan_builds_[task.stage->id()];
+        build.cards[gpus.lane(task.lane).card().cuda_index()] = false;
+        ++build.outstanding;
+        queued.push_back(task.stage->id());
+        plan_queue_.push_back(std::move(task));
+        // A replay never waits for a thread while a core is free.
+        if (plan_queue_.size() > idle && plan_workers_.size() < limit) {
+            plan_workers_.emplace_back([this] { plan_worker(); });
+            ++idle;
         }
-    };
-    const auto threads = std::min<std::size_t>(tasks.size(),
-        std::max<std::size_t>(2, std::thread::hardware_concurrency()));
-    std::vector<std::thread> workers;
-    workers.reserve(threads - 1);
-    for (std::size_t index = 1; index < threads; ++index) workers.emplace_back(worker);
-    worker();
-    for (auto& thread : workers) thread.join();
-    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-    if (elapsed > 250.0)
-        spdlog::info("[plan-prewarm] stages={} tasks={} threads={} elapsed_ms={:.0f}",
-                     pending.size(), tasks.size(), threads, elapsed);
+    }
+    if (!queued.empty()) {
+        plan_cv_.notify_all();
+        plan_done_cv_.wait_for(lock, kPlanReplayGrace, [&] {
+            return std::ranges::none_of(queued, [&](const auto& id) {
+                return plan_builds_[id].outstanding != 0;
+            });
+        });
+    }
+    for (auto& [id, build] : plan_builds_) {
+        if (!build.outstanding) continue;
+        build.wake_on_done = true;
+        building.insert(id);
+    }
+    return building;
+}
+
+void SchedulerDriver::plan_worker() {
+    std::unique_lock lock(plan_mu_);
+    for (;;) {
+        ++plan_idle_;
+        plan_cv_.wait(lock, [this] { return plan_stop_ || !plan_queue_.empty(); });
+        --plan_idle_;
+        if (plan_stop_) return;
+        auto task = std::move(plan_queue_.front());
+        plan_queue_.pop_front();
+        lock.unlock();
+        const auto id = task.stage->id();
+        const auto op = task.stage->op_tag();
+        const int cuda = Gpus::instance().lane(task.lane).card().cuda_index();
+        const auto started = std::chrono::steady_clock::now();
+        // Errors are swallowed here: place() replays again and owns them.
+        std::string failure;
+        try {
+            (void)task.stage->resource_plans_for_inputs(Gpus::instance().lane(task.lane).card(), task.inputs);
+        } catch (const std::exception& error) {
+            failure = error.what();
+        } catch (...) {
+            failure = "unknown error";
+        }
+        const auto elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+        if (elapsed > 250.0 || !failure.empty())
+            spdlog::info("[plan-build] stage={} op={} cuda={} elapsed_ms={:.0f}{}{}", id, op, cuda, elapsed,
+                         failure.empty() ? "" : " failed: ", failure);
+        task = {};   // the stage and its inputs are let go outside the lock
+        bool wake_tick = false;
+        lock.lock();
+        if (const auto found = plan_builds_.find(id); found != plan_builds_.end()) {
+            found->second.cards[cuda] = true;
+            if (--found->second.outstanding == 0) {
+                wake_tick = std::exchange(found->second.wake_on_done, false);
+                plan_done_cv_.notify_all();
+            }
+        }
+        if (wake_tick) {
+            lock.unlock();
+            wake();
+            lock.lock();
+        }
+    }
+}
+
+bool SchedulerDriver::plan_built(const StageId& stage, int cuda_index) {
+    std::lock_guard lock(plan_mu_);
+    const auto found = plan_builds_.find(stage);
+    if (found == plan_builds_.end()) return false;
+    const auto card = found->second.cards.find(cuda_index);
+    return card != found->second.cards.end() && card->second;
 }
 
 
@@ -758,7 +891,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     }
 
     auto pending = ready_pool_.all_claimable();
-    prewarm_resource_plans(pending);
+    const auto building = start_plan_builds(pending);
     const auto now = std::chrono::steady_clock::now();
     // Urgency is applied to every stage, including tails and auxiliary work.
     // Stable ordering preserves FIFO when urgency ties.
@@ -784,6 +917,32 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             ready_pool_.withdraw(stage->id());
             continue;
         }
+        // Its plans are still being replayed (start_plan_builds): placing it
+        // now would replay them here, with every other stage waiting. The
+        // last replay wakes the pass that places it. A tag job is refused
+        // after its second like any other tag job without a card.
+        if (building.count(stage->id())) {
+            if (stage->sched_class() == SchedulingClass::Tag
+                && std::chrono::steady_clock::now() - item.enqueued_at >= kTagPlacementLimit) {
+                ready_pool_.withdraw(stage->id());
+                wq.on_stage_failed(stage->id(),
+                    "accept: no card can run this tag job now (its resource plans are still being built)");
+            }
+            continue;
+        }
+        // Whatever still holds this thread is reported: nothing else is
+        // placed while one stage's placement runs.
+        struct HeldScheduler {
+            const Stage& stage;
+            std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+            ~HeldScheduler() {
+                const auto held = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - started).count();
+                if (held > 250.0)
+                    spdlog::warn("[tick-slow] placing {} ({}) held the scheduler for {:.0f} ms",
+                                 stage.id(), stage.op_tag(), held);
+            }
+        } held{*item.stage};
         try {
         const auto original_stage = stage;
         const auto original_inputs = stage->retained_inputs(bus_);

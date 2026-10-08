@@ -161,7 +161,14 @@ struct TrainParams {
     int repeats = 1;                       // default per-image repeats
     int batch = 1;
     int resolution = 1024;                 // bucket area is resolution^2
-    int bucket_min = 512, bucket_max = 2048;
+    // MULTI-RESOLUTION TRAINING: every image is trained at each of these
+    // (its own bucket and latent at each), so an epoch is the dataset once
+    // per resolution, as the reference trainers that have it count one. The
+    // request's `resolutions`; without it, `resolution` alone. `resolution`
+    // is then the largest unless the request names it, and is what the
+    // bucket range and the previews' default size are stated for.
+    std::vector<int> resolutions;
+    int bucket_min = 512, bucket_max = 2048;   // at `resolution`; in proportion at the others
     int bucket_step = 0;                   // pixels between bucket widths; 0 = the model's pixel grid
     bool flip = false;
     std::string trigger;                   // prepended to every caption, never shuffled
@@ -217,6 +224,7 @@ struct TrainImage {
     // A regularisation (prior-preservation) image: trained with its own
     // caption, without the trigger, at TrainParams::prior_weight.
     bool regularisation = false;
+    int resolution = 0;                    // which of TrainParams::resolutions this entry is trained at
     int bucket = -1;
     int crop_left = 0, crop_top = 0;       // in the resized image, for SDXL size conditioning
     int resized_width = 0, resized_height = 0;

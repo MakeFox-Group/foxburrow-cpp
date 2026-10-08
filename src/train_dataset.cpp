@@ -77,24 +77,31 @@ std::string join_tags(const std::vector<std::string>& tags) {
 }
 
 // Bucket shapes of roughly constant area around resolution^2, on the family's
-// pixel grid, as the reference trainers build them.
-std::vector<std::pair<int, int>> bucket_shapes(const TrainParams& params, int grid) {
+// pixel grid, as the reference trainers build them. The request's bucket
+// range is stated for its own `resolution`; at another of its resolutions the
+// range is in the same proportion to it.
+std::vector<std::pair<int, int>> bucket_shapes(const TrainParams& params, int grid, int resolution) {
     std::vector<std::pair<int, int>> shapes;
-    const auto area = static_cast<std::int64_t>(params.resolution) * params.resolution;
+    const auto area = static_cast<std::int64_t>(resolution) * resolution;
+    const auto in_proportion = [&](int edge) {
+        return static_cast<int>(static_cast<std::int64_t>(edge) * resolution / params.resolution);
+    };
+    const int bucket_min = resolution == params.resolution ? params.bucket_min
+        : std::max(grid, in_proportion(params.bucket_min));
+    const int bucket_max = resolution == params.resolution ? params.bucket_max : in_proportion(params.bucket_max);
     const auto add = [&](int width, int height) {
-        if (width < params.bucket_min || height < params.bucket_min ||
-            width > params.bucket_max || height > params.bucket_max) return;
+        if (width < bucket_min || height < bucket_min || width > bucket_max || height > bucket_max) return;
         if (std::find(shapes.begin(), shapes.end(), std::pair{width, height}) == shapes.end())
             shapes.emplace_back(width, height);
     };
-    const int square = (params.resolution / grid) * grid;
+    const int square = (resolution / grid) * grid;
     add(square, square);
     // A coarser step still starts from a width on the grid.
     const int step = params.bucket_step > 0 ? params.bucket_step : grid;
-    for (int width = ((params.bucket_min + grid - 1) / grid) * grid; width <= params.bucket_max; width += step) {
+    for (int width = ((bucket_min + grid - 1) / grid) * grid; width <= bucket_max; width += step) {
         // (clamped to the range, as the reference trainers do: a narrow
         // range then still has a bucket per width, not the square alone)
-        const int height = std::min((params.bucket_max / grid) * grid,
+        const int height = std::min((bucket_max / grid) * grid,
                                     static_cast<int>((area / width) / grid) * grid);
         if (height <= 0) continue;
         add(width, height);
@@ -113,15 +120,15 @@ TrainingTuning& training_tuning() {
 
 namespace {
 std::mutex g_step_time_mu;
-// By what sets a step's length: the family, the batch, the resolution, and
+// By what sets a step's length: the family, the batch, the resolutions, and
 // whether the text encoders (or Anima's LLM adapter) run inside the step. (A
 // job that trains them took its segment length from one that does not, and
 // the other way round: 327 ms a step against 290 on Anima.)
-using StepTimeKey = std::tuple<ModelFamily, int, int, bool>;
+using StepTimeKey = std::tuple<ModelFamily, int, std::vector<int>, bool>;
 std::map<StepTimeKey, double> g_step_time_ms;
 
 StepTimeKey step_time_key(const TrainParams& params) {
-    return {params.family, params.batch, params.resolution,
+    return {params.family, params.batch, params.resolutions,
             train::trains_text_encoders(params) || train::anima_text_in_step(params)};
 }
 }  // namespace
@@ -282,7 +289,24 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.prior_weight = field<double>(section(p, "regularisation"), "weight", out.prior_weight);
     out.repeats = field<int>(p, "repeats", out.repeats);
     out.batch = field<int>(p, "batch", out.batch);
-    out.resolution = field<int>(p, "resolution", out.family == ModelFamily::Anima ? 1024 : 1024);
+    if (const auto resolutions = p.find("resolutions"); resolutions != p.end() && !resolutions->is_null()) {
+        if (!resolutions->is_array() || resolutions->empty() || resolutions->size() > 4)
+            throw std::runtime_error("invalid training request: resolutions is a list of one to four resolutions");
+        for (const auto& entry : *resolutions) {
+            if (!entry.is_number_integer())
+                throw std::runtime_error("invalid training request: resolutions is a list of whole numbers");
+            const auto resolution = entry.get<std::int64_t>();
+            if (resolution < 256 || resolution > 2048)
+                throw std::runtime_error("invalid training request: resolution out of range");
+            if (std::find(out.resolutions.begin(), out.resolutions.end(), static_cast<int>(resolution))
+                    != out.resolutions.end())
+                throw std::runtime_error("invalid training request: resolutions names one twice");
+            out.resolutions.push_back(static_cast<int>(resolution));
+        }
+    }
+    out.resolution = field<int>(p, "resolution", out.resolutions.empty() ? 1024
+        : *std::max_element(out.resolutions.begin(), out.resolutions.end()));
+    if (out.resolutions.empty()) out.resolutions.push_back(out.resolution);
     out.flip = field<bool>(p, "flip", out.flip);
     out.seed = field<std::uint64_t>(p, "seed", 0);
     out.deterministic = field<bool>(p, "deterministic", false);
@@ -576,6 +600,13 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
     dataset.path = path;
     dataset.blob_offset = 14 + manifest_length;
     const auto blob_size = file_size - dataset.blob_offset;
+    // An image is in the dataset once for each resolution it is trained at:
+    // every entry is an image of its own from here on (its own bucket, latent
+    // and caption variants), one after the other so that the preparation
+    // decodes the file once for all of them.
+    // (a request built in code, not parsed, names its one resolution only)
+    const auto resolutions = params.resolutions.empty() ? std::vector<int>{params.resolution} : params.resolutions;
+    std::size_t manifest_images = 0;
     for (const auto& entry : manifest["images"]) {
         TrainImage image;
         image.offset = field<std::uint64_t>(entry, "offset", 0);
@@ -602,20 +633,26 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
             throw std::runtime_error("invalid training dataset: image dimensions are out of range");
         if (image.repeats < 0 || image.repeats > 1000)
             throw std::runtime_error("invalid training dataset: image repeats are out of range");
-        dataset.images.push_back(std::move(image));
+        ++manifest_images;
+        for (const int resolution : resolutions) {
+            image.resolution = resolution;
+            dataset.images.push_back(image);
+        }
     }
     if (dataset.images.empty()) throw std::runtime_error("invalid training dataset: no images");
-    if (static_cast<int>(dataset.images.size()) > training_tuning().max_images)
+    if (static_cast<int>(manifest_images) > training_tuning().max_images)
         throw std::runtime_error("invalid training dataset: more than "
             + std::to_string(training_tuning().max_images) + " images");
 
     // SDXL's UNet halves the latent three times, so pixels are on a 64 grid;
     // Anima patches a /8 latent by 2, so pixels are on a 16 grid.
     const int grid = params.family == ModelFamily::SDXL ? 64 : 16;
-    const auto shapes = bucket_shapes(params, grid);
+    std::map<int, std::vector<std::pair<int, int>>> shapes_at;
+    for (const int resolution : resolutions) shapes_at[resolution] = bucket_shapes(params, grid, resolution);
     std::map<std::pair<int, int>, int> bucket_index;
     for (std::size_t index = 0; index < dataset.images.size(); ++index) {
         auto& image = dataset.images[index];
+        const auto& shapes = shapes_at.at(image.resolution);
         const double aspect = std::log(static_cast<double>(image.width) / image.height);
         std::pair<int, int> best = shapes.front();
         double best_error = std::numeric_limits<double>::infinity();

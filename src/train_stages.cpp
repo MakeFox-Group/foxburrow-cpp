@@ -1402,19 +1402,26 @@ public:
         std::vector<torch::Tensor> pixels(dataset.images.size());
         std::vector<std::vector<std::string>> variants(dataset.images.size());
         std::vector<std::uint8_t> encoded;
+        // (An image trained at several resolutions is that many entries in a
+        // row, all of one file: decoded once.)
+        torch::Tensor decoded;
+        const TrainImage* decoded_from = nullptr;
         for (std::size_t index = 0; index < dataset.images.size(); ++index) {
             throw_if_cancelled();
             const auto& image = dataset.images[index];
             const auto& bucket = dataset.buckets[static_cast<std::size_t>(image.bucket)];
-            encoded.resize(image.length);
-            in.seekg(static_cast<std::streamoff>(dataset.blob_offset + image.offset));
-            in.read(reinterpret_cast<char*>(encoded.data()), static_cast<std::streamsize>(image.length));
-            if (!in) throw std::runtime_error("invalid training dataset: truncated image bytes");
-            torch::Tensor decoded;
-            try { decoded = to_rgb_hwc(decode_image_bytes(encoded.data(), encoded.size(), false)); }
-            catch (const std::exception& e) {
-                throw std::runtime_error("invalid training dataset: image " + std::to_string(index)
-                    + " cannot be decoded (" + e.what() + ")");
+            if (!decoded_from || decoded_from->offset != image.offset || decoded_from->length != image.length) {
+                decoded_from = nullptr;
+                encoded.resize(image.length);
+                in.seekg(static_cast<std::streamoff>(dataset.blob_offset + image.offset));
+                in.read(reinterpret_cast<char*>(encoded.data()), static_cast<std::streamsize>(image.length));
+                if (!in) throw std::runtime_error("invalid training dataset: truncated image bytes");
+                try { decoded = to_rgb_hwc(decode_image_bytes(encoded.data(), encoded.size(), false)); }
+                catch (const std::exception& e) {
+                    throw std::runtime_error("invalid training dataset: image " + std::to_string(index)
+                        + " cannot be decoded (" + e.what() + ")");
+                }
+                decoded_from = &image;
             }
             if (decoded.size(0) != image.height || decoded.size(1) != image.width)
                 throw std::runtime_error("invalid training dataset: image " + std::to_string(index)

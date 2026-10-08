@@ -687,6 +687,15 @@ target_link_libraries(train_caption_check PRIVATE
     Threads::Threads
 )
 
+# train_bucket_check — a training dataset's buckets and schedule at one and at
+# several resolutions (multi-resolution training). Host-only.
+add_executable(train_bucket_check EXCLUDE_FROM_ALL tools/train_bucket_check.cpp)
+target_link_libraries(train_bucket_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 # train_layout_check — the adapter layout of a training request on stand-in
 # modules: names, places and shapes, and that the text-encoder target only
 # appends. Host-only.

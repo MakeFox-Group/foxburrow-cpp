@@ -89,7 +89,10 @@ std::vector<std::pair<int, int>> bucket_shapes(const TrainParams& params, int gr
     // A coarser step still starts from a width on the grid.
     const int step = params.bucket_step > 0 ? params.bucket_step : grid;
     for (int width = ((params.bucket_min + grid - 1) / grid) * grid; width <= params.bucket_max; width += step) {
-        const int height = static_cast<int>((area / width) / grid) * grid;
+        // (clamped to the range, as the reference trainers do: a narrow
+        // range then still has a bucket per width, not the square alone)
+        const int height = std::min((params.bucket_max / grid) * grid,
+                                    static_cast<int>((area / width) / grid) * grid);
         if (height <= 0) continue;
         add(width, height);
         add(height, width);
@@ -313,6 +316,8 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     } else if (out.optimizer.name == "adafactor" || out.optimizer.name == "came") {
         out.optimizer.eps = 1e-30;
         out.optimizer.weight_decay = 0.0;
+    } else if (out.optimizer.name == "prodigy") {
+        out.optimizer.weight_decay = 0.0;   // the reference's
     } else if (out.optimizer.name == "prodigy_schedulefree") {
         // The reference's: and no gradient clipping, which it warns against
         // (its update is already scaled per tensor).
@@ -478,6 +483,12 @@ TrainParams parse_train_params(const nlohmann::json& p) {
         if (out.bucket_step < 0 || out.bucket_step > 1024 || out.bucket_step % grid)
             bad("bucket step must be a multiple of the model's pixel grid (" + std::to_string(grid) + ")");
     }
+    // Options that would otherwise be dropped without a word.
+    if (out.adapter.rslora && (out.adapter.type == "loha" || out.adapter.type == "lokr"))
+        bad("rslora applies to LoRA adapters, not " + out.adapter.type);
+    if (out.adapter.dora && std::find(out.adapter.targets.begin(), out.adapter.targets.end(), "conv")
+            != out.adapter.targets.end())
+        bad("dora is trained on linear layers only: leave the convolution layers out, or dora off");
     if (out.caption_mode != "tags" && out.caption_mode != "natural" && out.caption_mode != "both")
         bad("unknown caption mode '" + out.caption_mode + "'");
     if (out.caption_variants < 1 || out.caption_variants > 64) bad("caption variants out of range");
@@ -676,7 +687,11 @@ std::vector<std::string> train_caption_variants(const TrainParams& params, const
         const auto& base = *caption;
         auto tags = is_tags ? split_tags(base) : std::vector<std::string>{};
         const bool tag_caption = tags.size() > 1;
-        const bool later = variant >= static_cast<int>(bases.size());
+        // The caption as supplied is one of the variants only where there are
+        // enough of them that it is a small share: with few, every variant
+        // is shuffled and thinned, or a quarter of all draws would be the
+        // one full caption (and a single variant would switch both off).
+        const bool later = variant >= static_cast<int>(bases.size()) || params.caption_variants < 8;
         if (tag_caption && later && (params.shuffle_tags || params.tag_dropout > 0.0)) {
             const auto keep = std::min<std::size_t>(tags.size(),
                 static_cast<std::size_t>(std::max(0, params.keep_tokens)));

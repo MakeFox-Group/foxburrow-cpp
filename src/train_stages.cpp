@@ -42,6 +42,7 @@
 #include "foxburrow/train_loss.hpp"
 #include "foxburrow/train_state.hpp"
 #include "foxburrow/unet.hpp"
+#include "foxburrow/vae_tile_selector.hpp"
 #include "foxburrow/weight_source.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/work_queue.hpp"
@@ -1230,8 +1231,13 @@ public:
                 prompts->by_text[text] = prepared_text->by_text.at(text);
             };
             add("");
+            // Captions are literal text, as the reference trainers read
+            // them: a tag's brackets are part of the tag, not emphasis.
+            // Preview prompts are prompts, with a prompt's syntax.
             for (const auto& image_variants : variants)
-                for (const auto& text : image_variants) add(text);
+                for (const auto& text : image_variants)
+                    if (!prompts->by_text.count(text))
+                        prompts->by_text[text] = prepare_sdxl_prompt_literal(text, tokenizer);
             for (const auto& sample : params.samples) { add(sample.prompt); add(sample.negative); }
             // Latents in the inference dtype; and, unless the text encoders
             // run in the step, one context and pooled row per caption variant
@@ -1425,6 +1431,13 @@ public:
             report_step(++done, static_cast<int>(images.size()));
         }
         log_latent_cache(*job, images, width_, height_);
+        // A tiled encode is not the latent a whole-image encode gives (each
+        // tile normalises on its own): said, so a difference between two
+        // cards' results can be traced to it.
+        if (const auto tiles = selected_vae_tiles(); tiles.tile_size > 0)
+            spdlog::info("[train] job={} latents {}x{} were encoded in tiles of {} (batch {}): "
+                         "the whole image does not fit this card", job->id(), width_, height_,
+                         tiles.tile_size, tiles.tile_batch);
     }
 private:
     int bucket_, width_, height_;

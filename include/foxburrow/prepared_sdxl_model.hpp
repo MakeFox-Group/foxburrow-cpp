@@ -29,6 +29,10 @@ struct PreparedSdxlPrompts {
 };
 std::shared_ptr<const PreparedSdxlPrompts> prepare_sdxl_prompts_host(
     const GenerateParams& req, const ClipBPE& tokenizer);
+// The same token chunks for a text taken literally: no emphasis syntax, so
+// "(", ")", "[" and "]" are tokens like any other. What a training caption
+// is: the tags a base model learnt were written that way ("name (series)").
+PreparedSdxlPrompt prepare_sdxl_prompt_literal(const std::string& text, const ClipBPE& tokenizer);
 
 struct PreparedSdxlWeights {
     FileContentIdentity base;

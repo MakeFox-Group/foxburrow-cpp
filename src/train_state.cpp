@@ -161,7 +161,9 @@ void layout_adapters(const TrainModules& modules, const TrainParams& params, Tra
             const auto [in_small, in_large] = lokr_split(in, params.adapter.lokr_factor);
             entry.kind = Adapter::Kind::LoKr;
             add_slot(entry, "w1", ".lokr_w1", {out_small, in_small}, true);
-            if (rank < std::min(out_large, in_large) / 2) {
+            // (the reference's rule, so a file of ours is the shape its
+            // loaders expect at every rank)
+            if (rank < std::max(out_large, in_large) / 2) {
                 entry.scale = params.adapter.alpha / static_cast<double>(rank);
                 add_slot(entry, "w2a", ".lokr_w2_a", {out_large, rank}, true);
                 add_slot(entry, "w2b", ".lokr_w2_b", {rank, in_large}, true);

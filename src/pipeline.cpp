@@ -169,6 +169,17 @@ std::shared_ptr<const PreparedInpaint> prepare_sdxl_inpaint_host(const GenerateP
     return prepared;
 }
 
+PreparedSdxlPrompt prepare_sdxl_prompt_literal(const std::string& text, const ClipBPE& tokenizer) {
+    // One fragment at weight 1: brackets stay the characters they are.
+    const std::vector<PromptFragment> fragments{{text, 1.0f}};
+    PreparedSdxlPrompt entry;
+    entry.clip_l = build_chunks(fragments, tokenizer, PadTokenPolicy::EOS);
+    entry.clip_g = build_chunks(fragments, tokenizer, PadTokenPolicy::Zero);
+    if (entry.clip_l.size() != entry.clip_g.size() || entry.clip_l.empty())
+        throw std::logic_error("CLIP preparation chunk layout mismatch");
+    return entry;
+}
+
 std::shared_ptr<const PreparedSdxlPrompts> prepare_sdxl_prompts_host(
     const GenerateParams& req, const ClipBPE& tokenizer) {
     auto prepared = std::make_shared<PreparedSdxlPrompts>();

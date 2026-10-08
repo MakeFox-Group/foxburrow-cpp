@@ -97,6 +97,12 @@ model_groups_for(const ModelRegistry& registry) {
     for (const auto& e : registry.list_lora_identities_of_arch("")) {
         out["loras"].insert(e.name);
     }
+    // Private LoRAs are in no listing, but a card's gate covers them like any
+    // other LoRA: `allow_models = loras` must not refuse one, nor
+    // `deny_models = loras` let one through.
+    for (auto& name : registry.private_loras().names) {
+        out["loras"].insert(std::move(name));
+    }
     // Cache-discovered models (upscalers/taggers/bgremovers/vlms/
     // standalone_vaes) live in their own caches and directories, not in the
     // ModelRegistry, so this function cannot see them. They arrive through

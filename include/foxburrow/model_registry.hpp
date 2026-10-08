@@ -309,9 +309,18 @@ public:
     // Where a new private LoRA goes: under the primary LoRA directory. Empty
     // when none is configured.
     std::filesystem::path private_lora_dir() const;
+    // Cheap enough to ask of every entry in a listing: a prefix test against
+    // strings made once (the registry builds every entry's path from the
+    // configured directory, so the spelling matches).
     bool is_private_lora(const std::filesystem::path& file) const;
-    // Hashes of the private LoRAs that are Ready, sorted, each once.
-    std::vector<std::string> private_lora_hashes() const;
+    // The private LoRAs that are Ready: their hashes (sorted, each once), which
+    // is what is advertised, and their names, which only the per-card model
+    // gates may use (`loras` in allow_models / deny_models covers them too).
+    struct PrivateLoras {
+        std::vector<std::string> hashes;
+        std::vector<std::string> names;
+    };
+    PrivateLoras private_loras() const;
 
     // Rename a LoRA by stem (filename-only, same directory). Keeps the SAME
     // ModelEntry owner and classification hints. A changed file version clears
@@ -495,6 +504,9 @@ private:
     FpCache* cache_for_dir(const std::filesystem::path& dir);
 
     Config cfg_;
+    // "<lora dir>/private/" for each LoRA directory, as configured and
+    // normalised. Made in the constructor, never changed.
+    std::vector<std::string> private_lora_prefixes_;
     std::mutex caches_mu_;                              // guards caches_ + dir_to_cache_
     std::vector<std::unique_ptr<FpCache>> caches_;      // owned; one per actual containing dir
     std::unordered_map<std::string, FpCache*> dir_to_cache_;

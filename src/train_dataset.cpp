@@ -3,7 +3,10 @@
 #include "foxburrow/checksum.hpp"
 #include "foxburrow/component_id.hpp"
 
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <fstream>
 #include <random>
@@ -144,12 +147,25 @@ std::string install_private_lora(const std::filesystem::path& source) {
     const auto sha256 = sha256_file(source);
     if (sha256.empty()) throw std::runtime_error("cannot hash " + source.string());
     const auto destination = dir / (sha256 + ".safetensors");
-    if (std::filesystem::exists(destination)) return sha256;   // same bytes, already installed
+    const auto size = std::filesystem::file_size(source);
+    std::error_code ec;
+    // Already there with the same bytes (the name is their hash; a file of
+    // another size under it is not what it says, and is replaced).
+    if (std::filesystem::file_size(destination, ec) == size && !ec) return sha256;
     // Under a name the registry ignores until the copy is whole: the rename is
-    // what it sees, so it never hashes a partial file.
-    const auto partial = dir / ("." + sha256 + ".partial");
-    std::filesystem::copy_file(source, partial, std::filesystem::copy_options::overwrite_existing);
-    std::filesystem::rename(partial, destination);
+    // what it sees, so it never hashes a partial file. The name is this
+    // call's own, so two jobs that end with the same bytes each copy their
+    // own file and the second rename replaces the first with its equal.
+    static std::atomic<std::uint64_t> sequence{0};
+    const auto partial = dir / ("." + sha256 + "." + std::to_string(::getpid()) + "."
+                                + std::to_string(sequence.fetch_add(1)) + ".partial");
+    try {
+        std::filesystem::copy_file(source, partial, std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::rename(partial, destination);
+    } catch (...) {
+        std::filesystem::remove(partial, ec);
+        throw;
+    }
     return sha256;
 }
 

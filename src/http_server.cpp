@@ -1298,11 +1298,33 @@ private:
                 current.emplace(name, Owners{reg.find_checkpoint(name), reg.find_lora(name)});
             }
 
+            // PRIVATE LoRAs travel as hashes only (private_loras below): a name
+            // that is one now, or was one when this loop last looked, is in
+            // none of the three name lists. The exception is a name a rename
+            // touched: a public file moved into the private directory has to
+            // be reported gone, so those go through the ordinary path, where a
+            // private owner counts as no owner.
+            const auto private_now = reg.private_loras();
+            std::set<std::string> private_keys;
+            for (const auto& name : private_now.names) private_keys.insert(name_key(name));
+            std::set<std::string> rename_touched;
+            for (const auto& [new_name, info] : renamed) {
+                rename_touched.insert(new_name);
+                rename_touched.insert(info.first);
+            }
+            const auto private_only = [&](const std::string& key) {
+                return !rename_touched.count(key)
+                    && (private_keys.count(key) || private_names_.count(key));
+            };
+
             nlohmann::json renamed_arr = nlohmann::json::array();
             std::set<std::string> rekeyed_from, rekeyed_to;
             for (const auto& [new_name, info] : renamed) {
                 const auto& old_owner = current.at(info.first);
                 const auto& new_owner = current.at(new_name).lora;
+                // Into, out of or within the private directory: not a rename
+                // of anything a bot knows by name.
+                if (private_keys.count(new_name) || private_names_.count(info.first)) continue;
                 if (old_owner.checkpoint || old_owner.lora
                     || !new_owner || new_owner->status != HashStatus::Ready || info.second.empty()
                     || new_owner->sha256 != info.second)
@@ -1322,8 +1344,8 @@ private:
             for (const auto& [name, owners] : current) {
                 const bool checkpoint_ready = owners.checkpoint
                     && owners.checkpoint->status == HashStatus::Ready;
-                // A private LoRA is never an addition by name: the frame's
-                // private_loras carries it.
+                if (private_only(name) && !checkpoint_ready) continue;
+                // A private LoRA is never an addition by name.
                 const bool lora_ready = owners.lora && owners.lora->status == HashStatus::Ready
                     && !reg.is_private_lora(owners.lora->path);
                 if (checkpoint_ready) add_arr.push_back(entry_to_slim_json(*owners.checkpoint));
@@ -1335,15 +1357,19 @@ private:
                     rm_arr.push_back(name);  // Pending owners announce again at Ready.
             }
 
-            if (add_arr.empty() && rm_arr.empty() && renamed_arr.empty()) continue;
+            const bool private_changed = private_now.hashes != private_hashes_sent_;
+            private_names_ = std::move(private_keys);
+            if (add_arr.empty() && rm_arr.empty() && renamed_arr.empty() && !private_changed) continue;
             nlohmann::json f;
             f["type"]    = "inventory_delta";
             f["added"]   = std::move(add_arr);
             f["removed"] = std::move(rm_arr);
             f["renamed"] = std::move(renamed_arr);
             // The whole private set, every time: it is small, and a file that
-            // arrived or left is one of the changes this frame reports.
-            f["private_loras"] = reg.private_lora_hashes();
+            // arrived or left is one of the changes this frame reports (the
+            // only one, when the name lists are empty).
+            f["private_loras"] = private_now.hashes;
+            private_hashes_sent_ = private_now.hashes;
             WSManager::get().broadcast({"status"}, f);
             } catch (const std::exception& e) {
                 spdlog::error("inventory delta broadcaster: frame failed (skipped, "
@@ -1365,6 +1391,10 @@ private:
     std::set<std::string> changed_;
     // new_name → {old_name, sha256}
     std::map<std::string, std::pair<std::string, std::string>> renamed_;
+    // The loop thread's own: the private LoRA names (lower case) as it last
+    // saw them, and the hashes the last frame carried.
+    std::set<std::string> private_names_;
+    std::vector<std::string> private_hashes_sent_;
 };
 
 // ===========================================================================
@@ -1543,7 +1573,7 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     done["loras_total"]  = all_loras.size();
     // Private LoRAs are in no list above (a bot catalogues those); their
     // hashes go here so a job naming one can be routed to this burrow.
-    done["private_loras"] = reg.private_lora_hashes();
+    done["private_loras"] = reg.private_loras().hashes;
     session.push_json(done);
 }
 
@@ -5392,6 +5422,8 @@ void handle_one_request(
                             if (!m) m = reg.find_checkpoint(key);
                             if (!m) m = reg.find_lora(key);
                             if (!m) continue;
+                            // A private LoRA answers to jobs only: no detail, no download.
+                            if (m->kind == ModelKind::LoRA && reg.is_private_lora(m->path)) continue;
                             if (!seen.insert(m->path.string()).second) continue;
                             arr.push_back(entry_to_json(*m));
                         }
@@ -5505,6 +5537,7 @@ void handle_one_request(
                         path_only.substr(pfx, path_only.size() - pfx - 5);
                     std::optional<ModelEntry> entry;
                     if (!name.empty()) entry = dispatcher.registry().find_lora(name);
+                    if (entry && dispatcher.registry().is_private_lora(entry->path)) entry.reset();
                     if (!entry) {
                         auto r = make_error_response(req.version(), req.keep_alive(),
                             http::status::not_found, "no such lora", "not_found");

@@ -746,6 +746,17 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
 }  // namespace
 
 ModelRegistry::ModelRegistry(Config cfg) : cfg_(std::move(cfg)) {
+    for (const auto& dir : cfg_.lora_dirs) {
+        const auto private_dir = dir / kPrivateLoraDirName;
+        for (const auto& spelling : {private_dir, private_dir.lexically_normal()}) {
+            std::string prefix = spelling.string();
+            if (prefix.empty()) continue;
+            if (prefix.back() != '/') prefix.push_back('/');
+            if (std::find(private_lora_prefixes_.begin(), private_lora_prefixes_.end(), prefix)
+                    == private_lora_prefixes_.end())
+                private_lora_prefixes_.push_back(std::move(prefix));
+        }
+    }
     // FpCaches are created lazily per-subdirectory during scan(). This way
     // /loras/style/.fpcache and /loras/character/.fpcache are independent
     // files — moving or renaming a category subtree never invalidates the
@@ -2523,6 +2534,7 @@ ModelRegistry::Stats ModelRegistry::stats() const {
             ++s.total_checkpoints;
             if (e->status == HashStatus::Ready) ++s.ready_checkpoints;
         } else if (e->kind == ModelKind::LoRA) {
+            if (is_private_lora(e->path)) continue;   // the counts are of the catalogue
             ++s.total_loras;
             if (e->status == HashStatus::Ready) ++s.ready_loras;
         }
@@ -2553,29 +2565,24 @@ std::filesystem::path ModelRegistry::private_lora_dir() const {
 }
 
 bool ModelRegistry::is_private_lora(const std::filesystem::path& file) const {
-    const auto candidate = file.lexically_normal();
-    for (const auto& dir : cfg_.lora_dirs) {
-        const auto relative = candidate.lexically_relative(
-            (dir / kPrivateLoraDirName).lexically_normal());
-        // Inside the directory: a relative path that neither is empty (no
-        // common root) nor climbs out of it.
-        if (!relative.empty() && *relative.begin() != ".." && *relative.begin() != ".")
-            return true;
-    }
+    const std::string& path = file.native();
+    for (const auto& prefix : private_lora_prefixes_)
+        if (path.size() > prefix.size() && path.compare(0, prefix.size(), prefix) == 0) return true;
     return false;
 }
 
-std::vector<std::string> ModelRegistry::private_lora_hashes() const {
-    std::set<std::string> hashes;
+ModelRegistry::PrivateLoras ModelRegistry::private_loras() const {
+    std::set<std::string> hashes, names;
     {
         std::shared_lock lock(mu_);
         for (const auto& [_, e] : by_path_) {
             if (e->kind != ModelKind::LoRA || e->status != HashStatus::Ready) continue;
             if (e->sha256.empty() || !is_private_lora(e->path)) continue;
             hashes.insert(e->sha256);
+            names.insert(e->name);
         }
     }
-    return {hashes.begin(), hashes.end()};
+    return {{hashes.begin(), hashes.end()}, {names.begin(), names.end()}};
 }
 
 std::vector<std::string> ModelRegistry::lora_names() const {
@@ -2647,7 +2654,9 @@ std::vector<ModelEntry> ModelRegistry::list_all() const {
     std::vector<ModelEntry> out;
     std::shared_lock lock(mu_);
     out.reserve(by_path_.size());
-    for (auto& [_, e] : by_path_) out.push_back(*e);
+    // (every status, but still the catalogue: private LoRAs are in no listing)
+    for (auto& [_, e] : by_path_)
+        if (e->kind != ModelKind::LoRA || !is_private_lora(e->path)) out.push_back(*e);
     std::sort(out.begin(), out.end(),
               [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
     return out;

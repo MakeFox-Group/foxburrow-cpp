@@ -1322,7 +1322,10 @@ private:
             for (const auto& [name, owners] : current) {
                 const bool checkpoint_ready = owners.checkpoint
                     && owners.checkpoint->status == HashStatus::Ready;
-                const bool lora_ready = owners.lora && owners.lora->status == HashStatus::Ready;
+                // A private LoRA is never an addition by name: the frame's
+                // private_loras carries it.
+                const bool lora_ready = owners.lora && owners.lora->status == HashStatus::Ready
+                    && !reg.is_private_lora(owners.lora->path);
                 if (checkpoint_ready) add_arr.push_back(entry_to_slim_json(*owners.checkpoint));
                 if (lora_ready && !rekeyed_to.count(name))
                     add_arr.push_back(entry_to_slim_json(*owners.lora));
@@ -1338,6 +1341,9 @@ private:
             f["added"]   = std::move(add_arr);
             f["removed"] = std::move(rm_arr);
             f["renamed"] = std::move(renamed_arr);
+            // The whole private set, every time: it is small, and a file that
+            // arrived or left is one of the changes this frame reports.
+            f["private_loras"] = reg.private_lora_hashes();
             WSManager::get().broadcast({"status"}, f);
             } catch (const std::exception& e) {
                 spdlog::error("inventory delta broadcaster: frame failed (skipped, "
@@ -1535,6 +1541,9 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     nlohmann::json done;
     done["type"]         = "inventory_done";
     done["loras_total"]  = all_loras.size();
+    // Private LoRAs are in no list above (a bot catalogues those); their
+    // hashes go here so a job naming one can be routed to this burrow.
+    done["private_loras"] = reg.private_lora_hashes();
     session.push_json(done);
 }
 
@@ -5192,7 +5201,9 @@ void handle_one_request(
                             nlohmann::json feats = nlohmann::json::array(
                                 {"cache_map", "host_full", "host_cache", "readiness", "result_rest_v1", "epoch_cancel_v1",
                                  // <lora:sha256=HEX:w> resolves by content (validate_models_ready).
-                                 "lora_sha256"});
+                                 "lora_sha256",
+                                 // inventory_done / inventory_delta carry private_loras.
+                                 "lora_private"});
                             // hint / cold_model only where a hint read can
                             // actually START: a warm never takes the loader
                             // gate's last permit (accepted work never waits

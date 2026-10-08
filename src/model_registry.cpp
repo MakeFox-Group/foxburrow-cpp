@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <set>
 
 namespace foxburrow {
 namespace {
@@ -2546,12 +2547,43 @@ std::vector<std::string> ModelRegistry::checkpoint_names() const {
     return out;
 }
 
+std::filesystem::path ModelRegistry::private_lora_dir() const {
+    if (cfg_.lora_dirs.empty()) return {};
+    return cfg_.lora_dirs.front() / kPrivateLoraDirName;
+}
+
+bool ModelRegistry::is_private_lora(const std::filesystem::path& file) const {
+    const auto candidate = file.lexically_normal();
+    for (const auto& dir : cfg_.lora_dirs) {
+        const auto relative = candidate.lexically_relative(
+            (dir / kPrivateLoraDirName).lexically_normal());
+        // Inside the directory: a relative path that neither is empty (no
+        // common root) nor climbs out of it.
+        if (!relative.empty() && *relative.begin() != ".." && *relative.begin() != ".")
+            return true;
+    }
+    return false;
+}
+
+std::vector<std::string> ModelRegistry::private_lora_hashes() const {
+    std::set<std::string> hashes;
+    {
+        std::shared_lock lock(mu_);
+        for (const auto& [_, e] : by_path_) {
+            if (e->kind != ModelKind::LoRA || e->status != HashStatus::Ready) continue;
+            if (e->sha256.empty() || !is_private_lora(e->path)) continue;
+            hashes.insert(e->sha256);
+        }
+    }
+    return {hashes.begin(), hashes.end()};
+}
+
 std::vector<std::string> ModelRegistry::lora_names() const {
     std::vector<std::string> out;
     std::shared_lock lock(mu_);
     out.reserve(lora_by_lname_.size());
     for (auto& [_, e] : lora_by_lname_)
-        if (e->status == HashStatus::Ready) out.push_back(e->name);
+        if (e->status == HashStatus::Ready && !is_private_lora(e->path)) out.push_back(e->name);
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -2570,7 +2602,9 @@ std::vector<ModelEntry> ModelRegistry::list_checkpoints_of_kind(ModelKind kind) 
     // checkpoint kinds; for component kinds only this one can answer.
     out.reserve(by_path_.size());
     for (auto& [_, e] : by_path_) {
-        if (e->kind == kind && e->status == HashStatus::Ready) out.push_back(*e);
+        if (e->kind != kind || e->status != HashStatus::Ready) continue;
+        if (kind == ModelKind::LoRA && is_private_lora(e->path)) continue;
+        out.push_back(*e);
     }
     std::sort(out.begin(), out.end(),
               [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
@@ -2582,7 +2616,7 @@ std::vector<ModelEntry> ModelRegistry::list_loras_of_arch(std::string_view arch)
     std::shared_lock lock(mu_);
     out.reserve(lora_by_lname_.size());
     for (auto& [_, e] : lora_by_lname_) {
-        if (e->status != HashStatus::Ready) continue;
+        if (e->status != HashStatus::Ready || is_private_lora(e->path)) continue;
         if (arch.empty() || e->lora_arch == arch) out.push_back(*e);
     }
     std::sort(out.begin(), out.end(),
@@ -2597,7 +2631,7 @@ std::vector<ModelIdentity> ModelRegistry::list_lora_identities_of_arch(
     std::shared_lock lock(mu_);
     out.reserve(lora_by_lname_.size());
     for (auto& [_, e] : lora_by_lname_) {
-        if (e->status != HashStatus::Ready) continue;
+        if (e->status != HashStatus::Ready || is_private_lora(e->path)) continue;
         if (!arch.empty() && e->lora_arch != arch) continue;
         out.push_back(ModelIdentity{e->name, e->sha256, e->lora_arch,
                                     e->kind, e->sdxl_v_pred, e->sdxl_ztsnr});

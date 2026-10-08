@@ -1,5 +1,6 @@
 #include "foxburrow/train_job.hpp"
 
+#include "foxburrow/checksum.hpp"
 #include "foxburrow/component_id.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@ namespace foxburrow {
 namespace {
 
 std::filesystem::path g_train_root;
+std::filesystem::path g_private_lora_dir;   // guarded by g_train_root_mu
 std::mutex g_train_root_mu;
 
 std::uint64_t mix(std::uint64_t value) {
@@ -125,6 +127,30 @@ std::filesystem::path train_data_root() {
     std::lock_guard lock(g_train_root_mu);
     if (g_train_root.empty()) throw std::logic_error("training data directory is not configured");
     return g_train_root;
+}
+
+void set_private_lora_dir(std::filesystem::path dir) {
+    std::lock_guard lock(g_train_root_mu);
+    g_private_lora_dir = std::move(dir);
+}
+
+std::string install_private_lora(const std::filesystem::path& source) {
+    std::filesystem::path dir;
+    {
+        std::lock_guard lock(g_train_root_mu);
+        dir = g_private_lora_dir;
+    }
+    if (dir.empty()) return {};
+    const auto sha256 = sha256_file(source);
+    if (sha256.empty()) throw std::runtime_error("cannot hash " + source.string());
+    const auto destination = dir / (sha256 + ".safetensors");
+    if (std::filesystem::exists(destination)) return sha256;   // same bytes, already installed
+    // Under a name the registry ignores until the copy is whole: the rename is
+    // what it sees, so it never hashes a partial file.
+    const auto partial = dir / ("." + sha256 + ".partial");
+    std::filesystem::copy_file(source, partial, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::rename(partial, destination);
+    return sha256;
 }
 
 std::filesystem::path train_dataset_path(const std::string& sha256) {

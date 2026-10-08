@@ -3609,6 +3609,17 @@ public:
         if (result.bytes.empty()) throw std::runtime_error("training export produced an empty file");
         spdlog::info("[train] job={} exported {} tensors bytes={} path={}", job->id(), tensors.size(),
                      result.bytes.size(), path.string());
+        // The result is usable on this burrow as <lora:sha256=HEX:w> from here
+        // on. Not being able to install it does not lose the training: the
+        // file still goes back to whoever asked for it.
+        try {
+            const auto sha256 = install_private_lora(path);
+            if (!sha256.empty())
+                spdlog::info("[train] job={} installed as private lora sha256={}", job->id(), sha256);
+        } catch (const std::exception& error) {
+            spdlog::error("[train] job={} could not install its result as a private lora: {}",
+                          job->id(), error.what());
+        }
         set_job_result(std::move(result));
     }
 };

@@ -224,6 +224,13 @@ void set_train_data_root(std::filesystem::path root);
 // be a plain name (letters, digits, '-', '_') before it becomes a path.
 std::filesystem::path train_job_directory(const std::string& job_id);
 
+// A finished LoRA joins the burrow's private LoRAs (ModelRegistry: under
+// <loras>/private, usable as <lora:sha256=HEX:w>, listed nowhere) as
+// <sha256>.safetensors, the name installed LoRAs carry. Returns the hash, or
+// an empty string when this burrow has no private LoRA directory.
+void set_private_lora_dir(std::filesystem::path dir);
+std::string install_private_lora(const std::filesystem::path& source);
+
 // Release of a job's files (owner decision 7). Each removes exact paths: the
 // files the job recorded as it wrote them, then its two directories if empty.
 void remove_train_job_files(const std::string& job_id, const std::vector<std::filesystem::path>& files);

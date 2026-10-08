@@ -1201,6 +1201,19 @@ int main(int argc, char** argv) {
         const std::filesystem::path def = "/home/makefoxbot/foxburrow-cpp/models/loras";
         if (std::filesystem::is_directory(def)) loras_dirs.push_back(def.string());
     }
+    // The private LoRA directory exists on every burrow that has a LoRA
+    // directory, and before the registry starts, so its first walk watches it.
+    if (!loras_dirs.empty()) {
+        const auto private_dir = std::filesystem::path(loras_dirs.front())
+            / foxburrow::ModelRegistry::kPrivateLoraDirName;
+        std::error_code ec;
+        std::filesystem::create_directories(private_dir, ec);
+        if (ec)
+            spdlog::error("cannot create the private LoRA directory {}: {} — trained LoRAs "
+                          "will not be installed on this burrow", private_dir.string(), ec.message());
+        else
+            foxburrow::set_private_lora_dir(private_dir);
+    }
     if (zimage_dirs.empty()) {
         // Default: only auto-discover if the directory actually exists, so
         // people without Z-Image installed don't get warnings.

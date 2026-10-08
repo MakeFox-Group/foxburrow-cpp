@@ -2607,8 +2607,17 @@ torch::Device Dispatcher::worker_device(int worker_index) const {
 }
 
 namespace {
-bool gpu_has_available_tagger(const GpuConfig& gpu, const std::vector<std::string>& names) {
-    if (!gpu_allows_op(gpu, "tag")) return false;
+// A lane whose card's tagger a training job has taken
+// (Gpu::set_tagger_withheld). Not a tagger for as long as that lasts: not
+// placeable -> not capacity, as for a card that is offline or defragging.
+// EVERY count and advert of tagging goes through this, so what the bot is
+// told is what a tag job would find.
+bool tagger_withheld_on(int lane) {
+    return lane >= 0 && static_cast<std::size_t>(lane) < Gpus::instance().lane_count()
+        && Gpus::instance().lane(lane).card().tagger_withheld();
+}
+bool gpu_has_available_tagger(int lane, const GpuConfig& gpu, const std::vector<std::string>& names) {
+    if (!gpu_allows_op(gpu, "tag") || tagger_withheld_on(lane)) return false;
     return std::any_of(names.begin(), names.end(), [&](const auto& name) {
         return gpu_allows_model(gpu, name);
     });
@@ -2624,7 +2633,8 @@ bool Dispatcher::tagger_model_available(const std::string& model) const {
         if (w->index >= 0 && static_cast<std::size_t>(w->index) < Gpus::instance().lane_count() &&
             Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online) continue;
         std::shared_lock lock(w->gpu_mu);
-        if (gpu_allows_op(w->gpu, "tag") && gpu_allows_model(w->gpu, model)) return true;
+        if (gpu_allows_op(w->gpu, "tag") && gpu_allows_model(w->gpu, model) && !tagger_withheld_on(w->index))
+            return true;
     }
     return false;
 }
@@ -2636,7 +2646,7 @@ bool Dispatcher::tagging_available() const {
         if (w->index >= 0 && static_cast<std::size_t>(w->index) < Gpus::instance().lane_count() &&
             Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online) continue;
         std::shared_lock lock(w->gpu_mu);
-        if (gpu_has_available_tagger(w->gpu, names)) return true;
+        if (gpu_has_available_tagger(w->index, w->gpu, names)) return true;
     }
     return false;
 }
@@ -2667,7 +2677,7 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
         } else if (kind == "upscale") {
             if (caps.count("upscale")) ++n;
         } else if (kind == "tag") {
-            if (gpu_has_available_tagger(w->gpu, taggers)) ++n;
+            if (gpu_has_available_tagger(w->index, w->gpu, taggers)) ++n;
         } else if (kind == "bgremove") {
             if (caps.count("bgremove")) ++n;
         } else if (kind == "caption") {
@@ -2881,7 +2891,7 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
         } else if (kind == "upscale") {
             if (caps.count("upscale")) ++n;
         } else if (kind == "tag") {
-            if (gpu_has_available_tagger(w->gpu, taggers)) ++n;
+            if (gpu_has_available_tagger(w->index, w->gpu, taggers)) ++n;
         } else if (kind == "bgremove") {
             if (caps.count("bgremove")) ++n;
         } else if (kind == "caption") {
@@ -2889,6 +2899,26 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
         }
     }
     return n;
+}
+
+std::size_t Dispatcher::cards_free_of_training(const std::string& cap) const {
+    if (cap.empty()) return 0;
+    const char* defining = family_defining_stage(cap);
+    std::set<int> cards;
+    for (const auto& w : workers_) {
+        // (the same cards total_for_capability counts)
+        if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
+        if (w->index < 0 || static_cast<std::size_t>(w->index) >= Gpus::instance().lane_count()) continue;
+        const auto& card = Gpus::instance().lane(w->index).card();
+        if (card.power_status() != Gpu::Power::Online || card.defragging()) continue;
+        if (!card.training_owner().empty()) continue;
+        std::shared_lock lk(w->gpu_mu);
+        if (!w->gpu.capabilities_derived.count(cap)) continue;
+        if (defining && !gpu_allows_op(w->gpu, defining)) continue;
+        cards.insert(w->device.index());
+    }
+    return cards.size();
 }
 
 std::size_t Dispatcher::total_for_capability(const std::string& cap,
@@ -3092,6 +3122,8 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         ++out[device].lanes;
         std::shared_lock lk(worker->gpu_mu);
         for (const auto& capability : worker->gpu.capabilities_derived) {
+            // (a tagger a training job has taken is no opening for tag work)
+            if ((capability == "tag" || capability == "tags") && card.tagger_withheld()) continue;
             const char* defining = family_defining_stage(capability);
             if (!defining || gpu_allows_op(worker->gpu, defining))
                 capabilities[device].insert(capability);
@@ -3244,7 +3276,7 @@ std::set<std::string> Dispatcher::capabilities_union() const {
         // max_concurrent_*.
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         std::shared_lock lk(w->gpu_mu);
-        const bool tags_available = gpu_has_available_tagger(w->gpu, taggers);
+        const bool tags_available = gpu_has_available_tagger(w->index, w->gpu, taggers);
         for (const auto& c : w->gpu.capabilities_derived)
             if ((c != "tag" && c != "tags") || tags_available) out.insert(c);
         if (tags_available) out.insert("tags");
@@ -3484,7 +3516,7 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
             // gpu_mu: the registry-settle writer rewrites w->gpu's derived
             // capability lists; reading them unlocked here was a data race.
             std::shared_lock<std::shared_mutex> glk(w->gpu_mu);
-            if (gpu_allows_op(w->gpu, op)) {
+            if (gpu_allows_op(w->gpu, op) && !(op == "tag" && tagger_withheld_on(w->index))) {
                 ad.ops_available.insert(op);
                 break;
             }
@@ -3624,8 +3656,10 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
             add_if_allowed("upscalers", n);
     } catch (...) {}
     try {
+        // (per model, through the same availability the submit gate uses: a
+        // tagger whose every card is withheld for training is not offered)
         for (const auto& n : global_tagger_cache().available_names())
-            add_if_allowed("taggers", n);
+            if (tagger_model_available(n)) add_if_allowed("taggers", n);
     } catch (...) {}
     try {
         for (const auto& n : global_bgremover_cache().available_names())

@@ -16,6 +16,7 @@
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/image_io.hpp"
+#include "foxburrow/jtp3.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
@@ -27,6 +28,8 @@
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/safetensors_writer.hpp"
 #include "foxburrow/sampler.hpp"
+#include "foxburrow/scheduler.hpp"
+#include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/sdxl_components.hpp"
 #include "foxburrow/sdxl_helpers.hpp"
@@ -267,6 +270,101 @@ std::vector<StageResourcePlan> least_tiled_plan(const Gpu& card, std::vector<Sta
     }
     if (!chosen) return plans;
     return {*chosen};
+}
+
+// ---------------------------------------------------------------------------
+// THE TAGGER COMES FIRST.
+//
+// Tagging is always allowed, in parallel with anything: the bot's moderation
+// of every finished result waits on a tag job, for milliseconds. A training
+// job owns its card for minutes, so every plan of every training stage is
+// chosen to leave the tagger its room on a card that runs the tagger: what a
+// tag job of the largest input takes there (its weights and working memory,
+// from the tagger's own resource plan, not a constant) stays free, and
+// placement admits tag stages on the card throughout (Gpu::accepts_job_family).
+//
+// THE ONE EXCEPTION. When the tagger cannot run beside the job on that card
+//   - the card has a single lane, which the training stage holds, or
+//   - the stage's fastest plan (the first offered: alternatives are listed
+//     fastest first) does not fit the card with the tagger's room left free,
+// the job takes the card whole and the card's tagger is withheld
+// (Gpu::set_tagger_withheld) until the job leaves it: the card stops being
+// counted and advertised as a tagger AT ONCE, so the bot stops choosing it (and
+// the whole burrow, if that was its only tagger card), and tag requests that
+// still arrive are refused instantly. Never the other way round: a tag job is
+// never accepted and then left to wait for a training job.
+//
+// Decided per stage, latched per job: any stage of the job may find that the
+// tagger has to go, once; nothing brings it back before the job leaves the
+// card (Gpu::set_training_owner), which restores and re-advertises it.
+//
+// (2026-10-08: training cards used to hold tag jobs off like all other work
+// while the burrow kept advertising its tagger. Tag requests were accepted and
+// never run for as long as a job trained, and the bot's moderation timed out.)
+// ---------------------------------------------------------------------------
+
+// What a tag job of the largest input takes on this card, or 0 when the card
+// runs no tagger (so nothing is left free and nothing is withheld).
+std::size_t tagger_room_bytes(const TrainJob& job, const Gpu& card) {
+    bool tags_here = false;
+    for (const int lane : card.lane_indices())
+        if (gpu_op_allowed(lane, "tag")) tags_here = true;
+    if (!tags_here) return 0;
+    auto& run = *job.run();
+    std::shared_ptr<ModelBase> tagger;
+    {
+        std::lock_guard lock(run.mu);
+        if (const auto known = run.tagger_bytes.find(card.cuda_index()); known != run.tagger_bytes.end())
+            return known->second;
+        tagger = run.tagger;
+    }
+    if (!tagger) return 0;
+    // The tagger's working memory is largest at its longest token sequence
+    // with the widest grid: a square input, and the widest and the tallest
+    // input the burrow reads (see jtp3_grid_for_image).
+    const std::int64_t edge = max_input_edge_limit() > 0 ? max_input_edge_limit() : 4096;
+    const std::int64_t narrow = std::max<std::int64_t>(kJTP3PatchSize,
+        kJTP3PatchSize * (kJTP3MaxSeqLen / std::max<std::int64_t>(1, edge / kJTP3PatchSize)));
+    std::size_t most = 0;
+    for (const auto& [height, width] : {std::pair<std::int64_t, std::int64_t>{1024, 1024},
+                                        {narrow, edge}, {edge, narrow}})
+        most = std::max(most, tagger_resource_plan(tagger, card, height, width).total_bytes());
+    std::lock_guard lock(run.mu);
+    run.tagger_bytes[card.cuda_index()] = most;
+    spdlog::info("[train-card] job={} cuda={} tagger room = {:.0f} MiB (left free by every plan of this job "
+                 "while the tagger stays)", job.id(), card.cuda_index(), most / 1048576.0);
+    return most;
+}
+
+// The alternatives a training stage may use on its card: all of them once the
+// tagger is withheld for the job, else only those that leave the tagger its
+// room. Applied to every training stage's plans.
+std::vector<StageResourcePlan> leave_tagger_room(const TrainJob& job, const Gpu& card,
+                                                 std::vector<StageResourcePlan> plans) {
+    const auto key = job.id() + "@" + std::to_string(job.attempt_id());
+    if (card.training_owner() != key) return plans;   // (planning for a card that is not the job's)
+    if (card.tagger_decision(key).value_or(false)) return plans;
+    const auto room = tagger_room_bytes(job, card);
+    if (!room) return plans;
+    auto* arena = fb::FbCudaAllocator::instance().arena(card.cuda_index());
+    const std::size_t budget = arena ? arena->space_stats().budget : 0;
+    const auto beside = [&](const StageResourcePlan& plan) {
+        return checked_resource_add(plan.total_bytes(), room) <= budget;
+    };
+    const auto fastest = std::find_if(plans.begin(), plans.end(), [&](const auto& plan) {
+        return plan.complete && plan.total_bytes() <= budget;
+    });
+    const bool one_lane = card.lane_indices().size() <= 1;
+    if (one_lane || (fastest != plans.end() && !beside(*fastest))) {
+        if (card.set_tagger_withheld(key, true))
+            if (auto* dispatcher = dispatcher_for_generate()) dispatcher->fire_status_dirty();
+        return plans;
+    }
+    card.set_tagger_withheld(key, false);
+    plans.erase(std::remove_if(plans.begin(), plans.end(), [&](const auto& plan) {
+        return plan.complete && !beside(plan);
+    }), plans.end());
+    return plans;
 }
 
 // Writes one preview image into the job's directory, records it for the job's
@@ -1141,6 +1239,16 @@ public:
         const auto& dataset = *run->dataset;
         std::ifstream in(dataset.path, std::ios::binary);
         if (!in) throw std::runtime_error("training dataset disappeared before preparation");
+
+        // The burrow's tagger, prepared here (a preparation stage may read it
+        // from disk) so that every plan of this job can leave it its room on
+        // the card: see leave_tagger_room. A burrow without a tagger has none
+        // to leave room for.
+        if (auto* dispatcher = dispatcher_for_generate(); dispatcher && dispatcher->tagging_available()) {
+            auto tagger = global_tagger_cache().prepare(dispatcher->resolve_tagger_name(""));
+            std::lock_guard lock(run->mu);
+            run->tagger = std::move(tagger);
+        }
 
         // Host memory is funded before it is taken, through the pool the base
         // model's host masters live in: first every image's pixels in bucket
@@ -3729,6 +3837,11 @@ public:
 };
 
 }  // namespace
+
+std::vector<StageResourcePlan> training_plans_beside_tagger(const Stage& stage, const Gpu& card,
+                                                            std::vector<StageResourcePlan> plans) {
+    return leave_tagger_room(*train_job_for(stage), card, std::move(plans));
+}
 
 std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx& ctx) {
     const auto& dataset = *run_->dataset;

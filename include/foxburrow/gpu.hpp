@@ -239,16 +239,48 @@ public:
                                            std::uint64_t attempt) const;
     [[nodiscard]] bool video_stages_active() const;
     [[nodiscard]] std::size_t family_active_jobs(const std::string& family) const;
+    // The policy family a tag job's stages are admitted and reserved under
+    // (SchedulerDriver's stage_policy_family names it).
+    static constexpr const char* kTagPolicyFamily = "tag";
+    // `tagger`: the work is a tag job. TAGGING IS ALWAYS ALLOWED, IN PARALLEL
+    // WITH ANYTHING: a card designated to a training job still takes it (see
+    // set_training_owner), and nothing on a card makes a tag job wait.
     [[nodiscard]] bool accepts_job_family(ModelFamily family,
                                           const std::string& job = {},
-                                          std::uint64_t attempt = 0) const;
+                                          std::uint64_t attempt = 0,
+                                          bool tagger = false) const;
     // TRAINING OWNS ITS CARD. A training job is designated one card
     // (SchedulerDriver::reconcile_train_demand). From then on that card starts
     // no stage of any job that does not already hold a reservation on it, so
     // the work already there finishes and nothing new lands; once the card is
     // empty the training job's stages -- and only they -- are admitted, until
     // the job is terminal. `job_key` is "<job>@<attempt>", empty to clear.
-    void set_training_owner(std::string job_key);
+    //
+    // TAG JOBS ARE THE EXCEPTION, ALWAYS. The tagger is what the bot's
+    // moderation of every result waits on, so it runs beside training like
+    // beside anything else: a tag job is admitted on a designated card at any
+    // time, and a tag job's reservation never makes a training stage wait.
+    // (2026-10-08: the hold used to cover tag jobs too, while the burrow went
+    // on advertising its tagger. Tag requests were accepted and never run for
+    // as long as a job trained, and the bot's moderation timed out on them.)
+    //
+    // Returns whether the card's tagger came back with this call (it had been
+    // withheld for the owner that has now left: see set_tagger_withheld), so
+    // the caller can tell the bot at once.
+    bool set_training_owner(std::string job_key);
+    // THE ONE CASE A TAGGER IS TAKEN OFFLINE: the card's training job cannot
+    // run its fastest plan with the tagger's memory left free (a small card).
+    // The training stage's planning decides that, once per job, and says so
+    // here; from then until the job leaves the card, the card is not counted
+    // among the burrow's taggers (so the bot stops choosing it, at once if it
+    // was the only one), a tag job is not placed on it, and the plans of the
+    // job use the whole card. `job_key` is the training owner's. Returns
+    // whether this call changed what the burrow advertises.
+    bool set_tagger_withheld(const std::string& job_key, bool withheld) const;
+    [[nodiscard]] bool tagger_withheld() const;
+    // Whether this training job's plans leave the tagger its room (decided on
+    // the job's first planned stage and kept: the advert does not flap).
+    [[nodiscard]] std::optional<bool> tagger_decision(const std::string& job_key) const;
     [[nodiscard]] std::string training_owner() const;
     // Whether a GPU stage of this training attempt may be admitted here now:
     // the card is designated to it and holds no other job's reservation.
@@ -667,6 +699,10 @@ private:
     std::atomic<bool> video_demanded_{false};
     mutable std::mutex stage_claim_mu_;
     std::string training_owner_;                    // guarded by stage_claim_mu_
+    // The training job whose plans were decided against the tagger's room,
+    // and which way (see set_tagger_withheld). Guarded by stage_claim_mu_.
+    mutable std::string tagger_decided_for_;
+    mutable bool tagger_withheld_ = false;
     mutable std::set<std::string> training_misfits_;   // guarded by stage_claim_mu_
     struct StageClaim {
         std::string stage, job, family, model;

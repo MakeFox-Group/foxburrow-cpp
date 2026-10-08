@@ -1097,13 +1097,19 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             reason = "card is not designated to this training job";
             return false;
         }
+        // (not for a tag job: tagging runs beside training, always)
         for (const auto& [key, held] : job_reservations_)
-            if (!is_member_reservation(key)) {
+            if (!is_member_reservation(key) && held.family != kTagPolicyFamily) {
                 reason = "training waits for the jobs already on its card to finish";
                 return false;
             }
-    } else if (!training_owner_.empty() && !all_reserved) {
+    } else if (!training_owner_.empty() && !all_reserved && family != kTagPolicyFamily) {
         reason = "card is designated to a training job";
+        return false;
+    }
+    // (placement checks the same; this is the claim that raced the withholding)
+    if (family == kTagPolicyFamily && tagger_withheld_) {
+        reason = "card denies op tag while its training job runs";
         return false;
     }
     if (family_is_image(incoming_family) && video_demanded()
@@ -1169,8 +1175,12 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         // Re-select against current residency after each unsuccessful claim.
         // Every alternative is attempted at most once; a stale resident plan
         // cannot indefinitely conceal a fitting streamed or tiled alternative.
+        // A tag job is never parked behind a peer (a training segment runs for
+        // minutes): it is priced on what can be admitted now, and when that is
+        // nothing the job is refused, so whoever asked moves on at once.
+        const bool await_peers = family != kTagPolicyFamily;
         while (!alternatives.empty()) {
-            auto selection = select_stage_resource_plan(*this, alternatives, copy_lane, {}, true,
+            auto selection = select_stage_resource_plan(*this, alternatives, copy_lane, {}, await_peers,
                 transfer_demand.get(), stage.id());
             if (!selection) break;
             if (selection->completion_wait_ms > 0.0) {
@@ -1519,11 +1529,48 @@ std::size_t Gpu::family_active_jobs(const std::string& family) const {
     return jobs;
 }
 
-void Gpu::set_training_owner(std::string job_key) {
+bool Gpu::set_training_owner(std::string job_key) {
     std::lock_guard lk(stage_claim_mu_);
-    if (training_owner_ == job_key) return;
+    if (training_owner_ == job_key) return false;
     spdlog::info("[train-card] cuda={} owner='{}' -> '{}'", cuda_index_, training_owner_, job_key);
     training_owner_ = std::move(job_key);
+    // The job the tagger was decided against has left: the tagger is this
+    // card's again from this moment, whichever way the job ended.
+    const bool restored = tagger_withheld_;
+    tagger_decided_for_.clear();
+    tagger_withheld_ = false;
+    if (restored)
+        spdlog::info("[train-card] cuda={} tagger restored: the training job that needed its room has left",
+                     cuda_index_);
+    return restored;
+}
+
+bool Gpu::set_tagger_withheld(const std::string& job_key, bool withheld) const {
+    std::lock_guard lk(stage_claim_mu_);
+    // Only for the job the card is designated to. Kept by default; any stage
+    // of the job may find that it cannot be, once, and nothing takes that back
+    // until the job leaves the card: the advert changes at most once a job.
+    if (job_key.empty() || training_owner_ != job_key) return false;
+    if (tagger_decided_for_ == job_key && (tagger_withheld_ || !withheld)) return false;
+    tagger_decided_for_ = job_key;
+    const bool changed = tagger_withheld_ != withheld;
+    tagger_withheld_ = withheld;
+    if (withheld)
+        spdlog::warn("[train-card] cuda={} TAGGER WITHHELD for training job {}: the tagger cannot run beside it "
+                     "on this card (no free lane, or the job's fastest plan leaves it no memory). The card is "
+                     "not advertised as a tagger until the job leaves it.", cuda_index_, job_key);
+    return changed;
+}
+
+bool Gpu::tagger_withheld() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return tagger_withheld_;
+}
+
+std::optional<bool> Gpu::tagger_decision(const std::string& job_key) const {
+    std::lock_guard lk(stage_claim_mu_);
+    if (job_key.empty() || tagger_decided_for_ != job_key) return std::nullopt;
+    return tagger_withheld_;
 }
 
 std::string Gpu::training_owner() const {
@@ -1557,20 +1604,22 @@ bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) co
     const auto own = job + "@" + std::to_string(attempt);
     std::lock_guard lk(stage_claim_mu_);
     if (training_owner_ != own) return false;
+    // (a tag job beside it is not something training waits for)
     for (const auto& [key, held] : job_reservations_)
-        if (key != own) return false;
+        if (key != own && held.family != kTagPolicyFamily) return false;
     return true;
 }
 
 bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
-                             std::uint64_t attempt) const {
+                             std::uint64_t attempt, bool tagger) const {
     const auto own = job.empty() ? std::string{} : job + "@" + std::to_string(attempt);
     std::lock_guard lk(stage_claim_mu_);
     // A card designated to a training job starts nothing new for anyone else:
     // jobs already reserved here finish, every other job waits or goes
     // elsewhere. Checked before the Unknown-family exemption below, because
-    // tag, upscale and background-removal work must be held off too.
-    if (!training_owner_.empty() && training_owner_ != own
+    // upscale and background-removal work must be held off too. NOT TAG JOBS:
+    // tagging is always allowed, in parallel (see set_training_owner).
+    if (!tagger && !training_owner_.empty() && training_owner_ != own
         && (own.empty() || !job_reservations_.count(own))) return false;
     if (family == ModelFamily::Unknown) return true;
     const auto family_name = std::string(family_to_string(family));

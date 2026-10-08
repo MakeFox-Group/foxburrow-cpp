@@ -568,14 +568,24 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
                                     "(no resource plan of one of its stages fits)");
         }
     }
+    bool tagger_restored = false;
     for (auto* card : gpus.all()) {
         const auto found = owners.find(card->cuda_index());
-        card->set_training_owner(found == owners.end() ? std::string{} : found->second);
+        tagger_restored |= card->set_training_owner(found == owners.end() ? std::string{} : found->second);
         card->retain_training_misfits(live_keys);
     }
+    // A tagger that a training job had taken is back the moment the job has
+    // left its card: the bot is told now, not at the next periodic status.
+    if (tagger_restored)
+        if (auto* dispatcher = dispatcher_for_generate()) dispatcher->fire_status_dirty();
 }
 
 namespace {
+// How long a tag stage may go without a card before its job is refused. A
+// tagger answers in milliseconds, and the bot asks the next burrow after about
+// 1.3 s: beyond a second nobody is waiting for this answer any more.
+constexpr auto kTagPlacementLimit = std::chrono::milliseconds(1000);
+
 bool terminal_job(const std::shared_ptr<Job>& job) {
     if (!job) return true;
     const auto state = job->state();
@@ -587,6 +597,9 @@ std::string stage_policy_family(const Job& job, const Stage& stage) {
     if (auto* generate = dynamic_cast<const GenerateJob*>(&job))
         return std::string(family_to_string(generate->family()));
     switch (job.kind()) {
+        // (its own family: a card admits and counts tag work apart from
+        // everything else, training included)
+        case JobKind::Tag: return Gpu::kTagPolicyFamily;
         case JobKind::Upscale: return "upscale";
         case JobKind::Bgremove: return "bgremove";
         case JobKind::Caption: return "vlm";
@@ -1037,6 +1050,19 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // A stage that keeps losing placement says why, once per
                 // 20 s of waiting: the stale-pool warning above names the
                 // job but not the reason, which is what a starvation needs.
+                // A TAG JOB IS NEVER PARKED. The bot's moderation of a
+                // finished result waits on it, and gives a burrow about a
+                // second before it asks the next one: a tag stage that still
+                // has no card after that is refused (capacity, so nothing is
+                // blamed on the request) instead of sitting in the pool behind
+                // whatever holds its card.
+                if (reason.transient && original_stage->sched_class() == SchedulingClass::Tag
+                    && std::chrono::steady_clock::now() - item.enqueued_at >= kTagPlacementLimit) {
+                    ready_pool_.withdraw(original_stage->id());
+                    wq.on_stage_failed(original_stage->id(),
+                        "accept: no card can run this tag job now (" + reason.text + ")");
+                    break;
+                }
                 if (reason.transient) {
                     const auto waited = std::chrono::duration_cast<std::chrono::seconds>(
                         std::chrono::steady_clock::now() - item.enqueued_at).count();

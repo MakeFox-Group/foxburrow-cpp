@@ -8,6 +8,7 @@
 // segments, export) and the host-side state those stages hand to each other.
 
 #include "foxburrow/job.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/train_adapter.hpp"
 
 #include <nlohmann/json.hpp>
@@ -315,6 +316,15 @@ struct TrainState {
 struct TrainRun {
     std::mutex mu;
     std::shared_ptr<const TrainDataset> dataset;
+    // THE TAGGER COMES FIRST. The burrow's tagger as prepared for this job
+    // (null when the burrow has none), and what a tag job of the largest input
+    // takes on each card (weights and working memory, from the tagger's own
+    // plan): every plan of the job on a card that runs the tagger leaves that
+    // much free, so a tag job runs beside training at any time. See
+    // leave_tagger_room (train_stages.cpp) and Gpu::set_tagger_withheld for the
+    // one case it cannot.
+    std::shared_ptr<ModelBase> tagger;
+    std::map<int, std::size_t> tagger_bytes;   // by cuda index
     // Per image, in bucket geometry. Pixels are dropped once their latent exists.
     std::vector<torch::Tensor> pixels;     // uint8 [H, W, 3]
     std::vector<torch::Tensor> latents;    // [C, h, w], inference dtype, CPU
@@ -401,5 +411,14 @@ TrainingTuning& training_tuning();
 // segment_steps applies.
 void note_train_step_ms(const TrainParams& params, double ms_per_step);
 double observed_train_step_ms(const TrainParams& params);
+
+// The plans a training stage may use on `card`, from those it offers: only
+// the ones that leave the card's tagger room to run beside it, unless the
+// tagger cannot run beside this job there at all, in which case the card's
+// tagger is withheld for the job and every plan stays (train_stages.cpp, "THE
+// TAGGER COMES FIRST"). Called for every training stage by
+// Stage::resource_plans_for_inputs.
+std::vector<StageResourcePlan> training_plans_beside_tagger(const Stage& stage, const Gpu& card,
+                                                            std::vector<StageResourcePlan> plans);
 
 }  // namespace foxburrow

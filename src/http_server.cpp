@@ -1798,6 +1798,12 @@ void ws_handle_submit(WSSession& session,
     try {
         if (kind_str == "tag") {
             if (image_bytes.empty()) return err("missing_payload", "tag: expected binary attachment");
+            // No tagger to run it here right now (its card's training job has
+            // taken it): refused at once as a capacity miss, so the bot asks
+            // the next burrow in the time of a round trip. Never accepted and
+            // left waiting.
+            if (!dispatcher.tagging_available())
+                return err("wont_fit", "tag: no tagger is available on this burrow right now");
             const auto model = dispatcher.resolve_tagger_name(get_or<std::string>(q, "model", ""));
             job = std::make_shared<foxburrow::TagJob>(
                 id_stem + "-tag",
@@ -2100,6 +2106,10 @@ void ws_handle_claim(WSSession& session,
         if (kind_str == "tag") {
             if (image_bytes.empty())
                 return err("missing_payload", "tag: expected binary attachment");
+            // (as on submit: no tagger here right now is a capacity miss,
+            // answered at once)
+            if (!dispatcher.tagging_available())
+                return err("wont_fit", "tag: no tagger is available on this burrow right now");
             job = std::make_shared<foxburrow::TagJob>(
                 job_id,
                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
@@ -2462,6 +2472,31 @@ void ws_handle_claim(WSSession& session,
                 + std::to_string(cap) + ")",
                 /*retry_after_ms=*/5000);
 
+        // EVERY CARD THAT COULD RUN IT IS TRAINING. A card designated to a
+        // training job starts nothing new for other jobs until the job ends,
+        // which is minutes away. Work accepted now would sit in the pool for
+        // all of that: refused instead, as capacity, so the bot sends it to
+        // another burrow. (A job never waits behind training after it has
+        // been accepted.) Tag jobs are not asked: they run beside training.
+        if (job->kind() != foxburrow::JobKind::Train) {
+            std::vector<std::string> wanted;
+            if (const auto* generate = dynamic_cast<const foxburrow::GenerateJob*>(job.get())) {
+                if (const auto* traits = foxburrow::FamilyRegistry::instance().find(generate->family()))
+                    wanted.assign(traits->capabilities.begin(), traits->capabilities.end());
+            } else if (job->kind() == foxburrow::JobKind::Upscale) {
+                wanted = {"upscale"};
+            } else if (job->kind() == foxburrow::JobKind::Bgremove) {
+                wanted = {"bgremove"};
+            }
+            for (const auto& capability : wanted) {
+                if (dispatcher.total_for_capability(capability, /*subtract_running=*/false) == 0) continue;
+                if (dispatcher.cards_free_of_training(capability) == 0)
+                    return err("wont_fit",
+                        "every card of this burrow that can run '" + capability + "' is training a LoRA",
+                        /*retry_after_ms=*/30000);
+            }
+        }
+
         // PER-FAMILY CEILING, on top of the flat one above.
         //
         // total_main_lane() counts every healthy card with ANY main-lane
@@ -2721,8 +2756,11 @@ nlohmann::json build_gpus_json(Dispatcher& dispatcher,
         // same static activation-budget math pixel_limits() uses, per card.
         nlohmann::json gcaps = nlohmann::json::array();
         try {
+            // (not the tagger of a card a training job has taken it from)
+            const bool no_tagger = wi >= 0 && static_cast<std::size_t>(wi) < foxburrow::Gpus::instance().lane_count()
+                && foxburrow::Gpus::instance().lane(wi).card().tagger_withheld();
             for (const auto& c : dispatcher.gpu_config(wi).capabilities_derived)
-                gcaps.push_back(c);
+                if (!(no_tagger && (c == "tag" || c == "tags"))) gcaps.push_back(c);
         } catch (const std::exception&) { /* index race during shutdown */ }
         g["caps"]       = std::move(gcaps);
         g["max_pixels"] = dispatcher.worker_generate_pixels(wi);

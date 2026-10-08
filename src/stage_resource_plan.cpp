@@ -6,6 +6,7 @@
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/pcie_topology.hpp"
 #include "foxburrow/stage.hpp"
+#include "foxburrow/train_job.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/scheduler.hpp"
 #include "foxburrow/gpus.hpp"
@@ -167,6 +168,12 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
         std::lock_guard lock(transfer_demand_mu_);
         known_transfer_demands_[card.cuda_index()] = std::move(known);
     }
+    // THE TAGGER COMES FIRST: a training stage is offered only the plans that
+    // leave its card's tagger room to run beside it (train_stages.cpp). Here,
+    // where every stage's plans pass with their final totals, so that no
+    // training stage, present or future, is planned around it.
+    if (sched_class_ == SchedulingClass::Train)
+        plans = training_plans_beside_tagger(*this, card, std::move(plans));
     return plans;
 }
 

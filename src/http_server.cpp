@@ -5921,6 +5921,23 @@ void handle_one_request(
                         auto body_bytes = foxburrow::EncodedImageBytes::take_string(
                             std::move(req.body()));
                         std::shared_ptr<foxburrow::Job> rest_job;
+                        if (kind_str == "tag" && !dispatcher.tagging_available()) {
+                            // (as on the websocket: no tagger here right now is
+                            // a capacity miss, answered at once and in words)
+                            http::response<http::string_body> r{
+                                http::status::service_unavailable, req.version()};
+                            r.set(http::field::content_type, "application/json");
+                            r.set(http::field::server, "foxburrow-cpp");
+                            r.set("X-Foxburrow-Reject", "wont-fit");
+                            nlohmann::json e;
+                            e["status"]      = "rejected";
+                            e["error"]       = "tag: no tagger is available on this burrow right now";
+                            e["error_class"] = "wont_fit";
+                            r.body() = e.dump();
+                            r.prepare_payload();
+                            write_http(socket, r, ec);
+                            return;
+                        }
                         if (kind_str == "tag") {
                             rest_job = std::make_shared<foxburrow::TagJob>(
                                 "rest-tag-" + std::to_string(::getpid()) + "-"

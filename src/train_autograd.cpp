@@ -9,6 +9,7 @@
 #include "foxburrow/train_adapter.hpp"
 #include "foxburrow/train_adapter_gemm.hpp"
 #include "foxburrow/train_loss.hpp"
+#include "foxburrow/vmm_space.hpp"   // capture_gate_owned: no kernel check inside a graph capture
 
 #include <ATen/ATen.h>
 #include <torch/csrc/autograd/autograd.h>
@@ -150,6 +151,10 @@ std::atomic<int> kernel_checks_remaining{0};
 
 bool take_kernel_check(const at::Tensor& sample) {
     if (sample.is_meta()) return false;
+    // Not inside a graph capture: the reference reads values back to the
+    // host, which a capture cannot contain (it would fail the capture, and
+    // with it the job's step graphs).
+    if (fb::VmmSpace::capture_gate_owned()) return false;
     int left = kernel_checks_remaining.load(std::memory_order_relaxed);
     while (left > 0)
         if (kernel_checks_remaining.compare_exchange_weak(left, left - 1)) return true;

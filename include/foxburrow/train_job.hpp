@@ -465,6 +465,14 @@ std::vector<StageResourcePlan> training_plans_beside_tagger(const Stage& stage, 
                                                             std::vector<StageResourcePlan> plans,
                                                             const TrainingTaggers& taggers);
 
+// Whether this thread is replaying a training stage's plan AHEAD of the
+// stage's turn (SchedulerDriver::plan_worker sets it around such a replay).
+// A failure in one is not the stage's: what would otherwise be counted
+// towards a lasting decision (the sizing failures after which a card's tagger
+// is withheld for the job) is not counted then.
+void set_ahead_plan_replay(bool ahead);
+bool ahead_plan_replay();
+
 // The caption text of every cached variant of one image, and which section of
 // an Anima caption a tag belongs in (train_dataset.cpp).
 std::vector<std::string> train_caption_variants(const TrainParams& params, const TrainImage& image,

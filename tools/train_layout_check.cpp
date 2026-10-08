@@ -68,19 +68,31 @@ int main() {
     Tree& dit = *dit_owner;
     Tree& qwen = *qwen_owner;
     std::int64_t dit_elements = 0, attention_ff = 0;
+    // What the layout must give, written down here from the modules' own
+    // order and not read back from the layout: every tensor's name and place.
+    struct Expected { std::string key; std::int64_t offset; };
+    std::vector<Expected> expected;
+    const auto expect = [&](const std::string& path, std::int64_t in, std::int64_t out) {
+        std::string stem = "lora_unet_" + path;
+        for (auto& character : stem) if (character == '.') character = '_';
+        expected.push_back({stem + ".lora_down.weight", dit_elements});
+        dit_elements += kRank * in;
+        expected.push_back({stem + ".lora_up.weight", dit_elements});
+        dit_elements += out * kRank;
+        ++attention_ff;
+    };
     for (int block = 0; block < blocks; ++block) {
         const auto at = "blocks." + std::to_string(block) + ".";
         for (const char* name : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.output_proj",
                                  "cross_attn.q_proj", "cross_attn.k_proj", "cross_attn.v_proj",
                                  "cross_attn.output_proj"}) {
             dit.add(at + name, kWidth, kWidth);
-            dit_elements += kRank * (kWidth + kWidth);
-            ++attention_ff;
+            expect(at + name, kWidth, kWidth);
         }
         dit.add(at + "mlp.layer1", kWidth, kWide);
+        expect(at + "mlp.layer1", kWidth, kWide);
         dit.add(at + "mlp.layer2", kWide, kWidth);
-        dit_elements += 2 * kRank * (kWidth + kWide);
-        attention_ff += 2;
+        expect(at + "mlp.layer2", kWide, kWidth);
         dit.add(at + "adaln_modulation_self_attn.1", kWidth, kWidth);   // (the proj group: not asked for below)
     }
     dit.add("final_layer.linear", kWidth, kWidth);                       // (never adapted)
@@ -106,6 +118,11 @@ int main() {
     check(static_cast<std::int64_t>(plain.adapters.size()) == attention_ff,
           "attention and MLP linears of the DiT blocks get an adapter, nothing else does");
     check(plain.numel == dit_elements, "a rank-r adapter on [out, in] holds r * (in + out) elements");
+    bool in_order = plain.slots.size() == expected.size();
+    for (std::size_t index = 0; in_order && index < expected.size(); ++index)
+        in_order = plain.slots[index].key == expected[index].key && plain.slots[index].offset == expected[index].offset;
+    check(in_order, "every tensor has the name and the place the modules' own order gives it "
+                    "(down then up, module after module): what a saved state is resumed by");
     const auto* down = find(plain, "lora_unet_blocks_0_self_attn_q_proj.lora_down.weight");
     const auto* up = find(plain, "lora_unet_blocks_0_self_attn_q_proj.lora_up.weight");
     check(down && up && down->shape == std::vector<std::int64_t>{kRank, kWidth}

@@ -1,4 +1,5 @@
 #include "foxburrow/train_job.hpp"
+#include "foxburrow/train_state.hpp"   // which requests run their text inside the step
 
 #include "foxburrow/checksum.hpp"
 #include "foxburrow/component_id.hpp"
@@ -120,10 +121,8 @@ using StepTimeKey = std::tuple<ModelFamily, int, int, bool>;
 std::map<StepTimeKey, double> g_step_time_ms;
 
 StepTimeKey step_time_key(const TrainParams& params) {
-    const auto& targets = params.adapter.targets;
-    const bool text_in_step = std::find(targets.begin(), targets.end(), "te") != targets.end()
-        || std::find(targets.begin(), targets.end(), "llm") != targets.end();
-    return {params.family, params.batch, params.resolution, text_in_step};
+    return {params.family, params.batch, params.resolution,
+            train::trains_text_encoders(params) || train::anima_text_in_step(params)};
 }
 }  // namespace
 
@@ -511,9 +510,11 @@ TrainParams parse_train_params(const nlohmann::json& p) {
         const auto& schedule = out.noise.huber_schedule;
         if (schedule != "constant" && schedule != (anima ? "exponential" : "snr"))
             bad("unknown Huber schedule '" + schedule + (anima ? "' (constant, exponential)" : "' (constant, snr)"));
-        if (!(out.noise.huber_c > 0.0) || out.noise.huber_c > 1.0 || !(out.noise.huber_scale > 0.0)
+        // (the floors keep a sample's threshold, held in fp32, above zero at
+        // every noise level: at zero the Huber kinds have no gradient)
+        if (out.noise.huber_c < 1e-6 || out.noise.huber_c > 1.0 || out.noise.huber_scale < 1e-6
             || out.noise.huber_scale > 100.0)
-            bad("noise huber_c (above 0, at most 1) or huber_scale (above 0, at most 100) out of range");
+            bad("noise huber_c (1e-6 to 1) or huber_scale (1e-6 to 100) out of range");
         const auto& weighting = out.noise.weighting;
         if (weighting != "none" && (!anima || (weighting != "sigma_sqrt" && weighting != "cosmap")))
             bad("unknown loss weighting '" + weighting + "'");

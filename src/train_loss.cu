@@ -87,15 +87,19 @@ __global__ void weighted_loss_kernel(int kind, const T* prediction, const float*
             gradient[i] = from_f32<T>(mul(difference, static_cast<float>(2.0 * per_element)));
             value = static_cast<double>(w) * static_cast<double>(difference) * static_cast<double>(difference);
         } else if (kind == 1) {
-            const double slope = difference > 0.f ? 1.0 : difference < 0.f ? -1.0 : 0.0;
+            // (a prediction that is not a number stays one in the gradient,
+            // as it does squared: the step's finite check reads the gradient)
+            const double d = static_cast<double>(difference);
+            const double slope = d > 0.0 ? 1.0 : d < 0.0 ? -1.0 : d;
             gradient[i] = from_f32<T>(static_cast<float>(slope * per_element));
-            value = static_cast<double>(w) * fabs(static_cast<double>(difference));
+            value = static_cast<double>(w) * fabs(d);
         } else {
+            // c > 0 (the request's huber_c has a floor), so the root is not 0.
             const double d = static_cast<double>(difference);
             const double c = static_cast<double>(threshold[i / per_sample]);
             const double root = sqrt(d * d + c * c);
             const double outer = kind == 2 ? 2.0 * c : 2.0;
-            gradient[i] = from_f32<T>(static_cast<float>(root > 0.0 ? outer * d / root * per_element : 0.0));
+            gradient[i] = from_f32<T>(static_cast<float>(outer * d / root * per_element));
             value = static_cast<double>(w) * outer * (root - c);
         }
     }
@@ -103,7 +107,7 @@ __global__ void weighted_loss_kernel(int kind, const T* prediction, const float*
     if (threadIdx.x == 0) partial[blockIdx.x] = total;
 }
 
-__global__ void finish_mse_kernel(const double* partial, int blocks, long long n, float* loss) {
+__global__ void finish_loss_kernel(const double* partial, int blocks, long long n, float* loss) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
     double total = 0.0;
     for (int block = 0; block < blocks; ++block) total += partial[block];
@@ -258,7 +262,7 @@ LossGradient weighted_loss(LossKind kind, const at::Tensor& prediction, const at
         default: throw std::logic_error("weighted_loss: unsupported prediction dtype");
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    finish_mse_kernel<<<1, 1, 0, stream>>>(partial.const_data_ptr<double>(), static_cast<int>(blocks), n,
+    finish_loss_kernel<<<1, 1, 0, stream>>>(partial.const_data_ptr<double>(), static_cast<int>(blocks), n,
                                            out.loss.mutable_data_ptr<float>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;

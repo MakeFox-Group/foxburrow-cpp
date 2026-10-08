@@ -2770,6 +2770,19 @@ what remains.
     Still missing against those trainers: Huber / smooth-L1 loss, masked
     loss, input perturbation, adapter dropout, multi-resolution training, a
     held-out validation loss at fixed noise levels.
+91. **Loss kinds, and the segment plan made ahead** (2026-10-08).
+    `noise.loss` l2 (default) | l1 | huber | smooth_l1 with
+    `noise.huber_schedule` constant | snr (SDXL, its default) | exponential
+    (Anima, its default), `noise.huber_c` (0.1) and `noise.huber_scale` (1),
+    as sd-scripts defines them; one kernel (`weighted_loss`), L2 unchanged
+    bit for bit. Not yet run on a card with a kind other than L2.
+    `[training] kernel_check` now arms at the first segment of every job (it
+    was the daemon's first calls only) and takes no check inside a graph
+    capture. The plan workers replay a job's next segment once the running
+    one is a quarter done (its graph captures made, their measurements
+    recorded), so the next segment starts within a second of the last
+    (was 8-10 s of an idle card at every boundary); a replay made ahead that
+    fails is made again in the ordinary way when the stage is ready.
 
 ### 8.2 What exists
 

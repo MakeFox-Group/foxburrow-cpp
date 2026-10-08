@@ -56,10 +56,6 @@ struct LossGradient {
 // undefined for 1. The sum is taken in a fixed order.
 LossGradient weighted_loss(LossKind kind, const at::Tensor& prediction, const at::Tensor& target,
                            const at::Tensor& weight, const at::Tensor& threshold, const at::Tensor& scale);
-inline LossGradient weighted_mse(const at::Tensor& prediction, const at::Tensor& target,
-                                 const at::Tensor& weight, const at::Tensor& scale) {
-    return weighted_loss(LossKind::L2, prediction, target, weight, {}, scale);
-}
 
 // An adapter tensor's gradient into the step's flat fp32 gradient (K-8, the
 // write half): flat[offset, offset + n) += scale * gradient, with the

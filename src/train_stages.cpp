@@ -356,6 +356,9 @@ std::optional<std::size_t> tagger_room_bytes(const TrainJob& job, const Gpu& car
     // room for now. (Not remembered: one installed later is sized then.)
     if (!taggers.named) return 0;
     const auto failed = [&](const std::string& why) {
+        // (not counted in a replay made ahead of the stage's turn: its
+        // failure is repeated, and counted, when the stage is replayed in turn)
+        if (ahead_plan_replay()) return false;
         std::lock_guard lock(run.mu);
         const int failures = ++run.tagger_failures[card.cuda_index()];
         spdlog::warn("[train-card] job={} cuda={} the tagger's room cannot be worked out ({}), attempt {} of {}{}",
@@ -527,7 +530,8 @@ enum StepInput : std::size_t { kStepClean = 0, kStepNoise, kStepSigma, kStepWeig
 //   snr          c = (1 - huber_c) / (1 + sigma)^2 + huber_c   (SDXL: near 1,
 //                so nearly squared error, at clean levels; huber_c at noisy ones)
 //   exponential  c = huber_c^s * huber_scale                   (Anima, s the
-//                noise level 0..1: 1 at clean levels, huber_c at pure noise)
+//                noise level 0..1: huber_scale at clean levels, huber_c times
+//                it at pure noise)
 // the reference trainer's three schedules (sd-scripts'
 // get_huber_threshold_if_needed; its exponential for SDXL reads the timestep
 // index, which a step here does not carry).
@@ -3051,7 +3055,8 @@ std::optional<StageResourcePlan> anima_text_encoder_residency(const Stage& stage
     // ran last and held weakly, so a second look may find it gone.
     const auto factors = host.text_lora_factors ? host.text_lora_factors->snapshot() : nullptr;
     if (!factors) return std::nullopt;
-    const auto key = card.uuid() + ":" + factors->key().hash.digest.hex();
+    const auto key = card.uuid() + ":" + host.bundle.text_encoder.content_tag() + ":"
+        + factors->key().hash.digest.hex();
     const auto owned = [&](StageResourcePlan plan) {
         plan.prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
         return plan;
@@ -4242,6 +4247,12 @@ public:
 };
 
 }  // namespace
+
+namespace {
+thread_local bool replaying_ahead = false;
+}
+void set_ahead_plan_replay(bool ahead) { replaying_ahead = ahead; }
+bool ahead_plan_replay() { return replaying_ahead; }
 
 TrainingTaggers training_taggers(const Stage& stage, const Gpu& card) {
     TrainingTaggers taggers;

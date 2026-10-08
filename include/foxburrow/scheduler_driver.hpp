@@ -180,6 +180,10 @@ private:
         std::vector<int> again;
         std::unordered_map<int, int> failures;   // cuda index -> throws in a row
         std::unordered_set<int> given_up;        // cuda indices
+        // Cards on which a replay made ahead of the stage's turn did not
+        // succeed: not made ahead again, and asked for in the ordinary way
+        // once the stage is ready.
+        std::unordered_set<int> ahead_failed;
         std::string error;
     };
     // What a pass does with each pooled stage's plans.

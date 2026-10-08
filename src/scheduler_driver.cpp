@@ -9,6 +9,7 @@
 #include "foxburrow/job.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/stage_decomposer.hpp"
+#include "foxburrow/train_job.hpp"         // set_ahead_plan_replay: a training segment replayed ahead
 #include "foxburrow/torch.hpp"             // R2 accept-path terminal
 #include "foxburrow/torch_ledger.hpp"
 #include "foxburrow/video_preemption.hpp"
@@ -690,6 +691,9 @@ constexpr auto kPlanReplayGrace = std::chrono::milliseconds(20);
 constexpr int kPlanReplayAttempts = 3;
 // A worker with nothing to replay for this long ends.
 constexpr auto kPlanWorkerIdle = std::chrono::seconds(30);
+// How far into a running training segment (percent of its steps) the next
+// segment's plan is replayed ahead (see start_plan_builds).
+constexpr double kAheadReplayAfterPct = 25.0;
 }
 
 SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector<PooledStage>& pending) {
@@ -698,6 +702,8 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     std::unordered_set<StageId> pooled;
     auto& wq = WorkQueue::instance();
     auto& gpus = Gpus::instance();
+    // Cards on which a stage's replay made ahead of its turn did not succeed.
+    std::unordered_map<StageId, std::unordered_set<int>> ahead_failed;
     {
         // Replays that threw since the last pass: asked again below, or the
         // end of the stage.
@@ -706,11 +712,25 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             if (const auto asked = plan_asked_.find(id); asked != plan_asked_.end())
                 for (const int cuda : build.again) asked->second.erase(cuda);
             build.again.clear();
+            if (!build.ahead_failed.empty()) ahead_failed.emplace(id, build.ahead_failed);
         }
     }
+    // (stage, card) pairs whose ahead failure has been taken up by an ordinary ask.
+    std::vector<std::pair<StageId, int>> taken_up;
     // Queues the replays `stage` still lacks, on the cards it may be placed on.
     const auto ask = [&](const std::shared_ptr<Stage>& stage, const std::shared_ptr<Job>& owner, bool ahead) {
         const auto pin = owner->pinned_gpu();
+        // A replay made ahead that did not succeed is not made ahead again;
+        // once the stage is ready it is asked for like any other, with the
+        // retries and the giving up that an ordinary replay has.
+        if (const auto failed = ahead_failed.find(stage->id()); failed != ahead_failed.end()) {
+            if (ahead) return;
+            auto& asked_cards = plan_asked_[stage->id()];
+            for (const int cuda : failed->second) {
+                asked_cards.erase(cuda);
+                taken_up.emplace_back(stage->id(), cuda);
+            }
+        }
         // A training stage is placed on its job's designated card and no
         // other (Gpu::accepts_training_job): a segment's replay takes seconds,
         // and on every other card it was built for nothing.
@@ -761,15 +781,28 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     // moment it is ready.
     for (const auto& job : wq.list_jobs()) {
         if (job->kind() != JobKind::Train || terminal_job(job)) continue;
-        bool running = false;
+        bool underway = false;
         std::shared_ptr<Stage> next;
         for (const auto& stage : wq.stages_of(job->id())) {
             if (!stage || stage->sched_class() != SchedulingClass::Train) continue;
             const bool segment = stage->op_tag().ends_with("_segment");
-            if (segment && stage->state() == StageState::Running) running = true;
+            // NOT WHILE THE RUNNING SEGMENT IS STILL SETTLING IN. Its first
+            // steps capture its step graphs, and a capture cannot begin while
+            // any thread holds the driver for a convolution plan, which a
+            // replay does for seconds; and the next segment's plan reads what
+            // those captures leave behind (a graph's measured driver memory,
+            // the card's count of graphs built, whether capturing failed). A
+            // quarter of the way in the captures are made, and three quarters
+            // of a segment is longer than a replay.
+            if (segment && stage->state() == StageState::Running && stage->progress_pct() >= kAheadReplayAfterPct)
+                underway = true;
             if (segment && stage->state() == StageState::Pending && !next) next = stage;
         }
-        if (!running || !next) continue;
+        if (!next) continue;
+        // (kept for as long as the job lives: a replay already made is not
+        // forgotten in the pass between two segments, when none is running)
+        if (plan_asked_.count(next->id())) pooled.insert(next->id());
+        if (!underway) continue;
         pooled.insert(next->id());
         ask(next, job, /*ahead=*/true);
     }
@@ -811,11 +844,16 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         auto& build = plan_builds_[id];
         build.cards[gpus.lane(task.lane).card().cuda_index()] = false;
         ++build.outstanding;
-        queued.push_back(id);
+        // (a replay made ahead takes seconds and nothing is waiting for it:
+        // this pass does not give it the moment below)
+        if (!task.ahead) queued.push_back(id);
         plan_queue_.push_back(std::move(task));
     }
+    for (const auto& [id, cuda] : taken_up)
+        if (const auto found = plan_builds_.find(id); found != plan_builds_.end())
+            found->second.ahead_failed.erase(cuda);
+    if (!tasks.empty()) plan_cv_.notify_all();
     if (!queued.empty()) {
-        plan_cv_.notify_all();
         plan_done_cv_.wait_for(lock, kPlanReplayGrace, [&] {
             return std::ranges::none_of(queued, [&](const auto& id) {
                 return plan_builds_[id].outstanding != 0;
@@ -872,6 +910,9 @@ void SchedulerDriver::plan_worker() {
         const bool wanted = (state == StageState::Ready || (task.ahead && state == StageState::Pending))
             && owner && !terminal_job(owner);
         if (wanted) {
+            // (a replay made ahead decides nothing that lasts: see
+            // set_ahead_plan_replay)
+            set_ahead_plan_replay(task.ahead);
             try {
                 (void)task.stage->resource_plans_for_inputs(Gpus::instance().lane(task.lane).card(), task.inputs);
             } catch (const std::exception& error) {
@@ -879,6 +920,7 @@ void SchedulerDriver::plan_worker() {
             } catch (...) {
                 failure = "unknown error";
             }
+            set_ahead_plan_replay(false);
         }
         const auto elapsed = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count();
@@ -902,9 +944,10 @@ void SchedulerDriver::plan_worker() {
                 build.cards.erase(cuda);
                 if (task_ahead) {
                     // A replay made ahead of the stage's turn is a saving, not
-                    // the stage's fate: neither counted nor asked again.
-                    // Placement replays the stage itself when it is ready,
-                    // and the error, if it is a real one, is raised there.
+                    // the stage's fate: not counted, and not made ahead again.
+                    // Once the stage is ready the card is asked for in the
+                    // ordinary way (start_plan_builds), retries and all.
+                    build.ahead_failed.insert(cuda);
                 } else if (!failure.empty() && ++build.failures[cuda] >= kPlanReplayAttempts) {
                     build.given_up.insert(cuda);   // (stays asked: not queued again)
                     build.error = failure;

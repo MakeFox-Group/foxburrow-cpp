@@ -42,4 +42,11 @@ struct PreparedAnimaText {
 std::shared_ptr<const PreparedAnimaText> prepare_anima_text(
     const GenerateParams&, const Qwen3Tokenizer&, const T5Tokenizer&);
 
+// The tokens of a text taken literally (offsets left at 0): no emphasis
+// syntax, so brackets are characters and every weight is 1. What a training
+// caption is, as the reference trainers read one; cut at the 512 tokens the
+// model's text adapter takes.
+PreparedAnimaPrompt prepare_anima_prompt_literal(
+    const std::string& text, const Qwen3Tokenizer&, const T5Tokenizer&);
+
 }  // namespace foxburrow

@@ -1269,9 +1269,12 @@ public:
             std::vector<std::string> texts{""};
             for (const auto& image_variants : variants)
                 for (const auto& text : image_variants) texts.push_back(text);
+            // (the empty caption and the captions are literal text; preview
+            // prompts are prompts, with a prompt's syntax)
+            const auto captions = texts.size();
             for (const auto& sample : params.samples) { texts.push_back(sample.prompt); texts.push_back(sample.negative); }
             std::vector<std::size_t> indices;
-            anima_prompts = dispatcher_for_generate()->prepare_anima_prompts(texts, indices);
+            anima_prompts = dispatcher_for_generate()->prepare_anima_prompts(texts, captions, indices);
             std::size_t next = 0;
             anima_empty = indices.at(next++);
             for (const auto& image_variants : variants) {

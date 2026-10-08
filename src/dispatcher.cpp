@@ -2169,24 +2169,31 @@ const ClipBPE& Dispatcher::clip_tokenizer() const {
 }
 
 std::shared_ptr<const PreparedAnimaText> Dispatcher::prepare_anima_prompts(
-    const std::vector<std::string>& prompts, std::vector<std::size_t>& indices) const {
+    const std::vector<std::string>& prompts, std::size_t literal, std::vector<std::size_t>& indices) const {
     if (!qwen_tok_ || !t5_tok_) throw std::runtime_error("Anima tokenizers are not initialized");
     auto result = std::make_shared<PreparedAnimaText>();
     std::unordered_map<std::string, std::size_t> seen;
     indices.clear();
     indices.reserve(prompts.size());
-    for (const auto& prompt : prompts) {
+    for (std::size_t position = 0; position < prompts.size(); ++position) {
+        const auto& prompt = prompts[position];
         if (const auto found = seen.find(prompt); found != seen.end()) {
             indices.push_back(found->second);
             continue;
         }
-        // One request-shaped preparation per prompt, so a caption is tokenised
-        // by the same code as a generation prompt; its token rows are then
-        // appended to the combined layout.
-        GenerateParams one;
-        one.positive_prompt = prompt;
-        const auto prepared = prepare_anima_text(one, *qwen_tok_, *t5_tok_);
-        auto tokens = prepared->prompts.at(prepared->positive);
+        // A caption is literal text. A preview prompt goes through one
+        // request-shaped preparation, so it is tokenised by the same code as
+        // a generation prompt. Either way the token rows are then appended to
+        // the combined layout.
+        PreparedAnimaPrompt tokens;
+        if (position < literal) {
+            tokens = prepare_anima_prompt_literal(prompt, *qwen_tok_, *t5_tok_);
+        } else {
+            GenerateParams one;
+            one.positive_prompt = prompt;
+            const auto prepared = prepare_anima_text(one, *qwen_tok_, *t5_tok_);
+            tokens = prepared->prompts.at(prepared->positive);
+        }
         tokens.qwen_offset = result->qwen_tokens;
         tokens.t5_offset = result->t5_tokens;
         result->qwen_tokens += static_cast<std::int64_t>(tokens.qwen_ids.size());

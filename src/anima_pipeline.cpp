@@ -781,6 +781,26 @@ bool AnimaPipeline::vae_loaded() const { return impl_->vae_loaded; }
 
 // ───────────────────────────── stage methods ────────────────────────────────
 
+PreparedAnimaPrompt prepare_anima_prompt_literal(
+    const std::string& text, const Qwen3Tokenizer& qwen, const T5Tokenizer& t5) {
+    constexpr std::int64_t kQwenPad = 151643;
+    constexpr std::size_t kMaxTokens = 512;
+    PreparedAnimaPrompt tokens;
+    tokens.text = text;
+    if (!text.empty()) {
+        for (const auto id : qwen.encode(text)) tokens.qwen_ids.push_back(id);
+        auto ids = t5.encode(text);
+        if (!ids.empty() && ids.back() == t5.eos_id()) ids.pop_back();
+        for (const auto id : ids) tokens.t5_ids.push_back(id);
+    }
+    if (tokens.qwen_ids.size() > kMaxTokens) tokens.qwen_ids.resize(kMaxTokens);
+    if (tokens.t5_ids.size() > kMaxTokens - 1) tokens.t5_ids.resize(kMaxTokens - 1);
+    if (tokens.qwen_ids.empty()) tokens.qwen_ids.push_back(kQwenPad);
+    tokens.t5_ids.push_back(t5.eos_id());
+    tokens.t5_weights.assign(tokens.t5_ids.size(), 1.0f);
+    return tokens;
+}
+
 std::shared_ptr<const PreparedAnimaText> prepare_anima_text(
     const GenerateParams& req, const Qwen3Tokenizer& qwen, const T5Tokenizer& t5) {
     auto result = std::make_shared<PreparedAnimaText>();

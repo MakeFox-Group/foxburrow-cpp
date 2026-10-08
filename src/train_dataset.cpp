@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <random>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_set>
 
 namespace foxburrow {
 
@@ -304,6 +306,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.adapter.lokr_factor = field<int>(adapter, "lokr_factor", out.adapter.lokr_factor);
     out.adapter.conv_rank = field<int>(adapter, "conv_rank", 0);
     out.adapter.conv_alpha = field<double>(adapter, "conv_alpha", 0.0);
+    out.adapter.loraplus_ratio = field<double>(adapter, "loraplus_ratio", 1.0);
     if (const auto targets = adapter.find("targets"); targets != adapter.end() && targets->is_array())
         out.adapter.targets = targets->get<std::vector<std::string>>();
 
@@ -354,7 +357,10 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.noise.timestep = field<std::string>(noise, "timestep",
         out.family == ModelFamily::Anima ? "sigmoid" : "uniform");
     out.noise.sigmoid_scale = field<double>(noise, "sigmoid_scale", 1.0);
-    out.noise.shift = field<double>(noise, "shift", 3.0);
+    out.noise.shift = field<double>(noise, "shift", out.family == ModelFamily::Anima ? 3.0 : 1.0);
+    out.noise.min_timestep = field<int>(noise, "min_timestep", 0);
+    out.noise.max_timestep = field<int>(noise, "max_timestep", 1000);
+    out.noise.p2_gamma = field<double>(noise, "p2_gamma", 0.0);
     out.noise.logit_mean = field<double>(noise, "logit_mean", out.noise.logit_mean);
     out.noise.logit_std = field<double>(noise, "logit_std", out.noise.logit_std);
     out.noise.mode_scale = field<double>(noise, "mode_scale", out.noise.mode_scale);
@@ -371,6 +377,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.trigger = field<std::string>(caption, "trigger", "");
     out.shuffle_tags = field<bool>(caption, "shuffle", true);
     out.keep_tokens = field<int>(caption, "keep_tokens", 0);
+    out.caption_sections = field<bool>(caption, "sections", out.family == ModelFamily::Anima);
     out.caption_variants = field<int>(caption, "variants", out.caption_variants);
     out.caption_dropout = field<double>(caption, "dropout", out.caption_dropout);
     out.tag_dropout = field<double>(caption, "tag_dropout", out.tag_dropout);
@@ -436,6 +443,10 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     }
     if (out.adapter.conv_rank < 0 || out.adapter.conv_rank > 512) bad("adapter conv_rank out of range");
     if (out.adapter.conv_alpha < 0.0) bad("adapter conv_alpha must not be negative");
+    if (!(out.adapter.loraplus_ratio > 0.0) || out.adapter.loraplus_ratio > 256.0)
+        bad("adapter loraplus_ratio out of range (above 0, at most 256)");
+    if (out.adapter.loraplus_ratio != 1.0 && out.adapter.type != "lora" && out.adapter.type != "locon")
+        bad("loraplus_ratio needs the lora or locon adapter type");
     if (!(out.optimizer.lr > 0.0) || out.optimizer.lr > 1.0) bad("learning rate out of range");
     if (out.optimizer.te_lr < 0.0 || out.optimizer.te_lr > 1.0) bad("text-encoder learning rate out of range");
     if (out.optimizer.llm_lr < 0.0 || out.optimizer.llm_lr > 1.0) bad("LLM-adapter learning rate out of range");
@@ -464,8 +475,16 @@ TrainParams parse_train_params(const nlohmann::json& p) {
         const auto& sampler = out.noise.timestep;
         if (anima ? sampler != "sigmoid" && sampler != "uniform" && sampler != "shift" && sampler != "flux_shift"
                     && sampler != "logit_normal" && sampler != "mode"
-                  : sampler != "uniform")
+                  : sampler != "uniform" && sampler != "logit_normal" && sampler != "cubic_high"
+                    && sampler != "cubic_low")
             bad("unknown timestep sampler '" + sampler + "'");
+        if (out.noise.min_timestep < 0 || out.noise.max_timestep > 1000
+            || out.noise.min_timestep >= out.noise.max_timestep)
+            bad("noise min_timestep / max_timestep out of range (0 <= min < max <= 1000)");
+        if (anima && (out.noise.min_timestep != 0 || out.noise.max_timestep != 1000))
+            bad("noise min_timestep / max_timestep are SDXL's");
+        if (out.noise.p2_gamma < 0.0 || out.noise.p2_gamma > 10.0) bad("noise p2_gamma out of range (0 to 10)");
+        if (anima && out.noise.p2_gamma > 0.0) bad("noise p2_gamma is SDXL's");
         const auto& weighting = out.noise.weighting;
         if (weighting != "none" && (!anima || (weighting != "sigma_sqrt" && weighting != "cosmap")))
             bad("unknown loss weighting '" + weighting + "'");
@@ -660,6 +679,32 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
     return dataset;
 }
 
+// Which section of an Anima caption a tag belongs in (see
+// train_caption_variants): 0 quality, meta, year and safety tags; 1 the
+// subject count; 2 everything after (the general tags). The lists are the
+// model card's: its quality and score tags, its safety tags, its year and
+// period tags, Danbooru's resolution meta tags.
+int caption_section(const std::string& tag) {
+    static const std::unordered_set<std::string> leading{
+        "masterpiece", "best quality", "good quality", "normal quality", "low quality", "worst quality",
+        "safe", "sensitive", "nsfw", "explicit", "questionable", "general",
+        "newest", "recent", "mid", "early", "old",
+        "highres", "absurdres", "lowres", "incredibly absurdres"};
+    if (leading.count(tag)) return 0;
+    if (tag.rfind("score_", 0) == 0) return 0;
+    if (tag.rfind("year ", 0) == 0) return 0;
+    // 1girl, 2boys, 6+girls, 1other, ...
+    std::size_t digits = 0;
+    while (digits < tag.size() && std::isdigit(static_cast<unsigned char>(tag[digits]))) ++digits;
+    if (digits) {
+        auto rest = tag.substr(digits);
+        if (!rest.empty() && rest.front() == '+') rest.erase(0, 1);
+        if (!rest.empty() && rest.back() == 's') rest.pop_back();
+        if (rest == "girl" || rest == "boy" || rest == "other") return 1;
+    }
+    return 2;
+}
+
 // The caption text of every cached variant of one image. Variant 0 is the
 // caption as supplied; later variants shuffle the tags after the trigger and
 // the kept leading tags, cycling through the image's alternative captions.
@@ -722,11 +767,36 @@ std::vector<std::string> train_caption_variants(const TrainParams& params, const
                 tags = std::move(kept);
             }
         }
-        std::string text = tag_caption ? join_tags(tags) : base;
+        // THE ORDER THE MODEL WAS TRAINED ON. Anima's captions were written
+        // "[quality/meta/year/safety tags] [1girl/1boy/1other etc]
+        // [character] [series] [artist] [general tags]", in any order only
+        // WITHIN a section (its model card). A shuffle of the whole list put
+        // "1boy" and "masterpiece" anywhere and the trigger in front of all
+        // of it, which is no caption that model has seen. So the leading
+        // sections are moved back to the front in the order they came (after
+        // the shuffle and the dropout, which then act within the general
+        // tags as far as order goes), and the trigger takes the place of the
+        // character, series and artist: after the subject count.
+        std::size_t lead = 0;
+        if (params.caption_sections && is_tags) {
+            const auto first_general = std::stable_partition(tags.begin(), tags.end(),
+                [](const std::string& tag) { return caption_section(tag) < 2; });
+            std::stable_sort(tags.begin(), first_general, [](const std::string& a, const std::string& b) {
+                return caption_section(a) < caption_section(b);
+            });
+            lead = static_cast<std::size_t>(first_general - tags.begin());
+        }
         // A regularisation image teaches what the class looks like without
         // the trigger: its caption stays as supplied.
-        if (!params.trigger.empty() && !image.regularisation)
-            text = text.empty() ? params.trigger : params.trigger + ", " + text;
+        const bool triggered = !params.trigger.empty() && !image.regularisation;
+        std::string text;
+        if (params.caption_sections && is_tags) {
+            if (triggered) tags.insert(tags.begin() + static_cast<std::ptrdiff_t>(lead), params.trigger);
+            text = join_tags(tags);
+        } else {
+            text = tag_caption ? join_tags(tags) : base;
+            if (triggered) text = text.empty() ? params.trigger : params.trigger + ", " + text;
+        }
         variants.push_back(std::move(text));
     }
     return variants;

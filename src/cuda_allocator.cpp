@@ -433,14 +433,8 @@ namespace {
 // thread is making itself (nothing to wait for), and when the gate is still
 // up at the deadline.
 bool wait_out_capture(const Arena::AllocOut& refused) {
-    if (refused.fail == VmmSpace::Fail::ok || refused.reason != VmmSpace::Reason::capture_gated
-        || VmmSpace::capture_gate_owned()) return false;
-    const auto begun = std::chrono::steady_clock::now();
-    while (VmmSpace::capture_gate_up()) {
-        if (std::chrono::steady_clock::now() - begun >= std::chrono::seconds(2)) return false;
-        std::this_thread::sleep_for(std::chrono::microseconds(500));
-    }
-    return true;
+    if (refused.fail == VmmSpace::Fail::ok || refused.reason != VmmSpace::Reason::capture_gated) return false;
+    return VmmSpace::await_foreign_capture();
 }
 
 // One serve: tracer + stream affinity + DataPtr. Every successful return

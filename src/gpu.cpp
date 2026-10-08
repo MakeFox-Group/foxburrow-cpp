@@ -1531,18 +1531,23 @@ std::size_t Gpu::family_active_jobs(const std::string& family) const {
 
 bool Gpu::set_training_owner(std::string job_key) {
     std::lock_guard lk(stage_claim_mu_);
-    if (training_owner_ == job_key) return false;
-    spdlog::info("[train-card] cuda={} owner='{}' -> '{}'", cuda_index_, training_owner_, job_key);
-    training_owner_ = std::move(job_key);
-    // The job the tagger was decided against has left: the tagger is this
-    // card's again from this moment, whichever way the job ended.
-    const bool restored = tagger_withheld_;
+    if (training_owner_ != job_key) {
+        spdlog::info("[train-card] cuda={} owner='{}' -> '{}'", cuda_index_, training_owner_, job_key);
+        training_owner_ = std::move(job_key);
+    }
+    // The tagger is this card's again once the job it was withheld for has
+    // LEFT the card, whichever way the job ended. A job that is no longer the
+    // owner may still be on the card: a cancelled job's running segment keeps
+    // its memory until it returns, and a tagger advertised then is one that
+    // cannot be placed. Asked on every pass, so the pass after the job's last
+    // reservation here is released restores it.
+    if (!tagger_withheld_ || tagger_decided_for_ == training_owner_
+        || job_reservations_.count(tagger_decided_for_)) return false;
     tagger_decided_for_.clear();
     tagger_withheld_ = false;
-    if (restored)
-        spdlog::info("[train-card] cuda={} tagger restored: the training job that needed its room has left",
-                     cuda_index_);
-    return restored;
+    spdlog::info("[train-card] cuda={} tagger restored: the training job that needed its room has left",
+                 cuda_index_);
+    return true;
 }
 
 bool Gpu::set_tagger_withheld(const std::string& job_key, bool withheld) const {
@@ -1552,6 +1557,10 @@ bool Gpu::set_tagger_withheld(const std::string& job_key, bool withheld) const {
     // until the job leaves the card: the advert changes at most once a job.
     if (job_key.empty() || training_owner_ != job_key) return false;
     if (tagger_decided_for_ == job_key && (tagger_withheld_ || !withheld)) return false;
+    // (the job it is still withheld for has not left the card yet: see
+    // set_training_owner; this job is decided once it has)
+    if (tagger_withheld_ && tagger_decided_for_ != job_key && job_reservations_.count(tagger_decided_for_))
+        return false;
     tagger_decided_for_ = job_key;
     const bool changed = tagger_withheld_ != withheld;
     tagger_withheld_ = withheld;

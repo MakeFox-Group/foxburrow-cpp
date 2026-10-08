@@ -326,12 +326,13 @@ std::map<std::string, CacheEntry> plan_cache;
 // one card, because a training job on another was capturing its step
 // (glucose 2026-10-08 15:05, jobs 33134064 and 33134065; training captures a
 // graph for every bucket shape of every segment). It waits for the capture to
-// end instead. The capturing thread itself does not wait: what it executes
-// had to be prepared before its capture began, and that error stays.
-constexpr auto kForeignCaptureWait = std::chrono::seconds(10);
+// end instead (VmmSpace::await_foreign_capture, two seconds a capture; a few
+// of them, since a training segment captures one graph after another). The
+// capturing thread itself does not wait: what it executes had to be prepared
+// before its capture began, and that error stays.
 void wait_out_foreign_capture() {
-    if (fb::VmmSpace::capture_gate_up())
-        (void)fb::VmmSpace::await_foreign_capture(std::chrono::steady_clock::now() + kForeignCaptureWait);
+    for (int round = 0; round < 4 && fb::VmmSpace::capture_gate_up(); ++round)
+        if (!fb::VmmSpace::await_foreign_capture()) return;
 }
 }
 
@@ -429,21 +430,34 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
     key.append(reinterpret_cast<const char*>(&limit), sizeof(limit));
     std::shared_future<std::shared_ptr<const ConvolutionPlan>> waiting;
     std::shared_ptr<std::promise<std::shared_ptr<const ConvolutionPlan>>> producer;
-    {
-        std::lock_guard lock(cache_mutex);
-        auto& entry = plan_cache[key];
-        if (auto ready = entry.plan.lock()) return ready;
-        if (entry.preparing.valid()) waiting = entry.preparing;
-        else {
-            producer = std::make_shared<std::promise<std::shared_ptr<const ConvolutionPlan>>>();
-            entry.preparing = producer->get_future().share();
+    // A capture on another thread is waited out BEFORE this thread becomes
+    // the key's producer: a producer asleep for the capture would hold up
+    // everyone waiting on its future, the capturing thread among them.
+    bool waited = false;
+    for (;;) {
+        {
+            std::lock_guard lock(cache_mutex);
+            auto& entry = plan_cache[key];
+            if (auto ready = entry.plan.lock()) return ready;
+            if (entry.preparing.valid()) {
+                // The capturing thread never waits for a plan: the producer
+                // cannot finish before the capture ends.
+                if (fb::VmmSpace::capture_gate_owned())
+                    throw std::runtime_error("convolution planning device is unavailable or capturing");
+                waiting = entry.preparing;
+            } else if (waited || !fb::VmmSpace::capture_gate_up() || fb::VmmSpace::capture_gate_owned()) {
+                producer = std::make_shared<std::promise<std::shared_ptr<const ConvolutionPlan>>>();
+                entry.preparing = producer->get_future().share();
+            }
         }
+        if (waiting.valid() || producer) break;
+        wait_out_foreign_capture();
+        waited = true;
     }
     if (waiting.valid()) return waiting.get();
     try {
         auto* arena = fb::FbCudaAllocator::instance().arena(device);
         if (!arena) throw std::logic_error("convolution plan requires a managed physical arena");
-        wait_out_foreign_capture();
         auto driver = arena->driver_claim();
         if (!driver) throw std::runtime_error("convolution planning device is unavailable or capturing");
         c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));

@@ -120,14 +120,6 @@ private:
     void reconcile_video_demand(WorkQueue& wq);
     void reconcile_train_demand(WorkQueue& wq);
     void run_stage_pool_tick(WorkQueue& wq);   // all ready GPU stages use this dispatch path
-    // Has every ready stage's resource plans replayed on every eligible card
-    // by the plan workers, never on this thread. Returns the stages whose
-    // replay is still running: placement leaves them for the tick their last
-    // replay wakes.
-    std::unordered_set<StageId> start_plan_builds(const std::vector<PooledStage>& pending);
-    void plan_worker();
-    // Whether a plan worker has finished replaying this stage on this card.
-    bool plan_built(const StageId& stage, int cuda_index);
     void run_prep_on_cpu(const std::shared_ptr<Stage>& s,
                          std::shared_ptr<HostAdmissionTicket> ticket = {});  // off-GPU CPU bake (no set_busy/bump_pending)
     void wake();
@@ -180,6 +172,17 @@ private:
         std::unordered_map<int, bool> cards;   // cuda index -> its replay has finished
         std::size_t outstanding = 0;           // replays queued or running
         bool wake_on_done = false;             // a tick passed over the stage: its last replay wakes the next
+        // Cards whose replay threw: asked again by the next pass (a card that
+        // was being defragmented, a file not yet prepared), and after
+        // kPlanReplayAttempts failures the stage fails with the last error.
+        std::vector<int> failed;
+        int failures = 0;
+        std::string error;
+    };
+    // What a pass does with each pooled stage's plans.
+    struct PlanStatus {
+        std::unordered_set<StageId> building;                // not placed by this pass
+        std::unordered_map<StageId, std::string> failed;     // fails with this error
     };
     struct PlanTask {
         std::shared_ptr<Stage> stage;
@@ -194,9 +197,21 @@ private:
     // that a tick decides what to queue without holding plan_mu_.
     std::unordered_map<StageId, std::unordered_set<int>> plan_asked_;
     std::deque<PlanTask>     plan_queue_;
-    std::vector<std::thread> plan_workers_;
-    std::size_t              plan_idle_ = 0;
+    // The workers: started by the tick when a replay would otherwise wait for
+    // a thread, gone again after half a minute without work (a thread that
+    // has planned on a card keeps that card's library handles while it lives).
+    OwnedTasks               plan_workers_;     // tick thread; joined by stop()
+    std::size_t              plan_threads_ = 0; // workers alive
+    std::size_t              plan_idle_ = 0;    // of those, waiting for a task
     bool                     plan_stop_ = false;
+    // Has every ready stage's resource plans replayed on every eligible card
+    // by the plan workers, never on this thread, and says which stages this
+    // pass leaves alone (their replays are still running: the last one wakes
+    // the pass that places them) and which fail.
+    PlanStatus start_plan_builds(const std::vector<PooledStage>& pending);
+    void plan_worker();
+    // Whether a plan worker has replayed this stage on this card.
+    bool plan_built(const StageId& stage, int cuda_index);
     std::unordered_set<StageId> lane_full_logged_;   // tick thread only
     std::unordered_map<StageId, long> stale_logged_;  // tick thread only: last 20 s bucket a [starving] line covered
     // Pre-first-stage card ownership for queued video attempts. The durable

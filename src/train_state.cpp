@@ -124,6 +124,9 @@ void layout_adapters(const TrainModules& modules, const TrainParams& params, Tra
         slot.decay = decay;
         slot.lr_scale = entry.component != TrainComponent::Denoiser ? text_rate
             : entry.module.rfind("llm_adapter.", 0) == 0 ? llm_rate : 1.0;
+        // LoRA+ (Hayou et al. 2024): the up matrix, which starts at zero and
+        // is the one the output is linear in, trains at a multiple of the rate.
+        if (std::string_view(role) == "up") slot.lr_scale *= params.adapter.loraplus_ratio;
         state.numel += elements(slot.shape);
         entry.slots.emplace(role, state.slots.size());
         state.slots.push_back(std::move(slot));

@@ -2206,14 +2206,15 @@ bool VmmSpace::capture_gate_up() noexcept {
     return g_capture_gate.load(std::memory_order_acquire) > 0;
 }
 
-bool VmmSpace::await_foreign_capture(std::chrono::steady_clock::time_point deadline) noexcept {
+bool VmmSpace::await_foreign_capture() noexcept {
     if (capture_gate_owned()) return false;
     // A capture is a fraction of a second and there is seldom one: the gate
-    // is looked at again each millisecond, and its own paths carry nothing
-    // for this.
+    // is looked at again every half millisecond, and its own paths carry
+    // nothing for this.
+    const auto begun = std::chrono::steady_clock::now();
     while (capture_gate_up()) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (std::chrono::steady_clock::now() - begun >= std::chrono::seconds(2)) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
     }
     return true;
 }

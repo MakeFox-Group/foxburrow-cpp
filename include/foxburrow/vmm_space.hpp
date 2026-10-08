@@ -445,11 +445,13 @@ public:
     [[nodiscard]] static bool capture_gate_up() noexcept;
     [[nodiscard]] static bool capture_gate_owned() noexcept;
     // For a caller whose capture-sensitive claim was refused: waits while a
-    // capture on ANOTHER thread holds the gate, and says whether the claim is
-    // worth asking for again. False at once when this thread is the one
-    // capturing (nothing to wait for: what it needs had to exist before its
-    // capture began), and false when the deadline passes with the gate up.
-    [[nodiscard]] static bool await_foreign_capture(std::chrono::steady_clock::time_point deadline) noexcept;
+    // capture on ANOTHER thread holds the gate, for at most two seconds, and
+    // says whether the claim is worth asking for again. False at once when
+    // this thread is the one capturing (nothing to wait for: what it needs
+    // had to exist before its capture began), and false when the gate is
+    // still up after the two seconds. The one such wait: the allocator's
+    // refused commits and the convolution plans both use it.
+    [[nodiscard]] static bool await_foreign_capture() noexcept;
 
     class CaptureBarrier {
     public:

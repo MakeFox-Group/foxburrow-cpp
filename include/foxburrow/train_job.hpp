@@ -45,6 +45,10 @@ struct TrainAdapterSpec {
     std::vector<std::string> targets{"attn", "ff", "proj"};
     int conv_rank = 0;                     // 0 = rank
     double conv_alpha = 0.0;               // 0 = alpha
+    // LoRA+: the up (B) matrices of lora / locon adapters train at this
+    // multiple of their rate (the paper's 16 is its recommendation; kohya's
+    // loraplus_lr_ratio). 1 = off.
+    double loraplus_ratio = 1.0;
 };
 
 struct TrainOptimizerSpec {
@@ -86,14 +90,21 @@ struct TrainNoiseSpec {
     int multires_iterations = 0;
     double multires_discount = 0.3;
     double min_snr_gamma = 5.0;            // SDXL; 0 disables
-    // SDXL: uniform. Anima: sigmoid | uniform | shift | flux_shift |
+    double p2_gamma = 0.0;                 // SDXL: P2 weighting (1 + SNR)^-gamma in min-SNR's place; 0 = off
+    // SDXL: uniform | logit_normal | cubic_high | cubic_low, over
+    // [min_timestep, max_timestep) of the model's thousand levels (see
+    // sdxl_training_timestep). Anima: sigmoid | uniform | shift | flux_shift |
     // logit_normal | mode. The first four draw the noise level directly
     // (flux_shift shifts by the batch's latent area); the last two draw one of
     // the model's thousand shifted training levels with that density.
     std::string timestep = "uniform";
+    int min_timestep = 0, max_timestep = 1000;   // SDXL
     double sigmoid_scale = 1.0;            // Anima sigmoid / shift / flux_shift samplers
-    double shift = 3.0;                    // Anima flow shift: "shift", "logit_normal", "mode"
-    double logit_mean = 0.0, logit_std = 1.0;   // Anima "logit_normal"
+    // Anima flow shift ("shift", "logit_normal", "mode"; 3 unless the request
+    // says otherwise). SDXL: the timestep density's shift, 1 (none) unless
+    // the request says otherwise.
+    double shift = 3.0;
+    double logit_mean = 0.0, logit_std = 1.0;   // "logit_normal"
     double mode_scale = 1.29;              // Anima "mode"
     std::string weighting = "none";        // Anima loss weight by noise level: none | sigma_sqrt | cosmap
     // SDXL. Debiased estimation weighs a sample 1/sqrt(SNR) (epsilon) or
@@ -149,6 +160,11 @@ struct TrainParams {
     std::string trigger;                   // prepended to every caption, never shuffled
     bool shuffle_tags = true;
     int keep_tokens = 0;                   // leading tags (after the trigger) kept in place
+    // Tag captions are put in the order Anima's own captions had: quality /
+    // meta / year / safety tags, the subject count, the trigger, then the
+    // general tags (train_caption_variants). The request's caption.sections;
+    // on for Anima unless the request says otherwise, off for SDXL.
+    bool caption_sections = false;
     int caption_variants = 4;              // shuffled variants cached per image
     // Which of an image's captions train it: "tags" (its tag captions,
     // shuffled), "natural" (its sentences, as written) or "both" (variants
@@ -316,14 +332,12 @@ struct TrainState {
 struct TrainRun {
     std::mutex mu;
     std::shared_ptr<const TrainDataset> dataset;
-    // THE TAGGER COMES FIRST. The burrow's tagger as prepared for this job
-    // (null when the burrow has none), and what a tag job of the largest input
-    // takes on each card (weights and working memory, from the tagger's own
-    // plan): every plan of the job on a card that runs the tagger leaves that
-    // much free, so a tag job runs beside training at any time. See
-    // leave_tagger_room (train_stages.cpp) and Gpu::set_tagger_withheld for the
-    // one case it cannot.
-    std::shared_ptr<ModelBase> tagger;
+    // THE TAGGER COMES FIRST. What a tag job of the largest input takes on
+    // each card (weights and working memory, from the tagger's own plan),
+    // worked out when the job is first planned there: every plan of the job
+    // on a card that runs the tagger leaves that much free, so a tag job runs
+    // beside training at any time. See leave_tagger_room (train_stages.cpp)
+    // and Gpu::set_tagger_withheld for the cases it cannot.
     std::map<int, std::size_t> tagger_bytes;   // by cuda index
     // Per image, in bucket geometry. Pixels are dropped once their latent exists.
     std::vector<torch::Tensor> pixels;     // uint8 [H, W, 3]

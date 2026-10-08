@@ -278,8 +278,10 @@ public:
     // whether this call changed what the burrow advertises.
     bool set_tagger_withheld(const std::string& job_key, bool withheld) const;
     [[nodiscard]] bool tagger_withheld() const;
-    // Whether this training job's plans leave the tagger its room (decided on
-    // the job's first planned stage and kept: the advert does not flap).
+    // Whether the tagger is withheld for this training job, once one of its
+    // stages has been planned here (empty before). "Kept" may still become
+    // "withheld" at a later stage of the job, once; never the reverse, so the
+    // advert does not flap.
     [[nodiscard]] std::optional<bool> tagger_decision(const std::string& job_key) const;
     [[nodiscard]] std::string training_owner() const;
     // Whether a GPU stage of this training attempt may be admitted here now:

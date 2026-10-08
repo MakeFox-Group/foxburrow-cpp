@@ -596,14 +596,20 @@ StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepare
         ":" + std::to_string(grid.second) + ":" + std::to_string(workspace_limit) + ":" +
         std::to_string(at::globalContext().deterministicCuDNN()) + ":" +
         std::to_string(at::globalContext().allowTF32CuDNN());
-    struct Cached { std::string key; StageResourcePlan plan; };
+    // Per device, by key: a plan for each token grid asked for. (It held one
+    // plan a device, so a caller that asks for several grids, as a training
+    // job sizing the tagger's room does, left only its last one behind and the
+    // next ordinary tag job replayed its own again.)
+    using Cached = std::map<std::string, StageResourcePlan>;
+    static constexpr std::size_t kCachedPlans = 64;   // a bound on the map, far above the grids in use
     static std::mutex cache_mutex;
     static std::map<int, Cached> device_cache;
     {
         std::lock_guard lock(cache_mutex);
-        const auto found = device_cache.find(card.cuda_index());
-        if (found != device_cache.end() && found->second.key == cache_key) {
-            auto result = found->second.plan;
+        const auto device = device_cache.find(card.cuda_index());
+        const auto found = device == device_cache.end() ? Cached::iterator{} : device->second.find(cache_key);
+        if (device != device_cache.end() && found != device->second.end()) {
+            auto result = found->second;
             result.retained_components = {prepared->key()};
             result.prepared_models = {prepared};
             return result;
@@ -730,14 +736,14 @@ StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepare
     plan.activation_bytes = trace.live.peak_bytes();
     plan.workspace_reuse_bytes = trace.live.graph_pool_bytes();
     plan.complete = true;
-    Cached cached{cache_key, plan};
-    cached.plan.prepared_models.clear();
-    Cached retired;
+    auto cached = plan;
+    cached.prepared_models.clear();
+    Cached retired;   // (destroyed outside the lock)
     {
         std::lock_guard lock(cache_mutex);
-        auto& entry = device_cache[card.cuda_index()];
-        retired = std::move(entry);
-        entry = std::move(cached);
+        auto& entries = device_cache[card.cuda_index()];
+        if (entries.size() >= kCachedPlans) retired.swap(entries);
+        entries.insert_or_assign(cache_key, std::move(cached));
     }
     return plan;
 }

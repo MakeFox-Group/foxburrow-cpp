@@ -2901,24 +2901,29 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
     return n;
 }
 
-std::size_t Dispatcher::cards_free_of_training(const std::string& cap) const {
-    if (cap.empty()) return 0;
+bool Dispatcher::held_by_training(const std::string& cap, const std::string& model,
+                                  std::optional<int> pin) const {
+    if (cap.empty()) return false;
     const char* defining = family_defining_stage(cap);
-    std::set<int> cards;
+    bool training = false;
     for (const auto& w : workers_) {
         // (the same cards total_for_capability counts)
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         if (w->index < 0 || static_cast<std::size_t>(w->index) >= Gpus::instance().lane_count()) continue;
+        if (pin && *pin != w->index) continue;
         const auto& card = Gpus::instance().lane(w->index).card();
         if (card.power_status() != Gpu::Power::Online || card.defragging()) continue;
-        if (!card.training_owner().empty()) continue;
-        std::shared_lock lk(w->gpu_mu);
-        if (!w->gpu.capabilities_derived.count(cap)) continue;
-        if (defining && !gpu_allows_op(w->gpu, defining)) continue;
-        cards.insert(w->device.index());
+        {
+            std::shared_lock lk(w->gpu_mu);
+            if (!w->gpu.capabilities_derived.count(cap)) continue;
+            if (defining && !gpu_allows_op(w->gpu, defining)) continue;
+            if (!model.empty() && !gpu_allows_model(w->gpu, model)) continue;
+        }
+        if (card.training_owner().empty()) return false;   // a card that could run it is free
+        training = true;
     }
-    return cards.size();
+    return training;
 }
 
 std::size_t Dispatcher::total_for_capability(const std::string& cap,

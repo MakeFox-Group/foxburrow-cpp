@@ -593,13 +593,15 @@ public:
     // itself); pass true only for the accept gate's remaining-slots question.
     std::size_t total_for_capability(const std::string& cap,
                                      bool subtract_running = false) const;
-    // Of the cards that can run `cap` (as total_for_capability counts them),
-    // how many are NOT designated to a training job. A designated card starts
-    // nothing new for other jobs (Gpu::set_training_owner), so when this is 0
-    // while total_for_capability is not, work of that capability cannot be
-    // placed here for as long as the training runs: the claim gate refuses it
-    // instead of accepting it and leaving it in the pool.
-    std::size_t cards_free_of_training(const std::string& cap) const;
+    // Whether every card that could run this work is designated to a training
+    // job: of the cards that can run `cap` (as total_for_capability counts
+    // them), are allowed `model` (when one is named) and hold lane `pin` (when
+    // the job is pinned), at least one exists and all are training. A
+    // designated card starts nothing new for other jobs
+    // (Gpu::set_training_owner), so such work cannot be placed here for as
+    // long as the training runs: it is refused at the door instead of being
+    // accepted and left in the pool.
+    bool held_by_training(const std::string& cap, const std::string& model, std::optional<int> pin) const;
 
     // ── Honest Slots (wire v2) ──────────────────────────────────────────
     // One physical admission promise the burrow can back RIGHT NOW. Each

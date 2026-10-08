@@ -216,6 +216,19 @@ void log_text_cache(const TrainJob& job, const char* what, const std::vector<std
     spdlog::info("[train] job={} cached {} rows={} digest={}", job.id(), what, cached.size(), tensor_digest(cached));
 }
 
+// What of a retained input a plan replay depends on, for the plan's cache key:
+// its type, shape, strides and offset, and whether it is on the card already.
+std::string input_layout_key(const Gpu& card, const torch::Tensor& input) {
+    std::string key = ":dtype=" + std::to_string(static_cast<int>(input.scalar_type()))
+        + ":layout=" + std::to_string(static_cast<int>(input.layout()))
+        + ":device=" + input.device().str()
+        + ":local=" + std::to_string(input.device() == card.device())
+        + ":offset=" + std::to_string(input.storage_offset());
+    for (const auto size : input.sizes()) key += ":d" + std::to_string(size);
+    for (const auto stride : input.strides()) key += ":s" + std::to_string(stride);
+    return key;
+}
+
 // A segment's plan alternatives differ in which blocks are checkpointed
 // (train::CheckpointingScope's period: 0 none, 1 every block, N every N-th);
 // the committed plan's representation says which the stage must run.
@@ -286,7 +299,8 @@ std::vector<StageResourcePlan> least_tiled_plan(const Gpu& card, std::vector<Sta
 // THE ONE EXCEPTION. When the tagger cannot run beside the job on that card
 //   - the card has a single lane, which the training stage holds, or
 //   - the stage's fastest plan (the first offered: alternatives are listed
-//     fastest first) does not fit the card with the tagger's room left free,
+//     fastest first) does not fit the card with the tagger's room left free, or
+//   - the room cannot be worked out (the tagger's file cannot be prepared),
 // the job takes the card whole and the card's tagger is withheld
 // (Gpu::set_tagger_withheld) until the job leaves it: the card stops being
 // counted and advertised as a tagger AT ONCE, so the bot stops choosing it (and
@@ -303,32 +317,57 @@ std::vector<StageResourcePlan> least_tiled_plan(const Gpu& card, std::vector<Sta
 // never run for as long as a job trained, and the bot's moderation timed out.)
 // ---------------------------------------------------------------------------
 
-// What a tag job of the largest input takes on this card, or 0 when the card
-// runs no tagger (so nothing is left free and nothing is withheld).
-std::size_t tagger_room_bytes(const TrainJob& job, const Gpu& card) {
-    bool tags_here = false;
+// What a tag job of the largest input takes on this card: 0 when the card runs
+// no tagger (nothing is left free and nothing is withheld), nothing at all
+// when the card runs one whose room cannot be worked out. Worked out the first
+// time a plan of the job on that card asks, from the taggers the card may run
+// as they are then: not once at the job's preparation, where a tagger that was
+// missing, unreadable or withheld on every card at that moment left the job
+// without a room for good (and an error there failed the training job, for a
+// tagger it does not use).
+std::optional<std::size_t> tagger_room_bytes(const TrainJob& job, const Gpu& card) {
+    std::vector<int> tag_lanes;
     for (const int lane : card.lane_indices())
-        if (gpu_op_allowed(lane, "tag")) tags_here = true;
-    if (!tags_here) return 0;
+        if (gpu_op_allowed(lane, "tag")) tag_lanes.push_back(lane);
+    if (tag_lanes.empty()) return 0;
     auto& run = *job.run();
-    std::shared_ptr<ModelBase> tagger;
     {
         std::lock_guard lock(run.mu);
         if (const auto known = run.tagger_bytes.find(card.cuda_index()); known != run.tagger_bytes.end())
             return known->second;
-        tagger = run.tagger;
     }
-    if (!tagger) return 0;
-    // The tagger's working memory is largest at its longest token sequence
-    // with the widest grid: a square input, and the widest and the tallest
-    // input the burrow reads (see jtp3_grid_for_image).
-    const std::int64_t edge = max_input_edge_limit() > 0 ? max_input_edge_limit() : 4096;
-    const std::int64_t narrow = std::max<std::int64_t>(kJTP3PatchSize,
-        kJTP3PatchSize * (kJTP3MaxSeqLen / std::max<std::int64_t>(1, edge / kJTP3PatchSize)));
     std::size_t most = 0;
-    for (const auto& [height, width] : {std::pair<std::int64_t, std::int64_t>{1024, 1024},
-                                        {narrow, edge}, {edge, narrow}})
-        most = std::max(most, tagger_resource_plan(tagger, card, height, width).total_bytes());
+    try {
+        // The tagger's working memory is largest at its longest token sequence
+        // with the widest grid: a square input, and the widest and the tallest
+        // input the burrow reads (see jtp3_grid_for_image). With no limit on
+        // the input's edge those two are one patch by the whole sequence.
+        const std::int64_t whole = static_cast<std::int64_t>(kJTP3PatchSize) * kJTP3MaxSeqLen;
+        const std::int64_t edge = max_input_edge_limit() > 0 ? max_input_edge_limit() : whole;
+        const std::int64_t narrow = std::clamp<std::int64_t>(
+            kJTP3PatchSize * (kJTP3MaxSeqLen / std::max<std::int64_t>(1, edge / kJTP3PatchSize)),
+            kJTP3PatchSize, std::max<std::int64_t>(kJTP3PatchSize, edge));
+        for (const auto& name : global_tagger_cache().available_names()) {
+            const bool allowed = std::ranges::any_of(tag_lanes, [&](const int lane) {
+                return gpu_model_allowed(lane, name);
+            });
+            if (!allowed) continue;
+            // (held only while it is measured: the job has no use for the
+            // tagger's host copy, and keeping it kept the host pool from
+            // dropping it for as long as the job lived)
+            const auto tagger = global_tagger_cache().prepare(name);
+            for (const auto& [height, width] : {std::pair<std::int64_t, std::int64_t>{edge, edge},
+                                                {narrow, edge}, {edge, narrow}})
+                most = std::max(most, tagger_resource_plan(tagger, card, height, width).total_bytes());
+        }
+    } catch (const std::exception& error) {
+        // Not the training job's failure. Its plans cannot leave a room of
+        // unknown size, so the card's tagger is withheld for the job (the
+        // caller): nothing is advertised that could not be placed.
+        spdlog::warn("[train-card] job={} cuda={} the tagger's room cannot be worked out ({}); the card's "
+                     "tagger is withheld for this job", job.id(), card.cuda_index(), error.what());
+        return std::nullopt;
+    }
     std::lock_guard lock(run.mu);
     run.tagger_bytes[card.cuda_index()] = most;
     spdlog::info("[train-card] job={} cuda={} tagger room = {:.0f} MiB (left free by every plan of this job "
@@ -344,8 +383,9 @@ std::vector<StageResourcePlan> leave_tagger_room(const TrainJob& job, const Gpu&
     const auto key = job.id() + "@" + std::to_string(job.attempt_id());
     if (card.training_owner() != key) return plans;   // (planning for a card that is not the job's)
     if (card.tagger_decision(key).value_or(false)) return plans;
-    const auto room = tagger_room_bytes(job, card);
-    if (!room) return plans;
+    const auto measured = tagger_room_bytes(job, card);
+    if (measured && !*measured) return plans;   // (the card runs no tagger)
+    const std::size_t room = measured.value_or(0);
     auto* arena = fb::FbCudaAllocator::instance().arena(card.cuda_index());
     const std::size_t budget = arena ? arena->space_stats().budget : 0;
     const auto beside = [&](const StageResourcePlan& plan) {
@@ -355,7 +395,7 @@ std::vector<StageResourcePlan> leave_tagger_room(const TrainJob& job, const Gpu&
         return plan.complete && plan.total_bytes() <= budget;
     });
     const bool one_lane = card.lane_indices().size() <= 1;
-    if (one_lane || (fastest != plans.end() && !beside(*fastest))) {
+    if (!measured || one_lane || (fastest != plans.end() && !beside(*fastest))) {
         if (card.set_tagger_withheld(key, true))
             if (auto* dispatcher = dispatcher_for_generate()) dispatcher->fire_status_dirty();
         return plans;
@@ -1239,16 +1279,6 @@ public:
         const auto& dataset = *run->dataset;
         std::ifstream in(dataset.path, std::ios::binary);
         if (!in) throw std::runtime_error("training dataset disappeared before preparation");
-
-        // The burrow's tagger, prepared here (a preparation stage may read it
-        // from disk) so that every plan of this job can leave it its room on
-        // the card: see leave_tagger_room. A burrow without a tagger has none
-        // to leave room for.
-        if (auto* dispatcher = dispatcher_for_generate(); dispatcher && dispatcher->tagging_available()) {
-            auto tagger = global_tagger_cache().prepare(dispatcher->resolve_tagger_name(""));
-            std::lock_guard lock(run->mu);
-            run->tagger = std::move(tagger);
-        }
 
         // Host memory is funded before it is taken, through the pool the base
         // model's host masters live in: first every image's pixels in bucket
@@ -2298,6 +2328,39 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
     return alternatives;
 }
 
+// The noise level (training timestep, 0 the least noise) one SDXL sample is
+// trained at. `timestep` names the density over the request's
+// [min_timestep, max_timestep):
+//   uniform       every level alike (the reference trainer's; with the whole
+//                 range and no shift it is the same draw as before, so a
+//                 seed's run is unchanged)
+//   logit_normal  sigmoid(logit_mean + logit_std z): the middle levels, where
+//                 most of a picture is decided (OneTrainer's LOGIT_NORMAL)
+//   cubic_high    1 - u^3: the noisy levels, where layout and structure are
+//                 decided (T2I-Adapter 3.4; ai-toolkit's "content")
+//   cubic_low     u^3: the clean levels, where texture and line are decided
+//                 (ai-toolkit's "style")
+// and `shift`, when not 1, moves the whole density toward the noisy end as a
+// flow model's shift does: s u / ((s - 1) u + 1) (OneTrainer's timestep_shift).
+int sdxl_training_timestep(const TrainNoiseSpec& noise, std::mt19937_64& rng) {
+    const int levels = DDPMSchedule::num_timesteps;
+    const int low = noise.min_timestep, high = noise.max_timestep;
+    if (noise.timestep == "uniform" && low == 0 && high == levels && noise.shift == 1.0)
+        return static_cast<int>(rng() % static_cast<std::uint64_t>(levels));
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    double u = 0.0;
+    if (noise.timestep == "logit_normal") {
+        std::normal_distribution<double> normal(noise.logit_mean, noise.logit_std);
+        u = 1.0 / (1.0 + std::exp(-normal(rng)));
+    } else {
+        u = unit(rng);
+        if (noise.timestep == "cubic_high") u = 1.0 - u * u * u;
+        else if (noise.timestep == "cubic_low") u = u * u * u;
+    }
+    if (noise.shift != 1.0) u = noise.shift * u / ((noise.shift - 1.0) * u + 1.0);
+    return std::clamp(low + static_cast<int>(u * (high - low)), low, high - 1);
+}
+
 class SdxlTrainSegmentStage final : public Stage {
 public:
     SdxlTrainSegmentStage(JobId job, SchedulingClass scheduling, ModelRef model,
@@ -2409,14 +2472,20 @@ public:
                 }
             }
             for (std::int64_t row = 0; row < batch; ++row) {
-                const auto t = static_cast<int>(rng() % DDPMSchedule::num_timesteps);
+                const auto t = sdxl_training_timestep(params.noise, rng);
                 const double sigma = schedule.sigmas[t].item<float>();
                 sigmas.push_back(static_cast<float>(sigma));
                 timesteps.push_back(static_cast<float>(t));
                 // Min-SNR weighting: SNR = 1/sigma^2; eps target weight
                 // min(SNR, g)/SNR, v target weight min(SNR, g)/(SNR + 1).
+                // P2 weighting (Choi et al. 2022, as OneTrainer applies it)
+                // takes its place when asked for: (1 + SNR)^-gamma, with the
+                // v target's SNR + 1 for SNR.
                 double weight = 1.0;
-                if (params.noise.min_snr_gamma > 0.0) {
+                if (params.noise.p2_gamma > 0.0) {
+                    const double snr = 1.0 / (sigma * sigma) + (v_prediction ? 1.0 : 0.0);
+                    weight = std::pow(1.0 + snr, -params.noise.p2_gamma);
+                } else if (params.noise.min_snr_gamma > 0.0) {
                     const double snr = 1.0 / (sigma * sigma);
                     const double clipped = std::min(snr, params.noise.min_snr_gamma);
                     weight = v_prediction ? clipped / (snr + 1.0) : clipped / snr;
@@ -2733,13 +2802,25 @@ public:
                 break;
             }
         }
-        // Rebuilt per call: the replay depends on the latent's device and
-        // layout, which are only known once the producer has published.
+        // The replay depends on the latent's device and layout, which are
+        // only known once the producer has published: they are in the key.
+        // (It was rebuilt on every call, so the replay the plan workers had
+        // run was run again by placement on the scheduler's thread, half a
+        // second with nothing else placed.)
         request.width = sample.width;
         request.height = sample.height;
-        return sdxl_vae_resource_plans(*prepared, card, keep_set(card), sample.width, sample.height,
-            /*encode=*/false, request.vae_tile_overlap, max_batch, request.vae_tile_size, request,
-            /*source_prepared_pixels=*/false, inputs.front());
+        const auto key = card.uuid() + ":train-preview-decode:" + request.prepared_sdxl->commitment()
+            + ":" + std::to_string(sample.width) + "x" + std::to_string(sample.height)
+            + ":" + std::to_string(max_batch) + ":" + std::to_string(request.vae_tile_size)
+            + ":" + std::to_string(request.vae_tile_overlap) + input_layout_key(card, inputs.front())
+            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
+            + ":" + std::to_string(at::globalContext().deterministicCuDNN())
+            + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
+        return cached_resource_plans(key, [&] {
+            return sdxl_vae_resource_plans(*prepared, card, keep_set(card), sample.width, sample.height,
+                /*encode=*/false, request.vae_tile_overlap, max_batch, request.vae_tile_size, request,
+                /*source_prepared_pixels=*/false, inputs.front());
+        });
     }
     void run(Lane& lane, StageBus& bus) override {
         const auto job = train_job_for(*this);
@@ -3548,22 +3629,32 @@ public:
         auto request = train_request(*job, this);
         request.width = sample.width;
         request.height = sample.height;
-        AnimaPipeline::ComponentPlanRequest components;
-        components.label = op_tag();
-        components.vae_decode = true;
-        components.resident_only = true;
-        const auto latent = torch::empty_strided(inputs.front().sizes(), inputs.front().strides(),
-            inputs.front().options().device(torch::kMeta));
-        components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, AnimaPipeline::InpaintConditioning&) {
-            output = pipeline.stage_vae_decode(request, latent);
-            // This stage also packs the image (generation does that in a
-            // stage of its own): stage_pack_image's clamped copy and its
-            // bytes. With the smallest tiles the decode leaves no free block
-            // that large, and the copy was 12 MiB the plan did not have.
-            const auto normalized = output.clamp(-1.0, 1.0);
-            [[maybe_unused]] const auto bytes = normalized.to(torch::kByte);
-        };
-        return AnimaPipeline::component_plans(*this, card, request, sample.width, sample.height, components);
+        // (cached by the latent's layout, like the SDXL preview decode: an
+        // uncached replay is run again by placement on the scheduler's thread)
+        const auto key = anima_plan_key(card, *host, "train-preview-decode:"
+            + std::to_string(sample.width) + "x" + std::to_string(sample.height)
+            + input_layout_key(card, inputs.front())
+            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
+            + ":" + std::to_string(at::globalContext().deterministicCuDNN())
+            + ":" + std::to_string(at::globalContext().allowTF32CuDNN()));
+        return cached_resource_plans(key, [&] {
+            AnimaPipeline::ComponentPlanRequest components;
+            components.label = op_tag();
+            components.vae_decode = true;
+            components.resident_only = true;
+            const auto latent = torch::empty_strided(inputs.front().sizes(), inputs.front().strides(),
+                inputs.front().options().device(torch::kMeta));
+            components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, AnimaPipeline::InpaintConditioning&) {
+                output = pipeline.stage_vae_decode(request, latent);
+                // This stage also packs the image (generation does that in a
+                // stage of its own): stage_pack_image's clamped copy and its
+                // bytes. With the smallest tiles the decode leaves no free block
+                // that large, and the copy was 12 MiB the plan did not have.
+                const auto normalized = output.clamp(-1.0, 1.0);
+                [[maybe_unused]] const auto bytes = normalized.to(torch::kByte);
+            };
+            return AnimaPipeline::component_plans(*this, card, request, sample.width, sample.height, components);
+        });
     }
     void run(Lane& lane, StageBus& bus) override {
         const auto job = train_job_for(*this);

@@ -1757,6 +1757,41 @@ static asio::thread_pool& ws_handler_pool() {
 
 
 
+// EVERY CARD THAT COULD RUN IT IS TRAINING. A card designated to a training
+// job starts nothing new for other jobs until the job ends, which is minutes
+// away. Work accepted now would sit in the pool for all of that: refused
+// instead, as capacity, so the bot sends it to another burrow. (A job never
+// waits behind training after it has been accepted.) Asked wherever a job
+// comes in: a claim, a pushed submit. Not of tag jobs, which run beside
+// training, nor of training jobs. Returns the refusal, or nothing.
+//
+// The capability is the one THIS job needs: a family names its lane more than
+// one way ("sdxl", "sdxl_hires") and not every card holds both, so asking for
+// all of them refused plain work that a free card could run.
+std::string refused_for_training(const Dispatcher& dispatcher, const foxburrow::Job& job) {
+    if (job.kind() == foxburrow::JobKind::Train || job.sched_class() == foxburrow::SchedulingClass::Tag)
+        return {};
+    std::string capability, model;
+    if (const auto* generate = dynamic_cast<const foxburrow::GenerateJob*>(&job)) {
+        capability = std::string(foxburrow::family_to_string(generate->family()));
+        model = generate->params().model;
+        if (generate->params().hires_upscale > 1.0f) {
+            const auto hires = capability + "_hires";
+            const auto* traits = foxburrow::FamilyRegistry::instance().find(generate->family());
+            if (traits && std::find(traits->capabilities.begin(), traits->capabilities.end(), hires)
+                    != traits->capabilities.end()) capability = hires;
+        }
+    } else if (job.kind() == foxburrow::JobKind::Upscale) {
+        capability = "upscale";
+    } else if (job.kind() == foxburrow::JobKind::Bgremove) {
+        capability = "bgremove";
+    } else if (job.kind() == foxburrow::JobKind::Caption) {
+        capability = "vlm";
+    }
+    if (!dispatcher.held_by_training(capability, model, job.pinned_gpu())) return {};
+    return "every card of this burrow that can run '" + capability + "' is training a LoRA";
+}
+
 // Centralised submit path. Builds a Job from (kind, params, image_bytes),
 // inserts into JobStore, registers the WS session as the submitter so the
 // eventual result_ready lands point-to-point for every job type. Errors return
@@ -1955,6 +1990,8 @@ void ws_handle_submit(WSSession& session,
     job->set_enqueued_ms_ago(get_or<std::int64_t>(q, "queued_ms_ago", 0));
     // §U.7 bot-owned SLA ceiling; 0/absent keeps this daemon's per-tier INI budget.
     job->set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
+    if (const auto held = refused_for_training(dispatcher, *job); !held.empty())
+        return err("wont_fit", held);
     const std::string id = job->id();
     std::unique_lock<std::mutex> admission;
     try {
@@ -2472,30 +2509,8 @@ void ws_handle_claim(WSSession& session,
                 + std::to_string(cap) + ")",
                 /*retry_after_ms=*/5000);
 
-        // EVERY CARD THAT COULD RUN IT IS TRAINING. A card designated to a
-        // training job starts nothing new for other jobs until the job ends,
-        // which is minutes away. Work accepted now would sit in the pool for
-        // all of that: refused instead, as capacity, so the bot sends it to
-        // another burrow. (A job never waits behind training after it has
-        // been accepted.) Tag jobs are not asked: they run beside training.
-        if (job->kind() != foxburrow::JobKind::Train) {
-            std::vector<std::string> wanted;
-            if (const auto* generate = dynamic_cast<const foxburrow::GenerateJob*>(job.get())) {
-                if (const auto* traits = foxburrow::FamilyRegistry::instance().find(generate->family()))
-                    wanted.assign(traits->capabilities.begin(), traits->capabilities.end());
-            } else if (job->kind() == foxburrow::JobKind::Upscale) {
-                wanted = {"upscale"};
-            } else if (job->kind() == foxburrow::JobKind::Bgremove) {
-                wanted = {"bgremove"};
-            }
-            for (const auto& capability : wanted) {
-                if (dispatcher.total_for_capability(capability, /*subtract_running=*/false) == 0) continue;
-                if (dispatcher.cards_free_of_training(capability) == 0)
-                    return err("wont_fit",
-                        "every card of this burrow that can run '" + capability + "' is training a LoRA",
-                        /*retry_after_ms=*/30000);
-            }
-        }
+        if (const auto held = refused_for_training(dispatcher, *job); !held.empty())
+            return err("wont_fit", held, /*retry_after_ms=*/30000);
 
         // PER-FAMILY CEILING, on top of the flat one above.
         //
@@ -5855,6 +5870,22 @@ void handle_one_request(
                             // §U.7 service tier from the REST request (premium/free); absent => Premium.
                             j->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
                                 ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
+                            // (the same refusal as a claim or a pushed submit gets)
+                            if (const auto held = refused_for_training(dispatcher, *j); !held.empty()) {
+                                http::response<http::string_body> r{
+                                    http::status::service_unavailable, req.version()};
+                                r.set(http::field::content_type, "application/json");
+                                r.set(http::field::server, "foxburrow-cpp");
+                                r.set("X-Foxburrow-Reject", "wont-fit");
+                                nlohmann::json e;
+                                e["status"]      = "rejected";
+                                e["error"]       = held;
+                                e["error_class"] = "wont_fit";
+                                r.body() = e.dump();
+                                r.prepare_payload();
+                                write_http(socket, r, ec);
+                                return;
+                            }
                             {
                                 auto admission = foxburrow::WorkQueue::instance().acquire_admission();
                                 std::lock_guard delivery_lock(job_delivery_mutex(j->id()));

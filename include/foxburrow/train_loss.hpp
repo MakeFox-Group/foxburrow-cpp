@@ -35,15 +35,31 @@ struct NoisedInput {
 NoisedInput noise_inputs(Prediction kind, const at::Tensor& x0, const at::Tensor& noise,
                          const at::Tensor& sigma, c10::ScalarType dtype);
 
+// What an element's error d = prediction - target costs. The two Huber kinds
+// are the reference trainer's (sd-scripts' conditional_loss): quadratic for
+// errors well under the sample's threshold c and linear above it, so a few
+// badly wrong pixels (a watermark, a signature) pull less than they do
+// squared.
+//   L2        d^2
+//   L1        |d|
+//   Huber     2 c (sqrt(d^2 + c^2) - c)
+//   SmoothL1  2 (sqrt(d^2 + c^2) - c)
+enum class LossKind : int { L2 = 0, L1, Huber, SmoothL1 };
+
 struct LossGradient {
-    at::Tensor loss;       // fp32 [1]: mean over samples of weight_b * mean((prediction_b - target_b)^2)
+    at::Tensor loss;       // fp32 [1]: mean over samples of weight_b * mean(loss of the sample's errors)
     at::Tensor gradient;   // d loss / d prediction, times `scale`; the prediction's dtype and shape
 };
-// `weight` is fp32 [B], or undefined for 1. `scale` is a device scalar (the
-// fp16 loss scale, read where the optimizer keeps it), or undefined for 1.
-// The sum is taken in a fixed order.
-LossGradient weighted_mse(const at::Tensor& prediction, const at::Tensor& target,
-                          const at::Tensor& weight, const at::Tensor& scale);
+// `weight` is fp32 [B], or undefined for 1. `threshold` is fp32 [B], one c a
+// sample, for the two Huber kinds and undefined for the others. `scale` is a
+// device scalar (the fp16 loss scale, read where the optimizer keeps it), or
+// undefined for 1. The sum is taken in a fixed order.
+LossGradient weighted_loss(LossKind kind, const at::Tensor& prediction, const at::Tensor& target,
+                           const at::Tensor& weight, const at::Tensor& threshold, const at::Tensor& scale);
+inline LossGradient weighted_mse(const at::Tensor& prediction, const at::Tensor& target,
+                                 const at::Tensor& weight, const at::Tensor& scale) {
+    return weighted_loss(LossKind::L2, prediction, target, weight, {}, scale);
+}
 
 // An adapter tensor's gradient into the step's flat fp32 gradient (K-8, the
 // write half): flat[offset, offset + n) += scale * gradient, with the

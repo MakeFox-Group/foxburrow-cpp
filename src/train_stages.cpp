@@ -521,8 +521,44 @@ enum StepInput : std::size_t { kStepClean = 0, kStepNoise, kStepSigma, kStepWeig
 // What a step regresses: the parameterisation, the dtype the denoiser reads
 // its noised input in, and the denoiser's prediction for that input and the
 // step's other inputs.
+// The request's regression loss (noise.loss) as a step applies it. The Huber
+// kinds take a threshold per sample from its noise level:
+//   constant     c = huber_c * huber_scale
+//   snr          c = (1 - huber_c) / (1 + sigma)^2 + huber_c   (SDXL: near 1,
+//                so nearly squared error, at clean levels; huber_c at noisy ones)
+//   exponential  c = huber_c^s * huber_scale                   (Anima, s the
+//                noise level 0..1: 1 at clean levels, huber_c at pure noise)
+// the reference trainer's three schedules (sd-scripts'
+// get_huber_threshold_if_needed; its exponential for SDXL reads the timestep
+// index, which a step here does not carry).
+struct StepLoss {
+    train::LossKind kind = train::LossKind::L2;
+    std::string schedule = "constant";
+    double huber_c = 0.1, huber_scale = 1.0;
+};
+
+StepLoss step_loss(const TrainNoiseSpec& noise) {
+    StepLoss loss;
+    loss.kind = noise.loss == "l1" ? train::LossKind::L1 : noise.loss == "huber" ? train::LossKind::Huber
+        : noise.loss == "smooth_l1" ? train::LossKind::SmoothL1 : train::LossKind::L2;
+    loss.schedule = noise.huber_schedule;
+    loss.huber_c = noise.huber_c;
+    loss.huber_scale = noise.huber_scale;
+    return loss;
+}
+
+// The Huber kinds' threshold of every sample, fp32 [B] beside `sigma`;
+// undefined for the other kinds.
+at::Tensor loss_threshold(const StepLoss& loss, const at::Tensor& sigma) {
+    if (loss.kind != train::LossKind::Huber && loss.kind != train::LossKind::SmoothL1) return {};
+    if (loss.schedule == "snr") return (sigma + 1.0).square().reciprocal() * (1.0 - loss.huber_c) + loss.huber_c;
+    if (loss.schedule == "exponential") return (sigma * std::log(loss.huber_c)).exp() * loss.huber_scale;
+    return at::full_like(sigma, loss.huber_c * loss.huber_scale);
+}
+
 struct StepObjective {
     train::Prediction kind = train::Prediction::Epsilon;
+    StepLoss loss;
     c10::ScalarType input_dtype = at::kFloat;
     std::function<at::Tensor(const at::Tensor& noised, const StepInputs&)> predict;
     // The inputs of samples [first, first + count) of a step of `batch`
@@ -607,7 +643,17 @@ void check_loss_kernels(const StepObjective& objective, const StepInputs& inputs
         const auto leaf = prediction.detach().requires_grad_(true);
         std::vector<std::int64_t> spatial;
         for (std::int64_t dim = 1; dim < leaf.dim(); ++dim) spatial.push_back(dim);
-        const auto per_sample = (leaf.to(at::kFloat) - noised.target).pow(2).mean(spatial);
+        const auto difference = leaf.to(at::kFloat) - noised.target;
+        at::Tensor element = difference.pow(2);
+        if (objective.loss.kind == train::LossKind::L1) element = difference.abs();
+        if (const auto c = loss_threshold(objective.loss, inputs[kStepSigma]); c.defined()) {
+            std::vector<std::int64_t> shape(static_cast<std::size_t>(leaf.dim()), 1);
+            shape[0] = leaf.size(0);
+            const auto per = c.view(shape);
+            const auto bowl = (difference.pow(2) + per.pow(2)).sqrt() - per;
+            element = objective.loss.kind == train::LossKind::Huber ? bowl * per * 2.0 : bowl * 2.0;
+        }
+        const auto per_sample = element.mean(spatial);
         reference_loss = (per_sample * inputs[kStepWeight]).mean();
         reference_gradient = torch::autograd::grad({reference_loss * scale.to(at::kFloat)}, {leaf}).at(0);
     }
@@ -673,8 +719,10 @@ at::Tensor step_gradient(const TrainState& layout, train::DeviceState& state,
         // The loss and its gradient at the model's output, already times the
         // fp16 loss scale (read where the update keeps it): backward starts
         // there, with no loss graph.
-        const auto result = train::weighted_mse(prediction, noised.target, inputs[kStepWeight],
-                                                state.status.select(0, train::kStatusLossScale));
+        const auto result = train::weighted_loss(objective.loss.kind, prediction, noised.target,
+                                                 inputs[kStepWeight],
+                                                 loss_threshold(objective.loss, inputs[kStepSigma]),
+                                                 state.status.select(0, train::kStatusLossScale));
         value = result.loss;
         if (train::take_kernel_check(prediction)) check_loss_kernels(objective, inputs, noised, prediction, result,
                                                                      state.status.select(0, train::kStatusLossScale));
@@ -960,8 +1008,12 @@ void prewarm_pool(const std::vector<std::size_t>& sizes, const at::TensorOptions
 // time it waits for the card.
 void run_training_steps(const TrainJob& job, const train::TrainModules& models, const torch::Device& device,
     c10::ScalarType dtype, int begin, int end, int cuda_index,
-    const std::function<StepInputs(const TrainStep&)>& make_inputs, const StepObjective& objective) {
+    const std::function<StepInputs(const TrainStep&)>& make_inputs, const StepObjective& family_objective) {
     const auto& params = job.train();
+    // (the family's objective with the request's loss: the same in the replay)
+    auto objective = family_objective;
+    objective.loss = step_loss(params.noise);
+    if (begin == 0 && training_tuning().kernel_check > 0) train::set_kernel_checks(training_tuning().kernel_check);
     const auto& run = job.run();
     const auto& dataset = *run->dataset;
     for (const auto* model : {models.denoiser, models.clip_l, models.clip_g, models.qwen}) {
@@ -2240,8 +2292,11 @@ std::vector<TrainPlanMode> train_plan_modes(const TrainParams& params, const Gpu
 void replay_training_plan(const TrainDataset& dataset, int begin, int end,
     const TrainOptimizerSpec& optimizer, const TrainState& layout, train::DeviceState& device,
     const std::unordered_map<std::string, const void*>& modules, c10::ScalarType dtype, bool graph,
-    const std::function<StepInputs(const TrainBatchShape&, int)>& meta_inputs, const StepObjective& objective,
-    const TrainParams& params, int checkpoint, int variants = 1) {
+    const std::function<StepInputs(const TrainBatchShape&, int)>& meta_inputs,
+    const StepObjective& family_objective, const TrainParams& params, int checkpoint, int variants = 1) {
+    // (the family's objective with the request's loss: the same in the run)
+    auto objective = family_objective;
+    objective.loss = step_loss(params.noise);
     auto* scope = MetaOperatorPlanningScope::current();
     if (!scope) throw std::logic_error("a training plan replays inside an operator-planning scope");
     if (graph && variants != 1) throw std::logic_error("a captured training step has one input geometry");

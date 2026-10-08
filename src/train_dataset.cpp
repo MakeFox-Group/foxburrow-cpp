@@ -373,6 +373,11 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.noise.min_timestep = field<int>(noise, "min_timestep", 0);
     out.noise.max_timestep = field<int>(noise, "max_timestep", 1000);
     out.noise.p2_gamma = field<double>(noise, "p2_gamma", 0.0);
+    out.noise.loss = field<std::string>(noise, "loss", "l2");
+    out.noise.huber_schedule = field<std::string>(noise, "huber_schedule",
+        out.family == ModelFamily::Anima ? "exponential" : "snr");
+    out.noise.huber_c = field<double>(noise, "huber_c", 0.1);
+    out.noise.huber_scale = field<double>(noise, "huber_scale", 1.0);
     out.noise.logit_mean = field<double>(noise, "logit_mean", out.noise.logit_mean);
     out.noise.logit_std = field<double>(noise, "logit_std", out.noise.logit_std);
     out.noise.mode_scale = field<double>(noise, "mode_scale", out.noise.mode_scale);
@@ -500,6 +505,15 @@ TrainParams parse_train_params(const nlohmann::json& p) {
             bad("noise min_timestep / max_timestep are SDXL's");
         if (out.noise.p2_gamma < 0.0 || out.noise.p2_gamma > 10.0) bad("noise p2_gamma out of range (0 to 10)");
         if (anima && out.noise.p2_gamma > 0.0) bad("noise p2_gamma is SDXL's");
+        const auto& loss = out.noise.loss;
+        if (loss != "l2" && loss != "l1" && loss != "huber" && loss != "smooth_l1")
+            bad("unknown loss '" + loss + "' (l2, l1, huber, smooth_l1)");
+        const auto& schedule = out.noise.huber_schedule;
+        if (schedule != "constant" && schedule != (anima ? "exponential" : "snr"))
+            bad("unknown Huber schedule '" + schedule + (anima ? "' (constant, exponential)" : "' (constant, snr)"));
+        if (!(out.noise.huber_c > 0.0) || out.noise.huber_c > 1.0 || !(out.noise.huber_scale > 0.0)
+            || out.noise.huber_scale > 100.0)
+            bad("noise huber_c (above 0, at most 1) or huber_scale (above 0, at most 100) out of range");
         const auto& weighting = out.noise.weighting;
         if (weighting != "none" && (!anima || (weighting != "sigma_sqrt" && weighting != "cosmap")))
             bad("unknown loss weighting '" + weighting + "'");

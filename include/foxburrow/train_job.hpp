@@ -91,6 +91,13 @@ struct TrainNoiseSpec {
     double multires_discount = 0.3;
     double min_snr_gamma = 5.0;            // SDXL; 0 disables
     double p2_gamma = 0.0;                 // SDXL: P2 weighting (1 + SNR)^-gamma in min-SNR's place; 0 = off
+    // What an element's error costs: l2 | l1 | huber | smooth_l1 (train_loss.hpp).
+    // The Huber kinds' threshold follows the sample's noise level by
+    // huber_schedule: constant | snr (SDXL, its default) | exponential (Anima,
+    // its default); see StepLoss in train_stages.cpp.
+    std::string loss = "l2";
+    std::string huber_schedule = "constant";
+    double huber_c = 0.1, huber_scale = 1.0;
     // SDXL: uniform | logit_normal | cubic_high | cubic_low, over
     // [min_timestep, max_timestep) of the model's thousand levels (see
     // sdxl_training_timestep). Anima: sigmoid | uniform | shift | flux_shift |
@@ -421,6 +428,12 @@ struct TrainingTuning {
     bool pool_trace = false;               // diagnostic: [train-pool] block-size histograms, plan and stage
     bool optimizer_kernel = true;          // the fused optimizer update on a card ([training] optimizer_kernel)
     bool step_digest = false;              // diagnostic: [train-step-digest] of every step's tensors
+    // Diagnostic ([training] kernel_check): this many backward-kernel calls at
+    // the start of EVERY training job are compared with autograd (it was the
+    // first calls after the daemon started, so only the first job was ever
+    // checked). A step's loss kernel comes after its model's kernels: the
+    // count has to cover a whole step to reach it.
+    int kernel_check = 0;
 };
 TrainingTuning& training_tuning();
 

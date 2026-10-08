@@ -64,23 +64,42 @@ __device__ __forceinline__ double block_sum(double value, double* scratch) {
     return scratch[0];
 }
 
-// gradient = (prediction - target) * 2 w_b scale / (elements per sample * batch);
-// partial[block] = sum of w_b (prediction - target)^2 over the block.
+// With d = prediction - target, w_b the sample's weight and c_b its threshold:
+//   L2        loss d^2                          slope 2 d
+//   L1        loss |d|                          slope sign(d)
+//   Huber     loss 2 c (sqrt(d^2 + c^2) - c)    slope 2 c d / sqrt(d^2 + c^2)
+//   SmoothL1  loss 2 (sqrt(d^2 + c^2) - c)      slope 2 d / sqrt(d^2 + c^2)
+// gradient = slope * w_b scale / (elements per sample * batch);
+// partial[block] = sum of w_b loss over the block. (L2 keeps the arithmetic
+// it had as the only kind: a run without the option is unchanged bit for bit.)
 template <typename T>
-__global__ void weighted_mse_kernel(const T* prediction, const float* target, const float* weight,
-                                    const double* scale, long long n, long long per_sample,
-                                    T* gradient, double* partial) {
+__global__ void weighted_loss_kernel(int kind, const T* prediction, const float* target, const float* weight,
+                                     const float* threshold, const double* scale, long long n,
+                                     long long per_sample, T* gradient, double* partial) {
     __shared__ double scratch[kThreads];
     const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
-    double square = 0.0;
+    double value = 0.0;
     if (i < n) {
         const float w = weight ? weight[i / per_sample] : 1.f;
         const float difference = sub(to_f32<T>(prediction[i]), target[i]);
-        const double factor = 2.0 * static_cast<double>(w) * (scale ? *scale : 1.0) / static_cast<double>(n);
-        gradient[i] = from_f32<T>(mul(difference, static_cast<float>(factor)));
-        square = static_cast<double>(w) * static_cast<double>(difference) * static_cast<double>(difference);
+        const double per_element = static_cast<double>(w) * (scale ? *scale : 1.0) / static_cast<double>(n);
+        if (kind == 0) {
+            gradient[i] = from_f32<T>(mul(difference, static_cast<float>(2.0 * per_element)));
+            value = static_cast<double>(w) * static_cast<double>(difference) * static_cast<double>(difference);
+        } else if (kind == 1) {
+            const double slope = difference > 0.f ? 1.0 : difference < 0.f ? -1.0 : 0.0;
+            gradient[i] = from_f32<T>(static_cast<float>(slope * per_element));
+            value = static_cast<double>(w) * fabs(static_cast<double>(difference));
+        } else {
+            const double d = static_cast<double>(difference);
+            const double c = static_cast<double>(threshold[i / per_sample]);
+            const double root = sqrt(d * d + c * c);
+            const double outer = kind == 2 ? 2.0 * c : 2.0;
+            gradient[i] = from_f32<T>(static_cast<float>(root > 0.0 ? outer * d / root * per_element : 0.0));
+            value = static_cast<double>(w) * outer * (root - c);
+        }
     }
-    const double total = block_sum(square, scratch);
+    const double total = block_sum(value, scratch);
     if (threadIdx.x == 0) partial[blockIdx.x] = total;
 }
 
@@ -172,20 +191,37 @@ NoisedInput noise_inputs(Prediction kind, const at::Tensor& x0, const at::Tensor
     return out;
 }
 
-LossGradient weighted_mse(const at::Tensor& prediction, const at::Tensor& target,
-                          const at::Tensor& weight, const at::Tensor& scale) {
+LossGradient weighted_loss(LossKind kind, const at::Tensor& prediction, const at::Tensor& target,
+                           const at::Tensor& weight, const at::Tensor& threshold, const at::Tensor& scale) {
+    const bool thresholded = kind == LossKind::Huber || kind == LossKind::SmoothL1;
     if (prediction.dim() < 2 || prediction.sizes() != target.sizes() || target.scalar_type() != at::kFloat
         || prediction.numel() == 0
         || (weight.defined() && (weight.scalar_type() != at::kFloat || weight.dim() != 1
                                  || weight.size(0) != prediction.size(0)))
+        || (thresholded != threshold.defined())
+        || (threshold.defined() && (threshold.scalar_type() != at::kFloat || threshold.dim() != 1
+                                    || threshold.size(0) != prediction.size(0)))
         || (scale.defined() && (scale.scalar_type() != at::kDouble || scale.numel() != 1)))
-        throw std::logic_error("weighted_mse: expected a prediction and fp32 target [B, ...], fp32 weight [B], "
-                               "fp64 scalar scale");
+        throw std::logic_error("weighted_loss: expected a prediction and fp32 target [B, ...], fp32 weight [B], "
+                               "an fp32 threshold [B] for the Huber kinds only, fp64 scalar scale");
     if (!prediction.is_cuda() && !prediction.is_meta()) {
         const auto shape = per_sample_shape(prediction);
         const auto difference = prediction.to(at::kFloat) - target;
         const auto n = static_cast<double>(prediction.numel());
-        at::Tensor weighted = difference * difference, gradient = difference * (2.0 / n);
+        at::Tensor weighted, gradient;
+        if (kind == LossKind::L2) {
+            weighted = difference * difference;
+            gradient = difference * (2.0 / n);
+        } else if (kind == LossKind::L1) {
+            weighted = difference.abs();
+            gradient = difference.sign() / n;
+        } else {
+            const auto c = threshold.view(shape);
+            const auto root = (difference * difference + c * c).sqrt();
+            const auto outer = kind == LossKind::Huber ? c * 2.0 : at::ones_like(c) * 2.0;
+            weighted = outer * (root - c);
+            gradient = outer * difference / root / n;
+        }
         if (weight.defined()) {
             weighted = weighted * weight.view(shape);
             gradient = gradient * weight.view(shape);
@@ -202,22 +238,24 @@ LossGradient weighted_mse(const at::Tensor& prediction, const at::Tensor& target
     const auto partial = at::empty({static_cast<std::int64_t>(blocks)}, predicted.options().dtype(at::kDouble));
     if (predicted.is_meta()) return out;
     const auto weights = weight.defined() ? weight.contiguous() : at::Tensor();
+    const auto thresholds = threshold.defined() ? threshold.contiguous() : at::Tensor();
     c10::cuda::CUDAGuard guard(predicted.device());
     const auto stream = at::cuda::getCurrentCUDAStream(predicted.device().index()).stream();
     const float* weight_data = weights.defined() ? weights.const_data_ptr<float>() : nullptr;
+    const float* threshold_data = thresholds.defined() ? thresholds.const_data_ptr<float>() : nullptr;
     const double* scale_data = scale.defined() ? scale.const_data_ptr<double>() : nullptr;
     const auto launch = [&](auto element) {
         using T = decltype(element);
-        weighted_mse_kernel<T><<<blocks, kThreads, 0, stream>>>(
+        weighted_loss_kernel<T><<<blocks, kThreads, 0, stream>>>(static_cast<int>(kind),
             reinterpret_cast<const T*>(predicted.const_data_ptr()), wanted.const_data_ptr<float>(),
-            weight_data, scale_data, n, per_sample, reinterpret_cast<T*>(out.gradient.mutable_data_ptr()),
-            partial.mutable_data_ptr<double>());
+            weight_data, threshold_data, scale_data, n, per_sample,
+            reinterpret_cast<T*>(out.gradient.mutable_data_ptr()), partial.mutable_data_ptr<double>());
     };
     switch (predicted.scalar_type()) {
         case at::kBFloat16: launch(__nv_bfloat16{}); break;
         case at::kHalf:     launch(__half{}); break;
         case at::kFloat:    launch(0.f); break;
-        default: throw std::logic_error("weighted_mse: unsupported prediction dtype");
+        default: throw std::logic_error("weighted_loss: unsupported prediction dtype");
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     finish_mse_kernel<<<1, 1, 0, stream>>>(partial.const_data_ptr<double>(), static_cast<int>(blocks), n,

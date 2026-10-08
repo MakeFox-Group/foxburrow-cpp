@@ -192,6 +192,7 @@ private:
         std::shared_ptr<Stage> stage;
         int lane = -1;
         std::vector<torch::Tensor> inputs;
+        bool ahead = false;   // a training job's next segment, replayed while the current one runs
     };
     std::mutex               plan_mu_;        // a leaf: nothing else is taken under it
     std::condition_variable  plan_cv_;        // the workers: a task is queued, or stop

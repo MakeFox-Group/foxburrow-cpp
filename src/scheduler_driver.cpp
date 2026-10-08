@@ -708,13 +708,8 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             build.again.clear();
         }
     }
-    for (const auto& item : pending) {
-        const auto& stage = item.stage;
-        if (!stage) continue;
-        pooled.insert(stage->id());
-        if (item.status != ClaimStatus::Pooled || stage->state() != StageState::Ready) continue;
-        const auto owner = wq.get_job_for_stage(stage->id());
-        if (!owner || terminal_job(owner)) continue;
+    // Queues the replays `stage` still lacks, on the cards it may be placed on.
+    const auto ask = [&](const std::shared_ptr<Stage>& stage, const std::shared_ptr<Job>& owner, bool ahead) {
         const auto pin = owner->pinned_gpu();
         // A training stage is placed on its job's designated card and no
         // other (Gpu::accepts_training_job): a segment's replay takes seconds,
@@ -743,8 +738,40 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 try { inputs = stage->retained_inputs(bus_); } catch (...) { break; }
             }
             asked.insert(card.cuda_index());
-            tasks.push_back({stage, lane, *inputs});
+            tasks.push_back({stage, lane, *inputs, ahead});
         }
+    };
+    for (const auto& item : pending) {
+        const auto& stage = item.stage;
+        if (!stage) continue;
+        pooled.insert(stage->id());
+        if (item.status != ClaimStatus::Pooled || stage->state() != StageState::Ready) continue;
+        const auto owner = wq.get_job_for_stage(stage->id());
+        if (!owner || terminal_job(owner)) continue;
+        ask(stage, owner, /*ahead=*/false);
+    }
+    // THE NEXT TRAINING SEGMENT IS REPLAYED WHILE THE CURRENT ONE RUNS. A
+    // segment's replay is seconds (it replays an optimiser step for every
+    // batch shape in the segment's own order, so no two segments share one),
+    // and asked for only when the segment became ready it left the job's card
+    // idle for that long at every boundary: 8 s after each 23 s of an SDXL
+    // job's steps (glucose, 2026-10-08). A segment reads nothing a stage
+    // before it publishes (its state is the job's), so its plan can be built
+    // as soon as the job's first segment is running; it is then placed the
+    // moment it is ready.
+    for (const auto& job : wq.list_jobs()) {
+        if (job->kind() != JobKind::Train || terminal_job(job)) continue;
+        bool running = false;
+        std::shared_ptr<Stage> next;
+        for (const auto& stage : wq.stages_of(job->id())) {
+            if (!stage || stage->sched_class() != SchedulingClass::Train) continue;
+            const bool segment = stage->op_tag().ends_with("_segment");
+            if (segment && stage->state() == StageState::Running) running = true;
+            if (segment && stage->state() == StageState::Pending && !next) next = stage;
+        }
+        if (!running || !next) continue;
+        pooled.insert(next->id());
+        ask(next, job, /*ahead=*/true);
     }
     std::erase_if(plan_asked_, [&](const auto& entry) { return !pooled.count(entry.first); });
 
@@ -840,7 +867,10 @@ void SchedulerDriver::plan_worker() {
         // was queued has no use for it: seconds of a segment's replay, and the
         // stage's inputs held for as long)
         const auto owner = WorkQueue::instance().get_job_for_stage(id);
-        const bool wanted = task.stage->state() == StageState::Ready && owner && !terminal_job(owner);
+        // (a training segment replayed ahead of its turn is still pending)
+        const auto state = task.stage->state();
+        const bool wanted = (state == StageState::Ready || (task.ahead && state == StageState::Pending))
+            && owner && !terminal_job(owner);
         if (wanted) {
             try {
                 (void)task.stage->resource_plans_for_inputs(Gpus::instance().lane(task.lane).card(), task.inputs);
@@ -855,6 +885,7 @@ void SchedulerDriver::plan_worker() {
         if (elapsed > 250.0 || !failure.empty())
             spdlog::info("[plan-build] stage={} op={} cuda={} elapsed_ms={:.0f}{}{}", id, op, cuda, elapsed,
                          failure.empty() ? "" : " failed: ", failure);
+        const bool task_ahead = task.ahead;
         task = {};   // the stage and its inputs are let go outside the lock
         bool wake_tick = false;
         lock.lock();
@@ -869,7 +900,12 @@ void SchedulerDriver::plan_worker() {
                 // enough throws in a row, the card is given up for the stage
                 // (start_plan_builds).
                 build.cards.erase(cuda);
-                if (!failure.empty() && ++build.failures[cuda] >= kPlanReplayAttempts) {
+                if (task_ahead) {
+                    // A replay made ahead of the stage's turn is a saving, not
+                    // the stage's fate: neither counted nor asked again.
+                    // Placement replays the stage itself when it is ready,
+                    // and the error, if it is a real one, is raised there.
+                } else if (!failure.empty() && ++build.failures[cuda] >= kPlanReplayAttempts) {
                     build.given_up.insert(cuda);   // (stays asked: not queued again)
                     build.error = failure;
                 } else {

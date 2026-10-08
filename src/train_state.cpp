@@ -787,6 +787,13 @@ void load_initial_adapter(const TrainParams& params, TrainState& state, const st
     if (!file) throw std::runtime_error("the LoRA to continue from cannot be read");
     std::set<std::string> present;
     for (const auto& key : file->keys()) present.insert(key);
+    // A LoRA is the difference from one base model (a DoRA's magnitudes are
+    // that model's weight norms outright): one that names its base continues
+    // on that base only.
+    if (const auto base = file->metadata().find("ss_base_model");
+        base != file->metadata().end() && !base->second.empty() && base->second != params.model)
+        throw std::runtime_error("the LoRA to continue from was trained on " + base->second
+            + ", this request trains on " + params.model + ": continue it on the model it was trained on");
     // Every trained tensor from the tensor of its own name: a LoRA of another
     // rank, type, scale or set of layers is not this adapter, and is refused
     // whole rather than continued in part. That holds both ways: a tensor of
@@ -796,7 +803,11 @@ void load_initial_adapter(const TrainParams& params, TrainState& state, const st
     for (const auto& adapter : state.adapters) {
         const auto key = adapter.stem + ".alpha";
         expected.insert(key);
-        if (!present.count(key)) continue;
+        // (a file without it means alpha = rank by convention, which this
+        // adapter's alpha may not be: the scale must be stated to be continued)
+        if (!present.count(key))
+            throw std::runtime_error("the LoRA to continue from has no '" + key
+                + "': the scale it was trained with is not recorded");
         const double alpha = file->materialize(key).to(torch::kFloat32).item<float>();
         if (std::abs(alpha - adapter.alpha) > 1e-3 * std::max(1.0, std::abs(adapter.alpha)))
             throw std::runtime_error("the LoRA to continue from was trained with alpha "
@@ -815,6 +826,9 @@ void load_initial_adapter(const TrainParams& params, TrainState& state, const st
         if (value.sizes().vec() != slot.shape)
             throw std::runtime_error("the LoRA to continue from has another shape for '" + slot.key
                 + "': it was trained with other adapter settings (rank or type)");
+        if (!torch::isfinite(value).all().item<bool>())
+            throw std::runtime_error("the LoRA to continue from has values that are not numbers in '"
+                + slot.key + "'");
         state.params.narrow(0, slot.offset, elements(slot.shape)).view(slot.shape).copy_(value);
     }
     // The optimizer starts from these weights as it would from fresh ones

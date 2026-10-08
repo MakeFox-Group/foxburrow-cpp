@@ -16,20 +16,24 @@
 namespace foxburrow::train {
 
 // The frozen models of one family a request may adapt. The text encoders are
-// given only when the request trains them (SDXL's `te` target).
+// given only when the request trains them (the `te` target: SDXL's two CLIP
+// encoders, Anima's Qwen3).
 struct TrainModules {
     torch::nn::Module* denoiser = nullptr;
     torch::nn::Module* clip_l = nullptr;
     torch::nn::Module* clip_g = nullptr;
+    torch::nn::Module* qwen = nullptr;
 };
 
 // Whether the request puts adapters on the text encoders, so that they run
 // inside every step instead of once into a cache.
 bool trains_text_encoders(const TrainParams& params);
-// Whether the request puts adapters on Anima's LLM adapter (the `llm` target),
-// so that the cross-attention context is computed inside every step from the
-// cached text-encoder rows instead of once into a cache.
+// Whether the request puts adapters on Anima's LLM adapter (the `llm` target).
 bool trains_llm_adapter(const TrainParams& params);
+// Whether an Anima request's cross-attention context is computed inside every
+// step instead of once into a cache: it trains the text encoder (from each
+// caption's token ids) or the LLM adapter (from the cached text-encoder rows).
+bool anima_text_in_step(const TrainParams& params);
 
 // Decides which modules get an adapter and lays every trainable tensor out in
 // the flat vector. Uses shapes only, so it gives the same answer for the Meta

@@ -437,8 +437,8 @@ TrainParams parse_train_params(const nlohmann::json& p) {
             bad("unknown adapter target '" + target + "'");
         if (target == "llm" && out.family != ModelFamily::Anima)
             bad("the llm adapter target exists only for Anima");
-        if (target == "te" && out.family != ModelFamily::SDXL)
-            bad("the te adapter target exists only for SDXL");
+        if (target == "te" && out.family != ModelFamily::SDXL && out.family != ModelFamily::Anima)
+            bad("the te adapter target exists only for SDXL and Anima");
         if (target == "conv" && out.family != ModelFamily::SDXL)
             bad("the conv adapter target exists only for SDXL");
         if (target == "conv" && out.adapter.type != "lora" && out.adapter.type != "locon")

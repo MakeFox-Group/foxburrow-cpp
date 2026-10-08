@@ -104,4 +104,13 @@ ComponentStore<Qwen3Model>::Loaded load_diffusion_qwen3(
         }, copy_lane);
 }
 
+Qwen3Model make_diffusion_qwen3_shape(ModelFamily family, c10::ScalarType dtype) {
+    const auto geometry = diffusion_qwen3_geometry(family);
+    ShapeModuleConstructionScope shape;
+    Qwen3Model model(geometry.vocabulary, geometry.hidden, geometry.layers,
+        geometry.heads, geometry.kv_heads, geometry.head_width, geometry.intermediate);
+    model->to(torch::kMeta, dtype);
+    return model;
+}
+
 }  // namespace foxburrow

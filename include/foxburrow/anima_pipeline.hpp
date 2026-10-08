@@ -73,6 +73,11 @@ class  QwenImageVAEImpl;  struct QwenImageVAE;
 // The DiT of a prepared Anima model as a shape-only (Meta) module, for layout
 // queries that need its layers but none of its weights.
 AnimaDiT make_anima_dit_shape(const PreparedGenerateHost& prepared);
+// What Anima's text encoder gives the DiT's LLM adapter for a row of Qwen3
+// token ids [1, N]: the last layer's hidden states through the final norm.
+// The one expression of it: generation's text encode and a training step that
+// runs the text encoder both call this, so the two cannot drift apart.
+torch::Tensor anima_text_hidden(Qwen3Model& qwen, const torch::Tensor& ids);
 
 class AnimaPipeline : public Pipeline {
 public:
@@ -99,9 +104,10 @@ public:
     static std::vector<StageResourcePlan> component_plans(const Stage& stage, const Gpu& card,
         const GenerateParams& req, int width, int height, const ComponentPlanRequest& components);
 
-    // Training support: the shared-copy guard of the resident DiT, and the
-    // VAE encode generation's image stages use.
+    // Training support: the shared-copy guards of the resident DiT and text
+    // encoder, and the VAE encode generation's image stages use.
     std::shared_ptr<std::shared_mutex> dit_mutex() const;
+    std::shared_ptr<std::shared_mutex> qwen_mutex() const;
     torch::Tensor encode_latent(const torch::Tensor& img_pm1);
 
     ModelFamily family() const override { return ModelFamily::Anima; }

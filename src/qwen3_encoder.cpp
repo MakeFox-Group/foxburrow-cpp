@@ -10,6 +10,7 @@
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/state_dict_loader.hpp"
+#include "foxburrow/train_autograd.hpp"   // CheckpointingScope: a training step that runs this encoder
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -653,7 +654,19 @@ torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids)
 
     if (!streamer_.enabled() || !prefetcher_) {
         for (std::size_t i = 0; i < N; ++i) {
-            h = layers[i]->as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
+            auto* layer = layers[i]->as<Qwen3DecoderLayerImpl>();
+            // A training step that runs the text encoder (Anima's `te`
+            // adapter target) checkpoints its layers as its plan checkpoints
+            // the denoiser's blocks: only the layer's input stays alive, and
+            // the layer runs again during backward.
+            if (train::CheckpointingScope::applies(i) && at::GradMode::is_enabled()) {
+                h = train::checkpoint_block("qwen3_layer", *layer, {h},
+                    [layer, cos = cos, sin = sin](const std::vector<at::Tensor>& inputs) {
+                        return layer->forward(inputs[0], cos, sin);
+                    });
+                continue;
+            }
+            h = layer->forward(h, cos, sin);
         }
         (void)B;
         return h;

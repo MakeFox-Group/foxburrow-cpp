@@ -89,17 +89,22 @@ std::pair<std::int64_t, std::int64_t> lokr_split(std::int64_t dimension, int fac
 }  // namespace
 
 bool trains_text_encoders(const TrainParams& params) {
-    return params.family == ModelFamily::SDXL && wants(params, "te");
+    return (params.family == ModelFamily::SDXL || params.family == ModelFamily::Anima) && wants(params, "te");
 }
 
 bool trains_llm_adapter(const TrainParams& params) {
     return params.family == ModelFamily::Anima && wants(params, "llm");
 }
 
+bool anima_text_in_step(const TrainParams& params) {
+    return params.family == ModelFamily::Anima && (wants(params, "te") || wants(params, "llm"));
+}
+
 std::string adapter_key(const TrainAdapterEntry& entry) {
     switch (entry.component) {
         case TrainComponent::ClipL: return "te1:" + entry.module;
         case TrainComponent::ClipG: return "te2:" + entry.module;
+        case TrainComponent::Qwen3: return "te:" + entry.module;
         default: return entry.module;
     }
 }
@@ -215,13 +220,28 @@ void layout_adapters(const TrainModules& modules, const TrainParams& params, Tra
     // The text encoders (SDXL `te`): every attention projection and MLP
     // linear of both, under the names the LoRA loader reads them by. CLIP-G
     // keeps q, k and v as one fused projection; they are three adapters.
-    if (trains_text_encoders(params)) {
+    const auto underscored = [](std::string path) {
+        std::replace(path.begin(), path.end(), '.', '_');
+        return path;
+    };
+    // Anima's text encoder (`te`): the four attention projections and the
+    // three MLP linears of every Qwen3 layer, under the names the reference
+    // trainer writes and the generator reads them by ("lora_te_" and the
+    // module's path). Every layer: Anima reads the last one's output. After
+    // the denoiser's, so a request without `te` lays out as it always did.
+    if (trains_text_encoders(params) && params.family == ModelFamily::Anima) {
+        if (!modules.qwen)
+            throw std::logic_error("text-encoder adapters were requested without the text encoder");
+        for (const auto& item : modules.qwen->named_modules()) {
+            auto* linear = dynamic_cast<nn::LinearImpl*>(item.value().get());
+            if (!linear || item.key().rfind("layers.", 0) != 0) continue;
+            add_linear(TrainComponent::Qwen3, item.key(), "lora_te_" + underscored(item.key()),
+                       linear->in_features_, linear->out_features_);
+        }
+    }
+    if (trains_text_encoders(params) && params.family == ModelFamily::SDXL) {
         if (!modules.clip_l || !modules.clip_g)
             throw std::logic_error("text-encoder adapters were requested without the text encoders");
-        const auto underscored = [](std::string path) {
-            std::replace(path.begin(), path.end(), '.', '_');
-            return path;
-        };
         const auto* clip_l = dynamic_cast<const CLIPLEncoderImpl*>(modules.clip_l);
         if (!clip_l) throw std::logic_error("text-encoder adapters were given a CLIP-L of another type");
         const int last_clip_l_layer = clip_l->num_layers_ - 1;
@@ -565,6 +585,7 @@ std::unordered_map<std::string, const void*> adapter_modules(const TrainModules&
     resolve(modules.denoiser, "");
     resolve(modules.clip_l, "te1:");
     resolve(modules.clip_g, "te2:");
+    resolve(modules.qwen, "te:");
     for (const auto& [path, module] : wanted)
         if (!module) throw std::logic_error("training adapter target is missing from the model: " + path);
     return wanted;

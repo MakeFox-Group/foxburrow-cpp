@@ -4,6 +4,7 @@
 #include "foxburrow/train_job.hpp"
 
 #include "foxburrow/anima_pipeline.hpp"
+#include "foxburrow/diffusion_text_model.hpp"   // the text encoder's shape twin (Anima's `te` target)
 #include "foxburrow/anima_text.hpp"
 #include "foxburrow/cosmos_dit.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -963,7 +964,7 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
     const auto& params = job.train();
     const auto& run = job.run();
     const auto& dataset = *run->dataset;
-    for (const auto* model : {models.denoiser, models.clip_l, models.clip_g}) {
+    for (const auto* model : {models.denoiser, models.clip_l, models.clip_g, models.qwen}) {
         if (!model) continue;
         for (const auto& parameter : model->parameters())
             if (parameter.requires_grad())
@@ -1376,6 +1377,7 @@ public:
         std::vector<std::vector<std::size_t>> anima_variants;
         std::size_t anima_empty = 0;
         std::vector<std::pair<std::size_t, std::size_t>> anima_samples;
+        std::vector<TrainRun::AnimaTextRow> anima_rows;   // (Anima `te`: token rows, in place of a text cache)
         // What the caches will hold, for the funding below.
         std::size_t latent_channels = 0, latent_element = 0, text_bytes = 0;
         if (params.family == ModelFamily::SDXL) {
@@ -1437,7 +1439,13 @@ public:
             const auto host = identity ? identity->snapshot() : nullptr;
             if (!host) throw std::logic_error("training preparation preceded base model preparation");
             auto shape = make_anima_dit_shape(*host);
-            train::layout_adapters(*shape, params, state);
+            // (with the `te` target the text encoder's linears are laid out
+            // too, after the DiT's)
+            Qwen3Model qwen_shape{nullptr};
+            if (train::trains_text_encoders(params))
+                qwen_shape = make_diffusion_qwen3_shape(ModelFamily::Anima, c10::kBFloat16);
+            train::layout_adapters(train::TrainModules{&*shape, nullptr, nullptr,
+                                                       qwen_shape ? &*qwen_shape : nullptr}, params, state);
             train::initialise_state(state, params.optimizer, params.seed);
             load_starting_point(params, state);
             // One prompt list: the empty caption, every caption variant, then
@@ -1463,15 +1471,30 @@ public:
                 anima_samples.emplace_back(positive, indices.at(next++));
             }
             // fp32 latents of 16 channels; per distinct prompt its text rows
-            // (Qwen3 states in bf16, T5 ids and weights) and, unless the LLM
-            // adapter runs in the step, its context padded to 512 tokens.
+            // (Qwen3 states in bf16, or with the text encoder in the step its
+            // Qwen3 token ids; T5 ids and weights) and, unless the context is
+            // computed in the step, its context padded to 512 tokens.
             latent_channels = 16;
             latent_element = sizeof(float);
-            const bool llm = train::trains_llm_adapter(params);
+            const bool text_encoder = train::trains_text_encoders(params);
+            const bool in_step = train::anima_text_in_step(params);
             for (const auto& prompt : anima_prompts->prompts) {
-                text_bytes += prompt.qwen_ids.size() * 1024 * 2
+                text_bytes += prompt.qwen_ids.size() * (text_encoder ? sizeof(std::int64_t) : 1024 * 2)
                     + prompt.t5_ids.size() * (sizeof(std::int64_t) + sizeof(float));
-                if (!llm) text_bytes += std::max<std::size_t>(prompt.t5_ids.size(), 512) * 1024 * 2;
+                if (!in_step) text_bytes += std::max<std::size_t>(prompt.t5_ids.size(), 512) * 1024 * 2;
+            }
+            // With the text encoder in the step there is no text cache stage:
+            // a prompt's rows are its token ids, made here.
+            if (text_encoder) {
+                for (const auto& prompt : anima_prompts->prompts) {
+                    if (prompt.qwen_ids.empty())
+                        throw std::logic_error("Anima prompt has no Qwen3 tokens; prepare_anima_text pads to one");
+                    TrainRun::AnimaTextRow row;
+                    row.ids = torch::tensor(prompt.qwen_ids, torch::kInt64).unsqueeze(0);
+                    row.t5 = torch::tensor(prompt.t5_ids, torch::kInt64).unsqueeze(0);
+                    row.t5w = torch::tensor(prompt.t5_weights, torch::kFloat32).unsqueeze(0);
+                    anima_rows.push_back(std::move(row));
+                }
             }
         } else {
             throw std::runtime_error("training for this model family is not implemented");
@@ -1501,6 +1524,7 @@ public:
         run->anima_variant_prompt = std::move(anima_variants);
         run->anima_empty_prompt = anima_empty;
         run->anima_sample_prompt = std::move(anima_samples);
+        if (!anima_rows.empty()) run->anima_text_rows = std::move(anima_rows);
         run->state = std::move(state);
         run->host_funding = std::move(funding);
         spdlog::info("[train] job={} prepared images={} buckets={} steps={} adapters={} parameters={} "
@@ -1802,6 +1826,35 @@ private:
     CLIPLEncoder clip_l_{nullptr};
     CLIPGEncoder clip_g_{nullptr};
     LoraScope access_l_, access_g_;
+};
+
+// Anima's text encoder, resident for a stage that runs it with the training
+// adapters bound (the `te` adapter target). Loaded as the stage's committed
+// plan describes it (resident, the request's empty adapter stack: the shared
+// copy a generation without LoRAs uses), read-shared, and let go at the end.
+class ResidentAnimaQwen {
+public:
+    explicit ResidentAnimaQwen(AnimaPipeline& pipeline) : pipeline_(pipeline) {
+        pipeline_.release_qwen_handle();
+        qwen_ = pipeline_.load_qwen();
+        if (qwen_->streamer_.enabled()) throw std::logic_error("training requires a resident text encoder");
+        for (const auto& module : qwen_->modules(/*include_self=*/false))
+            if (const auto* linear = dynamic_cast<const nn::LinearImpl*>(module.get()); linear && !linear->loras.empty())
+                throw std::logic_error("training requires a text encoder without adapters of its own");
+        guard_.emplace(pipeline_.qwen_mutex(), pipeline_.device(), SharedModuleGuard::Mode::Shared);
+        record_module_stream(*qwen_, pipeline_.device());
+    }
+    ~ResidentAnimaQwen() {
+        guard_.reset();
+        pipeline_.release_qwen_handle();
+    }
+    ResidentAnimaQwen(const ResidentAnimaQwen&) = delete;
+    ResidentAnimaQwen& operator=(const ResidentAnimaQwen&) = delete;
+    Qwen3Model& qwen() { return qwen_; }
+private:
+    AnimaPipeline& pipeline_;
+    Qwen3Model qwen_{nullptr};
+    std::optional<SharedModuleGuard> guard_;
 };
 
 // What a plan that also holds both encoders adds to one that holds the UNet:
@@ -2115,10 +2168,11 @@ std::vector<TrainPlanMode> train_plan_modes(const TrainParams& params, const Gpu
                                             std::size_t graph_shapes) {
     std::vector<TrainPlanMode> modes;
     if (params.deterministic) return {{false, 1, 0}};
-    // (No captured step with Anima's LLM adapter in it: the text rows a step
-    // reads are as long as its captions, and a graph's inputs are fixed. And
+    // (No captured step with Anima's text encoder or LLM adapter in it: the
+    // text rows a step reads are as long as its captions, and a graph's inputs
+    // are fixed. And
     // none once the card has built its lifetime's worth of graphs.)
-    const bool graphs = training_tuning().cuda_graph && !train::trains_llm_adapter(params) && graph_shapes > 0
+    const bool graphs = training_tuning().cuda_graph && !train::anima_text_in_step(params) && graph_shapes > 0
         && train_graphs_available(card.cuda_index(), graph_shapes) && !train_graph_failed(params);
     if (graphs)
         for (const int period : kCheckpointPeriods) modes.push_back({true, period, 0});
@@ -2910,6 +2964,52 @@ std::vector<StageResourcePlan> with_anima_dit_weights(std::vector<StageResourceP
     return plans;
 }
 
+// What a stage that also keeps Anima's text encoder on its card (the `te`
+// adapter target: the encoder runs inside the stage) adds to one that keeps
+// the DiT: the encoder's resident bytes and upload, as its own text plan
+// declares them for the same source (from the source's header, like every
+// text plan), and the adapter stack its load reads (the request's: none).
+// Empty until the base model's preparation has published that stack.
+std::optional<StageResourcePlan> anima_text_encoder_residency(const Stage& stage, const Gpu& card,
+                                                             const PreparedGenerateHost& host) {
+    if (!host.text_lora_factors || !host.text_lora_factors->snapshot()) return std::nullopt;
+    // (a text plan wants a prompt layout; the residency does not depend on it)
+    auto layout = std::make_shared<PreparedAnimaText>();
+    layout->prompts.push_back(PreparedAnimaPrompt{{}, {0}, {0}, {1.0f}});
+    layout->qwen_tokens = layout->t5_tokens = 1;
+    auto textual = host;
+    textual.anima_text = std::move(layout);
+    const auto text = diffusion_text_resource_plans(stage, card, textual);
+    const auto resident = std::find_if(text.begin(), text.end(), [](const StageResourcePlan& plan) {
+        return plan.complete && !plan.streamed;
+    });
+    if (resident == text.end()) throw std::logic_error("Anima text-encoder plan has no resident alternative");
+    return *resident;
+}
+
+// The components a stage that runs the DiT keeps on its card.
+std::vector<ModelSubkind> anima_training_components(bool text_encoder) {
+    if (text_encoder) return {ModelSubkind::AnimaDit, ModelSubkind::AnimaQwen3};
+    return {ModelSubkind::AnimaDit};
+}
+
+// Added to every alternative per call, never cached: it owns prepared host
+// weights (see with_anima_dit_weights).
+std::vector<StageResourcePlan> with_anima_text_encoder(std::vector<StageResourcePlan> plans,
+                                                       const StageResourcePlan& residency) {
+    for (auto& plan : plans) {
+        plan.retained_components.insert(plan.retained_components.end(), residency.retained_components.begin(),
+                                        residency.retained_components.end());
+        plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
+                                                           residency.resident_weights_bytes);
+        plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, residency.initial_h2d_bytes);
+        plan.transient_load_bytes = std::max(plan.transient_load_bytes, residency.transient_load_bytes);
+        plan.prepared_models.insert(plan.prepared_models.end(), residency.prepared_models.begin(),
+                                    residency.prepared_models.end());
+    }
+    return plans;
+}
+
 std::string anima_plan_key(const Gpu& card, const PreparedGenerateHost& host, const std::string& what) {
     std::string key = card.uuid() + ":" + what;
     for (const auto& source : {host.bundle.primary, host.bundle.text_encoder, host.bundle.vae})
@@ -2964,7 +3064,7 @@ public:
             rows.push_back({
                 transfer_prepared_tensor(cond.qh.narrow(1, prompt.qwen_offset, qwen).contiguous(), cpu),
                 transfer_prepared_tensor(cond.t5.narrow(1, prompt.t5_offset, t5).contiguous(), cpu),
-                transfer_prepared_tensor(cond.t5w.narrow(1, prompt.t5_offset, t5).contiguous(), cpu)});
+                transfer_prepared_tensor(cond.t5w.narrow(1, prompt.t5_offset, t5).contiguous(), cpu), {}});
         }
         std::lock_guard lock(run->mu);
         run->anima_text_rows = std::move(rows);
@@ -3179,25 +3279,31 @@ StepObjective anima_objective(AnimaDiT& dit) {
 // ---------------------------------------------------------------------------
 constexpr std::size_t kAnimaTextRowInputs = 3;
 
-// The contexts of text rows starting at inputs[first], one sample each.
-at::Tensor anima_contexts(AnimaDiT& dit, const StepInputs& inputs, std::size_t first, std::int64_t batch) {
+// The contexts of text rows starting at inputs[first], one sample each. With
+// the text encoder in the step (`qwen` given: Anima's `te` adapter target) a
+// sample's first row is its Qwen3 token ids and the encoder runs here, with
+// the step's adapters bound, exactly as generation's text encode runs it
+// (anima_text_hidden); without, it is the cached hidden states.
+at::Tensor anima_contexts(AnimaDiT& dit, Qwen3Model* qwen, const StepInputs& inputs, std::size_t first,
+                          std::int64_t batch) {
     if (inputs.size() != first + kAnimaTextRowInputs * static_cast<std::size_t>(batch))
-        throw std::logic_error("Anima LLM-adapter step expects three text inputs per sample");
+        throw std::logic_error("Anima in-step text expects three text inputs per sample");
     std::vector<at::Tensor> contexts;
     for (std::int64_t row = 0; row < batch; ++row) {
         const auto at_row = first + kAnimaTextRowInputs * static_cast<std::size_t>(row);
-        contexts.push_back(dit->compute_context(inputs[at_row], inputs[at_row + 1], inputs[at_row + 2]));
+        const auto hidden = qwen ? anima_text_hidden(*qwen, inputs[at_row]) : inputs[at_row];
+        contexts.push_back(dit->compute_context(hidden, inputs[at_row + 1], inputs[at_row + 2]));
     }
     return contexts.size() == 1 ? contexts.front() : at::cat(contexts, 0);
 }
 
-StepObjective anima_llm_objective(AnimaDiT& dit) {
+StepObjective anima_text_objective(AnimaDiT& dit, Qwen3Model* qwen) {
     StepObjective objective;
     objective.kind = train::Prediction::Flow;
     objective.input_dtype = at::kFloat;
-    objective.predict = [&dit](const at::Tensor& noised, const StepInputs& inputs) {
+    objective.predict = [&dit, qwen](const at::Tensor& noised, const StepInputs& inputs) {
         return dit->forward_with_context(noised, inputs[kStepSigma],
-                                         anima_contexts(dit, inputs, kStepCommon, noised.size(0)));
+                                         anima_contexts(dit, qwen, inputs, kStepCommon, noised.size(0)));
     };
     // (After the common four the inputs are three per sample, not rows.)
     objective.slice = [](const StepInputs& inputs, std::int64_t first, std::int64_t count, std::int64_t) {
@@ -3220,21 +3326,36 @@ AnimaTextLengths anima_text_lengths(const PreparedAnimaText& prompts, std::size_
     return {static_cast<std::int64_t>(prepared.qwen_ids.size()), static_cast<std::int64_t>(prepared.t5_ids.size())};
 }
 
-// Meta text rows of one sample at `lengths`, in the order a step carries them.
-void append_meta_text_rows(StepInputs& inputs, const AnimaTextLengths& lengths) {
+// Meta text rows of one sample at `lengths`, in the order a step carries them:
+// with `ids` the Qwen3 token ids (the text encoder runs in the step), else its
+// hidden states.
+void append_meta_text_rows(StepInputs& inputs, const AnimaTextLengths& lengths, bool ids) {
     const auto meta = at::TensorOptions().device(at::kMeta);
-    inputs.push_back(at::empty({1, lengths.first, 1024}, meta.dtype(at::kBFloat16)));
+    if (ids) inputs.push_back(at::empty({1, lengths.first}, meta.dtype(at::kLong)));
+    else inputs.push_back(at::empty({1, lengths.first, 1024}, meta.dtype(at::kBFloat16)));
     inputs.push_back(at::empty({1, lengths.second}, meta.dtype(at::kLong)));
     inputs.push_back(at::empty({1, lengths.second}, meta.dtype(at::kFloat)));
 }
 
-// A sample's text rows on the card, likewise.
+// A sample's text rows on the card, likewise (a row holds one or the other).
 void append_text_rows(StepInputs& inputs, const TrainRun::AnimaTextRow& row, const torch::Device& device) {
-    if (!row.qh.defined() || !row.t5.defined() || !row.t5w.defined())
-        throw std::logic_error("Anima LLM-adapter step lost its cached text rows");
-    inputs.push_back(transfer_prepared_tensor(row.qh, device));
+    const auto& first = row.ids.defined() ? row.ids : row.qh;
+    if (!first.defined() || !row.t5.defined() || !row.t5w.defined())
+        throw std::logic_error("Anima in-step text lost its text rows");
+    inputs.push_back(transfer_prepared_tensor(first, device));
     inputs.push_back(transfer_prepared_tensor(row.t5, device));
     inputs.push_back(transfer_prepared_tensor(row.t5w, device));
+}
+
+// Declares the text encoder's attention geometries for every Qwen3 length in
+// `lengths`, as declare_llm_adapter_geometries below does the LLM adapter's
+// (the encoder is run once at each length; its layers share one geometry).
+void declare_qwen_geometries(Qwen3Model& qwen, const std::set<std::int64_t>& lengths) {
+    train::StageThreadAutograd autograd;
+    MetaAllocationTraceScope pool(512, true);
+    const auto meta = at::TensorOptions().device(at::kMeta);
+    for (const auto length : lengths)
+        [[maybe_unused]] const auto hidden = anima_text_hidden(qwen, at::empty({1, length}, meta.dtype(at::kLong)));
 }
 
 // Declares the LLM adapter's attention geometries for every text length in
@@ -3254,14 +3375,14 @@ void declare_llm_adapter_geometries(AnimaDiT& dit, const std::set<AnimaTextLengt
 class AnimaTrainSegmentStage final : public Stage {
 public:
     AnimaTrainSegmentStage(JobId job, SchedulingClass scheduling, ModelRef model,
-                           const std::vector<OutputRef>& after, int begin, int end)
+                           const std::vector<OutputRef>& after, int begin, int end, bool text_encoder)
         : Stage(std::move(job), "train_anima_segment", scheduling, std::move(model)),
-          begin_(begin), end_(end) {
+          begin_(begin), end_(end), text_encoder_(text_encoder) {
         for (const auto& ref : after) declare_after(ref);
     }
     StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return identity_keys(*this, {ModelSubkind::AnimaDit});
+        return identity_keys(*this, anima_training_components(text_encoder_));
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
@@ -3281,11 +3402,20 @@ public:
         const auto shape_key = train_segment_shape_key(dataset, begin_, end_);
         const auto request = train_request(*job, this);
         const auto& params = job->train();
-        // With the LLM adapter in the step: the text lengths of every caption
-        // a step may read (the empty one included). Two input sets bound them
-        // all: the longest of each, and the longest Qwen3 row with the
-        // shortest T5 row, whose context has the most padding appended.
-        const bool llm = train::trains_llm_adapter(params);
+        // With the context computed in the step (the text encoder or the LLM
+        // adapter trains): the text lengths of every caption a step may read
+        // (the empty one included). Two input sets bound them all: the
+        // longest of each, and the longest Qwen3 row with the shortest T5
+        // row, whose context has the most padding appended. (The text
+        // encoder's activations grow with the Qwen3 row, longest in both.)
+        const bool llm = train::anima_text_in_step(params);
+        const bool te = text_encoder_;
+        // The text encoder's residency, added to the cached plans per call.
+        std::optional<StageResourcePlan> encoder;
+        if (te) {
+            encoder = anima_text_encoder_residency(*this, card, *host);
+            if (!encoder) return {};
+        }
         std::set<AnimaTextLengths> lengths;
         if (llm) {
             std::lock_guard lock(job->run()->mu);
@@ -3305,14 +3435,20 @@ public:
             }
             most_padded.first = longest.first;
         }
-        return with_anima_dit_weights(cached_resource_plans(anima_plan_key(card, *host, "train-segment" + shape_key
-            + ":" + params.adapter.type + ":" + std::to_string(params.adapter.rank) + ":llm=" + std::to_string(llm)), [&] {
+        auto cached = cached_resource_plans(anima_plan_key(card, *host, "train-segment" + shape_key
+            + ":" + params.adapter.type + ":" + std::to_string(params.adapter.rank) + ":llm=" + std::to_string(llm)
+            + ":te=" + std::to_string(te)), [&] {
             std::vector<StageResourcePlan> alternatives;
+            // The text encoder's shape twin, made outside the replay so that
+            // its weights are not counted as the stage's activations (the
+            // DiT's twin is made the same way, by the planning pipeline).
+            Qwen3Model qwen{nullptr};
+            if (te) qwen = make_diffusion_qwen3_shape(ModelFamily::Anima, c10::kBFloat16);
             for (const auto& [graph, checkpoint, micro] : train_plan_modes(params, card,
                      train_graph_shapes(dataset, begin_, end_).size())) {
             AnimaPipeline::ComponentPlanRequest components;
             components.label = op_tag() + kCheckpointTag + std::to_string(checkpoint)
-                + kGraphTag + (graph ? "1" : "0") + kMicroTag + std::to_string(micro);
+                + kGraphTag + (graph ? "1" : "0") + kMicroTag + std::to_string(micro) + (te ? ":te=1" : "");
             components.dit = true;
             components.record_gradients = true;
             components.resident_only = true;
@@ -3323,7 +3459,8 @@ public:
                 MicroBatchScope micro_batches(micro);
                 train::DeterministicScope deterministic(params.deterministic);
                 auto dit = pipeline.load_dit();
-                const auto modules = train::adapter_modules(*dit, layout);
+                const auto modules = train::adapter_modules(
+                    train::TrainModules{&*dit, nullptr, nullptr, te ? &*qwen : nullptr}, layout);
                 const auto meta = at::TensorOptions().device(at::kMeta);
                 auto device = train::make_meta_state(layout, params.optimizer);
                 train::prepare_dora(layout, params.optimizer, device, modules,
@@ -3339,19 +3476,25 @@ public:
                         return inputs;
                     }
                     for (std::int64_t row = 0; row < batch; ++row)
-                        append_meta_text_rows(inputs, variant == 0 ? longest : most_padded);
+                        append_meta_text_rows(inputs, variant == 0 ? longest : most_padded, te);
                     return inputs;
                 };
                 if (llm) {
-                    // Every caption's own lengths, for the adapter's attention.
+                    // Every caption's own lengths, for the adapter's attention
+                    // (and, with the text encoder in the step, for its own).
                     auto& plan = MetaOperatorPlanningScope::current()->plan();
                     const auto operations = plan.compute_operations;
                     const auto invocations = plan.operator_invocations;
                     declare_llm_adapter_geometries(dit, lengths);
+                    if (te) {
+                        std::set<std::int64_t> qwen_lengths;
+                        for (const auto& [qwen_length, t5] : lengths) qwen_lengths.insert(qwen_length);
+                        declare_qwen_geometries(qwen, qwen_lengths);
+                    }
                     plan.compute_operations = operations;
                     plan.operator_invocations = invocations;
                 }
-                const auto objective = llm ? anima_llm_objective(dit) : anima_objective(dit);
+                const auto objective = llm ? anima_text_objective(dit, te ? &qwen : nullptr) : anima_objective(dit);
                 replay_training_plan(dataset, begin_, end_, params.optimizer, layout, device, modules,
                                      at::kBFloat16, graph, meta_inputs, objective, params, checkpoint,
                                      llm && longest != most_padded ? 2 : 1);
@@ -3378,7 +3521,9 @@ public:
             chain_training_plan_costs(alternatives);
             log_training_plans(*job, "train_anima_segment", card, alternatives);
             return alternatives;
-        }), *host);
+        });
+        if (encoder) cached = with_anima_text_encoder(std::move(cached), *encoder);
+        return with_anima_dit_weights(std::move(cached), *host);
     }
     void run(Lane& lane, StageBus&) override {
         const auto job = train_job_for(*this);
@@ -3394,11 +3539,16 @@ public:
         record_module_stream(*dit, pipeline->device());
         const auto device = pipeline->device();
         const auto dtype = pipeline->inference_dtype();
-        const bool llm = train::trains_llm_adapter(params);
+        const bool llm = train::anima_text_in_step(params);
+        // A request that trains the text encoder runs it inside the step.
+        std::optional<ResidentAnimaQwen> encoder;
+        if (text_encoder_) encoder.emplace(*pipeline);
+        Qwen3Model* qwen = encoder ? &encoder->qwen() : nullptr;
         train::CheckpointingScope checkpointing(committed_plan_checkpoints());
         MicroBatchScope micro_batches(committed_plan_micro_batch());
         train::DeterministicScope deterministic(params.deterministic);
-        run_training_steps(*job, train::TrainModules{&*dit}, device, dtype, begin_, end_, lane.card().cuda_index(),
+        run_training_steps(*job, train::TrainModules{&*dit, nullptr, nullptr, qwen ? &**qwen : nullptr}, device,
+                           dtype, begin_, end_, lane.card().cuda_index(),
                            [&](const TrainStep& step) -> StepInputs {
             const auto batch = static_cast<std::int64_t>(step.images.size());
             std::vector<torch::Tensor> latents, contexts;
@@ -3480,25 +3630,26 @@ public:
             }
             inputs.push_back(context);
             return inputs;
-        }, llm ? anima_llm_objective(dit) : anima_objective(dit));
+        }, llm ? anima_text_objective(dit, qwen) : anima_objective(dit));
     }
 private:
     int begin_, end_;
+    bool text_encoder_;
 };
 
 // Preview: Euler steps of the rectified flow over the model's shifted schedule.
 class AnimaTrainSampleStage final : public Stage {
 public:
     AnimaTrainSampleStage(JobId job, SchedulingClass scheduling, ModelRef model,
-                          const std::vector<OutputRef>& after, int sample, bool baseline)
+                          const std::vector<OutputRef>& after, int sample, bool baseline, bool text_encoder)
         : Stage(std::move(job), "train_anima_preview", scheduling, std::move(model)),
-          sample_(sample), baseline_(baseline) {
+          sample_(sample), baseline_(baseline), text_encoder_(text_encoder) {
         for (const auto& ref : after) declare_after(ref);
         declare_output({0, 1});
     }
     StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return identity_keys(*this, {ModelSubkind::AnimaDit});
+        return identity_keys(*this, anima_training_components(text_encoder_));
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
@@ -3506,9 +3657,16 @@ public:
         const auto host = anima_host(*this);
         if (!host || !host->anima_dit_weights || !host->anima_dit_weights->snapshot()) return {};
         const auto& sample = job->train().samples.at(static_cast<std::size_t>(sample_));
-        // With the LLM adapter trained, the stage computes both prompts'
-        // contexts itself, at their own text lengths.
-        const bool llm = train::trains_llm_adapter(job->train());
+        // With the text encoder or the LLM adapter trained, the stage
+        // computes both prompts' contexts itself, at their own text lengths
+        // (with the text encoder, from their token ids through it).
+        const bool llm = train::anima_text_in_step(job->train());
+        const bool te = text_encoder_;
+        std::optional<StageResourcePlan> encoder;
+        if (te) {
+            encoder = anima_text_encoder_residency(*this, card, *host);
+            if (!encoder) return {};
+        }
         AnimaTextLengths positive{0, 0}, negative{0, 0};
         TrainState layout;
         {
@@ -3527,13 +3685,17 @@ public:
             }
         }
         const auto request = train_request(*job, this);
-        return with_anima_dit_weights(cached_resource_plans(anima_plan_key(card, *host, "train-preview:"
+        auto cached = cached_resource_plans(anima_plan_key(card, *host, "train-preview:"
             + std::to_string(sample.width) + "x" + std::to_string(sample.height)
-            + ":" + std::to_string(baseline_) + ":llm=" + std::to_string(llm)
+            + ":" + std::to_string(baseline_) + ":llm=" + std::to_string(llm) + ":te=" + std::to_string(te)
             + ":" + std::to_string(positive.first) + "," + std::to_string(positive.second)
             + ":" + std::to_string(negative.first) + "," + std::to_string(negative.second)), [&] {
+            // (the text encoder's shape twin: outside the replay, as in the
+            // segment's plan)
+            Qwen3Model qwen{nullptr};
+            if (te) qwen = make_diffusion_qwen3_shape(ModelFamily::Anima, c10::kBFloat16);
             AnimaPipeline::ComponentPlanRequest components;
-            components.label = op_tag();
+            components.label = op_tag() + (te ? ":te=1" : "");
             components.dit = true;
             components.resident_only = true;
             components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, AnimaPipeline::InpaintConditioning&) {
@@ -3543,18 +3705,19 @@ public:
                 train::AdapterTable table;
                 if (!baseline_) {
                     device.params = at::empty({layout.numel}, meta.dtype(at::kFloat));
-                    table = train::bind_adapters(layout, device, train::adapter_modules(*dit, layout),
-                                                 at::kBFloat16);
+                    table = train::bind_adapters(layout, device, train::adapter_modules(
+                        train::TrainModules{&*dit, nullptr, nullptr, te ? &*qwen : nullptr}, layout), at::kBFloat16);
                 }
                 train::AdapterScope scope(baseline_ ? nullptr : &table);
                 auto x = at::empty({1, 16, sample.height / 8, sample.width / 8}, meta.dtype(at::kFloat));
                 at::Tensor context, negative_context;
                 if (llm) {
                     StepInputs rows;
-                    append_meta_text_rows(rows, positive);
-                    append_meta_text_rows(rows, negative);
-                    context = dit->compute_context(rows[0], rows[1], rows[2]);
-                    negative_context = dit->compute_context(rows[3], rows[4], rows[5]);
+                    append_meta_text_rows(rows, positive, te);
+                    append_meta_text_rows(rows, negative, te);
+                    context = dit->compute_context(te ? anima_text_hidden(qwen, rows[0]) : rows[0], rows[1], rows[2]);
+                    negative_context = dit->compute_context(te ? anima_text_hidden(qwen, rows[3]) : rows[3],
+                                                            rows[4], rows[5]);
                 } else {
                     context = at::empty({1, 512, 1024}, meta.dtype(at::kBFloat16));
                     negative_context = context;
@@ -3569,7 +3732,9 @@ public:
                                                         components);
             for (auto& plan : plans) plan.forward_count = static_cast<std::uint64_t>(2 * sample.steps);
             return plans;
-        }), *host);
+        });
+        if (encoder) cached = with_anima_text_encoder(std::move(cached), *encoder);
+        return with_anima_dit_weights(std::move(cached), *host);
     }
     void run(Lane& lane, StageBus& bus) override {
         const auto job = train_job_for(*this);
@@ -3584,7 +3749,10 @@ public:
         record_module_stream(*dit, pipeline->device());
         const auto device = pipeline->device();
         const auto dtype = pipeline->inference_dtype();
-        const bool llm = train::trains_llm_adapter(job->train());
+        const bool llm = train::anima_text_in_step(job->train());
+        std::optional<ResidentAnimaQwen> encoder;
+        if (text_encoder_) encoder.emplace(*pipeline);
+        Qwen3Model* qwen = encoder ? &encoder->qwen() : nullptr;
         TrainState host;
         TrainRun::SampleText text;
         TrainRun::AnimaTextRow positive_rows, negative_rows;
@@ -3604,18 +3772,19 @@ public:
         if (!baseline_) {
             state.params = transfer_prepared_tensor(
                 train::inference_params(job->train().optimizer, host), device);
-            table = train::bind_adapters(host, state, train::adapter_modules(*dit, host), dtype);
+            table = train::bind_adapters(host, state, train::adapter_modules(
+                train::TrainModules{&*dit, nullptr, nullptr, qwen ? &**qwen : nullptr}, host), dtype);
         }
         train::AdapterScope scope(baseline_ ? nullptr : &table);
         at::Tensor positive, negative;
         if (llm) {
-            // Both prompts through the LLM adapter as it now is (as it was,
-            // for the baseline).
+            // Both prompts through the text encoder (when it is trained) and
+            // the LLM adapter as they now are (as they were, for the baseline).
             StepInputs rows;
             append_text_rows(rows, positive_rows, device);
             append_text_rows(rows, negative_rows, device);
-            positive = dit->compute_context(rows[0], rows[1], rows[2]);
-            negative = dit->compute_context(rows[3], rows[4], rows[5]);
+            positive = dit->compute_context(qwen ? anima_text_hidden(*qwen, rows[0]) : rows[0], rows[1], rows[2]);
+            negative = dit->compute_context(qwen ? anima_text_hidden(*qwen, rows[3]) : rows[3], rows[4], rows[5]);
         } else {
             positive = transfer_prepared_tensor(text.positive.sequence.unsqueeze(0), device).to(dtype);
             negative = transfer_prepared_tensor(text.negative.sequence.unsqueeze(0), device).to(dtype);
@@ -3644,6 +3813,7 @@ public:
 private:
     int sample_;
     bool baseline_;
+    bool text_encoder_;
 };
 
 class AnimaTrainSampleDecodeStage final : public Stage {
@@ -3789,8 +3959,9 @@ void verify_export(const TrainJob& job, const std::filesystem::path& path, const
         } else if (entry.component == TrainComponent::ClipG) {
             loaded = baked_lora_row_delta(lora, "", entry.module + ".weight", base, /*clip_g=*/true);
         } else {
-            loaded = baked_lora_row_delta(lora, entry.component == TrainComponent::ClipL
-                ? "lora_te1_text_model_" : "lora_unet_", entry.module + ".weight", base);
+            loaded = baked_lora_row_delta(lora, entry.component == TrainComponent::ClipL ? "lora_te1_text_model_"
+                : entry.component == TrainComponent::Qwen3 ? "lora_te_" : "lora_unet_",
+                entry.module + ".weight", base);
         }
         if (!loaded.defined())
             throw std::runtime_error("training export: the LoRA loader does not recognise the adapter of "
@@ -4065,12 +4236,16 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
             : push_gpu(std::make_shared<SdxlTrainCacheLatentsStage>(ctx.job_id, scheduling, ref(vae),
                 OutputRef{prep, 0}, static_cast<int>(bucket), shape.width, shape.height)), 0});
     }
-    if (anima) {
+    if (anima && text_encoders) {
+        // (With the text encoder in the step there is nothing to cache: the
+        // preparation made every prompt's token rows, and segments and
+        // previews encode them.)
+    } else if (anima) {
         const int text = push_gpu(std::make_shared<AnimaTrainCacheTextStage>(ctx.job_id, scheduling,
             ref(ModelSubkind::AnimaQwen3), OutputRef{prep, 0}));
         // (With the LLM adapter in the step the context is not cached:
         // segments and previews compute it from the text rows.)
-        if (train::trains_llm_adapter(train_)) caches.push_back({text, 0});
+        if (train::anima_text_in_step(train_)) caches.push_back({text, 0});
         else caches.push_back({push_gpu(std::make_shared<AnimaTrainCacheContextStage>(ctx.job_id, scheduling,
             ref(denoiser), OutputRef{text, 0})), 0});
     } else if (!text_encoders) {
@@ -4089,7 +4264,7 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
             const int sample = static_cast<int>(index);
             const int denoise = anima
                 ? push_gpu(std::make_shared<AnimaTrainSampleStage>(ctx.job_id, scheduling, ref(denoiser),
-                    after, sample, baseline))
+                    after, sample, baseline, text_encoders))
                 : push_gpu(std::make_shared<SdxlTrainSampleStage>(ctx.job_id, scheduling, ref(denoiser),
                     after, sample, baseline, text_encoders));
             denoises.push_back({denoise, 0});
@@ -4130,7 +4305,7 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
         end = begin + (stop - begin + pieces - 1) / pieces;
         const int segment = anima
             ? push_gpu(std::make_shared<AnimaTrainSegmentStage>(ctx.job_id, scheduling, ref(denoiser),
-                ready, begin, end))
+                ready, begin, end, text_encoders))
             : push_gpu(std::make_shared<SdxlTrainSegmentStage>(ctx.job_id, scheduling, ref(denoiser),
                 ready, begin, end, text_encoders));
         ready = {OutputRef{segment, 0}};

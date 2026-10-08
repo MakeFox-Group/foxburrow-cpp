@@ -285,7 +285,7 @@ struct TrainSlot {
 };
 
 // Which frozen model of the family an adapter sits on.
-enum class TrainComponent : int { Denoiser = 0, ClipL = 1, ClipG = 2 };
+enum class TrainComponent : int { Denoiser = 0, ClipL = 1, ClipG = 2, Qwen3 = 3 };
 
 struct TrainAdapterEntry {
     TrainComponent component = TrainComponent::Denoiser;
@@ -358,7 +358,11 @@ struct TrainRun {
     std::vector<std::vector<std::size_t>> anima_variant_prompt;   // per image per variant
     std::size_t anima_empty_prompt = 0;
     std::vector<std::pair<std::size_t, std::size_t>> anima_sample_prompt;   // positive, negative
-    struct AnimaTextRow { torch::Tensor qh, t5, t5w; };
+    // A prompt's text rows: the Qwen3 hidden states `qh` (a frozen text
+    // encoder: the text cache stage's), or its Qwen3 token ids `ids` (int64
+    // [1, Nq]) when the request trains the text encoder and it runs inside
+    // every step; and the T5 ids and their weights either way.
+    struct AnimaTextRow { torch::Tensor qh, t5, t5w, ids; };
     std::vector<AnimaTextRow> anima_text_rows;   // per prompt index
     struct SampleText { TextRow positive, negative; };
     std::vector<SampleText> sample_text;   // per TrainParams::samples entry

@@ -893,8 +893,12 @@ AnimaPipeline::SingleCond AnimaPipeline::encode_one(const PreparedAnimaPrompt& p
         {1, static_cast<std::int64_t>(prompt.t5_weights.size())}, torch::TensorOptions().dtype(torch::kFloat32));
     if (prompt.qwen_ids.empty())
         throw std::logic_error("Anima prompt has no Qwen3 tokens; prepare_anima_text pads to one");
-    auto hidden = q->norm->forward(q->encode_penultimate(transfer_prepared_tensor(qids, impl_->device)));
+    auto hidden = anima_text_hidden(q, transfer_prepared_tensor(qids, impl_->device));
     return {std::move(hidden), transfer_prepared_tensor(tids, impl_->device), transfer_prepared_tensor(weights, impl_->device)};
+}
+
+torch::Tensor anima_text_hidden(Qwen3Model& qwen, const torch::Tensor& ids) {
+    return qwen->norm->forward(qwen->encode_penultimate(ids));
 }
 
 namespace {
@@ -1608,6 +1612,7 @@ torch::Tensor AnimaPipeline::stage_encode_init_only(const GenerateParams& req) {
 }
 
 std::shared_ptr<std::shared_mutex> AnimaPipeline::dit_mutex() const { return impl_->dit_mu; }
+std::shared_ptr<std::shared_mutex> AnimaPipeline::qwen_mutex() const { return impl_->qwen_mu; }
 
 torch::Tensor AnimaPipeline::encode_latent(const torch::Tensor& img_pm1) {
     return encode_image_to_latent(img_pm1, "vae_encode");

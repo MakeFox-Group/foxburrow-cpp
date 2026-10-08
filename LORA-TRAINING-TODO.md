@@ -2702,6 +2702,75 @@ what remains.
     (text encoders: +0.06 character likeness at three times the time). The
     page's starting values per type follow from this.
 
+85. **The tagger comes first; a training card still tags** (2026-10-08,
+    owner's ruling after training cards had held tag jobs off for the length
+    of a job while the burrow kept advertising its tagger, and the bot's
+    moderation timed out on them). Supersedes "exclusive card" for tag jobs
+    only: a card designated to a training job admits tag stages throughout;
+    every plan of every training stage leaves the tagger its room (the
+    weights of the tagger a tag request gets, JTP-3 when installed, and one
+    tag job's working memory, from the tagger's own plan: 1,514 MiB on an
+    RTX 5090). Where the tagger cannot run beside the job (a single-lane
+    card, or the stage's fastest fitting plan needs the room) the card's
+    tagger is withheld for the job: taken out of every advertisement at once,
+    tag requests refused in milliseconds, restored when the job has left the
+    card. A tag stage with no card after one second is refused. Work that
+    only training cards could run is refused at the door, not parked.
+86. **Plan replays run on their own threads** (2026-10-08). A training
+    segment's first plan on a card is an 8 s replay, and the scheduler's one
+    thread built it itself: nothing was placed for those 8 s at every segment
+    boundary. Replays now belong to plan workers; a pass places only stages
+    whose replays are done. One key is built once (placement asks once a lane,
+    and four lanes replayed a segment four times). `[tick-slow]` names what
+    still holds a pass over 250 ms. Measured through a 1,640-step job: 111 of
+    111 tag requests answered, slowest 212 ms (was 6-10 s at each boundary).
+    Open: a segment's replay is still repeated for every segment of a job
+    (8 s of an idle card each); the SDXL cohort's composite plan is built on
+    the tick.
+87. **Anima is compared with its author's trainer, not only kohya's port**
+    (2026-10-08, owner's challenge). diffusion-pipe (tdrussell, the model's
+    author) is the reference for Anima; sd-scripts' Anima support is a
+    third-party port. Read against it line by line: objective, noising,
+    target, loss, latents (VAE mean, normalised), text conditioning, init,
+    alpha scaling and clipping agree. Run on the same data and settings
+    (rank 32, AdamW 2e-5 betas 0.9/0.99, constant after 100 warmup steps,
+    unshifted logit-normal timesteps, modulation layers included), the mean
+    size of the learned update per layer group agrees to about 1 % with ours
+    (attention 0.1316 / 0.1313, MLP 0.2188 / 0.2173, modulation 0.1919 /
+    0.1908). What the comparison changed: the bot's Anima preset had taken
+    flow shift 3 from a remark of the port's author (the author's trainer and
+    the port's own default do not shift) and an SDXL-scale rate. Measured on
+    the character set (DINOv2 likeness, 1,640 steps): the author's settings
+    are under-trained at that length (0.43 from diffusion-pipe itself, 0.50
+    ours) and twice the steps does not help; a constant rate of 5e-5 or more
+    leaves the pictures washed out (mean brightness 0.70 against the base
+    model's 0.54) where the cosine schedule to zero does not (0.57-0.60), with
+    or without the modulation layers. Shift 3 with 1e-4 to 2e-4, cosine, is
+    the better use of a short run (0.59-0.62).
+88. **Anima's text encoder trains** (the `te` target, 2026-10-08). kohya's
+    Anima LoRAs carry a LoRA on the Qwen3 text encoder by default, and that
+    half was the whole of its lead over ours: its file scored 0.665 with it
+    and 0.596 with those keys removed (ours, DiT only: 0.587). With `te`
+    (196 adapters, the encoder inside every step from each caption's token
+    ids, checkpointed like the DiT) ours scores 0.681, follows the prompt
+    best of all runs and keeps the base model's brightness. 327 ms a step on
+    an RTX 5090 against 290. No captured step graphs with it.
+89. **Captions in the model's own order** (`caption.sections`, off unless
+    asked). Anima's captions were written quality/meta/safety tags, subject
+    count, character, series, artist, general tags, free only within a
+    section; ours shuffled the whole list behind the trigger. With the option
+    the leading sections go back to the front and the trigger sits after the
+    subject count. `tools/train_caption_check` prints and checks it. Its
+    effect on results is not measured yet.
+90. **Options the newer trainers have that kohya's defaults hide**
+    (2026-10-08, from reading OneTrainer, ai-toolkit and SimpleTuner):
+    `adapter.loraplus_ratio` (LoRA+); SDXL `noise.timestep` `logit_normal`,
+    `cubic_high`, `cubic_low` with `min_timestep`, `max_timestep` and
+    `shift`; `noise.p2_gamma`. Built, not yet exercised by a training run.
+    Still missing against those trainers: Huber / smooth-L1 loss, masked
+    loss, input perturbation, adapter dropout, multi-resolution training, a
+    held-out validation loss at fixed noise levels.
+
 ### 8.2 What exists
 
 | Area | State |

@@ -220,7 +220,10 @@ int main() {
         bool apart = true;
         for (const int entry : dataset.validation) {
             const auto& image = dataset.images.at(static_cast<std::size_t>(entry));
-            apart = apart && image.validation && image.resolution == 1024 && image.bucket >= 0;
+            // (cached like any image: its bucket lists it)
+            const auto& listed = dataset.buckets.at(static_cast<std::size_t>(image.bucket)).images;
+            apart = apart && image.validation && image.resolution == 1024
+                && std::find(listed.begin(), listed.end(), entry) != listed.end();
         }
         std::size_t flagged = 0;
         for (const auto& image : dataset.images) flagged += image.validation ? 1 : 0;
@@ -243,13 +246,76 @@ int main() {
         } catch (const std::exception& error) { refusal = error.what(); }
         check(refusal.find("leaves no image to train on") != std::string::npos,
               "refused: holding out every image");
-        for (const auto& bad : {nlohmann::json{{"validation", {{"images", 65}}}},
-                                nlohmann::json{{"validation", {{"images", 1}, {"levels", {0.5, 1.0}}}}},
-                                nlohmann::json{{"validation", {{"images", 1}, {"levels", nlohmann::json::array()}}}}}) {
+        const std::vector<std::pair<nlohmann::json, std::string>> refusals{
+            {{{"validation", {{"images", 65}}}}, "validation images out of range"},
+            {{{"validation", {{"images", 1}, {"levels", {0.5, 1.0}}}}}, "a validation level is above 0 and below 1"},
+            {{{"validation", {{"images", 1}, {"levels", nlohmann::json::array()}}}}, "validation levels is a list"}};
+        for (const auto& [bad, why] : refusals) {
             std::string message;
             try { request(ModelFamily::Anima, bad); } catch (const std::exception& error) { message = error.what(); }
-            check(message.find("invalid training request") != std::string::npos, "refused: " + bad.dump());
+            check(message.find(why) != std::string::npos, "refused: " + bad.dump());
         }
+        // A request that holds nothing out is the request without the option:
+        // the same entries and the same steps.
+        const auto plain = load_train_dataset(path, request(ModelFamily::Anima, {{"resolutions", {1024, 512}}}));
+        const auto none = load_train_dataset(path, request(ModelFamily::Anima,
+            {{"resolutions", {1024, 512}}, {"validation", {{"images", 0}}}}));
+        bool unchanged = none.validation.empty() && none.images.size() == plain.images.size()
+            && none.steps.size() == plain.steps.size();
+        for (std::size_t index = 0; unchanged && index < plain.steps.size(); ++index)
+            unchanged = none.steps[index].images == plain.steps[index].images
+                && none.steps[index].seed == plain.steps[index].seed
+                && none.steps[index].variants == plain.steps[index].variants;
+        check(unchanged, "holding out no image leaves the entries and the steps as they were");
+        // What is held out decides the steps and so the request's digest;
+        // the levels it is measured at do not.
+        const auto digest = [&](nlohmann::json more) { return request(ModelFamily::Anima, more).request_digest; };
+        check(digest({{"validation", {{"images", 2}}}}) == digest({{"validation", {{"images", 2}, {"levels", {0.5}}}}})
+              && digest({{"validation", {{"images", 2}}}}) != digest({{"validation", {{"images", 3}}}}),
+              "the request digest follows the number held out, not the levels");
+        // A held-out image's caption is as supplied in every variant.
+        TrainImage captioned;
+        captioned.captions = {"solo, standing, red scarf, library, holding book, smile"};
+        captioned.validation = true;
+        auto caption_params = request(ModelFamily::Anima, {{"caption", {{"trigger", "banyue"}, {"tag_dropout", 0.5}}}});
+        bool as_supplied = true;
+        for (const auto& variant : train_caption_variants(caption_params, captioned, 3))
+            as_supplied = as_supplied && variant == "banyue, " + captioned.captions.front();
+        captioned.validation = false;
+        bool varied = false;
+        for (const auto& variant : train_caption_variants(caption_params, captioned, 3))
+            varied = varied || variant != "banyue, " + captioned.captions.front();
+        check(as_supplied && varied, "a held-out image's caption is neither shuffled nor thinned; a training image's is");
+    }
+    {
+        // Regularisation images are never held out: with two of the seven,
+        // four of the other five can be, and five cannot.
+        auto mixed = manifest;
+        for (const std::size_t index : {std::size_t{0}, std::size_t{3}}) mixed["images"][index]["regularisation"] = true;
+        const auto mixed_text = mixed.dump();
+        const auto mixed_path = std::filesystem::temp_directory_path()
+            / ("train_bucket_check." + std::to_string(::getpid()) + ".held.fbds");
+        {
+            std::ofstream out(mixed_path, std::ios::binary);
+            out.write("FBDS1\n", 6);
+            std::uint64_t length = mixed_text.size();
+            for (int byte = 0; byte < 8; ++byte) out.put(static_cast<char>((length >> (8 * byte)) & 0xff));
+            out << mixed_text << std::string(sources.size(), 'x');
+        }
+        bool spared = false;
+        std::string refusal;
+        try {
+            const auto dataset = load_train_dataset(mixed_path, request(ModelFamily::Anima,
+                {{"validation", {{"images", 4}}}}));
+            spared = dataset.validation.size() == 4;
+            for (const int entry : dataset.validation)
+                spared = spared && !dataset.images[static_cast<std::size_t>(entry)].regularisation;
+            load_train_dataset(mixed_path, request(ModelFamily::Anima, {{"validation", {{"images", 5}}}}));
+        } catch (const std::exception& error) { refusal = error.what(); }
+        std::error_code gone;
+        std::filesystem::remove(mixed_path, gone);
+        check(spared && refusal.find("leaves no image to train on") != std::string::npos,
+              "regularisation images are never held out, and do not count as images left to train on");
     }
 
     for (const auto& bad : {nlohmann::json{{"resolutions", nlohmann::json::array()}},

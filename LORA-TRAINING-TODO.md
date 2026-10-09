@@ -963,6 +963,11 @@ declared.
   `samples_per_s` to the existing fields (`http_server.cpp:6782`, `:7027`).
 - **`train_checkpoint`** frame: `{job_id, epoch, step, name, sha256, bytes}`,
   sent when an epoch file is published (§4.9).
+- **`train_validation`** frame (§8.1 item 93): `{job_id, tag, step, images,
+  loss, levels, losses}`, sent for each measurement of a request with
+  `validation{images, levels}`; `tag` is `base`, `epoch<N>` or `final`.
+- `resolutions` (§8.1 item 92): one to four resolutions every image is
+  trained at; `resolution`, if also named, is the largest of them.
 - **Result:** the final LoRA through `result_ready` (REST above 64 MiB).
   `result_ack` triggers cleanup (§4.10).
 
@@ -2767,9 +2772,8 @@ what remains.
     `adapter.loraplus_ratio` (LoRA+); SDXL `noise.timestep` `logit_normal`,
     `cubic_high`, `cubic_low` with `min_timestep`, `max_timestep` and
     `shift`; `noise.p2_gamma`. Built, not yet exercised by a training run.
-    Still missing against those trainers: Huber / smooth-L1 loss, masked
-    loss, input perturbation, adapter dropout, multi-resolution training, a
-    held-out validation loss at fixed noise levels.
+    Still missing against those trainers (after items 91 to 93): masked
+    loss, input perturbation, adapter dropout.
 91. **Loss kinds, and the segment plan made ahead** (2026-10-08).
     `noise.loss` l2 (default) | l1 | huber | smooth_l1 with
     `noise.huber_schedule` constant | snr (SDXL, its default) | exponential
@@ -2783,6 +2787,36 @@ what remains.
     recorded), so the next segment starts within a second of the last
     (was 8-10 s of an idle card at every boundary); a replay made ahead that
     fails is made again in the ordinary way when the stage is ready.
+    Measured after it: the replay itself is 8-12 s of one CPU core for an
+    Anima segment and 20-25 s with the text encoder in the step (five plan
+    alternatives of 150,000 to 270,000 operators each); it no longer holds
+    the card. Declaring the text encoder's attention geometries from one
+    layer instead of the whole encoder did not shorten it (tried, reverted).
+92. **Multi-resolution training** (`resolutions`, one to four, 2026-10-08).
+    ai-toolkit trains every image at 512, 768 and 1024 by default and
+    diffusion-pipe takes a list; ours had one resolution. With the list every
+    image is one dataset entry per resolution, each with its own bucket,
+    latent and caption variants, so an epoch is the dataset once per
+    resolution (the references count it so). `resolution` is the largest of
+    them; the bucket range is stated for it and is in proportion at the
+    others. Nothing downstream changed: an entry is an image to every stage.
+    A request without the list buckets and schedules exactly as before.
+    `tools/train_bucket_check` checks the buckets, the schedule, the
+    regularisation balance and the refusals on the host.
+93. **Held-out validation loss** (`validation.images`, 2026-10-08;
+    diffusion-pipe, OneTrainer, SimpleTuner and sd-scripts have one). That
+    many images, drawn by the seed, never regularisation images, are kept
+    out of every step. A validation stage (`train_sdxl_validate`,
+    `train_anima_validate`) measures the plain squared error on them at
+    fixed noise levels (`validation.levels`, default 0.2 0.4 0.6 0.8: Anima's
+    noise level, SDXL's share of its thousand timesteps) with fixed noise:
+    before the first step without the adapter, wherever a preview set is due
+    (`sample_every_epochs`), and after the last step, with the weights an
+    export would write. Each is a `train_validation` frame (`tag`, `step`,
+    `images`, `loss`, `levels`, `losses`) and a `[train] ... validation` log
+    line. It is a stage of its own beside the previews, planned by its own
+    replay, so a segment's plan and pool are untouched. The bot does not
+    record the frames yet.
 
 ### 8.2 What exists
 

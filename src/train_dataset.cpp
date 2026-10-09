@@ -333,6 +333,10 @@ TrainParams parse_train_params(const nlohmann::json& p) {
             for (const char* key : {"resume", "samples", "sample_baseline", "sample_every_epochs",
                                     "segment_steps", "output_name", "save_epoch_loras"})
                 defining.erase(key);
+        // (Which images are held out for validation decides the steps; the
+        // levels they are measured at do not.)
+        if (defining.is_object() && defining.contains("validation") && defining["validation"].is_object())
+            defining["validation"].erase("levels");
         out.request_digest = payload_hash_of(defining.dump()).digest.hex();
     }
 
@@ -861,7 +865,9 @@ std::vector<std::string> train_caption_variants(const TrainParams& params, const
         // is shuffled and thinned, or a quarter of all draws would be the
         // one full caption (and a single variant would switch both off).
         const bool later = variant >= static_cast<int>(bases.size()) || params.caption_variants < 8;
-        if (tag_caption && later && (params.shuffle_tags || params.tag_dropout > 0.0)) {
+        // (A held-out image is measured with its caption as supplied, in
+        // every variant: neither shuffled nor thinned.)
+        if (tag_caption && later && !image.validation && (params.shuffle_tags || params.tag_dropout > 0.0)) {
             const auto keep = std::min<std::size_t>(tags.size(),
                 static_cast<std::size_t>(std::max(0, params.keep_tokens)));
             std::mt19937_64 rng(mix(params.seed ^ mix(image_index * 131ULL + static_cast<std::uint64_t>(variant))));

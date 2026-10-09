@@ -143,6 +143,11 @@ async def train(url: str, params: dict, out: Path, job_id: str, deadline_s: floa
                     print(f"[{elapsed:8.1f}s] accepted")
                 elif kind == "train_preview":
                     preview = event
+                elif kind == "train_validation":
+                    by_level = " ".join(f"{level:g}:{loss:.5f}" for level, loss
+                                        in zip(event.get("levels", []), event.get("losses", [])))
+                    print(f"[{elapsed:8.1f}s] validation {event.get('tag')} step {event.get('step')} "
+                          f"images {event.get('images')} loss {event.get('loss'):.5f} ({by_level})")
                 elif kind == "job_event":
                     stage = event.get("stage") or event.get("new_state")
                     progress = event.get("progress_pct")

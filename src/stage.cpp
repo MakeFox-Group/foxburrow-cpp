@@ -519,7 +519,8 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
         if (ends_with("_cache_text") ||
             ends_with("_cache_context"))  return StageKind::TEXT_ENCODE;
         if (ends_with("_preview_decode")) return StageKind::VAE_DECODE;
-        if (ends_with("_preview"))        return StageKind::DENOISE_BASE;
+        if (ends_with("_preview") ||
+            ends_with("_validate"))       return StageKind::DENOISE_BASE;
         if (ends_with("_export"))         return StageKind::FINALIZE;
         return StageKind::UNKNOWN;
     }

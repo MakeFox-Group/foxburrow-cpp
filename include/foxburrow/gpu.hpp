@@ -307,10 +307,10 @@ public:
     bool claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget, bool sized = true);
     // Claimed -> Ready (the weights are on the card and a forward has run).
     void tagger_seated();
-    // Claimed or Leaving -> Empty: the reservation is released. Only for the
-    // one exception (the unload for a training job has finished) and for a
-    // seat whose size has changed (keep_tagger_seat). A load that fails does
-    // NOT come here: see tagger_load_failed.
+    // Claimed or Leaving -> Empty: the reservation is released. Only when a
+    // leave has finished its unload (begin_tagger_leave: the one exception,
+    // or a seat that has to be taken again at another size). A load that
+    // fails does NOT come here: see tagger_load_failed.
     void release_tagger_seat();
     // A LOAD THAT FAILED KEEPS ITS SEAT. The reservation is not released:
     // the seat stays Claimed, with nothing loaded in it (or with weights

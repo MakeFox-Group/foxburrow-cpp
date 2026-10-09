@@ -1205,11 +1205,14 @@ void SchedulerDriver::unload_tagger(Gpu& card, std::shared_ptr<Lane::BusyHold> h
             card.release_tagger_seat();
             // (what left: a tagger, or a seat with none loaded in it)
             const char* what = loaded ? "tagger unloaded" : "tagger seat with nothing loaded in it given up";
-            if (resize)
+            // (withheld first: a seat that left for another size while a
+            // training job took the card is not taken again until that job
+            // has gone)
+            if (still_withheld)
+                spdlog::warn("[tagger] cuda={} {} for the training job on this card", cuda, what);
+            else if (resize)
                 spdlog::warn("[tagger] cuda={} {}: the tagger's file is no longer the size the seat was taken "
                              "for, and the seat is taken again at the new one", cuda, what);
-            else if (still_withheld)
-                spdlog::warn("[tagger] cuda={} {} for the training job on this card", cuda, what);
             else
                 spdlog::warn("[tagger] cuda={} {}; the training job it left for has left the card meanwhile, "
                              "and the seat is taken again now", cuda, what);
@@ -1217,6 +1220,10 @@ void SchedulerDriver::unload_tagger(Gpu& card, std::shared_ptr<Lane::BusyHold> h
             // Still on the card: the seat that pays for it is kept, and a
             // later pass asks again.
             card.tagger_leave_declined();
+            // (a seat that was leaving for another size is Claimed again and
+            // its load is due: put off, or the very next pass would size it
+            // once more only to find that it may not leave yet)
+            if (resize) card.defer_tagger_load();
         }
         busy->store(false, std::memory_order_release);
         wake();

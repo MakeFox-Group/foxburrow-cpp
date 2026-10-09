@@ -733,7 +733,7 @@ public:
     // How many private pools the arena holds (in use, or finished and not
     // yet retired). It stays near the number of stages running: one that
     // climbs with uptime is pools that are never erased, and every pool free
-    // walks them all ([alloc-outcomes] logs it).
+    // walks them all ([alloc-pools] logs it once a minute).
     [[nodiscard]] std::size_t pool_count() const noexcept;
     // Diagnostic: the sizes of the blocks an execution owner's workspace pool
     // holds right now (live and cached). Empty when the owner has no pool.

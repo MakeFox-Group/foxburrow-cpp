@@ -399,6 +399,11 @@ int main(int argc, char** argv) {
                         const auto ss =
                             fb::FbCudaAllocator::instance().stock_stats(d);
                         const auto st = a->space_stats();
+                        // Private pools held: near the number of stages
+                        // running. A figure that climbs with uptime is pools
+                        // never erased, which every pool free then walks
+                        // (2026-10-08: 62 s images on maltose).
+                        spdlog::info("[alloc-pools] dev={} pools={}", d, a->pool_count());
                         spdlog::info(
                             "[alloc-outcomes] dev={} stock_falls=+{} "
                             "arena_oom=+{} stock_bytes=+{}MiB "

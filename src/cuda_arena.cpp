@@ -2804,6 +2804,11 @@ std::size_t Arena::pool_block_count(PoolId id) const noexcept {
     return it == private_pools_.end() ? 0 : it->second.blocks.size();
 }
 
+std::size_t Arena::pool_count() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return private_pools_.size();
+}
+
 int Arena::pool_use_count(PoolId id) const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     const auto it = private_pools_.find(id);
@@ -2914,7 +2919,17 @@ void Arena::drain_pool_caches_locked_() noexcept {
         // on its module -- and this function runs on every pool free:
         // walking those blocks each time cost a training step that frees
         // twenty thousand tensors about 700 ms.
-        if (pool.live_blocks == pool.blocks.size()) {
+        //
+        // NOT A POOL WITH NO BLOCKS LEFT. Its blocks leave it one by one as
+        // their retirements complete (release_immediate_locked_), after this
+        // loop marked them, so a finished stage's pool is normally empty the
+        // next time this runs -- and "all of its zero blocks are live" was
+        // true of it: it was skipped here and never erased. Every stage left
+        // one entry behind, this walk runs on every pool free under the
+        // arena's lock, and a burrow slowed with its uptime (2026-10-08,
+        // maltose: 9 s an image after its restart, 62 s a day later, half of
+        // the daemon's CPU time in this loop).
+        if (!pool.blocks.empty() && pool.live_blocks == pool.blocks.size()) {
             ++pit;
             continue;
         }

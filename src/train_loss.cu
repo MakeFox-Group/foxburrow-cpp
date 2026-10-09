@@ -72,15 +72,21 @@ __device__ __forceinline__ double block_sum(double value, double* scratch) {
 // gradient = slope * w_b scale / (elements per sample * batch);
 // partial[block] = sum of w_b loss over the block. (L2 keeps the arithmetic
 // it had as the only kind: a run without the option is unchanged bit for bit.)
+//
+// `spatial` is 0 for a weight per sample, or the positions of a masked run's
+// weight per sample and position (h * w, the prediction's last two
+// dimensions): every channel of a position shares its weight.
 template <typename T>
 __global__ void weighted_loss_kernel(int kind, const T* prediction, const float* target, const float* weight,
                                      const float* threshold, const double* scale, long long n,
-                                     long long per_sample, T* gradient, double* partial) {
+                                     long long per_sample, long long spatial, T* gradient, double* partial) {
     __shared__ double scratch[kThreads];
     const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
     double value = 0.0;
     if (i < n) {
-        const float w = weight ? weight[i / per_sample] : 1.f;
+        const float w = !weight ? 1.f
+            : spatial ? weight[(i / per_sample) * spatial + (i % per_sample) % spatial]
+            : weight[i / per_sample];
         const float difference = sub(to_f32<T>(prediction[i]), target[i]);
         const double per_element = static_cast<double>(w) * (scale ? *scale : 1.0) / static_cast<double>(n);
         if (kind == 0) {
@@ -198,16 +204,30 @@ NoisedInput noise_inputs(Prediction kind, const at::Tensor& x0, const at::Tensor
 LossGradient weighted_loss(LossKind kind, const at::Tensor& prediction, const at::Tensor& target,
                            const at::Tensor& weight, const at::Tensor& threshold, const at::Tensor& scale) {
     const bool thresholded = kind == LossKind::Huber || kind == LossKind::SmoothL1;
+    // A weight per sample [B], or per sample and position [B, h * w] over the
+    // prediction's last two dimensions.
+    const bool positions = weight.defined() && weight.dim() == 2;
+    const bool weight_fits = !weight.defined()
+        || (weight.scalar_type() == at::kFloat && weight.size(0) == prediction.size(0)
+            && (weight.dim() == 1
+                || (positions && prediction.dim() >= 3
+                    && weight.size(1) == prediction.size(-2) * prediction.size(-1))));
     if (prediction.dim() < 2 || prediction.sizes() != target.sizes() || target.scalar_type() != at::kFloat
         || prediction.numel() == 0
-        || (weight.defined() && (weight.scalar_type() != at::kFloat || weight.dim() != 1
-                                 || weight.size(0) != prediction.size(0)))
+        || !weight_fits
         || (thresholded != threshold.defined())
         || (threshold.defined() && (threshold.scalar_type() != at::kFloat || threshold.dim() != 1
                                     || threshold.size(0) != prediction.size(0)))
         || (scale.defined() && (scale.scalar_type() != at::kDouble || scale.numel() != 1)))
-        throw std::logic_error("weighted_loss: expected a prediction and fp32 target [B, ...], fp32 weight [B], "
-                               "an fp32 threshold [B] for the Huber kinds only, fp64 scalar scale");
+        throw std::logic_error("weighted_loss: expected a prediction and fp32 target [B, ...], fp32 weight [B] "
+                               "or [B, h * w], an fp32 threshold [B] for the Huber kinds only, fp64 scalar scale");
+    // The weight as the stock operators below broadcast it: [B, 1, ...] per
+    // sample, [B, 1, ..., h, w] per position.
+    auto weight_shape = per_sample_shape(prediction);
+    if (positions) {
+        weight_shape[weight_shape.size() - 2] = prediction.size(-2);
+        weight_shape[weight_shape.size() - 1] = prediction.size(-1);
+    }
     if (!prediction.is_cuda() && !prediction.is_meta()) {
         const auto shape = per_sample_shape(prediction);
         const auto difference = prediction.to(at::kFloat) - target;
@@ -227,8 +247,8 @@ LossGradient weighted_loss(LossKind kind, const at::Tensor& prediction, const at
             gradient = outer * difference / root / n;
         }
         if (weight.defined()) {
-            weighted = weighted * weight.view(shape);
-            gradient = gradient * weight.view(shape);
+            weighted = weighted * weight.view(weight_shape);
+            gradient = gradient * weight.view(weight_shape);
         }
         if (scale.defined()) gradient = gradient * scale.to(at::kFloat).reshape({});
         return {(weighted.sum() / n).reshape({1}), gradient.to(prediction.scalar_type())};
@@ -253,6 +273,7 @@ LossGradient weighted_loss(LossKind kind, const at::Tensor& prediction, const at
         weighted_loss_kernel<T><<<blocks, kThreads, 0, stream>>>(static_cast<int>(kind),
             reinterpret_cast<const T*>(predicted.const_data_ptr()), wanted.const_data_ptr<float>(),
             weight_data, threshold_data, scale_data, n, per_sample,
+            positions ? static_cast<long long>(weights.size(1)) : 0LL,
             reinterpret_cast<T*>(out.gradient.mutable_data_ptr()), partial.mutable_data_ptr<double>());
     };
     switch (predicted.scalar_type()) {

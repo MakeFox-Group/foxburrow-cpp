@@ -805,12 +805,20 @@ void require_computable_weights(const std::vector<ComposableSubprompt>& subpromp
     for (const auto& subprompt : subprompts) {
         const double factor = static_cast<double>(subprompt.weight) * cfg_scale;
         if (std::isfinite(factor) && std::abs(factor) <= kHalfMax) continue;
-        throw std::runtime_error(fmt::format(
-            "invalid prompt weight {:g}: the number after the last ':' of the prompt (or of one of its AND "
-            "parts) is read as that part's weight, and {:g} times the guidance scale {:g} is more than can be "
-            "computed with. Remove the ':' and the number, or write them some other way.",
-            subprompt.weight, subprompt.weight, cfg_scale));
+        // (a part with no weight of its own: the guidance scale alone is it)
+        if (std::abs(subprompt.weight - 1.0f) <= 1e-6f)
+            throw std::runtime_error(fmt::format(
+                "invalid guidance scale {:g}: it is more than can be computed with.", cfg_scale));
+        throw std::runtime_error(prompt_weight_refusal(subprompt.weight, cfg_scale));
     }
+}
+
+std::string prompt_weight_refusal(float weight, double cfg_scale) {
+    return fmt::format(
+        "invalid prompt weight {:g}: the number after the last ':' of the prompt (or of one of its AND parts) "
+        "is read as that part's weight, and {:g} times the guidance scale {:g} is more than a picture can be "
+        "computed with. Remove the ':' and the number, or write them some other way.",
+        weight, weight, cfg_scale);
 }
 
 std::vector<PromptChunk> build_chunks(

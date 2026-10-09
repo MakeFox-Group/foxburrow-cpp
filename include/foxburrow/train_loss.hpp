@@ -50,7 +50,11 @@ struct LossGradient {
     at::Tensor loss;       // fp32 [1]: mean over samples of weight_b * mean(loss of the sample's errors)
     at::Tensor gradient;   // d loss / d prediction, times `scale`; the prediction's dtype and shape
 };
-// `weight` is fp32 [B], or undefined for 1. `threshold` is fp32 [B], one c a
+// `weight` is fp32 [B], or undefined for 1; or, for a masked run, fp32
+// [B, h * w]: one weight per sample and position of the prediction's last
+// two dimensions, shared by every channel (the mean is still over all
+// elements: a masked-out position counts as an error of nothing, as in
+// sd-scripts' masked loss). `threshold` is fp32 [B], one c a
 // sample, for the two Huber kinds and undefined for the others. `scale` is a
 // device scalar (the fp16 loss scale, read where the optimizer keeps it), or
 // undefined for 1. The sum is taken in a fixed order.

@@ -2424,6 +2424,14 @@ void ws_handle_claim(WSSession& session,
                 && dispatcher.registry().private_lora_files(train.init_lora).empty())
                 return err("no_init_lora", "the LoRA to continue from (sha256 " + train.init_lora
                     + ") is not among this burrow's private LoRAs");
+            // A subject mask is made by this burrow's background remover: a
+            // burrow without it cannot run the request, and another may.
+            if (train.mask_source == "subject") {
+                const auto removers = foxburrow::global_bgremover_cache().available_names();
+                if (std::find(removers.begin(), removers.end(), train.mask_model) == removers.end())
+                    return err("wont_fit_forever", "this burrow has no background remover '" + train.mask_model
+                        + "' to make the request's subject masks with");
+            }
             job = std::make_shared<foxburrow::TrainJob>(job_id, std::move(train), std::move(dataset),
                                                         resume_step);
         }

@@ -27,8 +27,16 @@ struct PreparedSdxlPrompt {
 struct PreparedSdxlPrompts {
     std::map<std::string, PreparedSdxlPrompt> by_text;
 };
+// `weights_used`: the prompt's part weights (a trailing ":number") guide the
+// picture, and one no picture can be computed at is refused here
+// (require_computable_weights). False for prompts that are only encoded: a
+// training job's preview prompts.
 std::shared_ptr<const PreparedSdxlPrompts> prepare_sdxl_prompts_host(
-    const GenerateParams& req, const ClipBPE& tokenizer);
+    const GenerateParams& req, const ClipBPE& tokenizer, bool weights_used = true);
+// The same refusal for a request, before any of its stages has done work
+// (the first preparation stage of an SDXL job calls it: a job with LoRAs
+// would otherwise bake them on a card first).
+void require_computable_guidance(const GenerateParams& req);
 // The same token chunks for a text taken literally: no emphasis syntax, so
 // "(", ")", "[" and "]" are tokens like any other. What a training caption
 // is: the tags a base model learnt were written that way ("name (series)").

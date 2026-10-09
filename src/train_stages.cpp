@@ -6,6 +6,10 @@
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/diffusion_text_model.hpp"   // the text encoder's shape twin (Anima's `te` target)
 #include "foxburrow/anima_text.hpp"
+#include "foxburrow/bgremover_cache.hpp"   // subject masks (mask.source subject)
+#include "foxburrow/birefnet.hpp"
+#include "foxburrow/image_ops.hpp"
+#include "foxburrow/resource_liveness.hpp"
 #include "foxburrow/cosmos_dit.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_graph_session.hpp"
@@ -168,6 +172,61 @@ StageResourcePlan host_plan(const char* representation) {
     plan.representation = representation;
     plan.complete = true;
     return plan;
+}
+
+// ---------------------------------------------------------------------------
+// MASKED LOSS (TrainParams::masked). A picture's mask is its coverage, a byte
+// per pixel of the bucket's crop (255 = learn, 0 = do not); what a step reads
+// is a weight per latent position.
+// ---------------------------------------------------------------------------
+
+// The loss weights of one picture from its coverage (uint8 [H, W], both whole
+// multiples of 8): fp32 [H / 8, W / 8] on the host, each the mean coverage of
+// the position's 8x8 pixels taken from `unmasked` (none of it) to 1 (all).
+torch::Tensor mask_loss_weights(const torch::Tensor& coverage, double unmasked) {
+    if (coverage.dim() != 2 || coverage.scalar_type() != torch::kUInt8 || coverage.size(0) % 8
+        || coverage.size(1) % 8)
+        throw std::logic_error("a training mask is a byte per pixel of a bucket's crop");
+    namespace F = torch::nn::functional;
+    const auto share = F::avg_pool2d(coverage.to(torch::kFloat32).div_(255.0f).unsqueeze(0).unsqueeze(0),
+                                     F::AvgPool2dFuncOptions(8));
+    return (share * (1.0 - unmasked) + unmasked).squeeze(0).squeeze(0).contiguous();
+}
+
+// A step's loss weights as the step reads them (kStepWeight), on the host:
+// one per sample, fp32 [B]; or, for a masked run, one per sample and latent
+// position, fp32 [B, h * w], the sample's weight times its picture's mask
+// (flipped where the step uses the picture's flipped latent). A picture with
+// no mask counts whole.
+torch::Tensor step_loss_weights(const TrainParams& params, TrainRun& run, const TrainStep& step,
+                                const std::vector<float>& weights, std::int64_t h, std::int64_t w) {
+    auto per_sample = torch::tensor(weights);
+    if (!params.masked()) return per_sample;
+    std::vector<torch::Tensor> rows;
+    {
+        std::lock_guard lock(run.mu);
+        for (std::size_t row = 0; row < step.images.size(); ++row) {
+            const auto image = static_cast<std::size_t>(step.images[row]);
+            auto mask = run.masks.size() > image ? run.masks[image] : torch::Tensor();
+            if (!mask.defined()) {
+                rows.push_back(torch::ones({h * w}));
+                continue;
+            }
+            if (mask.size(0) != h || mask.size(1) != w)
+                throw std::logic_error("a training mask does not have its picture's latent geometry");
+            // (exactly when the step takes the flipped latent: see the segment stages)
+            const bool flipped = step.flipped[row] && run.latents_flipped.size() > image
+                && run.latents_flipped[image].defined();
+            rows.push_back((flipped ? mask.flip({1}) : mask).reshape({h * w}));
+        }
+    }
+    return (torch::stack(rows, 0) * per_sample.unsqueeze(1)).contiguous();
+}
+
+// The same input's shape for a planning replay.
+at::Tensor meta_step_loss_weights(const TrainParams& params, std::int64_t batch, std::int64_t h, std::int64_t w) {
+    const auto meta = at::TensorOptions().device(at::kMeta).dtype(at::kFloat);
+    return params.masked() ? at::empty({batch, h * w}, meta) : at::empty({batch}, meta);
 }
 
 std::int64_t elements(const std::vector<std::int64_t>& shape) {
@@ -571,8 +630,19 @@ void check_loss_kernels(const StepObjective& objective, const StepInputs& inputs
             const auto bowl = (difference.pow(2) + per.pow(2)).sqrt() - per;
             element = objective.loss.kind == train::LossKind::Huber ? bowl * per * 2.0 : bowl * 2.0;
         }
-        const auto per_sample = element.mean(spatial);
-        reference_loss = (per_sample * inputs[kStepWeight]).mean();
+        const auto& weight = inputs[kStepWeight];
+        if (weight.dim() == 2) {
+            // A masked run: a weight per sample and latent position, shared
+            // by every channel, and the mean over all elements.
+            std::vector<std::int64_t> positions(static_cast<std::size_t>(leaf.dim()), 1);
+            positions[0] = leaf.size(0);
+            positions[positions.size() - 2] = leaf.size(-2);
+            positions[positions.size() - 1] = leaf.size(-1);
+            reference_loss = (element * weight.view(positions)).mean();
+        } else {
+            const auto per_sample = element.mean(spatial);
+            reference_loss = (per_sample * weight).mean();
+        }
         reference_gradient = torch::autograd::grad({reference_loss * scale.to(at::kFloat)}, {leaf}).at(0);
     }
     at::AutoGradMode no_grad(false);
@@ -1326,7 +1396,21 @@ public:
                     "working set of ") + std::to_string(bytes >> 20) + " MiB (" + blocked.what() + ")");
             }
         };
-        auto funding = fund(nullptr, pixel_bytes);
+        // (a masked run's loss weights, one fp32 per latent position of each
+        // picture, are part of the working set from the start: the alpha
+        // masks are made in the loop below)
+        std::size_t mask_bytes = 0;
+        if (params.masked())
+            for (const auto& image : dataset.images) {
+                const auto& bucket = dataset.buckets[static_cast<std::size_t>(image.bucket)];
+                mask_bytes = checked_resource_add(mask_bytes, static_cast<std::size_t>(bucket.width / 8)
+                    * static_cast<std::size_t>(bucket.height / 8) * sizeof(float));
+            }
+        auto funding = fund(nullptr, checked_resource_add(pixel_bytes, mask_bytes));
+        const bool alpha_masks = params.mask_source == "alpha";
+        std::vector<torch::Tensor> masks(params.masked() ? dataset.images.size() : 0);
+        torch::Tensor decoded_alpha;   // uint8 [H, W, 1] of the decoded file, when it has an alpha channel
+        int alpha_pictures = 0;
 
         std::vector<torch::Tensor> pixels(dataset.images.size());
         std::vector<std::vector<std::string>> variants(dataset.images.size());
@@ -1347,7 +1431,15 @@ public:
                 if (!in) throw std::runtime_error("invalid training dataset: truncated image bytes");
                 // (the picture before goes first: one decoded file at a time)
                 decoded = torch::Tensor();
-                try { decoded = to_rgb_hwc(decode_image_bytes(encoded.data(), encoded.size(), false)); }
+                decoded_alpha = torch::Tensor();
+                try {
+                    auto raw = decode_image_bytes(encoded.data(), encoded.size(), false);
+                    // (grey + alpha or RGBA: the last channel. A picture
+                    // without one has no mask and is trained whole.)
+                    if (alpha_masks && raw.dim() == 3 && (raw.size(2) == 2 || raw.size(2) == 4))
+                        decoded_alpha = raw.slice(2, raw.size(2) - 1, raw.size(2)).contiguous();
+                    decoded = to_rgb_hwc(std::move(raw));
+                }
                 catch (const std::exception& e) {
                     throw std::runtime_error("invalid training dataset: image " + std::to_string(image.source)
                         + " cannot be decoded (" + e.what() + ")");
@@ -1364,13 +1456,27 @@ public:
             // alive beside the working set funded for it.)
             pixels[index] = resized.narrow(0, image.crop_top, bucket.height)
                                    .narrow(1, image.crop_left, bucket.width).clone(at::MemoryFormat::Contiguous);
+            if (decoded_alpha.defined()) {
+                // The alpha channel through the picture's own resize and crop.
+                const auto plane = (decoded_alpha.size(0) == image.resized_height
+                        && decoded_alpha.size(1) == image.resized_width)
+                    ? decoded_alpha : lanczos_resize_u8(decoded_alpha, image.resized_height, image.resized_width);
+                masks[index] = mask_loss_weights(
+                    plane.narrow(0, image.crop_top, bucket.height).narrow(1, image.crop_left, bucket.width)
+                         .squeeze(2).contiguous(), params.mask_unmasked_weight);
+                ++alpha_pictures;
+            }
             variants[index] = train_caption_variants(params, image, index);
             report_step(static_cast<int>(index + 1), static_cast<int>(dataset.images.size()));
         }
         // (The last file's picture is not part of the working set funded
         // below: it goes before anything else is taken.)
         decoded = torch::Tensor();
+        decoded_alpha = torch::Tensor();
         decoded_from = nullptr;
+        if (alpha_masks)
+            spdlog::info("[train] job={} alpha masks: {} of {} picture entries have an alpha channel; the rest "
+                         "are trained whole", job->id(), alpha_pictures, dataset.images.size());
 
         TrainState state;
         std::shared_ptr<PreparedSdxlPrompts> prompts;
@@ -1406,7 +1512,8 @@ public:
                 if (prompts->by_text.count(text)) return;
                 GenerateParams one;
                 one.positive_prompt = text;
-                const auto prepared_text = prepare_sdxl_prompts_host(one, tokenizer);
+                // (encoded only: a preview's guidance takes no part weights)
+                const auto prepared_text = prepare_sdxl_prompts_host(one, tokenizer, /*weights_used=*/false);
                 prompts->by_text[text] = prepared_text->by_text.at(text);
             };
             add("");
@@ -1516,11 +1623,12 @@ public:
         std::size_t state_bytes = state.params.nbytes() + state.m.nbytes() + state.v.nbytes();
         for (const auto& aux : state.aux) state_bytes += aux.nbytes();
         if (state.ema.defined()) state_bytes += state.ema.nbytes();
-        const auto working_set = pixel_bytes + latent_bytes + text_bytes + 2 * state_bytes;
+        const auto working_set = pixel_bytes + mask_bytes + latent_bytes + text_bytes + 2 * state_bytes;
         funding = fund(std::move(funding), working_set);
 
         std::lock_guard lock(run->mu);
         run->pixels = std::move(pixels);
+        run->masks = std::move(masks);
         run->latents.assign(dataset.images.size(), {});
         run->text.assign(dataset.images.size(), {});
         run->caption_variants = std::move(variants);
@@ -1539,6 +1647,109 @@ public:
                      pixel_bytes / 1048576.0, latent_bytes / 1048576.0, text_bytes / 1048576.0,
                      2 * state_bytes / 1048576.0);
     }
+};
+
+// ---------------------------------------------------------------------------
+// Subject masks (mask.source subject): this burrow's background remover over
+// every picture as it is trained (its bucket's crop), before the latents are
+// cached (which drops the pixels). One forward a picture, planned as a
+// background-removal job's forward is; the result is the picture's loss
+// weights on the host (TrainRun::masks). The remover is the stage's model, not
+// the job's base model: its host source is prepared by the stage before it,
+// as a background-removal job's is.
+// ---------------------------------------------------------------------------
+class TrainMaskStage final : public Stage {
+public:
+    TrainMaskStage(JobId job, SchedulingClass scheduling, ModelFamily family, const std::string& remover)
+        : Stage(std::move(job), std::string("train_") + std::string(family_to_string(family)) + "_mask",
+                scheduling, ModelRef{ModelFamily::Unknown, ModelSubkind::Bgremover, remover}) {}
+    // (after the stage that prepares the remover, and after the dataset's)
+    void after(OutputRef ref) { declare_after(std::move(ref)); }
+    StageRole role() const override { return StageRole::Atomic; }
+    std::shared_ptr<ModelBase> prepared_model() const {
+        const auto storage = retain_host_preparation();
+        return storage && storage->owners.size() == 1 ? storage->owners.front() : nullptr;
+    }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        const auto prepared = prepared_model();
+        return prepared ? std::vector<ContentKey>{prepared->key()} : std::vector<ContentKey>{};
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        const auto prepared = prepared_model();
+        if (!prepared) return {};   // (not plannable until the remover's source is prepared)
+        auto plan = bgremover_resource_plan(prepared, card);
+        // The picture as the remover takes it, uploaded by this stage.
+        plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes,
+            aligned_device_tensor_bytes(ResourceLiveness::bytes({1, 3, 1024, 1024}, c10::kHalf)));
+        return {std::move(plan)};
+    }
+    void run(Lane& lane, StageBus&) override {
+        const auto job = train_job_for(*this);
+        const auto& params = job->train();
+        const auto& run = job->run();
+        const auto prepared = prepared_model();
+        if (!prepared) throw std::logic_error("subject masks preceded the background remover's preparation");
+        const auto device = lane.card().device();
+        const torch::Device host(torch::kCPU);
+        const auto count = run->dataset->images.size();
+        double covered = 0.0;
+        int made = 0;
+        for (std::size_t index = 0; index < count; ++index) {
+            throw_if_cancelled();
+            torch::Tensor pixels;
+            {
+                std::lock_guard lock(run->mu);
+                if (run->masks.size() != count) run->masks.assign(count, {});
+                // (an in-place retry: this picture's mask is already made)
+                if (run->masks[index].defined()) continue;
+                pixels = run->pixels[index];
+            }
+            if (!pixels.defined())
+                throw std::logic_error("a picture's pixels were dropped before its mask was made");
+            const auto input = transfer_prepared_tensor(birefnet_preprocess(pixels, host, c10::kHalf), device);
+            const auto logit = transfer_prepared_tensor(
+                run_bgremove(prepared->key().ref.label, device, input), host);
+            const auto coverage = birefnet_postprocess_alpha(logit, static_cast<int>(pixels.size(0)),
+                                                              static_cast<int>(pixels.size(1)));
+            covered += coverage.to(torch::kFloat32).mean().item<float>() / 255.0;
+            auto mask = mask_loss_weights(coverage, params.mask_unmasked_weight);
+            {
+                std::lock_guard lock(run->mu);
+                run->masks[index] = std::move(mask);
+            }
+            ++made;
+            report_step(static_cast<int>(index + 1), static_cast<int>(count));
+        }
+        // How much of the pictures the masks cover: a run whose masks cover
+        // almost nothing (the remover found no subject) learns almost nothing.
+        spdlog::info("[train] job={} subject masks images={} mean_coverage={:.3f} unmasked_weight={} model={}",
+                     job->id(), made, made ? covered / made : 0.0, params.mask_unmasked_weight,
+                     prepared->key().ref.label);
+    }
+};
+
+class TrainMaskPrepStage final : public Stage {
+public:
+    TrainMaskPrepStage(const std::shared_ptr<TrainMaskStage>& target, OutputRef dataset_prepared)
+        : Stage(target->job_id(), target->op_tag() + "_load", target->sched_class(), target->model_ref()),
+          target_(target) {
+        declare_after(dataset_prepared);
+    }
+    StageRole role() const override { return StageRole::Prep; }
+    bool prep_is_warm() const override { return global_bgremover_cache().is_warm(model_ref().label); }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&,
+        const std::vector<torch::Tensor>&) const override { return {host_plan("train-mask-preparation")}; }
+    void run(Lane&, StageBus&) override {
+        const auto target = target_.lock();
+        if (!target) throw std::logic_error("mask preparation lost its target stage");
+        auto storage = std::make_shared<PreparedHostStorage>();
+        storage->owners.push_back(global_bgremover_cache().prepare(model_ref().label, c10::kHalf));
+        target->set_host_preparation(std::move(storage));
+    }
+private:
+    std::weak_ptr<TrainMaskStage> target_;
 };
 
 // ---------------------------------------------------------------------------
@@ -2404,7 +2615,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
                 return {at::empty({batch, 4, h, w}, meta.dtype(at::kFloat)),        // latents
                         at::empty({batch, 4, h, w}, meta.dtype(at::kFloat)),        // noise
                         at::empty({batch}, meta.dtype(at::kFloat)),                 // sigma
-                        at::empty({batch}, meta.dtype(at::kFloat)),                 // weight
+                        meta_step_loss_weights(params, batch, h, w),                // weight
                         at::empty({rows, kClipTokens}, meta.dtype(at::kLong)),      // CLIP-L ids
                         at::empty({rows, kClipTokens}, meta.dtype(at::kLong)),      // CLIP-G ids
                         at::empty({rows, kClipTokens, 1}, meta.dtype(dtype)),       // end-of-text mask
@@ -2423,7 +2634,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
             inputs.noise = at::empty({batch, 4, h, w}, meta.dtype(at::kFloat));
             inputs.sigma = at::empty({batch}, meta.dtype(at::kFloat));
             inputs.timestep = at::empty({batch}, meta.dtype(at::kFloat));
-            inputs.weight = at::empty({batch}, meta.dtype(at::kFloat));
+            inputs.weight = meta_step_loss_weights(params, batch, h, w);
             return inputs.tensors();
         };
         const auto objective = text_encoders
@@ -2645,7 +2856,8 @@ public:
                 return {clean,
                         training_noise(params.noise, clean.sizes(), step, device),
                         transfer_prepared_tensor(torch::tensor(sigmas), device),
-                        transfer_prepared_tensor(torch::tensor(weights), device),
+                        transfer_prepared_tensor(step_loss_weights(params, *run, step, weights,
+                            bucket.height / 8, bucket.width / 8), device),
                         transfer_prepared_tensor(rows.ids_l, device),
                         transfer_prepared_tensor(rows.ids_g, device),
                         transfer_prepared_tensor(rows.eos.to(dtype), device),
@@ -2669,7 +2881,8 @@ public:
             inputs.noise = training_noise(params.noise, inputs.latents.sizes(), step, device);
             inputs.sigma = transfer_prepared_tensor(torch::tensor(sigmas), device);
             inputs.timestep = transfer_prepared_tensor(torch::tensor(timesteps), device);
-            inputs.weight = transfer_prepared_tensor(torch::tensor(weights), device);
+            inputs.weight = transfer_prepared_tensor(step_loss_weights(params, *run, step, weights,
+                bucket.height / 8, bucket.width / 8), device);
             return inputs.tensors();
         }, objective);
     }
@@ -4013,7 +4226,7 @@ public:
                     StepInputs inputs{at::empty({batch, 16, h, w}, meta.dtype(at::kFloat)),       // x0
                                       at::empty({batch, 16, h, w}, meta.dtype(at::kFloat)),       // noise
                                       at::empty({batch}, meta.dtype(at::kFloat)),                 // sigma
-                                      at::empty({batch}, meta.dtype(at::kFloat))};                // weight
+                                      meta_step_loss_weights(params, batch, h, w)};               // weight
                     if (!llm) {
                         inputs.push_back(at::empty({batch, 512, 1024}, meta.dtype(at::kBFloat16)));   // context
                         return inputs;
@@ -4165,7 +4378,8 @@ public:
             if (!llm) context = transfer_prepared_tensor(torch::stack(contexts, 0), device).to(dtype);
             const auto noise = training_noise(params.noise, x0.sizes(), step, device);
             const auto sigma = transfer_prepared_tensor(torch::tensor(sigmas), device);
-            const auto weight = transfer_prepared_tensor(torch::tensor(weights), device);
+            const auto weight = transfer_prepared_tensor(step_loss_weights(params, *run, step, weights,
+                x0.size(-2), x0.size(-1)), device);
             StepInputs inputs{x0, noise, sigma, weight};
             if (llm) {
                 for (const auto& row : text_rows) append_text_rows(inputs, row, device);
@@ -4975,13 +5189,27 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
     const int prep = push_host(std::make_shared<TrainPrepStage>(ctx.job_id, scheduling, ref(denoiser),
                                                                 OutputRef{load, 0}));
     std::vector<OutputRef> caches;
+    // Subject masks are made from the pictures' pixels, which the latent
+    // caches drop: those wait for the mask stage, and the segments for it
+    // through them. (The mask stages carry the remover as their model, not
+    // the base model's identity: pushed as they are.)
+    OutputRef pixels_ready{prep, 0};
+    if (train_.mask_source == "subject") {
+        auto mask = std::make_shared<TrainMaskStage>(ctx.job_id, scheduling, family(), train_.mask_model);
+        const int mask_prep = static_cast<int>(stages.size());
+        stages.push_back(std::make_shared<TrainMaskPrepStage>(mask, OutputRef{prep, 0}));
+        mask->after(OutputRef{mask_prep, 0});
+        pixels_ready = OutputRef{static_cast<int>(stages.size()), 0};
+        stages.push_back(std::move(mask));
+        caches.push_back(pixels_ready);
+    }
     for (std::size_t bucket = 0; bucket < dataset.buckets.size(); ++bucket) {
         const auto& shape = dataset.buckets[bucket];
         caches.push_back({anima
             ? push_gpu(std::make_shared<AnimaTrainCacheLatentsStage>(ctx.job_id, scheduling, ref(vae),
-                OutputRef{prep, 0}, static_cast<int>(bucket), shape.width, shape.height))
+                pixels_ready, static_cast<int>(bucket), shape.width, shape.height))
             : push_gpu(std::make_shared<SdxlTrainCacheLatentsStage>(ctx.job_id, scheduling, ref(vae),
-                OutputRef{prep, 0}, static_cast<int>(bucket), shape.width, shape.height)), 0});
+                pixels_ready, static_cast<int>(bucket), shape.width, shape.height)), 0});
     }
     if (anima && text_encoders) {
         // (With the text encoder in the step there is nothing to cache: the

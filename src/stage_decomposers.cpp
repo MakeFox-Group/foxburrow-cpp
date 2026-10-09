@@ -654,6 +654,9 @@ public:
     void run(Lane&, foxburrow::StageBus&) override {
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
+        // (before the checkpoint is read and, for a job with LoRAs, before
+        // they are baked on a card: a request no picture can come of)
+        require_computable_guidance(req);
         if (auto* disp = dispatcher_for_generate())
             disp->load_checkpoint_for(req, job_id());
         if (prepare_inputs_ && req.prepared_sdxl)

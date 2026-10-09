@@ -345,6 +345,14 @@ TrainParams parse_train_params(const nlohmann::json& p) {
                     || (validation["images"].is_number_integer() && validation["images"].get<std::int64_t>() == 0)));
             if (none) defining.erase("validation");
         }
+        // (a request that asks for no mask is the request without the section)
+        if (defining.is_object() && defining.contains("mask")) {
+            const auto& mask = defining["mask"];
+            const bool none = mask.is_null() || (mask.is_object()
+                && (!mask.contains("source") || mask["source"].is_null()
+                    || (mask["source"].is_string() && mask["source"].get<std::string>() == "none")));
+            if (none) defining.erase("mask");
+        }
         out.request_digest = payload_hash_of(defining.dump()).digest.hex();
     }
 
@@ -472,6 +480,17 @@ TrainParams parse_train_params(const nlohmann::json& p) {
                 out.validation_levels.push_back(value);
             }
         }
+    }
+    {
+        const auto& mask = section(p, "mask");
+        out.mask_source = field<std::string>(mask, "source", "none");
+        if (out.mask_source != "none" && out.mask_source != "subject" && out.mask_source != "alpha")
+            bad("unknown mask source '" + out.mask_source + "' (none, subject, alpha)");
+        out.mask_unmasked_weight = field<double>(mask, "unmasked_weight", out.mask_unmasked_weight);
+        if (!(out.mask_unmasked_weight >= 0.0) || !(out.mask_unmasked_weight <= 1.0))
+            bad("mask unmasked_weight is between 0 and 1");
+        out.mask_model = field<std::string>(mask, "model", out.mask_model);
+        if (out.mask_model.empty()) bad("mask model is the name of a background remover");
     }
     out.sample_baseline = field<bool>(p, "sample_baseline", true);
     out.sample_every_epochs = field<int>(p, "sample_every_epochs", 0);

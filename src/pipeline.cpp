@@ -180,8 +180,17 @@ PreparedSdxlPrompt prepare_sdxl_prompt_literal(const std::string& text, const Cl
     return entry;
 }
 
+void require_computable_guidance(const GenerateParams& req) {
+    if (detect_regional_keywords(req.positive_prompt)) return;
+    std::vector<ComposableSubprompt> parts;
+    // (a prompt the parser itself refuses is refused where it is prepared,
+    // with the parser's own message)
+    try { parts = parse_composable(req.positive_prompt); } catch (const std::exception&) { return; }
+    require_computable_weights(parts, req.cfg_scale);
+}
+
 std::shared_ptr<const PreparedSdxlPrompts> prepare_sdxl_prompts_host(
-    const GenerateParams& req, const ClipBPE& tokenizer) {
+    const GenerateParams& req, const ClipBPE& tokenizer, bool weights_used) {
     auto prepared = std::make_shared<PreparedSdxlPrompts>();
     const auto add = [&](const std::string& text) {
         if (prepared->by_text.count(text)) return;
@@ -201,9 +210,11 @@ std::shared_ptr<const PreparedSdxlPrompts> prepare_sdxl_prompts_host(
     };
     scheduled(req.negative_prompt);
     const auto parts = parse_composable(req.positive_prompt);
-    // (refused here, on the host, before anything of the job reaches a card.
-    // Not for a regional prompt, whose parts' weights are not used.)
-    if (!detect_regional_keywords(req.positive_prompt)) require_computable_weights(parts, req.cfg_scale);
+    // (refused here, on the host. Not for a regional prompt, whose parts'
+    // weights are not used; nor for a caller whose prompts are not guided by
+    // them at all: a training job's preview prompts.)
+    if (weights_used && !detect_regional_keywords(req.positive_prompt))
+        require_computable_weights(parts, req.cfg_scale);
     for (const auto& part : parts) scheduled(part.text);
     if (detect_regional_keywords(req.positive_prompt) && req.regional_mode != "off") {
         const auto regions = parse_regional_prompt(req.positive_prompt, req.negative_prompt);
@@ -1756,8 +1767,21 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
         x_final.options().dtype(torch::kInt32));
     if (!x_final.is_meta()) fp8::nan_flag_first(x_final, 0, first_bad);
-    if (!x_final.is_meta() && transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
+    if (!x_final.is_meta() && transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max()) {
+        // A PROMPT PART WEIGHTED ABOVE 1 multiplies the guidance, and is then
+        // by far the likeliest reason: the same request fails the same way on
+        // every card, so it is refused as the request's (terminal, with what
+        // to change), not retried as a fault. The largest such weight is
+        // named. (A weight that could not have been meant is refused before
+        // anything runs: require_computable_weights.)
+        if (!prompt_is_regional) {
+            float largest = 1.0f;
+            for (const auto& sub : pos_subs)
+                if (std::abs(sub.weight) > std::abs(largest)) largest = sub.weight;
+            if (std::abs(largest) > 1.0f) throw std::runtime_error(prompt_weight_refusal(largest, req.cfg_scale));
+        }
         throw std::runtime_error("SDXL denoise produced nonfinite latent");
+    }
 
     // Denoise is done with the UNet -- drop this manager's handle before the
     // decode reserves. The module stays resident (the next denoise on this

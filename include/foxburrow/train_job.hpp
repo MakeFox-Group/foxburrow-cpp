@@ -227,6 +227,26 @@ struct TrainParams {
     // SDXL's training timestep over its thousand.
     int validation_images = 0;
     std::vector<double> validation_levels{0.2, 0.4, 0.6, 0.8};
+    // MASKED LOSS (the request's mask.source): each picture's loss counts in
+    // full where its mask is set and at `mask_unmasked_weight` elsewhere, so a
+    // run learns what the mask covers and little of the rest.
+    //   none     no mask (the default): the loss as it always was, bit for bit.
+    //   subject  the mask is this burrow's background remover run on the
+    //            picture as it is trained (the bucket's crop): the subject is
+    //            learned, the background is not.
+    //   alpha    the mask is the picture's own alpha channel: what its maker
+    //            left transparent is not learned. A picture without one is
+    //            trained whole.
+    // A mask is a weight per latent position, the same for every channel: the
+    // mean of the mask over that position's 8x8 pixels, then
+    // unmasked + (1 - unmasked) * that. The loss is the plain mean over all
+    // positions of weight times error (sd-scripts' masked loss: not divided
+    // by the mask's area, so a picture that is mostly background pulls less).
+    // Validation is measured unmasked, on the whole held-out picture.
+    std::string mask_source = "none";
+    double mask_unmasked_weight = 0.1;
+    std::string mask_model = "RMBG-2.0";   // the background remover of mask.source subject
+    bool masked() const { return mask_source != "none"; }
     std::vector<TrainSample> samples;
     bool sample_baseline = true;           // also render every sample without the adapter
     int sample_every_epochs = 0;           // 0 = only after the last step
@@ -385,6 +405,11 @@ struct TrainRun {
     std::vector<torch::Tensor> pixels;     // uint8 [H, W, 3]
     std::vector<torch::Tensor> latents;    // [C, h, w], inference dtype, CPU
     std::vector<torch::Tensor> latents_flipped;   // only when flip augmentation is on
+    // A masked run (TrainParams::masked): per image the loss weight of every
+    // latent position, fp32 [h, w] on the host, already unmasked + (1 -
+    // unmasked) * coverage. An undefined entry is a picture trained whole
+    // (alpha: it has no alpha channel). Flipped at the step when the latent is.
+    std::vector<torch::Tensor> masks;
     std::shared_ptr<const PreparedSdxlPrompts> sdxl_prompts;   // token preparation of every caption
     // Per image per caption variant; index caption_variants is the empty caption.
     struct TextRow { torch::Tensor sequence, pooled, extra; };

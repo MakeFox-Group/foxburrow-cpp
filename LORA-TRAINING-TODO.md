@@ -2946,6 +2946,27 @@ what remains.
     first attempt at it did not run: it sent `resolutions: [768]` beside the
     page's `Resolution` 1024, and the burrow refuses a list whose largest is
     not `resolution`, as it should.
+96. **"The NaN job" was a prompt, not a training job** (2026-10-09).
+    Production job 33133821 (listed here once as a NaN training job: it was
+    an SDXL picture) failed "SDXL denoise produced nonfinite latent" five
+    times over three burrows. Its prompt was `seed: 1940085106`. A trailing
+    `:number` is that part's weight, with or without an `AND`, as in A1111;
+    1.9 billion times the guidance scale overflows half precision. Reproduced
+    on glucose with any model, seed, sampler, size and negative prompt; `seed`,
+    `seed:`, `1940085106` and `seed: 19` alone all render. Now refused by the
+    job's first preparation stage as an invalid request (terminal, 55 ms, the
+    message names the number and what to do), and a smaller weight that still
+    overflows is refused by the denoise the same way. The bound up front is
+    half precision's largest value for weight times guidance scale: a policy
+    for weights nobody meant, not the point where pictures stop.
+97. **The validation loss reaches the bot** (2026-10-09). `train_validation`
+    frames were dropped by the bot. They are rows of
+    `lora_training_validations` now (one a moment of a run: before training,
+    each preview epoch, the end), a line of the job's log, and on the trainer
+    page the last figure among the run's and each beside that moment's
+    previews with its change against the loss before training. The table
+    exists on the test database; production needs its DDL (the bot runs
+    without it: no validation figures, said once in its log).
 
 ### 8.2 What exists
 

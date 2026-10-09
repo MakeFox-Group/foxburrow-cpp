@@ -208,7 +208,7 @@ LossGradient weighted_loss(LossKind kind, const at::Tensor& prediction, const at
     // prediction's last two dimensions.
     const bool positions = weight.defined() && weight.dim() == 2;
     const bool weight_fits = !weight.defined()
-        || (weight.scalar_type() == at::kFloat && weight.size(0) == prediction.size(0)
+        || (weight.scalar_type() == at::kFloat && weight.dim() >= 1 && weight.size(0) == prediction.size(0)
             && (weight.dim() == 1
                 || (positions && prediction.dim() >= 3
                     && weight.size(1) == prediction.size(-2) * prediction.size(-1))));

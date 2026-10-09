@@ -2431,6 +2431,11 @@ void ws_handle_claim(WSSession& session,
                 if (std::find(removers.begin(), removers.end(), train.mask_model) == removers.end())
                     return err("wont_fit_forever", "this burrow has no background remover '" + train.mask_model
                         + "' to make the request's subject masks with");
+                // (and a card that may both train and remove backgrounds: the
+                // masks are made on the job's own card)
+                if (dispatcher.total_for_capability("train_mask", /*subtract_running=*/false) == 0)
+                    return err("wont_fit_forever", "no training card on this burrow may also remove "
+                               "backgrounds, which the request's subject masks need");
             }
             job = std::make_shared<foxburrow::TrainJob>(job_id, std::move(train), std::move(dataset),
                                                         resume_step);

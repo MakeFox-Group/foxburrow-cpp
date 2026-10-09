@@ -1693,16 +1693,37 @@ public:
         const auto device = lane.card().device();
         const torch::Device host(torch::kCPU);
         const auto count = run->dataset->images.size();
+        // What one picture takes of the host while its mask is made, funded
+        // for the stage: the picture as the remover takes it (fp32 while it
+        // is normalised, twice, and its half copy), the logits, and the
+        // coverage at the picture's own size (fp32 before and after the
+        // resize, and its bytes), for the largest bucket.
+        std::size_t largest_bucket = 0;
+        for (const auto& bucket : run->dataset->buckets)
+            largest_bucket = std::max(largest_bucket,
+                static_cast<std::size_t>(bucket.width) * static_cast<std::size_t>(bucket.height));
+        const std::size_t remover_pixels = 1024 * 1024;
+        const std::size_t transient = remover_pixels * 3 * (2 * sizeof(float) + 2)
+            + remover_pixels * sizeof(float) + largest_bucket * (2 * sizeof(float) + 1);
+        std::optional<ModelPool::HostReservation> working;
+        try {
+            working.emplace(ModelCache::system().pool_for(ModelType::of(model_ref())).reserve_host(transient));
+        } catch (const HostCapacityUnavailable& blocked) {
+            throw std::runtime_error(std::string("host pool could not seat this stage now: subject masks' "
+                "working set of ") + std::to_string(transient >> 20) + " MiB (" + blocked.what() + ")");
+        }
         double covered = 0.0;
-        int made = 0;
+        int made = 0, held = 0;
         for (std::size_t index = 0; index < count; ++index) {
             throw_if_cancelled();
+            // (a held-out picture is measured unmasked: it needs no mask)
+            if (run->dataset->images[index].validation) continue;
             torch::Tensor pixels;
             {
                 std::lock_guard lock(run->mu);
                 if (run->masks.size() != count) run->masks.assign(count, {});
                 // (an in-place retry: this picture's mask is already made)
-                if (run->masks[index].defined()) continue;
+                if (run->masks[index].defined()) { ++held; continue; }
                 pixels = run->pixels[index];
             }
             if (!pixels.defined())
@@ -1721,11 +1742,24 @@ public:
             ++made;
             report_step(static_cast<int>(index + 1), static_cast<int>(count));
         }
-        // How much of the pictures the masks cover: a run whose masks cover
-        // almost nothing (the remover found no subject) learns almost nothing.
+        // (an in-place retry that had nothing left to make says so, and no mean of nothing)
+        if (!made) {
+            spdlog::info("[train] job={} subject masks: all {} already made by this attempt", job->id(), held);
+            return;
+        }
+        // How much of the pictures the masks cover.
         spdlog::info("[train] job={} subject masks images={} mean_coverage={:.3f} unmasked_weight={} model={}",
-                     job->id(), made, made ? covered / made : 0.0, params.mask_unmasked_weight,
-                     prepared->key().ref.label);
+                     job->id(), made, covered / made, params.mask_unmasked_weight, prepared->key().ref.label);
+        // THE REMOVER FOUND NO SUBJECT IN ANY PICTURE: not one pixel of the
+        // whole set. Trained so, the run would count every picture at the
+        // unmasked weight alone and report success; that is not what was
+        // asked for. It is the request's to change (these pictures have no
+        // subject the remover knows: train them without the option), so it is
+        // refused as one, not retried. (A set where SOME pictures have no
+        // subject is trained: those pictures count at the unmasked weight.)
+        if (!held && covered == 0.0)
+            throw std::runtime_error("invalid training request: mask source subject found no subject in any of "
+                                     "the " + std::to_string(made) + " pictures; train this set without it");
     }
 };
 
@@ -5194,7 +5228,9 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
     // through them. (The mask stages carry the remover as their model, not
     // the base model's identity: pushed as they are.)
     OutputRef pixels_ready{prep, 0};
-    if (train_.mask_source == "subject") {
+    // (not for a run resumed with every step already taken: only its last
+    // previews and measurement remain, and neither reads a mask)
+    if (train_.mask_source == "subject" && resume_step_ < static_cast<std::int64_t>(dataset.steps.size())) {
         auto mask = std::make_shared<TrainMaskStage>(ctx.job_id, scheduling, family(), train_.mask_model);
         const int mask_prep = static_cast<int>(stages.size());
         stages.push_back(std::make_shared<TrainMaskPrepStage>(mask, OutputRef{prep, 0}));

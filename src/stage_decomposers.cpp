@@ -610,6 +610,8 @@ public:
     void run(Lane&, foxburrow::StageBus&) override {
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
+        // (before the LoRAs are baked: a request no picture can come of)
+        require_computable_guidance(req);
         if (auto* disp = dispatcher_for_generate())
             disp->bake_loras_for(req, job_id());
         if (req.prepared_sdxl)

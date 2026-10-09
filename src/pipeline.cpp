@@ -1338,6 +1338,10 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         return t;
     };
 
+    // The prompt part weight whose guidance a denoise step found to have
+    // overflowed (the model's outputs finite, their weighted combination
+    // not); 0 while none has.
+    float weight_overflow = 0.0f;
     auto denoise = [&](const torch::Tensor& x_in, double sigma) -> torch::Tensor {
         if (!metadata_unet) report_step(progress_step, progress_total);
         ++progress_step;
@@ -1455,8 +1459,29 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             auto ch = mo.chunk(B, /*dim=*/0);
             auto out_un = ch[0];
             auto out = out_un.clone();
-            for (int k = 0; k < B - 1; ++k)
+            float largest = 1.0f;
+            for (int k = 0; k < B - 1; ++k) {
                 out = out + (ch[k + 1] - out_un) * (weights[k] * req.cfg_scale);
+                if (std::abs(weights[k]) > std::abs(largest)) largest = weights[k];
+            }
+            // A PART WEIGHTED ABOVE 1: was it the weight that broke the
+            // picture? Proven here and nowhere else: the model's own outputs
+            // of this step are finite and their weighted combination is not.
+            // Only then is a non-finite picture the request's doing (see
+            // where the denoise checks its result); anything else stays a
+            // fault to retry. (The flag tensor is made in a planning replay
+            // too, so the plan holds it.)
+            if (std::abs(largest) > 1.0f && weight_overflow == 0.0f) {
+                auto bad = torch::full({1}, std::numeric_limits<int>::max(), mo.options().dtype(torch::kInt32));
+                if (!mo.is_meta()) {
+                    fp8::nan_flag_first(mo, 0, bad);
+                    if (transfer_prepared_scalar<int>(bad) == std::numeric_limits<int>::max()) {
+                        fp8::nan_flag_first(out, 0, bad);
+                        if (transfer_prepared_scalar<int>(bad) != std::numeric_limits<int>::max())
+                            weight_overflow = largest;
+                    }
+                }
+            }
             return apply_inpaint_blend(calc_denoised(out.to(x_in.dtype())), sigma);
         }
 
@@ -1768,18 +1793,15 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         x_final.options().dtype(torch::kInt32));
     if (!x_final.is_meta()) fp8::nan_flag_first(x_final, 0, first_bad);
     if (!x_final.is_meta() && transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max()) {
-        // A PROMPT PART WEIGHTED ABOVE 1 multiplies the guidance, and is then
-        // by far the likeliest reason: the same request fails the same way on
-        // every card, so it is refused as the request's (terminal, with what
-        // to change), not retried as a fault. The largest such weight is
-        // named. (A weight that could not have been meant is refused before
-        // anything runs: require_computable_weights.)
-        if (!prompt_is_regional) {
-            float largest = 1.0f;
-            for (const auto& sub : pos_subs)
-                if (std::abs(sub.weight) > std::abs(largest)) largest = sub.weight;
-            if (std::abs(largest) > 1.0f) throw std::runtime_error(prompt_weight_refusal(largest, req.cfg_scale));
-        }
+        // A step whose model outputs were finite and whose weighted guidance
+        // was not (weight_overflow, set by the step itself): the prompt's
+        // part weight overflowed the picture, as it will on every card. That
+        // is the request's (terminal, with what to change), not a fault to
+        // retry. Any other non-finite picture is retried as it always was:
+        // a weighted prompt is no proof that the weight did it. (A weight
+        // that could not have been meant is refused before anything runs:
+        // require_computable_weights.)
+        if (weight_overflow != 0.0f) throw std::runtime_error(prompt_weight_refusal(weight_overflow, req.cfg_scale));
         throw std::runtime_error("SDXL denoise produced nonfinite latent");
     }
 

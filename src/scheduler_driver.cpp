@@ -593,9 +593,24 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
         const auto key = job->id() + "@" + std::to_string(job->attempt_id());
         const auto op = "train_" + std::string(family_to_string(job->family())) + "_segment";
         const auto pin = job->pinned_gpu();
+        // A job with subject masks makes them on its own card, with the
+        // burrow's background remover: the card has to permit that stage and
+        // that model as well, or the job would be given a card its mask stage
+        // can never run on and wait there.
+        const auto* train = dynamic_cast<const TrainJob*>(base.get());
+        const bool subject_masks = train && train->train().mask_source == "subject";
+        const auto mask_op = "train_" + std::string(family_to_string(job->family())) + "_mask";
+        const auto may_train = [&](Gpu& card) {
+            if (!lane_allows(card, op, pin)) return false;
+            if (!subject_masks) return true;
+            for (const int lane : card.lane_indices())
+                if ((!pin || *pin == lane) && gpu_op_allowed(lane, mask_op)
+                    && gpu_model_allowed(lane, train->train().mask_model)) return true;
+            return false;
+        };
         const auto eligible = [&](Gpu& card) {
             return card.power_status() == Gpu::Power::Online && !card.defragging()
-                && lane_allows(card, op, pin) && !card.training_misfit(key);
+                && may_train(card) && !card.training_misfit(key);
         };
         Gpu* chosen = nullptr;
         // Keep the card this job already has, as long as it can still train there.
@@ -626,7 +641,7 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
         // watchdog fails it minutes later.
         bool any_allowed = false, all_misfit = true;
         for (auto* card : gpus.all()) {
-            if (!lane_allows(*card, op, pin)) continue;
+            if (!may_train(*card)) continue;
             any_allowed = true;
             if (!card->training_misfit(key)) all_misfit = false;
         }

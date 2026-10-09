@@ -72,6 +72,13 @@ const char* training_capability_of(const std::string& op_tag) {
     if (op_tag.rfind("train_anima_", 0) == 0) return "anima_train";
     return nullptr;
 }
+// A training job's subject-mask stage: train_<family>_mask. (Not the host
+// preparation ahead of it, train_<family>_mask_load.)
+bool is_train_mask_op(const std::string& op_tag) {
+    constexpr std::string_view suffix{"_mask"};
+    return op_tag.rfind("train_", 0) == 0 && op_tag.size() > suffix.size()
+        && op_tag.compare(op_tag.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
 }  // namespace
 
 // Map a STAGE op_tag onto the canonical leaf op it actually executes.
@@ -145,6 +152,12 @@ bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
         if (!g.allow_capabilities.count(capability)) return false;
         if (g.deny_capabilities.count(capability)) return false;
     }
+    // A TRAINING JOB'S SUBJECT-MASK STAGE (train_<family>_mask) IS A
+    // BACKGROUND REMOVAL, and runs only where one may: its op tag is a
+    // training tag, which the fences below do not know as `bgremove`, so a
+    // card that denies background removal (see the measured all-black result
+    // below) would have run it for a training job.
+    if (is_train_mask_op(op_tag) && !gpu_allows_op(g, "bgremove")) return false;
 
     // AUX CAPABILITY FENCE — the same defect as the family fence above, for the
     // capabilities whose stage is a BARE leaf tag rather than a family-prefixed
@@ -319,6 +332,13 @@ void compute_derived_caps(GpuConfig& g) {
     for (const char* capability : {"sdxl_train", "anima_train"})
         if (g.allow_capabilities.count(capability) && gpu_allows_op(g, "train_step"))
             g.capabilities_derived.insert(capability);
+    // A card that trains and may also remove backgrounds can make a training
+    // job's subject masks (mask.source subject): advertised, so that a bot
+    // sends a masked job only to a burrow that has such a card, and never to
+    // one whose build predates masks and would train the job unmasked.
+    if ((g.capabilities_derived.count("sdxl_train") || g.capabilities_derived.count("anima_train"))
+        && gpu_allows_op(g, "bgremove"))
+        g.capabilities_derived.insert("train_mask");
 
     // Hard-deny pass: subtract anything explicitly blacklisted. Used to
     // keep a card off a specific family (e.g. block flux2 on the smaller

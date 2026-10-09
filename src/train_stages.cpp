@@ -1113,6 +1113,7 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
         // its other tensors: they are not set to the base weights' norms again.)
         train::prepare_dora(host, params.optimizer, state, modules,
                             /*initialise=*/first == 0 && params.init_lora.empty());
+        train::prepare_dropout(params.adapter, host, state);
         // The pool the committed plan starts with (a segment of several shapes).
         if (const auto plan = StageResourcePlanScope::current())
             prewarm_pool(plan->workspace_prewarm, at::TensorOptions().device(device));
@@ -1137,6 +1138,7 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
     const auto run_step = [&](int index, const TrainStep& step, double lr) {
         const auto inputs = make_inputs(step);
         train::set_step_hyper(params.optimizer, state, lr, index);
+        train::set_step_dropout(params.adapter, host, state, step.seed);
 
         const auto step_shape = train_step_shape(dataset, index);
         const auto found_graph = shape_graphs.find(step_shape);
@@ -1457,6 +1459,9 @@ public:
             const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
             if (!prepared || (!prepared->unet_representation && !prepared->unet_blocks))
                 throw std::logic_error("training preparation preceded base model preparation");
+            if (params.noise.input_perturbation > 0.0 && prepared->checkpoint->v_pred)
+                throw std::runtime_error("invalid training request: noise input_perturbation is for models that "
+                                         "predict the noise; " + params.model + " predicts v");
             auto shape = prepared->unet_blocks
                 ? make_sdxl_unet_shape(*prepared->unet_blocks, prepared->inference_dtype, prepared->unet_tuning)
                 : make_sdxl_unet_shape(*prepared->unet_representation, prepared->inference_dtype,
@@ -2334,6 +2339,7 @@ void replay_training_plan(const TrainDataset& dataset, int begin, int end,
     auto& plan = scope->plan();
     const auto run_step = [&](const StepInputs& inputs) {
         train::set_step_hyper(optimizer, device, optimizer.lr, 0);
+        train::set_step_dropout(params.adapter, layout, device, 0);
         train_step(optimizer, layout, device, modules, dtype, inputs, objective);
     };
     const auto step = [&](const TrainBatchShape& shape) {
@@ -2459,6 +2465,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
         auto device = train::make_meta_state(layout, params.optimizer);
         train::prepare_dora(layout, params.optimizer, device, modules,
                             /*initialise=*/begin == 0 && params.init_lora.empty());
+        train::prepare_dropout(params.adapter, layout, device);
         const auto meta_inputs = [&](const TrainBatchShape& shape, int) -> StepInputs {
             const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
             if (text_encoders) {
@@ -2689,6 +2696,21 @@ public:
                     weight *= params.prior_weight;
                 weights.push_back(static_cast<float>(weight));
             }
+            // The clean latents, on the host. INPUT PERTURBATION adds sigma *
+            // gamma * xi to them there: the step noises its clean latent with
+            // the noise it is asked to predict, and (x0 + sigma gamma xi) +
+            // sigma n is x0 + sigma (n + gamma xi), the perturbed input, with
+            // the target n untouched. (An epsilon model's target; the
+            // preparation refuses the option for a v model, whose target
+            // reads x0.) On the host, so the card holds nothing a plan does
+            // not know of.
+            auto stacked = torch::stack(latents, 0);
+            if (params.noise.input_perturbation > 0.0) {
+                auto generator = at::make_generator<at::CPUGeneratorImpl>(step.seed ^ 0x1b5eedULL);
+                const auto xi = torch::randn(stacked.sizes(), generator, torch::TensorOptions().dtype(torch::kFloat32));
+                const auto scale = (torch::tensor(sigmas) * params.noise.input_perturbation).view({batch, 1, 1, 1});
+                stacked = (stacked.to(torch::kFloat32) + xi * scale).to(stacked.scalar_type());
+            }
 
             if (clips) {
                 const auto rows = sdxl_token_rows(*prompts, captions, params.max_chunks);
@@ -2698,7 +2720,7 @@ public:
                     sizes.push_back(make_size_cond(device, image.height, image.width, image.crop_top,
                                                    image.crop_left, bucket.height, bucket.width));
                 }
-                const auto clean = transfer_prepared_tensor(torch::stack(latents, 0), device).to(at::kFloat);
+                const auto clean = transfer_prepared_tensor(stacked, device).to(at::kFloat);
                 // In SdxlTextStepInput order.
                 return {clean,
                         training_noise(params.noise, clean.sizes(), step, device),
@@ -2712,7 +2734,7 @@ public:
                         transfer_prepared_tensor(torch::tensor(timesteps), device)};
             }
             SdxlTrainBatch inputs;
-            inputs.latents = transfer_prepared_tensor(torch::stack(latents, 0), device).to(at::kFloat);
+            inputs.latents = transfer_prepared_tensor(stacked, device).to(at::kFloat);
             inputs.context = transfer_prepared_tensor(torch::stack(sequences, 0), device).to(dtype);
             if (inputs.context.size(1) != tokens)
                 throw std::logic_error("cached caption does not have the training sequence length");
@@ -3973,6 +3995,7 @@ public:
                 auto device = train::make_meta_state(layout, params.optimizer);
                 train::prepare_dora(layout, params.optimizer, device, modules,
                                     /*initialise=*/begin_ == 0 && params.init_lora.empty());
+                train::prepare_dropout(params.adapter, layout, device);
                 const auto meta_inputs = [&](const TrainBatchShape& shape, int variant) -> StepInputs {
                     const std::int64_t batch = shape.batch, h = shape.height / 8, w = shape.width / 8;
                     StepInputs inputs{at::empty({batch, 16, h, w}, meta.dtype(at::kFloat)),       // x0

@@ -101,6 +101,17 @@ struct DeviceState {
     // DoRA: fp32, the frozen weights' squared norms per output feature, one
     // run per magnitude in adapter order (prepare_dora); undefined otherwise.
     at::Tensor base_norm_sq;
+    // Rank and module dropout (TrainAdapterSpec; prepare_dropout): undefined
+    // when the request has neither. `dropout_keep` (fp32 [ranks + 1]) holds 1
+    // or 0 for every rank of every low-rank adapter, in adapter order, and a
+    // last word that stays 1; the host writes each step's draw into it
+    // (set_step_dropout). `dropout_index` (int32 [numel]) names, for every
+    // element of the flat vector, the word it is multiplied by when the
+    // step's adapters are bound: its rank's for a low-rank adapter's down and
+    // up tensors, the last word for everything else. `dropout_scale` is 1 /
+    // (1 - rank_dropout), which every low-rank adapter's scale is times then.
+    at::Tensor dropout_keep, dropout_index;
+    double dropout_scale = 1.0;
     // fp16 steps run under a dynamic loss scale; bf16 and fp32 at scale 1.
     bool scaled = false;
     // The layout this state was made from (its slots; the factored
@@ -132,6 +143,15 @@ StepStatus read_status(const DeviceState& device);
 AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
     const std::unordered_map<std::string, const void*>& modules, c10::ScalarType dtype,
     GradientSink* sink = nullptr);
+
+// Rank and module dropout, at the start of every segment after the state is
+// made (and in its plan's replay, on a Meta state): the two tensors above. A
+// request with neither leaves the state as it is. set_step_dropout then
+// writes one step's draw (an upload, outside any capture): which ranks and
+// which whole adapters that step leaves out, drawn from `seed`.
+void prepare_dropout(const TrainAdapterSpec& spec, const TrainState& state, DeviceState& device);
+void set_step_dropout(const TrainAdapterSpec& spec, const TrainState& state, DeviceState& device,
+                      std::uint64_t seed);
 
 // Every adapter's lookup object (what the base layer finds itself by in the
 // AdapterScope), keyed by adapter_key(entry).

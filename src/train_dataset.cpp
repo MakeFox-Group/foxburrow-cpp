@@ -354,6 +354,8 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.adapter.conv_rank = field<int>(adapter, "conv_rank", 0);
     out.adapter.conv_alpha = field<double>(adapter, "conv_alpha", 0.0);
     out.adapter.loraplus_ratio = field<double>(adapter, "loraplus_ratio", 1.0);
+    out.adapter.rank_dropout = field<double>(adapter, "rank_dropout", 0.0);
+    out.adapter.module_dropout = field<double>(adapter, "module_dropout", 0.0);
     if (const auto targets = adapter.find("targets"); targets != adapter.end() && targets->is_array())
         out.adapter.targets = targets->get<std::vector<std::string>>();
 
@@ -401,6 +403,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.noise.multires_iterations = field<int>(noise, "multires_iterations", 0);
     out.noise.multires_discount = field<double>(noise, "multires_discount", out.noise.multires_discount);
     out.noise.min_snr_gamma = field<double>(noise, "min_snr_gamma", out.noise.min_snr_gamma);
+    out.noise.input_perturbation = field<double>(noise, "input_perturbation", 0.0);
     out.noise.timestep = field<std::string>(noise, "timestep",
         out.family == ModelFamily::Anima ? "sigmoid" : "uniform");
     out.noise.sigmoid_scale = field<double>(noise, "sigmoid_scale", 1.0);
@@ -518,6 +521,12 @@ TrainParams parse_train_params(const nlohmann::json& p) {
         bad("adapter loraplus_ratio out of range (above 0, at most 256)");
     if (out.adapter.loraplus_ratio != 1.0 && out.adapter.type != "lora" && out.adapter.type != "locon")
         bad("loraplus_ratio needs the lora or locon adapter type");
+    if (out.adapter.rank_dropout < 0.0 || out.adapter.rank_dropout > 0.9 || out.adapter.module_dropout < 0.0
+        || out.adapter.module_dropout > 0.9)
+        bad("adapter rank_dropout and module_dropout out of range (0 to 0.9)");
+    if ((out.adapter.rank_dropout > 0.0 || out.adapter.module_dropout > 0.0) && out.adapter.type != "lora"
+        && out.adapter.type != "locon")
+        bad("rank_dropout and module_dropout need the lora or locon adapter type");
     if (!(out.optimizer.lr > 0.0) || out.optimizer.lr > 1.0) bad("learning rate out of range");
     if (out.optimizer.te_lr < 0.0 || out.optimizer.te_lr > 1.0) bad("text-encoder learning rate out of range");
     if (out.optimizer.llm_lr < 0.0 || out.optimizer.llm_lr > 1.0) bad("LLM-adapter learning rate out of range");
@@ -554,6 +563,9 @@ TrainParams parse_train_params(const nlohmann::json& p) {
             bad("noise min_timestep / max_timestep out of range (0 <= min < max <= 1000)");
         if (anima && (out.noise.min_timestep != 0 || out.noise.max_timestep != 1000))
             bad("noise min_timestep / max_timestep are SDXL's");
+        if (out.noise.input_perturbation < 0.0 || out.noise.input_perturbation > 1.0)
+            bad("noise input_perturbation out of range (0 to 1)");
+        if (anima && out.noise.input_perturbation > 0.0) bad("noise input_perturbation is SDXL's");
         if (out.noise.p2_gamma < 0.0 || out.noise.p2_gamma > 10.0) bad("noise p2_gamma out of range (0 to 10)");
         if (anima && out.noise.p2_gamma > 0.0) bad("noise p2_gamma is SDXL's");
         const auto& loss = out.noise.loss;

@@ -49,6 +49,15 @@ struct TrainAdapterSpec {
     // multiple of their rate (the paper's 16 is its recommendation; kohya's
     // loraplus_lr_ratio). 1 = off.
     double loraplus_ratio = 1.0;
+    // Dropout of lora / locon adapters while they train (sd-scripts'
+    // rank_dropout and module_dropout). Every step draws anew, from the
+    // step's seed: each rank of each adapter is left out with probability
+    // rank_dropout (and the adapter's scale is 1 / (1 - rank_dropout), so
+    // what the layer adds is unchanged on average), and each adapter as a
+    // whole with probability module_dropout. A rank left out neither acts
+    // nor learns in that step. Previews and the exported file use every
+    // rank at the request's scale. 0 = off.
+    double rank_dropout = 0.0, module_dropout = 0.0;
 };
 
 struct TrainOptimizerSpec {
@@ -89,6 +98,11 @@ struct TrainNoiseSpec {
     // upsampled onto the noise, each weighted discount^level; 0 = off.
     int multires_iterations = 0;
     double multires_discount = 0.3;
+    // SDXL, epsilon models: input perturbation (Ning et al. 2023; sd-scripts'
+    // ip_noise_gamma, typically 0.1). The model is shown its input noised
+    // with n + gamma * xi and still asked for n, so that it learns to
+    // correct the error its own earlier sampling steps leave. 0 = off.
+    double input_perturbation = 0.0;
     double min_snr_gamma = 5.0;            // SDXL; 0 disables
     double p2_gamma = 0.0;                 // SDXL: P2 weighting (1 + SNR)^-gamma in min-SNR's place; 0 = off
     // What an element's error costs: l2 | l1 | huber | smooth_l1 (train_loss.hpp).

@@ -706,6 +706,15 @@ target_link_libraries(train_layout_check PRIVATE
     Threads::Threads
 )
 
+# train_dropout_check — rank and module dropout of low-rank adapters: the
+# draws, the bound tensors and the gradients against autograd. Host-only.
+add_executable(train_dropout_check EXCLUDE_FROM_ALL tools/train_dropout_check.cpp)
+target_link_libraries(train_dropout_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 # train_adapter_check — the recorded adapter operators (LoRA, LoHa, LoKr, DoRA,
 # LoCon) against autograd over the expressions they replace. Host-only.
 add_executable(train_adapter_check EXCLUDE_FROM_ALL tools/train_adapter_check.cpp)

@@ -2721,6 +2721,16 @@ what remains.
     tag requests refused in milliseconds, restored when the job has left the
     card. A tag stage with no card after one second is refused. Work that
     only training cards could run is refused at the door, not parked.
+    **SUPERSEDED the same day by the tagger rebuild (docs/REQUIREMENTS.md 40,
+    f7cb0886 and after):** the tagger is no stage of the card's lanes. A card
+    that pins a tagger holds a standing reservation for it and runs it on a
+    lane of its own; a training job's plans are those that fit beside that
+    reservation (`leave_tagger_room`, the seat's size from `Gpu`), and the
+    tagger is withheld only when NO plan of the job fits beside it and one
+    fits the card whole (it was: when the fastest fitting plan did not; and
+    the single-lane case is gone, the tagger having its own lane). Nothing is
+    refused after a second any more: tag jobs queue on the tagger. Measured
+    on glucose, see 8.3 (2026-10-08, tagger rebuild).
 86. **Plan replays run on their own threads** (2026-10-08). A training
     segment's first plan on a card is an 8 s replay, and the scheduler's one
     thread built it itself: nothing was placed for those 8 s at every segment
@@ -2841,7 +2851,57 @@ what remains.
     target left n; a v model is refused. `tools/train_dropout_check` checks
     the draws, the bound tensors, the gradient against autograd (both
     linear forms and the convolution: 1.8e-7) and the perturbation.
-    Neither has trained a LoRA on a card yet.
+    Both have now trained LoRAs on a card: see 95.
+95. **On-card results of 91 to 94** (2026-10-08, RTX 5090 on glucose under
+    production traffic; one run each, twelve pictures a checkpoint, scored
+    with `score.py`: `dino` is likeness to the training set, DINOv2 nearest
+    five; a difference under about 0.03 is noise at this sample size).
+    SDXL character (xavier_v10, 41 images, rank 16, 1,640 steps; `n_base`
+    0.676, kohya's sd-scripts on the same set 0.658):
+
+    | Setting | dino | wall |
+    |---|---|---|
+    | `resolutions` 1024+768 (2 repeats) | 0.745 | 429 s |
+    | `noise.timestep` cubic_high | 0.738 | 332 s |
+    | `noise.input_perturbation` 0.1 | 0.732 | 260 s |
+    | EMA 0.999 | 0.704 | 263 s |
+    | LoRA+ ratio 4 / ratio 16 at lr 1e-4 | 0.702 / 0.700 | 472 / 462 s |
+    | rank and module dropout 0.1 | 0.689 | 297 s |
+    | p2 weighting (gamma 1, no min-SNR) | 0.682 | 280 s |
+    | Huber / smooth L1 loss | 0.615 / 0.615 | 336 / 332 s |
+    | logit-normal timesteps | 0.614 | 477 s |
+
+    Anima character (same set, text encoder trained; `ae_te_1e4` 0.680):
+    three resolutions 1024+768+512 for 13 epochs 0.755 (738 s), rank and
+    module dropout 0.730 (811 s), two resolutions 0.610 (632 s), with four
+    images held out for validation 0.681 (707 s). Without the text encoder
+    (baseline about 0.53): Huber 0.549, L1 0.527 (160 s each, 2 epochs).
+    Anima style and concept with the text encoder at lr 1e-4: 0.434 against
+    0.467 at the default, and 0.584 against 0.591: no gain, the default
+    stays.
+
+    Read at full size, not from the scores alone: the multi-resolution
+    pictures of both families are clean and on the character. The input
+    perturbation pictures carry the set's own artefacts (a page border in
+    one, a block of pseudo-text in another) that the baseline's same seeds do
+    not, and the Anima multi-resolution and dropout pictures draw the
+    artists' seal of the source pictures more boldly than the baseline does:
+    part of their likeness gain is the set's furniture, learned harder.
+    **No default is changed on these**: one run each, and the two-resolution
+    Anima run went the other way. What they establish is that every option
+    of 91 to 94 trains and exports on a card, and which ones are worth a
+    second set (multi-resolution first).
+
+    The same forty-one-image job took 462 to 480 s before 22:01 and 260 to
+    336 s after it: the burrow had been restarted (83: a card that has used
+    its captured-graph allowance trains several times slower until the next
+    restart). 83 is still open and is the largest thing between this
+    trainer and its reference timings on a long-lived burrow.
+
+    `am_te_768` did not run: the page sends `Resolution` 1024 beside
+    `resolutions: [768]`, and the burrow refuses a list whose largest is not
+    `resolution`. A single-resolution list has to be asked for with
+    `Resolution` set to it.
 
 ### 8.2 What exists
 
@@ -3130,3 +3190,31 @@ while it served production traffic; the training card is exclusive to the job.)
   (11,352 MiB) as `card_mib`, which read as "fits"; it now prints the sealed
   budget and a fits column.
   First runs on Ada and on 12 GiB cards (the "not run" row of 8.2).
+- 2026-10-08, 849191d1, **tagger rebuild** (docs/REQUIREMENTS.md 40), glucose
+  under production traffic. The tagger (JTP-3) seated at boot: 956 MiB of
+  weights and 565 MiB of working memory for the largest token grid, the size
+  taken from all 5,044 grids in about 640 ms, loaded in about 280 ms.
+  - Tags alone: 120 of 120.
+  - Tags beside SDXL generation on the same card (RTX 5090): 150 of 150,
+    round trip median 81 ms, 90th percentile 158 ms.
+  - Tags beside a training job on the same card (RTX 5080, SDXL rank 16 at
+    1024, a plan that fits beside the tagger): 121 of 121, median 120 ms;
+    the job trained to the end and its export passes the round trip.
+  - The exception (RTX 5080, SDXL rank 32 at 2048, no plan of which fits
+    beside the tagger): tagger withheld, unloaded in 2-3 ms, the burrow
+    advertising no tagger from that moment, the job trained on the whole
+    card, the tagger seated again about 160 ms after it left. Run twice.
+  No overdraft, contention or refusal line in any of them. Since moved: the
+  tagger on glucose is pinned on the RTX 5090, the 5080 carries none (LTX
+  does not fit that card resident beside it).
+- 2026-10-08, the option rounds of 95, RTX 5090 on glucose: SDXL character
+  1,640 steps in 260-336 s on a freshly started burrow and 462-480 s on one
+  that had used its captured-graph allowance (83); Anima character with the
+  text encoder 632-811 s (13 epochs, one to three resolutions); Anima
+  without it, 2 epochs, 151-226 s. Every run exported and passed the loader
+  round trip. `[training] kernel_check = 6` was on for all of them: 141
+  `loss kernels` lines over every loss kind, input and target identical to
+  the operator expressions, loss within 1.0e-7, gradient identical in 125,
+  within 2.9e-7 in 6 (fp32 rounding) and within 6.7e-4 of the reference's
+  peak in 10, all SDXL (a half-precision gradient: one unit in the last
+  place at the peak is 9.8e-4). The setting is off again.

@@ -276,8 +276,13 @@ std::vector<StageResourcePlan> least_tiled_plan(const Gpu& card, std::vector<Sta
         if (a.tile_width != b.tile_width) return a.tile_width > b.tile_width;
         return a.tile_batch > b.tile_batch;
     };
+    // (the card as it can be given: beside its tagger while the tagger is
+    // seated, whole once it is withheld for this job and unloaded. With
+    // nothing fitting beside the tagger the ladder goes on, and
+    // leave_tagger_room decides whether the tagger has to go.)
+    const auto capacity = card.placeable_vram();
     for (const auto& plan : plans) {
-        if (!plan.complete || plan.total_bytes() > card.arena_total_vram()) continue;
+        if (!plan.complete || plan.total_bytes() > capacity) continue;
         if (!chosen || better(plan, *chosen)) chosen = &plan;
     }
     if (!chosen) return plans;

@@ -436,7 +436,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                 try {
                     const auto inputs = stage->retained_inputs(bus_);
                     const auto alternatives = stage->resource_plans_for_inputs(card, inputs);
-                    const auto capacity = card.arena_total_vram();
+                    const auto capacity = card.placeable_vram();
                     const bool structurally_fits = std::ranges::any_of(
                         alternatives, [&](const StageResourcePlan& plan) {
                             return plan.complete && (capacity == 0 || plan.total_bytes() <= capacity);

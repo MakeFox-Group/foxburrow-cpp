@@ -706,7 +706,7 @@ public:
         // the same transfer, so the selector would otherwise pick the smallest
         // workspace on any busy card for its lower eviction cost, and a
         // mirrorless bake is 3-5x slower (glucose: 11-15 s against ~3 s).
-        const auto capacity = card.arena_total_vram();
+        const auto capacity = card.placeable_vram();
         std::vector<StageResourcePlan> plans;
         for (std::size_t mode = 0; mode < kBakeMirrorModes; ++mode) {
             auto alternative = plan;

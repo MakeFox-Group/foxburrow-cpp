@@ -557,7 +557,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     auto card_structurally_fits = [&](int idx) -> bool {
         if (!sch.plans_for) return true;
         const auto& card = gpus.lane(idx).card();
-        const auto capacity = card.arena_total_vram();
+        // (what this card could ever give a stage: the arena less what its
+        // tagger holds, which no other work can be planned into)
+        const auto capacity = card.placeable_vram();
         if (capacity == 0) return true;
         // Only a COMPLETE plan can prove "never": a stage whose preparation
         // has not published yet (an ESRGAN before its upscaler source, any

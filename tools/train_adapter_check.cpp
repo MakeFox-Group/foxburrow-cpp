@@ -192,6 +192,48 @@ int main() {
                                                             geometry.padding, geometry.dilation);
             });
     }
+    {
+        // Nothing asking for a gradient (a preview with gradient mode off; a
+        // validation forward with it on): the plain low-rank adapter is
+        // accumulated into the layer's own output, and gives what the
+        // written-out expression gives. DoRA never writes into it.
+        const auto forward = [&](c10::ScalarType dtype, bool grad_mode, bool dora) {
+            Adapter adapter;
+            adapter.scale = 0.7;
+            adapter.down = (torch::randn({rank, in}) * 0.2).to(dtype);
+            adapter.up = (torch::randn({out, rank}) * 0.2).to(dtype);
+            if (dora) adapter.magnitude = magnitude();
+            const auto input = x.to(dtype);
+            const auto frozen = weight.to(dtype), offset = bias.to(dtype);
+            at::AutoGradMode mode(grad_mode);
+            auto layer_out = torch::linear(input, frozen, offset);
+            const auto before = layer_out.clone();
+            const auto expression = before + adapter.scale * torch::linear(torch::linear(input, adapter.down),
+                                                                             adapter.up);
+            const auto result = foxburrow::train::apply_linear_adapter(adapter, input, layer_out, frozen, offset);
+            const bool in_place = result.is_same(layer_out) && !torch::equal(layer_out, before);
+            const double difference = dora ? 0.0 : relative(result.to(at::kFloat), expression.to(at::kFloat));
+            return std::pair<bool, double>{in_place, difference};
+        };
+        bool in_place = true;
+        double worst_fp32 = 0.0, worst_bf16 = 0.0;
+        for (const auto dtype : {at::kFloat, at::kBFloat16}) {
+            for (const bool grad_mode : {false, true}) {
+                const auto [written, difference] = forward(dtype, grad_mode, /*dora=*/false);
+                in_place = in_place && written;
+                (dtype == at::kFloat ? worst_fp32 : worst_bf16) = std::max(
+                    dtype == at::kFloat ? worst_fp32 : worst_bf16, difference);
+            }
+        }
+        const bool dora_apart = !forward(at::kFloat, true, /*dora=*/true).first
+            && !forward(at::kFloat, false, /*dora=*/true).first;
+        // (bf16 keeps eight bits: the accumulated sum is rounded once, the
+        // expression's three times, so they differ by a few of its steps)
+        const bool held = in_place && worst_fp32 < 2e-6 && worst_bf16 < 2e-2 && dora_apart;
+        std::printf("%-28s worst relative difference from the expression: fp32 %.2e, bf16 %.2e  %s\n",
+                    "lora, nothing recorded", worst_fp32, worst_bf16, held ? "ok" : "FAILED");
+        ok &= held;
+    }
     std::printf(ok ? "all adapter operators agree with autograd\n" : "ADAPTER CHECK FAILED\n");
     return ok ? 0 : 1;
 }

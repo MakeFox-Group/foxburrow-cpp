@@ -4498,11 +4498,13 @@ public:
                     dataset.images[static_cast<std::size_t>(entry)].bucket)];
                 Geometry geometry{bucket.width, bucket.height, {0, 0}};
                 if (llm) {
-                    // (no plan until the preparation has listed every image's prompts)
+                    // (The preparation lists every image's prompts with the
+                    // state, under one lock: a prepared run without them is
+                    // a fault, not a card the stage does not fit.)
                     const auto at = static_cast<std::size_t>(entry);
                     if (at >= run.anima_variant_prompt.size() || run.anima_variant_prompt[at].empty()
                         || run.anima_variant_prompt[at].front() >= run.anima_prompts->prompts.size())
-                        return {};
+                        throw std::logic_error("a held-out image of a prepared training run has no prompt");
                     geometry.lengths = anima_text_lengths(*run.anima_prompts, run.anima_variant_prompt[at].front());
                 }
                 sequence.push_back(geometry);

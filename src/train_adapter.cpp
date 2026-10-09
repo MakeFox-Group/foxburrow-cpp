@@ -474,10 +474,13 @@ at::Tensor apply_linear_adapter(const Adapter& adapter, const at::Tensor& input,
         throw std::logic_error("a convolution adapter is bound to a linear layer");
     if (at::GradMode::is_enabled() && adapter_sinks_directly(adapter, active_gradient_sink))
         return adapter_linear_recorded(adapter, *active_gradient_sink, input, base_out, weight, bias);
-    // No gradients (previews, the export check, a checkpointed block's first
-    // pass; or gradient mode on with nothing that asks for one: a validation
-    // forward) or no sink. With nothing recorded the plain low-rank adapter
-    // is the same two GEMMs as its recorded form.
+    // Nothing here asks for a gradient: gradient mode is off (previews, the
+    // export check), or it is on and neither the input, the layer's output
+    // nor the adapter's tensors require one (a validation forward). The
+    // plain low-rank adapter is then the same two GEMMs as its recorded
+    // form, accumulated into the layer's own output. (An adapter whose
+    // tensors require a gradient and has no direct sink, or whose input
+    // does, takes the expression below, which autograd records.)
     if (!needs_grad({input, base_out, adapter.down, adapter.up}) && low_rank(adapter)
         && !adapter.magnitude.defined() && accumulates_in_place(base_out)) {
         auto out = base_out;

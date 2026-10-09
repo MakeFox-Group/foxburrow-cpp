@@ -273,8 +273,8 @@ public:
     // other work is placed, the moment the job has left.
     enum class TaggerSeat {
         None,      // not a tagging card
-        Empty,     // marked; nothing held (startup, a failed load, or given up for training)
-        Claimed,   // the reservation is held; the weights are being loaded
+        Empty,     // marked; nothing held (startup, or given up for training)
+        Claimed,   // the reservation is held; the weights are being loaded, or their load failed and waits
         Ready,     // loaded: tag jobs run
         Leaving,   // being unloaded for the training job that needs the card whole
     };
@@ -285,58 +285,71 @@ public:
     // Seated, not withheld, card online: tag jobs placed here run.
     [[nodiscard]] bool tagger_ready() const;
     // An empty seat that should be taken now: not withheld, the card online,
-    // and the last failed attempt long enough ago (kTaggerRetry).
+    // and no pause running (defer_tagger_seat; a card found unable to hold
+    // its tagger, see claim_tagger_seat).
     [[nodiscard]] bool tagger_seat_due() const;
     // The next attempt at an empty seat waits (kTaggerRetry): what a failure
     // before the reservation was even claimed asks for.
     void defer_tagger_seat();
-    // When an empty seat that is not withheld is next asked for (possibly
-    // already past): the scheduler wakes for it then, since no event says
-    // that a pause is over. Nothing when the seat is not waiting to be taken.
+    // When the seat is next acted on (possibly already past): an empty seat
+    // that is not withheld when it is next asked for, a seat held with
+    // nothing loaded when its load may be tried again. The scheduler wakes
+    // for it then, since no event says that a pause is over. Nothing when
+    // the seat is waiting for neither.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> tagger_seat_asked_at() const;
     // Empty -> Claimed: takes the standing reservation, making room for it by
     // evicting idle residents if it has to. False when the card cannot give
     // it now, or when the seat is not due (tagger_seat_due). `sized`: the
     // budget was worked out for this seating; false when it is the last
-    // seating's, taken only to keep the room while a failed load waits to be
-    // tried again (the seat is still sized anew before that load).
+    // seating's, taken only to hold the room until a load that failed lately
+    // may be tried again (the seat is still sized anew before that load).
     bool claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget, bool sized = true);
     // Claimed -> Ready (the weights are on the card and a forward has run).
     void tagger_seated();
-    // Claimed or Leaving -> Empty: the reservation is released. `failed`: the
-    // load did not succeed. The seat is due again AT ONCE, so that its room
-    // is reserved again before any other work is started; it is the next
-    // LOAD that waits (kTaggerRetry, tagger_load_deferred).
-    void release_tagger_seat(bool failed);
-    // A LOAD THAT FAILED IS TRIED AGAIN AFTER A WHILE, AND THE SEAT'S ROOM IS
-    // HELD MEANWHILE. (The reservation was given up for that while and the
-    // card took other work into it: planning still called the room the
-    // tagger's, nothing in the ledger said so, and a card busy enough never
-    // got its tagger back.) So after a failed load the seat is claimed again
-    // with its last size and stays Claimed with nothing loaded in it:
-    //   tagger_load_deferred  the wait is not over: a claim taken now only holds.
+    // Claimed or Leaving -> Empty: the reservation is released. Only for the
+    // one exception (the unload for a training job has finished) and for a
+    // seat whose size has changed (keep_tagger_seat). A load that fails does
+    // NOT come here: see tagger_load_failed.
+    void release_tagger_seat();
+    // A LOAD THAT FAILED KEEPS ITS SEAT. The reservation is not released:
+    // the seat stays Claimed, with nothing loaded in it (or with weights
+    // that declined to go, which it goes on paying for), and the load is
+    // tried again after a while (kTaggerRetry). Released, even for the
+    // moment until it was claimed again, the room was other work's to take:
+    // planning still called it the tagger's, nothing in the ledger said so,
+    // and a card busy enough never got its tagger back.
+    //   tagger_load_failed    the load just run did not succeed.
+    //   tagger_load_deferred  the wait is not over: a seat claimed now (after
+    //                         the one exception, say) only holds its room.
     //   tagger_load_due       Claimed, not withheld, and the wait is over: the
     //                         caller, when no load is running, sizes the seat
     //                         anew (keep_tagger_seat) and loads.
     //   defer_tagger_load     the wait starts again (the sizing failed).
+    void tagger_load_failed();
     [[nodiscard]] bool tagger_load_deferred() const;
     [[nodiscard]] bool tagger_load_due() const;
     void defer_tagger_load();
     // The seat held without a load, measured against the size just worked
     // out for it. True when it is that size: it is kept, and loaded into.
-    // Otherwise it is released (Empty, due at once, to be claimed with the
-    // new size) and this returns false. False also when no seat is Claimed.
+    // When the size has changed it is released (Empty, due at once, to be
+    // claimed with the new size) and this returns false. False as well, with
+    // nothing changed, when no seat is Claimed or the tagger has been
+    // withheld meanwhile (the sizing takes most of a second).
     bool keep_tagger_seat(fb::VmmSpace::ExecutionBudget sized);
     // The seat's last size, also when it has to be worked out again before
     // the next load (tagger_seat_size is nothing then). Nothing before the
     // first sizing.
     [[nodiscard]] fb::VmmSpace::ExecutionBudget tagger_last_size() const;
-    // Ready -> Leaving, when the tagger is withheld and no tag job is left
-    // on it. The caller then unloads it on the tagger lane's thread.
+    // Ready or Claimed -> Leaving, when the tagger is withheld and no tag job
+    // is left on it. The caller then unloads it on the tagger lane's thread:
+    // also from a seat that holds no loaded tagger (its load failed), since
+    // weights that declined to go may still be on the card. Never while a
+    // load is running: the caller knows.
     bool begin_tagger_leave();
-    // Leaving -> Ready: the unload was declined (something still holds the
-    // tagger's module), so its weights are still on the card and the
-    // reservation that pays for them stays. Asked again in a moment.
+    // Leaving -> the state it left (Ready or Claimed): the unload was
+    // declined (something still holds the tagger's module), so its weights
+    // are still on the card and the reservation that pays for them stays.
+    // Asked again in a moment.
     void tagger_leave_declined();
     // The standing reservation's owner; null unless it is held.
     [[nodiscard]] std::shared_ptr<const std::string> tagger_execution() const;
@@ -856,12 +869,14 @@ private:
     // count of the card's scheduler slots and of the jobs on them is of other
     // work only.
     TaggerSeat tagger_seat_ = TaggerSeat::None;
+    TaggerSeat tagger_left_ = TaggerSeat::Ready;   // what a Leaving seat was (tagger_leave_declined)
     std::string tagger_model_;
     std::shared_ptr<const std::string> tagger_execution_;
     fb::VmmSpace::ExecutionBudget tagger_budget_{};       // of the reservation held now
     fb::VmmSpace::ExecutionBudget tagger_room_{};         // as last sized
     std::chrono::steady_clock::time_point tagger_retry_at_{};
     std::chrono::steady_clock::time_point tagger_load_at_{};   // a failed load is tried again from then
+    std::chrono::steady_clock::time_point tagger_leave_at_{};  // a declined unload is asked again from then
     // Since when the card has not been able to give an empty seat its
     // reservation (zero: it has not been refused), when it may next be asked,
     // and how often running it has been found unable to hold its tagger at

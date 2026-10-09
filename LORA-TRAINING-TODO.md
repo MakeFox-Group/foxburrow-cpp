@@ -3210,6 +3210,14 @@ while it served production traffic; the training card is exclusive to the job.)
   No overdraft, contention or refusal line in any of them. Since moved: the
   tagger on glucose is pinned on the RTX 5090, the 5080 carries none (LTX
   does not fit that card resident beside it).
+  Run again on a9b2e106 (2026-10-09, four audit rounds later: a failed load
+  keeps its seat, a load in progress is a state of the seat): tags alone 120
+  of 120, tags beside SDXL on the RTX 5090 150 of 150, round trip median 72
+  ms, 90th percentile 143 ms over 309 tag jobs (the test bot's among them).
+  NOT run on that build: the
+  exception (the tagger is on the 5090 now, and no training job that needs
+  that card whole can be made up without displacing production), and a load
+  that fails (nothing makes one fail short of a code change).
 - 2026-10-08, the option rounds of 95, RTX 5090 on glucose: SDXL character
   1,640 steps in 260-336 s on a freshly started burrow and 462-480 s on one
   that had used its captured-graph allowance (83); Anima character with the

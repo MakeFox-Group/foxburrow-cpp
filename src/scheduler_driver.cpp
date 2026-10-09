@@ -1023,6 +1023,8 @@ bool SchedulerDriver::seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
     // (a card that cannot give it now says so itself, starts nothing else
     // meanwhile, and is asked again by the next pass: Gpu::claim_tagger_seat)
     if (!card.claim_tagger_seat(budget)) return false;
+    // (as the card holds it: in whole granules)
+    budget = card.tagger_seat_size();
     busy->store(true, std::memory_order_release);
     // The load, on the tagger lane's own thread: its stream, its library
     // handles, and never beside a tag job.

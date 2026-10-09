@@ -3010,8 +3010,11 @@ what remains.
     What it says, with 95's first runs beside it:
     - **SDXL, a character: two resolutions help.** +0.07 (95), +0.13 and
       +0.03: three runs, two sets, none worse, for 10 to 15 % more time
-      (328 s against 287; 316 against 279). Not a default yet on the
-      trainer's page: that is the owner's to turn on.
+      (328 s against 287; 316 against 279). **On by default** on the
+      trainer's page for an SDXL character since bot `cf582b51`
+      (2026-10-09, owner: "if it's an improvement, do it"): a "Second
+      resolution" field (768; 0 = none), and the recommended values halve
+      the repeats beside it. A style, a concept and Anima stay at one.
     - **Nothing for a style or a concept**, on either family.
     - **Nothing for Anima.** Two resolutions were worse both times (0.610 and
       0.637 against 0.680 and 0.724), and the three-resolution gain of 95

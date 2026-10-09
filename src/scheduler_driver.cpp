@@ -1036,20 +1036,21 @@ bool SchedulerDriver::seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
     // (as the card holds it: in whole granules)
     budget = card.tagger_seat_size();
     busy->store(true, std::memory_order_release);
-    // THE LANE IS BUSY from this moment, not from when its thread picks the
-    // load up: it is what the quiesce before a card is abandoned waits for
-    // (quiesce_device), exactly as it waits for a running stage.
-    lane->set_busy();
+    // THE LANE IS HELD BUSY from this moment, not from when its thread picks
+    // the load up: it is what the quiesce before a card is abandoned waits
+    // for (quiesce_device), exactly as it waits for a running stage. A hold,
+    // not the runner's own busy flag: a tag stage that finishes meanwhile
+    // sets that flag ready.
+    lane->hold_busy();
     // The load, on the tagger lane's own thread: its stream, its library
     // handles, and never beside a tag job.
     const bool posted = runner->second->run_task(
         [this, &card, lane, prepared, busy, done, model, cuda, budget]() mutable {
-            // (busy since the seat was claimed; ready again when the load is over)
-            struct LaneBusy {
+            // (held since the seat was claimed; let go when the load is over)
+            struct LaneHeld {
                 Lane& lane;
-                explicit LaneBusy(Lane& target) : lane(target) { lane.set_busy(); }
-                ~LaneBusy() { lane.set_ready(); }
-            } lane_busy(*lane);
+                ~LaneHeld() { lane.release_busy(); }
+            } lane_held{*lane};
             bool loaded = false;
             const auto started = std::chrono::steady_clock::now();
             try {
@@ -1086,7 +1087,7 @@ bool SchedulerDriver::seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
         });
     if (!posted) {
         card.release_tagger_seat(/*failed=*/true);
-        lane->set_ready();
+        lane->release_busy();
         busy->store(false, std::memory_order_release);
         return false;
     }
@@ -1140,14 +1141,13 @@ void SchedulerDriver::reconcile_taggers() {
         // lane's thread; the memory is the training job's when that returns.
         if (card.begin_tagger_leave()) {
             busy->store(true, std::memory_order_release);
-            lane->set_busy();   // (from now, as for the load: see seat_tagger)
+            lane->hold_busy();   // (from now, as for the load: see seat_tagger)
             const bool posted = runner->second->run_task([this, &card, lane, busy, cuda] {
-                // (busy while it unloads, like the load: see seat_tagger)
-                struct LaneBusy {
+                // (held since the leave began; let go when the unload is over)
+                struct LaneHeld {
                     Lane& lane;
-                    explicit LaneBusy(Lane& target) : lane(target) { lane.set_busy(); }
-                    ~LaneBusy() { lane.set_ready(); }
-                } lane_busy(*lane);
+                    ~LaneHeld() { lane.release_busy(); }
+                } lane_held{*lane};
                 bool unloaded = false;
                 try {
                     unloaded = unload_seated_tagger(card);
@@ -1171,7 +1171,7 @@ void SchedulerDriver::reconcile_taggers() {
                 // (the lane's runner is gone, and the card with it: nothing
                 // can unload the tagger, so its seat stays as it is)
                 card.tagger_leave_declined();
-                lane->set_ready();
+                lane->release_busy();
                 busy->store(false, std::memory_order_release);
             }
             continue;

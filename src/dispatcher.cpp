@@ -198,6 +198,13 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // Apply per-card pinning: foxburrow.ini may list model stems that must
     // stay resident on a specific GPU forever. We pin them in the cache
     // ahead of time so they get protected from LRU/whole-slot evictions.
+    // (One entry of config_.devices for every scheduler slot, so a split card
+    // comes by here once a slot: a pin is said once a card.)
+    std::set<std::string> said;
+    const auto say = [&](const char* kind, const std::string& model, const torch::Device& device) {
+        if (said.insert(std::string(kind) + "|" + model + "|" + device.str()).second)
+            spdlog::info("dispatcher: pinned {} '{}' on {}", kind, model, device.str());
+    };
     for (std::size_t i = 0; i < config_.devices.size(); ++i) {
         const auto& dev = config_.devices[i];
         const auto& gcfg = i < config_.per_gpu.size() ? config_.per_gpu[i] : GpuConfig{};
@@ -208,17 +215,17 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
             const auto upscalers = global_upscaler_cache().available_names();
             if (std::find(upscalers.begin(), upscalers.end(), m) != upscalers.end()) {
                 global_upscaler_cache().pin_model(m, dev);
-                spdlog::info("dispatcher: pinned upscaler '{}' on {}", m, dev.str());
+                say("upscaler", m, dev);
             }
             const auto taggers = global_tagger_cache().available_names();
             if (std::find(taggers.begin(), taggers.end(), m) != taggers.end()) {
                 global_tagger_cache().pin_model(m, dev);
-                spdlog::info("dispatcher: pinned tagger '{}' on {}", m, dev.str());
+                say("tagger", m, dev);
             }
             const auto bgrs = global_bgremover_cache().available_names();
             if (std::find(bgrs.begin(), bgrs.end(), m) != bgrs.end()) {
                 global_bgremover_cache().pin_model(m, dev);
-                spdlog::info("dispatcher: pinned bgremover '{}' on {}", m, dev.str());
+                say("bgremover", m, dev);
             }
         }
     }

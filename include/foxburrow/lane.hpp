@@ -81,9 +81,22 @@ public:
     c10::cuda::CUDAStream stream() const;
 
     // ------- Occupancy -------
-    Gpu::Busy           busy_status() const { return busy_.load(std::memory_order_acquire); }
+    // Busy while a stage runs on the lane (set_busy/set_ready, the runner's)
+    // or while the lane is HELD for work that is not a stage.
+    Gpu::Busy           busy_status() const {
+        return held_.load(std::memory_order_acquire) > 0 ? Gpu::Busy::Busy
+                                                         : busy_.load(std::memory_order_acquire);
+    }
     void                set_busy();
     void                set_ready();
+    // A hold keeps the lane Busy whatever its runner sets around its stages:
+    // the tagger lane is held from the moment its tagger's load or unload is
+    // decided until that work is over, so a stage that finishes in between
+    // (and marks the lane ready) does not make the lane look idle to the
+    // quiesce before a card is abandoned. Counted: every hold_busy is paired
+    // with one release_busy.
+    void                hold_busy() noexcept { held_.fetch_add(1, std::memory_order_acq_rel); }
+    void                release_busy() noexcept { held_.fetch_sub(1, std::memory_order_acq_rel); }
 
     // Scheduler queue depth: work units sitting in this lane's GpuRunner inbox
     // WAITING to execute. busy_status alone bounces between in-flight stages
@@ -128,6 +141,7 @@ private:
     std::optional<c10::cuda::CUDAStream> stream_;   // nullopt = card's default stream
 
     std::atomic<Gpu::Busy>    busy_{Gpu::Busy::Ready};
+    std::atomic<int>          held_{0};   // see hold_busy
     std::atomic<std::size_t>  pending_work_{0};
     std::atomic<std::uint64_t> jobs_completed_{0};
 

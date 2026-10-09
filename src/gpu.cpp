@@ -1886,11 +1886,19 @@ std::size_t Gpu::placeable_vram() const {
         // a failed load): a plan called able to run in the tagger's room
         // while the seat was empty would never be admitted once it was taken.
         // Only a card that has been found unable to hold its tagger at all
-        // (claim_tagger_seat) is counted whole: it runs none.
-        if (tagger_seat_ != TaggerSeat::None && !tagger_withheld_ && tagger_cannot_hold_ == 0)
-            reserved = tagger_execution_ ? tagger_budget_.total() : tagger_room_.total();
+        // (claim_tagger_seat), and holds none now, is counted whole: it runs
+        // none. (While a seat is HELD it is always taken off, whatever was
+        // found before: a claim that is being retried holds the reservation
+        // from its first instant.)
+        if (tagger_seat_ != TaggerSeat::None && !tagger_withheld_) {
+            if (tagger_execution_) reserved = tagger_budget_.total();
+            else if (tagger_cannot_hold_ == 0) reserved = tagger_room_.total();
+        }
     }
-    return total > reserved ? total - reserved : 0;
+    // (never the 0 that callers read as "unknown, do not gate": a card whose
+    // tagger leaves it nothing can run no plan, which is what one byte says)
+    if (!total) return 0;
+    return total > reserved ? total - reserved : 1;
 }
 
 bool Gpu::claim_tag_stage(const Stage& stage, const std::vector<torch::Tensor>& inputs,

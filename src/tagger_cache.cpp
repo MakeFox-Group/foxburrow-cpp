@@ -802,6 +802,9 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
     const auto device = card.device();
     c10::cuda::CUDAStreamGuard stream_guard(stream);
     torch::NoGradGuard no_grad;
+    // (on the card like a running stage: counted among what is executing
+    // there, so nothing tears the card down under the load)
+    Gpu::Occupancy occupancy(card, "tagger-seat cuda:" + std::to_string(card.cuda_index()));
     // Everything below is charged to the standing reservation: the weights
     // as its durable part, the forward's tensors as its working memory.
     fb::ExecutionScope execution_scope(execution);

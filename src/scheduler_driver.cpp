@@ -992,6 +992,12 @@ bool SchedulerDriver::seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
     if (!budget.total()) {
         try {
             if (!prepared) prepared = global_tagger_cache().prepare(model);
+            // (planned like a stage's resources: the card held against a
+            // teardown, and the device current on this thread)
+            auto* arena = card.arena();
+            if (!arena) throw std::runtime_error("the card has no arena");
+            auto device_claim = arena->device_claim();
+            if (!device_claim) throw std::runtime_error("the card is unavailable for planning");
             C10_CUDA_CHECK(cudaSetDevice(cuda));
             const c10::cuda::CUDAGuard device(card.device());
             budget = tagger_seat_budget(prepared, card);

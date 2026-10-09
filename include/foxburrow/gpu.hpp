@@ -290,6 +290,10 @@ public:
     // The next attempt at an empty seat waits (kTaggerRetry): what a failure
     // before the reservation was even claimed asks for.
     void defer_tagger_seat();
+    // When an empty seat that is not withheld is next asked for (possibly
+    // already past): the scheduler wakes for it then, since no event says
+    // that a pause is over. Nothing when the seat is not waiting to be taken.
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> tagger_seat_asked_at() const;
     // Empty -> Claimed: takes the standing reservation, making room for it by
     // evicting idle residents if it has to. False when the card cannot give
     // it now, or when the seat is not due (tagger_seat_due).
@@ -463,8 +467,9 @@ public:
     // returns a process-wide dummy: there is nothing to quiesce, and handing
     // back a null reference would be worse than a mutex nobody contends.
     std::shared_mutex& quiesce_mu();
-    // Stages currently holding a reservation on this card. A defrag teardown
-    // requires this to be 0.
+    // Runs live on this card right now (Occupancy): stages on its scheduler
+    // slots and tag jobs on its tagger. Read by the runner's contention
+    // sample; nothing waits on it.
     int inflight_stages() const;
     // Cumulative ms this CARD had >= 2 reservations in flight, open window
     // included. Sample before and after a stage; the delta is the time that

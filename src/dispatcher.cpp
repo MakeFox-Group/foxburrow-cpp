@@ -347,8 +347,19 @@ std::map<int, std::string> Dispatcher::pinned_taggers() const {
             // it wins over the pin, and says so.
             const auto caps = eff_max_parallel(w->gpu, config_.defaults);
             if (const auto none = caps.find("tag"); none != caps.end() && none->second == 0) {
-                spdlog::warn("dispatcher: {} pins tagger '{}' and sets max_parallel tag:0; the card runs no "
-                             "tagger", w->device.str(), m);
+                // (said once a card: this is asked for every scheduler slot
+                // of the card, and more than once at startup)
+                static std::mutex said_mutex;
+                static std::set<int> said;
+                bool say = false;
+                {
+                    std::lock_guard lock(said_mutex);
+                    say = said.insert(w->device.index()).second;
+                }
+                if (say)
+                    spdlog::warn("dispatcher: {} pins tagger '{}' and sets max_parallel tag:0; the card runs "
+                                 "no tagger. (Which cards run a tagger is decided at startup: a change to "
+                                 "either setting takes a restart.)", w->device.str(), m);
                 continue;
             }
             const auto [seat, fresh] = out.emplace(w->device.index(), m);

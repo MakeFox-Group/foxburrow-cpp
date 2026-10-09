@@ -881,6 +881,13 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
         throw std::runtime_error("the tagger's first forward on this card returned non-finite scores");
 }
 
+namespace {
+// When a card's tagger last said that its unload was declined (see
+// unload_seated_tagger): said once when it starts and then once a minute.
+std::mutex decline_said_mutex;
+std::map<int, std::chrono::steady_clock::time_point> decline_said;
+}  // namespace
+
 bool unload_seated_tagger(Gpu& card) {
     const auto name = card.tagger_model();
     const auto execution = card.tagger_execution();
@@ -904,13 +911,11 @@ bool unload_seated_tagger(Gpu& card) {
                     card.pin_model(now.token, true, /*policy=*/true);
         // (said when it first happens and then once a minute: the caller asks
         // again every couple of seconds for as long as it lasts)
-        static std::mutex said_mutex;
-        static std::map<int, std::chrono::steady_clock::time_point> said;
         bool say = false;
         {
-            std::lock_guard lock(said_mutex);
+            std::lock_guard lock(decline_said_mutex);
             const auto at = std::chrono::steady_clock::now();
-            auto& last = said[card.cuda_index()];
+            auto& last = decline_said[card.cuda_index()];
             say = last == std::chrono::steady_clock::time_point{} || at - last >= std::chrono::minutes(1);
             if (say) last = at;
         }
@@ -919,6 +924,11 @@ bool unload_seated_tagger(Gpu& card) {
                           "and so does its reservation; asked again until it goes", card.cuda_index(), name);
     }
     if (!unloaded) return false;
+    {
+        // (it went: a later decline is a new one, and is said at once)
+        std::lock_guard lock(decline_said_mutex);
+        decline_said.erase(card.cuda_index());
+    }
     if (auto* arena = card.arena(); arena && execution) {
         arena->retire_execution_pool(*execution);
         // What the unload released sits behind CUDA fences: settle it, so that

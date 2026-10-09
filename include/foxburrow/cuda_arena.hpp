@@ -1039,6 +1039,11 @@ public:
     void set_standing_reservation(std::size_t bytes) noexcept {
         standing_reservation_.store(bytes, std::memory_order_release);
     }
+    // The sealed physical budget the ledger admits against: one atomic read.
+    // (space_stats().budget is the same number, got by walking every granule
+    // under the space's mutex: never for a figure that placement asks of
+    // every card on every pass.)
+    [[nodiscard]] std::size_t budget_bytes() const noexcept { return space_.budget(); }
     [[nodiscard]] std::size_t standing_reservation() const noexcept {
         return standing_reservation_.load(std::memory_order_acquire);
     }

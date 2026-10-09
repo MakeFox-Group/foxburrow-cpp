@@ -1671,6 +1671,12 @@ void Gpu::defer_tagger_seat() {
     tagger_refused_since_ = {};
 }
 
+std::optional<std::chrono::steady_clock::time_point> Gpu::tagger_seat_asked_at() const {
+    std::lock_guard lk(stage_claim_mu_);
+    if (tagger_seat_ != TaggerSeat::Empty || tagger_withheld_) return std::nullopt;
+    return std::max(tagger_retry_at_, tagger_next_claim_at_);
+}
+
 bool Gpu::claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget) {
     auto* space = arena();
     if (!space || space->failed_completion() || power_status() != Power::Online) return false;
@@ -1709,8 +1715,13 @@ bool Gpu::claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget) {
             (void)space->settle_wait_all();
             claimed = space->claim_execution(execution, budget, {});
         }
+    } catch (const std::exception& error) {
+        claimed = false;
+        spdlog::error("[tagger] cuda={} the claim of tagger '{}' its seat threw: {}", cuda_index_,
+                      tagger_model(), error.what());
     } catch (...) {
         claimed = false;
+        spdlog::error("[tagger] cuda={} the claim of a tagger's seat threw (unknown error)", cuda_index_);
     }
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard lk(stage_claim_mu_);
@@ -1738,10 +1749,15 @@ bool Gpu::claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget) {
     // so, and the seat is tried again after a pause that doubles each time
     // (kTaggerRetry, up to an hour), so that such a card does not spend a
     // third of its time holding work off for a tagger it can never seat.
+    //
+    // "Nothing running" is decided on the SECOND refusal, a pause after the
+    // first (kTaggerClaimPause): a stage that has only just retired can still
+    // have its memory behind completion fences, and one asking later that is
+    // settled. One refusal on an idle card is not yet a card that is too small.
     const bool idle = stage_claims_.empty() && job_reservations_.empty();
     const bool first = tagger_refused_since_ == std::chrono::steady_clock::time_point{};
     if (first) tagger_refused_since_ = now;
-    if (idle || now - tagger_refused_since_ >= kTaggerSeatPatience) {
+    if ((idle && !first) || now - tagger_refused_since_ >= kTaggerSeatPatience) {
         const auto pause = std::min<std::chrono::seconds>(
             kTaggerRetry * (1 << std::min(tagger_cannot_hold_, 7)), std::chrono::hours(1));
         ++tagger_cannot_hold_;
@@ -1842,8 +1858,13 @@ std::size_t Gpu::whole_vram() const {
     const auto* space = arena();
     if (!space) return 0;
     const auto span = arena_total_vram();
-    const auto budget = space->space_stats().budget;
-    return budget ? std::min(span, budget) : span;
+    // (one atomic read: this is asked of every card on every placement pass)
+    const auto budget = space->budget_bytes();
+    // A carved card whose sealed budget is nothing can run nothing: one byte,
+    // which no plan fits, and never the 0 that callers read as "unknown, do
+    // not gate".
+    if (!budget) return span ? 1 : 0;
+    return std::min(span, budget);
 }
 
 std::size_t Gpu::placeable_vram() const {
@@ -1858,7 +1879,16 @@ std::size_t Gpu::placeable_vram() const {
         // withheld it for a plan that fits the whole card was found to fit
         // no card at all in the same placement, and the job was moved or
         // failed for it.)
-        if (tagger_execution_ && !tagger_withheld_) reserved = tagger_budget_.total();
+        //
+        // Otherwise a tagging card is the card less its tagger's SEAT AS
+        // SIZED, whether the seat is held at this instant or about to be
+        // (startup, the moment after a training job has left, the wait after
+        // a failed load): a plan called able to run in the tagger's room
+        // while the seat was empty would never be admitted once it was taken.
+        // Only a card that has been found unable to hold its tagger at all
+        // (claim_tagger_seat) is counted whole: it runs none.
+        if (tagger_seat_ != TaggerSeat::None && !tagger_withheld_ && tagger_cannot_hold_ == 0)
+            reserved = tagger_execution_ ? tagger_budget_.total() : tagger_room_.total();
     }
     return total > reserved ? total - reserved : 0;
 }
@@ -2155,6 +2185,13 @@ std::size_t Gpu::arena_max_contiguous() const {
 std::size_t Gpu::host_pixels(double bpp, std::size_t keep_reserve,
                              std::size_t fallback, bool assume_idle) const {
     if (bpp <= 0.0) return SIZE_MAX;
+    // THE ARENA'S SPAN, deliberately, and not the sealed budget the exact fit
+    // tests use (whole_vram): this is the coarse per-family pixel ceiling the
+    // burrow ADVERTISES, and each family's gate coefficient (bytes a pixel)
+    // was fitted against this figure. Dividing a smaller base by the same
+    // coefficients would lower every card's advertised ceiling by the gap
+    // (1.9 GiB on a 16 GiB card) without a single plan having changed. A job
+    // this lets through is still placed, or re-routed, by its exact plan.
     const std::size_t total = arena_total_vram();
     if (total == 0) return SIZE_MAX;          // no arena → unknown, do not gate
 

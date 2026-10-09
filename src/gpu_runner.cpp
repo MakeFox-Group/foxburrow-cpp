@@ -592,12 +592,16 @@ void GpuRunner::loop() {
                 // Sampled BEFORE this stage takes its own reservation, so it
                 // counts other holders rather than itself.
                 Gpu& occupancy_card = lane_.card();
-                // (The tagger's runs first, then everything's: a tag job that
-                // ends between the two samples is then counted as neither, and
-                // never as an occupant that is not the tagger. See the warning
+                // (The tagger's runs are sampled on both sides of the card's
+                // occupants and the larger taken: a tag job counts itself as
+                // the tagger before it counts as an occupant and for longer,
+                // so one that starts or ends between the samples is in the
+                // larger of the two whenever it is among the occupants. It is
+                // never an occupant that is not the tagger. See the warning
                 // below.)
-                const int tagger_before = occupancy_card.tagger_running();
+                const int tagger_first = occupancy_card.tagger_running();
                 const int others_before = occupancy_card.inflight_stages();
+                const int tagger_before = std::max(tagger_first, occupancy_card.tagger_running());
                 // Card-wide contention CLOCK, not a wall-span stamp. The old
                 // code stamped a start time here and, if any other reservation
                 // existed at EITHER sample point, billed the entire stage span

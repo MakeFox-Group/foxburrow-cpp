@@ -1072,6 +1072,7 @@ bool SchedulerDriver::seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
         spdlog::warn("[tagger] cuda={} seat of tagger '{}' held ({:.0f} MiB) with nothing loaded: its last load "
                      "failed, and the next is tried in a while", cuda, card.tagger_model(),
                      budget.total() / 1048576.0);
+        card.hold_tagger_seat();
         return true;
     }
     return load_tagger(card, std::move(prepared), std::move(done), std::move(held));
@@ -1175,6 +1176,59 @@ void SchedulerDriver::seat_taggers() {
                           cuda, kTaggerStartupWait.count());
 }
 
+void SchedulerDriver::unload_tagger(Gpu& card, std::shared_ptr<Lane::BusyHold> held, bool loaded, bool resize) {
+    const int cuda = card.cuda_index();
+    const auto runner = tagger_runners_.find(cuda);
+    auto& busy = tagger_task_[cuda];
+    if (!busy) busy = std::make_shared<std::atomic<bool>>(false);
+    if (runner == tagger_runners_.end()) {
+        card.tagger_leave_declined();
+        return;
+    }
+    busy->store(true, std::memory_order_release);
+    const bool posted = runner->second->run_task([this, &card, busy, cuda, held, loaded, resize]() mutable {
+        // (let go when the unload is over, or with this task if it is dropped
+        // unrun)
+        const auto lane_held = std::move(held);
+        bool unloaded = false;
+        try {
+            unloaded = unload_seated_tagger(card);
+        } catch (const std::exception& error) {
+            spdlog::error("[tagger] cuda={} tagger unload failed: {}", cuda, error.what());
+        } catch (...) {
+            spdlog::error("[tagger] cuda={} tagger unload failed (unknown error)", cuda);
+        }
+        if (unloaded) {
+            // (read before the release: the job may have left while the
+            // unload ran, and the seat is then taken again at once)
+            const bool still_withheld = card.tagger_withheld();
+            card.release_tagger_seat();
+            // (what left: a tagger, or a seat with none loaded in it)
+            const char* what = loaded ? "tagger unloaded" : "tagger seat with nothing loaded in it given up";
+            if (resize)
+                spdlog::warn("[tagger] cuda={} {}: the tagger's file is no longer the size the seat was taken "
+                             "for, and the seat is taken again at the new one", cuda, what);
+            else if (still_withheld)
+                spdlog::warn("[tagger] cuda={} {} for the training job on this card", cuda, what);
+            else
+                spdlog::warn("[tagger] cuda={} {}; the training job it left for has left the card meanwhile, "
+                             "and the seat is taken again now", cuda, what);
+        } else {
+            // Still on the card: the seat that pays for it is kept, and a
+            // later pass asks again.
+            card.tagger_leave_declined();
+        }
+        busy->store(false, std::memory_order_release);
+        wake();
+    });
+    if (!posted) {
+        // (the lane's runner is gone, and the card with it: nothing can
+        // unload the tagger, so its seat stays as it is)
+        card.tagger_leave_declined();
+        busy->store(false, std::memory_order_release);
+    }
+}
+
 void SchedulerDriver::reconcile_taggers() {
     if (!Gpus::initialised()) return;
     for (auto* lane : Gpus::instance().tagger_lanes()) {
@@ -1199,43 +1253,7 @@ void SchedulerDriver::reconcile_taggers() {
             && (seat == Gpu::TaggerSeat::Ready || seat == Gpu::TaggerSeat::Claimed);
         auto held = may_leave ? lane->hold() : nullptr;
         if (held && card.begin_tagger_leave()) {
-            busy->store(true, std::memory_order_release);
-            const bool posted = runner->second->run_task([this, &card, busy, cuda, held]() mutable {
-                // (let go when the unload is over, or with this task if it is
-                // dropped unrun)
-                const auto lane_held = std::move(held);
-                bool unloaded = false;
-                try {
-                    unloaded = unload_seated_tagger(card);
-                } catch (const std::exception& error) {
-                    spdlog::error("[tagger] cuda={} tagger unload failed: {}", cuda, error.what());
-                } catch (...) {
-                    spdlog::error("[tagger] cuda={} tagger unload failed (unknown error)", cuda);
-                }
-                if (unloaded) {
-                    // (read before the release: the job may have left while
-                    // the unload ran, and the seat is then taken again at once)
-                    const bool still_withheld = card.tagger_withheld();
-                    card.release_tagger_seat();
-                    if (still_withheld)
-                        spdlog::warn("[tagger] cuda={} tagger unloaded for the training job on this card", cuda);
-                    else
-                        spdlog::warn("[tagger] cuda={} tagger unloaded; the training job it was unloaded for has "
-                                     "left the card meanwhile, and it is seated again now", cuda);
-                } else {
-                    // Still on the card: the seat that pays for it is kept,
-                    // and a later pass asks again.
-                    card.tagger_leave_declined();
-                }
-                busy->store(false, std::memory_order_release);
-                wake();
-            });
-            if (!posted) {
-                // (the lane's runner is gone, and the card with it: nothing
-                // can unload the tagger, so its seat stays as it is)
-                card.tagger_leave_declined();
-                busy->store(false, std::memory_order_release);
-            }
+            unload_tagger(card, std::move(held), /*loaded=*/seat == Gpu::TaggerSeat::Ready, /*resize=*/false);
             continue;
         }
         held.reset();
@@ -1252,14 +1270,28 @@ void SchedulerDriver::reconcile_taggers() {
                 card.defer_tagger_load();
                 continue;
             }
-            if (card.keep_tagger_seat(*sized)) {
+            switch (card.keep_tagger_seat(*sized)) {
+            case Gpu::TaggerSeatCheck::Keep:
                 (void)load_tagger(card, std::move(prepared), {}, std::move(load_held));
-                continue;
+                break;
+            case Gpu::TaggerSeatCheck::Resize:
+                // The tagger's file has changed size. The seat leaves as it
+                // does for a training job: what an earlier load left on the
+                // card is taken off, then the reservation is released, and
+                // the next pass takes the seat at the new size and loads.
+                // (when it may not leave yet, an unload of it having just
+                // been declined, the whole of this is tried again in a while,
+                // not sized again by every pass)
+                if (card.begin_tagger_leave(/*resize=*/true))
+                    unload_tagger(card, std::move(load_held), /*loaded=*/false, /*resize=*/true);
+                else
+                    card.defer_tagger_load();
+                break;
+            case Gpu::TaggerSeatCheck::No:
+                // (withheld while it was sized: the next pass has it leave)
+                break;
             }
-            // (the tagger's file has changed size: the seat was released and
-            // is due, and is taken with the new size just below. Or the
-            // tagger was withheld while it was sized: nothing below applies,
-            // and the next pass has it leave.)
+            continue;
         }
         // Seated again the moment it may be: at once after the training job
         // has left. (A seat taken while a load that failed lately still

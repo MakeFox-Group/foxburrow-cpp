@@ -146,6 +146,11 @@ private:
     // before the seat was claimed.
     bool load_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared,
                      std::shared_ptr<std::promise<void>> done, std::shared_ptr<Lane::BusyHold> held);
+    // Takes a card's tagger off it and releases its seat, on the tagger
+    // lane's thread, for a seat that has begun to leave
+    // (Gpu::begin_tagger_leave). `loaded`: the seat held a loaded tagger;
+    // `resize`: it leaves to be taken again at another size. For the log.
+    void unload_tagger(Gpu& card, std::shared_ptr<Lane::BusyHold> held, bool loaded, bool resize);
     // A ready tag stage goes to the least loaded tagger that can run it and
     // queues there, or fails at once when the burrow has no tagger for it.
     void place_tag_stage(const std::shared_ptr<Stage>& stage, const std::shared_ptr<Job>& owner);

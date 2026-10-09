@@ -293,9 +293,10 @@ public:
     void defer_tagger_seat();
     // When the seat is next acted on (possibly already past): an empty seat
     // that is not withheld when it is next asked for, a seat held with
-    // nothing loaded when its load may be tried again. The scheduler wakes
-    // for it then, since no event says that a pause is over. Nothing when
-    // the seat is waiting for neither.
+    // nothing loaded when its load may be tried again, a withheld tagger
+    // still on the card when its unload is next asked for. The scheduler
+    // wakes for it then, since no event says that a pause is over. Nothing
+    // when the seat is waiting for none of these.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> tagger_seat_asked_at() const;
     // Empty -> Claimed: takes the standing reservation, making room for it by
     // evicting idle residents if it has to. False when the card cannot give
@@ -330,12 +331,24 @@ public:
     [[nodiscard]] bool tagger_load_due() const;
     void defer_tagger_load();
     // The seat held without a load, measured against the size just worked
-    // out for it. True when it is that size: it is kept, and loaded into.
-    // When the size has changed it is released (Empty, due at once, to be
-    // claimed with the new size) and this returns false. False as well, with
-    // nothing changed, when no seat is Claimed or the tagger has been
-    // withheld meanwhile (the sizing takes most of a second).
-    bool keep_tagger_seat(fb::VmmSpace::ExecutionBudget sized);
+    // out for it (the sizing takes most of a second, so everything is asked
+    // again here):
+    //   Keep    it is that size. It is kept, and the caller loads into it:
+    //           the seat counts as being loaded from this instant.
+    //   Resize  the tagger's file is not what the seat was sized for. Nothing
+    //           is changed: the caller has the seat leave
+    //           (begin_tagger_leave(resize)), which takes whatever an earlier
+    //           load left on the card off BEFORE the reservation that pays
+    //           for it is released; the seat is then taken at the new size.
+    //   No      no seat is Claimed, one is being loaded, or the tagger has
+    //           been withheld meanwhile. Nothing is changed.
+    enum class TaggerSeatCheck { Keep, Resize, No };
+    [[nodiscard]] TaggerSeatCheck keep_tagger_seat(fb::VmmSpace::ExecutionBudget sized);
+    // A seat just claimed (claim_tagger_seat) into which nothing is loaded
+    // now: it only holds its room. (From a successful claim until the load is
+    // over the seat counts as being loaded, and neither a leave nor a second
+    // load can begin on it; a caller that claims without loading says so.)
+    void hold_tagger_seat();
     // The seat's last size, also when it has to be worked out again before
     // the next load (tagger_seat_size is nothing then). Nothing before the
     // first sizing.
@@ -343,9 +356,11 @@ public:
     // Ready or Claimed -> Leaving, when the tagger is withheld and no tag job
     // is left on it. The caller then unloads it on the tagger lane's thread:
     // also from a seat that holds no loaded tagger (its load failed), since
-    // weights that declined to go may still be on the card. Never while a
-    // load is running: the caller knows.
-    bool begin_tagger_leave();
+    // weights that declined to go may still be on the card. `resize`: a
+    // Claimed seat leaves although it is not withheld, to be taken again at
+    // another size (keep_tagger_seat). Refused while the seat is being
+    // claimed or loaded.
+    bool begin_tagger_leave(bool resize = false);
     // Leaving -> the state it left (Ready or Claimed): the unload was
     // declined (something still holds the tagger's module), so its weights
     // are still on the card and the reservation that pays for them stays.
@@ -870,6 +885,7 @@ private:
     // work only.
     TaggerSeat tagger_seat_ = TaggerSeat::None;
     TaggerSeat tagger_left_ = TaggerSeat::Ready;   // what a Leaving seat was (tagger_leave_declined)
+    bool tagger_loading_ = false;                  // Claimed, and being claimed or loaded (hold_tagger_seat)
     std::string tagger_model_;
     std::shared_ptr<const std::string> tagger_execution_;
     fb::VmmSpace::ExecutionBudget tagger_budget_{};       // of the reservation held now

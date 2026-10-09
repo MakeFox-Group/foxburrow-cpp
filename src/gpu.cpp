@@ -1587,6 +1587,8 @@ bool Gpu::set_tagger_withheld(const std::string& job_key, bool withheld) const {
     tagger_decided_for_ = job_key;
     const bool changed = tagger_withheld_ != withheld;
     tagger_withheld_ = withheld;
+    // (a seat that is withheld is not due: whatever it was waiting for is over)
+    if (withheld) tagger_refused_since_ = {};
     if (withheld)
         spdlog::warn("[train-card] cuda={} TAGGER WITHHELD for training job {}: no plan of the job fits this "
                      "card with the tagger's memory held. The card is not advertised as a tagger, and its "
@@ -1617,6 +1619,9 @@ constexpr auto kTaggerRetry = std::chrono::seconds(30);
 constexpr auto kTaggerSeatPatience = std::chrono::seconds(20);
 // How long a tagger whose unload was declined is left before it is asked again.
 constexpr auto kTaggerLeaveRetry = std::chrono::seconds(2);
+// How long a card that has just refused its tagger's seat is left before it
+// is asked again.
+constexpr auto kTaggerClaimPause = std::chrono::seconds(1);
 }
 
 bool Gpu::tagger_seat_due_locked_() const {
@@ -1663,33 +1668,40 @@ bool Gpu::tagger_seat_due() const {
 void Gpu::defer_tagger_seat() {
     std::lock_guard lk(stage_claim_mu_);
     tagger_retry_at_ = std::chrono::steady_clock::now() + kTaggerRetry;
+    tagger_refused_since_ = {};
 }
 
 bool Gpu::claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget) {
     auto* space = arena();
     if (!space || space->failed_completion() || power_status() != Power::Online) return false;
-    // In whole granules, kind by kind, as the ledger holds a reservation
-    // (VmmSpace::prepare_execution_claim_locked_): every figure taken from
-    // this budget below is then the figure the ledger works with.
-    for (auto& bytes : budget.bytes) bytes = space->external_allocation_size(bytes);
     std::shared_ptr<const std::string> execution;
-    {
-        std::lock_guard lk(stage_claim_mu_);
-        if (!tagger_seat_due_locked_()) return false;
-        // A new owner name for every seating: the ledger keys its usage rows
-        // on the name, and blocks of an earlier seat may still be retiring.
-        static std::atomic<std::uint64_t> seatings{0};
-        execution = std::make_shared<const std::string>("tagger@cuda:" + std::to_string(cuda_index_)
-            + "#" + std::to_string(seatings.fetch_add(1, std::memory_order_relaxed) + 1));
-        tagger_seat_ = TaggerSeat::Claimed;
-        tagger_execution_ = execution;
-        tagger_budget_ = budget;
-        tagger_room_ = budget;
-    }
-    // Outside the card's admission lock: the claim may evict idle residents
-    // to make its room (VmmSpace::claim_execution's reclaim pass).
     bool claimed = false;
     try {
+        // In whole granules, kind by kind, as the ledger holds a reservation
+        // (VmmSpace::prepare_execution_claim_locked_): every figure taken
+        // from this budget below is then the figure the ledger works with.
+        for (auto& bytes : budget.bytes) bytes = space->external_allocation_size(bytes);
+        {
+            std::lock_guard lk(stage_claim_mu_);
+            if (!tagger_seat_due_locked_()) return false;
+            // (a card that has just refused is asked again after
+            // kTaggerClaimPause, not by every pass of the scheduler: each
+            // asking runs the reclaim and a settle on that thread)
+            if (std::chrono::steady_clock::now() < tagger_next_claim_at_) return false;
+            // A new owner name for every seating: the ledger keys its usage
+            // rows on the name, and blocks of an earlier seat may still be
+            // retiring.
+            static std::atomic<std::uint64_t> seatings{0};
+            execution = std::make_shared<const std::string>("tagger@cuda:" + std::to_string(cuda_index_)
+                + "#" + std::to_string(seatings.fetch_add(1, std::memory_order_relaxed) + 1));
+            tagger_seat_ = TaggerSeat::Claimed;
+            tagger_execution_ = execution;
+            tagger_budget_ = budget;
+            tagger_room_ = budget;
+            tagger_room_stale_ = false;
+        }
+        // Outside the card's admission lock: the claim may evict idle
+        // residents to make its room (VmmSpace::claim_execution's reclaim).
         claimed = space->claim_execution(execution, budget, {});
         if (!claimed) {
             // Eviction releases behind CUDA fences: settle once and ask again,
@@ -1704,30 +1716,45 @@ bool Gpu::claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget) {
     std::lock_guard lk(stage_claim_mu_);
     if (claimed) {
         tagger_refused_since_ = {};
+        tagger_cannot_hold_ = 0;
         // (the working memory beside the pinned weights: the ceiling figures
         // leave it out, as they leave out a policy pin)
         space->set_standing_reservation(budget.bytes[1] + budget.bytes[2]);
         return true;
     }
-    tagger_seat_ = TaggerSeat::Empty;
-    tagger_execution_.reset();
-    tagger_budget_ = {};
+    if (tagger_execution_ == execution && execution) {
+        tagger_seat_ = TaggerSeat::Empty;
+        tagger_execution_.reset();
+        tagger_budget_ = {};
+    }
+    tagger_next_claim_at_ = now + kTaggerClaimPause;
     // THE CARD CANNOT GIVE THE SEAT NOW. While the seat stays due the card
     // starts nothing else (tagger_seat_due_locked_ in try_claim_stage), so
-    // what is running finishes and a later pass takes it. A card that still
-    // cannot after kTaggerSeatPatience is too small for the tagger its section
-    // pins: it is given back to its other work, and the seat waits.
-    if (tagger_refused_since_ == std::chrono::steady_clock::time_point{}) {
-        tagger_refused_since_ = now;
+    // what is running finishes and a later asking takes it.
+    //
+    // A card that cannot give it with NOTHING running, or still cannot after
+    // kTaggerSeatPatience, is too small for the tagger its section pins:
+    // waiting changes nothing there. It is given back to its other work, says
+    // so, and the seat is tried again after a pause that doubles each time
+    // (kTaggerRetry, up to an hour), so that such a card does not spend a
+    // third of its time holding work off for a tagger it can never seat.
+    const bool idle = stage_claims_.empty() && job_reservations_.empty();
+    const bool first = tagger_refused_since_ == std::chrono::steady_clock::time_point{};
+    if (first) tagger_refused_since_ = now;
+    if (idle || now - tagger_refused_since_ >= kTaggerSeatPatience) {
+        const auto pause = std::min<std::chrono::seconds>(
+            kTaggerRetry * (1 << std::min(tagger_cannot_hold_, 7)), std::chrono::hours(1));
+        ++tagger_cannot_hold_;
+        tagger_refused_since_ = {};
+        tagger_retry_at_ = now + pause;
+        spdlog::error("[tagger] cuda={} CANNOT HOLD tagger '{}' ({:.0f} MiB){}; the card runs no tagger and "
+                      "returns to its other work. Tried again in {} s.",
+                      cuda_index_, tagger_model_, budget.total() / 1048576.0,
+                      idle ? " with nothing else on it" : " even after starting nothing else for a while",
+                      pause.count());
+    } else if (first) {
         spdlog::warn("[tagger] cuda={} cannot give tagger '{}' its {:.0f} MiB yet: the card starts nothing "
                      "else until it can", cuda_index_, tagger_model_, budget.total() / 1048576.0);
-    } else if (now - tagger_refused_since_ >= kTaggerSeatPatience) {
-        tagger_refused_since_ = {};
-        tagger_retry_at_ = now + kTaggerRetry;
-        spdlog::error("[tagger] cuda={} CANNOT HOLD tagger '{}' ({:.0f} MiB) even with nothing else started for "
-                      "{} s; the card runs no tagger and returns to its other work. Tried again in {} s.",
-                      cuda_index_, tagger_model_, budget.total() / 1048576.0,
-                      kTaggerSeatPatience.count(), kTaggerRetry.count());
     }
     return false;
 }
@@ -1749,7 +1776,13 @@ void Gpu::release_tagger_seat(bool failed) {
         tagger_execution_.reset();
         tagger_budget_ = {};
         tagger_seat_ = TaggerSeat::Empty;
-        if (failed) tagger_retry_at_ = std::chrono::steady_clock::now() + kTaggerRetry;
+        if (failed) {
+            tagger_retry_at_ = std::chrono::steady_clock::now() + kTaggerRetry;
+            // (the next seating sizes the seat anew: the tagger's file may be
+            // what changed. What other work leaves free for the tagger
+            // meanwhile is still the last size: tagger_room_bytes.)
+            tagger_room_stale_ = true;
+        }
     }
     if (auto* space = arena()) {
         space->set_standing_reservation(0);
@@ -1788,9 +1821,9 @@ std::size_t Gpu::tagger_room_bytes() const {
     return tagger_room_.total();
 }
 
-fb::VmmSpace::ExecutionBudget Gpu::tagger_room() const {
+fb::VmmSpace::ExecutionBudget Gpu::tagger_seat_size() const {
     std::lock_guard lk(stage_claim_mu_);
-    return tagger_room_;
+    return tagger_room_stale_ ? fb::VmmSpace::ExecutionBudget{} : tagger_room_;
 }
 
 std::size_t Gpu::tag_jobs() const {
@@ -1798,8 +1831,23 @@ std::size_t Gpu::tag_jobs() const {
     return tag_claims_.size();
 }
 
+std::size_t Gpu::whole_vram() const {
+    // THE SEALED BUDGET, not the arena's span. The ledger admits a claim
+    // against the budget and nothing else (VmmSpace::claim_execution), and
+    // the span is larger: it is address space, carved before the context and
+    // the libraries were measured. A plan between the two was called able to
+    // run here and then never admitted: it waited on the card until the stall
+    // watchdog took the job (glucose 2026-10-08, a training plan of 13,732
+    // MiB against a budget of 13,640 and a span of 15,555).
+    const auto* space = arena();
+    if (!space) return 0;
+    const auto span = arena_total_vram();
+    const auto budget = space->space_stats().budget;
+    return budget ? std::min(span, budget) : span;
+}
+
 std::size_t Gpu::placeable_vram() const {
-    const auto total = arena_total_vram();
+    const auto total = whole_vram();
     std::size_t reserved = 0;
     {
         std::lock_guard lk(stage_claim_mu_);

@@ -645,10 +645,16 @@ std::map<std::string, int> parse_max_parallel(const Section& s,
         // card's tagger, one at a time, and the rest queue there. A cap on
         // it would cap nothing, and a key that silently does nothing reads as
         // one that took effect.
+        // 0 keeps its meaning, "this card runs none": such a card is not a
+        // tagging card even where its section pins a tagger
+        // (Dispatcher::pinned_taggers), and it stays in the map as tag:0.
         if (key == "tag" || key == "tags") {
-            spdlog::warn("config: [{}] max_parallel {}:{} has no effect and is ignored: a card runs one "
-                         "tagger (the one its section pins), and tag jobs queue on it", where, key, n);
-            continue;
+            if (n > 0) {
+                spdlog::warn("config: [{}] max_parallel {}:{} has no effect and is ignored: a card runs one "
+                             "tagger (the one its section pins), and tag jobs queue on it", where, key, n);
+                continue;
+            }
+            key = "tag";
         }
         out[key] = n;
     }

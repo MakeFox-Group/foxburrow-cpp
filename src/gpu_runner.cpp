@@ -592,6 +592,11 @@ void GpuRunner::loop() {
                 // Sampled BEFORE this stage takes its own reservation, so it
                 // counts other holders rather than itself.
                 Gpu& occupancy_card = lane_.card();
+                // (The tagger's runs first, then everything's: a tag job that
+                // ends between the two samples is then counted as neither, and
+                // never as an occupant that is not the tagger. See the warning
+                // below.)
+                const int tagger_before = occupancy_card.tagger_running();
                 const int others_before = occupancy_card.inflight_stages();
                 // Card-wide contention CLOCK, not a wall-span stamp. The old
                 // code stamped a start time here and, if any other reservation
@@ -620,8 +625,7 @@ void GpuRunner::loop() {
                 // it runs beside them by design, on its own lane, so a tag
                 // job is never the second stage this warns about, on either
                 // side.
-                if (others_before > lane_.card().tagger_running() && lane_.split_count() <= 1
-                    && !lane_.tagger()) {
+                if (others_before > tagger_before && lane_.split_count() <= 1 && !lane_.tagger()) {
                     spdlog::warn("[gpu-{}] CONTENTION: stage {} (job {}) started while {} other "
                                  "stage(s) already running on this card — one-task-per-GPU violated; "
                                  "both will serialise on the hardware",

@@ -992,7 +992,7 @@ bool SchedulerDriver::seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
     // THE RESERVATION IS TAKEN HERE, on the calling thread, before anything
     // else is placed: with the size of the card's last seating when there was
     // one (nothing is read for it), else worked out from the tagger's source.
-    auto budget = card.tagger_room();
+    auto budget = card.tagger_seat_size();
     if (!budget.total()) {
         try {
             if (!prepared) prepared = global_tagger_cache().prepare(model);
@@ -1004,7 +1004,15 @@ bool SchedulerDriver::seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
             if (!device_claim) throw std::runtime_error("the card is unavailable for planning");
             C10_CUDA_CHECK(cudaSetDevice(cuda));
             const c10::cuda::CUDAGuard device(card.device());
+            const auto sizing = std::chrono::steady_clock::now();
             budget = tagger_seat_budget(prepared, card);
+            // (every token grid a picture can make is planned for this: said,
+            // with its cost, so that a sizing that has grown slow is seen)
+            spdlog::info("[tagger] cuda={} seat of tagger '{}' sized in {:.0f} ms: {:.0f} MiB of weights, "
+                         "{:.0f} MiB of working memory", cuda, model,
+                         std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - sizing).count(),
+                         budget.bytes[0] / 1048576.0, (budget.bytes[1] + budget.bytes[2]) / 1048576.0);
         } catch (const std::exception& error) {
             spdlog::error("[tagger] cuda={} tagger '{}' cannot be sized ({}); tried again in a while",
                           cuda, model, error.what());
@@ -1020,6 +1028,14 @@ bool SchedulerDriver::seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
     // handles, and never beside a tag job.
     const bool posted = runner->second->run_task(
         [this, &card, lane, prepared, busy, done, model, cuda, budget]() mutable {
+            // THE LANE IS BUSY for as long as the tagger is being loaded: it
+            // is what the quiesce before a card is abandoned waits for
+            // (quiesce_device), exactly as it waits for a running stage.
+            struct LaneBusy {
+                Lane& lane;
+                explicit LaneBusy(Lane& target) : lane(target) { lane.set_busy(); }
+                ~LaneBusy() { lane.set_ready(); }
+            } lane_busy(*lane);
             bool loaded = false;
             const auto started = std::chrono::steady_clock::now();
             try {
@@ -1109,7 +1125,13 @@ void SchedulerDriver::reconcile_taggers() {
         // lane's thread; the memory is the training job's when that returns.
         if (card.begin_tagger_leave()) {
             busy->store(true, std::memory_order_release);
-            const bool posted = runner->second->run_task([this, &card, busy, cuda] {
+            const bool posted = runner->second->run_task([this, &card, lane, busy, cuda] {
+                // (busy while it unloads, like the load: see seat_tagger)
+                struct LaneBusy {
+                    Lane& lane;
+                    explicit LaneBusy(Lane& target) : lane(target) { lane.set_busy(); }
+                    ~LaneBusy() { lane.set_ready(); }
+                } lane_busy(*lane);
                 bool unloaded = false;
                 try {
                     unloaded = unload_seated_tagger(card);

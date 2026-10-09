@@ -343,6 +343,14 @@ std::map<int, std::string> Dispatcher::pinned_taggers() const {
         if (!w->device.is_cuda()) continue;
         for (const auto& m : w->gpu.pinned_models) {
             if (!taggers.count(m)) continue;
+            // `max_parallel = tag:0` says the card runs no tag job at all:
+            // it wins over the pin, and says so.
+            const auto caps = eff_max_parallel(w->gpu, config_.defaults);
+            if (const auto none = caps.find("tag"); none != caps.end() && none->second == 0) {
+                spdlog::warn("dispatcher: {} pins tagger '{}' and sets max_parallel tag:0; the card runs no "
+                             "tagger", w->device.str(), m);
+                continue;
+            }
             const auto [seat, fresh] = out.emplace(w->device.index(), m);
             if (!fresh && seat->second != m)
                 spdlog::warn("dispatcher: {} pins tagger '{}' as well as '{}'; a card runs one tagger, "

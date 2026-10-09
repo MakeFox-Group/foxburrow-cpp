@@ -315,7 +315,10 @@ public:
     // whether or not it is held now: what a plan must leave free to run
     // beside the tagger. 0 before the first seating.
     [[nodiscard]] std::size_t tagger_room_bytes() const;
-    [[nodiscard]] fb::VmmSpace::ExecutionBudget tagger_room() const;
+    // The size to claim the seat with: as last sized, or nothing when it has
+    // to be worked out (never sized yet, or the last load failed and the
+    // tagger's file may be what changed).
+    [[nodiscard]] fb::VmmSpace::ExecutionBudget tagger_seat_size() const;
     // A tag stage takes its place on this card's tagger. It claims no memory
     // of its own: it runs in the standing reservation. Refused only when the
     // tagger is not ready here, or the stage is already claimed.
@@ -324,11 +327,18 @@ public:
     // Tag jobs on this card's tagger now: the one running and those queued
     // behind it.
     [[nodiscard]] std::size_t tag_jobs() const;
-    // What a stage of other work could ever be given on this card: the arena
-    // less what the tagger holds. The structural "can this card run it at
-    // all" tests use this, never arena_total_vram(), or a plan that fits the
-    // card only without its tagger would wait on it for ever.
+    // What a stage of other work could ever be given on this card: the card's
+    // sealed memory budget (what the allocator's ledger admits against; never
+    // the arena's address span, which is larger), less what the tagger holds.
+    // A tagger that is WITHHELD for the card's training job is not counted:
+    // its memory is that job's the moment its tag jobs are done. The
+    // structural "can this card run it at all" tests use this, never
+    // arena_total_vram(), or a plan that fits the card only without its
+    // tagger, or only by the span, would wait on it for ever.
     [[nodiscard]] std::size_t placeable_vram() const;
+    // The same card with nothing taken off for the tagger: what a training
+    // job has once the tagger is withheld for it.
+    [[nodiscard]] std::size_t whole_vram() const;
     // The tagger lane's runner, around each tag job: lets the card's other
     // runners tell the tagger from a second stage that should not be there.
     void note_tagger_run(bool running) noexcept {
@@ -819,8 +829,13 @@ private:
     fb::VmmSpace::ExecutionBudget tagger_room_{};         // as last sized
     std::chrono::steady_clock::time_point tagger_retry_at_{};
     // Since when the card has not been able to give an empty seat its
-    // reservation (zero: it has not been refused). See claim_tagger_seat.
-    std::chrono::steady_clock::time_point tagger_refused_since_{};
+    // reservation (zero: it has not been refused), when it may next be asked,
+    // and how often running it has been found unable to hold its tagger at
+    // all. See claim_tagger_seat.
+    mutable std::chrono::steady_clock::time_point tagger_refused_since_{};   // (set_tagger_withheld is const)
+    std::chrono::steady_clock::time_point tagger_next_claim_at_{};
+    int tagger_cannot_hold_ = 0;
+    bool tagger_room_stale_ = false;   // the seat is sized anew before it is next claimed
     // (stage_claim_mu_ held) A tagging card without its tagger, whose seat is
     // due: THE TAGGER COMES FIRST, so the card starts no other stage until
     // the seat's reservation is held.

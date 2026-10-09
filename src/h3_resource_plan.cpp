@@ -219,8 +219,10 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     key << std::setprecision(std::numeric_limits<double>::max_digits10);
     key << stage.op_tag() << ':' << card.cuda_index() << ':' << static_cast<int>(dtype) << ':' << workspace;
     // The short-video resident-only choice depends on what the card can give
-    // a stage (its arena, less what its tagger holds).
-    key << ':' << card.placeable_vram();
+    // a stage (its budget, less what its tagger holds). Read ONCE: the key
+    // and the choices below must be of the same figure.
+    const auto placeable = card.placeable_vram();
+    key << ':' << placeable;
     key << ':' << std::quoted(stage.model_ref().label);
     key << ':' << prepared->request_signature << ':' << geometry.width << ':' << geometry.height
         << ':' << geometry.frames << ':' << geometry.output_frames << ':' << geometry.fps
@@ -403,7 +405,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             // five image-to-video HIGH jobs retried to cancellation). Same
             // capacity test the scheduler's structural check applies.
             const bool short_video = geometry.output_frames <= geometry.fps * 5 + 1;
-            const auto capacity = card.placeable_vram();
+            const auto capacity = placeable;
             if (short_video && (capacity == 0 || plan.total_bytes() <= capacity)) {
                 plan.initial_h2d_bytes = plan.resident_weights_bytes;
                 identify(plan, stage, *prepared, ModelSubkind::H3Text, dtype);
@@ -570,7 +572,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             // As for the text encoder: resident-only for a short video only
             // when a resident DiT fits this card at all.
             const bool short_video = geometry.output_frames <= geometry.fps * 5 + 1;
-            const auto capacity = card.placeable_vram();
+            const auto capacity = placeable;
             if (short_video && (capacity == 0 || plan.total_bytes() <= capacity)) {
                 plan.initial_h2d_bytes = plan.resident_weights_bytes;
                 identify(plan, stage, *prepared, ModelSubkind::H3Dit, dtype);

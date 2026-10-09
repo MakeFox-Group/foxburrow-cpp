@@ -838,10 +838,11 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
     const auto device = card.device();
     c10::cuda::CUDAStreamGuard stream_guard(stream);
     torch::NoGradGuard no_grad;
-    // (on the card like a running stage: counted among what is executing
-    // there, so nothing tears the card down under the load; and as the
-    // tagger's, so the card's other runners do not take it for a second
-    // stage that should not be there)
+    // (Counted among what is executing on the card, for its contention clock
+    // and its energy meter, like a running stage; and as the tagger's, so the
+    // card's other runners do not take it for a second stage that should not
+    // be there. What makes a teardown of the card wait for this load is the
+    // caller: it keeps the tagger lane busy throughout.)
     struct TaggerRun {
         Gpu& card;
         explicit TaggerRun(Gpu& target) : card(target) { card.note_tagger_run(true); }
@@ -893,12 +894,29 @@ bool unload_seated_tagger(Gpu& card) {
         (void)card.unload_model(row.token, &forgotten);
         if (forgotten) continue;
         // DECLINED: something still holds the module, so the weights are
-        // still on the card. They stay the tagger's: pinned again, and paid
-        // for by the reservation the caller then keeps.
+        // still on the card. They stay the tagger's: pinned again (the row as
+        // it is NOW: it may have gone, or been renewed, since the snapshot),
+        // and paid for by the reservation the caller then keeps.
         unloaded = false;
-        if (row.policy_pinned) card.pin_model(row.token, true, /*policy=*/true);
-        spdlog::error("[tagger] cuda={} tagger '{}' declined its unload: its weights stay on the card, "
-                      "and so does its reservation", card.cuda_index(), name);
+        if (row.policy_pinned)
+            for (const auto& now : card.residency_snapshot())
+                if (now.token == row.token && now.family == "tagger" && now.label == name)
+                    card.pin_model(now.token, true, /*policy=*/true);
+        // (said when it first happens and then once a minute: the caller asks
+        // again every couple of seconds for as long as it lasts)
+        static std::mutex said_mutex;
+        static std::map<int, std::chrono::steady_clock::time_point> said;
+        bool say = false;
+        {
+            std::lock_guard lock(said_mutex);
+            const auto at = std::chrono::steady_clock::now();
+            auto& last = said[card.cuda_index()];
+            say = last == std::chrono::steady_clock::time_point{} || at - last >= std::chrono::minutes(1);
+            if (say) last = at;
+        }
+        if (say)
+            spdlog::error("[tagger] cuda={} tagger '{}' declined its unload: its weights stay on the card, "
+                          "and so does its reservation; asked again until it goes", card.cuda_index(), name);
     }
     if (!unloaded) return false;
     if (auto* arena = card.arena(); arena && execution) {

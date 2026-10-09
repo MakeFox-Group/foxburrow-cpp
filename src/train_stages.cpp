@@ -276,17 +276,25 @@ std::vector<StageResourcePlan> least_tiled_plan(const Gpu& card, std::vector<Sta
         if (a.tile_width != b.tile_width) return a.tile_width > b.tile_width;
         return a.tile_batch > b.tile_batch;
     };
-    // (the card as it can be given: beside its tagger while the tagger is
-    // seated, whole once it is withheld for this job and unloaded. With
-    // nothing fitting beside the tagger the ladder goes on, and
-    // leave_tagger_room decides whether the tagger has to go.)
-    const auto capacity = card.placeable_vram();
-    for (const auto& plan : plans) {
-        if (!plan.complete || plan.total_bytes() > capacity) continue;
-        if (!chosen || better(plan, *chosen)) chosen = &plan;
+    // THE CARD ALONE, on a tagging card too: what the card can give beside its
+    // tagger is the card less the tagger's room, a figure fixed when the seat
+    // was sized and the same whether the tagger is seated at this instant,
+    // being loaded, or withheld. (Taken from what the tagger held at the
+    // moment of asking, the choice would be one thing while the tagger was
+    // seated and another while it was not: the very dependence on the card's
+    // state this function exists to remove.) Only when nothing fits beside
+    // the tagger is the card taken whole: that one plan then does not fit
+    // beside it, and leave_tagger_room withholds the tagger for the job.
+    const auto whole = card.whole_vram();
+    const auto room = card.tagger_room_bytes();
+    for (const auto capacity : {whole > room ? whole - room : std::size_t{0}, whole}) {
+        for (const auto& plan : plans) {
+            if (!plan.complete || plan.total_bytes() > capacity) continue;
+            if (!chosen || better(plan, *chosen)) chosen = &plan;
+        }
+        if (chosen) return {*chosen};
     }
-    if (!chosen) return plans;
-    return {*chosen};
+    return plans;
 }
 
 // ---------------------------------------------------------------------------
@@ -329,8 +337,8 @@ std::vector<StageResourcePlan> leave_tagger_room(const TrainJob& job, const Gpu&
     // that is not a tagging card, or whose tagger has never been seated.
     const std::size_t room = card.tagger_room_bytes();
     if (!room) return plans;
-    auto* arena = fb::FbCudaAllocator::instance().arena(card.cuda_index());
-    const std::size_t budget = arena ? arena->space_stats().budget : 0;
+    // (the one figure every fit test of this card uses: Gpu::whole_vram)
+    const std::size_t budget = card.whole_vram();
     const auto whole = [&](const StageResourcePlan& plan) {
         return plan.complete && plan.total_bytes() <= budget;
     };

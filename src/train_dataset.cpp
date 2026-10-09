@@ -128,7 +128,9 @@ using StepTimeKey = std::tuple<ModelFamily, int, std::vector<int>, bool>;
 std::map<StepTimeKey, double> g_step_time_ms;
 
 StepTimeKey step_time_key(const TrainParams& params) {
-    return {params.family, params.batch, params.resolutions,
+    // (a request built in code, not parsed, names its one resolution only)
+    return {params.family, params.batch,
+            params.resolutions.empty() ? std::vector<int>{params.resolution} : params.resolutions,
             train::trains_text_encoders(params) || train::anima_text_in_step(params)};
 }
 }  // namespace
@@ -304,8 +306,13 @@ TrainParams parse_train_params(const nlohmann::json& p) {
             out.resolutions.push_back(static_cast<int>(resolution));
         }
     }
-    out.resolution = field<int>(p, "resolution", out.resolutions.empty() ? 1024
-        : *std::max_element(out.resolutions.begin(), out.resolutions.end()));
+    const int largest = out.resolutions.empty() ? 1024
+        : *std::max_element(out.resolutions.begin(), out.resolutions.end());
+    out.resolution = field<int>(p, "resolution", largest);
+    // (The bucket range is stated for `resolution` and scaled down to the
+    // others, and the base model is planned at it: it is the largest.)
+    if (!out.resolutions.empty() && out.resolution != largest)
+        throw std::runtime_error("invalid training request: resolution, beside resolutions, is the largest of them");
     if (out.resolutions.empty()) out.resolutions.push_back(out.resolution);
     out.flip = field<bool>(p, "flip", out.flip);
     out.seed = field<std::uint64_t>(p, "seed", 0);
@@ -633,7 +640,7 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
             throw std::runtime_error("invalid training dataset: image dimensions are out of range");
         if (image.repeats < 0 || image.repeats > 1000)
             throw std::runtime_error("invalid training dataset: image repeats are out of range");
-        ++manifest_images;
+        image.source = static_cast<int>(manifest_images++);
         for (const int resolution : resolutions) {
             image.resolution = resolution;
             dataset.images.push_back(image);
@@ -691,14 +698,20 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
         std::vector<std::size_t> regular;
         for (std::size_t index = 0; index < dataset.images.size(); ++index)
             if (dataset.images[index].regularisation) regular.push_back(index);
+        // (An image trained at several resolutions is topped up at all of
+        // them or none: the round stops between images, not between one
+        // image's entries.)
         std::int64_t assigned = 0;
         for (bool first = true; !regular.empty() && assigned < training_uses; first = false) {
-            for (const auto index : regular) {
+            for (std::size_t at = 0; at < regular.size(); ++at) {
+                const auto index = regular[at];
                 const auto& image = dataset.images[index];
                 const int step = first ? (image.repeats > 0 ? image.repeats : params.repeats) : 1;
                 uses[index] += step;
                 assigned += step;
-                if (assigned >= training_uses) break;
+                const bool image_done = at + 1 == regular.size()
+                    || dataset.images[regular[at + 1]].source != image.source;
+                if (assigned >= training_uses && image_done) break;
             }
         }
     }

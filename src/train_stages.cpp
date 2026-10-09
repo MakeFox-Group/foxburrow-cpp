@@ -1416,15 +1416,17 @@ public:
                 in.seekg(static_cast<std::streamoff>(dataset.blob_offset + image.offset));
                 in.read(reinterpret_cast<char*>(encoded.data()), static_cast<std::streamsize>(image.length));
                 if (!in) throw std::runtime_error("invalid training dataset: truncated image bytes");
+                // (the picture before goes first: one decoded file at a time)
+                decoded = torch::Tensor();
                 try { decoded = to_rgb_hwc(decode_image_bytes(encoded.data(), encoded.size(), false)); }
                 catch (const std::exception& e) {
-                    throw std::runtime_error("invalid training dataset: image " + std::to_string(index)
+                    throw std::runtime_error("invalid training dataset: image " + std::to_string(image.source)
                         + " cannot be decoded (" + e.what() + ")");
                 }
                 decoded_from = &image;
             }
             if (decoded.size(0) != image.height || decoded.size(1) != image.width)
-                throw std::runtime_error("invalid training dataset: image " + std::to_string(index)
+                throw std::runtime_error("invalid training dataset: image " + std::to_string(image.source)
                     + " does not have its manifest dimensions");
             auto resized = (decoded.size(0) == image.resized_height && decoded.size(1) == image.resized_width)
                 ? decoded : lanczos_resize_u8(decoded, image.resized_height, image.resized_width);
@@ -1433,6 +1435,10 @@ public:
             variants[index] = train_caption_variants(params, image, index);
             report_step(static_cast<int>(index + 1), static_cast<int>(dataset.images.size()));
         }
+        // (The last file's picture is not part of the working set funded
+        // below: it goes before anything else is taken.)
+        decoded = torch::Tensor();
+        decoded_from = nullptr;
 
         TrainState state;
         std::shared_ptr<PreparedSdxlPrompts> prompts;
@@ -1763,10 +1769,17 @@ public:
             return TrainRun::TextRow{torch::cat(pieces, 1).squeeze(0).contiguous(),
                                      prompt.pooled.squeeze(0).contiguous(), {}};
         };
+        // (One row per distinct text: entries with the same caption share its
+        // tensors, as an image's entries at several resolutions may.)
+        std::map<std::string, TrainRun::TextRow> rows;
         std::vector<std::vector<TrainRun::TextRow>> text(run->caption_variants.size());
-        for (std::size_t image = 0; image < run->caption_variants.size(); ++image)
-            for (const auto& caption : run->caption_variants[image])
-                text[image].push_back(fixed(encoded.by_text.at(caption)));
+        for (std::size_t image = 0; image < run->caption_variants.size(); ++image) {
+            for (const auto& caption : run->caption_variants[image]) {
+                const auto [row, fresh] = rows.try_emplace(caption);
+                if (fresh) row->second = fixed(encoded.by_text.at(caption));
+                text[image].push_back(row->second);
+            }
+        }
         // Preview prompts keep their own length; the two sides of one
         // classifier-free-guidance pair are padded to the longer of the two.
         std::vector<TrainRun::SampleText> samples;

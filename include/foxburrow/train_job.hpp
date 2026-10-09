@@ -165,8 +165,9 @@ struct TrainParams {
     // (its own bucket and latent at each), so an epoch is the dataset once
     // per resolution, as the reference trainers that have it count one. The
     // request's `resolutions`; without it, `resolution` alone. `resolution`
-    // is then the largest unless the request names it, and is what the
-    // bucket range and the previews' default size are stated for.
+    // is then the largest of them (a request that names both names that
+    // one), and is what the bucket range and the previews' default size are
+    // stated for.
     std::vector<int> resolutions;
     int bucket_min = 512, bucket_max = 2048;   // at `resolution`; in proportion at the others
     int bucket_step = 0;                   // pixels between bucket widths; 0 = the model's pixel grid
@@ -225,6 +226,7 @@ struct TrainImage {
     // caption, without the trigger, at TrainParams::prior_weight.
     bool regularisation = false;
     int resolution = 0;                    // which of TrainParams::resolutions this entry is trained at
+    int source = 0;                        // which image of the manifest this entry is (entries of one share it)
     int bucket = -1;
     int crop_left = 0, crop_top = 0;       // in the resized image, for SDXL size conditioning
     int resized_width = 0, resized_height = 0;

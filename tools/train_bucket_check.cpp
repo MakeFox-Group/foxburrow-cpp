@@ -125,14 +125,90 @@ int main() {
         check(one_bucket_a_step, name + ": every step's images are of the step's bucket");
     }
 
+    {
+        // A bucket range the request states is the range at its (largest)
+        // resolution, and half of it at half the resolution.
+        const auto params = request(ModelFamily::Anima, {{"resolutions", {1024, 512}},
+            {"bucket", {{"min", 768}, {"max", 1536}, {"step", 128}}}});
+        const auto dataset = load_train_dataset(path, params);
+        bool in_range = true;
+        for (const auto& image : dataset.images) {
+            const auto& bucket = dataset.buckets.at(static_cast<std::size_t>(image.bucket));
+            const int low = image.resolution == 1024 ? 768 : 384, high = image.resolution == 1024 ? 1536 : 768;
+            in_range = in_range && bucket.width >= low && bucket.height >= low && bucket.width <= high
+                && bucket.height <= high;
+        }
+        check(in_range, "a stated bucket range holds at the largest resolution and in proportion at the others");
+    }
+    {
+        // A range that leaves a smaller resolution no bucket is refused when
+        // the dataset is loaded, by name.
+        const auto params = request(ModelFamily::Anima, {{"resolutions", {1024, 700}},
+            {"bucket", {{"min", 1024}, {"max", 1024}}}});
+        std::string refusal;
+        try { load_train_dataset(path, params); } catch (const std::exception& error) { refusal = error.what(); }
+        check(refusal.find("admits no shape") != std::string::npos,
+              "refused: a bucket range that admits no shape at one of the resolutions");
+    }
+    {
+        // The image limit counts the manifest's images, not their entries.
+        const int limit = training_tuning().max_images;
+        const auto params = request(ModelFamily::Anima, {{"resolutions", {1024, 768, 512}}});
+        training_tuning().max_images = static_cast<int>(sources.size());
+        bool loaded = true;
+        try { load_train_dataset(path, params); } catch (const std::exception&) { loaded = false; }
+        training_tuning().max_images = static_cast<int>(sources.size()) - 1;
+        bool refused = false;
+        try { load_train_dataset(path, params); } catch (const std::exception&) { refused = true; }
+        training_tuning().max_images = limit;
+        check(loaded && refused, "the image limit counts images, whatever the number of resolutions");
+    }
+    {
+        // Regularisation images: as many uses an epoch as the training
+        // images have, or a few more, and one image's entries all alike.
+        auto mixed = manifest;
+        for (const std::size_t index : {std::size_t{1}, std::size_t{4}}) mixed["images"][index]["regularisation"] = true;
+        const auto mixed_text = mixed.dump();
+        const auto mixed_path = std::filesystem::temp_directory_path()
+            / ("train_bucket_check." + std::to_string(::getpid()) + ".reg.fbds");
+        {
+            std::ofstream out(mixed_path, std::ios::binary);
+            out.write("FBDS1\n", 6);
+            std::uint64_t length = mixed_text.size();
+            for (int byte = 0; byte < 8; ++byte) out.put(static_cast<char>((length >> (8 * byte)) & 0xff));
+            out << mixed_text << std::string(sources.size(), 'x');
+        }
+        const auto params = request(ModelFamily::Anima, {{"resolutions", {1024, 768, 512}}});
+        const auto dataset = load_train_dataset(mixed_path, params);
+        std::vector<int> uses(dataset.images.size(), 0);
+        for (const auto& step : dataset.steps)
+            if (step.epoch == 0)
+                for (const int image : step.images) ++uses[static_cast<std::size_t>(image)];
+        int training = 0, regular = 0;
+        bool alike = true;
+        for (std::size_t index = 0; index < dataset.images.size(); ++index) {
+            (dataset.images[index].regularisation ? regular : training) += uses[index];
+            if (index && dataset.images[index].source == dataset.images[index - 1].source)
+                alike = alike && uses[index] == uses[index - 1];
+        }
+        // (five training images at three resolutions and the request's two repeats)
+        check(training == static_cast<int>(sources.size() - 2) * 3 * 2 && regular >= training
+              && regular < training + 3 * 2,
+              "regularisation images are used as often as the training images, to within one round of them");
+        check(alike, "an image's entries at its resolutions are all used the same number of times");
+        std::error_code gone;
+        std::filesystem::remove(mixed_path, gone);
+    }
+
     for (const auto& bad : {nlohmann::json{{"resolutions", nlohmann::json::array()}},
                             nlohmann::json{{"resolutions", {1024, 1024}}},
                             nlohmann::json{{"resolutions", {1024, 128}}},
                             nlohmann::json{{"resolutions", {1024, 896, 768, 640, 512}}},
-                            nlohmann::json{{"resolutions", 1024}}}) {
-        bool refused = false;
-        try { request(ModelFamily::Anima, bad); } catch (const std::exception&) { refused = true; }
-        check(refused, "refused: " + bad.dump());
+                            nlohmann::json{{"resolutions", 1024}},
+                            nlohmann::json{{"resolutions", {1024, 512}}, {"resolution", 512}}}) {
+        std::string refusal;
+        try { request(ModelFamily::Anima, bad); } catch (const std::exception& error) { refusal = error.what(); }
+        check(refusal.find("invalid training request") != std::string::npos, "refused: " + bad.dump());
     }
 
     std::error_code ignored;

@@ -1232,6 +1232,7 @@ void SchedulerDriver::unload_tagger(Gpu& card, std::shared_ptr<Lane::BusyHold> h
         // (the lane's runner is gone, and the card with it: nothing can
         // unload the tagger, so its seat stays as it is)
         card.tagger_leave_declined();
+        if (resize) card.defer_tagger_load();   // (as when the unload is declined, above)
         busy->store(false, std::memory_order_release);
     }
 }

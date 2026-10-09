@@ -521,7 +521,9 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
         if (ends_with("_preview_decode")) return StageKind::VAE_DECODE;
         if (ends_with("_preview") ||
             ends_with("_validate"))       return StageKind::DENOISE_BASE;
-        if (ends_with("_export"))         return StageKind::FINALIZE;
+        // (the LoRA written out: at the end, and after an epoch whose LoRA is kept)
+        if (ends_with("_export") ||
+            ends_with("_snapshot"))       return StageKind::FINALIZE;
         return StageKind::UNKNOWN;
     }
     // EVERY family prefix must be listed. A missing one is silent: the tag keeps

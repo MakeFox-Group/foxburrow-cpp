@@ -1394,10 +1394,12 @@ public:
         };
         // (a masked run's loss weights, one fp32 per latent position of each
         // picture, are part of the working set from the start: the alpha
-        // masks are made in the loop below)
+        // masks are made in the loop below. Not a held-out picture's: it is
+        // measured unmasked and has none.)
         std::size_t mask_bytes = 0;
         if (params.masked())
             for (const auto& image : dataset.images) {
+                if (image.validation) continue;
                 const auto& bucket = dataset.buckets[static_cast<std::size_t>(image.bucket)];
                 mask_bytes = checked_resource_add(mask_bytes, static_cast<std::size_t>(bucket.width / 8)
                     * static_cast<std::size_t>(bucket.height / 8) * sizeof(float));
@@ -1406,7 +1408,8 @@ public:
         const bool alpha_masks = params.mask_source == "alpha";
         std::vector<torch::Tensor> masks(params.masked() ? dataset.images.size() : 0);
         torch::Tensor decoded_alpha;   // uint8 [H, W, 1] of the decoded file, when it has an alpha channel
-        int alpha_pictures = 0;
+        int alpha_pictures = 0, trained_pictures = 0;
+        bool alpha_covers = false;     // some trained picture's alpha is above zero somewhere
 
         std::vector<torch::Tensor> pixels(dataset.images.size());
         std::vector<std::vector<std::string>> variants(dataset.images.size());
@@ -1452,14 +1455,16 @@ public:
             // alive beside the working set funded for it.)
             pixels[index] = resized.narrow(0, image.crop_top, bucket.height)
                                    .narrow(1, image.crop_left, bucket.width).clone(at::MemoryFormat::Contiguous);
-            if (decoded_alpha.defined()) {
+            trained_pictures += image.validation ? 0 : 1;
+            if (decoded_alpha.defined() && !image.validation) {
                 // The alpha channel through the picture's own resize and crop.
                 const auto plane = (decoded_alpha.size(0) == image.resized_height
                         && decoded_alpha.size(1) == image.resized_width)
                     ? decoded_alpha : lanczos_resize_u8(decoded_alpha, image.resized_height, image.resized_width);
-                masks[index] = mask_loss_weights(
-                    plane.narrow(0, image.crop_top, bucket.height).narrow(1, image.crop_left, bucket.width)
-                         .squeeze(2).contiguous(), params.mask_unmasked_weight);
+                const auto coverage = plane.narrow(0, image.crop_top, bucket.height)
+                    .narrow(1, image.crop_left, bucket.width).squeeze(2).contiguous();
+                alpha_covers = alpha_covers || coverage.max().item<std::uint8_t>() != 0;
+                masks[index] = mask_loss_weights(coverage, params.mask_unmasked_weight);
                 ++alpha_pictures;
             }
             variants[index] = train_caption_variants(params, image, index);
@@ -1470,9 +1475,25 @@ public:
         decoded = torch::Tensor();
         decoded_alpha = torch::Tensor();
         decoded_from = nullptr;
-        if (alpha_masks)
-            spdlog::info("[train] job={} alpha masks: {} of {} picture entries have an alpha channel; the rest "
-                         "are trained whole", job->id(), alpha_pictures, dataset.images.size());
+        if (alpha_masks) {
+            spdlog::info("[train] job={} alpha masks: {} of {} trained picture entries have an alpha channel; the "
+                         "rest are trained whole", job->id(), alpha_pictures, trained_pictures);
+            // A MASKED REQUEST WITH NO MASK IN IT: no trained picture has an
+            // alpha channel, or every alpha is zero everywhere. Trained so,
+            // the run would be an unmasked one, or one that counts every
+            // picture at the unmasked weight alone (at 0: learns nothing),
+            // and report success; that is not what was asked for. It is the
+            // request's to change, so it is refused as one, not retried.
+            // Judged from the alpha itself, not from the weights, which at
+            // an unmasked weight close to 1 no longer tell a covered position
+            // from an uncovered one.
+            if (!alpha_pictures)
+                throw std::runtime_error("invalid training request: mask source alpha, and none of the "
+                    + std::to_string(trained_pictures) + " pictures has an alpha channel");
+            if (!alpha_covers)
+                throw std::runtime_error("invalid training request: mask source alpha, and the alpha of every "
+                                         "picture that has one is zero everywhere: nothing would be learned");
+        }
 
         TrainState state;
         std::shared_ptr<PreparedSdxlPrompts> prompts;
@@ -1637,11 +1658,11 @@ public:
         run->state = std::move(state);
         run->host_funding = std::move(funding);
         spdlog::info("[train] job={} prepared images={} buckets={} steps={} adapters={} parameters={} "
-                     "host_mib={:.0f} (pixels {:.0f}, latents {:.0f}, text {:.0f}, state {:.0f})",
+                     "host_mib={:.0f} (pixels {:.0f}, masks {:.0f}, latents {:.0f}, text {:.0f}, state {:.0f})",
                      job->id(), dataset.images.size(), dataset.buckets.size(), dataset.steps.size(),
                      run->state.adapters.size(), run->state.numel, working_set / 1048576.0,
-                     pixel_bytes / 1048576.0, latent_bytes / 1048576.0, text_bytes / 1048576.0,
-                     2 * state_bytes / 1048576.0);
+                     pixel_bytes / 1048576.0, mask_bytes / 1048576.0, latent_bytes / 1048576.0,
+                     text_bytes / 1048576.0, 2 * state_bytes / 1048576.0);
     }
 };
 

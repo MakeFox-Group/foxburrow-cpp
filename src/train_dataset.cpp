@@ -352,6 +352,9 @@ TrainParams parse_train_params(const nlohmann::json& p) {
                 && (!mask.contains("source") || mask["source"].is_null()
                     || (mask["source"].is_string() && mask["source"].get<std::string>() == "none")));
             if (none) defining.erase("mask");
+            // (`model` named the background remover of the burrow-made masks
+            // there once were: it is read no more and decides nothing)
+            else if (defining["mask"].is_object()) defining["mask"].erase("model");
         }
         out.request_digest = payload_hash_of(defining.dump()).digest.hex();
     }

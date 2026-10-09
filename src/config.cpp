@@ -362,6 +362,9 @@ const std::set<std::string>& known_capabilities() {
         "ltx", "h3",
         "upscale", "tag", "tags", "bgremove", "vlm",
         "sdxl_train", "anima_train",
+        // (derived from those two, never allowed by name; listed so that a
+        // card can be denied masked training alone)
+        "train_mask",
     };
     return caps;
 }

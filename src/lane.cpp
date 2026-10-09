@@ -7,16 +7,19 @@
 
 namespace foxburrow {
 
-Lane::Lane(int index, Gpu& card, int split_slot, int split_count)
+Lane::Lane(int index, Gpu& card, int split_slot, int split_count, bool tagger)
     : index_(index),
       card_(card),
       split_slot_(split_slot),
-      split_count_(split_count > 1 ? split_count : 1) {
+      split_count_(split_count > 1 ? split_count : 1),
+      tagger_(tagger),
+      crash_slot_(index) {
     // Split lanes each get a distinct pool stream on the physical device so
     // their kernels overlap; a non-split card keeps the default stream
     // (identical scheduling to pre-split). getStreamFromPool touches the
-    // device, so guard it.
-    if (split_count_ > 1) {
+    // device, so guard it. The tagger lane always has a stream of its own:
+    // it runs beside whatever the card's scheduler slots are running.
+    if (split_count_ > 1 || tagger_) {
         c10::cuda::CUDAGuard g(static_cast<int8_t>(card_.cuda_index()));
         stream_ = c10::cuda::getStreamFromPool(
             /*isHighPriority=*/false,

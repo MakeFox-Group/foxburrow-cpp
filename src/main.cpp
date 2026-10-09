@@ -2154,6 +2154,8 @@ int main(int argc, char** argv) {
                 if (lane.card().cuda_index() != device) continue;
                 out.push_back(lane.stream().stream());
             }
+            // (and the card's tagger lane, which runs on a stream of its own)
+            if (auto* tagger = gpus.tagger_lane(device)) out.push_back(tagger->stream().stream());
         });
         fb::set_arena_verify(ini.defaults.arena_verify);
         // The NaN birthplace trace. Off by default: it is a reproducer's tool,
@@ -2276,11 +2278,19 @@ int main(int argc, char** argv) {
         foxburrow::PinnedStagingRing::instance().preallocate(device_nodes);
     }
 
-    // Warm the pinned aux models NOW — after the carve and the staging rings,
-    // before anything can submit work. Moved out of the Dispatcher ctor: run
-    // there (pre-carve) the pinned tagger's weights and retained MemPool
-    // landed in STOCK and stayed outside the arena for the process lifetime
-    // (2.5 GiB unaccounted on the 5070, mis-reported as FOREIGN DRIFT).
+    // THE TAGGING CARDS. A card whose GPU section pins a tagger runs that
+    // tagger as an entity of its own (Gpu, "THE CARD'S TAGGER"): marked here,
+    // given its tagger lane before the runners are built, and seated below
+    // once the cards' budgets are sealed.
+    for (const auto& [device, model] : dispatcher.pinned_taggers()) {
+        auto& card = foxburrow::Gpus::instance().card(device);
+        if (card.lane_indices().empty()) continue;
+        card.mark_tagger(model);
+        (void)foxburrow::Gpus::instance().add_tagger_lane(device);
+    }
+
+    // Prepare the pinned/preload upscaler and background-remover sources NOW,
+    // after the carve and the staging rings, before anything can submit work.
     dispatcher.warm_pinned_models();
 
     // §D/§18 tuning manifest: validate the cross-knob ordering lints at startup so
@@ -2539,6 +2549,11 @@ int main(int argc, char** argv) {
         spdlog::info("http: request input-edge ceiling set to {} px (largest "
                      "max_input_edge across enabled cards)", widest_in);
     }
+    // THE TAGGERS ARE LOADED NOW: after every card's budget is sealed (their
+    // standing reservations are claims against the sealed budget), after the
+    // input-edge ceiling is known (a seat is sized for the largest input),
+    // and before the scheduler places anything or a listener accepts work.
+    driver.seat_taggers();
     driver.start();
     foxburrow::set_scheduler_driver_instance(&driver);   // §S.6.2 expose pool demand to credit builder
     spdlog::info("WorkQueue + SchedulerDriver wired");

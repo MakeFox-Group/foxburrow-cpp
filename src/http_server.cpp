@@ -475,15 +475,13 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
         // would have run immediately.
         slots[cap] = std::move(e);
     }
-    // Tag is its own serialised lane (tagger thread, off main_lane) and IS
-    // admitted/released via lane_admit({"tag"}). The bot derives HasActiveTagger
-    // + the tag free-slot count solely from slots["tag"], so it MUST be present
-    // or all tagging silently dies. Total = the WARM-tagger count
-    // (total_for_kind, model-loaded) — matches welcome.total_capacity["tag"] and
-    // the bot's "tagger pinned and warm" contract — NOT total_for_capability
-    // (config-allowed), which would advertise a tagger before its model loads.
-    // tag runs off the main lane, so idle=total and ovp_*=0 → free stays
-    // total-busy (off-lane, unchanged from legacy semantics).
+    // Tag is its own lane: the burrow's taggers (one per tagging card, each
+    // on a thread of its own beside the card's scheduler slots). An older bot
+    // derives HasActiveTagger from slots["tag"], so it MUST be present or all
+    // tagging silently dies there. Total = the taggers that are LOADED
+    // (total_for_kind) -- never the cards that merely permit the op, which
+    // would advertise a tagger before its model is on the card. A busy tagger
+    // still counts: tag jobs queue on it, so idle=total and ovp_*=0.
     {
         const std::size_t tag_total = dispatcher.total_for_kind("tag");
         slots["tag"] = entry("tag", tag_total, tag_total, 0, 0, 0);
@@ -547,6 +545,27 @@ std::map<int, foxburrow::Dispatcher::Opening> admission_openings(
         foxburrow::Dispatcher& dispatcher) {
     if (!foxburrow::WorkQueue::instance().accepting()) return {};
     return dispatcher.slot_openings();
+}
+// THE BURROW'S TAGGERS, one row per tagging card, on welcome and on every
+// status frame: what the bot chooses a tagger by. `queued` is the tag jobs on
+// that tagger now (the one running and those waiting behind it); `beside` is
+// the stages of other work running on the same card, which share its compute
+// with the tagger. `ready` false: the card is a tagging card whose tagger is
+// not loaded now (starting, or given up for a training job), and it takes no
+// tag job. `gpu` is the card's index in gpus[].
+nlohmann::json build_taggers_json(const foxburrow::Dispatcher& dispatcher) {
+    nlohmann::json arr = nlohmann::json::array();
+    const bool accepting = foxburrow::WorkQueue::instance().accepting();
+    for (const auto& tagger : dispatcher.taggers()) {
+        nlohmann::json e;
+        e["gpu"]    = tagger.gpu;
+        e["model"]  = tagger.model;
+        e["ready"]  = tagger.ready && accepting;
+        e["queued"] = tagger.queued;
+        e["beside"] = tagger.beside;
+        arr.push_back(std::move(e));
+    }
+    return arr;
 }
 // ===========================================================================
 // WebSocket support.
@@ -2774,9 +2793,9 @@ nlohmann::json build_gpus_json(Dispatcher& dispatcher,
         // same static activation-budget math pixel_limits() uses, per card.
         nlohmann::json gcaps = nlohmann::json::array();
         try {
-            // (not the tagger of a card a training job has taken it from)
-            const bool no_tagger = wi >= 0 && static_cast<std::size_t>(wi) < foxburrow::Gpus::instance().lane_count()
-                && foxburrow::Gpus::instance().lane(wi).card().tagger_withheld();
+            // (a card says it tags only while its tagger is loaded there)
+            const bool no_tagger = wi < 0 || static_cast<std::size_t>(wi) >= foxburrow::Gpus::instance().lane_count()
+                || !foxburrow::Gpus::instance().lane(wi).card().tagger_ready();
             for (const auto& c : dispatcher.gpu_config(wi).capabilities_derived)
                 if (!(no_tagger && (c == "tag" || c == "tags"))) gcaps.push_back(c);
         } catch (const std::exception&) { /* index race during shutdown */ }
@@ -2922,6 +2941,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     out["slots_v2"] = build_slots_v2_json(frame_openings);
     out["scheduler_healthy"] = foxburrow::WorkQueue::instance().accepting();
     out["tag_slots"] = dispatcher.total_for_kind("tag");
+    out["taggers"] = build_taggers_json(dispatcher);
 
     nlohmann::json caps = nlohmann::json::array();
     for (const auto& c : dispatcher.capabilities_union()) caps.push_back(c);
@@ -5232,6 +5252,7 @@ void handle_one_request(
                         welcome["slots_v2"] = build_slots_v2_json(welcome_openings);
                         welcome["scheduler_healthy"] = foxburrow::WorkQueue::instance().accepting();
                         welcome["tag_slots"] = dispatcher.total_for_kind("tag");
+                        welcome["taggers"] = build_taggers_json(dispatcher);
                         // Per-GPU snapshot (incl. `idle` + resident model set)
                         // on connect too — the bot needs model-aware residency
                         // immediately, not just on the next status_update.

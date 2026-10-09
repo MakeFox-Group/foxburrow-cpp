@@ -294,8 +294,18 @@ void Dispatcher::warm_pinned_models() {
 
         for (const auto& [m, mode] : to_load) {
             if (taggers_avail.count(m)) {
-                if (mode == "pinned") global_tagger_cache().pin_model(m, w->device);
-                // Device residency is established by admitted tag stages.
+                if (mode == "pinned") {
+                    // (its card is a tagging card; the tagger is seated there
+                    // by SchedulerDriver::seat_taggers, not loaded here)
+                    global_tagger_cache().pin_model(m, w->device);
+                } else {
+                    // TAGGERS ARE PIN-OR-NOTHING: a card tags when its section
+                    // pins the tagger, and only then. One listed to be merely
+                    // preloaded is an operator error, said so, not half-served.
+                    spdlog::warn("dispatcher: tagger '{}' is listed as {} on {}: a card runs a tagger only "
+                                 "where its GPU section PINS it (`pinned = {}`); the listing is ignored",
+                                 m, mode, w->device.str(), m);
+                }
                 continue;
             }
             if (upscalers_avail.count(m) || bgrs_avail.count(m)) {
@@ -323,8 +333,8 @@ std::set<int> Dispatcher::devices_allowing_op(const std::string& op_tag) const {
     return out;
 }
 
-std::set<int> Dispatcher::devices_with_pinned_tagger() const {
-    std::set<int> out;
+std::map<int, std::string> Dispatcher::pinned_taggers() const {
+    std::map<int, std::string> out;
     std::set<std::string> taggers;
     try {
         for (auto& n : global_tagger_cache().available_names()) taggers.insert(n);
@@ -332,11 +342,21 @@ std::set<int> Dispatcher::devices_with_pinned_tagger() const {
     for (const auto& w : workers_) {
         if (!w->device.is_cuda()) continue;
         for (const auto& m : w->gpu.pinned_models) {
-            if (taggers.count(m)) {
-                out.insert(w->device.index());
-                break;
-            }
+            if (!taggers.count(m)) continue;
+            const auto [seat, fresh] = out.emplace(w->device.index(), m);
+            if (!fresh && seat->second != m)
+                spdlog::warn("dispatcher: {} pins tagger '{}' as well as '{}'; a card runs one tagger, "
+                             "and it runs '{}'", w->device.str(), m, seat->second, seat->second);
         }
+    }
+    return out;
+}
+
+std::set<int> Dispatcher::devices_with_pinned_tagger() const {
+    std::set<int> out;
+    for (const auto& [device, model] : pinned_taggers()) {
+        (void)model;
+        out.insert(device);
     }
     return out;
 }
@@ -2606,54 +2626,62 @@ torch::Device Dispatcher::worker_device(int worker_index) const {
     return workers_[worker_index]->device;
 }
 
-namespace {
-// A lane whose card's tagger a training job has taken
-// (Gpu::set_tagger_withheld). Not a tagger for as long as that lasts: not
-// placeable -> not capacity, as for a card that is offline or defragging.
-// EVERY count and advert of tagging goes through this, so what the bot is
-// told is what a tag job would find.
-bool tagger_withheld_on(int lane) {
-    return lane >= 0 && static_cast<std::size_t>(lane) < Gpus::instance().lane_count()
-        && Gpus::instance().lane(lane).card().tagger_withheld();
+// THE BURROW'S TAGGERS, as they are now. EVERY count and advert of tagging
+// goes through this, so what the bot is told is what a tag job would find: a
+// tagger is a tagging card whose tagger is loaded (Gpu::tagger_ready), on a
+// healthy card whose GPU section still permits the op and the model. Busy or
+// not makes no difference: tag jobs queue on it.
+std::vector<Dispatcher::TaggerStatus> Dispatcher::taggers() const {
+    std::vector<TaggerStatus> out;
+    if (!Gpus::initialised()) return out;
+    for (auto* lane : Gpus::instance().tagger_lanes()) {
+        const auto& card = lane->card();
+        TaggerStatus status;
+        status.gpu = lane->index();
+        status.cuda = card.cuda_index();
+        status.model = card.tagger_model();
+        status.queued = card.tag_jobs();
+        status.beside = card.active_stage_count();
+        bool permitted = false;
+        if (status.gpu >= 0 && static_cast<std::size_t>(status.gpu) < workers_.size()) {
+            const auto& w = workers_[static_cast<std::size_t>(status.gpu)];
+            if (w->health.load(std::memory_order_relaxed) != Worker::Health::Quarantined
+                && !w->warming_up.load(std::memory_order_relaxed)) {
+                std::shared_lock lock(w->gpu_mu);
+                permitted = gpu_allows_op(w->gpu, "tag") && gpu_allows_model(w->gpu, status.model);
+            }
+        }
+        status.ready = permitted && card.tagger_ready() && !card.defragging();
+        out.push_back(std::move(status));
+    }
+    return out;
 }
-bool gpu_has_available_tagger(int lane, const GpuConfig& gpu, const std::vector<std::string>& names) {
-    if (!gpu_allows_op(gpu, "tag") || tagger_withheld_on(lane)) return false;
-    return std::any_of(names.begin(), names.end(), [&](const auto& name) {
-        return gpu_allows_model(gpu, name);
-    });
+
+bool Dispatcher::tagger_ready_on(int cuda_index) const {
+    for (const auto& tagger : taggers())
+        if (tagger.cuda == cuda_index) return tagger.ready;
+    return false;
 }
-}  // namespace
 
 bool Dispatcher::tagger_model_available(const std::string& model) const {
-    if (model.empty()) return tagging_available();
-    const auto names = global_tagger_cache().available_names();
-    if (std::find(names.begin(), names.end(), model) == names.end()) return false;
-    for (const auto& w : workers_) {
-        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
-        if (w->index >= 0 && static_cast<std::size_t>(w->index) < Gpus::instance().lane_count() &&
-            Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online) continue;
-        std::shared_lock lock(w->gpu_mu);
-        if (gpu_allows_op(w->gpu, "tag") && gpu_allows_model(w->gpu, model) && !tagger_withheld_on(w->index))
-            return true;
-    }
+    for (const auto& tagger : taggers())
+        if (tagger.ready && (model.empty() || tagger.model == model)) return true;
     return false;
 }
 
 bool Dispatcher::tagging_available() const {
-    const auto names = global_tagger_cache().available_names();
-    for (const auto& w : workers_) {
-        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
-        if (w->index >= 0 && static_cast<std::size_t>(w->index) < Gpus::instance().lane_count() &&
-            Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online) continue;
-        std::shared_lock lock(w->gpu_mu);
-        if (gpu_has_available_tagger(w->index, w->gpu, names)) return true;
-    }
-    return false;
+    return tagger_model_available({});
 }
 
 std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
-    const auto taggers = kind == "tag" ? global_tagger_cache().available_names()
-                                       : std::vector<std::string>{};
+    if (kind == "tag") {
+        // (taggers with nothing on them: telemetry. Capacity is total_for_kind:
+        // a busy tagger still takes the next tag job.)
+        std::size_t idle = 0;
+        for (const auto& tagger : taggers())
+            if (tagger.ready && tagger.queued == 0) ++idle;
+        return idle;
+    }
     std::size_t n = 0;
     for (const auto& w : workers_) {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
@@ -2676,8 +2704,6 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
             if (has_main_lane_generate_family(caps)) ++n;
         } else if (kind == "upscale") {
             if (caps.count("upscale")) ++n;
-        } else if (kind == "tag") {
-            if (gpu_has_available_tagger(w->index, w->gpu, taggers)) ++n;
         } else if (kind == "bgremove") {
             if (caps.count("bgremove")) ++n;
         } else if (kind == "caption") {
@@ -2874,8 +2900,14 @@ std::size_t Dispatcher::total_main_lane() const {
 }
 
 std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
-    const auto taggers = kind == "tag" ? global_tagger_cache().available_names()
-                                       : std::vector<std::string>{};
+    if (kind == "tag") {
+        // One per tagging card with its tagger loaded, whatever the number of
+        // scheduler slots on the card: a card has one tagger.
+        std::size_t ready = 0;
+        for (const auto& tagger : taggers())
+            if (tagger.ready) ++ready;
+        return ready;
+    }
     std::size_t n = 0;
     for (const auto& w : workers_) {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
@@ -2890,8 +2922,6 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
             if (has_main_lane_generate_family(caps)) ++n;
         } else if (kind == "upscale") {
             if (caps.count("upscale")) ++n;
-        } else if (kind == "tag") {
-            if (gpu_has_available_tagger(w->index, w->gpu, taggers)) ++n;
         } else if (kind == "bgremove") {
             if (caps.count("bgremove")) ++n;
         } else if (kind == "caption") {
@@ -3128,8 +3158,9 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         ++out[device].lanes;
         std::shared_lock lk(worker->gpu_mu);
         for (const auto& capability : worker->gpu.capabilities_derived) {
-            // (a tagger a training job has taken is no opening for tag work)
-            if ((capability == "tag" || capability == "tags") && card.tagger_withheld()) continue;
+            // (only a card whose tagger is loaded says it tags; the count of
+            // taggers itself is taggers(), not these openings)
+            if ((capability == "tag" || capability == "tags") && !card.tagger_ready()) continue;
             const char* defining = family_defining_stage(capability);
             if (!defining || gpu_allows_op(worker->gpu, defining))
                 capabilities[device].insert(capability);
@@ -3274,7 +3305,7 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
 }
 
 std::set<std::string> Dispatcher::capabilities_union() const {
-    const auto taggers = global_tagger_cache().available_names();
+    const bool tags_available = tagging_available();
     std::set<std::string> out;
     for (const auto& w : workers_) {
         // Quarantined workers must not contribute to the cap union —
@@ -3282,10 +3313,14 @@ std::set<std::string> Dispatcher::capabilities_union() const {
         // max_concurrent_*.
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         std::shared_lock lk(w->gpu_mu);
-        const bool tags_available = gpu_has_available_tagger(w->index, w->gpu, taggers);
         for (const auto& c : w->gpu.capabilities_derived)
-            if ((c != "tag" && c != "tags") || tags_available) out.insert(c);
-        if (tags_available) out.insert("tags");
+            if (c != "tag" && c != "tags") out.insert(c);
+    }
+    // (tagging is the burrow's when one of its taggers is loaded, never
+    // because a GPU section merely permits the op)
+    if (tags_available) {
+        out.insert("tag");
+        out.insert("tags");
     }
     return out;
 }
@@ -3516,13 +3551,19 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         return w->health.load(std::memory_order_relaxed)
                != Worker::Health::Quarantined;
     };
+    const bool tags_available = tagging_available();
     for (const auto& op : known_op_tags()) {
+        // (the tag op is the burrow's when one of its taggers is loaded)
+        if (op == "tag") {
+            if (tags_available) ad.ops_available.insert(op);
+            continue;
+        }
         for (const auto& w : workers_) {
             if (!is_alive(w)) continue;
             // gpu_mu: the registry-settle writer rewrites w->gpu's derived
             // capability lists; reading them unlocked here was a data race.
             std::shared_lock<std::shared_mutex> glk(w->gpu_mu);
-            if (gpu_allows_op(w->gpu, op) && !(op == "tag" && tagger_withheld_on(w->index))) {
+            if (gpu_allows_op(w->gpu, op)) {
                 ad.ops_available.insert(op);
                 break;
             }

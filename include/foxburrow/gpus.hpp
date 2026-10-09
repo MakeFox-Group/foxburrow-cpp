@@ -67,6 +67,17 @@ public:
     std::vector<Gpu*>  all();
     std::vector<Lane*> all_lanes();
 
+    // THE TAGGER LANES. A card marked for tagging has one lane that is not a
+    // scheduler slot: it is not counted by lane_count(), not reachable through
+    // lane(), not listed by all_lanes() or by its card's lane_indices(), and
+    // so no placement, capacity count or status row of ordinary work ever sees
+    // it. It runs tag jobs and nothing else (SchedulerDriver's tagger
+    // runners). Created once at startup, before the runners; the card must
+    // have at least one scheduler slot.
+    Lane&              add_tagger_lane(int cuda_index);
+    Lane*              tagger_lane(int cuda_index);
+    std::vector<Lane*> tagger_lanes();
+
     // Startup invariant: every lane sharing a cuda_index must observe the SAME
     // Gpu object. The rule previously lived only in a comment, and a comment is
     // how it got violated. Throws naming the offending lanes.
@@ -91,6 +102,8 @@ private:
     // and immutable in size after init.
     std::vector<std::unique_ptr<Gpu>>  cards_;
     std::vector<std::unique_ptr<Lane>> lanes_;
+    // By cuda_index; null for a card with no tagger lane.
+    std::vector<std::unique_ptr<Lane>> tagger_lanes_;
 };
 
 class GpusError : public std::runtime_error {

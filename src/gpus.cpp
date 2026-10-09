@@ -193,6 +193,36 @@ std::vector<Lane*> Gpus::all_lanes() {
     return out;
 }
 
+Lane& Gpus::add_tagger_lane(int cuda_index) {
+    auto& target = card(cuda_index);
+    if (target.lane_indices().empty())
+        throw GpusError("cuda:" + std::to_string(cuda_index) + " has no scheduler slot: it cannot run a tagger");
+    if (tagger_lanes_.size() < cards_.size()) tagger_lanes_.resize(cards_.size());
+    auto& slot = tagger_lanes_[static_cast<std::size_t>(cuda_index)];
+    if (slot) return *slot;
+    // Its slot number on the card follows the scheduler slots': the
+    // allocator's per-slot rows are keyed by it.
+    const int slots = static_cast<int>(target.lane_indices().size());
+    slot = std::make_unique<Lane>(target.lane_indices().front(), target, slots, slots, /*tagger=*/true);
+    // A crash-note slot no scheduler slot uses (they use their index).
+    slot->set_crash_slot(static_cast<int>(lanes_.size()) + cuda_index);
+    spdlog::info("Gpus: tagger lane -> cuda:{} {} (slot {} of the card, policy of lane #{})",
+                 cuda_index, target.name(), slots, slot->index());
+    return *slot;
+}
+
+Lane* Gpus::tagger_lane(int cuda_index) {
+    if (cuda_index < 0 || static_cast<std::size_t>(cuda_index) >= tagger_lanes_.size()) return nullptr;
+    return tagger_lanes_[static_cast<std::size_t>(cuda_index)].get();
+}
+
+std::vector<Lane*> Gpus::tagger_lanes() {
+    std::vector<Lane*> out;
+    for (auto& lane : tagger_lanes_)
+        if (lane) out.push_back(lane.get());
+    return out;
+}
+
 void Gpus::stop_probes() {
     for (auto& c : cards_) if (c) c->stop_probes();
 }

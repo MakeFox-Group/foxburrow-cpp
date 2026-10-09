@@ -381,14 +381,6 @@ struct TrainState {
 struct TrainRun {
     std::mutex mu;
     std::shared_ptr<const TrainDataset> dataset;
-    // THE TAGGER COMES FIRST. What a tag job of the largest input takes on
-    // each card (weights and working memory, from the tagger's own plan),
-    // worked out when the job is first planned there: every plan of the job
-    // on a card that runs the tagger leaves that much free, so a tag job runs
-    // beside training at any time. See leave_tagger_room (train_stages.cpp)
-    // and Gpu::set_tagger_withheld for the cases it cannot.
-    std::map<int, std::size_t> tagger_bytes;   // by cuda index
-    std::map<int, int> tagger_failures;        // by cuda index: times the sizing has thrown there
     // Per image, in bucket geometry. Pixels are dropped once their latent exists.
     std::vector<torch::Tensor> pixels;     // uint8 [H, W, 3]
     std::vector<torch::Tensor> latents;    // [C, h, w], inference dtype, CPU
@@ -487,31 +479,18 @@ void note_train_step_ms(const TrainParams& params, double ms_per_step);
 double observed_train_step_ms(const TrainParams& params);
 
 // The plans a training stage may use on `card`, from those it offers: only
-// the ones that leave the card's tagger room to run beside it, unless the
-// tagger cannot run beside this job there at all, in which case the card's
-// tagger is withheld for the job and every plan stays (train_stages.cpp, "THE
-// TAGGER COMES FIRST"). Called for every training stage by
-// Stage::resource_plans_for_inputs, with the taggers training_taggers gave it.
-struct TrainingTaggers {
-    bool named = false;                               // a tagger this card may run is installed
-    std::vector<std::shared_ptr<ModelBase>> models;   // those of them that could be prepared
-};
-// The host copies of the taggers a training stage's card may run, for sizing
-// their room: nothing once the room on that card is known or the tagger is
-// withheld there. Reads them from disk when they are not in host memory, so
-// Stage::resource_plans_for_inputs calls it BEFORE it takes the card's device
-// claim (a defragmentation of the card waits for that claim), and lets the
-// copies go when it returns: the job has no use for them.
-TrainingTaggers training_taggers(const Stage& stage, const Gpu& card);
+// the ones that fit the card beside its tagger, unless none does and one fits
+// the card whole, in which case the card's tagger is withheld for the job and
+// every plan stays (train_stages.cpp, "THE TAGGER COMES FIRST"). Called for
+// every training stage by Stage::resource_plans_for_inputs.
 std::vector<StageResourcePlan> training_plans_beside_tagger(const Stage& stage, const Gpu& card,
-                                                            std::vector<StageResourcePlan> plans,
-                                                            const TrainingTaggers& taggers);
+                                                            std::vector<StageResourcePlan> plans);
 
 // Whether this thread is replaying a training stage's plan AHEAD of the
 // stage's turn (SchedulerDriver::plan_worker sets it around such a replay).
-// A failure in one is not the stage's: what would otherwise be counted
-// towards a lasting decision (the sizing failures after which a card's tagger
-// is withheld for the job) is not counted then.
+// A replay made ahead decides nothing that lasts: the one lasting decision a
+// training stage's planning makes (that its card's tagger is withheld for the
+// job) is left to the stage's own replay, in its turn.
 void set_ahead_plan_replay(bool ahead);
 bool ahead_plan_replay();
 

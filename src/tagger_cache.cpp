@@ -748,4 +748,103 @@ StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepare
     return plan;
 }
 
+namespace {
+// The device copies of a tag job's prepared input: what
+// Stage::resource_plans_for_inputs adds to the plan of a real tag stage as
+// its input_copy_bytes. The prepared input has one shape per architecture,
+// whatever the picture (a NaFlex tagger pads its patch sequence to the whole
+// length).
+std::size_t tagger_input_copy_bytes(const Tagger& tagger, c10::ScalarType dtype) {
+    const auto bytes = [](std::vector<std::int64_t> shape, c10::ScalarType type) {
+        return aligned_device_tensor_bytes(ResourceLiveness::bytes(shape, type));
+    };
+    if (tagger.architecture() == "jtp_pilot2")
+        return bytes({1, 3, kJTPImageSize, kJTPImageSize}, dtype);
+    return checked_resource_add(bytes({1, kJTP3MaxSeqLen, kJTP3PatchInDim}, dtype),
+        checked_resource_add(bytes({1, kJTP3MaxSeqLen, 2}, c10::kLong),
+                             bytes({1, kJTP3MaxSeqLen}, c10::kBool)));
+}
+}  // namespace
+
+fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase>& prepared,
+    const Gpu& card) {
+    const auto model = std::dynamic_pointer_cast<TaggerModel>(prepared);
+    if (!model) throw std::logic_error("a tagger seat is sized from the tagger's prepared source");
+    // A tag job's working memory is largest at the longest token sequence
+    // with the widest grid: a square input, and the widest and the tallest
+    // input the burrow reads (see jtp3_grid_for_image). With no limit on the
+    // input's edge those two are one patch by the whole sequence.
+    const std::int64_t whole = static_cast<std::int64_t>(kJTP3PatchSize) * kJTP3MaxSeqLen;
+    const std::int64_t edge = max_input_edge_limit() > 0 ? max_input_edge_limit() : whole;
+    const std::int64_t narrow = std::clamp<std::int64_t>(
+        kJTP3PatchSize * (kJTP3MaxSeqLen / std::max<std::int64_t>(1, edge / kJTP3PatchSize)),
+        kJTP3PatchSize, std::max<std::int64_t>(kJTP3PatchSize, edge));
+    const auto copies = tagger_input_copy_bytes(*model->blueprint(), model->master()->dtype());
+    fb::VmmSpace::ExecutionBudget budget;
+    for (const auto& [height, width] : {std::pair<std::int64_t, std::int64_t>{edge, edge},
+                                        {narrow, edge}, {edge, narrow}}) {
+        auto plan = tagger_resource_plan(prepared, card, height, width);
+        plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, copies);
+        budget.bytes[0] = std::max(budget.bytes[0], plan.durable_bytes());
+        budget.bytes[1] = std::max(budget.bytes[1], plan.workspace_bytes());
+        budget.bytes[2] = std::max(budget.bytes[2], plan.external_bytes);
+    }
+    return budget;
+}
+
+void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
+    c10::cuda::CUDAStream stream) {
+    const auto execution = card.tagger_execution();
+    if (!execution || card.tagger_seat() != Gpu::TaggerSeat::Claimed)
+        throw std::logic_error("a tagger is loaded only into the seat its card has claimed");
+    const auto model = std::dynamic_pointer_cast<TaggerModel>(prepared);
+    if (!model) throw std::logic_error("a tagger is loaded from its prepared source");
+    const auto device = card.device();
+    c10::cuda::CUDAStreamGuard stream_guard(stream);
+    torch::NoGradGuard no_grad;
+    // Everything below is charged to the standing reservation: the weights
+    // as its durable part, the forward's tensors as its working memory.
+    fb::ExecutionScope execution_scope(execution);
+    const auto tagger = prepared->copy_on(card).ptr_as<Tagger>();
+    if (!tagger) throw std::runtime_error("the tagger's device copy could not be made");
+    // One forward, of a picture as large as a tag job's ever is to the model
+    // (the prepared input has one shape, see tagger_input_copy_bytes): the
+    // working memory is on the card and in the seat's workspace pool, where
+    // every tag job reuses it, and a tagger that cannot run here is found
+    // now and not by the first picture that asks.
+    const std::int64_t side = 64;
+    auto plan = std::make_shared<StageResourcePlan>(tagger_resource_plan(prepared, card, side, side));
+    StageResourcePlanScope plan_scope(plan);
+    fb::LifetimeScope lifetime(fb::Lifetime::Transient);
+    const auto picture = torch::zeros({side, side, 3},
+        torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));
+    const auto scores = tagger->forward_image(picture, device, model->master()->dtype());
+    stream.synchronize();
+    if (!scores.defined() || !torch::isfinite(scores).all().item<bool>())
+        throw std::runtime_error("the tagger's first forward on this card returned non-finite scores");
+}
+
+void unload_seated_tagger(Gpu& card) {
+    const auto name = card.tagger_model();
+    const auto execution = card.tagger_execution();
+    for (const auto& row : card.residency_snapshot()) {
+        if (row.family != "tagger" || row.label != name) continue;
+        // The policy pin is what configuration put on the row; nothing else
+        // releases it. Then the row's own unload drops the module.
+        if (row.policy_pinned) card.pin_model(row.token, false, /*policy=*/true);
+        bool forgotten = false;
+        (void)card.unload_model(row.token, &forgotten);
+        if (!forgotten)
+            spdlog::error("[tagger] cuda={} tagger '{}' declined its unload: its weights stay on the card",
+                          card.cuda_index(), name);
+    }
+    if (auto* arena = card.arena(); arena && execution) {
+        arena->retire_execution_pool(*execution);
+        // What the unload released sits behind CUDA fences: settle it, so that
+        // the work the seat was given up for finds the memory at once.
+        (void)arena->reap_free_slots();
+        (void)arena->settle_wait_all();
+    }
+}
+
 }  // namespace foxburrow

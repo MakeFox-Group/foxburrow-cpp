@@ -8,6 +8,8 @@
 
 #include <torch/torch.h>
 
+#include <c10/cuda/CUDAStream.h>
+
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -152,5 +154,25 @@ PreparedTaggerInput prepare_tagger_image(const std::shared_ptr<ModelBase>& prepa
     const torch::Tensor& image);
 StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepared,
     const Gpu& card, std::int64_t image_height, std::int64_t image_width);
+
+// THE CARD'S TAGGER SEAT (see Gpu, "THE CARD'S TAGGER").
+//
+// What the standing reservation of `prepared` on `card` holds: its weights,
+// and the working memory of one tag job of the largest input the burrow
+// reads. From the tagger's own resource plans at the inputs that make them
+// largest, never a constant.
+fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase>& prepared,
+    const Gpu& card);
+// Loads the tagger into the reservation the card has claimed
+// (Gpu::claim_tagger_seat) and runs one forward of the largest input on
+// `stream`, so that the weights and the working memory are both on the card,
+// and known to work there, before the card is counted as a tagger. On the
+// tagger lane's thread. Throws on any failure; the caller releases the seat.
+void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
+    c10::cuda::CUDAStream stream);
+// Unloads the card's tagger and closes its workspace pool. On the tagger
+// lane's thread, with no tag job on the card (Gpu::begin_tagger_leave). The
+// caller then releases the seat.
+void unload_seated_tagger(Gpu& card);
 
 }  // namespace foxburrow

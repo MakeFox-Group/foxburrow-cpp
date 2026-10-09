@@ -239,16 +239,101 @@ public:
                                            std::uint64_t attempt) const;
     [[nodiscard]] bool video_stages_active() const;
     [[nodiscard]] std::size_t family_active_jobs(const std::string& family) const;
-    // The policy family a tag job's stages are admitted and reserved under
-    // (SchedulerDriver's stage_policy_family names it).
-    static constexpr const char* kTagPolicyFamily = "tag";
-    // `tagger`: the work is a tag job. TAGGING IS ALWAYS ALLOWED, IN PARALLEL
-    // WITH ANYTHING: a card designated to a training job still takes it (see
-    // set_training_owner), and nothing on a card makes a tag job wait.
     [[nodiscard]] bool accepts_job_family(ModelFamily family,
                                           const std::string& job = {},
-                                          std::uint64_t attempt = 0,
-                                          bool tagger = false) const;
+                                          std::uint64_t attempt = 0) const;
+
+    // ------- THE CARD'S TAGGER -------
+    //
+    // THE TAGGER IS ITS OWN ENTITY (owner, 2026-10-08). A card whose GPU
+    // section pins a tagger is a TAGGING CARD. Its tagger is seated at
+    // startup: the weights are loaded and policy-pinned, and a STANDING
+    // EXECUTION RESERVATION in the allocator's own ledger holds the weights
+    // and one tag job's whole working memory for the life of the process. The
+    // reservation is an ordinary execution claim (VmmSpace::claim_execution),
+    // so every projection, admission and headroom figure on the card already
+    // counts it: no other work is ever planned into that memory, nothing can
+    // evict it, and nothing has to be told about it separately. A tag job runs
+    // INSIDE that reservation, on the card's tagger lane (its own thread and
+    // CUDA stream, beside the card's scheduler slots), so it never waits for a
+    // lane or for memory another job holds, and no job of any other kind is
+    // ever placed in front of it. Tag jobs queue on the tagger; a busy tagger
+    // is a tagger.
+    //
+    // It was not always so. 2026-09-13/14 routed tag jobs through the staged
+    // scheduler as ordinary lane stages and deleted the startup load, and
+    // from then a tag job waited for a free lane and for memory like a
+    // picture; 2026-10-08 a one-second refusal was put on top, and pictures
+    // went out unmoderated or were delayed for hours.
+    //
+    // THE ONE EXCEPTION is a training job that cannot run on this card at all
+    // with the tagger's memory held (set_tagger_withheld): the seat is given
+    // up for as long as that job is on the card, the card is not counted or
+    // advertised as a tagger in that time, and it is seated again, before any
+    // other work is placed, the moment the job has left.
+    enum class TaggerSeat {
+        None,      // not a tagging card
+        Empty,     // marked; nothing held (startup, a failed load, or given up for training)
+        Claimed,   // the reservation is held; the weights are being loaded
+        Ready,     // loaded: tag jobs run
+        Leaving,   // being unloaded for the training job that needs the card whole
+    };
+    // Startup, once: this card runs `model` as its tagger.
+    void mark_tagger(std::string model);
+    [[nodiscard]] std::string tagger_model() const;      // "" = not a tagging card
+    [[nodiscard]] TaggerSeat tagger_seat() const;
+    // Seated, not withheld, card online: tag jobs placed here run.
+    [[nodiscard]] bool tagger_ready() const;
+    // An empty seat that should be taken now: not withheld, the card online,
+    // and the last failed attempt long enough ago (kTaggerRetry).
+    [[nodiscard]] bool tagger_seat_due() const;
+    // The next attempt at an empty seat waits (kTaggerRetry): what a failure
+    // before the reservation was even claimed asks for.
+    void defer_tagger_seat();
+    // Empty -> Claimed: takes the standing reservation, making room for it by
+    // evicting idle residents if it has to. False when the card cannot give
+    // it now, or when the seat is not due (tagger_seat_due).
+    bool claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget);
+    // Claimed -> Ready (the weights are on the card and a forward has run).
+    void tagger_seated();
+    // Claimed or Leaving -> Empty: the reservation is released. `failed`: the
+    // load did not succeed, and the next attempt waits (kTaggerRetry).
+    void release_tagger_seat(bool failed);
+    // Ready -> Leaving, when the tagger is withheld and no tag job is left
+    // on it. The caller then unloads it on the tagger lane's thread.
+    bool begin_tagger_leave();
+    // The standing reservation's owner; null unless it is held.
+    [[nodiscard]] std::shared_ptr<const std::string> tagger_execution() const;
+    // What the standing reservation holds (0 unless it is held): memory no
+    // other work on this card can ever be planned into.
+    [[nodiscard]] std::size_t tagger_reserved_bytes() const;
+    // The reservation the seat was last sized for (weights and one tag job),
+    // whether or not it is held now: what a plan must leave free to run
+    // beside the tagger. 0 before the first seating.
+    [[nodiscard]] std::size_t tagger_room_bytes() const;
+    [[nodiscard]] fb::VmmSpace::ExecutionBudget tagger_room() const;
+    // A tag stage takes its place on this card's tagger. It claims no memory
+    // of its own: it runs in the standing reservation. Refused only when the
+    // tagger is not ready here, or the stage is already claimed.
+    bool claim_tag_stage(const Stage& stage, const std::vector<torch::Tensor>& inputs,
+                         std::string& reason);
+    // Tag jobs on this card's tagger now: the one running and those queued
+    // behind it.
+    [[nodiscard]] std::size_t tag_jobs() const;
+    // What a stage of other work could ever be given on this card: the arena
+    // less what the tagger holds. The structural "can this card run it at
+    // all" tests use this, never arena_total_vram(), or a plan that fits the
+    // card only without its tagger would wait on it for ever.
+    [[nodiscard]] std::size_t placeable_vram() const;
+    // The tagger lane's runner, around each tag job: lets the card's other
+    // runners tell the tagger from a second stage that should not be there.
+    void note_tagger_run(bool running) noexcept {
+        tagger_running_.fetch_add(running ? 1 : -1, std::memory_order_relaxed);
+    }
+    [[nodiscard]] int tagger_running() const noexcept {
+        return tagger_running_.load(std::memory_order_relaxed);
+    }
+
     // TRAINING OWNS ITS CARD. A training job is designated one card
     // (SchedulerDriver::reconcile_train_demand). From then on that card starts
     // no stage of any job that does not already hold a reservation on it, so
@@ -256,26 +341,23 @@ public:
     // empty the training job's stages -- and only they -- are admitted, until
     // the job is terminal. `job_key` is "<job>@<attempt>", empty to clear.
     //
-    // TAG JOBS ARE THE EXCEPTION, ALWAYS. The tagger is what the bot's
-    // moderation of every result waits on, so it runs beside training like
-    // beside anything else: a tag job is admitted on a designated card at any
-    // time, and a tag job's reservation never makes a training stage wait.
-    // (2026-10-08: the hold used to cover tag jobs too, while the burrow went
-    // on advertising its tagger. Tag requests were accepted and never run for
-    // as long as a job trained, and the bot's moderation timed out on them.)
+    // NOT THE TAGGER. It is not one of the card's scheduler slots and holds
+    // no reservation among them: tag jobs run on the tagger lane throughout,
+    // whoever the card is designated to.
     //
-    // Returns whether the card's tagger came back with this call (it had been
-    // withheld for the owner that has now left: see set_tagger_withheld), so
-    // the caller can tell the bot at once.
+    // Returns whether the card's tagger stopped being withheld with this call
+    // (the owner it was withheld for has now left: see set_tagger_withheld),
+    // so the caller seats it again at once.
     bool set_training_owner(std::string job_key);
-    // THE ONE CASE A TAGGER IS TAKEN OFFLINE: the card's training job cannot
-    // run its fastest plan with the tagger's memory left free (a small card).
-    // The training stage's planning decides that, once per job, and says so
-    // here; from then until the job leaves the card, the card is not counted
-    // among the burrow's taggers (so the bot stops choosing it, at once if it
-    // was the only one), a tag job is not placed on it, and the plans of the
-    // job use the whole card. `job_key` is the training owner's. Returns
-    // whether this call changed what the burrow advertises.
+    // THE ONE CASE A TAGGER IS TAKEN OFFLINE: the card's training job has no
+    // plan that fits the card with the tagger's memory held, and has one that
+    // fits the card whole. The training stage's planning decides that, once
+    // per job, and says so here; from then until the job leaves the card, the
+    // card is not counted among the burrow's taggers (so the bot stops
+    // choosing it, at once if it was the only one), no tag job is placed on
+    // it, its seat is given up as soon as the tag jobs already on it are done,
+    // and the plans of the job use the whole card. `job_key` is the training
+    // owner's. Returns whether this call changed what the burrow advertises.
     bool set_tagger_withheld(const std::string& job_key, bool withheld) const;
     [[nodiscard]] bool tagger_withheld() const;
     // Whether the tagger is withheld for this training job, once one of its
@@ -722,6 +804,18 @@ private:
         std::shared_ptr<const std::string> execution;
     };
     std::unordered_map<std::string, StageClaim> stage_claims_;
+    // The tagger's seat and the tag stages on it. Guarded by stage_claim_mu_.
+    // Tag stages are NOT in stage_claims_ and hold no job reservation: every
+    // count of the card's scheduler slots and of the jobs on them is of other
+    // work only.
+    TaggerSeat tagger_seat_ = TaggerSeat::None;
+    std::string tagger_model_;
+    std::shared_ptr<const std::string> tagger_execution_;
+    fb::VmmSpace::ExecutionBudget tagger_budget_{};       // of the reservation held now
+    fb::VmmSpace::ExecutionBudget tagger_room_{};         // as last sized
+    std::chrono::steady_clock::time_point tagger_retry_at_{};
+    std::unordered_map<std::string, StageClaim> tag_claims_;
+    std::atomic<int> tagger_running_{0};
     struct JobReservation {
         std::string job;
         std::uint64_t attempt = 0;

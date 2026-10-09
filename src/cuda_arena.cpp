@@ -2748,22 +2748,24 @@ bool Arena::release_pool(PoolId id) noexcept {
     return true;
 }
 
-void Arena::release_execution(const std::string& owner) noexcept {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (auto execution = execution_pools_.find(owner);
-            execution != execution_pools_.end()) {
-            if (auto pool = private_pools_.find(execution->second);
-                pool != private_pools_.end()) {
-                pool->second.use_count = 0;
-                pool->second.release_cache = true;
-                pool_retirement_pending_ = true;
-            }
-            execution_pools_.erase(execution);
-            if (!abandoned_.load(std::memory_order_relaxed) && !completion_failed())
-                drain_pool_caches_locked_();
+void Arena::retire_execution_pool(const std::string& owner) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (auto execution = execution_pools_.find(owner);
+        execution != execution_pools_.end()) {
+        if (auto pool = private_pools_.find(execution->second);
+            pool != private_pools_.end()) {
+            pool->second.use_count = 0;
+            pool->second.release_cache = true;
+            pool_retirement_pending_ = true;
         }
+        execution_pools_.erase(execution);
+        if (!abandoned_.load(std::memory_order_relaxed) && !completion_failed())
+            drain_pool_caches_locked_();
     }
+}
+
+void Arena::release_execution(const std::string& owner) noexcept {
+    retire_execution_pool(owner);
     // Every surviving allocation retains its execution identity and physical
     // charge after the reservation ends, through its final completion fence.
     space_.release_execution(owner);

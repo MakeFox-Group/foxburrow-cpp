@@ -316,6 +316,10 @@ public:
         const std::vector<std::shared_ptr<const std::string>>& completed = {}) const;
     void release_execution(const std::string& owner) noexcept;
     [[nodiscard]] std::size_t execution_headroom() const;
+    // What this execution has funded right now, by kind (its allocations
+    // still charged, cached workspace included). Read-only: for an owner that
+    // outlives its stages (a card's tagger) to see what it is holding.
+    [[nodiscard]] ExecutionBudget execution_usage(const std::string& owner) const;
     bool adopt_span(Span span, const std::string& resource) noexcept;
     bool rename_resource(Span span, const std::string& resource) noexcept;
     // Publish already-owned pool/IO spans without changing funding, lifetime

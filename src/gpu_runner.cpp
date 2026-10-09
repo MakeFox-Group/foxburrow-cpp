@@ -175,6 +175,17 @@ bool GpuRunner::try_push(Work w, std::uint64_t claim_epoch) noexcept {
     return true;
 }
 
+bool GpuRunner::run_task(std::function<void()> task) {
+    if (!task) return false;
+    {
+        std::lock_guard lk(mu_);
+        if (!ready_ || startup_error_ || stop_.load(std::memory_order_acquire)) return false;
+        tasks_.push_back(std::move(task));
+    }
+    cv_.notify_one();
+    return true;
+}
+
 void GpuRunner::shutdown() {
     {
         std::lock_guard lk(mu_);
@@ -294,14 +305,42 @@ void GpuRunner::loop() {
 
     while (true) {
         Work w;
+        std::function<void()> task;
         {
             std::unique_lock lk(mu_);
             cv_.wait(lk, [this] {
-                return !inbox_.empty()
+                return !inbox_.empty() || !tasks_.empty()
                     || stop_.load(std::memory_order_acquire);
             });
-            if (inbox_.empty()
-                && stop_.load(std::memory_order_acquire)) return;
+            if (stop_.load(std::memory_order_acquire)) {
+                // (a task still queued is dropped unrun: see run_task)
+                tasks_.clear();
+                if (inbox_.empty()) return;
+            }
+            if (!tasks_.empty()) {
+                task = std::move(tasks_.front());
+                tasks_.pop_front();
+            }
+        }
+        if (task) {
+            // The lane's own work between stages (run_task). It has the
+            // lane's device, like a stage; everything else it sets itself.
+            try {
+                C10_CUDA_CHECK(cudaSetDevice(lane_.card().cuda_index()));
+                c10::cuda::CUDAGuard device_guard(
+                    static_cast<c10::DeviceIndex>(lane_.card().cuda_index()));
+                fb::set_lane(static_cast<std::uint32_t>(lane_.split_slot()));
+                task();
+            } catch (const std::exception& error) {
+                spdlog::error("[gpu-{}] runner task failed: {}", lane_.index(), error.what());
+            } catch (...) {
+                spdlog::error("[gpu-{}] runner task failed with an unknown exception", lane_.index());
+            }
+            continue;
+        }
+        {
+            std::unique_lock lk(mu_);
+            if (inbox_.empty()) continue;
             w = std::move(inbox_.front());
             inbox_.pop_front();
             // Symmetric to push(): decrement INSIDE the lock, right after the pop. The matching
@@ -474,7 +513,7 @@ void GpuRunner::loop() {
         // op on which model for which job — enough to replay it. Lock-free, fixed
         // buffer, cleared on the way out below.
         if (auto* sp = &w) {
-            foxburrow::crash::note(lane_.index(), (*sp)->op_tag().c_str(),
+            foxburrow::crash::note(lane_.crash_slot(), (*sp)->op_tag().c_str(),
                                    (*sp)->model_ref().label.c_str(), (*sp)->job_id().c_str());
         }
 
@@ -575,7 +614,13 @@ void GpuRunner::loop() {
                 // measured and still billed out of this stage's compute, because
                 // sharing the hardware costs latency whether or not it was asked
                 // for. Only the per-stage warn is conditional.
-                if (others_before > 0 && lane_.split_count() <= 1) {
+                //
+                // NOR THE TAGGER. It is not one of the card's scheduler slots:
+                // it runs beside them by design, on its own lane, so a tag
+                // job is never the second stage this warns about, on either
+                // side.
+                if (others_before > lane_.card().tagger_running() && lane_.split_count() <= 1
+                    && !lane_.tagger()) {
                     spdlog::warn("[gpu-{}] CONTENTION: stage {} (job {}) started while {} other "
                                  "stage(s) already running on this card — one-task-per-GPU violated; "
                                  "both will serialise on the hardware",
@@ -765,6 +810,15 @@ void GpuRunner::loop() {
                 // the others_before / contended_ms0 samples above, so this
                 // stage counts everyone else and not itself.
                 Gpu::Occupancy _occupancy(lane_.card(), stage.id());
+                // (the tagger lane's runs are told apart from a second stage
+                // on the card: see the contention warning above)
+                struct TaggerRun {
+                    Gpu* card;
+                    explicit TaggerRun(Lane& lane) : card(lane.tagger() ? &lane.card() : nullptr) {
+                        if (card) card->note_tagger_run(true);
+                    }
+                    ~TaggerRun() { if (card) card->note_tagger_run(false); }
+                } _tagger_run(lane_);
 
                 try {
                     StageOutputFingerprintScope fingerprint_scope(stage, lane_);
@@ -1705,7 +1759,7 @@ void GpuRunner::loop() {
         }
         // Work is done (or failed) — this GPU is no longer executing it, so stop
         // the crash handlers attributing a later death to a finished stage.
-        foxburrow::crash::clear(lane_.index());
+        foxburrow::crash::clear(lane_.crash_slot());
         // Torch ownership ends with the work, success and failure alike — the
         // ledger's mutual-torch protection only guards a LIVE beneficiary.
         // Both variants: atomic Jobs hold grants too (RT-2 — the Job-side

@@ -296,20 +296,17 @@ public:
     // for that first, deliberately-premature pass.
     void finalize_model_gates(bool warn = true);
 
-    // Eager-load of pinned/preload aux models (taggers / upscalers /
-    // bgremovers) — MOVED OUT OF THE CTOR. It must run AFTER the arena carve
-    // so the pinned tagger's weights land in the weights band and its
-    // retained MemPool in the pool band; loading before the carve put the
-    // whole tagger in STOCK for the life of the process (956 MiB weights +
-    // 454 MiB pool outside the arena on the 5070, run302). Called once from
-    // main, post-carve and post-staging-rings, before the HTTP/WS servers
-    // accept work.
+    // Prepares the host sources of pinned/preload upscalers and background
+    // removers. Called once from main, post-carve and post-staging-rings,
+    // before the HTTP/WS servers accept work. (A pinned TAGGER is not loaded
+    // here: it is seated by SchedulerDriver::seat_taggers, into its card's
+    // standing reservation.)
     void warm_pinned_models();
 
-    // CUDA device indices with a pinned tagger configured. The carve sizes
-    // those cards' pool/weights bands to hold the tagger — Pool deliberately
-    // never spills to the middle, so an undersized pool band would silently
-    // send the retained MemPool back to stock.
+    // THE TAGGING CARDS: CUDA device index -> the tagger its GPU section
+    // pins. A card is a tagging card exactly when its section pins a tagger
+    // (`pinned = JTP-3`); a card runs one tagger, the first its section names.
+    std::map<int, std::string> pinned_taggers() const;
     std::set<int> devices_with_pinned_tagger() const;
     // CUDA devices whose op policy (allow_ops / deny_ops / deny_capabilities)
     // permits `op_tag`.
@@ -540,8 +537,22 @@ private:
     std::function<void()> status_dirty_hook_;
 
 public:
-    // Available sources and current GPU policy determine tag capability.
+    // One of the burrow's taggers: a tagging card (Gpu, "THE CARD'S TAGGER").
+    struct TaggerStatus {
+        int gpu = -1;             // the card's first scheduler slot: the index its gpus[] row carries
+        int cuda = -1;
+        std::string model;
+        bool ready = false;       // loaded, and tag jobs placed on it run
+        std::size_t queued = 0;   // tag jobs on it now: the one running and those behind it
+        std::size_t beside = 0;   // stages of other work running on the same card
+    };
+    // Every tagging card of the burrow, ready or not.
+    std::vector<TaggerStatus> taggers() const;
+    // Whether this card's tagger is loaded and takes tag jobs now.
+    bool tagger_ready_on(int cuda_index) const;
+    // A tagger is loaded somewhere on the burrow (busy or not: tag jobs queue).
     bool tagging_available() const;
+    // ... and it is this model (any, when the name is empty).
     bool tagger_model_available(const std::string& tagger_name) const;
 
     // Empty requests prefer JTP-3, then the first permitted available source.

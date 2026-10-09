@@ -14,6 +14,7 @@
 #include <mutex>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <thread>
 
 namespace foxburrow {
@@ -40,6 +41,14 @@ public:
     // unchanged; a terminal item is never admitted.
     bool try_push(Work w, std::uint64_t claim_epoch) noexcept;
 
+    // Runs `task` on this runner's thread, between two stages and ahead of
+    // any stage already in the inbox, with the lane's device current. For work
+    // that belongs to the lane and is not a stage: the tagger lane loads and
+    // unloads its card's tagger this way, so neither can overlap a tag job.
+    // False when the runner is not running; a task still queued at shutdown
+    // is dropped unrun. A task must not throw.
+    bool run_task(std::function<void()> task);
+
     // Cooperative shutdown. Drains current work then exits.
     void shutdown();
 
@@ -58,6 +67,7 @@ private:
     mutable std::mutex      mu_;
     std::condition_variable cv_;
     std::deque<Work>        inbox_;
+    std::deque<std::function<void()>> tasks_;   // guarded by mu_ (run_task)
     std::atomic<bool>       stop_{false};
     bool                    ready_ = false;
     std::exception_ptr      startup_error_;

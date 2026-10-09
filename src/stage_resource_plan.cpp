@@ -119,9 +119,6 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     const Gpu& card, const std::vector<torch::Tensor>& inputs) const {
     auto* arena = fb::FbCudaAllocator::instance().arena(card.cuda_index());
     TORCH_CHECK(arena, "stage resource planning requires a managed physical device");
-    // (before the device claim: this may read the taggers from disk)
-    TrainingTaggers taggers;
-    if (sched_class_ == SchedulingClass::Train) taggers = training_taggers(*this, card);
     auto device_claim = arena->device_claim();
     TORCH_CHECK(device_claim, "stage resource planning device is unavailable");
     // A fresh planning thread has no current context. Query that state through
@@ -190,11 +187,11 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
         known_transfer_demands_[card.cuda_index()] = std::move(known);
     }
     // THE TAGGER COMES FIRST: a training stage is offered only the plans that
-    // leave its card's tagger room to run beside it (train_stages.cpp). Here,
-    // where every stage's plans pass with their final totals, so that no
-    // training stage, present or future, is planned around it.
+    // fit its card beside the card's tagger (train_stages.cpp). Here, where
+    // every stage's plans pass with their final totals, so that no training
+    // stage, present or future, is planned around it.
     if (sched_class_ == SchedulingClass::Train)
-        plans = training_plans_beside_tagger(*this, card, std::move(plans), taggers);
+        plans = training_plans_beside_tagger(*this, card, std::move(plans));
     return plans;
 }
 

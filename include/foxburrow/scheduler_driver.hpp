@@ -23,6 +23,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,6 +35,8 @@
 
 namespace foxburrow {
 class ModelPool;
+class ModelBase;
+class Job;
 struct HostAdmissionTicket;
 
 class WorkQueue;
@@ -115,8 +118,32 @@ public:
     void        end_warm();
     std::size_t warm_in_flight() const { return warm_in_flight_.load(std::memory_order_relaxed); }
 
+    // THE TAGGERS (see Gpu, "THE CARD'S TAGGER"). Seats the tagger of every
+    // tagging card and waits until each is loaded or has failed: startup,
+    // after the cards' budgets are sealed and before start(), so the burrow
+    // counts its taggers from its first advert. A tagger that could not be
+    // seated is tried again by the scheduler's passes.
+    void seat_taggers();
+
+    // Has the scheduler make a pass now, for a change no event announces (a
+    // card's tagger has just been withheld for its training job, from inside
+    // that job's planning).
+    void request_pass() { wake(); }
+
 private:
     void loop();
+    // Each pass: a tagger withheld for a training job gives up its seat once
+    // its tag jobs are done; a tagging card without its tagger is seated
+    // again, BEFORE this pass places any other work on the card.
+    void reconcile_taggers();
+    // Seats one card's tagger: the reservation is claimed here, on the
+    // calling thread; the load runs on the tagger lane's thread. `prepared`
+    // is the tagger's host source when the caller already has it.
+    bool seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared,
+                     std::shared_ptr<std::promise<void>> done = {});
+    // A ready tag stage goes to the least loaded tagger that can run it and
+    // queues there, or fails at once when the burrow has no tagger for it.
+    void place_tag_stage(const std::shared_ptr<Stage>& stage, const std::shared_ptr<Job>& owner);
     void reconcile_video_demand(WorkQueue& wq);
     void reconcile_train_demand(WorkQueue& wq);
     void run_stage_pool_tick(WorkQueue& wq);   // all ready GPU stages use this dispatch path
@@ -130,6 +157,12 @@ private:
     std::chrono::seconds     stall_deadline_;
     Scheduler                scheduler_;
     std::vector<std::unique_ptr<GpuRunner>> runners_;
+    // One runner per tagging card, by cuda index, on the card's tagger lane.
+    // Not among runners_: nothing that walks the scheduler's lanes sees them.
+    std::unordered_map<int, std::unique_ptr<GpuRunner>> tagger_runners_;
+    // Cards whose seating or unseating is queued or running on the tagger
+    // lane's thread. Set by the tick (or startup) thread, cleared by the task.
+    std::unordered_map<int, std::shared_ptr<std::atomic<bool>>> tagger_task_;
 
     ReadyPool                ready_pool_;
     // Rate-limiter timestamp for the ready-pool staleness alarm (driver-loop-only access, like accept_pins_).

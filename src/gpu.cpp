@@ -1092,24 +1092,21 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // admitted only on its designated card and only while no other job holds
     // a reservation there; on a designated card every other job is admitted
     // only to finish a graph it already started here.
+    // (Tag stages never come here: they run on the card's tagger, in its
+    // standing reservation, and hold no claim or reservation among these.
+    // See claim_tag_stage.)
     if (family == "train") {
         if (reservation_keys.size() != 1 || training_owner_ != reservation_keys.front()) {
             reason = "card is not designated to this training job";
             return false;
         }
-        // (not for a tag job: tagging runs beside training, always)
         for (const auto& [key, held] : job_reservations_)
-            if (!is_member_reservation(key) && held.family != kTagPolicyFamily) {
+            if (!is_member_reservation(key)) {
                 reason = "training waits for the jobs already on its card to finish";
                 return false;
             }
-    } else if (!training_owner_.empty() && !all_reserved && family != kTagPolicyFamily) {
+    } else if (!training_owner_.empty() && !all_reserved) {
         reason = "card is designated to a training job";
-        return false;
-    }
-    // (placement checks the same; this is the claim that raced the withholding)
-    if (family == kTagPolicyFamily && tagger_withheld_) {
-        reason = "card denies op tag while its training job runs";
         return false;
     }
     if (family_is_image(incoming_family) && video_demanded()
@@ -1175,12 +1172,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         // Re-select against current residency after each unsuccessful claim.
         // Every alternative is attempted at most once; a stale resident plan
         // cannot indefinitely conceal a fitting streamed or tiled alternative.
-        // A tag job is never parked behind a peer (a training segment runs for
-        // minutes): it is priced on what can be admitted now, and when that is
-        // nothing the job is refused, so whoever asked moves on at once.
-        const bool await_peers = family != kTagPolicyFamily;
         while (!alternatives.empty()) {
-            auto selection = select_stage_resource_plan(*this, alternatives, copy_lane, {}, await_peers,
+            auto selection = select_stage_resource_plan(*this, alternatives, copy_lane, {}, true,
                 transfer_demand.get(), stage.id());
             if (!selection) break;
             if (selection->completion_wait_ms > 0.0) {
@@ -1387,9 +1380,13 @@ bool Gpu::validate_stage_capacity(const std::string& stage, std::size_t bytes) c
     std::size_t planned = 0;
     {
         std::lock_guard lock(stage_claim_mu_);
-        const auto found = stage_claims_.find(stage);
-        if (found == stage_claims_.end()) return false;
-        planned = found->second.budget.total();
+        if (const auto tag = tag_claims_.find(stage); tag != tag_claims_.end()) {
+            planned = tag->second.budget.total();
+        } else {
+            const auto found = stage_claims_.find(stage);
+            if (found == stage_claims_.end()) return false;
+            planned = found->second.budget.total();
+        }
     }
     if (bytes <= planned) return true;
     // The same overdraft rule the allocator applies (VmmSpace::
@@ -1401,6 +1398,7 @@ bool Gpu::validate_stage_capacity(const std::string& stage, std::size_t bytes) c
 
 std::shared_ptr<const std::string> Gpu::stage_execution_owner(const std::string& stage) const {
     std::lock_guard lock(stage_claim_mu_);
+    if (const auto tag = tag_claims_.find(stage); tag != tag_claims_.end()) return tag->second.execution;
     const auto found = stage_claims_.find(stage);
     return found == stage_claims_.end() ? nullptr : found->second.execution;
 }
@@ -1409,7 +1407,23 @@ void Gpu::release_stage_claim(const std::string& stage) {
     decltype(stage_claims_)::node_type retired;
     std::vector<JobReservation> released_reservations;
     {
-        std::lock_guard lk(stage_claim_mu_);
+        std::unique_lock lk(stage_claim_mu_);
+        if (auto tag = tag_claims_.extract(stage); !tag.empty()) {
+            // A tag stage leaves the tagger. The standing reservation stays,
+            // and so does its workspace pool: the next tag job reuses the same
+            // blocks. Only a pool that has come to hold more than the
+            // reservation's working memory (blocks cached for sizes that did
+            // not come back) is closed, and the next tag job opens a fresh one.
+            const auto execution = tag.mapped().execution;
+            const auto reserved = tagger_budget_.bytes[1];
+            lk.unlock();
+            if (auto* space = arena(); space && execution
+                && space->execution_usage(*execution).bytes[1] > reserved)
+                space->retire_execution_pool(*execution);
+            // (the claim, its inputs and its resident hold are let go here,
+            // outside the card's admission lock)
+            return;
+        }
         retired = stage_claims_.extract(stage);
         if (!retired.empty()) {
             const auto& claim = retired.mapped();
@@ -1442,7 +1456,7 @@ void Gpu::release_stage_claim(const std::string& stage) {
 }
 bool Gpu::stage_claimed(const std::string& stage) const {
     std::lock_guard lk(stage_claim_mu_);
-    return stage_claims_.count(stage) != 0;
+    return stage_claims_.count(stage) != 0 || tag_claims_.count(stage) != 0;
 }
 std::size_t Gpu::stage_claim_headroom() const {
     return arena() ? arena()->execution_headroom() : 0;
@@ -1565,9 +1579,9 @@ bool Gpu::set_tagger_withheld(const std::string& job_key, bool withheld) const {
     const bool changed = tagger_withheld_ != withheld;
     tagger_withheld_ = withheld;
     if (withheld)
-        spdlog::warn("[train-card] cuda={} TAGGER WITHHELD for training job {}: the tagger cannot run beside it "
-                     "on this card (no free lane, or the job's fastest plan leaves it no memory). The card is "
-                     "not advertised as a tagger until the job leaves it.", cuda_index_, job_key);
+        spdlog::warn("[train-card] cuda={} TAGGER WITHHELD for training job {}: no plan of the job fits this "
+                     "card with the tagger's memory held. The card is not advertised as a tagger, and its "
+                     "tagger is unloaded, until the job leaves it.", cuda_index_, job_key);
     return changed;
 }
 
@@ -1580,6 +1594,229 @@ std::optional<bool> Gpu::tagger_decision(const std::string& job_key) const {
     std::lock_guard lk(stage_claim_mu_);
     if (job_key.empty() || tagger_decided_for_ != job_key) return std::nullopt;
     return tagger_withheld_;
+}
+
+namespace {
+// How long a tagger whose load failed is left before it is tried again: a
+// missing or unreadable file is not read on every scheduler pass.
+constexpr auto kTaggerRetry = std::chrono::seconds(30);
+}
+
+void Gpu::mark_tagger(std::string model) {
+    std::lock_guard lk(stage_claim_mu_);
+    if (model.empty()) throw std::invalid_argument("a tagging card needs its tagger's name");
+    if (tagger_seat_ != TaggerSeat::None && tagger_model_ != model)
+        throw std::logic_error("cuda:" + std::to_string(cuda_index_) + " already runs tagger '" + tagger_model_
+                               + "'; a card runs one tagger");
+    tagger_model_ = std::move(model);
+    if (tagger_seat_ == TaggerSeat::None) tagger_seat_ = TaggerSeat::Empty;
+}
+
+std::string Gpu::tagger_model() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return tagger_model_;
+}
+
+Gpu::TaggerSeat Gpu::tagger_seat() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return tagger_seat_;
+}
+
+bool Gpu::tagger_ready() const {
+    if (power_status() != Power::Online) return false;
+    const auto* space = arena();
+    if (!space || space->failed_completion()) return false;
+    std::lock_guard lk(stage_claim_mu_);
+    return tagger_seat_ == TaggerSeat::Ready && !tagger_withheld_;
+}
+
+bool Gpu::tagger_seat_due() const {
+    if (power_status() != Power::Online) return false;
+    const auto* space = arena();
+    if (!space || space->failed_completion()) return false;
+    std::lock_guard lk(stage_claim_mu_);
+    return tagger_seat_ == TaggerSeat::Empty && !tagger_withheld_
+        && std::chrono::steady_clock::now() >= tagger_retry_at_;
+}
+
+void Gpu::defer_tagger_seat() {
+    std::lock_guard lk(stage_claim_mu_);
+    tagger_retry_at_ = std::chrono::steady_clock::now() + kTaggerRetry;
+}
+
+bool Gpu::claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget) {
+    auto* space = arena();
+    if (!space || space->failed_completion() || power_status() != Power::Online) return false;
+    std::shared_ptr<const std::string> execution;
+    {
+        std::lock_guard lk(stage_claim_mu_);
+        if (tagger_seat_ != TaggerSeat::Empty || tagger_withheld_) return false;
+        if (std::chrono::steady_clock::now() < tagger_retry_at_) return false;
+        // A new owner name for every seating: the ledger keys its usage rows
+        // on the name, and blocks of an earlier seat may still be retiring.
+        static std::atomic<std::uint64_t> seatings{0};
+        execution = std::make_shared<const std::string>("tagger@cuda:" + std::to_string(cuda_index_)
+            + "#" + std::to_string(seatings.fetch_add(1, std::memory_order_relaxed) + 1));
+        tagger_seat_ = TaggerSeat::Claimed;
+        tagger_execution_ = execution;
+        tagger_budget_ = budget;
+        tagger_room_ = budget;
+    }
+    // Outside the card's admission lock: the claim may evict idle residents
+    // to make its room (VmmSpace::claim_execution's reclaim pass).
+    bool claimed = false;
+    try {
+        claimed = space->claim_execution(execution, budget, {});
+        if (!claimed) {
+            // Eviction releases behind CUDA fences: settle once and ask again,
+            // as a stage's claim does.
+            (void)space->settle_wait_all();
+            claimed = space->claim_execution(execution, budget, {});
+        }
+    } catch (...) {
+        claimed = false;
+    }
+    if (claimed) return true;
+    std::lock_guard lk(stage_claim_mu_);
+    tagger_seat_ = TaggerSeat::Empty;
+    tagger_execution_.reset();
+    tagger_budget_ = {};
+    return false;
+}
+
+void Gpu::tagger_seated() {
+    std::lock_guard lk(stage_claim_mu_);
+    if (tagger_seat_ != TaggerSeat::Claimed)
+        throw std::logic_error("a tagger is seated only on the reservation it claimed");
+    tagger_seat_ = TaggerSeat::Ready;
+    tagger_retry_at_ = {};
+}
+
+void Gpu::release_tagger_seat(bool failed) {
+    std::shared_ptr<const std::string> execution;
+    {
+        std::lock_guard lk(stage_claim_mu_);
+        if (tagger_seat_ != TaggerSeat::Claimed && tagger_seat_ != TaggerSeat::Leaving) return;
+        execution = std::move(tagger_execution_);
+        tagger_execution_.reset();
+        tagger_budget_ = {};
+        tagger_seat_ = TaggerSeat::Empty;
+        if (failed) tagger_retry_at_ = std::chrono::steady_clock::now() + kTaggerRetry;
+    }
+    if (execution)
+        if (auto* space = arena()) space->release_execution(*execution);
+}
+
+bool Gpu::begin_tagger_leave() {
+    std::lock_guard lk(stage_claim_mu_);
+    if (tagger_seat_ != TaggerSeat::Ready || !tagger_withheld_ || !tag_claims_.empty()) return false;
+    tagger_seat_ = TaggerSeat::Leaving;
+    return true;
+}
+
+std::shared_ptr<const std::string> Gpu::tagger_execution() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return tagger_execution_;
+}
+
+std::size_t Gpu::tagger_reserved_bytes() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return tagger_execution_ ? tagger_budget_.total() : 0;
+}
+
+std::size_t Gpu::tagger_room_bytes() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return tagger_room_.total();
+}
+
+fb::VmmSpace::ExecutionBudget Gpu::tagger_room() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return tagger_room_;
+}
+
+std::size_t Gpu::tag_jobs() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return tag_claims_.size();
+}
+
+std::size_t Gpu::placeable_vram() const {
+    const auto total = arena_total_vram();
+    const auto reserved = tagger_reserved_bytes();
+    return total > reserved ? total - reserved : 0;
+}
+
+bool Gpu::claim_tag_stage(const Stage& stage, const std::vector<torch::Tensor>& inputs,
+                          std::string& reason) {
+    if (power_status() != Power::Online) { reason = "card offline"; return false; }
+    if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
+    auto alternatives = stage.resource_plans_for_inputs(*this, inputs);
+    alternatives.erase(std::remove_if(alternatives.begin(), alternatives.end(),
+        [](const auto& plan) { return !plan.complete; }), alternatives.end());
+    if (alternatives.empty()) { reason = "stage resource preparation is incomplete"; return false; }
+    auto plan = std::move(alternatives.front());
+    StageClaim claim;
+    claim.stage = stage.id();
+    claim.job = stage.job_id();
+    claim.attempt = stage.attempt_id();
+    claim.members = stage.execution_members();
+    if (claim.members.empty()) {
+        reason = "stage execution has no ownership members";
+        return false;
+    }
+    claim.family = "tag";
+    claim.model = stage.model_ref().label;
+    // Keep the same input owners used by placement until execution completion.
+    // Cancellation may remove their bus entries while dispatch is committing.
+    claim.inputs = inputs;
+    claim.budget = fb::VmmSpace::ExecutionBudget{{plan.durable_bytes(), plan.workspace_bytes(),
+        plan.external_bytes}};
+    // The tagger's weights are held for the stage as any stage holds its
+    // residents. (They are policy-pinned as well; this is the hold that says a
+    // forward is reading them.) Taken before the card's admission lock:
+    // resident ownership never nests under it.
+    std::vector<TenantId> tokens;
+    for (const auto& row : residency_snapshot()) {
+        if (!row.payload.valid()) continue;
+        for (const auto& key : plan.retained_components)
+            if (key.valid() && key.hash == row.payload) {
+                tokens.push_back(row.token);
+                break;
+            }
+    }
+    claim.resident_hold = std::make_shared<TenancyPins>(pin(tokens));
+    fb::VmmSpace::ExecutionBudget reserved;
+    {
+        std::lock_guard lk(stage_claim_mu_);
+        if (tagger_seat_ != TaggerSeat::Ready || tagger_withheld_ || !tagger_execution_) {
+            reason = "this card's tagger is not seated";
+            return false;
+        }
+        if (tagger_model_ != claim.model) {
+            reason = "this card runs tagger '" + tagger_model_ + "'";
+            return false;
+        }
+        if (tag_claims_.count(stage.id()) || stage_claims_.count(stage.id())) {
+            reason = "stage already claimed";
+            return false;
+        }
+        claim.execution = tagger_execution_;
+        reserved = tagger_budget_;
+        const auto budget = claim.budget;
+        tag_claims_.emplace(stage.id(), std::move(claim));
+        // A tag job that asks for more than the seat was sized for is not
+        // refused: the allocator funds the excess when the card has it
+        // (VmmSpace's overdraft) and says so. It is named here so that the
+        // sizing (tagger_seat_budget) can be corrected.
+        for (std::size_t kind = 0; kind != budget.bytes.size(); ++kind)
+            if (budget.bytes[kind] > reserved.bytes[kind]) {
+                spdlog::warn("[tagger] cuda={} stage={} plans {} byte(s) of kind {} against a seat of {}: "
+                             "the seat is undersized for this input",
+                             cuda_index_, stage.id(), budget.bytes[kind], kind, reserved.bytes[kind]);
+                break;
+            }
+    }
+    stage.commit_resource_plan(cuda_index(), std::move(plan));
+    return true;
 }
 
 std::string Gpu::training_owner() const {
@@ -1613,22 +1850,21 @@ bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) co
     const auto own = job + "@" + std::to_string(attempt);
     std::lock_guard lk(stage_claim_mu_);
     if (training_owner_ != own) return false;
-    // (a tag job beside it is not something training waits for)
     for (const auto& [key, held] : job_reservations_)
-        if (key != own && held.family != kTagPolicyFamily) return false;
+        if (key != own) return false;
     return true;
 }
 
 bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
-                             std::uint64_t attempt, bool tagger) const {
+                             std::uint64_t attempt) const {
     const auto own = job.empty() ? std::string{} : job + "@" + std::to_string(attempt);
     std::lock_guard lk(stage_claim_mu_);
     // A card designated to a training job starts nothing new for anyone else:
     // jobs already reserved here finish, every other job waits or goes
     // elsewhere. Checked before the Unknown-family exemption below, because
-    // upscale and background-removal work must be held off too. NOT TAG JOBS:
-    // tagging is always allowed, in parallel (see set_training_owner).
-    if (!tagger && !training_owner_.empty() && training_owner_ != own
+    // upscale and background-removal work must be held off too. (Tag jobs are
+    // not asked: they run on the card's tagger, see claim_tag_stage.)
+    if (!training_owner_.empty() && training_owner_ != own
         && (own.empty() || !job_reservations_.count(own))) return false;
     if (family == ModelFamily::Unknown) return true;
     const auto family_name = std::string(family_to_string(family));
@@ -1839,8 +2075,16 @@ std::size_t Gpu::host_pixels(double bpp, std::size_t keep_reserve,
     // this function's header says it removed. The cuDNN workspace grant IS
     // arena-served (ws band, set_workspace_grant), so it stays as the one
     // in-span immovable transient.
+    // The tagger's standing reservation is immovable too. Its weights are the
+    // policy-pinned rows counted above; what is added here is the working
+    // memory it holds beside them.
+    std::size_t tagger_working = 0;
+    if (!assume_idle) {
+        std::lock_guard lk(stage_claim_mu_);
+        if (tagger_execution_) tagger_working = tagger_budget_.bytes[1] + tagger_budget_.bytes[2];
+    }
     const std::size_t fixed =
-        pinned + cudnn_ws_bytes_.load(std::memory_order_acquire);
+        pinned + tagger_working + cudnn_ws_bytes_.load(std::memory_order_acquire);
     if (total <= fixed) return 0;
     return static_cast<std::size_t>(static_cast<double>(total - fixed) / bpp);
 }

@@ -1251,8 +1251,17 @@ public:
         return failed_completion() ? VmmSpace::ExecutionProjection{} : space_.project_execution(budget, resources, completed);
     }
     void release_execution(const std::string& owner) noexcept;
+    // The pool half of release_execution alone: the execution's workspace
+    // pool is closed and its cached blocks retire, while its reservation
+    // stands. For an execution that outlives its stages (a card's tagger,
+    // whose reservation is never given up between tag jobs): the next
+    // allocation under it opens a fresh pool.
+    void retire_execution_pool(const std::string& owner) noexcept;
     [[nodiscard]] std::size_t execution_headroom() const {
         return failed_completion() ? 0 : space_.execution_headroom();
+    }
+    [[nodiscard]] VmmSpace::ExecutionBudget execution_usage(const std::string& owner) const {
+        return space_.execution_usage(owner);
     }
 
     std::uint64_t claim_external(std::size_t bytes, std::string owner,

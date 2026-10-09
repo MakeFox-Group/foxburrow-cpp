@@ -46,7 +46,14 @@ class Lane {
 public:
     // `index` logical scheduler slot -- runners_/active_job_/events key on it.
     // `split_slot`/`split_count` position within the card's split (1 = not split).
-    Lane(int index, Gpu& card, int split_slot, int split_count);
+    //
+    // `tagger`: THE CARD'S TAGGER LANE (Gpus::add_tagger_lane). It is not one
+    // of the card's scheduler slots: it exists beside them, runs nothing but
+    // tag jobs, and no other work is ever placed on it. It carries the index
+    // of the card's first scheduler slot (what policy, events and timing rows
+    // key on: the tagger answers to that GPU section), its own slot number
+    // after the card's last, and always its own CUDA stream.
+    Lane(int index, Gpu& card, int split_slot, int split_count, bool tagger = false);
 
     // Pinned once created: GpuRunner threads hold references.
     Lane(Lane&&) = delete;
@@ -61,6 +68,12 @@ public:
     int                 split_slot()  const noexcept { return split_slot_; }
     int                 split_count() const noexcept { return split_count_; }
     bool                is_split()    const noexcept { return split_count_ > 1; }
+    bool                tagger()      const noexcept { return tagger_; }
+    // The crash black box's slot (crash_context.hpp). A tagger lane shares its
+    // index with a scheduler slot whose stage may be running at the same
+    // moment, so it notes into a slot of its own.
+    int                 crash_slot()  const noexcept { return crash_slot_; }
+    void                set_crash_slot(int slot) noexcept { crash_slot_ = slot; }
 
     // The CUDA stream this lane executes on. Distinct per split sibling so
     // concurrent lanes on one card overlap on the GPU; the card's DEFAULT
@@ -110,6 +123,8 @@ private:
     Gpu&  card_;
     int   split_slot_  = 0;
     int   split_count_ = 1;
+    bool  tagger_      = false;
+    int   crash_slot_  = 0;
     std::optional<c10::cuda::CUDAStream> stream_;   // nullopt = card's default stream
 
     std::atomic<Gpu::Busy>    busy_{Gpu::Busy::Ready};

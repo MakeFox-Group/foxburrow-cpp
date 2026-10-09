@@ -2741,6 +2741,12 @@ std::size_t VmmSpace::execution_headroom() const {
     return budget() - std::min(budget(), held);
 }
 
+VmmSpace::ExecutionBudget VmmSpace::execution_usage(const std::string& owner) const {
+    std::lock_guard lock(mu_);
+    const auto found = execution_usage_.find(owner);
+    return found == execution_usage_.end() ? ExecutionBudget{} : found->second;
+}
+
 bool VmmSpace::adopt_span(Span span, const std::string& resource) noexcept {
     std::lock_guard lock(mu_);
     const auto found = funded_spans_.find(span.base);

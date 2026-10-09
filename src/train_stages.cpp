@@ -3010,13 +3010,20 @@ struct ValidationUnavailable : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// What a replay of the stage's sequence ran, for its price: the plan's
-// arithmetic as it stood before, how much of what was added is the images'
-// own text (computed once an image) and the rest the forwards (once a level).
+// The plan being replayed into: a replay of a validation stage runs inside
+// an operator-planning scope.
+StageResourcePlan& validation_plan() {
+    auto* scope = MetaOperatorPlanningScope::current();
+    if (!scope) throw std::logic_error("a validation plan replays inside an operator-planning scope");
+    return scope->plan();
+}
+
+// What the replay of one image ran: how much of the plan's arithmetic is the
+// image's own text (computed once an image) and how many forwards (one a
+// level) the rest is.
 struct ValidationReplay {
-    double base_operations = 0.0, text_operations = 0.0;
-    std::uint64_t base_invocations = 0, text_invocations = 0;
-    int images = 0, forwards = 0;
+    double text_operations = 0.0, text_invocations = 0.0;
+    int forwards = 0;
 };
 
 // A stage's working memory is a best-fit block pool that never splits or
@@ -3024,38 +3031,69 @@ struct ValidationReplay {
 // on the order its shapes arrive in. The stage measures the held-out images
 // one after the other, each at every level before the next, and the replay
 // runs that sequence through the same pool model: `image(geometry, tally)`
-// does on Meta what the stage does for one image and adds what it ran to the
-// tally (see replay_validation_levels). A geometry met again with no growth
-// since leaves the pool as it found it, and is not replayed. Must run inside
-// a pooled Meta trace and an operator-planning scope.
+// does on Meta what the stage does for one image and tallies what it ran
+// (replay_validation_text, replay_validation_levels). A geometry met again
+// with no growth since leaves the pool as it found it, and is not replayed.
+//
+// The replay therefore runs only as many images and forwards as the pool
+// needs to settle, where the stage computes every image's text once and runs
+// a forward per image and level: the plan's arithmetic is priced for all of
+// it, each geometry at what its own replayed images cost. Must run inside a
+// pooled Meta trace and an operator-planning scope.
 template <class Geometry>
-ValidationReplay replay_validation(const std::vector<Geometry>& sequence,
-    const std::function<void(const Geometry&, ValidationReplay&)>& image) {
-    const auto& plan = MetaOperatorPlanningScope::current()->plan();
-    ValidationReplay tally;
-    tally.base_operations = plan.compute_operations;
-    tally.base_invocations = plan.operator_invocations;
+void replay_validation(const std::vector<Geometry>& sequence, std::size_t levels,
+                       const std::function<void(const Geometry&, ValidationReplay&)>& image) {
+    auto& plan = validation_plan();
+    const double base_operations = plan.compute_operations;
+    const auto base_invocations = plan.operator_invocations;
+    // Per geometry: what its replayed images cost, text and forwards apart.
+    struct Cost {
+        double text_operations = 0.0, text_invocations = 0.0, forward_operations = 0.0, forward_invocations = 0.0;
+        int images = 0, forwards = 0, count = 0;   // replayed images and forwards; images of it in the sequence
+    };
+    std::map<Geometry, Cost> costs;
     std::set<Geometry> settled;
     for (const auto& geometry : sequence) {
+        auto& cost = costs[geometry];
+        ++cost.count;
         if (settled.count(geometry)) continue;
         const auto before = current_meta_pool_state();
+        const double operations = plan.compute_operations;
+        const auto invocations = plan.operator_invocations;
+        ValidationReplay tally;
         image(geometry, tally);
-        ++tally.images;
+        cost.text_operations += tally.text_operations;
+        cost.text_invocations += tally.text_invocations;
+        cost.forward_operations += plan.compute_operations - operations - tally.text_operations;
+        cost.forward_invocations += static_cast<double>(plan.operator_invocations - invocations)
+            - tally.text_invocations;
+        cost.forwards += tally.forwards;
+        ++cost.images;
         if (before == current_meta_pool_state()) settled.insert(geometry);
         else settled.clear();
     }
-    return tally;
+    double operations = 0.0, invocations = 0.0;
+    for (const auto& [geometry, cost] : costs) {
+        const double images = static_cast<double>(std::max(1, cost.images));
+        const double forwards = static_cast<double>(std::max(1, cost.forwards));
+        operations += cost.text_operations / images * cost.count
+            + cost.forward_operations / forwards * cost.count * static_cast<double>(levels);
+        invocations += cost.text_invocations / images * cost.count
+            + cost.forward_invocations / forwards * cost.count * static_cast<double>(levels);
+    }
+    plan.compute_operations = base_operations + operations;
+    plan.operator_invocations = base_invocations + static_cast<std::uint64_t>(std::llround(invocations));
 }
 
 // The image's own text, replayed by `text`: what it adds to the plan's
 // arithmetic is tallied apart from the forwards'.
 void replay_validation_text(ValidationReplay& tally, const std::function<void()>& text) {
-    const auto& plan = MetaOperatorPlanningScope::current()->plan();
+    const auto& plan = validation_plan();
     const auto operations = plan.compute_operations;
     const auto invocations = plan.operator_invocations;
     text();
     tally.text_operations += plan.compute_operations - operations;
-    tally.text_invocations += plan.operator_invocations - invocations;
+    tally.text_invocations += static_cast<double>(plan.operator_invocations - invocations);
 }
 
 // One image's levels: `forward` once per level, until two in a row have left
@@ -3072,21 +3110,14 @@ void replay_validation_levels(ValidationReplay& tally, std::size_t levels, const
     }
 }
 
-// The replay ran only as many images and forwards as the pool needed to
-// settle; the stage computes every image's text once and runs a forward per
-// image and level. Prices all of it.
-void price_validation(StageResourcePlan& plan, const ValidationReplay& tally, std::size_t images,
-                      std::size_t levels) {
-    const double text_scale = static_cast<double>(images) / static_cast<double>(std::max(1, tally.images));
-    const double forward_scale = static_cast<double>(images * levels)
-        / static_cast<double>(std::max(1, tally.forwards));
-    const double forward_operations = plan.compute_operations - tally.base_operations - tally.text_operations;
-    const double forward_invocations = static_cast<double>(plan.operator_invocations - tally.base_invocations
-                                                           - tally.text_invocations);
-    plan.compute_operations = tally.base_operations + tally.text_operations * text_scale
-        + forward_operations * forward_scale;
-    plan.operator_invocations = tally.base_invocations + static_cast<std::uint64_t>(std::llround(
-        static_cast<double>(tally.text_invocations) * text_scale + forward_invocations * forward_scale));
+// What of a request decides a validation stage's plan besides its
+// geometries: the adapters bound and the operators the request runs with.
+std::string validation_plan_key(const TrainParams& params) {
+    std::string key = params.adapter.type + ":" + std::to_string(params.adapter.rank)
+        + ":" + std::to_string(params.adapter.conv_rank) + ":" + std::to_string(params.adapter.dora)
+        + ":" + std::to_string(params.adapter.lokr_factor) + ":" + std::to_string(params.deterministic);
+    for (const auto& target : params.adapter.targets) key += ":" + target;
+    return key;
 }
 
 // The seed of one held-out entry's noise at one level: the same in every
@@ -3212,7 +3243,7 @@ public:
         const std::int64_t tokens = kClipTokens * params.max_chunks;
         const auto key = card.uuid() + ":train-validate:" + request.prepared_sdxl->commitment() + shape_key
             + ":levels=" + std::to_string(levels) + ":" + std::to_string(tokens) + ":" + std::to_string(baseline_)
-            + ":" + params.request_digest
+            + ":" + validation_plan_key(params)
             + ":" + std::to_string(text_encoders_) + ":" + std::to_string(weighted)
             + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
             + ":" + std::to_string(at::globalContext().deterministicCuDNN())
@@ -3250,7 +3281,7 @@ public:
             // The sums the stage keeps on the card, one per level.
             std::vector<at::Tensor> sums;
             for (std::size_t level = 0; level < levels; ++level) sums.push_back(at::empty({}, meta.dtype(at::kFloat)));
-            const auto tally = replay_validation<Shape>(sequence, [&](const Shape& shape, ValidationReplay& tally) {
+            replay_validation<Shape>(sequence, levels, [&](const Shape& shape, ValidationReplay& tally) {
                 const auto [width, height] = shape;
                 const std::int64_t h = height / 8, w = width / 8;
                 // The image's text, once for all its levels. (The rows are
@@ -3289,7 +3320,6 @@ public:
                     ++level;
                 });
             });
-            price_validation(plan, tally, sequence.size(), levels);
             const auto separated = plan.library_workspace_bytes;
             plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
             plan.workspace_reuse_bytes = trace.graph_pool_bytes();
@@ -3389,7 +3419,8 @@ private:
                                                  bucket.height, bucket.width);
                 added = at::cat({encoded.pooled.detach().to(at::kFloat), size}, -1).to(dtype);
             } else {
-                if (text[index].sequence.size(0) != tokens)
+                if (!text[index].sequence.defined() || !text[index].pooled.defined()
+                    || text[index].sequence.size(0) != tokens)
                     throw ValidationUnavailable("a cached caption does not have the training sequence length");
                 context = transfer_prepared_tensor(text[index].sequence.unsqueeze(0), device).to(dtype);
                 added = make_added_cond(transfer_prepared_tensor(text[index].pooled.unsqueeze(0), device),
@@ -4466,9 +4497,14 @@ public:
                 const auto& bucket = dataset.buckets[static_cast<std::size_t>(
                     dataset.images[static_cast<std::size_t>(entry)].bucket)];
                 Geometry geometry{bucket.width, bucket.height, {0, 0}};
-                if (llm)
-                    geometry.lengths = anima_text_lengths(*run.anima_prompts,
-                        run.anima_variant_prompt.at(static_cast<std::size_t>(entry)).at(0));
+                if (llm) {
+                    // (no plan until the preparation has listed every image's prompts)
+                    const auto at = static_cast<std::size_t>(entry);
+                    if (at >= run.anima_variant_prompt.size() || run.anima_variant_prompt[at].empty()
+                        || run.anima_variant_prompt[at].front() >= run.anima_prompts->prompts.size())
+                        return {};
+                    geometry.lengths = anima_text_lengths(*run.anima_prompts, run.anima_variant_prompt[at].front());
+                }
                 sequence.push_back(geometry);
             }
         }
@@ -4480,7 +4516,7 @@ public:
         const auto request = train_request(*job, this);
         auto cached = cached_resource_plans(anima_plan_key(card, *host, "train-validate" + geometry_key
             + ":levels=" + std::to_string(levels) + ":" + std::to_string(baseline_)
-            + ":" + params.request_digest
+            + ":" + validation_plan_key(params)
             + ":llm=" + std::to_string(llm) + ":te=" + std::to_string(te)), [&] {
             // (the text encoder's shape twin: outside the replay, as in the
             // segment's plan)
@@ -4511,7 +4547,7 @@ public:
                 std::vector<at::Tensor> sums;
                 for (std::size_t level = 0; level < levels; ++level)
                     sums.push_back(at::empty({}, meta.dtype(at::kFloat)));
-                const auto tally = replay_validation<Geometry>(sequence,
+                replay_validation<Geometry>(sequence, levels,
                         [&](const Geometry& geometry, ValidationReplay& tally) {
                     const std::int64_t h = geometry.height / 8, w = geometry.width / 8;
                     // The image's context, once for all its levels.
@@ -4538,7 +4574,6 @@ public:
                         ++level;
                     });
                 });
-                price_validation(MetaOperatorPlanningScope::current()->plan(), tally, sequence.size(), levels);
             };
             auto plans = AnimaPipeline::component_plans(*this, card, request, 0, 0, components);
             for (auto& plan : plans) plan.forward_count = static_cast<std::uint64_t>(sequence.size() * levels);
@@ -4622,6 +4657,7 @@ private:
                 append_text_rows(rows, text_rows[index], device);
                 context = anima_contexts(dit, qwen, rows, 0, 1).detach();
             } else {
+                if (!contexts[index].defined()) throw ValidationUnavailable("a held-out image's cached context is gone");
                 context = transfer_prepared_tensor(contexts[index].unsqueeze(0), device).to(dtype);
             }
             const auto clean = transfer_prepared_tensor(images[index].latent.unsqueeze(0), device).to(at::kFloat);

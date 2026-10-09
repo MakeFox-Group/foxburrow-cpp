@@ -2829,15 +2829,18 @@ what remains.
     sd-scripts' options): every step draws, from its seed, which ranks of
     each adapter and which whole adapters it leaves out, and the adapter's
     scale is 1 / (1 - rank_dropout) while training. The draw is a small
-    device vector written before each step; the step's adapters are bound
-    through it by one gather and one multiply over the flat parameter
-    vector, so a rank left out is a zero row of down and a zero column of
-    up, gets no gradient from the recorded operators, and a captured step
-    reads the draw at a fixed address. `noise.input_perturbation` (SDXL,
-    epsilon models; sd-scripts' ip_noise_gamma): added to the clean latents
-    on the host as sigma gamma xi, which is the input noised with
-    n + gamma xi and the target left n. `tools/train_dropout_check` checks
-    the draws, the bound tensors and the gradient against autograd.
+    device vector written before each step (one a step, for the whole
+    batch); the step's adapters are bound through it adapter by adapter,
+    down by row and up by column, so a rank left out is a zero row of down
+    and a zero column of up, gets no gradient from the recorded operators,
+    and a captured step reads the draw at a fixed address. Not with DoRA
+    (refused): its magnitude would rescale a layer whose adapter is left
+    out. `noise.input_perturbation` (SDXL, epsilon models; sd-scripts'
+    ip_noise_gamma): added to the clean latents on the host, in fp32, as
+    sigma gamma xi, which is the input noised with n + gamma xi and the
+    target left n; a v model is refused. `tools/train_dropout_check` checks
+    the draws, the bound tensors, the gradient against autograd (both
+    linear forms and the convolution: 1.8e-7) and the perturbation.
     Neither has trained a LoRA on a card yet.
 
 ### 8.2 What exists

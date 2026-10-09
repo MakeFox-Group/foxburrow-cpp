@@ -475,10 +475,11 @@ at::Tensor apply_linear_adapter(const Adapter& adapter, const at::Tensor& input,
     if (at::GradMode::is_enabled() && adapter_sinks_directly(adapter, active_gradient_sink))
         return adapter_linear_recorded(adapter, *active_gradient_sink, input, base_out, weight, bias);
     // No gradients (previews, the export check, a checkpointed block's first
-    // pass) or no sink. With nothing recorded the plain low-rank adapter is
-    // the same two GEMMs as its recorded form.
-    if (!at::GradMode::is_enabled() && low_rank(adapter) && !adapter.magnitude.defined()
-        && accumulates_in_place(base_out)) {
+    // pass; or gradient mode on with nothing that asks for one: a validation
+    // forward) or no sink. With nothing recorded the plain low-rank adapter
+    // is the same two GEMMs as its recorded form.
+    if (!needs_grad({input, base_out, adapter.down, adapter.up}) && low_rank(adapter)
+        && !adapter.magnitude.defined() && accumulates_in_place(base_out)) {
         auto out = base_out;
         if (chain_takes(input, adapter, out)) {
             (void)lowrank_forward(input, adapter.down, adapter.up, out, adapter.scale);

@@ -282,6 +282,70 @@ int main() {
     }
     check(silent, "a rank left out has no gradient at all");
 
+    // The same gradient where no adapter writes into the flat gradient
+    // itself: bound without a sink, every tensor's gradient comes back
+    // through the views and is gathered into the flat one.
+    {
+        auto gathered = make_state();
+        train::prepare_dropout(params.adapter, state, gathered);
+        gathered.dropout_keep.copy_(keep);
+        const auto table = train::bind_adapters(state, gathered, modules, at::kFloat);
+        train::AdapterScope scope(&table);
+        at::Tensor loss = torch::zeros({});
+        for (std::size_t index = 0; index < state.adapters.size(); ++index) {
+            const auto& adapter = table.at(modules.at(train::adapter_key(state.adapters[index])));
+            const auto out = index >= linear_adapters
+                ? train::apply_conv_adapter(adapter, image, torch::zeros({2, kConvOut, 5, 5}), 1, 1, 1)
+                : train::apply_linear_adapter(adapter, x, torch::zeros({kRows, kOut}), {}, {});
+            loss = loss + (out * functionals[index]).sum();
+        }
+        loss.backward();
+        const double gathered_difference = relative(gathered.grads, reference);
+        std::printf("        worst relative gradient difference, gathered through the views %.2e\n", gathered_difference);
+        check(gathered_difference < 1e-5, "and the same gradient when it is gathered through the views");
+    }
+
+    // In the half precision a step computes in: a rank left out is still
+    // exactly zero, a rank kept is the parameter in that precision.
+    {
+        at::NoGradGuard no_grad;
+        auto half = make_state();
+        train::prepare_dropout(params.adapter, state, half);
+        half.dropout_keep.copy_(keep);
+        const auto table = train::bind_adapters(state, half, modules, at::kBFloat16);
+        bool exact = true;
+        std::int64_t place = 0;
+        for (const auto& entry : state.adapters) {
+            const auto& adapter = table.at(modules.at(train::adapter_key(entry)));
+            const auto want = masked(state.params.to(at::kBFloat16), entry, place);
+            exact = exact && adapter.down.scalar_type() == at::kBFloat16
+                && torch::equal(adapter.down, want.down.to(at::kBFloat16))
+                && torch::equal(adapter.up, want.up.to(at::kBFloat16));
+            place += rank_of(entry);
+        }
+        check(exact, "bound in bf16, a rank left out is exactly zero and a rank kept is the parameter in bf16");
+    }
+
+    // On Meta (a plan's replay): the same tensors, nothing read.
+    {
+        at::NoGradGuard no_grad;
+        const auto meta = at::TensorOptions().device(at::kMeta).dtype(at::kFloat);
+        train::DeviceState replay;
+        replay.layout = &state;
+        replay.params = at::empty({state.numel}, meta);
+        train::prepare_dropout(params.adapter, state, replay);
+        train::set_step_dropout(params.adapter, state, replay, 5);
+        const auto table = train::bind_adapters(state, replay, modules, at::kBFloat16);
+        bool shaped = replay.dropout_keep.is_meta() && replay.dropout_keep.numel() == ranks;
+        for (const auto& entry : state.adapters) {
+            const auto& adapter = table.at(modules.at(train::adapter_key(entry)));
+            shaped = shaped && adapter.down.is_meta() && adapter.up.is_meta()
+                && adapter.down.sizes() == at::IntArrayRef(state.slots[entry.slots.at("down")].shape)
+                && adapter.up.sizes() == at::IntArrayRef(state.slots[entry.slots.at("up")].shape);
+        }
+        check(shaped, "on a Meta state the draw and the bound tensors have the device's shapes");
+    }
+
     // Module dropout alone: whole adapters, at their own scale.
     {
         at::NoGradGuard no_grad;

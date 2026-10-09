@@ -643,7 +643,9 @@ at::Tensor perturbed_latents(const at::Tensor& clean, const std::vector<float>& 
     if (clean.dim() != 4 || static_cast<std::size_t>(clean.size(0)) != sigmas.size())
         throw std::logic_error("input perturbation takes a batch of latents and a noise level for each");
     at::AutoGradMode no_grad(false);
-    auto generator = at::make_generator<at::CPUGeneratorImpl>(seed ^ 0x1b5eedULL);
+    // (the generator is seeded with 32 bits: both halves of the seed go in)
+    const std::uint64_t mixed = seed ^ 0x1b5eedULL;
+    auto generator = at::make_generator<at::CPUGeneratorImpl>((mixed ^ (mixed >> 32)) & 0xffffffffULL);
     const auto xi = torch::randn(clean.sizes(), generator, torch::TensorOptions().dtype(torch::kFloat32));
     const auto scale = (torch::tensor(sigmas) * gamma).view({clean.size(0), 1, 1, 1});
     return clean.to(torch::kFloat32) + xi * scale;

@@ -339,6 +339,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
         if (defining.is_object() && defining.contains("validation")) {
             auto& validation = defining["validation"];
             if (validation.is_object()) validation.erase("levels");
+            // (the parser below takes whole numbers only, so 0 is 0 here)
             const bool none = validation.is_null() || (validation.is_object()
                 && (!validation.contains("images") || validation["images"].is_null()
                     || (validation["images"].is_number_integer() && validation["images"].get<std::int64_t>() == 0)));
@@ -453,6 +454,11 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     };
     {
         const auto& validation = section(p, "validation");
+        // (a whole number, written as one: 2 and 2.0 would be one request
+        // with two digests)
+        if (const auto images = validation.find("images");
+            images != validation.end() && !images->is_null() && !images->is_number_integer())
+            bad("validation images is a whole number");
         out.validation_images = field<int>(validation, "images", 0);
         if (out.validation_images < 0 || out.validation_images > 64) bad("validation images out of range (0 to 64)");
         if (const auto levels = validation.find("levels"); levels != validation.end() && !levels->is_null()) {

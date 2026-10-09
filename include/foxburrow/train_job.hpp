@@ -410,6 +410,9 @@ struct TrainRun {
     // unmasked) * coverage. An undefined entry is a picture trained whole
     // (alpha: it has no alpha channel). Flipped at the step when the latent is.
     std::vector<torch::Tensor> masks;
+    // Subject masks: whether the remover found any subject at all, in any
+    // picture masked so far (a set in which it finds none is refused).
+    bool mask_subject_found = false;
     std::shared_ptr<const PreparedSdxlPrompts> sdxl_prompts;   // token preparation of every caption
     // Per image per caption variant; index caption_variants is the empty caption.
     struct TextRow { torch::Tensor sequence, pooled, extra; };

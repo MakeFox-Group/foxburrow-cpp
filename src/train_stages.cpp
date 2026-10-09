@@ -1735,9 +1735,13 @@ public:
                                                               static_cast<int>(pixels.size(1)));
             covered += coverage.to(torch::kFloat32).mean().item<float>() / 255.0;
             auto mask = mask_loss_weights(coverage, params.mask_unmasked_weight);
+            const bool subject = coverage.max().item<std::uint8_t>() != 0;
             {
                 std::lock_guard lock(run->mu);
                 run->masks[index] = std::move(mask);
+                // (kept with the masks, so that an attempt which makes only
+                // the rest still knows what the one before it found)
+                run->mask_subject_found = run->mask_subject_found || subject;
             }
             ++made;
             report_step(static_cast<int>(index + 1), static_cast<int>(count));
@@ -1759,19 +1763,15 @@ public:
         // subject is trained: those pictures count at the unmasked weight.)
         // Judged over every mask the run holds, not over what this attempt
         // made: an attempt that picks up after an in-place retry made only
-        // the rest. (A position with any coverage weighs more than the
-        // unmasked weight; at an unmasked weight of 1 a mask changes nothing
-        // and there is nothing to judge.)
-        bool any_subject = params.mask_unmasked_weight >= 1.0;
+        // the rest. From the coverage itself (TrainRun::mask_subject_found),
+        // not from the weights, which at an unmasked weight close to 1 no
+        // longer tell a covered position from an uncovered one.
+        bool any_subject = false;
         int masks = 0;
         {
             std::lock_guard lock(run->mu);
-            for (const auto& mask : run->masks) {
-                if (!mask.defined()) continue;
-                ++masks;
-                any_subject = any_subject
-                    || mask.max().item<float>() > static_cast<float>(params.mask_unmasked_weight);
-            }
+            any_subject = run->mask_subject_found;
+            for (const auto& mask : run->masks) masks += mask.defined() ? 1 : 0;
         }
         if (!any_subject)
             throw std::runtime_error("invalid training request: mask source subject found no subject in any of "

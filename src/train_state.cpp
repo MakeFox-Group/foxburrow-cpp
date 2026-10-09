@@ -590,31 +590,33 @@ std::unordered_map<std::string, const void*> adapter_modules(const TrainModules&
 
 namespace {
 
-// The low-rank adapters dropout acts on, each with its rank and its two
-// tensors' slots.
+// The low-rank adapters dropout acts on, in adapter order: each one's rank,
+// where its ranks' words begin in the draw, and its two tensors' slots.
 struct DropoutAdapter {
-    std::int64_t rank = 0;
-    const TrainSlot* down = nullptr;
-    const TrainSlot* up = nullptr;
+    std::int64_t rank = 0, first = 0;
+    std::size_t down = 0, up = 0;          // TrainState::slots indices
 };
 
 std::vector<DropoutAdapter> dropout_adapters(const TrainState& state) {
     std::vector<DropoutAdapter> adapters;
+    std::int64_t first = 0;
     for (const auto& entry : state.adapters) {
         if (entry.kind != Adapter::Kind::Lora && entry.kind != Adapter::Kind::LoCon) continue;
         const auto down = entry.slots.find("down"), up = entry.slots.find("up");
         if (down == entry.slots.end() || up == entry.slots.end())
             throw std::logic_error("a low-rank adapter has no down or up tensor: " + entry.module);
         DropoutAdapter adapter;
-        adapter.down = &state.slots.at(down->second);
-        adapter.up = &state.slots.at(up->second);
-        adapter.rank = adapter.down->shape.at(0);
-        // down is [r, in, ...]: a rank is a run of rows. up is [out, r] or
-        // [out, r, 1, 1]: a rank is every r-th element.
-        if (adapter.rank <= 0 || adapter.up->shape.size() < 2 || adapter.up->shape[1] != adapter.rank
-            || elements(adapter.up->shape) != adapter.up->shape[0] * adapter.rank)
-            throw std::logic_error("a low-rank adapter's tensors are not [r, in, ...] and [out, r]: "
+        adapter.down = down->second;
+        adapter.up = up->second;
+        const auto& down_shape = state.slots.at(adapter.down).shape;
+        const auto& up_shape = state.slots.at(adapter.up).shape;
+        // down is [r, in, ...]: a rank is a row. up is [out, r, ...]: a column.
+        if (down_shape.empty() || down_shape[0] <= 0 || up_shape.size() < 2 || up_shape[1] != down_shape[0])
+            throw std::logic_error("a low-rank adapter's tensors are not [r, in, ...] and [out, r, ...]: "
                                    + entry.module);
+        adapter.rank = down_shape[0];
+        adapter.first = first;
+        first += adapter.rank;
         adapters.push_back(adapter);
     }
     return adapters;
@@ -626,33 +628,25 @@ void prepare_dropout(const TrainAdapterSpec& spec, const TrainState& state, Devi
     if (!(spec.rank_dropout > 0.0) && !(spec.module_dropout > 0.0)) return;
     if (!device.params.defined()) throw std::logic_error("dropout is prepared on a made training state");
     at::AutoGradMode no_grad(false);
-    const auto adapters = dropout_adapters(state);
     std::int64_t ranks = 0;
-    for (const auto& adapter : adapters) ranks += adapter.rank;
+    for (const auto& adapter : dropout_adapters(state)) ranks += adapter.rank;
+    if (ranks == 0) return;   // (no low-rank adapter: nothing to leave out)
     device.dropout_scale = 1.0 / (1.0 - spec.rank_dropout);
-    if (device.params.is_meta()) {
-        // The same tensors in the order the device path makes them.
-        const auto meta = at::TensorOptions().device(at::kMeta);
-        device.dropout_index = at::empty({state.numel}, meta.dtype(at::kInt));
-        device.dropout_keep = at::empty({ranks + 1}, meta.dtype(at::kFloat));
-        return;
-    }
-    // Every element reads the last word (1) unless it is of a low-rank
-    // adapter's down or up tensor.
-    auto index = torch::full({state.numel}, ranks, torch::kInt32);
-    auto* word = index.data_ptr<std::int32_t>();
-    std::int64_t first = 0;
-    for (const auto& adapter : adapters) {
-        const auto per_rank = elements(adapter.down->shape) / adapter.rank;
-        for (std::int64_t element = 0; element < elements(adapter.down->shape); ++element)
-            word[adapter.down->offset + element] = static_cast<std::int32_t>(first + element / per_rank);
-        for (std::int64_t element = 0; element < elements(adapter.up->shape); ++element)
-            word[adapter.up->offset + element] = static_cast<std::int32_t>(first + element % adapter.rank);
-        first += adapter.rank;
-    }
-    const auto where = device.params.device();
-    device.dropout_index = transfer_prepared_tensor(index, where);
-    device.dropout_keep = transfer_prepared_tensor(torch::ones({ranks + 1}, torch::kFloat32), where);
+    // (the same tensor on Meta as on a device)
+    device.dropout_keep = device.params.is_meta()
+        ? at::empty({ranks}, at::TensorOptions().device(at::kMeta).dtype(at::kFloat))
+        : transfer_prepared_tensor(torch::ones({ranks}, torch::kFloat32), device.params.device());
+}
+
+at::Tensor perturbed_latents(const at::Tensor& clean, const std::vector<float>& sigmas, double gamma,
+                             std::uint64_t seed) {
+    if (clean.dim() != 4 || static_cast<std::size_t>(clean.size(0)) != sigmas.size())
+        throw std::logic_error("input perturbation takes a batch of latents and a noise level for each");
+    at::AutoGradMode no_grad(false);
+    auto generator = at::make_generator<at::CPUGeneratorImpl>(seed ^ 0x1b5eedULL);
+    const auto xi = torch::randn(clean.sizes(), generator, torch::TensorOptions().dtype(torch::kFloat32));
+    const auto scale = (torch::tensor(sigmas) * gamma).view({clean.size(0), 1, 1, 1});
+    return clean.to(torch::kFloat32) + xi * scale;
 }
 
 void set_step_dropout(const TrainAdapterSpec& spec, const TrainState& state, DeviceState& device,
@@ -675,7 +669,7 @@ void set_step_dropout(const TrainAdapterSpec& spec, const TrainState& state, Dev
             keep.at(place++) = whole || left_out ? 0.0f : 1.0f;
         }
     }
-    if (place + 1 != keep.size()) throw std::logic_error("the dropout words do not match the adapters' ranks");
+    if (place != keep.size()) throw std::logic_error("the dropout words do not match the adapters' ranks");
     // Into the same device words every step: a captured step reads them there.
     const auto host = torch::tensor(keep, torch::kFloat32);
     device.dropout_keep.copy_(device.dropout_keep.is_cuda()
@@ -688,30 +682,42 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
     const auto slot_count = state.slots.size();
     const auto slots = &state.slots;
     const auto numel = state.numel;
-    // Rank and module dropout: every element times its rank's word of this
-    // step's draw (1 or 0) before the cast. A rank left out is a zero row of
-    // down and a zero column of up, so it adds nothing to the layer, and the
-    // gradients the adapter's backward forms for it are zero as well (dB's
-    // column is G^T times a zero column of x A^T, dA's row is a zero column
-    // of G B times x): nothing else has to know.
-    const bool dropout = device.dropout_index.defined();
+    // Rank and module dropout: a low-rank adapter's down tensor times this
+    // step's draw for its ranks (1 or 0) by row, its up tensor by column. A
+    // rank left out is then a zero row of down and a zero column of up, so
+    // it adds nothing to the layer, and the gradients the adapter's backward
+    // forms for it are zero as well (dB's column is G^T times a zero column
+    // of x A^T, dA's row is a zero column of G B times x): nothing else has
+    // to know. Which axis of which slot, and where its ranks' words begin:
+    const bool dropout = device.dropout_keep.defined();
+    struct SlotMask { std::int64_t rank = 0, first = 0; std::size_t axis = 0; };
+    std::vector<SlotMask> masks(dropout ? slot_count : 0);
+    if (dropout) {
+        for (const auto& adapter : dropout_adapters(state)) {
+            masks.at(adapter.down) = {adapter.rank, adapter.first, 0};
+            masks.at(adapter.up) = {adapter.rank, adapter.first, 1};
+        }
+    }
     // One cast of every parameter, then a view per slot. The backward
     // concatenates the per-slot gradients in slot order, which is flat order,
     // and returns the fp32 gradient of the flat parameter vector.
     auto views = differentiable("adapter_views", {device.params},
         [&]() -> std::vector<at::Tensor> {
-            at::Tensor cast;
-            if (dropout) {
-                auto kept = at::index_select(device.dropout_keep, 0, device.dropout_index);
-                kept.mul_(device.params);
-                cast = kept.to(dtype);
-            } else {
-                cast = device.params.to(dtype);
-            }
+            const auto cast = device.params.to(dtype);
+            at::Tensor keep;
+            if (dropout) keep = device.dropout_keep.to(dtype);
             std::vector<at::Tensor> out;
             out.reserve(slot_count);
-            for (const auto& slot : *slots)
-                out.push_back(cast.narrow(0, slot.offset, elements(slot.shape)).view(slot.shape));
+            for (std::size_t index = 0; index < slot_count; ++index) {
+                const auto& slot = (*slots)[index];
+                auto view = cast.narrow(0, slot.offset, elements(slot.shape)).view(slot.shape);
+                if (dropout && masks[index].rank > 0) {
+                    std::vector<std::int64_t> along(slot.shape.size(), 1);
+                    along[masks[index].axis] = masks[index].rank;
+                    view = view * keep.narrow(0, masks[index].first, masks[index].rank).view(along);
+                }
+                out.push_back(std::move(view));
+            }
             return out;
         },
         [slots, numel, dtype](const std::vector<at::Tensor>& outputs) -> Backward {

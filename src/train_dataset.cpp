@@ -333,10 +333,17 @@ TrainParams parse_train_params(const nlohmann::json& p) {
             for (const char* key : {"resume", "samples", "sample_baseline", "sample_every_epochs",
                                     "segment_steps", "output_name", "save_epoch_loras"})
                 defining.erase(key);
-        // (Which images are held out for validation decides the steps; the
-        // levels they are measured at do not.)
-        if (defining.is_object() && defining.contains("validation") && defining["validation"].is_object())
-            defining["validation"].erase("levels");
+        // (How many images are held out for validation decides the steps;
+        // the levels they are measured at do not, and a request that holds
+        // none out is the request without the section.)
+        if (defining.is_object() && defining.contains("validation")) {
+            auto& validation = defining["validation"];
+            if (validation.is_object()) validation.erase("levels");
+            const bool none = validation.is_null() || (validation.is_object()
+                && (!validation.contains("images") || validation["images"].is_null()
+                    || (validation["images"].is_number_integer() && validation["images"].get<std::int64_t>() == 0)));
+            if (none) defining.erase("validation");
+        }
         out.request_digest = payload_hash_of(defining.dump()).digest.hex();
     }
 
@@ -527,6 +534,12 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     if ((out.adapter.rank_dropout > 0.0 || out.adapter.module_dropout > 0.0) && out.adapter.type != "lora"
         && out.adapter.type != "locon")
         bad("rank_dropout and module_dropout need the lora or locon adapter type");
+    // (DoRA rescales the layer by its magnitude over the adapted weight's
+    // norm: with an adapter or some of its ranks left out the layer would
+    // still not be the base layer, and the magnitude would train against a
+    // norm that changes with every draw.)
+    if ((out.adapter.rank_dropout > 0.0 || out.adapter.module_dropout > 0.0) && out.adapter.dora)
+        bad("rank_dropout and module_dropout are not trained with dora");
     if (!(out.optimizer.lr > 0.0) || out.optimizer.lr > 1.0) bad("learning rate out of range");
     if (out.optimizer.te_lr < 0.0 || out.optimizer.te_lr > 1.0) bad("text-encoder learning rate out of range");
     if (out.optimizer.llm_lr < 0.0 || out.optimizer.llm_lr > 1.0) bad("LLM-adapter learning rate out of range");

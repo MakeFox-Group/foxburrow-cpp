@@ -102,15 +102,14 @@ struct DeviceState {
     // run per magnitude in adapter order (prepare_dora); undefined otherwise.
     at::Tensor base_norm_sq;
     // Rank and module dropout (TrainAdapterSpec; prepare_dropout): undefined
-    // when the request has neither. `dropout_keep` (fp32 [ranks + 1]) holds 1
-    // or 0 for every rank of every low-rank adapter, in adapter order, and a
-    // last word that stays 1; the host writes each step's draw into it
-    // (set_step_dropout). `dropout_index` (int32 [numel]) names, for every
-    // element of the flat vector, the word it is multiplied by when the
-    // step's adapters are bound: its rank's for a low-rank adapter's down and
-    // up tensors, the last word for everything else. `dropout_scale` is 1 /
-    // (1 - rank_dropout), which every low-rank adapter's scale is times then.
-    at::Tensor dropout_keep, dropout_index;
+    // when the request has neither. `dropout_keep` (fp32 [ranks]) holds 1 or
+    // 0 for every rank of every low-rank adapter, in adapter order; the host
+    // writes each step's draw into it (set_step_dropout), and the step's
+    // adapters are bound through it: a low-rank adapter's down tensor times
+    // its ranks' words by row, its up tensor by column. `dropout_scale` is
+    // 1 / (1 - rank_dropout), which every low-rank adapter's scale is times
+    // then.
+    at::Tensor dropout_keep;
     double dropout_scale = 1.0;
     // fp16 steps run under a dynamic loss scale; bf16 and fp32 at scale 1.
     bool scaled = false;
@@ -145,13 +144,24 @@ AdapterTable bind_adapters(const TrainState& state, const DeviceState& device,
     GradientSink* sink = nullptr);
 
 // Rank and module dropout, at the start of every segment after the state is
-// made (and in its plan's replay, on a Meta state): the two tensors above. A
+// made (and in its plan's replay, on a Meta state): the draw's words above. A
 // request with neither leaves the state as it is. set_step_dropout then
 // writes one step's draw (an upload, outside any capture): which ranks and
-// which whole adapters that step leaves out, drawn from `seed`.
+// which whole adapters that step leaves out, drawn from `seed`. One draw a
+// step, for every sample of its batch.
 void prepare_dropout(const TrainAdapterSpec& spec, const TrainState& state, DeviceState& device);
 void set_step_dropout(const TrainAdapterSpec& spec, const TrainState& state, DeviceState& device,
                       std::uint64_t seed);
+
+// SDXL input perturbation (TrainNoiseSpec::input_perturbation): the clean
+// latents of a step, [B, C, h, w] on the host, plus sigma * gamma * xi with
+// xi drawn from `seed`, in fp32 (the latents' own half precision would round
+// most of it away at the clean levels, where sigma is a few hundredths). The
+// step noises what it is given with the noise n it is asked to predict, and
+// (x0 + sigma gamma xi) + sigma n is x0 + sigma (n + gamma xi): the perturbed
+// input, with the target n untouched.
+at::Tensor perturbed_latents(const at::Tensor& clean, const std::vector<float>& sigmas, double gamma,
+                             std::uint64_t seed);
 
 // Every adapter's lookup object (what the base layer finds itself by in the
 // AdapterScope), keyed by adapter_key(entry).

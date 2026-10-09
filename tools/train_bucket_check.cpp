@@ -16,6 +16,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -260,7 +261,7 @@ int main() {
         const auto plain = load_train_dataset(path, request(ModelFamily::Anima, {{"resolutions", {1024, 512}}}));
         const auto none = load_train_dataset(path, request(ModelFamily::Anima,
             {{"resolutions", {1024, 512}}, {"validation", {{"images", 0}}}}));
-        bool unchanged = none.validation.empty() && none.images.size() == plain.images.size()
+        bool unchanged = none.validation.empty() && !plain.steps.empty() && none.images.size() == plain.images.size()
             && none.steps.size() == plain.steps.size();
         for (std::size_t index = 0; unchanged && index < plain.steps.size(); ++index)
             unchanged = none.steps[index].images == plain.steps[index].images
@@ -273,6 +274,10 @@ int main() {
         check(digest({{"validation", {{"images", 2}}}}) == digest({{"validation", {{"images", 2}, {"levels", {0.5}}}}})
               && digest({{"validation", {{"images", 2}}}}) != digest({{"validation", {{"images", 3}}}}),
               "the request digest follows the number held out, not the levels");
+        const auto bare = digest(nlohmann::json::object());
+        check(digest({{"validation", {{"images", 0}}}}) == bare && digest({{"validation", nullptr}}) == bare
+              && digest({{"validation", {{"levels", {0.5}}}}}) == bare,
+              "a request that holds nothing out has the digest of the request without the section");
         // A held-out image's caption is as supplied in every variant.
         TrainImage captioned;
         captioned.captions = {"solo, standing, red scarf, library, holding book, smile"};

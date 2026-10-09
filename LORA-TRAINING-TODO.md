@@ -2772,8 +2772,10 @@ what remains.
     `adapter.loraplus_ratio` (LoRA+); SDXL `noise.timestep` `logit_normal`,
     `cubic_high`, `cubic_low` with `min_timestep`, `max_timestep` and
     `shift`; `noise.p2_gamma`. Built, not yet exercised by a training run.
-    Still missing against those trainers (after items 91 to 93): masked
-    loss, input perturbation, adapter dropout.
+    Still missing against those trainers (after items 91 to 94): masked
+    loss (it needs a mask per image in the dataset container, which the
+    bot does not make), and dropout on the adapter's input activations
+    (sd-scripts' network_dropout; rank and module dropout are item 94).
 91. **Loss kinds, and the segment plan made ahead** (2026-10-08).
     `noise.loss` l2 (default) | l1 | huber | smooth_l1 with
     `noise.huber_schedule` constant | snr (SDXL, its default) | exponential
@@ -2815,8 +2817,28 @@ what remains.
     export would write. Each is a `train_validation` frame (`tag`, `step`,
     `images`, `loss`, `levels`, `losses`) and a `[train] ... validation` log
     line. It is a stage of its own beside the previews, planned by its own
-    replay, so a segment's plan and pool are untouched. The bot does not
-    record the frames yet.
+    replay, so a segment's plan and pool are untouched. The forward is the
+    one a training step runs, with nothing recorded, so the figure compares
+    with the training loss. A measurement that fails is logged and the job
+    goes on. The bot does not record the frames yet. First run (SDXL,
+    xavier_v10, 4 of 41 images held out, 592 steps, RTX 5090): 0.1178 before
+    the first step, 0.1090 after two epochs, 0.1084 at the end; 1.4 s a
+    measurement.
+94. **Rank and module dropout, input perturbation** (2026-10-08).
+    `adapter.rank_dropout` and `adapter.module_dropout` (lora and locon;
+    sd-scripts' options): every step draws, from its seed, which ranks of
+    each adapter and which whole adapters it leaves out, and the adapter's
+    scale is 1 / (1 - rank_dropout) while training. The draw is a small
+    device vector written before each step; the step's adapters are bound
+    through it by one gather and one multiply over the flat parameter
+    vector, so a rank left out is a zero row of down and a zero column of
+    up, gets no gradient from the recorded operators, and a captured step
+    reads the draw at a fixed address. `noise.input_perturbation` (SDXL,
+    epsilon models; sd-scripts' ip_noise_gamma): added to the clean latents
+    on the host as sigma gamma xi, which is the input noised with
+    n + gamma xi and the target left n. `tools/train_dropout_check` checks
+    the draws, the bound tensors and the gradient against autograd.
+    Neither has trained a LoRA on a card yet.
 
 ### 8.2 What exists
 

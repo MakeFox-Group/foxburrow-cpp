@@ -53,10 +53,13 @@ struct TrainAdapterSpec {
     // rank_dropout and module_dropout). Every step draws anew, from the
     // step's seed: each rank of each adapter is left out with probability
     // rank_dropout (and the adapter's scale is 1 / (1 - rank_dropout), so
-    // what the layer adds is unchanged on average), and each adapter as a
-    // whole with probability module_dropout. A rank left out neither acts
-    // nor learns in that step. Previews and the exported file use every
-    // rank at the request's scale. 0 = off.
+    // what the layer adds is unchanged on average: up to ten times at the
+    // largest rate allowed), and each adapter as a whole with probability
+    // module_dropout. A rank left out neither acts nor learns in that step.
+    // One draw a step, shared by the samples of its batch (sd-scripts draws
+    // the ranks per sample; at batch 1 they are the same). Not with DoRA.
+    // Previews and the exported file use every rank at the request's scale.
+    // 0 = off.
     double rank_dropout = 0.0, module_dropout = 0.0;
 };
 

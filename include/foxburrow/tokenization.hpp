@@ -110,6 +110,23 @@ inline constexpr std::size_t kMaxComposableSubprompts = 32;
 // than truncating: dropping subprompts silently renders a different image.
 std::vector<ComposableSubprompt> parse_composable(std::string_view prompt);
 
+// Refuses a prompt whose subprompt weights cannot be computed with: SDXL's
+// guidance adds (conditional - unconditional) times weight times the guidance
+// scale, in half precision, and a factor beyond what half precision holds is
+// infinite there. Every step is then non-finite, whatever the model, seed or
+// sampler: a certain failure of the request, not a fault of the card.
+//
+// It is reached by accident, because a trailing ":number" is a weight with or
+// without an AND (as in A1111): the prompt "seed: 1940085106" asks for a
+// weight of 1.9 billion. It failed as a retryable "nonfinite latent" on every
+// burrow it was sent to, five attempts, and the user was told nothing they
+// could act on (production job 33133821, 2026-10-08).
+//
+// Throws std::runtime_error whose text classifies as an invalid request
+// (terminal, never retried). The text names the number and not the prompt,
+// which is user text and could read as another class of error.
+void require_computable_weights(const std::vector<ComposableSubprompt>& subprompts, double cfg_scale);
+
 // One 77-token chunk: BOS + up to 75 content tokens + EOS, padded to 77.
 // `weights` is parallel; BOS/EOS/pad slots are 1.0.
 struct PromptChunk {

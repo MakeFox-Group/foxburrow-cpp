@@ -732,9 +732,12 @@ struct TrainingConfig {
     bool step_digest = false;              // log a digest of every step's prediction and gradients
     // One optimizer step per batch shape captured as a CUDA graph and
     // replayed, as plan alternatives beside the operator-by-operator step.
-    // Measured 2026-10-07 on an RTX 5090, SDXL LoRA at 1024 in three buckets:
-    // 115-117 ms/step against 157-250 without graphs. Nothing for Anima (294
-    // against 284-300), whose step is bound by the card.
+    // Measured 2026-10-09 on an RTX 5090 under production traffic, SDXL LoRA
+    // at 1024 in three buckets: 139-144 ms/step against 157 without graphs
+    // (115-117 on a quiet card, 2026-10-07; the "157-250" once quoted here
+    // for the uncaptured step was the arena's pool leak, f18f1194, not the
+    // step). Nothing for Anima (254-258 against 252), whose step is bound by
+    // the card.
     //
     // A segment's graphs share one pool with everything else it puts on the
     // card, so the alternative costs what the uncaptured one costs. A graph
@@ -749,10 +752,15 @@ struct TrainingConfig {
     // with the most steps in it; the rest run operator by operator). Each
     // adds its graph's fixed inputs and driver memory.
     int cuda_graph_shapes = 3;
-    // Step graphs one card may build between burrow restarts. 0.55 MiB of
-    // driver memory stays behind for every SDXL or Anima step graph built and
-    // destroyed (measured over 128 graphs; none over the same segments run
-    // without graphs), so the default costs a card about 140 MiB at most.
+    // Step graphs one card may build between burrow restarts. A destroyed
+    // graph can leave driver memory behind: 0.55 MiB a graph in the first
+    // measurement (128 graphs, 2026-10-07), and over a day of jobs since
+    // (2026-10-08, the driver's free memory less the arena's headroom at the
+    // end of every captured segment) between nothing and 0.17 MiB for SDXL's
+    // and 0.19-0.33 MiB for Anima's. The default is then at most about
+    // 80 MiB of a card, and some forty jobs: a job of a kind this burrow has
+    // not timed builds about 27, every later one of that kind 6. A card that
+    // reaches it runs SDXL steps about 11 % slower (see cuda_graph).
     int cuda_graph_lifetime = 256;
     // Driver memory set aside for a step graph whose size this process has
     // not measured yet (MiB). An instantiated graph holds driver memory

@@ -799,6 +799,20 @@ std::vector<ComposableSubprompt> parse_composable(std::string_view prompt) {
     return res;
 }
 
+void require_computable_weights(const std::vector<ComposableSubprompt>& subprompts, double cfg_scale) {
+    // (IEEE half precision's largest finite value)
+    constexpr double kHalfMax = 65504.0;
+    for (const auto& subprompt : subprompts) {
+        const double factor = static_cast<double>(subprompt.weight) * cfg_scale;
+        if (std::isfinite(factor) && std::abs(factor) <= kHalfMax) continue;
+        throw std::runtime_error(fmt::format(
+            "invalid prompt weight {:g}: the number after the last ':' of the prompt (or of one of its AND "
+            "parts) is read as that part's weight, and {:g} times the guidance scale {:g} is more than can be "
+            "computed with. Remove the ':' and the number, or write them some other way.",
+            subprompt.weight, subprompt.weight, cfg_scale));
+    }
+}
+
 std::vector<PromptChunk> build_chunks(
     const std::vector<PromptFragment>& fragments,
     const ClipBPE& bpe,

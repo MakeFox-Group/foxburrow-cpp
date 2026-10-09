@@ -2675,8 +2675,49 @@ what remains.
     new one. The bot uses both to pick a run up again after a restart or a
     hard crash of either side (tested by `kill -9` of the bot at step 585 and
     of the burrow at step 731 of 2,360: continued from steps 585 and 409).
-83. **OPEN: the graph lifetime limit makes training 5.7x slower after about
-    15 jobs a card.** A card stops being offered captured step graphs after
+83. **CLOSED 2026-10-09: it was not the graph lifetime limit. Training slowed
+    with a burrow's uptime because of the arena's leaked pools (f18f1194).**
+    What follows below this paragraph is the entry as first written, and its
+    diagnosis was wrong. Read back from the burrow's own segment lines
+    (`[train] ... segment steps=... graphs=N driver_free_mib=...`) for every
+    training segment of 2026-10-08 on glucose:
+    - No card came near the limit. The most step graphs any burrow run had
+      built was 51 of 256, and the "has built 256 step graphs" line was never
+      logged. A job of a kind the burrow has not timed yet is cut into
+      200-step segments and builds about 27 graphs; every later job of that
+      kind (family, batch, resolutions, text encoders in the step) gets
+      segments of five minutes and builds 6.
+    - The same committed plan (`checkpoint=0:graph=1`, the same three graphs
+      of 9,042 to 9,883 nodes) ran at 205-215 ms a step at 21:30 and at
+      134-147 ms at 22:03. Between them the burrow was restarted onto a build
+      with f18f1194. The 21:30 run was on the build that leaked one arena pool
+      per finished stage and walked all of them, under the arena's lock, on
+      every block freed: 76 minutes of production stages by then. The
+      uncaptured segment of the same job, which frees far more blocks a step,
+      was hit harder: 361 ms against 153. The 690 ms a step first blamed on
+      "graphs used up" (11:17, `graphs=0`) was the same build after a longer
+      uptime. That is the fault that took maltose from 9 s to 62 s an image.
+    - On the fixed build, 2.5 hours after its restart and under production
+      traffic: 1,640 SDXL steps in 287 s, 139-144 ms a step captured, 157 ms
+      for the one uncaptured segment a job runs to price that alternative.
+      The same as on a burrow just started (260-336 s).
+    - What the limit does cost, when a card does reach it: the uncaptured
+      step, 157 ms against 141 (11 %) for SDXL, and nothing for Anima (252 ms
+      uncaptured, 254-258 captured).
+    - The driver memory a destroyed graph leaves behind, measured again over
+      the same lines (the driver's free memory less the arena's headroom, at
+      the end of each captured segment): nothing over 39 SDXL graphs in one
+      run and over 27 in another, 0.14-0.17 MiB a graph in two more, and
+      0.19-0.33 MiB a graph for Anima's. The 0.55 MiB of the first
+      measurement was not seen again; the two larger drops in the day's data
+      (12 and 16 MiB at once) fall where a job with a new kind of step
+      began, not on a graph. The limit stays as it is: 256 graphs are some
+      forty jobs between restarts, at most about 80 MiB of a card's 256 MiB
+      driver fence, and reaching it costs 11 %.
+
+    *As first written:* the graph lifetime limit makes training 5.7x slower
+    after about 15 jobs a card. A card stops being offered captured step
+    graphs after
     `[training] cuda_graph_lifetime` (256) of them, because each leaves
     0.55 MiB of driver memory behind; a 2,360-step job builds about 18 (three
     shapes in each of six segments). Measured 2026-10-08 on glucose: SDXL

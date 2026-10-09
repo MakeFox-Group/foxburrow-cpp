@@ -200,7 +200,11 @@ std::shared_ptr<const PreparedSdxlPrompts> prepare_sdxl_prompts_host(
         for (const auto& part : parse_prompt_schedule(text, hires_steps, base_steps, 1.0)) add(part.text);
     };
     scheduled(req.negative_prompt);
-    for (const auto& part : parse_composable(req.positive_prompt)) scheduled(part.text);
+    const auto parts = parse_composable(req.positive_prompt);
+    // (refused here, on the host, before anything of the job reaches a card.
+    // Not for a regional prompt, whose parts' weights are not used.)
+    if (!detect_regional_keywords(req.positive_prompt)) require_computable_weights(parts, req.cfg_scale);
+    for (const auto& part : parts) scheduled(part.text);
     if (detect_regional_keywords(req.positive_prompt) && req.regional_mode != "off") {
         const auto regions = parse_regional_prompt(req.positive_prompt, req.negative_prompt);
         add(regions.base_prompt);
@@ -615,6 +619,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
 
     const bool prompt_is_regional = detect_regional_keywords(req.positive_prompt);
     auto pos_subs   = parse_composable(req.positive_prompt);
+    if (!prompt_is_regional) require_computable_weights(pos_subs, req.cfg_scale);
     auto neg_sched0 = parse_prompt_schedule(req.negative_prompt, base_sched_steps);
     std::vector<std::vector<ScheduledPrompt>> pos_sched0;
     pos_sched0.reserve(pos_subs.size());

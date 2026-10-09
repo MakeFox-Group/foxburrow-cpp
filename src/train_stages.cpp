@@ -833,13 +833,15 @@ bool train_graph_failed(const TrainParams& params) {
 }
 
 // How many step graphs each card has instantiated since the burrow started.
-// Destroying a graph does not return all of its driver memory: measured
-// 2026-10-07 on an RTX 5090 (CUDA 13), the driver's free memory beyond the
-// arena's account fell by 0.55 MiB for every SDXL or Anima step graph built
-// and destroyed, linearly over 128 graphs, and by nothing over the same
-// segments run without graphs. So a card builds at most [training]
-// cuda_graph_lifetime of them; after that its segments are offered no graph
-// alternative until the burrow restarts.
+// Destroying a graph does not always return all of its driver memory:
+// measured 2026-10-07 on an RTX 5090 (CUDA 13), the driver's free memory
+// beyond the arena's account fell by 0.55 MiB for every SDXL or Anima step
+// graph built and destroyed, linearly over 128 graphs, and by nothing over
+// the same segments run without graphs; over the jobs of 2026-10-08 by
+// between nothing and 0.33 MiB a graph (see [training] cuda_graph_lifetime
+// in config.hpp). So a card builds at most [training] cuda_graph_lifetime of
+// them; after that its segments are offered no graph alternative until the
+// burrow restarts.
 constexpr int kGraphCountCards = 64;
 std::array<std::atomic<int>, kGraphCountCards> graphs_instantiated{};
 

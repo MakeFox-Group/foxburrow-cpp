@@ -1757,9 +1757,25 @@ public:
         // subject the remover knows: train them without the option), so it is
         // refused as one, not retried. (A set where SOME pictures have no
         // subject is trained: those pictures count at the unmasked weight.)
-        if (!held && covered == 0.0)
+        // Judged over every mask the run holds, not over what this attempt
+        // made: an attempt that picks up after an in-place retry made only
+        // the rest. (A position with any coverage weighs more than the
+        // unmasked weight; at an unmasked weight of 1 a mask changes nothing
+        // and there is nothing to judge.)
+        bool any_subject = params.mask_unmasked_weight >= 1.0;
+        int masks = 0;
+        {
+            std::lock_guard lock(run->mu);
+            for (const auto& mask : run->masks) {
+                if (!mask.defined()) continue;
+                ++masks;
+                any_subject = any_subject
+                    || mask.max().item<float>() > static_cast<float>(params.mask_unmasked_weight);
+            }
+        }
+        if (!any_subject)
             throw std::runtime_error("invalid training request: mask source subject found no subject in any of "
-                                     "the " + std::to_string(made) + " pictures; train this set without it");
+                                     "the " + std::to_string(masks) + " pictures; train this set without it");
     }
 };
 

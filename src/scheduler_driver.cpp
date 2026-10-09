@@ -645,7 +645,16 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
             any_allowed = true;
             if (!card->training_misfit(key)) all_misfit = false;
         }
-        if (any_allowed && all_misfit) {
+        if (!any_allowed) {
+            // No card of this burrow may run the job at all (its family's
+            // segments, and for subject masks the mask stage and remover, on
+            // one card). The claim refuses such a request; one that got past
+            // it (a configuration it did not foresee) is answered here, not
+            // left to the stall watchdog.
+            spdlog::warn("[train-card] job={} attempt={} may run on no card of this burrow", job->id(),
+                         job->attempt_id());
+            wq.on_job_failed(*base, "accept: no card of this burrow may run this training request");
+        } else if (all_misfit) {
             spdlog::warn("[train-card] job={} attempt={} fits no card of this burrow that may train it",
                          job->id(), job->attempt_id());
             wq.on_job_failed(*base, "accept: no card of this burrow that may train this request can hold it "

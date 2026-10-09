@@ -355,6 +355,10 @@ void compute_derived_caps(GpuConfig& g) {
         if (!g.capabilities_derived.count(fam))
             g.capabilities_derived.erase(std::string(fam) + "_hires");
     }
+    // (and no subject masks without a family to train: a training capability
+    // the deny pass has just taken away leaves none behind)
+    if (!g.capabilities_derived.count("sdxl_train") && !g.capabilities_derived.count("anima_train"))
+        g.capabilities_derived.erase("train_mask");
 }
 
 bool gpu_has_capability(const GpuConfig& g, const std::string& cap) {

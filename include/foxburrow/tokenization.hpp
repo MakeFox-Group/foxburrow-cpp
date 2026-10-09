@@ -131,9 +131,13 @@ std::vector<ComposableSubprompt> parse_composable(std::string_view prompt);
 // (terminal, never retried). The text names the number and not the prompt,
 // which is user text and could read as another class of error.
 void require_computable_weights(const std::vector<ComposableSubprompt>& subprompts, double cfg_scale);
-// The refusal's text for one weight: also what a denoise that came out
-// non-finite under a weighted prompt fails with.
+// The refusal's text for one weight.
 std::string prompt_weight_refusal(float weight, double cfg_scale);
+// What a denoise fails with when one of its steps proved that a part's weight
+// overflowed the picture (the model's outputs finite, their weighted
+// combination not). It claims no arithmetic about the weight alone: a weight
+// of 1.1 can be the one that tips a model output already near the limit.
+std::string prompt_weight_overflow(float weight, double cfg_scale);
 
 // One 77-token chunk: BOS + up to 75 content tokens + EOS, padded to 77.
 // `weights` is parallel; BOS/EOS/pad slots are 1.0.

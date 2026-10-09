@@ -2967,6 +2967,31 @@ what remains.
     previews with its change against the loss before training. The table
     exists on the test database; production needs its DDL (the bot runs
     without it: no validation figures, said once in its log).
+98. **Masked loss** (2026-10-09; it was the one thing 90 still listed as
+    missing). The request's `mask`:
+    - `source: subject`: a stage before the latent caches runs this burrow's
+      background remover (`model`, RMBG-2.0) over every picture as it is
+      trained, its bucket's crop, and is planned as a background-removal
+      forward is. Ten pictures: 1.8 s on an RTX 5080.
+    - `source: alpha`: the picture's own alpha channel, through the picture's
+      resize and crop; a picture without one is trained whole.
+    - `unmasked_weight` (0.1): what the loss outside the mask still counts.
+    A picture's mask becomes a weight per latent position (the mean coverage
+    of its 8x8 pixels, from the unmasked weight to 1), flipped when the
+    latent is. A masked step's weight input is `[B, h*w]` in place of `[B]`
+    and the loss kernel reads it per position, shared by the channels; the
+    mean stays over all elements, as in sd-scripts' masked loss, so a picture
+    that is mostly background pulls less. Without the option nothing changes,
+    bit for bit. Validation is measured unmasked.
+    Where it may run: the mask stage is a background removal and passes the
+    card's `bgremove` fence as one; a card that trains and may remove
+    backgrounds advertises `train_mask`; a claim with subject masks is refused
+    by a burrow with no such card (the bot asks the next) and the job's card
+    is chosen among those that permit the stage. A set in which the remover
+    finds no subject at all fails as the request's.
+    The bot: "Learn the subject, not the background" and its background
+    weight on the trainer page, offered only to burrows that advertise
+    `train_mask`. Results: see 8.3.
 
 ### 8.2 What exists
 

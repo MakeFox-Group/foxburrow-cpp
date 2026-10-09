@@ -813,6 +813,15 @@ void require_computable_weights(const std::vector<ComposableSubprompt>& subpromp
     }
 }
 
+std::string prompt_weight_overflow(float weight, double cfg_scale) {
+    return fmt::format(
+        "invalid prompt weight {:g}: the number after the last ':' of the prompt (or of one of its AND parts) "
+        "is read as that part's weight. At the guidance scale {:g} it pushed the picture's values beyond what "
+        "can be computed, as it would on every attempt. Remove the ':' and the number, lower it, or write "
+        "them some other way.",
+        weight, cfg_scale);
+}
+
 std::string prompt_weight_refusal(float weight, double cfg_scale) {
     return fmt::format(
         "invalid prompt weight {:g}: the number after the last ':' of the prompt (or of one of its AND parts) "

@@ -1801,7 +1801,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // a weighted prompt is no proof that the weight did it. (A weight
         // that could not have been meant is refused before anything runs:
         // require_computable_weights.)
-        if (weight_overflow != 0.0f) throw std::runtime_error(prompt_weight_refusal(weight_overflow, req.cfg_scale));
+        if (weight_overflow != 0.0f) throw std::runtime_error(prompt_weight_overflow(weight_overflow, req.cfg_scale));
         throw std::runtime_error("SDXL denoise produced nonfinite latent");
     }
 

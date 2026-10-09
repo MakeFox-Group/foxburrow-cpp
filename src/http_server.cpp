@@ -2431,11 +2431,23 @@ void ws_handle_claim(WSSession& session,
                 if (std::find(removers.begin(), removers.end(), train.mask_model) == removers.end())
                     return err("wont_fit_forever", "this burrow has no background remover '" + train.mask_model
                         + "' to make the request's subject masks with");
-                // (and a card that may both train and remove backgrounds: the
-                // masks are made on the job's own card)
-                if (dispatcher.total_for_capability("train_mask", /*subtract_running=*/false) == 0)
-                    return err("wont_fit_forever", "no training card on this burrow may also remove "
-                               "backgrounds, which the request's subject masks need");
+                // And a card that may train THIS family, make its masks and
+                // run this remover: the masks are made on the job's own card.
+                // The very test the card is later chosen by
+                // (SchedulerDriver::reconcile_train_demand), asked of each
+                // card's configuration and not of how many are up at this
+                // instant: a card that is warming up is not a card that never
+                // can.
+                const std::string stem = "train_" + std::string(foxburrow::family_to_string(train.family));
+                bool able = false;
+                for (const auto* lane : foxburrow::Gpus::instance().all_lanes())
+                    able = able || (foxburrow::gpu_op_allowed(lane->index(), stem + "_segment")
+                        && foxburrow::gpu_op_allowed(lane->index(), stem + "_mask")
+                        && foxburrow::gpu_model_allowed(lane->index(), train.mask_model));
+                if (!able)
+                    return err("wont_fit_forever", "no card on this burrow may both train this family and "
+                               "remove backgrounds with '" + train.mask_model + "', which the request's subject "
+                               "masks need");
             }
             job = std::make_shared<foxburrow::TrainJob>(job_id, std::move(train), std::move(dataset),
                                                         resume_step);

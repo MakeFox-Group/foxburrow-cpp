@@ -731,6 +731,13 @@ StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepare
     // Per device, by key: a plan for each token grid asked for. (It held one
     // plan a device, so a caller that asks for several grids left only its
     // last one behind and the next ordinary tag job replayed its own again.)
+    //
+    // A grid that is not here is planned by the caller, which for a tag job
+    // is the scheduler's thread (SchedulerDriver::place_tag_stage). That is
+    // affordable, and measured: the seat's sizing plans every grid there is
+    // (tagger_seat_budget, about 5,000 of them) in about 640 ms on glucose,
+    // 0.13 ms a grid. It is why the sizing does not fill this cache, and why
+    // the cache may be emptied when it is full.
     using Cached = std::map<std::string, StageResourcePlan>;
     static constexpr std::size_t kCachedPlans = 64;   // a bound on the map, far above the grids in use
     static std::mutex cache_mutex;

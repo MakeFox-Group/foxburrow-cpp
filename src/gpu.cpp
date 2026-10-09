@@ -1564,6 +1564,16 @@ bool Gpu::set_training_owner(std::string job_key) {
     // its memory until it returns, and a tagger advertised then is one that
     // cannot be placed. Asked on every pass, so the pass after the job's last
     // reservation here is released restores it.
+    //
+    // RESTORED EVEN WHEN ANOTHER TRAINING JOB IS ALREADY THIS CARD'S OWNER,
+    // which may turn out to need the card whole as well: the tagger is then
+    // loaded and unloaded again (a third of a second each way, glucose), and
+    // that job starts that much later. Deliberately so. Whether the next job
+    // needs the room is known only when one of its stages is planned on this
+    // card (set_tagger_withheld), which may be a long while after it became
+    // the owner, or never; keeping the tagger out on the strength of a job
+    // that has not asked would be a burrow without its tagger for nothing.
+    // The tagger comes first.
     if (!tagger_withheld_ || tagger_decided_for_ == training_owner_
         || job_reservations_.count(tagger_decided_for_)) return false;
     tagger_decided_for_.clear();
@@ -1673,11 +1683,64 @@ void Gpu::defer_tagger_seat() {
 
 std::optional<std::chrono::steady_clock::time_point> Gpu::tagger_seat_asked_at() const {
     std::lock_guard lk(stage_claim_mu_);
-    if (tagger_seat_ != TaggerSeat::Empty || tagger_withheld_) return std::nullopt;
+    if (tagger_withheld_) return std::nullopt;
+    // (a seat held while its failed load waits is next acted on when that
+    // wait is over: tagger_load_due)
+    if (tagger_seat_ == TaggerSeat::Claimed) return tagger_load_at_;
+    if (tagger_seat_ != TaggerSeat::Empty) return std::nullopt;
     return std::max(tagger_retry_at_, tagger_next_claim_at_);
 }
 
-bool Gpu::claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget) {
+bool Gpu::tagger_load_deferred() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return std::chrono::steady_clock::now() < tagger_load_at_;
+}
+
+bool Gpu::tagger_load_due() const {
+    if (power_status() != Power::Online) return false;
+    const auto* space = arena();
+    if (!space || space->failed_completion()) return false;
+    std::lock_guard lk(stage_claim_mu_);
+    return tagger_seat_ == TaggerSeat::Claimed && !tagger_withheld_
+        && std::chrono::steady_clock::now() >= tagger_load_at_;
+}
+
+void Gpu::defer_tagger_load() {
+    std::lock_guard lk(stage_claim_mu_);
+    tagger_load_at_ = std::chrono::steady_clock::now() + kTaggerRetry;
+}
+
+fb::VmmSpace::ExecutionBudget Gpu::tagger_last_size() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return tagger_room_;
+}
+
+bool Gpu::keep_tagger_seat(fb::VmmSpace::ExecutionBudget sized) {
+    auto* space = arena();
+    if (!space) return false;
+    // (in whole granules, as the seat holds it: see claim_tagger_seat)
+    for (auto& bytes : sized.bytes) bytes = space->external_allocation_size(bytes);
+    std::shared_ptr<const std::string> execution;
+    {
+        std::lock_guard lk(stage_claim_mu_);
+        if (tagger_seat_ != TaggerSeat::Claimed) return false;
+        tagger_room_ = sized;
+        tagger_room_stale_ = false;
+        if (tagger_budget_.bytes == sized.bytes) return true;
+        // The tagger's file is not what the held seat was sized for. Released,
+        // and due at once: the caller claims it again with the new size before
+        // anything else is started on the card.
+        execution = std::move(tagger_execution_);
+        tagger_execution_.reset();
+        tagger_budget_ = {};
+        tagger_seat_ = TaggerSeat::Empty;
+    }
+    space->set_standing_reservation(0);
+    if (execution) space->release_execution(*execution);
+    return false;
+}
+
+bool Gpu::claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget, bool sized) {
     auto* space = arena();
     if (!space || space->failed_completion() || power_status() != Power::Online) return false;
     std::shared_ptr<const std::string> execution;
@@ -1704,7 +1767,9 @@ bool Gpu::claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget) {
             tagger_execution_ = execution;
             tagger_budget_ = budget;
             tagger_room_ = budget;
-            tagger_room_stale_ = false;
+            // (a seat taken with its last size, to hold the room while a
+            // failed load waits, is still sized anew before that load)
+            if (sized) tagger_room_stale_ = false;
         }
         // Outside the card's admission lock: the claim may evict idle
         // residents to make its room (VmmSpace::claim_execution's reclaim).
@@ -1793,10 +1858,14 @@ void Gpu::release_tagger_seat(bool failed) {
         tagger_budget_ = {};
         tagger_seat_ = TaggerSeat::Empty;
         if (failed) {
-            tagger_retry_at_ = std::chrono::steady_clock::now() + kTaggerRetry;
-            // (the next seating sizes the seat anew: the tagger's file may be
-            // what changed. What other work leaves free for the tagger
-            // meanwhile is still the last size: tagger_room_bytes.)
+            // THE NEXT LOAD WAITS; THE SEAT DOES NOT. It is due again from
+            // this instant (the card starts nothing else: tagger_seat_due_locked_)
+            // and is claimed again by the next scheduler pass with its last
+            // size, to be held with nothing loaded until the wait is over. See
+            // tagger_load_deferred in the header for what leaving it empty did.
+            tagger_load_at_ = std::chrono::steady_clock::now() + kTaggerRetry;
+            // (that load sizes the seat anew: the tagger's file may be what
+            // changed)
             tagger_room_stale_ = true;
         }
     }
@@ -1887,13 +1956,16 @@ std::size_t Gpu::placeable_vram() const {
         // while the seat was empty would never be admitted once it was taken.
         // Only a card that has been found unable to hold its tagger at all
         // (claim_tagger_seat), and holds none now, is counted whole: it runs
-        // none. (While a seat is HELD it is always taken off, whatever was
-        // found before: a claim that is being retried holds the reservation
-        // from its first instant.)
-        if (tagger_seat_ != TaggerSeat::None && !tagger_withheld_) {
-            if (tagger_execution_) reserved = tagger_budget_.total();
-            else if (tagger_cannot_hold_ == 0) reserved = tagger_room_.total();
-        }
+        // none.
+        //
+        // A card found unable to hold its tagger stays counted whole WHILE IT
+        // IS ASKED AGAIN, until an asking succeeds (which is what clears the
+        // finding): each asking sets the seat Claimed for the length of the
+        // ledger's answer, and taking the room off for just that long made
+        // the card's capacity jump by the tagger's room once a second, and
+        // every plan keyed on it with it.
+        if (tagger_seat_ != TaggerSeat::None && !tagger_withheld_ && tagger_cannot_hold_ == 0)
+            reserved = tagger_execution_ ? tagger_budget_.total() : tagger_room_.total();
     }
     // (never the 0 that callers read as "unknown, do not gate": a card whose
     // tagger leaves it nothing can run no plan, which is what one byte says)

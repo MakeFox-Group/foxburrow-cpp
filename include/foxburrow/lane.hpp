@@ -36,6 +36,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -97,6 +98,20 @@ public:
     // with one release_busy.
     void                hold_busy() noexcept { held_.fetch_add(1, std::memory_order_acq_rel); }
     void                release_busy() noexcept { held_.fetch_sub(1, std::memory_order_acq_rel); }
+    // A hold as an object: taken when it is made, let go when its last copy
+    // is gone. For a hold that travels with a task to the lane's thread: a
+    // task that is dropped unrun (the runner stopped, or died) lets go with
+    // it, where a hold released by the task's own code stayed for good.
+    class BusyHold {
+    public:
+        explicit BusyHold(Lane& lane) noexcept : lane_(lane) { lane_.hold_busy(); }
+        ~BusyHold() { lane_.release_busy(); }
+        BusyHold(const BusyHold&) = delete;
+        BusyHold& operator=(const BusyHold&) = delete;
+    private:
+        Lane& lane_;
+    };
+    [[nodiscard]] std::shared_ptr<BusyHold> hold() { return std::make_shared<BusyHold>(*this); }
 
     // Scheduler queue depth: work units sitting in this lane's GpuRunner inbox
     // WAITING to execute. busy_status alone bounces between in-flight stages

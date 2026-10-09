@@ -296,13 +296,41 @@ public:
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> tagger_seat_asked_at() const;
     // Empty -> Claimed: takes the standing reservation, making room for it by
     // evicting idle residents if it has to. False when the card cannot give
-    // it now, or when the seat is not due (tagger_seat_due).
-    bool claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget);
+    // it now, or when the seat is not due (tagger_seat_due). `sized`: the
+    // budget was worked out for this seating; false when it is the last
+    // seating's, taken only to keep the room while a failed load waits to be
+    // tried again (the seat is still sized anew before that load).
+    bool claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget, bool sized = true);
     // Claimed -> Ready (the weights are on the card and a forward has run).
     void tagger_seated();
     // Claimed or Leaving -> Empty: the reservation is released. `failed`: the
-    // load did not succeed, and the next attempt waits (kTaggerRetry).
+    // load did not succeed. The seat is due again AT ONCE, so that its room
+    // is reserved again before any other work is started; it is the next
+    // LOAD that waits (kTaggerRetry, tagger_load_deferred).
     void release_tagger_seat(bool failed);
+    // A LOAD THAT FAILED IS TRIED AGAIN AFTER A WHILE, AND THE SEAT'S ROOM IS
+    // HELD MEANWHILE. (The reservation was given up for that while and the
+    // card took other work into it: planning still called the room the
+    // tagger's, nothing in the ledger said so, and a card busy enough never
+    // got its tagger back.) So after a failed load the seat is claimed again
+    // with its last size and stays Claimed with nothing loaded in it:
+    //   tagger_load_deferred  the wait is not over: a claim taken now only holds.
+    //   tagger_load_due       Claimed, not withheld, and the wait is over: the
+    //                         caller, when no load is running, sizes the seat
+    //                         anew (keep_tagger_seat) and loads.
+    //   defer_tagger_load     the wait starts again (the sizing failed).
+    [[nodiscard]] bool tagger_load_deferred() const;
+    [[nodiscard]] bool tagger_load_due() const;
+    void defer_tagger_load();
+    // The seat held without a load, measured against the size just worked
+    // out for it. True when it is that size: it is kept, and loaded into.
+    // Otherwise it is released (Empty, due at once, to be claimed with the
+    // new size) and this returns false. False also when no seat is Claimed.
+    bool keep_tagger_seat(fb::VmmSpace::ExecutionBudget sized);
+    // The seat's last size, also when it has to be worked out again before
+    // the next load (tagger_seat_size is nothing then). Nothing before the
+    // first sizing.
+    [[nodiscard]] fb::VmmSpace::ExecutionBudget tagger_last_size() const;
     // Ready -> Leaving, when the tagger is withheld and no tag job is left
     // on it. The caller then unloads it on the tagger lane's thread.
     bool begin_tagger_leave();
@@ -833,6 +861,7 @@ private:
     fb::VmmSpace::ExecutionBudget tagger_budget_{};       // of the reservation held now
     fb::VmmSpace::ExecutionBudget tagger_room_{};         // as last sized
     std::chrono::steady_clock::time_point tagger_retry_at_{};
+    std::chrono::steady_clock::time_point tagger_load_at_{};   // a failed load is tried again from then
     // Since when the card has not been able to give an empty seat its
     // reservation (zero: it has not been refused), when it may next be asked,
     // and how often running it has been found unable to hold its tagger at

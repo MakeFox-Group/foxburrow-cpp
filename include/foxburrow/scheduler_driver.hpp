@@ -141,6 +141,11 @@ private:
     // is the tagger's host source when the caller already has it.
     bool seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared,
                      std::shared_ptr<std::promise<void>> done = {});
+    // Loads a card's tagger into the seat it holds (Claimed), on the tagger
+    // lane's thread. `held` is the hold on that lane, taken by the caller
+    // before the seat was claimed.
+    bool load_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared,
+                     std::shared_ptr<std::promise<void>> done, std::shared_ptr<Lane::BusyHold> held);
     // A ready tag stage goes to the least loaded tagger that can run it and
     // queues there, or fails at once when the burrow has no tagger for it.
     void place_tag_stage(const std::shared_ptr<Stage>& stage, const std::shared_ptr<Job>& owner);

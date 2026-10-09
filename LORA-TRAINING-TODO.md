@@ -2856,7 +2856,7 @@ what remains.
     production traffic; one run each, twelve pictures a checkpoint, scored
     with `score.py`: `dino` is likeness to the training set, DINOv2 nearest
     five; a difference under about 0.03 is noise at this sample size).
-    SDXL character (xavier_v10, 41 images, rank 16, 1,640 steps; `n_base`
+    SDXL character (`char_banyue`, 41 images, rank 16, 1,640 steps; `n_base`
     0.676, kohya's sd-scripts on the same set 0.658):
 
     | Setting | dino | wall |
@@ -2898,10 +2898,13 @@ what remains.
     restart). 83 is still open and is the largest thing between this
     trainer and its reference timings on a long-lived burrow.
 
-    `am_te_768` did not run: the page sends `Resolution` 1024 beside
-    `resolutions: [768]`, and the burrow refuses a list whose largest is not
-    `resolution`. A single-resolution list has to be asked for with
-    `Resolution` set to it.
+    Anima at 768 alone (`Resolution` 768, text encoder trained, otherwise the
+    baseline): 0.681 in 436 s, the baseline's likeness (0.680) in a little
+    over half its time (801 s; pictures rendered at 832x1216 as for all the
+    others). The
+    first attempt at it did not run: it sent `resolutions: [768]` beside the
+    page's `Resolution` 1024, and the burrow refuses a list whose largest is
+    not `resolution`, as it should.
 
 ### 8.2 What exists
 

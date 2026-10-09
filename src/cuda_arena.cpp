@@ -4122,7 +4122,9 @@ std::size_t Arena::max_admissible_bytes() const noexcept {
     // subtracts POLICY pins only. Stage pins are transient waits, not
     // infeasibility (the two-lane 1536² regression this comment block used
     // to carry in full; the reasoning is unchanged under VMM).
-    std::size_t immovable = 0;
+    // ... and what a standing reservation holds beside its pinned residents
+    // (set_standing_reservation): no idleness returns that either.
+    std::size_t immovable = standing_reservation_.load(std::memory_order_acquire);
     for (const auto& sl : slots_)
         if (sl.occupied() && sl.policy_pins() > 0) immovable += sl.capacity();
     const auto budget = space_.budget();

@@ -42,6 +42,7 @@
 #include <set>
 #include <chrono>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -598,7 +599,10 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
                 if (!eligible(*card) || owners.count(card->cuda_index())) continue;
                 if (const auto owner = card->training_owner(); owner != key && live_keys.count(owner)) continue;
                 if (card->video_demanded()) continue;
-                if (!chosen || card->arena_total_vram() > chosen->arena_total_vram()) chosen = card;
+                // (largest by what the card can give: a tagging card counts
+                // without what its tagger holds, so that of two equal cards
+                // the one that is not a tagging card trains)
+                if (!chosen || card->placeable_vram() > chosen->placeable_vram()) chosen = card;
             }
         }
         if (chosen) {
@@ -970,8 +974,8 @@ void SchedulerDriver::plan_worker() {
 // THE TAGGERS (see Gpu, "THE CARD'S TAGGER").
 // ---------------------------------------------------------------------------
 namespace {
-// How long startup waits for one card's tagger to be loaded before it goes on
-// without it; the scheduler's passes then seat it.
+// How long startup waits for the cards' taggers to be loaded before it goes
+// on without those that are not; the scheduler's passes then seat them.
 constexpr auto kTaggerStartupWait = std::chrono::seconds(180);
 }
 
@@ -1008,11 +1012,9 @@ bool SchedulerDriver::seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
             return false;
         }
     }
-    if (!card.claim_tagger_seat(budget)) {
-        spdlog::warn("[tagger] cuda={} cannot give tagger '{}' its {:.0f} MiB now; asked again by the next pass",
-                     cuda, model, budget.total() / 1048576.0);
-        return false;
-    }
+    // (a card that cannot give it now says so itself, starts nothing else
+    // meanwhile, and is asked again by the next pass: Gpu::claim_tagger_seat)
+    if (!card.claim_tagger_seat(budget)) return false;
     busy->store(true, std::memory_order_release);
     // The load, on the tagger lane's own thread: its stream, its library
     // handles, and never beside a tag job.
@@ -1038,7 +1040,11 @@ bool SchedulerDriver::seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
                 spdlog::error("[tagger] cuda={} tagger '{}' could not be loaded (unknown error)", cuda, model);
             }
             if (!loaded) {
-                try { unload_seated_tagger(card); } catch (...) {}
+                // Whatever of it reached the card is taken off again, and the
+                // reservation released. (Weights that decline to go stay
+                // pinned and resident without a reservation of their own
+                // until the next seating adopts them; said so by the unload.)
+                try { (void)unload_seated_tagger(card); } catch (...) {}
                 card.release_tagger_seat(/*failed=*/true);
             }
             prepared.reset();
@@ -1079,8 +1085,11 @@ void SchedulerDriver::seat_taggers() {
         else
             spdlog::error("[tagger] cuda={} tagger '{}' was not seated at startup", cuda, model);
     }
+    // (one wait for all of them: the cards load side by side, each on its own
+    // tagger lane's thread)
+    const auto deadline = std::chrono::steady_clock::now() + kTaggerStartupWait;
     for (auto& [cuda, loaded] : waiting)
-        if (loaded.wait_for(kTaggerStartupWait) != std::future_status::ready)
+        if (loaded.wait_until(deadline) != std::future_status::ready)
             spdlog::error("[tagger] cuda={} is still loading its tagger after {} s; starting without it",
                           cuda, kTaggerStartupWait.count());
 }
@@ -1101,21 +1110,29 @@ void SchedulerDriver::reconcile_taggers() {
         if (card.begin_tagger_leave()) {
             busy->store(true, std::memory_order_release);
             const bool posted = runner->second->run_task([this, &card, busy, cuda] {
+                bool unloaded = false;
                 try {
-                    unload_seated_tagger(card);
+                    unloaded = unload_seated_tagger(card);
                 } catch (const std::exception& error) {
                     spdlog::error("[tagger] cuda={} tagger unload failed: {}", cuda, error.what());
                 } catch (...) {
                     spdlog::error("[tagger] cuda={} tagger unload failed (unknown error)", cuda);
                 }
-                card.release_tagger_seat(/*failed=*/false);
-                spdlog::warn("[tagger] cuda={} tagger unloaded for the training job on this card", cuda);
+                if (unloaded) {
+                    card.release_tagger_seat(/*failed=*/false);
+                    spdlog::warn("[tagger] cuda={} tagger unloaded for the training job on this card", cuda);
+                } else {
+                    // Still on the card: the seat that pays for it is kept,
+                    // and a later pass asks again.
+                    card.tagger_leave_declined();
+                }
                 busy->store(false, std::memory_order_release);
                 wake();
             });
             if (!posted) {
-                // (the lane's runner is gone, and the card with it)
-                card.release_tagger_seat(/*failed=*/false);
+                // (the lane's runner is gone, and the card with it: nothing
+                // can unload the tagger, so its seat stays as it is)
+                card.tagger_leave_declined();
                 busy->store(false, std::memory_order_release);
             }
             continue;
@@ -1162,9 +1179,13 @@ void SchedulerDriver::place_tag_stage(const std::shared_ptr<Stage>& stage,
             candidates.push_back({&card, lane, card.tag_jobs(), card.active_stage_count()});
         }
         // THE LEAST LOADED TAGGER: the shortest queue, then the card with the
-        // least other work running beside its tagger.
-        std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
-            return std::pair{a.queued, a.beside} < std::pair{b.queued, b.beside};
+        // least other work running beside its tagger. A tagger this stage has
+        // already run out of memory on comes after every one it has not: the
+        // stage goes back there only when the burrow has no other.
+        const auto failed_here = stage->oom_devices();
+        std::stable_sort(candidates.begin(), candidates.end(), [&](const auto& a, const auto& b) {
+            return std::tuple{failed_here.count(a.card->cuda_index()), a.queued, a.beside}
+                 < std::tuple{failed_here.count(b.card->cuda_index()), b.queued, b.beside};
         });
         const auto inputs = candidates.empty() ? std::vector<torch::Tensor>{} : stage->retained_inputs(bus_);
         for (const auto& candidate : candidates) {

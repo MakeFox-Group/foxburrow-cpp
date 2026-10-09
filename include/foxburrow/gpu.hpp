@@ -302,6 +302,10 @@ public:
     // Ready -> Leaving, when the tagger is withheld and no tag job is left
     // on it. The caller then unloads it on the tagger lane's thread.
     bool begin_tagger_leave();
+    // Leaving -> Ready: the unload was declined (something still holds the
+    // tagger's module), so its weights are still on the card and the
+    // reservation that pays for them stays. Asked again in a moment.
+    void tagger_leave_declined();
     // The standing reservation's owner; null unless it is held.
     [[nodiscard]] std::shared_ptr<const std::string> tagger_execution() const;
     // What the standing reservation holds (0 unless it is held): memory no
@@ -814,6 +818,13 @@ private:
     fb::VmmSpace::ExecutionBudget tagger_budget_{};       // of the reservation held now
     fb::VmmSpace::ExecutionBudget tagger_room_{};         // as last sized
     std::chrono::steady_clock::time_point tagger_retry_at_{};
+    // Since when the card has not been able to give an empty seat its
+    // reservation (zero: it has not been refused). See claim_tagger_seat.
+    std::chrono::steady_clock::time_point tagger_refused_since_{};
+    // (stage_claim_mu_ held) A tagging card without its tagger, whose seat is
+    // due: THE TAGGER COMES FIRST, so the card starts no other stage until
+    // the seat's reservation is held.
+    [[nodiscard]] bool tagger_seat_due_locked_() const;
     std::unordered_map<std::string, StageClaim> tag_claims_;
     std::atomic<int> tagger_running_{0};
     struct JobReservation {

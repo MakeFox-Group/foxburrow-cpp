@@ -513,7 +513,8 @@ void GpuRunner::loop() {
         // op on which model for which job — enough to replay it. Lock-free, fixed
         // buffer, cleared on the way out below.
         if (auto* sp = &w) {
-            foxburrow::crash::note(lane_.crash_slot(), (*sp)->op_tag().c_str(),
+            foxburrow::crash::note(lane_.crash_slot(), lane_.index(), lane_.card().cuda_index(),
+                                   lane_.tagger(), (*sp)->op_tag().c_str(),
                                    (*sp)->model_ref().label.c_str(), (*sp)->job_id().c_str());
         }
 
@@ -809,9 +810,11 @@ void GpuRunner::loop() {
                 // held across run() including its throw paths. Taken AFTER
                 // the others_before / contended_ms0 samples above, so this
                 // stage counts everyone else and not itself.
-                Gpu::Occupancy _occupancy(lane_.card(), stage.id());
-                // (the tagger lane's runs are told apart from a second stage
-                // on the card: see the contention warning above)
+                // (The tagger lane's runs are told apart from a second stage
+                // on the card: see the contention warning above. Counted
+                // BEFORE the occupancy below and for longer, so another
+                // runner never sees the tagger among the card's occupants
+                // without also seeing that it is the tagger.)
                 struct TaggerRun {
                     Gpu* card;
                     explicit TaggerRun(Lane& lane) : card(lane.tagger() ? &lane.card() : nullptr) {
@@ -819,6 +822,7 @@ void GpuRunner::loop() {
                     }
                     ~TaggerRun() { if (card) card->note_tagger_run(false); }
                 } _tagger_run(lane_);
+                Gpu::Occupancy _occupancy(lane_.card(), stage.id());
 
                 try {
                     StageOutputFingerprintScope fingerprint_scope(stage, lane_);

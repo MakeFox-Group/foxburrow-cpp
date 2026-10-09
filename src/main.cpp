@@ -216,6 +216,11 @@ void quiesce_device(int device) {
                     break;
                 }
             }
+            // (and the card's tagger lane: a tag job runs there, beside the
+            // scheduler's slots)
+            if (const auto* tagger = gpus.tagger_lane(device);
+                tagger && tagger->busy_status() == foxburrow::Gpu::Busy::Busy)
+                busy = true;
             if (!busy) break;
             if (steady_clock::now() > deadline) {
                 spdlog::error("[fb-alloc] dev={} quiesce deadline: a lane never reached its boundary — abandoning DIRTY", device);

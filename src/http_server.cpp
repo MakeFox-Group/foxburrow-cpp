@@ -6722,7 +6722,8 @@ void handle_one_request(
                     j["cuda_index"]       = card.cuda_index();       // physical card
                     j["store_id"]         = card.residency_store_id();
                     j["device"]           = card.device().str();
-                    j["total_vram_bytes"] = card.arena_total_vram();
+                    j["total_vram_bytes"] = card.placeable_vram();
+                    j["tagger_reserved_bytes"] = card.tagger_reserved_bytes();
                     j["free_vram_bytes"]  = card.arena_free_vram();
                     j["resident_bytes"]   = card.resident_bytes();
 

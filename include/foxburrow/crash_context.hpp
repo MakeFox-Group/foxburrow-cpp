@@ -49,12 +49,19 @@ inline Slot* slots() {
     return s;
 }
 
-// Record what this GPU is about to do. Called from the runner before stage.run().
-inline void note(int gpu, const char* op_tag, const char* model, const char* job) {
-    if (gpu < 0 || gpu >= kMaxSlots) return;
-    Slot& s = slots()[gpu];
-    std::snprintf(s.text, sizeof(s.text), "  cuda:%d  op=%-28s model=%-32s job=%s\n",
-                  gpu, op_tag ? op_tag : "?", model ? model : "?", job ? job : "?");
+// Record what a lane is about to do. Called from the runner before stage.run().
+// `slot` is the lane's own note (one per runner thread); `lane` is the
+// scheduler slot the dump names, `cuda` the physical card, and `tagger` says
+// the lane is that card's tagger lane, which is no scheduler slot at all.
+inline void note(int slot, int lane, int cuda, bool tagger,
+                 const char* op_tag, const char* model, const char* job) {
+    if (slot < 0 || slot >= kMaxSlots) return;
+    Slot& s = slots()[slot];
+    char where[32];
+    if (tagger) std::snprintf(where, sizeof(where), "cuda:%d tagger", cuda);
+    else std::snprintf(where, sizeof(where), "cuda:%d lane %d", cuda, lane);
+    std::snprintf(s.text, sizeof(s.text), "  %-18s op=%-28s model=%-32s job=%s\n",
+                  where, op_tag ? op_tag : "?", model ? model : "?", job ? job : "?");
     s.live.store(true, std::memory_order_release);
 }
 

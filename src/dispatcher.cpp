@@ -791,7 +791,8 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
             // Also populate live free/total VRAM (registry takes care of the
             // CUDAGuard so cross-thread reads land on the right device).
             s.free_vram_bytes  = card_for_device(w->device).arena_free_vram();
-            s.total_vram_bytes = card_for_device(w->device).arena_total_vram();
+            // (what the card can give work: without what its tagger holds)
+            s.total_vram_bytes = card_for_device(w->device).placeable_vram();
         }
         out.push_back(std::move(s));
     }
@@ -3158,9 +3159,13 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         ++out[device].lanes;
         std::shared_lock lk(worker->gpu_mu);
         for (const auto& capability : worker->gpu.capabilities_derived) {
-            // (only a card whose tagger is loaded says it tags; the count of
-            // taggers itself is taggers(), not these openings)
-            if ((capability == "tag" || capability == "tags") && !card.tagger_ready()) continue;
+            // TAG WORK HAS NO OPENING AMONG A CARD'S SCHEDULER SLOTS. These
+            // openings are counted in free slots, and a tag job takes none:
+            // it runs on the card's tagger, beside them. Listed here, tagging
+            // read as unavailable whenever every slot of the card was busy,
+            // which is the very thing that is not true of it. The taggers are
+            // advertised on their own (tag_slots, slots["tag"], taggers).
+            if (capability == "tag" || capability == "tags") continue;
             const char* defining = family_defining_stage(capability);
             if (!defining || gpu_allows_op(worker->gpu, defining))
                 capabilities[device].insert(capability);

@@ -1069,6 +1069,15 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     claim.inputs = inputs;
     std::unique_lock lk(stage_claim_mu_);
     if (stage_claims_.count(stage.id())) { reason = "stage already claimed"; return false; }
+    // THE TAGGER COMES FIRST. A tagging card whose tagger is to be seated (at
+    // once after the training job it was withheld for has left) starts no
+    // stage of any job until the seat's reservation is held: what is running
+    // finishes, and the tagger has its memory before anything else is given
+    // the card. Bounded: see claim_tagger_seat.
+    if (tagger_seat_due_locked_()) {
+        reason = "card is seating its tagger first";
+        return false;
+    }
     const auto incoming_family = family_from_string(family);
     const auto group = family_group_key(incoming_family);
     const bool incoming_video = !group.empty();
@@ -1600,6 +1609,19 @@ namespace {
 // How long a tagger whose load failed is left before it is tried again: a
 // missing or unreadable file is not read on every scheduler pass.
 constexpr auto kTaggerRetry = std::chrono::seconds(30);
+// How long a card that cannot give its tagger's seat the reservation keeps
+// starting nothing else, so that what is running on it finishes and the seat
+// is taken. Past that the card cannot hold its tagger at all (it is too small
+// for what its section pins): it goes back to its other work, says so, and
+// the seat is tried again after kTaggerRetry.
+constexpr auto kTaggerSeatPatience = std::chrono::seconds(20);
+// How long a tagger whose unload was declined is left before it is asked again.
+constexpr auto kTaggerLeaveRetry = std::chrono::seconds(2);
+}
+
+bool Gpu::tagger_seat_due_locked_() const {
+    return tagger_seat_ == TaggerSeat::Empty && !tagger_withheld_
+        && std::chrono::steady_clock::now() >= tagger_retry_at_;
 }
 
 void Gpu::mark_tagger(std::string model) {
@@ -1635,8 +1657,7 @@ bool Gpu::tagger_seat_due() const {
     const auto* space = arena();
     if (!space || space->failed_completion()) return false;
     std::lock_guard lk(stage_claim_mu_);
-    return tagger_seat_ == TaggerSeat::Empty && !tagger_withheld_
-        && std::chrono::steady_clock::now() >= tagger_retry_at_;
+    return tagger_seat_due_locked_();
 }
 
 void Gpu::defer_tagger_seat() {
@@ -1647,11 +1668,14 @@ void Gpu::defer_tagger_seat() {
 bool Gpu::claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget) {
     auto* space = arena();
     if (!space || space->failed_completion() || power_status() != Power::Online) return false;
+    // In whole granules, kind by kind, as the ledger holds a reservation
+    // (VmmSpace::prepare_execution_claim_locked_): every figure taken from
+    // this budget below is then the figure the ledger works with.
+    for (auto& bytes : budget.bytes) bytes = space->external_allocation_size(bytes);
     std::shared_ptr<const std::string> execution;
     {
         std::lock_guard lk(stage_claim_mu_);
-        if (tagger_seat_ != TaggerSeat::Empty || tagger_withheld_) return false;
-        if (std::chrono::steady_clock::now() < tagger_retry_at_) return false;
+        if (!tagger_seat_due_locked_()) return false;
         // A new owner name for every seating: the ledger keys its usage rows
         // on the name, and blocks of an earlier seat may still be retiring.
         static std::atomic<std::uint64_t> seatings{0};
@@ -1676,11 +1700,35 @@ bool Gpu::claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget) {
     } catch (...) {
         claimed = false;
     }
-    if (claimed) return true;
+    const auto now = std::chrono::steady_clock::now();
     std::lock_guard lk(stage_claim_mu_);
+    if (claimed) {
+        tagger_refused_since_ = {};
+        // (the working memory beside the pinned weights: the ceiling figures
+        // leave it out, as they leave out a policy pin)
+        space->set_standing_reservation(budget.bytes[1] + budget.bytes[2]);
+        return true;
+    }
     tagger_seat_ = TaggerSeat::Empty;
     tagger_execution_.reset();
     tagger_budget_ = {};
+    // THE CARD CANNOT GIVE THE SEAT NOW. While the seat stays due the card
+    // starts nothing else (tagger_seat_due_locked_ in try_claim_stage), so
+    // what is running finishes and a later pass takes it. A card that still
+    // cannot after kTaggerSeatPatience is too small for the tagger its section
+    // pins: it is given back to its other work, and the seat waits.
+    if (tagger_refused_since_ == std::chrono::steady_clock::time_point{}) {
+        tagger_refused_since_ = now;
+        spdlog::warn("[tagger] cuda={} cannot give tagger '{}' its {:.0f} MiB yet: the card starts nothing "
+                     "else until it can", cuda_index_, tagger_model_, budget.total() / 1048576.0);
+    } else if (now - tagger_refused_since_ >= kTaggerSeatPatience) {
+        tagger_refused_since_ = {};
+        tagger_retry_at_ = now + kTaggerRetry;
+        spdlog::error("[tagger] cuda={} CANNOT HOLD tagger '{}' ({:.0f} MiB) even with nothing else started for "
+                      "{} s; the card runs no tagger and returns to its other work. Tried again in {} s.",
+                      cuda_index_, tagger_model_, budget.total() / 1048576.0,
+                      kTaggerSeatPatience.count(), kTaggerRetry.count());
+    }
     return false;
 }
 
@@ -1703,15 +1751,26 @@ void Gpu::release_tagger_seat(bool failed) {
         tagger_seat_ = TaggerSeat::Empty;
         if (failed) tagger_retry_at_ = std::chrono::steady_clock::now() + kTaggerRetry;
     }
-    if (execution)
-        if (auto* space = arena()) space->release_execution(*execution);
+    if (auto* space = arena()) {
+        space->set_standing_reservation(0);
+        if (execution) space->release_execution(*execution);
+    }
 }
 
 bool Gpu::begin_tagger_leave() {
     std::lock_guard lk(stage_claim_mu_);
     if (tagger_seat_ != TaggerSeat::Ready || !tagger_withheld_ || !tag_claims_.empty()) return false;
+    // (an unload that was declined is asked again after kTaggerLeaveRetry)
+    if (std::chrono::steady_clock::now() < tagger_retry_at_) return false;
     tagger_seat_ = TaggerSeat::Leaving;
     return true;
+}
+
+void Gpu::tagger_leave_declined() {
+    std::lock_guard lk(stage_claim_mu_);
+    if (tagger_seat_ != TaggerSeat::Leaving) return;
+    tagger_seat_ = TaggerSeat::Ready;
+    tagger_retry_at_ = std::chrono::steady_clock::now() + kTaggerLeaveRetry;
 }
 
 std::shared_ptr<const std::string> Gpu::tagger_execution() const {
@@ -1741,7 +1800,18 @@ std::size_t Gpu::tag_jobs() const {
 
 std::size_t Gpu::placeable_vram() const {
     const auto total = arena_total_vram();
-    const auto reserved = tagger_reserved_bytes();
+    std::size_t reserved = 0;
+    {
+        std::lock_guard lk(stage_claim_mu_);
+        // A WITHHELD tagger is on its way out: what it holds is the training
+        // job's the moment its tag jobs are done, and the job's stages are
+        // tested against the whole card from the instant it is withheld.
+        // (Counted until the unload had finished, the stage that had just
+        // withheld it for a plan that fits the whole card was found to fit
+        // no card at all in the same placement, and the job was moved or
+        // failed for it.)
+        if (tagger_execution_ && !tagger_withheld_) reserved = tagger_budget_.total();
+    }
     return total > reserved ? total - reserved : 0;
 }
 
@@ -1850,6 +1920,8 @@ bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) co
     const auto own = job + "@" + std::to_string(attempt);
     std::lock_guard lk(stage_claim_mu_);
     if (training_owner_ != own) return false;
+    // (the tagger first: see try_claim_stage)
+    if (tagger_seat_due_locked_()) return false;
     for (const auto& [key, held] : job_reservations_)
         if (key != own) return false;
     return true;
@@ -1866,6 +1938,8 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     // not asked: they run on the card's tagger, see claim_tag_stage.)
     if (!training_owner_.empty() && training_owner_ != own
         && (own.empty() || !job_reservations_.count(own))) return false;
+    // (the tagger first: see try_claim_stage)
+    if (tagger_seat_due_locked_()) return false;
     if (family == ModelFamily::Unknown) return true;
     const auto family_name = std::string(family_to_string(family));
     // Draining stops new jobs. Existing image owners must finish their DAGs

@@ -1028,6 +1028,20 @@ public:
     // The ceiling on its own: every byte we could hand out if we gave up
     // everything not currently pinned by a running stage.
     [[nodiscard]] std::size_t max_admissible_bytes() const noexcept;
+    // What a STANDING execution reservation holds beside its policy-pinned
+    // residents: a card's tagger keeps one tag job's working memory reserved
+    // for the life of the process (Gpu, "THE CARD'S TAGGER"). The ledger
+    // counts the reservation itself in every projection; this is for the
+    // CEILING figures (max_admissible_bytes, can_fit), which ask what the
+    // card could give once idle and would otherwise count memory that no
+    // idleness ever returns. Immovable, exactly like a policy pin. 0 when no
+    // such reservation is held.
+    void set_standing_reservation(std::size_t bytes) noexcept {
+        standing_reservation_.store(bytes, std::memory_order_release);
+    }
+    [[nodiscard]] std::size_t standing_reservation() const noexcept {
+        return standing_reservation_.load(std::memory_order_acquire);
+    }
 
     // --- weight slots -----------------------------------------------------
     //
@@ -1686,6 +1700,7 @@ private:
     // freeing the whole carve. Nonzero = the device is dying; surfaced loudly.
     std::size_t              poisoned_bytes_ = 0;
     std::atomic<bool>        completion_failed_{false};
+    std::atomic<std::size_t> standing_reservation_{0};   // see set_standing_reservation
     // Set by abandon(): the carve's addresses are dead with their context.
     std::atomic<bool>        abandoned_{false};
     StreamStats              sstats_{};

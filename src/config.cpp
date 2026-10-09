@@ -641,6 +641,15 @@ std::map<std::string, int> parse_max_parallel(const Section& s,
                 "config: [" + where + "] max_parallel video must be 1; "
                 "video jobs are exclusive for the lifetime of the job");
         }
+        // A tag job takes none of a card's scheduler slots: it runs on the
+        // card's tagger, one at a time, and the rest queue there. A cap on
+        // it would cap nothing, and a key that silently does nothing reads as
+        // one that took effect.
+        if (key == "tag" || key == "tags") {
+            spdlog::warn("config: [{}] max_parallel {}:{} has no effect and is ignored: a card runs one "
+                         "tagger (the one its section pins), and tag jobs queue on it", where, key, n);
+            continue;
+        }
         out[key] = n;
     }
     return out;

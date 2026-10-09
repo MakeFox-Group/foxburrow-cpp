@@ -165,14 +165,18 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     const Gpu& card);
 // Loads the tagger into the reservation the card has claimed
 // (Gpu::claim_tagger_seat) and runs one forward of the largest input on
-// `stream`, so that the weights and the working memory are both on the card,
-// and known to work there, before the card is counted as a tagger. On the
-// tagger lane's thread. Throws on any failure; the caller releases the seat.
+// `stream` (the picture whose plan tagger_seat_budget found to hold the most
+// working memory), so that the weights and the working memory are both on
+// the card, and known to work there, before the card is counted as a tagger.
+// On the tagger lane's thread. Throws on any failure; the caller releases
+// the seat.
 void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
     c10::cuda::CUDAStream stream);
 // Unloads the card's tagger and closes its workspace pool. On the tagger
-// lane's thread, with no tag job on the card (Gpu::begin_tagger_leave). The
-// caller then releases the seat.
-void unload_seated_tagger(Gpu& card);
+// lane's thread, with no tag job on the card (Gpu::begin_tagger_leave). True:
+// the caller releases the seat. False: the unload was declined, the weights
+// are still on the card (pinned as before) and the seat is kept
+// (Gpu::tagger_leave_declined).
+[[nodiscard]] bool unload_seated_tagger(Gpu& card);
 
 }  // namespace foxburrow

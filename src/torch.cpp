@@ -75,6 +75,8 @@ bool drain_lane_streams(int dev, std::chrono::milliseconds deadline_ms,
         if (lane.card().cuda_index() != dev) continue;
         streams.push_back(lane.stream().stream());
     }
+    // (and the card's tagger lane, which runs on a stream of its own)
+    if (auto* tagger = gpus.tagger_lane(dev)) streams.push_back(tagger->stream().stream());
     std::sort(streams.begin(), streams.end());
     streams.erase(std::unique(streams.begin(), streams.end()),
                   streams.end());

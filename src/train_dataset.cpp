@@ -484,13 +484,11 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     {
         const auto& mask = section(p, "mask");
         out.mask_source = field<std::string>(mask, "source", "none");
-        if (out.mask_source != "none" && out.mask_source != "subject" && out.mask_source != "alpha")
-            bad("unknown mask source '" + out.mask_source + "' (none, subject, alpha)");
+        if (out.mask_source != "none" && out.mask_source != "alpha")
+            bad("unknown mask source '" + out.mask_source + "' (none, alpha)");
         out.mask_unmasked_weight = field<double>(mask, "unmasked_weight", out.mask_unmasked_weight);
         if (!(out.mask_unmasked_weight >= 0.0) || !(out.mask_unmasked_weight <= 1.0))
             bad("mask unmasked_weight is between 0 and 1");
-        out.mask_model = field<std::string>(mask, "model", out.mask_model);
-        if (out.mask_model.empty()) bad("mask model is the name of a background remover");
     }
     out.sample_baseline = field<bool>(p, "sample_baseline", true);
     out.sample_every_epochs = field<int>(p, "sample_every_epochs", 0);

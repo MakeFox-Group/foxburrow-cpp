@@ -521,8 +521,6 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
         if (ends_with("_preview_decode")) return StageKind::VAE_DECODE;
         if (ends_with("_preview") ||
             ends_with("_validate"))       return StageKind::DENOISE_BASE;
-        // (subject masks: a background removal over the dataset)
-        if (ends_with("_mask"))           return StageKind::BGREMOVE;
         if (ends_with("_export"))         return StageKind::FINALIZE;
         return StageKind::UNKNOWN;
     }

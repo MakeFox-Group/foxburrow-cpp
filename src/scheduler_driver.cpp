@@ -593,21 +593,7 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
         const auto key = job->id() + "@" + std::to_string(job->attempt_id());
         const auto op = "train_" + std::string(family_to_string(job->family())) + "_segment";
         const auto pin = job->pinned_gpu();
-        // A job with subject masks makes them on its own card, with the
-        // burrow's background remover: the card has to permit that stage and
-        // that model as well, or the job would be given a card its mask stage
-        // can never run on and wait there.
-        const auto* train = dynamic_cast<const TrainJob*>(base.get());
-        const bool subject_masks = train && train->train().mask_source == "subject";
-        const auto mask_op = "train_" + std::string(family_to_string(job->family())) + "_mask";
-        const auto may_train = [&](Gpu& card) {
-            if (!lane_allows(card, op, pin)) return false;
-            if (!subject_masks) return true;
-            for (const int lane : card.lane_indices())
-                if ((!pin || *pin == lane) && gpu_op_allowed(lane, mask_op)
-                    && gpu_model_allowed(lane, train->train().mask_model)) return true;
-            return false;
-        };
+        const auto may_train = [&](Gpu& card) { return lane_allows(card, op, pin); };
         const auto eligible = [&](Gpu& card) {
             return card.power_status() == Gpu::Power::Online && !card.defragging()
                 && may_train(card) && !card.training_misfit(key);
@@ -647,10 +633,7 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
         }
         if (!any_allowed) {
             // No card of this burrow may run the job at all (its family's
-            // segments, and for subject masks the mask stage and remover, on
-            // one card). The claim refuses such a request; one that got past
-            // it (a configuration it did not foresee) is answered here, not
-            // left to the stall watchdog.
+            // segments). Answered here, not left to the stall watchdog.
             spdlog::warn("[train-card] job={} attempt={} may run on no card of this burrow", job->id(),
                          job->attempt_id());
             wq.on_job_failed(*base, "accept: no card of this burrow may run this training request");

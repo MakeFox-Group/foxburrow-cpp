@@ -6,10 +6,6 @@
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/diffusion_text_model.hpp"   // the text encoder's shape twin (Anima's `te` target)
 #include "foxburrow/anima_text.hpp"
-#include "foxburrow/bgremover_cache.hpp"   // subject masks (mask.source subject)
-#include "foxburrow/birefnet.hpp"
-#include "foxburrow/image_ops.hpp"
-#include "foxburrow/resource_liveness.hpp"
 #include "foxburrow/cosmos_dit.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_graph_session.hpp"
@@ -1647,159 +1643,6 @@ public:
                      pixel_bytes / 1048576.0, latent_bytes / 1048576.0, text_bytes / 1048576.0,
                      2 * state_bytes / 1048576.0);
     }
-};
-
-// ---------------------------------------------------------------------------
-// Subject masks (mask.source subject): this burrow's background remover over
-// every picture as it is trained (its bucket's crop), before the latents are
-// cached (which drops the pixels). One forward a picture, planned as a
-// background-removal job's forward is; the result is the picture's loss
-// weights on the host (TrainRun::masks). The remover is the stage's model, not
-// the job's base model: its host source is prepared by the stage before it,
-// as a background-removal job's is.
-// ---------------------------------------------------------------------------
-class TrainMaskStage final : public Stage {
-public:
-    TrainMaskStage(JobId job, SchedulingClass scheduling, ModelFamily family, const std::string& remover)
-        : Stage(std::move(job), std::string("train_") + std::string(family_to_string(family)) + "_mask",
-                scheduling, ModelRef{ModelFamily::Unknown, ModelSubkind::Bgremover, remover}) {}
-    // (after the stage that prepares the remover, and after the dataset's)
-    void after(OutputRef ref) { declare_after(std::move(ref)); }
-    StageRole role() const override { return StageRole::Atomic; }
-    std::shared_ptr<ModelBase> prepared_model() const {
-        const auto storage = retain_host_preparation();
-        return storage && storage->owners.size() == 1 ? storage->owners.front() : nullptr;
-    }
-    std::vector<ContentKey> keep_set(const Gpu&) const override {
-        const auto prepared = prepared_model();
-        return prepared ? std::vector<ContentKey>{prepared->key()} : std::vector<ContentKey>{};
-    }
-    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
-        const std::vector<torch::Tensor>&) const override {
-        const auto prepared = prepared_model();
-        if (!prepared) return {};   // (not plannable until the remover's source is prepared)
-        auto plan = bgremover_resource_plan(prepared, card);
-        // The picture as the remover takes it, uploaded by this stage.
-        plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes,
-            aligned_device_tensor_bytes(ResourceLiveness::bytes({1, 3, 1024, 1024}, c10::kHalf)));
-        return {std::move(plan)};
-    }
-    void run(Lane& lane, StageBus&) override {
-        const auto job = train_job_for(*this);
-        const auto& params = job->train();
-        const auto& run = job->run();
-        const auto prepared = prepared_model();
-        if (!prepared) throw std::logic_error("subject masks preceded the background remover's preparation");
-        const auto device = lane.card().device();
-        const torch::Device host(torch::kCPU);
-        const auto count = run->dataset->images.size();
-        // What one picture takes of the host while its mask is made, funded
-        // for the stage: the picture as the remover takes it (fp32 while it
-        // is normalised, twice, and its half copy), the logits, and the
-        // coverage at the picture's own size (fp32 before and after the
-        // resize, and its bytes), for the largest bucket.
-        std::size_t largest_bucket = 0;
-        for (const auto& bucket : run->dataset->buckets)
-            largest_bucket = std::max(largest_bucket,
-                static_cast<std::size_t>(bucket.width) * static_cast<std::size_t>(bucket.height));
-        const std::size_t remover_pixels = 1024 * 1024;
-        const std::size_t transient = remover_pixels * 3 * (2 * sizeof(float) + 2)
-            + remover_pixels * sizeof(float) + largest_bucket * (2 * sizeof(float) + 1);
-        std::optional<ModelPool::HostReservation> working;
-        try {
-            working.emplace(ModelCache::system().pool_for(ModelType::of(model_ref())).reserve_host(transient));
-        } catch (const HostCapacityUnavailable& blocked) {
-            throw std::runtime_error(std::string("host pool could not seat this stage now: subject masks' "
-                "working set of ") + std::to_string(transient >> 20) + " MiB (" + blocked.what() + ")");
-        }
-        double covered = 0.0;
-        int made = 0, held = 0;
-        for (std::size_t index = 0; index < count; ++index) {
-            throw_if_cancelled();
-            // (a held-out picture is measured unmasked: it needs no mask)
-            if (run->dataset->images[index].validation) continue;
-            torch::Tensor pixels;
-            {
-                std::lock_guard lock(run->mu);
-                if (run->masks.size() != count) run->masks.assign(count, {});
-                // (an in-place retry: this picture's mask is already made)
-                if (run->masks[index].defined()) { ++held; continue; }
-                pixels = run->pixels[index];
-            }
-            if (!pixels.defined())
-                throw std::logic_error("a picture's pixels were dropped before its mask was made");
-            const auto input = transfer_prepared_tensor(birefnet_preprocess(pixels, host, c10::kHalf), device);
-            const auto logit = transfer_prepared_tensor(
-                run_bgremove(prepared->key().ref.label, device, input), host);
-            const auto coverage = birefnet_postprocess_alpha(logit, static_cast<int>(pixels.size(0)),
-                                                              static_cast<int>(pixels.size(1)));
-            covered += coverage.to(torch::kFloat32).mean().item<float>() / 255.0;
-            auto mask = mask_loss_weights(coverage, params.mask_unmasked_weight);
-            const bool subject = coverage.max().item<std::uint8_t>() != 0;
-            {
-                std::lock_guard lock(run->mu);
-                run->masks[index] = std::move(mask);
-                // (kept with the masks, so that an attempt which makes only
-                // the rest still knows what the one before it found)
-                run->mask_subject_found = run->mask_subject_found || subject;
-            }
-            ++made;
-            report_step(static_cast<int>(index + 1), static_cast<int>(count));
-        }
-        // (an in-place retry that had nothing left to make says so, and no mean of nothing)
-        if (!made) {
-            spdlog::info("[train] job={} subject masks: all {} already made by this attempt", job->id(), held);
-            return;
-        }
-        // How much of the pictures the masks cover.
-        spdlog::info("[train] job={} subject masks images={} mean_coverage={:.3f} unmasked_weight={} model={}",
-                     job->id(), made, covered / made, params.mask_unmasked_weight, prepared->key().ref.label);
-        // THE REMOVER FOUND NO SUBJECT IN ANY PICTURE: not one pixel of the
-        // whole set. Trained so, the run would count every picture at the
-        // unmasked weight alone and report success; that is not what was
-        // asked for. It is the request's to change (these pictures have no
-        // subject the remover knows: train them without the option), so it is
-        // refused as one, not retried. (A set where SOME pictures have no
-        // subject is trained: those pictures count at the unmasked weight.)
-        // Judged over every mask the run holds, not over what this attempt
-        // made: an attempt that picks up after an in-place retry made only
-        // the rest. From the coverage itself (TrainRun::mask_subject_found),
-        // not from the weights, which at an unmasked weight close to 1 no
-        // longer tell a covered position from an uncovered one.
-        bool any_subject = false;
-        int masks = 0;
-        {
-            std::lock_guard lock(run->mu);
-            any_subject = run->mask_subject_found;
-            for (const auto& mask : run->masks) masks += mask.defined() ? 1 : 0;
-        }
-        if (!any_subject)
-            throw std::runtime_error("invalid training request: mask source subject found no subject in any of "
-                                     "the " + std::to_string(masks) + " pictures; train this set without it");
-    }
-};
-
-class TrainMaskPrepStage final : public Stage {
-public:
-    TrainMaskPrepStage(const std::shared_ptr<TrainMaskStage>& target, OutputRef dataset_prepared)
-        : Stage(target->job_id(), target->op_tag() + "_load", target->sched_class(), target->model_ref()),
-          target_(target) {
-        declare_after(dataset_prepared);
-    }
-    StageRole role() const override { return StageRole::Prep; }
-    bool prep_is_warm() const override { return global_bgremover_cache().is_warm(model_ref().label); }
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    std::vector<StageResourcePlan> resource_plans(const Gpu&,
-        const std::vector<torch::Tensor>&) const override { return {host_plan("train-mask-preparation")}; }
-    void run(Lane&, StageBus&) override {
-        const auto target = target_.lock();
-        if (!target) throw std::logic_error("mask preparation lost its target stage");
-        auto storage = std::make_shared<PreparedHostStorage>();
-        storage->owners.push_back(global_bgremover_cache().prepare(model_ref().label, c10::kHalf));
-        target->set_host_preparation(std::move(storage));
-    }
-private:
-    std::weak_ptr<TrainMaskStage> target_;
 };
 
 // ---------------------------------------------------------------------------
@@ -5239,22 +5082,7 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
     const int prep = push_host(std::make_shared<TrainPrepStage>(ctx.job_id, scheduling, ref(denoiser),
                                                                 OutputRef{load, 0}));
     std::vector<OutputRef> caches;
-    // Subject masks are made from the pictures' pixels, which the latent
-    // caches drop: those wait for the mask stage, and the segments for it
-    // through them. (The mask stages carry the remover as their model, not
-    // the base model's identity: pushed as they are.)
-    OutputRef pixels_ready{prep, 0};
-    // (not for a run resumed with every step already taken: only its last
-    // previews and measurement remain, and neither reads a mask)
-    if (train_.mask_source == "subject" && resume_step_ < static_cast<std::int64_t>(dataset.steps.size())) {
-        auto mask = std::make_shared<TrainMaskStage>(ctx.job_id, scheduling, family(), train_.mask_model);
-        const int mask_prep = static_cast<int>(stages.size());
-        stages.push_back(std::make_shared<TrainMaskPrepStage>(mask, OutputRef{prep, 0}));
-        mask->after(OutputRef{mask_prep, 0});
-        pixels_ready = OutputRef{static_cast<int>(stages.size()), 0};
-        stages.push_back(std::move(mask));
-        caches.push_back(pixels_ready);
-    }
+    const OutputRef pixels_ready{prep, 0};
     for (std::size_t bucket = 0; bucket < dataset.buckets.size(); ++bucket) {
         const auto& shape = dataset.buckets[bucket];
         caches.push_back({anima

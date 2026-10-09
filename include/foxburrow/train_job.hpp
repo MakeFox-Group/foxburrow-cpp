@@ -231,12 +231,12 @@ struct TrainParams {
     // full where its mask is set and at `mask_unmasked_weight` elsewhere, so a
     // run learns what the mask covers and little of the rest.
     //   none     no mask (the default): the loss as it always was, bit for bit.
-    //   subject  the mask is this burrow's background remover run on the
-    //            picture as it is trained (the bucket's crop): the subject is
-    //            learned, the background is not.
     //   alpha    the mask is the picture's own alpha channel: what its maker
     //            left transparent is not learned. A picture without one is
-    //            trained whole.
+    //            trained whole. (A bot that wants the subject learned and not
+    //            the background has its pictures' backgrounds removed as
+    //            ordinary jobs, on any burrow, and sends the result as their
+    //            alpha: the burrow that trains makes no mask itself.)
     // A mask is a weight per latent position, the same for every channel: the
     // mean of the mask over that position's 8x8 pixels, then
     // unmasked + (1 - unmasked) * that. The loss is the plain mean over all
@@ -245,7 +245,6 @@ struct TrainParams {
     // Validation is measured unmasked, on the whole held-out picture.
     std::string mask_source = "none";
     double mask_unmasked_weight = 0.1;
-    std::string mask_model = "RMBG-2.0";   // the background remover of mask.source subject
     bool masked() const { return mask_source != "none"; }
     std::vector<TrainSample> samples;
     bool sample_baseline = true;           // also render every sample without the adapter
@@ -410,9 +409,6 @@ struct TrainRun {
     // unmasked) * coverage. An undefined entry is a picture trained whole
     // (alpha: it has no alpha channel). Flipped at the step when the latent is.
     std::vector<torch::Tensor> masks;
-    // Subject masks: whether the remover found any subject at all, in any
-    // picture masked so far (a set in which it finds none is refused).
-    bool mask_subject_found = false;
     std::shared_ptr<const PreparedSdxlPrompts> sdxl_prompts;   // token preparation of every caption
     // Per image per caption variant; index caption_variants is the empty caption.
     struct TextRow { torch::Tensor sequence, pooled, extra; };

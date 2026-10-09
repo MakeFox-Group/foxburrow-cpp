@@ -212,6 +212,10 @@ void publish_train_checkpoint(const TrainCheckpoint& checkpoint) {
     if (EventBus* bus = current_event_bus()) bus->publish(checkpoint);
 }
 
+void publish_train_validation(const TrainValidation& validation) {
+    if (EventBus* bus = current_event_bus()) bus->publish(validation);
+}
+
 void add_lora_apply_us(std::int64_t us) {
     if (t_load_active && us > 0) t_lora_apply_us += us;
 }

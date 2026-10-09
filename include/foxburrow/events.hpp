@@ -508,6 +508,21 @@ struct TrainCheckpoint {
     std::size_t   bytes = 0;
 };
 
+// The loss a training job measured on its held-out images with its adapters
+// as they stand at `step` ("base" is the untrained model): the mean squared
+// error over those images at each of `levels` (fixed noise, the same every
+// time, so the figures of one job compare), and the mean of those. Surfaced
+// as a `train_validation` frame.
+struct TrainValidation {
+    std::string   job_id;
+    std::uint64_t attempt_id = 0;
+    std::string   tag;                // "base", "epoch<N>", "final"
+    std::int64_t  step = 0;
+    int           images = 0;
+    double        loss = 0.0;
+    std::vector<double> levels, losses;
+};
+
 // Emitted when a stage loads a model component onto its GPU — surfaced to the bot/web as a
 // "loading <component>" pseudo-stage (e.g. "loading checkpoint" for the cold disk read, "loading
 // UNet"/"VAE" for the H2D) so the otherwise-frozen card shows what it's loading instead of a 30-60s

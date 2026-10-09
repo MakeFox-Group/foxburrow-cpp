@@ -312,7 +312,8 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     // (The bucket range is stated for `resolution` and scaled down to the
     // others, and the base model is planned at it: it is the largest.)
     if (!out.resolutions.empty() && out.resolution != largest)
-        throw std::runtime_error("invalid training request: resolution, beside resolutions, is the largest of them");
+        throw std::runtime_error("invalid training request: resolution, named beside resolutions, must be the "
+                                 "largest of them");
     if (out.resolutions.empty()) out.resolutions.push_back(out.resolution);
     out.flip = field<bool>(p, "flip", out.flip);
     out.seed = field<std::uint64_t>(p, "seed", 0);
@@ -436,6 +437,22 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     const auto bad = [](const std::string& what) {
         throw std::runtime_error("invalid training request: " + what);
     };
+    {
+        const auto& validation = section(p, "validation");
+        out.validation_images = field<int>(validation, "images", 0);
+        if (out.validation_images < 0 || out.validation_images > 64) bad("validation images out of range (0 to 64)");
+        if (const auto levels = validation.find("levels"); levels != validation.end() && !levels->is_null()) {
+            if (!levels->is_array() || levels->empty() || levels->size() > 16)
+                bad("validation levels is a list of one to sixteen noise levels");
+            out.validation_levels.clear();
+            for (const auto& level : *levels) {
+                if (!level.is_number()) bad("validation levels is a list of numbers");
+                const double value = level.get<double>();
+                if (!(value > 0.0) || !(value < 1.0)) bad("a validation level is above 0 and below 1");
+                out.validation_levels.push_back(value);
+            }
+        }
+    }
     out.sample_baseline = field<bool>(p, "sample_baseline", true);
     out.sample_every_epochs = field<int>(p, "sample_every_epochs", 0);
     if (const auto samples = p.find("samples"); samples != p.end() && samples->is_array()) {
@@ -613,7 +630,7 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
     // decodes the file once for all of them.
     // (a request built in code, not parsed, names its one resolution only)
     const auto resolutions = params.resolutions.empty() ? std::vector<int>{params.resolution} : params.resolutions;
-    std::size_t manifest_images = 0;
+    std::vector<TrainImage> sources;
     for (const auto& entry : manifest["images"]) {
         TrainImage image;
         image.offset = field<std::uint64_t>(entry, "offset", 0);
@@ -640,16 +657,41 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
             throw std::runtime_error("invalid training dataset: image dimensions are out of range");
         if (image.repeats < 0 || image.repeats > 1000)
             throw std::runtime_error("invalid training dataset: image repeats are out of range");
-        image.source = static_cast<int>(manifest_images++);
+        image.source = static_cast<int>(sources.size());
+        sources.push_back(std::move(image));
+    }
+    if (sources.empty()) throw std::runtime_error("invalid training dataset: no images");
+    if (static_cast<int>(sources.size()) > training_tuning().max_images)
+        throw std::runtime_error("invalid training dataset: more than "
+            + std::to_string(training_tuning().max_images) + " images");
+    // THE HELD-OUT IMAGES: validation_images of the training images, drawn by
+    // the seed. They are measured at the request's own resolution only, so
+    // each is one entry whatever the resolutions trained at.
+    if (params.validation_images > 0) {
+        std::vector<std::size_t> candidates;
+        for (std::size_t index = 0; index < sources.size(); ++index)
+            if (!sources[index].regularisation) candidates.push_back(index);
+        if (candidates.size() <= static_cast<std::size_t>(params.validation_images))
+            throw std::runtime_error("invalid training request: validation.images ("
+                + std::to_string(params.validation_images) + ") leaves no image to train on (the dataset has "
+                + std::to_string(candidates.size()) + ")");
+        std::mt19937_64 rng(mix(params.seed ^ 0x7a11da7e5e7ULL));
+        std::shuffle(candidates.begin(), candidates.end(), rng);
+        for (int held = 0; held < params.validation_images; ++held)
+            sources[candidates[static_cast<std::size_t>(held)]].validation = true;
+    }
+    for (auto& image : sources) {
+        if (image.validation) {
+            image.resolution = params.resolution;
+            dataset.validation.push_back(static_cast<int>(dataset.images.size()));
+            dataset.images.push_back(image);
+            continue;
+        }
         for (const int resolution : resolutions) {
             image.resolution = resolution;
             dataset.images.push_back(image);
         }
     }
-    if (dataset.images.empty()) throw std::runtime_error("invalid training dataset: no images");
-    if (static_cast<int>(manifest_images) > training_tuning().max_images)
-        throw std::runtime_error("invalid training dataset: more than "
-            + std::to_string(training_tuning().max_images) + " images");
 
     // SDXL's UNet halves the latent three times, so pixels are on a 64 grid;
     // Anima patches a /8 latent by 2, so pixels are on a 16 grid.
@@ -688,7 +730,7 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
     std::int64_t training_uses = 0;
     for (std::size_t index = 0; index < dataset.images.size(); ++index) {
         const auto& image = dataset.images[index];
-        if (image.regularisation) continue;
+        if (image.regularisation || image.validation) continue;
         uses[index] = image.repeats > 0 ? image.repeats : params.repeats;
         training_uses += uses[index];
     }

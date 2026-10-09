@@ -1430,8 +1430,11 @@ public:
                     + " does not have its manifest dimensions");
             auto resized = (decoded.size(0) == image.resized_height && decoded.size(1) == image.resized_width)
                 ? decoded : lanczos_resize_u8(decoded, image.resized_height, image.resized_width);
+            // (A copy of its own, of the bucket's size: a crop of rows alone,
+            // or none, would otherwise be a view that keeps the whole picture
+            // alive beside the working set funded for it.)
             pixels[index] = resized.narrow(0, image.crop_top, bucket.height)
-                                   .narrow(1, image.crop_left, bucket.width).contiguous();
+                                   .narrow(1, image.crop_left, bucket.width).clone(at::MemoryFormat::Contiguous);
             variants[index] = train_caption_variants(params, image, index);
             report_step(static_cast<int>(index + 1), static_cast<int>(dataset.images.size()));
         }
@@ -1496,6 +1499,8 @@ public:
                 const auto row = [&](std::size_t windows) {
                     return (windows * 77 * 2048 + 1280) * latent_element;
                 };
+                // (One row per entry's variant: entries with the same text
+                // share a row in the cache, so this is the most it holds.)
                 std::size_t rows = 1;
                 for (const auto& image_variants : variants) rows += image_variants.size();
                 text_bytes = rows * row(static_cast<std::size_t>(params.max_chunks));
@@ -2953,6 +2958,295 @@ private:
     bool text_encoders_;
 };
 
+// ---------------------------------------------------------------------------
+// Held-out validation: the loss on the images kept out of training
+// (TrainParams::validation_images), at fixed noise levels with fixed noise,
+// with the adapter as it stands (or without it for the baseline). One forward
+// per image and level, nothing recorded.
+// ---------------------------------------------------------------------------
+
+// The seed of one held-out entry's noise at one level: the same in every
+// measurement of a job, so its figures compare.
+std::uint64_t validation_seed(const TrainParams& params, int entry, std::size_t level) {
+    return params.seed ^ (0x9e3779b97f4a7c15ULL * (static_cast<std::uint64_t>(entry) * 131ULL + level + 1));
+}
+
+// The plain squared error of one step's inputs: what validation reports,
+// whatever loss and weighting the request trains with.
+at::Tensor validation_error(const StepObjective& objective, const StepInputs& inputs) {
+    const auto noised = train::noise_inputs(objective.kind, inputs[kStepClean], inputs[kStepNoise],
+                                            inputs[kStepSigma], objective.input_dtype);
+    const auto prediction = objective.predict(noised.input, inputs);
+    return (prediction.to(at::kFloat) - noised.target).square().mean();
+}
+
+// The held-out entries with the latents the caches made for them.
+struct ValidationImage {
+    int entry = 0;
+    torch::Tensor latent;
+};
+
+std::vector<ValidationImage> validation_images(const TrainRun& run) {
+    std::vector<ValidationImage> images;
+    for (const int entry : run.dataset->validation) {
+        const auto& latent = run.latents.at(static_cast<std::size_t>(entry));
+        if (!latent.defined()) throw std::logic_error("a held-out image was validated before its latent was cached");
+        images.push_back({entry, latent});
+    }
+    return images;
+}
+
+// Reports one measurement: `sums` holds, per level, the summed error of the
+// held-out images on the card.
+void publish_validation(const TrainJob& job, const std::string& tag, const std::vector<at::Tensor>& sums,
+                        std::size_t images) {
+    TrainValidation validation;
+    validation.job_id = job.id();
+    validation.attempt_id = job.attempt_id();
+    validation.tag = tag;
+    validation.images = static_cast<int>(images);
+    validation.levels = job.train().validation_levels;
+    for (const auto& sum : sums) {
+        const double loss = static_cast<double>(sum.item<float>()) / static_cast<double>(std::max<std::size_t>(1, images));
+        if (!std::isfinite(loss)) throw std::runtime_error("training validation produced a non-finite loss");
+        validation.losses.push_back(loss);
+        validation.loss += loss / static_cast<double>(sums.size());
+    }
+    {
+        std::lock_guard lock(job.run()->mu);
+        validation.step = job.run()->state.step;
+    }
+    std::string per_level;
+    for (std::size_t level = 0; level < validation.losses.size(); ++level)
+        per_level += fmt::format(" {:.2f}:{:.5f}", validation.levels[level], validation.losses[level]);
+    spdlog::info("[train] job={} validation {} step={} images={} loss={:.5f} (by level{})", job.id(), tag,
+                 validation.step, validation.images, validation.loss, per_level);
+    publish_train_validation(validation);
+}
+
+class SdxlTrainValidateStage final : public Stage {
+public:
+    SdxlTrainValidateStage(JobId job, SchedulingClass scheduling, ModelRef model,
+                           const std::vector<OutputRef>& after, std::string tag, bool baseline, bool text_encoders)
+        : Stage(std::move(job), "train_sdxl_validate", scheduling, std::move(model)),
+          tag_(std::move(tag)), baseline_(baseline), text_encoders_(text_encoders) {
+        for (const auto& ref : after) declare_after(ref);
+    }
+    StageRole role() const override { return StageRole::Atomic; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return identity_keys(*this, sdxl_training_components(text_encoders_));
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        const auto job = train_job_for(*this);
+        const auto& params = job->train();
+        const auto& dataset = *job->run()->dataset;
+        const auto request = train_request(*job);
+        const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
+        if (!prepared || (!prepared->unet_representation && !prepared->unet_blocks)) return {};
+        bool weighted = false;
+        TrainState layout;
+        {
+            std::lock_guard lock(job->run()->mu);
+            const auto& run = *job->run();
+            if (!run.state.initialised) return {};
+            if (text_encoders_) {
+                if (!run.sdxl_prompts) return {};
+                weighted = sdxl_prompts_weighted(*run.sdxl_prompts);
+            }
+            layout.slots = run.state.slots;
+            layout.adapters = run.state.adapters;
+            layout.numel = run.state.numel;
+        }
+        // One forward of one image at a time: the shapes are the held-out
+        // images' buckets.
+        std::set<std::pair<int, int>> shapes;
+        std::string shape_key;
+        for (const int entry : dataset.validation) {
+            const auto& bucket = dataset.buckets[static_cast<std::size_t>(
+                dataset.images[static_cast<std::size_t>(entry)].bucket)];
+            if (shapes.emplace(bucket.width, bucket.height).second)
+                shape_key += ":" + std::to_string(bucket.width) + "x" + std::to_string(bucket.height);
+        }
+        const std::int64_t tokens = kClipTokens * params.max_chunks;
+        const auto key = card.uuid() + ":train-validate:" + request.prepared_sdxl->commitment() + shape_key
+            + ":" + std::to_string(tokens) + ":" + std::to_string(baseline_)
+            + ":" + std::to_string(text_encoders_) + ":" + std::to_string(weighted)
+            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
+            + ":" + std::to_string(at::globalContext().deterministicCuDNN())
+            + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
+        return cached_resource_plans(key, [&] {
+            StageResourcePlan plan;
+            auto model = sdxl_unet_plan_model(*prepared, card, plan);
+            plan.representation = "sdxl-train-validate:" + plan.representation;
+            plan.forward_count = static_cast<std::uint64_t>(dataset.validation.size() * params.validation_levels.size());
+            const auto dtype = prepared->inference_dtype;
+            SdxlClipShapes clips;
+            if (text_encoders_) {
+                clips = make_sdxl_clip_shapes(dtype);
+                add_sdxl_clip_residency(plan, *prepared, card, sdxl_clip_keys(*this));
+                plan.representation += ":te=1";
+            }
+            const auto modules = train::adapter_modules(train::TrainModules{&*model,
+                text_encoders_ ? &*clips.clip_l : nullptr, text_encoders_ ? &*clips.clip_g : nullptr}, layout);
+            torch::NoGradGuard no_grad;
+            StockReductionMirror reductions;
+            MetaAllocationTraceScope trace(512, true);
+            MetaOperatorPlanningScope operators(card.cuda_index(), plan,
+                fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
+            const auto meta = at::TensorOptions().device(at::kMeta);
+            train::DeviceState device;
+            train::AdapterTable table;
+            if (!baseline_) {
+                device.params = at::empty({layout.numel}, meta.dtype(at::kFloat));
+                table = train::bind_adapters(layout, device, modules, dtype);
+            }
+            train::AdapterScope scope(baseline_ ? nullptr : &table);
+            const auto objective = text_encoders_
+                ? sdxl_text_objective(model, clips.clip_l, clips.clip_g, prepared->checkpoint->v_pred, dtype, weighted)
+                : sdxl_objective(model, prepared->checkpoint->v_pred, dtype);
+            // The sum the stage keeps on the card for each level.
+            const auto sum = at::empty({}, meta.dtype(at::kFloat));
+            for (const auto& [width, height] : shapes) {
+                const std::int64_t h = height / 8, w = width / 8;
+                StepInputs inputs{at::empty({1, 4, h, w}, meta.dtype(at::kFloat)),    // latents
+                                  at::empty({1, 4, h, w}, meta.dtype(at::kFloat)),    // noise
+                                  at::empty({1}, meta.dtype(at::kFloat)),             // sigma
+                                  at::empty({1}, meta.dtype(at::kFloat))};            // weight
+                if (text_encoders_) {
+                    const std::int64_t rows = params.max_chunks;
+                    // In SdxlTextStepInput order.
+                    inputs.push_back(at::empty({rows, kClipTokens}, meta.dtype(at::kLong)));       // CLIP-L ids
+                    inputs.push_back(at::empty({rows, kClipTokens}, meta.dtype(at::kLong)));       // CLIP-G ids
+                    inputs.push_back(at::empty({rows, kClipTokens, 1}, meta.dtype(dtype)));        // end-of-text mask
+                    inputs.push_back(at::empty({rows, kClipTokens, 2}, meta.dtype(at::kFloat)));   // token weights
+                    inputs.push_back(make_size_cond(torch::Device(at::kMeta), height, width, 0, 0, height, width));
+                    inputs.push_back(at::empty({1}, meta.dtype(at::kFloat)));                      // timestep
+                } else {
+                    // In SdxlStepInput order.
+                    inputs.push_back(at::empty({1, tokens, 2048}, meta.dtype(dtype)));             // context
+                    inputs.push_back(make_added_cond(at::empty({1, 1280}, meta.dtype(dtype)), height, width, 0, 0,
+                                                     height, width).to(dtype));                    // added
+                    inputs.push_back(at::empty({1}, meta.dtype(at::kFloat)));                      // timestep
+                }
+                [[maybe_unused]] const auto total = sum + validation_error(objective, inputs);
+            }
+            const auto separated = plan.library_workspace_bytes;
+            plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
+            plan.workspace_reuse_bytes = trace.graph_pool_bytes();
+            plan.complete = true;
+            return std::vector<StageResourcePlan>{std::move(plan)};
+        });
+    }
+    void run(Lane& lane, StageBus&) override {
+        const auto job = train_job_for(*this);
+        const auto& params = job->train();
+        const auto& run = job->run();
+        const auto& dataset = *run->dataset;
+        auto request = train_request(*job);
+        auto* pipeline = sdxl_pipeline_for(lane, request);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        SDXLPipeline::HandleScope handles{pipeline};
+        const auto prepared = request.prepared_sdxl->snapshot();
+        if (!prepared) throw std::logic_error("training validation lost its prepared base model");
+        const auto device = pipeline->device();
+        const auto dtype = pipeline->inference_dtype();
+        ResidentSdxlUnet resident(*pipeline);
+        auto& unet = resident.unet();
+        std::optional<ResidentSdxlClips> clips;
+        if (text_encoders_) clips.emplace(*pipeline);
+
+        TrainState host;
+        std::shared_ptr<const PreparedSdxlPrompts> prompts;
+        std::vector<ValidationImage> images;
+        std::vector<TrainRun::TextRow> text;      // cached text encoders: each image's first caption variant
+        std::vector<std::string> captions;        // text encoders in the stage: its text
+        {
+            std::lock_guard lock(run->mu);
+            host = run->state;
+            images = validation_images(*run);
+            for (const auto& image : images) {
+                const auto entry = static_cast<std::size_t>(image.entry);
+                if (clips) captions.push_back(run->caption_variants.at(entry).at(0));
+                else text.push_back(run->text.at(entry).at(0));
+            }
+            if (clips) prompts = run->sdxl_prompts;
+        }
+        if (clips && !prompts) throw std::logic_error("training validation lost its tokenised captions");
+        const bool v_prediction = prepared->checkpoint->v_pred;
+        torch::NoGradGuard no_grad;
+        StockReductionMirror reductions;
+        train::DeviceState state;
+        train::AdapterTable table;
+        if (!baseline_) {
+            state.params = transfer_prepared_tensor(train::inference_params(params.optimizer, host), device);
+            const train::TrainModules models{&*unet, clips ? &*clips->clip_l() : nullptr,
+                                             clips ? &*clips->clip_g() : nullptr};
+            table = train::bind_adapters(host, state, train::adapter_modules(models, host), dtype);
+        }
+        train::AdapterScope scope(baseline_ ? nullptr : &table);
+        const auto objective = clips
+            ? sdxl_text_objective(unet, clips->clip_l(), clips->clip_g(), v_prediction, dtype,
+                                  sdxl_prompts_weighted(*prompts))
+            : sdxl_objective(unet, v_prediction, dtype);
+
+        DDPMSchedule schedule;
+        if (prepared->checkpoint->ztsnr) {
+            schedule.sigmas = rescale_zero_terminal_snr_sigmas(schedule.sigmas);
+            schedule.log_sigmas = torch::log(schedule.sigmas);
+        }
+        const std::int64_t tokens = kClipTokens * params.max_chunks;
+        const auto fp32 = at::TensorOptions().device(device).dtype(at::kFloat);
+        std::vector<at::Tensor> sums;
+        const int forwards = static_cast<int>(images.size() * params.validation_levels.size());
+        int done = 0;
+        for (std::size_t level = 0; level < params.validation_levels.size(); ++level) {
+            // A level is a share of the model's thousand training timesteps.
+            const int t = std::clamp(static_cast<int>(params.validation_levels[level] * DDPMSchedule::num_timesteps),
+                                     0, DDPMSchedule::num_timesteps - 1);
+            const float sigma = schedule.sigmas[t].item<float>();
+            auto sum = at::zeros({}, fp32);
+            for (std::size_t index = 0; index < images.size(); ++index) {
+                throw_if_cancelled();
+                const auto& image = dataset.images[static_cast<std::size_t>(images[index].entry)];
+                const auto& bucket = dataset.buckets[static_cast<std::size_t>(image.bucket)];
+                const auto clean = transfer_prepared_tensor(images[index].latent.unsqueeze(0), device).to(at::kFloat);
+                auto generator = make_job_generator(device, validation_seed(params, images[index].entry, level));
+                StepInputs inputs{clean, at::randn(clean.sizes(), generator, fp32), at::full({1}, sigma, fp32),
+                                  at::ones({1}, fp32)};
+                if (clips) {
+                    const auto rows = sdxl_token_rows(*prompts, {captions[index]}, params.max_chunks);
+                    // In SdxlTextStepInput order.
+                    inputs.push_back(transfer_prepared_tensor(rows.ids_l, device));
+                    inputs.push_back(transfer_prepared_tensor(rows.ids_g, device));
+                    inputs.push_back(transfer_prepared_tensor(rows.eos.to(dtype), device));
+                    inputs.push_back(transfer_prepared_tensor(rows.emphasis, device));
+                    inputs.push_back(make_size_cond(device, image.height, image.width, image.crop_top,
+                                                    image.crop_left, bucket.height, bucket.width));
+                } else {
+                    // In SdxlStepInput order.
+                    const auto context = transfer_prepared_tensor(text[index].sequence.unsqueeze(0), device).to(dtype);
+                    if (context.size(1) != tokens)
+                        throw std::logic_error("cached caption does not have the training sequence length");
+                    inputs.push_back(context);
+                    inputs.push_back(make_added_cond(
+                        transfer_prepared_tensor(text[index].pooled.unsqueeze(0), device), image.height, image.width,
+                        image.crop_top, image.crop_left, bucket.height, bucket.width).to(dtype));
+                }
+                inputs.push_back(at::full({1}, static_cast<float>(t), fp32));   // timestep
+                sum = sum + validation_error(objective, inputs);
+                report_step(++done, forwards);
+            }
+            sums.push_back(sum);
+        }
+        publish_validation(*job, tag_, sums, images.size());
+    }
+private:
+    std::string tag_;
+    bool baseline_;
+    bool text_encoders_;
+};
+
 class SdxlTrainSampleDecodeStage final : public Stage {
 public:
     SdxlTrainSampleDecodeStage(JobId job, SchedulingClass scheduling, ModelRef model,
@@ -3946,6 +4240,186 @@ private:
     mutable AnimaEncoderResidencyMemo encoder_residency_;
 };
 
+// Held-out validation (see SdxlTrainValidateStage): a level is the noise
+// level itself.
+class AnimaTrainValidateStage final : public Stage {
+public:
+    AnimaTrainValidateStage(JobId job, SchedulingClass scheduling, ModelRef model,
+                            const std::vector<OutputRef>& after, std::string tag, bool baseline, bool text_encoder)
+        : Stage(std::move(job), "train_anima_validate", scheduling, std::move(model)),
+          tag_(std::move(tag)), baseline_(baseline), text_encoder_(text_encoder) {
+        for (const auto& ref : after) declare_after(ref);
+    }
+    StageRole role() const override { return StageRole::Atomic; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return identity_keys(*this, anima_training_components(text_encoder_));
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        const auto job = train_job_for(*this);
+        const auto& params = job->train();
+        const auto& dataset = *job->run()->dataset;
+        const auto host = anima_host(*this);
+        if (!host || !host->anima_dit_weights || !host->anima_dit_weights->snapshot()) return {};
+        const bool llm = train::anima_text_in_step(params);
+        const bool te = text_encoder_;
+        std::optional<StageResourcePlan> encoder;
+        if (te) {
+            encoder = anima_text_encoder_residency(*this, card, *host, encoder_residency_);
+            if (!encoder) return {};
+        }
+        // One forward of one image at a time: every distinct geometry among
+        // the held-out images (its bucket and, with the context computed in
+        // the stage, its caption's text lengths).
+        struct Geometry {
+            int width = 0, height = 0;
+            AnimaTextLengths lengths{0, 0};
+            bool operator<(const Geometry& other) const {
+                return std::tie(width, height, lengths) < std::tie(other.width, other.height, other.lengths);
+            }
+        };
+        std::set<Geometry> geometries;
+        TrainState layout;
+        {
+            std::lock_guard lock(job->run()->mu);
+            const auto& run = *job->run();
+            if (!run.state.initialised) return {};
+            if (llm && !run.anima_prompts) return {};
+            layout.slots = run.state.slots;
+            layout.adapters = run.state.adapters;
+            layout.numel = run.state.numel;
+            for (const int entry : dataset.validation) {
+                const auto& bucket = dataset.buckets[static_cast<std::size_t>(
+                    dataset.images[static_cast<std::size_t>(entry)].bucket)];
+                Geometry geometry{bucket.width, bucket.height, {0, 0}};
+                if (llm)
+                    geometry.lengths = anima_text_lengths(*run.anima_prompts,
+                        run.anima_variant_prompt.at(static_cast<std::size_t>(entry)).at(0));
+                geometries.insert(geometry);
+            }
+        }
+        std::string geometry_key;
+        for (const auto& geometry : geometries)
+            geometry_key += ":" + std::to_string(geometry.width) + "x" + std::to_string(geometry.height)
+                + "," + std::to_string(geometry.lengths.first) + "," + std::to_string(geometry.lengths.second);
+        const auto request = train_request(*job, this);
+        auto cached = cached_resource_plans(anima_plan_key(card, *host, "train-validate" + geometry_key
+            + ":" + std::to_string(baseline_) + ":llm=" + std::to_string(llm) + ":te=" + std::to_string(te)), [&] {
+            // (the text encoder's shape twin: outside the replay, as in the
+            // segment's plan)
+            Qwen3Model qwen{nullptr};
+            if (te) qwen = make_diffusion_qwen3_shape(ModelFamily::Anima, c10::kBFloat16);
+            AnimaPipeline::ComponentPlanRequest components;
+            components.label = op_tag() + (te ? ":te=1" : "");
+            components.dit = true;
+            components.resident_only = true;
+            components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, AnimaPipeline::InpaintConditioning&) {
+                auto dit = pipeline.load_dit();
+                const auto meta = at::TensorOptions().device(at::kMeta);
+                StockReductionMirror reductions;
+                train::DeviceState device;
+                train::AdapterTable table;
+                if (!baseline_) {
+                    device.params = at::empty({layout.numel}, meta.dtype(at::kFloat));
+                    table = train::bind_adapters(layout, device, train::adapter_modules(
+                        train::TrainModules{&*dit, nullptr, nullptr, te ? &*qwen : nullptr}, layout), at::kBFloat16);
+                }
+                train::AdapterScope scope(baseline_ ? nullptr : &table);
+                const auto objective = llm ? anima_text_objective(dit, te ? &qwen : nullptr) : anima_objective(dit);
+                // The sum the stage keeps on the card for each level.
+                auto sum = at::empty({}, meta.dtype(at::kFloat));
+                for (const auto& geometry : geometries) {
+                    const std::int64_t h = geometry.height / 8, w = geometry.width / 8;
+                    StepInputs inputs{at::empty({1, 16, h, w}, meta.dtype(at::kFloat)),       // x0
+                                      at::empty({1, 16, h, w}, meta.dtype(at::kFloat)),       // noise
+                                      at::empty({1}, meta.dtype(at::kFloat)),                 // sigma
+                                      at::empty({1}, meta.dtype(at::kFloat))};                // weight
+                    if (llm) append_meta_text_rows(inputs, geometry.lengths, te);
+                    else inputs.push_back(at::empty({1, 512, 1024}, meta.dtype(at::kBFloat16)));   // context
+                    sum = sum + validation_error(objective, inputs);
+                }
+                output = sum;
+            };
+            auto plans = AnimaPipeline::component_plans(*this, card, request, 0, 0, components);
+            for (auto& plan : plans)
+                plan.forward_count = static_cast<std::uint64_t>(dataset.validation.size()
+                                                                * params.validation_levels.size());
+            return plans;
+        });
+        if (encoder) cached = with_anima_text_encoder(std::move(cached), *encoder);
+        return with_anima_dit_weights(std::move(cached), *host);
+    }
+    void run(Lane& lane, StageBus&) override {
+        const auto job = train_job_for(*this);
+        const auto& params = job->train();
+        const auto& run = job->run();
+        auto request = train_request(*job, this);
+        auto* pipeline = anima_pipeline_for(lane, request);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        const auto release = c10::make_scope_exit([pipeline] { pipeline->release_dit_handle(); });
+        auto dit = pipeline->load_dit();
+        SharedModuleGuard guard(pipeline->dit_mutex(), pipeline->device(), SharedModuleGuard::Mode::Shared);
+        record_module_stream(*dit, pipeline->device());
+        const auto device = pipeline->device();
+        const auto dtype = pipeline->inference_dtype();
+        const bool llm = train::anima_text_in_step(params);
+        std::optional<ResidentAnimaQwen> encoder;
+        if (text_encoder_) encoder.emplace(*pipeline);
+        Qwen3Model* qwen = encoder ? &encoder->qwen() : nullptr;
+        TrainState host;
+        std::vector<ValidationImage> images;
+        std::vector<TrainRun::AnimaTextRow> text_rows;   // the context computed here: each image's first caption variant
+        std::vector<torch::Tensor> contexts;             // the cached context of the same
+        {
+            std::lock_guard lock(run->mu);
+            host = run->state;
+            images = validation_images(*run);
+            for (const auto& image : images) {
+                const auto entry = static_cast<std::size_t>(image.entry);
+                if (llm) text_rows.push_back(run->anima_text_rows.at(run->anima_variant_prompt.at(entry).at(0)));
+                else contexts.push_back(run->text.at(entry).at(0).sequence);
+            }
+        }
+        torch::NoGradGuard no_grad;
+        StockReductionMirror reductions;
+        train::DeviceState state;
+        train::AdapterTable table;
+        if (!baseline_) {
+            state.params = transfer_prepared_tensor(train::inference_params(params.optimizer, host), device);
+            table = train::bind_adapters(host, state, train::adapter_modules(
+                train::TrainModules{&*dit, nullptr, nullptr, qwen ? &**qwen : nullptr}, host), dtype);
+        }
+        train::AdapterScope scope(baseline_ ? nullptr : &table);
+        const auto objective = llm ? anima_text_objective(dit, qwen) : anima_objective(dit);
+        const auto fp32 = at::TensorOptions().device(device).dtype(at::kFloat);
+        std::vector<at::Tensor> sums;
+        const int forwards = static_cast<int>(images.size() * params.validation_levels.size());
+        int done = 0;
+        for (std::size_t level = 0; level < params.validation_levels.size(); ++level) {
+            const auto sigma = static_cast<float>(params.validation_levels[level]);
+            auto sum = at::zeros({}, fp32);
+            for (std::size_t index = 0; index < images.size(); ++index) {
+                throw_if_cancelled();
+                const auto clean = transfer_prepared_tensor(images[index].latent.unsqueeze(0), device).to(at::kFloat);
+                auto generator = make_job_generator(device, validation_seed(params, images[index].entry, level));
+                StepInputs inputs{clean, at::randn(clean.sizes(), generator, fp32), at::full({1}, sigma, fp32),
+                                  at::ones({1}, fp32)};
+                if (llm) append_text_rows(inputs, text_rows[index], device);
+                else inputs.push_back(transfer_prepared_tensor(contexts[index].unsqueeze(0), device).to(dtype));
+                sum = sum + validation_error(objective, inputs);
+                report_step(++done, forwards);
+            }
+            sums.push_back(sum);
+        }
+        publish_validation(*job, tag_, sums, images.size());
+    }
+private:
+    std::string tag_;
+    bool baseline_;
+    bool text_encoder_;
+    mutable AnimaEncoderResidencyMemo encoder_residency_;
+};
+
 class AnimaTrainSampleDecodeStage final : public Stage {
 public:
     AnimaTrainSampleDecodeStage(JobId job, SchedulingClass scheduling, ModelRef model,
@@ -4412,6 +4886,17 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
         }
         return denoises;
     };
+    // The loss on the held-out images, measured wherever a preview set is
+    // due: one stage, which the next segment waits for like a preview.
+    const bool validates = !dataset.validation.empty();
+    const auto validation = [&](const std::vector<OutputRef>& after, const std::string& tag, bool baseline) {
+        return OutputRef{anima
+            ? push_gpu(std::make_shared<AnimaTrainValidateStage>(ctx.job_id, scheduling, ref(denoiser),
+                after, tag, baseline, text_encoders))
+            : push_gpu(std::make_shared<SdxlTrainValidateStage>(ctx.job_id, scheduling, ref(denoiser),
+                after, tag, baseline, text_encoders)), 0};
+    };
+    const bool watched = !train_.samples.empty() || validates;
     const int total = static_cast<int>(dataset.steps.size());
     // A resumed run starts at its committed step: the baseline and the epoch
     // previews before it were rendered by the run that committed it.
@@ -4421,19 +4906,25 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
         const auto baseline = preview_set(caches, "base", true);
         ready.insert(ready.end(), baseline.begin(), baseline.end());
     }
+    if (first == 0 && validates) ready.push_back(validation(caches, "base", true));
     int next_preview_epoch = train_.sample_every_epochs;
     if (train_.sample_every_epochs > 0 && dataset.steps_per_epoch > 0)
         while (next_preview_epoch <= first / dataset.steps_per_epoch)
             next_preview_epoch += train_.sample_every_epochs;
-    if (first == total && !train_.samples.empty()) {
-        // Every step was already committed: only the final previews remain.
-        const auto previews = preview_set(ready, "final", false);
-        ready.insert(ready.end(), previews.begin(), previews.end());
+    if (first == total && watched) {
+        // Every step was already committed: only the final previews and
+        // measurement remain.
+        const auto after = ready;
+        if (!train_.samples.empty()) {
+            const auto previews = preview_set(after, "final", false);
+            ready.insert(ready.end(), previews.begin(), previews.end());
+        }
+        if (validates) ready.push_back(validation(after, "final", false));
     }
     // A segment ends where a preview is due (the last step of a preview
     // epoch) and at the last step; the steps between two such points are cut
     // into equal segments of at most segment_steps_.
-    const int preview_span = !train_.samples.empty() && train_.sample_every_epochs > 0
+    const int preview_span = watched && train_.sample_every_epochs > 0
         && dataset.steps_per_epoch > 0 ? train_.sample_every_epochs * dataset.steps_per_epoch : 0;
     for (int begin = first, end = first; begin < total; begin = end) {
         const int stop = preview_span > 0 ? std::min(total, (begin / preview_span + 1) * preview_span) : total;
@@ -4449,9 +4940,14 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
         const int epochs_done = dataset.steps_per_epoch > 0 ? end / dataset.steps_per_epoch : 0;
         const bool last = end == total;
         const bool epoch_preview = train_.sample_every_epochs > 0 && epochs_done >= next_preview_epoch;
-        if (!train_.samples.empty() && (last || epoch_preview)) {
-            const auto previews = preview_set(ready, last ? "final" : "epoch" + std::to_string(epochs_done), false);
-            ready.insert(ready.end(), previews.begin(), previews.end());
+        if (watched && (last || epoch_preview)) {
+            const auto tag = last ? std::string("final") : "epoch" + std::to_string(epochs_done);
+            const auto after = ready;
+            if (!train_.samples.empty()) {
+                const auto previews = preview_set(after, tag, false);
+                ready.insert(ready.end(), previews.begin(), previews.end());
+            }
+            if (validates) ready.push_back(validation(after, tag, false));
             while (train_.sample_every_epochs > 0 && next_preview_epoch <= epochs_done)
                 next_preview_epoch += train_.sample_every_epochs;
             // The LoRA those previews show, kept (the last one is the result).

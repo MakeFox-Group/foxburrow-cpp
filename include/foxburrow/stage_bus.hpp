@@ -86,6 +86,8 @@ struct TrainPreview;
 void publish_train_preview(const TrainPreview& preview);
 struct TrainCheckpoint;
 void publish_train_checkpoint(const TrainCheckpoint& checkpoint);
+struct TrainValidation;
+void publish_train_validation(const TrainValidation& validation);
 
 // At-output LoRA apply timing (z-image DiT). apply_one_zimage_lora_to_block calls add_lora_apply_us with
 // its measured µs (interleaved per-block per-step); the stage calls emit_lora_apply_timing once after the

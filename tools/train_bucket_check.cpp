@@ -55,7 +55,7 @@ int main() {
     const auto request = [](ModelFamily family, nlohmann::json more) {
         more["family"] = family == ModelFamily::Anima ? "anima" : "sdxl";
         more["model"] = "check";
-        more["repeats"] = 2;
+        if (!more.contains("repeats")) more["repeats"] = 2;
         more["epochs"] = 3;
         more["seed"] = 7;
         return parse_train_params(more);
@@ -165,9 +165,16 @@ int main() {
     }
     {
         // Regularisation images: as many uses an epoch as the training
-        // images have, or a few more, and one image's entries all alike.
+        // images have, or a few more, and one image's entries all alike. The
+        // figures are chosen so that the training images' uses (five images
+        // at three resolutions, once each: 15) are reached in the middle of
+        // the second regularisation image's entries (four uses an entry: 4,
+        // 8, 12, then 16): that image is topped up at all three all the same.
         auto mixed = manifest;
-        for (const std::size_t index : {std::size_t{1}, std::size_t{4}}) mixed["images"][index]["regularisation"] = true;
+        for (const std::size_t index : {std::size_t{1}, std::size_t{4}}) {
+            mixed["images"][index]["regularisation"] = true;
+            mixed["images"][index]["repeats"] = 4;
+        }
         const auto mixed_text = mixed.dump();
         const auto mixed_path = std::filesystem::temp_directory_path()
             / ("train_bucket_check." + std::to_string(::getpid()) + ".reg.fbds");
@@ -178,8 +185,12 @@ int main() {
             for (int byte = 0; byte < 8; ++byte) out.put(static_cast<char>((length >> (8 * byte)) & 0xff));
             out << mixed_text << std::string(sources.size(), 'x');
         }
-        const auto params = request(ModelFamily::Anima, {{"resolutions", {1024, 768, 512}}});
-        const auto dataset = load_train_dataset(mixed_path, params);
+        const auto params = request(ModelFamily::Anima, {{"resolutions", {1024, 768, 512}}, {"repeats", 1}});
+        TrainDataset dataset;
+        try { dataset = load_train_dataset(mixed_path, params); }
+        catch (const std::exception& error) { check(false, std::string("the mixed dataset loads: ") + error.what()); }
+        std::error_code gone;
+        std::filesystem::remove(mixed_path, gone);
         std::vector<int> uses(dataset.images.size(), 0);
         for (const auto& step : dataset.steps)
             if (step.epoch == 0)
@@ -191,13 +202,54 @@ int main() {
             if (index && dataset.images[index].source == dataset.images[index - 1].source)
                 alike = alike && uses[index] == uses[index - 1];
         }
-        // (five training images at three resolutions and the request's two repeats)
-        check(training == static_cast<int>(sources.size() - 2) * 3 * 2 && regular >= training
-              && regular < training + 3 * 2,
-              "regularisation images are used as often as the training images, to within one round of them");
+        check(training == static_cast<int>(sources.size() - 2) * 3 && regular == 2 * 3 * 4,
+              "regularisation images are used as often as the training images, to within one image's round");
         check(alike, "an image's entries at its resolutions are all used the same number of times");
-        std::error_code gone;
-        std::filesystem::remove(mixed_path, gone);
+    }
+
+    {
+        // Held-out validation images: that many of the images, one entry
+        // each at the request's own resolution, in no step; the same ones for
+        // the same seed; and a request that would hold out every image, or
+        // names levels outside (0, 1), is refused.
+        const nlohmann::json held{{"resolutions", {1024, 512}}, {"validation", {{"images", 2}}}};
+        const auto params = request(ModelFamily::Anima, held);
+        const auto dataset = load_train_dataset(path, params);
+        check(dataset.validation.size() == 2 && dataset.images.size() == (sources.size() - 2) * 2 + 2,
+              "two images held out: one entry each, the others one per resolution");
+        bool apart = true;
+        for (const int entry : dataset.validation) {
+            const auto& image = dataset.images.at(static_cast<std::size_t>(entry));
+            apart = apart && image.validation && image.resolution == 1024 && image.bucket >= 0;
+        }
+        std::size_t flagged = 0;
+        for (const auto& image : dataset.images) flagged += image.validation ? 1 : 0;
+        for (const auto& step : dataset.steps)
+            for (const int image : step.images)
+                apart = apart && !dataset.images[static_cast<std::size_t>(image)].validation;
+        check(apart && flagged == 2, "a held-out image is bucketed at the request's resolution and is in no step");
+        check(dataset.steps_per_epoch == static_cast<int>(sources.size() - 2) * 2 * 2,
+              "an epoch is the images that are left, at their repeats and resolutions");
+        const auto again = load_train_dataset(path, request(ModelFamily::Anima, held));
+        bool same = again.validation == dataset.validation;
+        for (std::size_t index = 0; same && index < dataset.validation.size(); ++index)
+            same = again.images[static_cast<std::size_t>(again.validation[index])].source
+                == dataset.images[static_cast<std::size_t>(dataset.validation[index])].source;
+        check(same, "the same request holds out the same images");
+        std::string refusal;
+        try {
+            load_train_dataset(path, request(ModelFamily::Anima,
+                {{"validation", {{"images", static_cast<int>(sources.size())}}}}));
+        } catch (const std::exception& error) { refusal = error.what(); }
+        check(refusal.find("leaves no image to train on") != std::string::npos,
+              "refused: holding out every image");
+        for (const auto& bad : {nlohmann::json{{"validation", {{"images", 65}}}},
+                                nlohmann::json{{"validation", {{"images", 1}, {"levels", {0.5, 1.0}}}}},
+                                nlohmann::json{{"validation", {{"images", 1}, {"levels", nlohmann::json::array()}}}}}) {
+            std::string message;
+            try { request(ModelFamily::Anima, bad); } catch (const std::exception& error) { message = error.what(); }
+            check(message.find("invalid training request") != std::string::npos, "refused: " + bad.dump());
+        }
     }
 
     for (const auto& bad : {nlohmann::json{{"resolutions", nlohmann::json::array()}},

@@ -7412,6 +7412,31 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["epoch_seq"] = info->epoch.seq;
         session->push_json(f);
     });
+    // TrainValidation → a `train_validation` frame to the submitting session:
+    // the loss on the job's held-out images at `step`, the mean and one
+    // figure per noise level.
+    bus.subscribe<TrainValidation>([](const TrainValidation& ev) {
+        std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        if (!j || j->attempt_id() != ev.attempt_id || terminal_job_state(j->state())) return;
+        const auto info = WSManager::get().find_submitter(ev.job_id);
+        const auto session = info ? info->session.lock() : nullptr;
+        if (!session) return;
+        nlohmann::json f;
+        f["type"]      = "train_validation";
+        f["ts_ms"]     = foxburrow::now_utc_ms();
+        f["job_id"]    = ev.job_id;
+        f["tag"]       = ev.tag;
+        f["step"]      = ev.step;
+        f["images"]    = ev.images;
+        f["loss"]      = ev.loss;
+        f["levels"]    = ev.levels;
+        f["losses"]    = ev.losses;
+        f["req_id"]    = info->req_id;
+        f["epoch_gen"] = info->epoch.gen;
+        f["epoch_seq"] = info->epoch.seq;
+        session->push_json(f);
+    });
     bus.subscribe<TrainPreview>([](const TrainPreview& ev) {
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);

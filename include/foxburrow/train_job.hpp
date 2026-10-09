@@ -199,6 +199,17 @@ struct TrainParams {
     // that says no is refused by a burrow whose base is fp8.
     bool allow_fp8_base = true;
     int segment_steps = 0;                 // 0 = from [training] / observed step time
+    // HELD-OUT VALIDATION (the request's validation.images): this many of the
+    // dataset's images, chosen by the seed and never regularisation images,
+    // are kept out of training, and the plain squared error on them is
+    // measured at fixed noise levels with fixed noise: before the first
+    // step, wherever a preview set is due, and after the last step (a
+    // `train_validation` frame each). A loss that turns upward while the
+    // training loss still falls is the run memorising its pictures. 0 = none.
+    // The levels are shares of the noise range: Anima's noise level itself,
+    // SDXL's training timestep over its thousand.
+    int validation_images = 0;
+    std::vector<double> validation_levels{0.2, 0.4, 0.6, 0.8};
     std::vector<TrainSample> samples;
     bool sample_baseline = true;           // also render every sample without the adapter
     int sample_every_epochs = 0;           // 0 = only after the last step
@@ -225,6 +236,9 @@ struct TrainImage {
     // A regularisation (prior-preservation) image: trained with its own
     // caption, without the trigger, at TrainParams::prior_weight.
     bool regularisation = false;
+    // Held out for validation (TrainParams::validation_images): cached like
+    // any image, in no step of the schedule.
+    bool validation = false;
     int resolution = 0;                    // which of TrainParams::resolutions this entry is trained at
     int source = 0;                        // which image of the manifest this entry is (entries of one share it)
     int bucket = -1;
@@ -256,6 +270,7 @@ struct TrainDataset {
     std::vector<TrainBucket> buckets;
     std::vector<TrainStep> steps;
     int steps_per_epoch = 0;
+    std::vector<int> validation;           // the entries held out for validation, in manifest order
 };
 
 // Container: "FBDS1\n", u64 little-endian manifest length, manifest JSON, then

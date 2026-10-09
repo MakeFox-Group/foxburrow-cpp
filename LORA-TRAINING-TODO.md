@@ -2991,7 +2991,40 @@ what remains.
     finds no subject at all fails as the request's.
     The bot: "Learn the subject, not the background" and its background
     weight on the trainer page, offered only to burrows that advertise
-    `train_mask`. Results: see 8.3.
+    `train_mask`. Results: see 99.
+99. **Multi-resolution and masked loss, tried again** (2026-10-09; RTX 5090
+    on glucose under production traffic, a new seed, each set with its own
+    baseline in the same session, twelve pictures a run; `dino` likeness to
+    the training set; two baselines of one set differ by up to 0.04).
+
+    | Set | Baseline | 1024+768 | 1024+768+512 | Subject mask | Both |
+    |---|---|---|---|---|---|
+    | SDXL character (banyue, 41) | 0.625 | 0.758 | | 0.692 (0.671 at background weight 0) | |
+    | SDXL character (mitya, 44) | 0.448 | 0.479 | | 0.415 | 0.543 |
+    | SDXL style (59) | 0.476 | 0.442 | | | |
+    | SDXL concept (32) | 0.547 | 0.543 | | | |
+    | Anima character, `te` (banyue) | 0.724 | 0.637 | 0.677 | 0.736 | |
+    | Anima style, `te` | 0.476 | 0.468 | 0.436 | | |
+    | Anima concept, `te` | 0.578 | 0.538 | 0.612 | | |
+
+    What it says, with 95's first runs beside it:
+    - **SDXL, a character: two resolutions help.** +0.07 (95), +0.13 and
+      +0.03: three runs, two sets, none worse, for 10 to 15 % more time
+      (328 s against 287; 316 against 279). Not a default yet on the
+      trainer's page: that is the owner's to turn on.
+    - **Nothing for a style or a concept**, on either family.
+    - **Nothing for Anima.** Two resolutions were worse both times (0.610 and
+      0.637 against 0.680 and 0.724), and the three-resolution gain of 95
+      (0.755) did not come back (0.677): it was the seed.
+    - **Masked loss is not shown to help by itself**: +0.07 on one character,
+      -0.03 on the other, +0.01 on Anima. With two resolutions on the second
+      character it gave the best run of that set (0.543 against 0.448), once.
+      It costs no time (283 s against 287) and trains with captured graphs
+      (134-139 ms a step); mean coverage of the masks 0.65-0.70.
+    Read at full size (the first character, one prompt and seed, three
+    ways): all three draw the character; the two-resolution picture is the
+    cleanest, the baseline carries a strip of pseudo-text, the masked one a
+    small scribble and untidier arms.
 
 ### 8.2 What exists
 

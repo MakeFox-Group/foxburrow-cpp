@@ -143,6 +143,17 @@ exclusive GPU checks. Remove that specific drop-in and daemon-reload when normal
 service recovery is deliberately restored. Do not remove unrelated overrides.
 No remote service has been modified. Preserve the loopback listener.
 
+Local tagging configuration, 2026-10-08: tagging is pin-or-nothing since the
+tagger rebuild (REQUIREMENTS 40), so the 5090's section pins JTP-3
+(`pinned = JTP-3`): 956 MiB of weights and 565 MiB of working memory are held
+on that card for the life of the process, and tag jobs run on its tagger lane.
+The 5080 is not a tagging card and must not be made one: tried on the same
+day, the reservation pushed LTX on that 16 GiB card from resident to streamed
+(16-20 s against 10-13 s). Whether glucose tags at all, and on which card, is
+the owner's decision and was still open when this was written. A burrow whose
+INI pins no tagger serves no tags on a build from f7cb0886 on (maltose's pin
+is commented out; carbohydrate's burrow pins JTP-3 on its dedicated card).
+
 Local restoration configuration, 2026-09-14: the 5090 permits tag/tagging
 for the requested JTP-3 workload; the 5080 tagging prohibition remains. Both
 cards retain their existing family prohibitions and lane counts. Local INI

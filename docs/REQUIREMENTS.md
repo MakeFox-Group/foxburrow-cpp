@@ -282,6 +282,36 @@ evidence.
     The owner explicitly accepts restarting the whole burrow through systemd,
     including temporary interruption of healthy GPUs, to recreate GPU state.
 
+40. **The tagger is its own entity (October 8).** In the owner's words: "The
+    tagger is its own separate entity. Its weights and workspace are loaded on
+    startup for every card marked tagging." "The tagger does not take a lane.
+    It is its own lane in addition to any and all other lanes. It comes first,
+    it is never stopped except in the one extremely rare situation where I
+    allowed you to stop it only when training needs the memory." "In all
+    other cases every other job fails to allow the tagger to run."
+    - A card is marked tagging by pinning a tagger in its GPU section
+      (`pinned = JTP-3`). A card that merely permits the tag op does not tag.
+    - Tagging is a queue: a tagger that is busy is still a tagger, and a tag
+      job on it waits its turn. A burrow says at once when it cannot tag (the
+      training exception), so that the bot never chooses it then.
+    - "Whatever you implement, you must not break the existing allocator or
+      scheduler. It must still be aware of the memory being used by the
+      tagger, and it must be aware that it can never have it." The tagger's
+      memory is therefore a standing reservation in the allocator's own
+      ledger, counted by every admission and every fit test, never a side
+      account.
+    - The one exception is a training job that "absolutely has to have" the
+      memory: one with no plan that fits its card beside the tagger.
+    - Each burrow reports, per tagger, how many tag jobs are on it and what
+      else is running on its card; the bot chooses the least loaded tagger,
+      keeps one second a burrow and five seconds in all, and treats a tagging
+      failure as "no verdict", never as an error.
+    - Never a temporary fix for any of this: "We will not ship shit temporary
+      fixes."
+    Tag jobs were ordinary lane stages from September 13 to October 8, which
+    is what this replaces; do not route them through the staged scheduler's
+    lanes again.
+
 ## Continuity
 
 Read this file before changing execution, scheduling, caching, memory,

@@ -872,6 +872,7 @@ void write_train_state(const std::string& job_id, const TrainParams& params, con
         {"optimizer_scalars", scalars.str()},
         {"step", std::to_string(state.step)},
         {"optimizer_born", std::to_string(state.optimizer_born)},
+        {"optimizer_ramp", std::to_string(state.optimizer_ramp)},
         {"loss_scale", scale.str()},
         {"scale_growth", std::to_string(state.scale_growth)},
         {"loss_ema", ema.str()},
@@ -924,6 +925,12 @@ void load_train_state(const TrainParams& params, TrainState& state) {
     // (a state written before this was kept is one whose optimizer began at 0)
     const auto born = file->metadata().find("optimizer_born");
     state.optimizer_born = born == file->metadata().end() ? 0 : std::stoll(born->second);
+    // (the optimizer cannot have begun before the run or after the step the
+    // state is of: a file that says so is not this trainer's)
+    if (state.optimizer_born < 0 || state.optimizer_born > state.step)
+        throw std::runtime_error("the committed training state has an optimizer start outside its steps");
+    const auto ramp = file->metadata().find("optimizer_ramp");
+    state.optimizer_ramp = ramp == file->metadata().end() ? 0 : std::max<std::int64_t>(0, std::stoll(ramp->second));
     state.loss_scale = std::stod(state_field(*file, "loss_scale"));
     state.scale_growth = std::stoi(state_field(*file, "scale_growth"));
     state.loss_ema = std::stod(state_field(*file, "loss_ema"));

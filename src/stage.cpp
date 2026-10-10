@@ -205,8 +205,15 @@ constexpr std::int64_t kTrainIdleGapMs = 500;
 
 }  // namespace
 
+// (a length of time is measured: by the steady clock, which the clock on the
+// wall being set does not move)
+static std::int64_t cover_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 void watch_train_cover(const std::string& job_id) {
-    const auto now = now_utc_ms();
+    const auto now = cover_now_ms();
     std::lock_guard lock(g_train_cover_mu);
     // (a run that ended is not told to anyone here: what it left is dropped
     // once it has been quiet for an hour)
@@ -216,9 +223,21 @@ void watch_train_cover(const std::string& job_id) {
     g_train_cover.try_emplace(job_id).first->second.touched_ms = now;
 }
 
+void begin_train_cover(const std::string& job_id) {
+    watch_train_cover(job_id);
+    std::lock_guard lock(g_train_cover_mu);
+    // An attempt begins: the time since an earlier attempt of the same job
+    // ended is not a gap in this one.
+    auto& cover = g_train_cover[job_id];
+    if (cover.active == 0) {
+        cover.last_ended_ms = 0;
+        cover.last.clear();
+    }
+}
+
 TrainCoverScope::TrainCoverScope(const std::string& job_id, std::string what)
     : job_id_(job_id), what_(std::move(what)) {
-    const auto now = now_utc_ms();
+    const auto now = cover_now_ms();
     std::int64_t gap = 0;
     std::string before;
     {
@@ -235,13 +254,13 @@ TrainCoverScope::TrainCoverScope(const std::string& job_id, std::string what)
         cover.touched_ms = now;
     }
     if (gap > kTrainIdleGapMs)
-        spdlog::warn("[train] job={} held its card with no stage under way for {} ms, between {} and {}",
+        spdlog::warn("[train] job={} had no stage under way for {} ms, between {} and {}",
                      job_id_, gap, before, what_);
 }
 
 TrainCoverScope::~TrainCoverScope() {
     if (!watched_) return;
-    const auto now = now_utc_ms();
+    const auto now = cover_now_ms();
     std::lock_guard lock(g_train_cover_mu);
     const auto found = g_train_cover.find(job_id_);
     if (found == g_train_cover.end()) return;

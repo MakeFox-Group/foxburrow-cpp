@@ -58,6 +58,9 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -173,16 +176,36 @@ void write_train_saved(const std::string& job_id, const std::vector<TrainRun::Sa
                         {"step", entry.step}, {"bytes", entry.bytes}});
     const auto path = train_saved_path(job_id);
     std::filesystem::create_directories(path.parent_path());
-    // (written whole beside, then put in place: a burrow stopped in the
-    // middle leaves the list as it was)
+    // Written whole beside, made durable, then put in place: a burrow stopped
+    // in the middle leaves the list as it was. Under a name of this write's
+    // own: two attempts of one job may each be saving (the paused LoRA of the
+    // one that is ending, the first epoch of the one that follows).
+    static std::atomic<std::uint64_t> sequence{0};
     auto beside = path;
-    beside += ".new";
-    {
-        std::ofstream out(beside, std::ios::binary | std::ios::trunc);
-        out << list.dump();
-        if (!out) throw std::runtime_error("cannot write the list of saved LoRAs");
+    beside += "." + std::to_string(::getpid()) + "." + std::to_string(sequence.fetch_add(1)) + ".new";
+    const auto text = list.dump();
+    const int fd = ::open(beside.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) throw std::runtime_error("cannot write the list of saved LoRAs");
+    bool written = true;
+    for (std::size_t done = 0; written && done < text.size();) {
+        const auto wrote = ::write(fd, text.data() + done, text.size() - done);
+        if (wrote < 0 && errno == EINTR) continue;
+        if (wrote <= 0) written = false;
+        else done += static_cast<std::size_t>(wrote);
     }
-    std::filesystem::rename(beside, path);
+    written = written && ::fsync(fd) == 0;
+    ::close(fd);
+    std::error_code error;
+    if (written) std::filesystem::rename(beside, path, error);
+    if (!written || error) {
+        std::filesystem::remove(beside, error);
+        throw std::runtime_error("cannot write the list of saved LoRAs");
+    }
+}
+
+void forget_train_saved(const std::string& job_id) {
+    std::error_code ignored;
+    std::filesystem::remove(train_saved_path(job_id), ignored);
 }
 
 std::vector<TrainRun::Saved> read_train_saved(const std::string& job_id) {
@@ -285,6 +308,7 @@ void load_starting_point(const TrainParams& params, TrainState& state) {
     // at all, and the first updates come out several times too large).
     state.step = params.start_step;
     state.optimizer_born = params.start_step;
+    state.optimizer_ramp = params.start_step > 0 ? params.start_ramp_steps : 0;
     // Prodigy's learned step size is the one thing of the optimizer that the
     // LoRA carries (write_trained_lora): it took the whole run so far to
     // find, and from its starting value the rest of a decayed schedule would
@@ -299,7 +323,9 @@ void load_starting_point(const TrainParams& params, TrainState& state) {
                 catch (const std::exception&) { d = 0.0; }   // (not a number: as if it were not there)
             }
         }
-        if (std::isfinite(d) && !state.scalars.empty() && d > state.scalars[0]) {
+        // (a number a Prodigy run could have learned: its d starts at a
+        // millionth and ends, for these adapters, well under one)
+        if (std::isfinite(d) && d <= 1.0 && !state.scalars.empty() && d > state.scalars[0]) {
             state.scalars[0] = d;
             // (prodigy keeps the largest d it has had beside d itself)
             if (params.optimizer.name == "prodigy" && state.scalars.size() > 1) state.scalars[1] = d;
@@ -1457,11 +1483,14 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
         if (run->pause_requested.load(std::memory_order_acquire)) pause_here(index);
         const auto& step = dataset.steps[static_cast<std::size_t>(index)];
         double lr = train::learning_rate(params.optimizer, index, total_steps);
-        // (a run that began part-way, with an optimizer that knows nothing
-        // yet: the rate is brought up to the schedule's over the ramp)
-        if (params.start_step > 0 && params.start_ramp_steps > 0 && index >= params.start_step
-            && index < params.start_step + params.start_ramp_steps)
-            lr *= static_cast<double>(index - params.start_step + 1) / params.start_ramp_steps;
+        // (A run that began part-way, with an optimizer that knows nothing
+        // yet: the rate is brought up to the schedule's over the ramp. Read
+        // from the run's state, where it is kept with the step the optimizer
+        // began at: a run stopped inside its ramp and continued from that
+        // state finishes the ramp.)
+        if (host.optimizer_born > 0 && host.optimizer_ramp > 0 && index >= host.optimizer_born
+            && index < host.optimizer_born + host.optimizer_ramp)
+            lr *= static_cast<double>(index - host.optimizer_born + 1) / static_cast<double>(host.optimizer_ramp);
         on_card([&] { run_step(index, step, lr); });
         ++host.step;
         segment_samples += static_cast<std::int64_t>(step.images.size());
@@ -1604,6 +1633,10 @@ public:
 
     void run(Lane&, StageBus&) override {
         const auto job = train_job_for(*this);
+        // (the attempt's stages are watched for gaps from here, and this one,
+        // which runs on no card, is the first of them)
+        begin_train_cover(job->id());
+        const TrainCoverScope covered(job->id(), op_tag());
         const auto& params = job->train();
         const auto& run = job->run();
         const auto& dataset = *run->dataset;

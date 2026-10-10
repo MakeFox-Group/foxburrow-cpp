@@ -98,6 +98,10 @@ void publish_train_validation(const TrainValidation& validation);
 // length of the gap and the stages on either side of it. A job that is not
 // watched costs a map lookup and nothing else.
 void watch_train_cover(const std::string& job_id);
+// The same, at the start of an attempt (the job's preparation): what an
+// earlier attempt of the same job left is forgotten, so the time between two
+// attempts is not taken for a gap.
+void begin_train_cover(const std::string& job_id);
 class TrainCoverScope {
 public:
     TrainCoverScope(const std::string& job_id, std::string what);

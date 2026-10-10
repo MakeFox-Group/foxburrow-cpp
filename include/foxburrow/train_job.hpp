@@ -455,6 +455,9 @@ struct TrainState {
     // clock (bias corrections, the first-step seeding, the decays that depend
     // on its age) counts from here; the learning-rate schedule counts from 0.
     std::int64_t optimizer_born = 0;
+    // The steps over which the learning rate is brought up from there
+    // (`start.ramp_steps`; 0: none).
+    std::int64_t optimizer_ramp = 0;
     double loss_scale = 65536.0;           // fp16 dynamic loss scale
     int scale_growth = 0;                  // consecutive finite steps since the last change
     double loss_ema = 0.0;
@@ -555,6 +558,10 @@ struct TrainRun {
 // an empty list.
 void write_train_saved(const std::string& job_id, const std::vector<TrainRun::Saved>& saved);
 std::vector<TrainRun::Saved> read_train_saved(const std::string& job_id);
+// The list is dropped with the state it stands beside: when that state is not
+// gone on from (it is another request's, or older than where the run had got
+// to elsewhere), what it lists is not this run's line any more.
+void forget_train_saved(const std::string& job_id);
 
 class TrainJob final : public GenerateJob {
 public:

@@ -924,7 +924,7 @@ private:
     std::uint64_t write_generation_ = 0;
     foxburrow::InboundFrameBudget inbound_budget_;
     bool read_pending_ = false; // io_strand_-local
-    bool writing_ = false;   // io_strand_-local
+    bool writing_ = false;   // written on io_strand_, under mu_ (output_drained reads it from other threads)
     bool closed_  = false;   // io_strand_-local
     std::unordered_set<std::string> subs_{"all"};   // default
     mutable std::optional<PendingSubmit> pending_submit_;   // mutable: has_pending_submit() clears an expired entry
@@ -2141,8 +2141,16 @@ void announce_saved_loras(const std::string& id) {
     const auto live = std::dynamic_pointer_cast<foxburrow::TrainJob>(
         foxburrow::WorkQueue::instance().get_job(id));
     if (!live) return;
+    // (An attempt that failed or was cancelled is over and is not what a
+    // claim takes up: nothing of it is said again. A finished one's is.)
+    const auto job_state = live->state();
+    if (job_state == foxburrow::JobState::Failed || job_state == foxburrow::JobState::Cancelled) return;
     std::vector<foxburrow::TrainRun::Saved> before;
-    if (live->resume_step() > 0) {
+    // (Only when the job really goes on from that state. One that starts
+    // from a LoRA at a later step has `resume_step` too, and the list beside
+    // an older state here is then of another line of the run: its epochs are
+    // not this one's.)
+    if (live->resume_step() > 0 && !live->train().resume_job.empty()) {
         for (auto& entry : foxburrow::read_train_saved(id)) {
             if (entry.step <= live->resume_step() && entry.tag != "paused"
                 && !foxburrow::installed_private_lora(entry.sha256).empty())
@@ -2283,13 +2291,13 @@ void ws_handle_claim(WSSession& session,
     // host memory now, not whether there is room (it has its room, or needs
     // none). Asked later, any of those could refuse the collection of a
     // result that costs nothing to hand over, until the result expired.
-    if (!bot_job_id.empty()) {
-        std::unique_lock<std::mutex> admission;
-        try {
-            admission = foxburrow::WorkQueue::instance().acquire_admission();
-        } catch (const foxburrow::QueueUnavailable& e) {
-            return err("wont_fit", e.what());
-        }
+    //
+    // Asked with the admission lease held; true when the claim has been
+    // answered (taken up, or refused as superseded). Asked twice: here, and
+    // again where a claim for new work takes the lease, since another claim
+    // for the same id may have been accepted while this one was being read
+    // (its job would then be counted against the room it occupies itself).
+    const auto take_up_existing = [&]() -> bool {
         // (Event delivery for this id waits on this lock: the frames below
         // reach the session in the order they are made here, after the
         // submitter and the fence are in place.)
@@ -2299,6 +2307,8 @@ void ws_handle_claim(WSSession& session,
             std::lock_guard<std::mutex> lk(g_claim_fence_mu);
             const auto fenced = highest_claim_epoch_locked(job_id);
             if (fenced && !(attempt_epoch > *fenced)) {
+                spdlog::warn("[claim] REFUSED code=superseded job={} — a concurrent claim committed an "
+                             "equal-or-higher epoch first (found while taking up a job already here)", job_id);
                 nlohmann::json e;
                 e["type"]    = "claim_error";
                 e["req_id"]  = req_id;
@@ -2306,7 +2316,7 @@ void ws_handle_claim(WSSession& session,
                 e["job_id"]  = job_id;
                 e["message"] = "claim attempt_epoch superseded by a concurrent accepted claim";
                 session.push_json(e);
-                return;
+                return true;
             }
         }
         // What a training run saved is said before its result is: a bot that
@@ -2316,30 +2326,39 @@ void ws_handle_claim(WSSession& session,
         try {
             taken = foxburrow::WorkQueue::instance().reclaim(job_id);
         } catch (const foxburrow::QueueUnavailable& e) {
+            err("wont_fit", e.what());
+            return true;
+        }
+        if (taken == foxburrow::WorkQueue::Reclaimed::Nothing) return false;
+        outbox_clear(job_id);
+        WSManager::get().register_submitter(
+            job_id,
+            std::const_pointer_cast<WSSession>(session.shared_from_this()),
+            req_id, attempt_epoch);
+        {
+            std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+            g_claim_fence[job_id] = attempt_epoch;
+            g_retired_claim_fence.erase(job_id);
+        }
+        nlohmann::json ok;
+        ok["type"]          = "claim_ok";
+        ok["req_id"]        = req_id;
+        ok["job_id"]        = job_id;
+        ok["kind"]          = kind_str;
+        ok["phase"]         = "accepted";
+        ok["attempt_epoch"] = nlohmann::json{{"gen", attempt_epoch.gen},
+                                             {"seq", attempt_epoch.seq}};
+        session.push_json(ok);
+        return true;
+    };
+    if (!bot_job_id.empty()) {
+        std::unique_lock<std::mutex> admission;
+        try {
+            admission = foxburrow::WorkQueue::instance().acquire_admission();
+        } catch (const foxburrow::QueueUnavailable& e) {
             return err("wont_fit", e.what());
         }
-        if (taken != foxburrow::WorkQueue::Reclaimed::Nothing) {
-            outbox_clear(job_id);
-            WSManager::get().register_submitter(
-                job_id,
-                std::const_pointer_cast<WSSession>(session.shared_from_this()),
-                req_id, attempt_epoch);
-            {
-                std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-                g_claim_fence[job_id] = attempt_epoch;
-                g_retired_claim_fence.erase(job_id);
-            }
-            nlohmann::json ok;
-            ok["type"]          = "claim_ok";
-            ok["req_id"]        = req_id;
-            ok["job_id"]        = job_id;
-            ok["kind"]          = kind_str;
-            ok["phase"]         = "accepted";
-            ok["attempt_epoch"] = nlohmann::json{{"gen", attempt_epoch.gen},
-                                                 {"seq", attempt_epoch.seq}};
-            session.push_json(ok);
-            return;
-        }
+        if (take_up_existing()) return;
     }
 
     std::shared_ptr<foxburrow::Job> job;
@@ -2638,6 +2657,7 @@ void ws_handle_claim(WSSession& session,
                     spdlog::info("[train] job={} has nothing to continue ({}): starting from its beginning",
                                  job_id, e.what());
                     train.resume_job.clear();
+                    foxburrow::forget_train_saved(job_id);
                 }
             }
             // Where the run begins. A committed state of it here comes first
@@ -2654,6 +2674,7 @@ void ws_handle_claim(WSSession& session,
                              "elsewhere: going on from the LoRA of that step", job_id, resume_step, train.start_step);
                 train.resume_job.clear();
                 resume_step = 0;
+                foxburrow::forget_train_saved(job_id);
             }
             if (!train.resume_job.empty()) {
                 train.start_step = 0;
@@ -2757,6 +2778,14 @@ void ws_handle_claim(WSSession& session,
         admission = foxburrow::WorkQueue::instance().acquire_admission();
     } catch (const foxburrow::QueueUnavailable& e) {
         return err("wont_fit", e.what());
+    }
+
+    // (Another claim for this id may have been accepted while this one was
+    // being read: its job is taken up as at the top, not offered a second
+    // time against the room it occupies itself.)
+    if (!bot_job_id.empty() && take_up_existing()) {
+        if (hint_burrow_taking_job) (void)dispatcher.host_warmer().cancel_hint(job_id);
+        return;
     }
 
     // BURROW CAPACITY BACKSTOP (hard per-burrow cap). The bot's main_lane slot gate is the primary

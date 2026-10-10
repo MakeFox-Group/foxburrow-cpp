@@ -816,14 +816,22 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         // run and of every continuation (glucose, 2026-10-09, found by the
         // idle-card check). One that cannot be made yet is simply asked for
         // at the segment's turn, as before.
-        bool before_first = false;   // a stage before any segment is running
+        // (A stage before any segment has been placed, is running or is done.
+        // Not "is running" alone: this is asked in the scheduler's passes,
+        // which come at the stages' boundaries, where the stage just placed
+        // is not running yet and the one before it no longer is. The job's
+        // preparation is the first of them, and after it the state the
+        // segment's plan is replayed on exists.)
+        bool before_first = false;
         bool segments_begun = false;
         std::shared_ptr<Stage> next;
         for (const auto& stage : wq.stages_of(job->id())) {
             if (!stage || stage->sched_class() != SchedulingClass::Train) continue;
             const bool segment = stage->op_tag().ends_with("_segment");
             if (segment && stage->state() != StageState::Pending) segments_begun = true;
-            if (!segment && stage->state() == StageState::Running) before_first = true;
+            if (!segment && (stage->state() == StageState::Assigned || stage->state() == StageState::Running
+                             || stage->state() == StageState::Done))
+                before_first = true;
             // NOT WHILE THE RUNNING SEGMENT IS STILL SETTLING IN. Its first
             // steps capture its step graphs, and a capture cannot begin while
             // any thread holds the driver for a convolution plan, which a

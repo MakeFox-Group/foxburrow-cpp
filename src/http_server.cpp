@@ -4854,6 +4854,29 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         a["job_id"] = jid;
         a["ok"]     = ok;
         session->push_json(a);
+    } else if (type == "train_pause") {
+        // A training run is asked to stop where it is and keep what it has
+        // learned: its running segment ends at its next step, the LoRA as it
+        // stands is saved and announced (`train_checkpoint`, tag "paused"),
+        // and the job then ends as a cancelled one does. A job that is
+        // between two segments (rendering a preview) pauses when the next
+        // one begins; one that has run its last step finishes instead.
+        const std::string jid = jstr(j, "job_id");
+        nlohmann::json a;
+        a["type"]   = "ack";
+        a["of"]     = "train_pause";
+        a["job_id"] = jid;
+        const auto job = std::dynamic_pointer_cast<foxburrow::TrainJob>(
+            foxburrow::WorkQueue::instance().get_job(jid));
+        if (job && !terminal_job_state(job->state())) {
+            job->run()->pause_requested.store(true, std::memory_order_release);
+            spdlog::info("[train] job={} pause requested", jid);
+            a["ok"] = true;
+        } else {
+            a["ok"] = false;
+            a["reason"] = "no such training job is running";
+        }
+        session->push_json(a);
     } else if (type == "train_pictures_check") {
         // A training dataset's pictures are files of their own here, each
         // named by the hash of its bytes (train_picture_path). Before it
@@ -7546,7 +7569,11 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     bus.subscribe<TrainCheckpoint>([](const TrainCheckpoint& ev) {
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
-        if (!j || j->attempt_id() != ev.attempt_id || terminal_job_state(j->state())) return;
+        // (The checkpoint of a paused run is the last thing the run does
+        // before it ends itself: by the time this is delivered the job is
+        // over, and it is still to be told.)
+        if (!j || j->attempt_id() != ev.attempt_id
+            || (terminal_job_state(j->state()) && ev.tag != "paused")) return;
         const auto info = WSManager::get().find_submitter(ev.job_id);
         const auto session = info ? info->session.lock() : nullptr;
         if (!session) return;

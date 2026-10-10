@@ -39,6 +39,12 @@ enum class StageKind {
     // before the bot submits a training job (its cache, preview and export
     // stages report the existing encode / denoise / decode / finalize kinds).
     TRAIN_PREP, TRAIN,
+    // The file work of a training job, each file its own row and none of it
+    // on a card (the row's device is CPU): the dataset's pictures decoded
+    // (one row for the batch, which is read on every core at once), a LoRA
+    // written or put among the private LoRAs, the run's state written, the
+    // result exported, a preview picture written.
+    TRAIN_DECODE, TRAIN_SAVE, TRAIN_STATE, TRAIN_EXPORT, TRAIN_PREVIEW,
     UNKNOWN
 };
 

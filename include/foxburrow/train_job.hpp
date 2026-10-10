@@ -14,8 +14,11 @@
 #include <nlohmann/json.hpp>
 #include <torch/torch.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
+#include <thread>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -435,9 +438,43 @@ struct TrainState {
     bool initialised = false;
 };
 
+// THE FILE WORK OF A RUN, DONE BESIDE ITS TRAINING. A segment does not stop at
+// an epoch's end to write that epoch's LoRA, nor at a commit to write the
+// run's state: it hands the state it has just committed to this (the host
+// master is replaced at a commit, never written into, so what was handed over
+// stays as it was) and goes on with the next step. One thread, one piece of
+// work at a time, in the order given. A state write that has not started when
+// the next one arrives is dropped for it: only the newest is of use.
+class TrainSaver {
+public:
+    TrainSaver();
+    ~TrainSaver();   // finishes what was given, then stops
+    TrainSaver(const TrainSaver&) = delete;
+    TrainSaver& operator=(const TrainSaver&) = delete;
+    // `replaces`: a piece still waiting under the same name is dropped for
+    // this one. Empty: every piece is done.
+    void post(std::function<void()> work, const std::string& replaces = {});
+    // Returns once everything given so far is done.
+    void drain();
+
+private:
+    // Shared with the thread: a piece of work may hold the last reference to
+    // the job that owns this object, so this object may be destroyed on its
+    // own thread, which then cannot be joined and goes on to its end alone.
+    struct State;
+    std::shared_ptr<State> state_;
+    std::thread thread_;
+};
+
 // Host-side working set of one training attempt.
 struct TrainRun {
     std::mutex mu;
+    // Set by a `train_pause` frame: the segment that is running stops at its
+    // next step, writes the LoRA as it stands (announced as the checkpoint
+    // "paused") and ends the job.
+    std::atomic<bool> pause_requested{false};
+    // (made by the first segment that has something to hand over)
+    std::shared_ptr<TrainSaver> saver;
     std::shared_ptr<const TrainDataset> dataset;
     // Per image, in bucket geometry. Pixels are dropped once their latent exists.
     std::vector<torch::Tensor> pixels;     // uint8 [H, W, 3]

@@ -38,6 +38,7 @@
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/stage.hpp"
+#include "foxburrow/cpu_meter.hpp"
 #include "foxburrow/stage_decomposers.hpp"
 #include "foxburrow/thread_guard.hpp"
 #include "foxburrow/train_adapter.hpp"
@@ -101,7 +102,101 @@ TrainJob::TrainJob(JobId id, TrainParams params, std::shared_ptr<const TrainData
     }
 }
 
+struct TrainSaver::State {
+    struct Piece { std::string name; std::function<void()> work; };
+    std::mutex mu;
+    std::condition_variable changed;
+    std::deque<Piece> waiting;
+    bool working = false, stopping = false;
+};
+
+TrainSaver::TrainSaver() : state_(std::make_shared<State>()) {
+    thread_ = std::thread([state = state_] {
+        for (;;) {
+            State::Piece piece;
+            {
+                std::unique_lock lock(state->mu);
+                state->changed.wait(lock, [&] { return state->stopping || !state->waiting.empty(); });
+                // (what was given is finished before it stops)
+                if (state->waiting.empty()) return;
+                piece = std::move(state->waiting.front());
+                state->waiting.pop_front();
+                state->working = true;
+            }
+            guarded_iteration("train-saver", piece.work);
+            // (the piece goes, with whatever it held, before the saver says it is idle)
+            piece = {};
+            {
+                std::lock_guard lock(state->mu);
+                state->working = false;
+            }
+            state->changed.notify_all();
+        }
+    });
+}
+
+TrainSaver::~TrainSaver() {
+    {
+        std::lock_guard lock(state_->mu);
+        state_->stopping = true;
+    }
+    state_->changed.notify_all();
+    if (std::this_thread::get_id() == thread_.get_id()) thread_.detach();
+    else if (thread_.joinable()) thread_.join();
+}
+
+void TrainSaver::post(std::function<void()> work, const std::string& replaces) {
+    {
+        std::lock_guard lock(state_->mu);
+        if (!replaces.empty())
+            std::erase_if(state_->waiting, [&](const State::Piece& piece) { return piece.name == replaces; });
+        state_->waiting.push_back({replaces, std::move(work)});
+    }
+    state_->changed.notify_all();
+}
+
+void TrainSaver::drain() {
+    std::unique_lock lock(state_->mu);
+    state_->changed.wait(lock, [&] { return state_->waiting.empty() && !state_->working; });
+}
+
 namespace {
+
+// One piece of a training job's file work, timed as a stage row of its own:
+// which file, from when to when, on the CPU (it uses no card). The thread is
+// the row's for the CPU meter while this lives, so the row carries the
+// energy the work drew.
+class TrainFileWork {
+public:
+    TrainFileWork(const std::string& job_id, StageKind kind, std::string file)
+        : stage_id_(job_id + "#file" + std::to_string(sequence_.fetch_add(1))), job_id_(job_id), kind_(kind),
+          file_(std::move(file)), began_(now_utc_ms()), meter_(stage_id_) {}
+    ~TrainFileWork() {
+        try { publish_stage_timing(stage_id_, job_id_, -1, kind_, file_, began_, now_utc_ms()); }
+        catch (...) {}
+    }
+    TrainFileWork(const TrainFileWork&) = delete;
+    TrainFileWork& operator=(const TrainFileWork&) = delete;
+
+private:
+    static inline std::atomic<std::uint64_t> sequence_{0};
+    std::string stage_id_, job_id_;
+    StageKind kind_;
+    std::string file_;
+    std::int64_t began_;
+    CpuMeter::Scope meter_;
+};
+
+bool job_is_over(const Job& job) {
+    const auto state = job.state();
+    return state == JobState::Failed || state == JobState::Cancelled;
+}
+
+// The adapter as `state` holds it, written as the LoRA `tag` of the job
+// (epoch<N>, or paused), put among this burrow's private LoRAs and announced
+// (a `train_checkpoint` frame). One that cannot be kept does not end the
+// training it is a picture of: it is logged, and the job goes on without it.
+void save_checkpoint(const TrainJob& job, const TrainState& state, const std::string& tag, int epoch);
 
 std::shared_ptr<TrainJob> train_job_for(const Stage& stage) {
     auto job = WorkQueue::instance().get_job_for_stage(stage.id());
@@ -1206,30 +1301,81 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
         session->synchronize();
     };
 
-    // Commit: the host master becomes the state after the steps run so far.
-    // It goes to disk before it is published, so a claim that resumes this
-    // job never finds a step the file does not hold.
+    // Commit: the host master becomes the state after the steps run so far,
+    // and is published. Its file is written BESIDE the training, by the run's
+    // saver: the steps do not wait for half a gigabyte to reach the disk. (A
+    // claim that resumes this job reads the step it continues from out of
+    // that file, so it never finds a step the file does not hold; the steps
+    // between the file and what was published here are done again.)
+    const auto self = std::dynamic_pointer_cast<const TrainJob>(WorkQueue::instance().get_job(job.id()));
+    const auto saver = [&]() -> TrainSaver& {
+        std::lock_guard lock(run->mu);
+        if (!run->saver) run->saver = std::make_shared<TrainSaver>();
+        return *run->saver;
+    };
     const auto commit = [&] {
         on_card([&] { train::commit_device_state(host, state); });
-        train::write_train_state(job.id(), params, host);
-        std::lock_guard lock(run->mu);
-        if (std::find(run->files.begin(), run->files.end(), train::train_state_path(job.id())) == run->files.end())
-            run->files.push_back(train::train_state_path(job.id()));
-        run->state = host;
+        {
+            std::lock_guard lock(run->mu);
+            if (std::find(run->files.begin(), run->files.end(), train::train_state_path(job.id()))
+                    == run->files.end())
+                run->files.push_back(train::train_state_path(job.id()));
+            run->state = host;
+        }
+        // (`host` as it is now: a commit replaces its tensors, it does not
+        // write into them, so the copy the saver holds stays this step's)
+        saver().post([self, snapshot = host] {
+            if (!self || job_is_over(*self)) return;
+            TrainFileWork timed(self->id(), StageKind::TRAIN_STATE, "state.safetensors");
+            train::write_train_state(self->id(), self->train(), snapshot);
+        }, "state");
+    };
+    // AN EPOCH'S LoRA, of every epoch and whatever the request asks: written,
+    // put among the private LoRAs and announced beside the training, from the
+    // state as the epoch's last step left it.
+    const int steps_per_epoch = dataset.steps_per_epoch;
+    const auto save_epoch = [&](int epochs_done) {
+        saver().post([self, snapshot = host, epochs_done] {
+            if (!self || job_is_over(*self)) return;
+            save_checkpoint(*self, snapshot, "epoch" + std::to_string(epochs_done), epochs_done);
+        });
+    };
+    // PAUSE (a `train_pause` frame): the run stops at this step. What it has
+    // learned so far is written as a LoRA and announced as the checkpoint
+    // "paused", and then the job ends itself, as a cancelled one ends: the
+    // card is free from that moment. Whoever asked gets the checkpoint first
+    // and the job's end after it.
+    const auto pause_here = [&](int index) {
+        commit();
+        spdlog::info("[train] job={} paused at step={}/{}", job.id(), host.step, total_steps);
+        const int epoch = dataset.steps_per_epoch > 0 ? index / dataset.steps_per_epoch : 0;
+        save_checkpoint(job, host, "paused", epoch);
+        if (self) WorkQueue::instance().cancel(*self);
+        throw CancelledSignal{};
     };
     auto committed_at = segment_begin;
     const auto commit_every = std::chrono::seconds(std::max(1, training_tuning().commit_seconds));
 
     for (int index = first; index < end; ++index) {
         throw_if_cancelled();
+        if (run->pause_requested.load(std::memory_order_acquire)) pause_here(index);
         const auto& step = dataset.steps[static_cast<std::size_t>(index)];
         const double lr = train::learning_rate(params.optimizer, index, total_steps);
         on_card([&] { run_step(index, step, lr); });
         ++host.step;
         segment_samples += static_cast<std::int64_t>(step.images.size());
+        // The last step of an epoch that is not the run's last: the epoch's
+        // LoRA is saved from here (the run's last epoch is its result).
+        const bool epoch_ends = steps_per_epoch > 0 && (index + 1) % steps_per_epoch == 0
+            && index + 1 < total_steps;
+        if (epoch_ends && index + 1 < end) {
+            commit();
+            committed_at = std::chrono::steady_clock::now();
+            save_epoch((index + 1) / steps_per_epoch);
+        }
         // Inside a long segment the state is committed as it goes, so a
         // burrow that stops loses at most that much work.
-        if (index + 1 < end && std::chrono::steady_clock::now() - committed_at >= commit_every) {
+        else if (index + 1 < end && std::chrono::steady_clock::now() - committed_at >= commit_every) {
             commit();
             committed_at = std::chrono::steady_clock::now();
             spdlog::info("[train] job={} committed step={}/{}", job.id(), host.step, total_steps);
@@ -1281,6 +1427,9 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
                 log_pool_histogram("stage", job.id(), begin, end, arena->execution_pool_block_sizes(*owner));
 
     commit();
+    // (a segment that ends with an epoch: that epoch's LoRA)
+    if (steps_per_epoch > 0 && end % steps_per_epoch == 0 && end < total_steps && end > first)
+        save_epoch(end / steps_per_epoch);
     const double elapsed_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - segment_begin).count();
     // The state, the graphs and their pool go now (the scope exit above is
@@ -1514,7 +1663,12 @@ public:
         const auto decode_begin = std::chrono::steady_clock::now();
         const auto decoders = static_cast<unsigned>(std::min<std::size_t>(
             files.size(), std::max(1u, std::thread::hardware_concurrency())));
-        run_pool(decoders, decode_files, "train-decode");
+        {
+            // (one row for the batch: its files are read at once, on every core)
+            TrainFileWork timed(job->id(), StageKind::TRAIN_DECODE,
+                                std::to_string(files.size()) + " pictures");
+            run_pool(decoders, decode_files, "train-decode");
+        }
         // (the workers have no stage hooks of their own: a job cancelled
         // while they ran is found here, by this thread's)
         report_step(static_cast<int>(dataset.images.size()), static_cast<int>(dataset.images.size()));
@@ -1676,9 +1830,11 @@ public:
         } else {
             throw std::runtime_error("training for this model family is not implemented");
         }
-        // The latents (both orientations with flip), and the state twice: a
-        // segment's commit builds the new host master while the one it
-        // replaces is still published.
+        // The latents (both orientations with flip), and the state four
+        // times: a segment's commit builds the new host master while the one
+        // it replaces is still published, and the run's saver may hold two
+        // earlier ones meanwhile (the one it is writing, and the one that
+        // waits behind it).
         std::size_t latent_bytes = 0;
         for (const auto& image : dataset.images) {
             const auto& bucket = dataset.buckets[static_cast<std::size_t>(image.bucket)];
@@ -1690,7 +1846,7 @@ public:
         std::size_t state_bytes = state.params.nbytes() + state.m.nbytes() + state.v.nbytes();
         for (const auto& aux : state.aux) state_bytes += aux.nbytes();
         if (state.ema.defined()) state_bytes += state.ema.nbytes();
-        const auto working_set = pixel_bytes + mask_bytes + latent_bytes + text_bytes + 2 * state_bytes;
+        const auto working_set = pixel_bytes + mask_bytes + latent_bytes + text_bytes + 4 * state_bytes;
         funding = fund(std::move(funding), working_set);
 
         std::lock_guard lock(run->mu);
@@ -1712,7 +1868,7 @@ public:
                      job->id(), dataset.images.size(), dataset.buckets.size(), dataset.steps.size(),
                      run->state.adapters.size(), run->state.numel, working_set / 1048576.0,
                      pixel_bytes / 1048576.0, mask_bytes / 1048576.0, latent_bytes / 1048576.0,
-                     text_bytes / 1048576.0, 2 * state_bytes / 1048576.0);
+                     text_bytes / 1048576.0, 4 * state_bytes / 1048576.0);
     }
 };
 
@@ -4996,60 +5152,35 @@ std::pair<std::filesystem::path, std::size_t> write_trained_lora(const TrainJob&
     return {path, tensors.size()};
 }
 
-// The LoRA as it stands after a preview epoch, for a job that asked for its
-// epochs to be kept (save_epoch_loras): written, installed among the private
-// LoRAs and announced. The segment after it waits for this stage, so the
-// state it reads is the epoch's and no later step's.
-class TrainSnapshotStage final : public Stage {
-public:
-    TrainSnapshotStage(JobId job, SchedulingClass scheduling, ModelRef model,
-                       const std::vector<OutputRef>& after, int epoch, std::int64_t step)
-        : Stage(std::move(job), std::string("train_") + std::string(family_to_string(model.family)) + "_snapshot",
-                scheduling, model), epoch_(epoch), step_(step) {
-        for (const auto& ref : after) declare_after(ref);
-    }
-    StageRole role() const override { return StageRole::Prep; }
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    std::vector<StageResourcePlan> resource_plans(const Gpu&,
-        const std::vector<torch::Tensor>&) const override { return {host_plan("train-snapshot")}; }
-
-    void run(Lane&, StageBus&) override {
-        const auto job = train_job_for(*this);
-        TrainState state;
+void save_checkpoint(const TrainJob& job, const TrainState& state, const std::string& tag, int epoch) {
+    try {
+        std::filesystem::path path;
+        std::size_t count = 0;
         {
-            std::lock_guard lock(job->run()->mu);
-            state = job->run()->state;
+            TrainFileWork timed(job.id(), StageKind::TRAIN_SAVE, tag + ".safetensors");
+            std::tie(path, count) = write_trained_lora(job, state, tag + ".safetensors");
         }
-        const auto tag = "epoch" + std::to_string(epoch_);
-        // A snapshot that cannot be kept does not end the training it is a
-        // picture of: the job goes on, without that epoch to choose.
-        try {
-            if (state.step != step_)
-                throw std::logic_error("the state read is of step " + std::to_string(state.step)
-                    + ", not step " + std::to_string(step_));
-            const auto [path, count] = write_trained_lora(*job, state, tag + ".safetensors");
-            const auto sha256 = install_private_lora(path);
-            if (sha256.empty()) return;   // no private LoRA directory here: nothing to offer
-            TrainCheckpoint checkpoint;
-            checkpoint.job_id = job->id();
-            checkpoint.attempt_id = job->attempt_id();
-            checkpoint.tag = tag;
-            checkpoint.epoch = epoch_;
-            checkpoint.step = step_;
-            checkpoint.sha256 = sha256;
-            checkpoint.bytes = static_cast<std::size_t>(std::filesystem::file_size(path));
-            spdlog::info("[train] job={} {} saved as private lora sha256={} ({} tensors)", job->id(), tag,
-                         sha256, count);
-            publish_train_checkpoint(checkpoint);
-        } catch (const std::exception& error) {
-            spdlog::error("[train] job={} could not save {}: {}", job->id(), tag, error.what());
+        std::string sha256;
+        {
+            TrainFileWork timed(job.id(), StageKind::TRAIN_SAVE, "private/" + tag);
+            sha256 = install_private_lora(path);
         }
+        if (sha256.empty()) return;   // no private LoRA directory here: nothing to offer
+        TrainCheckpoint checkpoint;
+        checkpoint.job_id = job.id();
+        checkpoint.attempt_id = job.attempt_id();
+        checkpoint.tag = tag;
+        checkpoint.epoch = epoch;
+        checkpoint.step = state.step;
+        checkpoint.sha256 = sha256;
+        checkpoint.bytes = static_cast<std::size_t>(std::filesystem::file_size(path));
+        spdlog::info("[train] job={} {} (step {}) saved as private lora sha256={} ({} tensors)", job.id(), tag,
+                     state.step, sha256, count);
+        publish_train_checkpoint(checkpoint);
+    } catch (const std::exception& error) {
+        spdlog::error("[train] job={} could not save {}: {}", job.id(), tag, error.what());
     }
-
-private:
-    int epoch_;
-    std::int64_t step_;
-};
+}
 
 class TrainExportStage final : public Stage {
 public:
@@ -5067,12 +5198,18 @@ public:
     void run(Lane&, StageBus&) override {
         const auto job = train_job_for(*this);
         TrainState state;
+        std::shared_ptr<TrainSaver> saver;
         {
             std::lock_guard lock(job->run()->mu);
             state = job->run()->state;
+            saver = job->run()->saver;
         }
+        // (the epochs' LoRAs that are still being written are finished and
+        // announced before the result is: the job is not over before them)
+        if (saver) saver->drain();
         if (state.step != static_cast<std::int64_t>(job->run()->dataset->steps.size()))
             throw std::logic_error("training export preceded the final optimizer step");
+        TrainFileWork timed(job->id(), StageKind::TRAIN_EXPORT, "result.safetensors");
         const auto [path, count] = write_trained_lora(*job, state, "result.safetensors");
         std::ifstream in(path, std::ios::binary);
         JobResult result;
@@ -5266,10 +5403,8 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
             if (validates) ready.push_back(validation(after, tag, false));
             while (train_.sample_every_epochs > 0 && next_preview_epoch <= epochs_done)
                 next_preview_epoch += train_.sample_every_epochs;
-            // The LoRA those previews show, kept (the last one is the result).
-            if (train_.save_epoch_loras && !last)
-                ready.push_back({push_host(std::make_shared<TrainSnapshotStage>(ctx.job_id, scheduling,
-                    ref(denoiser), ready, epochs_done, end)), 0});
+            // (The LoRA those previews show is saved by the segment itself,
+            // as every epoch's is: see run_training_steps.)
         }
     }
     finals.insert(finals.end(), ready.begin(), ready.end());

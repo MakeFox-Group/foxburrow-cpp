@@ -499,6 +499,11 @@ const char* to_string(StageKind k) {
         case StageKind::VLM:              return "VLM";
         case StageKind::TRAIN_PREP:       return "TRAIN_PREP";
         case StageKind::TRAIN:            return "TRAIN";
+        case StageKind::TRAIN_DECODE:     return "TRAIN_DECODE";
+        case StageKind::TRAIN_SAVE:       return "TRAIN_SAVE";
+        case StageKind::TRAIN_STATE:      return "TRAIN_STATE";
+        case StageKind::TRAIN_EXPORT:     return "TRAIN_EXPORT";
+        case StageKind::TRAIN_PREVIEW:    return "TRAIN_PREVIEW";
         case StageKind::UNKNOWN:          return "UNKNOWN";
     }
     return "UNKNOWN";

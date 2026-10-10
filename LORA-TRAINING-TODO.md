@@ -1,16 +1,23 @@
 # LoRA training in foxburrow — implementation plan
 
-Status: **design complete, nothing implemented.** Every statement about
-existing behaviour was established by reading the source at commit
-`f2f4f923` and is cited `file:line`. Design documents were deliberately not
-used as a source. Owner decisions are recorded in §3.
+Status: **the trainer itself is built and runs (§8). How a training job is
+queued, placed, fed, reported and resumed is being REDESIGNED: §9 (owner,
+2026-10-09) is the current design for all of that, and for the queue changes
+that came out of the same discussion and concern every job type. Where §3,
+§4 or §8 said otherwise they have been cut down to what still holds and point
+at §9.** Statements about the burrow's behaviour in §1 were established by
+reading the source at commit `f2f4f923` and are cited `file:line`. Design
+documents were deliberately not used as a source. Owner decisions are
+recorded in §3 and §9.1.
 
 Goal: native C++ LoRA training for **SDXL** and **Anima**, built into the
-burrow as ordinary queued work:
-- claimed over the existing WebSocket;
-- decomposed into stages and placed by the existing scheduler;
+burrow and the bot as ordinary queued work:
+- one row of the bot's one queue, sorted and placed like any other job (§9.2);
+- assigned by the bot only to a card the burrow says can start it now (§9.3);
+- fed and reported over the normal burrow connection (§9.4);
+- decomposed into stages and placed by the existing burrow scheduler;
 - admitted by exact resource plans and funded by the one VRAM arena;
-- retried, cancelled, reaped and reported exactly like generation.
+- timed stage by stage in `queue_stages` like generation (§9.7).
 
 A training job owns its card for its whole run (owner decision), but every
 byte it uses still goes through the same plans and arena as SDXL.
@@ -358,7 +365,10 @@ caption.
 1. **Exclusive card.** While a training job runs, nothing else runs on its card.
    It uses the card as hard as possible and parallelises within that one GPU
    only.
-2. **Video waits** for the whole training job.
+2. **A started training run is never paused for other work** (confirmed
+   2026-10-09): a video that needs its card waits until the run ends. Which
+   of a waiting video and a waiting training job goes first is the queue's
+   order, decided by the bot (§9.2).
 3. **Test on glucose 5090 and 5080.**
 4. **Per-engine training capabilities.** `sdxl_train` and `anima_train` are
    separate. They are opt-in per card: not every card trains, and not every
@@ -368,8 +378,9 @@ caption.
    our own kernel; only its barrier lines would be copied, if at all.)
 6. **fp8 base allowed** only if the trained LoRA works on every other worker
    with no runtime conversion.
-7. **Datasets ≤ 1000 images.** The dataset and checkpoints are deleted once
-   the bot acknowledges the final result, or on cancel/terminal failure.
+7. **Datasets ≤ 1000 images.** (What is kept and for how long changed on
+   2026-10-09: the bot keeps every epoch's LoRA, and a burrow's copies of
+   pictures and LoRAs are housekeeping. See §9.4.)
 8. **Code-only research.** Design documents are not a source.
 9. **Hardware targets:** RTX 40-series (Ada, sm_89) and RTX 50-series (consumer
    Blackwell, sm_120) are required. The RTX 3090 Ti (Ampere, sm_86) is desired,
@@ -547,49 +558,45 @@ job must (`job.hpp:248-250`):
 - The reservation persists across segment gaps (existing behaviour,
   `gpu.cpp:1138-1144`, `:1548-1592`), so the card stays exclusive between
   segments.
-- **Getting the card (audit finding):** every stage claim inserts a job
-  reservation, whatever its family (`gpu.cpp:1138-1144`), so "no other
-  reservation" is a sound test for an empty card. But on a busy card that test
-  alone never passes: other jobs keep overlapping, and a Free-tier training job
-  never forces. Training therefore drains its card, as video does:
-  - a new `reconcile_train_demand`, modelled on `reconcile_video_demand`
-    (`scheduler_driver.cpp:326-480`), picks one card with the needed training
-    capability for each waiting `TrainJob` and sets `train_demanded` on it;
-  - while set, `accepts_job_family` and `try_claim_stage` refuse every job
-    that does not already hold a reservation on that card. Jobs already there
-    finish their DAGs; nothing new starts;
-  - a card that is a video drain target is not chosen, and the reverse;
-  - the flag clears as soon as no training job wants the card.
+- **Getting the card: REDESIGNED, see §9.3.** As built, the burrow accepts a
+  training claim whenever it likes the request, then itself picks a card
+  (`reconcile_train_demand`), marks it, stops placing new work there and
+  waits for what is on it to finish. The bot learns whether a card was free
+  only by claiming and being refused. That goes: the burrow advertises, per
+  card, that it can start a training run now, and the bot assigns a run only
+  against that. What stays of the mechanism is the card's exclusivity while
+  a run holds it, and letting image jobs already on the card finish.
 - **Giving the card back (owner decision 10):** at the training job's terminal
   transition, in this order: clear `train_demanded`, release the reservation
   (`mark_job_reservation_terminal`, `gpu.cpp:1573-1592`), free the training
   components (§4.10), wake the scheduler. The base model the job trained on
   stays resident as an ordinary evictable copy, which is what generation would
   want next anyway.
-- **Video waits:**
+- **Video waits while a run holds the card:**
   - `video_demanded()` does not refuse later segments of an already-reserved job
     (`gpu.cpp:1091-1095` exempts reserved jobs).
   - `reconcile_video_demand`'s `eligible` (`scheduler_driver.cpp:333-393`)
     treats a card holding a `train` reservation as ineligible, so a queued video
     drains toward another card or waits.
+  - Before a run has the card, video and training compete only through the
+    bot's queue order (§9.2); the burrow does not arbitrate between them.
 - **Card affinity:** after the first GPU claim, `TrainJob` pins itself to that
   lane with `set_pinned_gpu` (`job.hpp:161`), and the rest of the DAG runs
   there. A new `Job::clear_pinned_gpu` is called by the OOM-requeue path
   (`gpu_runner.cpp:355-370`) so a failure can move the job.
-- **Urgency:** training jobs are `ServiceTier::Free` with the bot's
-  `urgency_budget_ms`, so a waiting training job never forces placement ahead of
-  interactive work (`scheduler.cpp:837`, `:875-920`).
+- **Urgency:** decided by the bot (§9.2): a training job sorts by its user's
+  tier like any job, and its "waited too long" budget is hours, not minutes.
 
 ### 4.3 Dataset and schedule (prep stage)
 
-- **Transfer, WP-6:** add `PUT /api/v1/datasets/<sha256>`, a copy of the LoRA
-  route's streaming logic (`http_server.cpp:3844-3940`):
-  - authenticated; streamed to `<data>/train/datasets/<sha256>.fbds.tmp`;
-  - SHA-256 verified on close; atomic no-clobber link; size ceiling from INI.
-- **Container format `.fbds`:** a JSON manifest followed by concatenated image
-  bytes. The manifest holds, per image: offset, length, caption variants
-  (tags and/or natural), optional per-image repeats, and a regularisation flag.
-  No new library is needed: images are decoded with the existing decoder.
+- **Transfer: REDESIGNED, see §9.4.** As built, the bot packs every picture
+  into one `.fbds` container (a JSON manifest followed by the image bytes)
+  and sends it with an HTTP `PUT /api/v1/datasets/<sha256>`. That goes:
+  pictures travel one by one over the normal burrow connection, each named by
+  its own hash, and the burrow asks only for those it does not hold. What the
+  manifest carries per image stays the same and moves into the claim:
+  captions (tags and/or natural), optional per-image repeats, the
+  regularisation flag, and the alpha channel as the mask.
 - **Schedule** (deterministic from `seed`):
   - per epoch, shuffle images within buckets;
   - expand repeats; group into batches of one bucket;
@@ -946,8 +953,14 @@ declared.
 
 ### 4.8 Protocol (WP-19)
 
+**The transport is REDESIGNED, see §9.3 and §9.4**: the claim comes over the
+bot's normal burrow connection with the run's queue id as its job id, names
+its pictures by hash instead of a dataset container, and everything the
+burrow reports (progress, previews, every epoch's LoRA, the result) goes back
+over that same connection. The training parameters below are unchanged.
+
 - **`claim` kind `"train"`** (`http_server.cpp:4440`) with `params`:
-  - `family` (`sdxl`|`anima`), `model`, `dataset_sha256`;
+  - `family` (`sdxl`|`anima`), `model`, the pictures (§9.4);
   - `adapter{type, rank, alpha, rslora, targets[], te, llm_adapter}`;
   - `optimizer{name, lr_unet, lr_te, lr_adapter, weight_decay, betas, eps,
     prodigy…}`, `schedule{name, warmup, restarts}`;
@@ -968,8 +981,7 @@ declared.
   `validation{images, levels}`; `tag` is `base`, `epoch<N>` or `final`.
 - `resolutions` (§8.1 item 92): one to four resolutions every image is
   trained at; `resolution`, if also named, is the largest of them.
-- **Result:** the final LoRA through `result_ready` (REST above 64 MiB).
-  `result_ack` triggers cleanup (§4.10).
+- **Result:** the final LoRA is pushed to the bot like every epoch's (§9.4).
 
 ### 4.9 Files (WP-20 writer, checkpoints, resume)
 
@@ -989,24 +1001,18 @@ declared.
   files. This is an acceptance test.
 - **Round trip:** every written file is re-loaded by the existing loader in the
   same build; the forward output matches the training adapter.
-- **Checkpoints:**
-  - per epoch: written into the LoRA directory as `<job>-e<epoch>.safetensors`
-    with the PUT route's atomic publish, so inventory advertises it and ordinary
-    generate jobs can sample it;
-  - training state: written with the dataset to `<data>/train/<job>/` at every
-    commit.
-- **Resume:** `params.resume = {job, step}`. Prep finds the state file, and the
-  DAG starts at that step's segment. A watchdog reap or burrow restart therefore
-  loses at most one segment.
+- **Checkpoints and resume: see §9.4 and §9.5.** In short: every epoch's LoRA
+  is written in the background and pushed to the bot, which keeps it; the
+  burrow's own training state on disk is keyed by the run's queue id and
+  serves a resume on the same burrow; a resume anywhere else starts from the
+  last epoch's LoRA.
 
-### 4.10 Cleanup (owner decision 7)
+### 4.10 Cleanup
 
-On `result_ack` of the final result, or on cancel/terminal failure, delete by
-**literal paths derived from the job's own hashes**, never by pattern:
-- `<data>/train/datasets/<sha256>.fbds`;
-- `<data>/train/<job>/state-*.bin`;
-- the `<job>-e*.safetensors` epoch files, deleted by the exact names recorded
-  when published.
+**What a burrow may delete is REDESIGNED, see §9.4.** A burrow's copies (the
+pictures it holds by hash, its training state, its private LoRAs) are
+housekeeping, removed by literal paths derived from hashes and ids, never by
+pattern. Nothing of a run is deleted from the bot.
 
 Prep rejects more than 1000 images as terminal `ParamInvalid`.
 
@@ -1020,7 +1026,7 @@ transition, without waiting for `result_ack` or for eviction pressure:
 - the drain flag and reservation are released (§4.2), and the scheduler is
   woken.
 
-Only the files wait for `result_ack`. There is no standing training pool, no
+There is no standing training pool, no
 reserved VRAM and no reserved host memory while no training job exists; the
 `[training]` INI section holds limits and targets only.
 
@@ -1455,9 +1461,10 @@ A base in one of those formats trains through WP-14 option (b).
 | 8 | `TrainState` / `TrainCache` subkinds and tenancies, host masters, commit protocol | `model.hpp` (subkinds), new `train_state.{hpp,cpp}`, `model_cache.*` use |
 | 9 | `TrainJob`, params, DAG, stages, plans | `job.hpp`, new `train_job.{hpp,cpp}`, `train_stages.cpp`, `train_resource_plan.cpp` |
 | 10 | Capabilities, op gate, policy family, exclusivity, video, affinity | `config.cpp/hpp`, `gpu.cpp/hpp`, `scheduler.cpp/hpp`, `scheduler_driver.cpp`, `main.cpp`, `job.hpp` |
-| 10b | Train drain (`reconcile_train_demand`, `train_demanded` gates) and immediate release at terminal (decision 10) | `scheduler_driver.cpp`, `gpu.cpp/hpp`, `train_job.cpp`, `train_state.cpp` |
-| 11 | Protocol: claim kind, dataset PUT, events, checkpoint frame, welcome | `http_server.cpp`, `dispatcher.hpp` |
-| 12 | Writer, checkpoints, resume, cleanup | new `train_export.cpp`, `safetensors_writer` use |
+| 10b | Train drain (`reconcile_train_demand`, `train_demanded` gates) and immediate release at terminal (decision 10). The drain after an accepted claim is replaced by §9.3 | `scheduler_driver.cpp`, `gpu.cpp/hpp`, `train_job.cpp`, `train_state.cpp` |
+| 11 | Protocol: claim kind, events, checkpoint frame, welcome. The dataset PUT and the trainer's own session are replaced by §9.3 and §9.4 | `http_server.cpp`, `dispatcher.hpp` |
+| 12 | Writer, checkpoints, resume, cleanup (the last three as §9.4 and §9.5 now have them) | new `train_export.cpp`, `safetensors_writer` use |
+| 15 | The redesign of §9, in the order of §9.13 | burrow and bot |
 | 13 | Graph capture alternative for training segments (on WP-22; redesign `CudaGraphSession` routing/capture mode only if capture exposes a further blocker) | `train_resource_plan.cpp`, `cuda_graph_session.{hpp,cpp}`, `cuda_allocator.cpp` |
 | 14 | Config for glucose testing | `conf/foxburrow.ini` (`allow_capabilities`, `[training]`) |
 
@@ -1486,10 +1493,21 @@ large cards.
      with `params.deterministic`;
    - cancel stops at a step boundary;
    - a burrow restart resumes from the last committed segment;
-   - cleanup removes exactly the job's files.
+   - a bot restart re-attaches to a run that is still going, and a run whose
+     burrow is gone for more than ten minutes resumes elsewhere from its last
+     epoch (§9.5);
+   - nothing but the user or a fault that cannot be retried ends a run
+     (§9.5's list, each tested);
+   - a burrow's housekeeping removes exactly the files it names.
 6. **Getting and returning the card (decision 10):**
-   - on a card with continuous generation traffic, a queued training job
-     starts once the jobs already on the card finish;
+   - a training row is assigned only to a card the burrow has advertised as
+     able to start it, in queue order, with no trial claim and no sleep
+     (§9.3);
+   - on a card with continuous generation traffic, the run starts once the
+     image jobs already on the card finish, and no new ones are placed there
+     after the assignment;
+   - from taking the card to releasing it, the run's stage rows cover 100 %
+     of the time (§9.7);
    - after the training job ends, the next generation stage claims the card
      without any eviction of training state, and no training bytes remain in
      the arena or the host pool.
@@ -1655,10 +1673,11 @@ implementation; nothing is copied into this tree except owner-approved code.
 
 ## 8. Implementation status (kept current; newest first)
 
-Implementation began 2026-10-06 on the owner's instruction (foxburrow only; the
-bot side is not implemented). This section is the hand-off: what exists, what
-has been proven by a real run, what changed from §4 while implementing, and
-what remains.
+Implementation began 2026-10-06 on the owner's instruction. This section is
+the hand-off for the burrow's trainer: what exists, what has been proven by a
+real run, what changed from §4 while implementing, and what remains. The bot
+side (the trainer page, `FoxLoraTraining.cs`) was built from 2026-10-07 as a
+side channel beside the queue; §9 replaces how it reaches the burrow.
 
 ### 8.1 Design changes made while implementing (these supersede §4 where they differ)
 
@@ -1750,24 +1769,33 @@ what remains.
       step, width, height, bytes, content_type}` followed at once by the PNG
       as one binary frame (`TrainPreview`). This replaces the
       `train_checkpoint` frame and the per-epoch files in the LoRA directory.
-    - `GET /api/v1/datasets/<sha256>` answers whether a dataset is present.
+    - (`GET /api/v1/datasets/<sha256>`, the dataset container's presence
+      query, goes with the container: §9.4.)
     - `params.resume = {"job": "<id>"}` continues from that job's committed
-      state; a claim with no such state is refused `no_resume_state`.
+      state; a claim with no such state is refused `no_resume_state`. (The
+      id becomes the run's queue id: §9.3. The refusal stays as the burrow's
+      answer to a resume it has no state for; the bot then resumes from the
+      last epoch's LoRA, §9.5.)
     - Stage kinds `TRAIN_PREP` and `TRAIN` are new; **the bot's queue_stages
-      ENUM needs both before the bot submits a training job**. The other
-      training stages report existing kinds.
+      ENUM needs both** (and the kinds for a run's disk work, §9.7). As of
+      2026-10-09 neither database has them, and every timing record a
+      training run sent was dropped by the bot, which did not know the job.
     - The result file is `<train root>/jobs/<job>/result.safetensors`; the
       request's `output_name` is kept as metadata only (`ss_output_name`), and
       the job id must be a plain name before it names a directory.
-17. **Files and their release** (supersedes §4.9/§4.10): a job writes only
-    under `<train root>/jobs/<job>/` (previews, `state.safetensors`,
-    `result.safetensors`). They and the dataset are removed when the result is
-    acknowledged, when the client cancels, or when the job fails with
-    `param_invalid` / `model_not_found`. A cancel the burrow issues itself
-    (shutdown, a card going offline) and a retryable failure keep the state
-    and the dataset for the claim that resumes. Whatever is never released is
-    removed after `[training] retention_hours` (72) by a sweep at startup and
-    at each training claim.
+17. **Files and their release** (as built; the rules change with §9.4 and
+    §9.5): a job writes only under `<train root>/jobs/<job>/` (previews,
+    `state.safetensors`, `result.safetensors`). As built they and the dataset
+    are removed when the result is acknowledged, when the client cancels, or
+    when the job fails with `param_invalid` / `model_not_found`; a cancel
+    the burrow issues itself (shutdown, a card going offline) and a
+    retryable failure keep the state and the dataset for the claim that
+    resumes; whatever is never released is removed after `[training]
+    retention_hours` (72) by a sweep at startup and at each training claim.
+    Under §9: the directory is named by the run's queue id; a paused run's
+    LoRA is pushed before anything is removed; the pictures are held by hash
+    apart from any one run; the state is kept for the ten minutes a run
+    stays "hot" for its burrow and for a same-burrow resume.
 18. **Committed state**: every segment commit replaces `state.safetensors`
     (the flat vectors, the optimizer's extra vectors and scalars, step and
     loss-scale state, the request digest and a layout digest) before the
@@ -2605,8 +2633,10 @@ what remains.
     - It lives only on the burrow that trained it. Nothing copies it to
       the others.
     - `DELETE /api/v1/loras/private/<sha256>` removes it (private LoRAs
-      only, by full hash). The bot calls it when a job is deleted or
-      trained again.
+      only, by full hash) FROM THE BURROW. The bot called it when a job was
+      deleted or trained again, and deleted its own copy too; since
+      2026-10-09 the bot never deletes its own copy (§9.4), and the
+      burrow's is housekeeping.
     - The listings and REST routes that name files (`/loras`, its detail
       and `/file`, `?include_unhashed`, registry stats) leave private LoRAs
       out; the `loras` gate group covers them.
@@ -2628,14 +2658,18 @@ what remains.
       subject's own features: with them left in, the same data trained a
       LoRA whose trigger drew the base model's idea of the subject).
 
-79. **A LoRA per preview epoch** (`save_epoch_loras`, default off). After
-    each preview epoch but the last, a host stage writes the adapter as it
-    stands (`epoch<N>.safetensors` in the job's directory, read back through
-    the loader as the result is), installs it as a private LoRA and
-    publishes `TrainCheckpoint`; the submitting session gets a
-    `train_checkpoint` frame (tag, epoch, step, sha256, bytes) and no file.
+79. **A LoRA per preview epoch** (`save_epoch_loras`, default off). TO BE
+    REPLACED by §9.4 and §9.8: a LoRA at EVERY epoch, whatever the request
+    says, written in the background from a copy taken at the epoch's
+    boundary, and its file pushed to the bot. As built: after each preview
+    epoch but the last, a host stage writes the adapter as it stands
+    (`epoch<N>.safetensors` in the job's directory, read back through the
+    loader as the result is), installs it as a private LoRA and publishes
+    `TrainCheckpoint`; the submitting session gets a `train_checkpoint`
+    frame (tag, epoch, step, sha256, bytes) and no file.
     - The next segment waits for that stage, so the state it reads is that
-      epoch's.
+      epoch's. (Measured 2026-10-09: 3 to 4 s of an idle card per epoch.
+      This is what the copy at the boundary removes.)
     - A snapshot that cannot be written or installed is logged and the job
       goes on.
     - Only at preview epochs: a job without preview prompts or with
@@ -3041,19 +3075,24 @@ what remains.
 | Flash / Efficient attention with recorded backward + Meta mirrors; Math out-of-place | done; the Efficient backward is mirrored from the installed kernels (8.1.64) |
 | Training adapter scope in `nn::Linear` and `nn::Conv2d`; LoRA / LoHa / LoKr / DoRA / LoCon, each one recorded operator (`train_adapter_check`) | done |
 | GroupNorm / GEGLU under gradients | fused forward with backward kernels (8.1.22) |
-| Dataset container, upload route, bucketing, schedule, caption variants | done |
+| Bucketing, schedule, caption variants | done |
+| Dataset container and its HTTP upload route | built; TO BE REPLACED by pictures sent by hash over the burrow connection (§9.4) |
 | `TrainJob`, SDXL stages (prep, latent cache per bucket, text cache, segments, export) | done |
 | AdamW on the flat vector, fp16 dynamic loss scale, min-SNR, noise offset | done |
 | Capabilities (`allow_capabilities`, default-deny fence, `train_step` op), `[training]` INI | done |
-| Whole-card training owner + drain | done |
-| Claim kind `train` | done |
+| Whole-card training owner | done; stays |
+| The burrow choosing the card and draining it after accepting the claim | built; TO BE REPLACED: the burrow advertises a card that can start training now and the bot assigns against that (§9.3). Measured 2026-10-09: 33 s of a held, idle card at the start of a run while image jobs kept being placed on it |
+| Claim kind `train` | done; moves onto the bot's normal connection with the queue id as job id (§9.3) |
 | Anima training (text, context and latent caches, rectified-flow segments, previews) | done |
 | In-job sampling (baseline, per-epoch, final) | done |
 | Export round trip through the production LoRA bake | done, DoRA and convolution adapters included (DoRA against a stand-in base weight given to both sides) |
 | Gradient checkpointing per block, as plan alternatives | done: no block, every fourth, every second, three of four, every block (8.1.65). Per-operation checkpointing and host offload of block inputs: not built |
 | Segment plans exact (zero overdraft), both families, batch 1 and 4, every adapter form | done on the 5090 after 8.1.33/34 (4ba067a0) and on the 5080 at 444e73df (checkpointed plans; text-encoder and LLM-adapter steps included) |
-| Progress in `job_event`, `train_preview` frames, dataset query | done |
-| Committed state on disk, resume, file release, retention sweep | done |
+| Progress in `job_event`, `train_preview` frames | done; to be sent over the normal connection (§9.4) |
+| Committed state on disk, resume on the same burrow | done; exercised 2026-10-09 through four bot restarts in one run (§9.5) |
+| File release and retention sweep on the burrow | done; rules change (§9.4) |
+| Stage timing rows for a run's disk and CPU work; a row per file | not built (§9.7) |
+| Background epoch saves and state writes; parallel picture decode and component reads | not built (§9.8) |
 | AdamW, schedule-free AdamW, Prodigy, Prodigy schedule-free, ADOPT, Adafactor, CAME (`train_optim_check` against float64 references) | done (Prodigy schedule-free: 8.1.56) |
 | K-10 optimizer kernels, loss scale and skip-on-overflow on the device, no per-step host read | done; `optimizer_check` compares live. The weight average (`ema`) is one more launch (8.1.52) |
 | Segment length from observed step time | done |
@@ -3354,3 +3393,465 @@ while it served production traffic; the training card is exclusive to the job.)
   within 2.9e-7 in 6 (fp32 rounding) and within 6.7e-4 of the reference's
   peak in 10, all SDXL (a half-precision gradient: one unit in the last
   place at the peak is 9.8e-4). The setting is off again.
+
+---
+
+## 9. Redesign of 2026-10-09: a training run is a queue job
+
+Agreed with the owner in one long discussion on 2026-10-09. **Nothing in this
+section is built unless §9.13 says so.** It is the current design; where §3,
+§4 and §8 disagreed they have been cut back and point here. It also records
+decisions from that discussion that are not about training (§9.10), in this
+file on the owner's instruction.
+
+### 9.0 What was wrong
+
+The trainer (§8) works. How the bot reaches it was built as a side channel,
+and every part of that is replaced:
+
+- The bot's trainer opened **its own WebSocket** to a burrow, beside the
+  normal burrow connection, and sent the dataset by a separate **HTTP
+  upload** of one container file.
+- It found a card by **claiming and being refused** ("every training card is
+  busy"), then slept 5 to 30 s and tried again, for up to six hours. Owner:
+  "this was never acceptable". **Sleeps are not allowed.**
+- **The burrow picked the card** and decided when it was free. The bot's
+  scheduler knew nothing of training: not that a card was taken, not the
+  image or video backlog.
+- Runs had made-up ids (`lt189a1`, `…r3`), so nothing that keys on the queue
+  id (stage timing, re-attach after a restart, the orphan check) applied.
+  Every stage timing record a training run sent was dropped.
+- The bot **deleted** earlier LoRAs when a job was trained again or removed.
+
+### 9.1 Owner rulings (2026-10-09, his words where quoted)
+
+1. Training is sorted "into the full queue… treat the training job like ANY
+   OTHER JOB, sorting it by user's paid priority level". "Internally, they
+   should be managed as ONE queue." "The new training job gets its own
+   timeslot."
+2. "The bot must NOT send [work] until the burrow can accept it
+   IMMEDIATELY." "Let the bot make all decisions." "Jobs CANNOT be assigned
+   until a burrow is ready to run it (with the exception of the few
+   overprovision slots…)."
+3. Image jobs do not hold up training: "Re: SDXL, we don't care about that";
+   "Images have plenty of small cards to route to."
+4. A started run is not paused by the scheduler. (Yielding to video every few
+   minutes was discussed and shelved: "Lets actually hold back on this
+   stop-and-run-video idea.")
+5. "The idea is that LORA training can run overnight, during the off-peak
+   hours when our GPUs are idle."
+6. "One queue ID per job. If a job is altered/continued, it gets a new
+   'queue' entry and thus a new queue id. We never wake back up completed
+   queue items, EVER."
+7. "CANCELLED means 'stop trying'; resumable errors should use the PENDING or
+   … ERROR states."
+8. "We should be keeping every epoch in the bot's lora repository anyway.
+   REGARDLESS OF THE USER'S CHOICES." (No wording about this goes into any
+   user-facing text for now.)
+9. Optimizer state: "probably best to throw this away instead of trying to
+   save it. Resume the best you can."
+10. "Don't make up alphanumeric ids like 'lt189a1'; use an auto-incrementing
+    integer ID in the training tables. You can freely destroy all existing
+    training rows on the test bot and re-invent the schema."
+11. "The card must not be allowed to be reserved but idle." Disk work is
+    "recorded as its own stage to cover that gap… One stage per file
+    read/written."
+12. On a bot restart, "if the burrow finished or still has the job, there's
+    NO reason to discard it" (all job types).
+13. Telegram: "DO message them when the training job STARTS, and then start
+    updating the progress by editing that single message." "At most one edit
+    per 8 seconds for status updates, and ONLY if the message/status has
+    changed." "Don't try to make any time estimate."
+14. "For now run training only on the 5080."
+15. The trainer "needs to have all the features AND THEN SOME of civitai's
+    best trainers". Not met; set aside as its own work (§9.12).
+
+### 9.2 One queue
+
+- **A training run is a row of `queue`, type `TRAIN`.** It is sorted by the
+  dispatch pass exactly like any other job: band (admin, forced, normal),
+  then tier (premium before free), then the time it was queued.
+- **Its place is taken at the Start command.** Videos already waiting then
+  are older and go first; videos that arrive later are behind it. No special
+  "is a video waiting" test exists or is needed.
+- **Jobs compete only for the same opening.** A video kind the training card
+  does not serve (H3 on glucose's 5080) is never ahead of a training job for
+  that card. Images never hold up training.
+- **Parent and children.** The queue learns that a job may wait for others
+  (`queue.parent_id`). A run's background removals (masks) are its children:
+  they run under their own limit (source `TRAINING`: 1 free, 3 premium, 5
+  administrator at a time), the parent is not dispatchable while any is
+  unfinished, and becomes dispatchable, with its original place, when the
+  last one finishes. A child that fails for good fails the parent with that
+  reason; cancelling the parent cancels its children. This replaces the
+  trainer's own polling of its removals.
+- **One row per run.** Start, "Train again", "Continue", a resume after a
+  pause: each is a new row and a new id. A row that reached `FINISHED` or
+  `CANCELLED` is never touched again. An interrupted run still being retried
+  is the same row.
+- **Statuses.** Waiting: `PENDING`. Training: `PROCESSING`. A fault that will
+  be retried: `ERROR`, with a retry, like any job. Done: `FINISHED`. Stopped
+  for good (cancelled while queued, paused by the user, failed for good):
+  `CANCELLED`. The queue row's status is the truth for scheduling; the run's
+  own record (§9.6) says which of those endings it was.
+- **Budgets.**
+  - "Waited too long, go ahead of fresher work" for a training job: 6 hours
+    premium, 12 hours free (two settings). Ordinary jobs keep theirs.
+  - The "unplaceable" rule (no online burrow can run this at all): raised to
+    **one hour for every job**, **three days for training**. Its hard cap of
+    one hour in the code goes.
+  - After the bot has assigned a run to a burrow it must be processing within
+    **three minutes**, or it is a fault: `ERROR`, retried.
+  - The retry counter that cancels a job after too many errors counts, for
+    training, only attempts that made no progress; it resets whenever a new
+    epoch is saved.
+  - No six-hour "no card came free" failure: a training job waits in the
+    queue until served.
+- **Cancel, Pause, Delete.**
+  - *Cancel*: only while queued (the web page). Nothing was trained.
+  - *Pause*: once training has started. Training stops at the current step,
+    the LoRA as it stands is written and pushed like an epoch's and becomes
+    the run's result (marked stopped at step N of M), earlier epochs stay
+    available, the card is freed, the row goes `CANCELLED`. Resuming is on
+    the web page only and is a new run (new row, new place in line) that
+    starts from the paused LoRA.
+  - *Delete*: web page only. The job leaves the user's view; the bot keeps
+    the files (§9.4).
+  - `/cancel` never touches a training job, queued or running, nor its
+    children (the children: built 2026-10-09).
+- A run that fails for a reason not the user's leaves its pushed epochs to
+  the user, as a pause does.
+
+### 9.3 The bot decides; the burrow advertises
+
+- **The burrow says, per card, that it can start a training run now**, in the
+  same per-card openings it already reports for image and video work
+  (`slot_openings` / the readiness advert): the training capability appears
+  in a card's opening when that card is online, is not training, and is not
+  running or holding a video. **Image jobs on the card do not count.**
+- **The bot assigns a training row only against such an opening**, in the
+  ordinary dispatch pass, in queue order. No trial claims.
+- **From the assignment on, the bot sends that card no new image work**; the
+  burrow lets the image jobs already there finish. (Reserve-then-assign as a
+  separate step was considered and is not needed once images are ignored.)
+- The burrow reports a card held by training as such, so the bot's capacity
+  figures for that burrow stay honest.
+- **The run's job id on the burrow is its queue id**, so the running-jobs
+  list in the welcome and status frames, the unacknowledged-results list and
+  the orphan check all cover training with no special case.
+- **Everything goes over the bot's one normal connection to the burrow.** The
+  trainer's own socket and the HTTP dataset route go.
+- **No sleeps anywhere.** The trainer waits for the scheduler to dispatch its
+  row and for frames from the burrow. The other timed waits in the trainer go
+  the same way (the mask step polls its removals every half second today; the
+  parent/child relation replaces that).
+- **The burrow picker is gone from the trainer page** (built, bot
+  `d9f574a7`): which burrow trains a job is the bot's to decide.
+- Training runs on glucose's 5080 only for now (ruling 14; glucose's
+  `conf/foxburrow.ini` says how to give it back to the 5090).
+
+### 9.4 Pictures, results, and what is kept
+
+- **Pictures travel one by one over the burrow connection, each named by its
+  content hash**, like an input image. The claim lists the hashes with their
+  captions (and repeats, regularisation flag); the burrow answers with the
+  hashes it does not hold; the bot sends only those. A second run, a resumed
+  run or a variant with a few pictures changed sends only what is new.
+  (Measured 2026-10-09: 117 MB for a 41-picture masked set, about two seconds
+  on the LAN, so sending at dispatch is fine; six variants of one dataset
+  each re-sent everything under the container scheme.)
+- The burrow tags the pictures it holds with the **training job id**, for
+  housekeeping only (drop them when the job is deleted or long unused). The
+  job id does not identify a picture; its hash does.
+- **Masks stay as built on 2026-10-09** (bot `c65178e2`…`659544e7`, burrow
+  `18b0b95a`, `199b23af`): "Learn the subject, not the background" has each
+  picture's background removed as an ordinary queue job that any burrow
+  serves, and what is left goes to the training burrow as the picture's alpha
+  channel (`mask.source: alpha`). The burrow that trains makes no mask. What
+  changes is only that those jobs become the run's children (§9.2).
+- **The burrow pushes; the bot never fetches.** Progress, previews, every
+  epoch's LoRA file and the result are sent by the burrow as they are made.
+  (As built, epoch LoRAs stay on the burrow and only their hashes are
+  announced; the final result alone is pushed.)
+- **A LoRA at every epoch, whatever the request says**, and at a pause.
+- **The bot keeps every one of them**, in a private part of the LoRA store it
+  already maintains, by hash, with a row per file beside the other training
+  data. Deleting a job or training it again only hides things from the user
+  and lets the burrow drop its copy. The sweep that deleted earlier LoRAs
+  from the bot's disk goes. No retention limit for now. (About 84 MB per
+  epoch at rank 16: under a gigabyte per ten-epoch run.)
+- A LoRA is usable by its hash as soon as the burrow has saved it, on the
+  burrow that trained it (§8.1 item 77).
+
+### 9.5 Faults, restarts, resume
+
+- **A burrow that cannot be reached:**
+
+  | Job | While unreachable | It comes back and still has the job | It comes back without it |
+  |---|---|---|---|
+  | Image (SDXL, Anima) | re-queued at once to another burrow | the late result is dropped | n/a |
+  | Video | held up to 4 minutes | kept; result collected | re-queued at once |
+  | Training | held 10 minutes as that burrow's own | re-attached, or resumed from its disk | resumed from the last epoch |
+
+  The wait lasts only as long as the uncertainty: a burrow that reconnects
+  says at once what it is running and what it finished.
+- **A burrow that is shut down on purpose says so** as it stops ("these jobs
+  are abandoned"), and then nothing waits, videos included.
+- **Ten minutes "hot".** While its burrow is away, a training run stays that
+  burrow's. If the burrow is back within ten minutes the run is the first
+  thing it does on that card, ahead of anything waiting, resuming from its
+  own state on disk, exactly (optimizer included; this exists and was
+  exercised on 2026-10-09: one run through four bot restarts, each time
+  continuing from the step it stopped at, all checkpoints delivered). After
+  ten minutes the run goes back into the queue at its original place and any
+  burrow may take it.
+- **Resume anywhere else: from the last epoch's LoRA**, which the bot holds,
+  plus a few numbers kept with the run (step, epoch, position in the
+  learning-rate schedule, the seed that orders the pictures, and for the
+  self-tuning optimizers their learned step size). **The optimizer's moments
+  are not stored anywhere**; it starts cold, with the learning rate ramped
+  back up over a short stretch. Up to one epoch of work is repeated. Not
+  pinned to a card: nothing in what is kept depends on the card.
+  - To measure before calling it good: one run interrupted mid-way and
+    resumed from the epoch LoRA, against the same run uninterrupted.
+  - A move between two burrows cannot be tested while only glucose trains;
+    the mechanism is tested by forcing a from-LoRA resume on glucose.
+- **A bot restart discards nothing** (see §9.10 for all job types). For
+  training: the bot re-attaches to a run that is still going. Today it tells
+  the burrow to stop the run and resumes it, about a minute and a half each
+  time (measured: a 650 s run took 1,087 s through four restarts).
+- **Nothing else may end a training run.** Each of these gets an explicit
+  rule for type `TRAIN` and a deliberate test: the stuck-processing reaper,
+  the unplaceable rule, the retry counter, `/cancel`, the startup sweep of
+  old rows, the trainer's own timers.
+
+### 9.6 Schema
+
+Follow FoxDB's conventions (`[DbColumn]` on the class, enums stored by name,
+`SaveObjectAsync` / `LoadObject`); no hand-rolled SQL for mapped objects. Every
+column carries a comment. Each change on the test database first; each on
+production only on the owner's go, with its lock risk stated (appending an
+ENUM value and adding a nullable column are both instant; no index is added
+to the 33-million-row `queue`).
+
+- `queue.type`: add `TRAIN`.
+- `queue.parent_id` (nullable): the job this one must finish before. No
+  index: the scheduler holds the relation in memory, and restart recovery
+  finds the few live rows by user and status.
+- `queue.training_job_id` (nullable): the training job a `TRAIN` row is a run
+  of. Only the training row carries it; its children reach the job through
+  their parent.
+- `queue_stages.stage`: add `TRAIN`, `TRAIN_PREP`, and the kinds for a run's
+  disk work (§9.7). Neither database has any of them today.
+- **The training tables are redesigned from scratch** (ruling 10; the test
+  bot's rows may be destroyed; production's are empty but for
+  `lora_training_validations`, created 2026-10-09). All ids are
+  auto-increment integers. Sketch:
+  - *jobs*: the user's project (owner, name, settings).
+  - *images*: a job's pictures, with captions.
+  - *runs* (new): one row per run. The job, **the queue row (so job ↔ run ↔
+    queue row are linked both ways)**, what it was started with, which run or
+    LoRA it continues, how it ended (finished, paused, cancelled, failed),
+    the step and epoch it reached, the burrow and card, and what a resume
+    needs (§9.5). Free-text ending, so "Paused" needs no schema change later.
+  - *checkpoints*: every epoch's LoRA and the result, per run, by hash.
+  - *previews*, *validation figures*: per run and epoch.
+- `queue.source = 'TRAINING'` exists on both databases since 2026-10-09.
+
+### 9.7 Accounting: every stage, every device
+
+How it works today (read 2026-10-09): for every stage that runs on a card the
+burrow sends a `stage_timing` record; the bot stores one `queue_stages` row,
+keyed by queue id, with the stage kind, model, burrow, exact card, start and
+end, pure compute time, and separately load time, memory waits and time
+sharing the card. Energy is per device: GPU energy and the card's power cap
+on card rows; CPU energy and the CPU's cap on every row; a stage that used no
+card is recorded with device "CPU" and no GPU figures. Component loads are
+their own rows.
+
+For training:
+
+- **Every training stage gets a row.** Card stages already send records
+  (picture and caption encoding, each segment, each preview and its decode);
+  they are stored once the run has a queue id and the stage kinds exist.
+- **Off-card stages send none today and must**: dataset preparation, each
+  epoch's save, the final export. The burrow leaves prep stages out because
+  for image jobs their work is covered by component-load rows; for training
+  it is not. They are CPU-device rows with CPU energy.
+- **One row per file read or written**: each model component, each state
+  write, each LoRA, each preview picture, the export. For the dataset
+  pictures, which are decoded together across all cores, one row for the
+  batch carrying the count, the bytes and the CPU time and energy.
+- **A segment is one row** (half a minute to three minutes), not a row per
+  step.
+- **Background disk work overlaps card work in time.** Different devices, so
+  the CPU row and the GPU row each carry their own energy and nothing is
+  counted twice.
+- A run that moves keeps its queue id; each row names the burrow and card it
+  ran on.
+- **The card is never reserved but idle** (ruling 11): from taking the card to
+  releasing it, every instant is covered by a stage. The burrow checks this
+  itself: while a run holds a card and none of its stages is active for more
+  than a fraction of a second, it logs a warning with the duration and what
+  came before and after.
+- The timers on the queue row (added, queued, assigned, ended) are written as
+  for any job. With stages and timers right, a paused run being `CANCELLED`
+  loses nothing: what it used is on record whatever its status.
+- **Acceptance:** on a real run, the stages cover 100 % of the interval the
+  card was held, and their sum agrees with the burrow's own log.
+
+### 9.8 Time lost today, and the fixes
+
+One run measured second by second (2026-10-09, 130 pictures, 2,600 steps, the
+5080; 623 s on the burrow):
+
+| What | Seconds | Card working? |
+|---|---|---|
+| Training steps | 447 | yes |
+| Loading the base model, decoding the pictures | 14 | no (disk, one CPU core) |
+| Waiting for the card after the claim was accepted | about 33 | no |
+| Encoding pictures and captions before the first step | about 20 | yes |
+| Previews (six rounds of three) | about 70 | yes, not training |
+| Saving each epoch's LoRA: write, verify, hash, announce | about 15 | no |
+| Re-planning and hand-offs between stages | about 20 | mostly no |
+
+To fix (previews stay as they are: owner, "Previews are fine"):
+
+1. **No wait for the card.** The burrow went on placing image jobs on the
+   card for 40 s after accepting the run. Under §9.3 the bot stops sending
+   them at assignment; the burrow must also stop placing them at once.
+2. **Epoch saves in the background.** Take a copy of the LoRA in memory at
+   the epoch's boundary; training goes on while the copy is written,
+   verified, hashed and pushed. Today training waits 3 to 4 s per epoch.
+3. **The burrow's state writes in the background**, the same way.
+4. **Decode the pictures on every core**, not one after another.
+5. **Read the model's components in parallel**, and beside the decoding:
+   neither needs the other.
+6. **Start encoding pictures as soon as the VAE is loaded**, while the main
+   network is still being read; encode the size groups in larger batches.
+
+Expected: about 50 s of that run, 8 %.
+
+### 9.9 Messages
+
+- **Telegram**, to the user's private chat with the bot (a run is started
+  from the web page; if the bot cannot write there the run goes on silently):
+  - nothing while the run waits in the queue, and no guess at when it starts;
+  - one message when training **starts**, then that same message edited:
+    step and total, epoch, percent. **No time estimate of any kind** (a run
+    may move to a slower card, and how much a tier is throttled is not to be
+    readable from it);
+  - changes of state in that message: paused (and why), resumed, failed with
+    the reason, finished. The finished and paused texts give the trigger word
+    and the `<lora:…>` tag;
+  - a **Pause** button while training. No Cancel and no Resume button there;
+  - **at most one edit per 8 seconds per message, and only when the text has
+    changed.** What that needs is held in memory only and removed when the
+    run finishes, fails or is cancelled.
+- **Previews go to the web page only.**
+- **Web status updates** are sent at once; bursts are coalesced to about one
+  per 200 ms per job where that is cheap (one small timer per active job,
+  gone with the job).
+- New user-facing strings exist in all five languages.
+
+### 9.10 Decided in the same discussion, for every job type
+
+1. **One set of functions answers "can the fleet, or this burrow, run this
+   job at this size"**, used by job creation (`FoxGenerate`), the dispatch
+   pass, the waiting message and the unplaceable rule. Today those are four
+   pieces of logic; creation checks only fixed limits (per-tier maximum edge,
+   2048×2048), not what the burrows report. A size no burrow has ever
+   advertised for that family is refused at creation; the last-known figures
+   stand in for a burrow that is briefly offline; with nothing ever
+   advertised the job is accepted and waits.
+2. **The unplaceable rule waits an hour** (three days for training), §9.2.
+   "IF burrows go down in JUST THE WRONG WAY and the job NOW can't be
+   completed… presumably I'll fix the burrow in an hour or the job will be
+   cancelled."
+3. **The message for a job waiting on a worker** (owner's text):
+
+   > This task is waiting for a compatible worker, and will resume as soon as
+   > one is available.
+   >
+   > If no suitable worker appears within [time remaining] it will be
+   > cancelled automatically, or you can cancel it now.
+   >
+   > This is usually a temporary failure.
+
+   With the existing Cancel button. Shown only after the job has been
+   unplaceable for a steady 30 seconds, and taken back only after it has been
+   placeable for a steady stretch (today the text flips with every blink of a
+   burrow). The remaining time is shown in coarse steps. The 8-second,
+   changed-only rule of §9.9 applies: today the status pass re-sends an
+   unchanged text every time and relies on Telegram rejecting it, and sleeps
+   half a second between edits. Both go.
+4. **A bot restart re-attaches** (ruling 12). The burrow already keeps a
+   dropped connection's jobs running, lists what it is running in its welcome
+   and status frames, and keeps finished results it has not been told were
+   received. The bot ignores all of that at startup: it resets every
+   processing row without a saved result to pending and runs it again, then
+   drops the burrow's original result as an unknown job. Instead: read each
+   burrow's lists on reconnect, collect what finished, stay attached to what
+   is running, re-queue only the rest. No timers are needed for this case.
+   The existing guard against delivering a result twice must hold for an
+   adopted job.
+5. **A burrow keeps a result nobody has collected for 5 minutes** (120 s
+   today), enough to cover the video window of §9.5.
+6. **The burrow-unreachable rules of §9.5** apply to image and video jobs as
+   written there.
+
+### 9.11 What exists from 2026-10-09 and stays
+
+- Masks made by the bot through the queue; the burrow-made mask stage is
+  deleted (§9.4).
+- Queue source `TRAINING` with its own limit of 1/3/5, outside the user's
+  queue limit, the wait estimate, the usage notice, `/cancel` and the admin
+  status message; held, not failed, when no burrow can take it; never in the
+  admin band; its wait counted from its turn within its run (bot `9f302162`,
+  `a4299817`, `ea4daf82`).
+- A background removal's input larger than the burrow's input limit is
+  scaled to fit (bot `5c804dc0`).
+- Auto-tag captions keep only tags the tagger gives 0.8 or more (it had no
+  threshold at all); a warning on the page for a learning rate far from the
+  recommended one; negative seeds refused (bot `9ce2bca1`).
+- A second resolution (1024 + 768) by default for an SDXL character (bot
+  `cf582b51`…`e9e0815a`).
+- Web thumbnails draw transparency as a checkerboard (bot `350f913d`).
+- The trainer's job list: running jobs first, then by last change.
+- Validation loss recorded and shown.
+- Timings on the 5080 (2026-10-09, page defaults): SDXL character 367 s and
+  398 s, style 560 s, concept 466 s; Anima character with the text encoder
+  1,356 s, style 1,549 s, concept 1,273 s.
+
+### 9.12 Set aside
+
+- **Trainer quality against the state of the art** (ruling 15). Not met and
+  not claimed. Known gaps: two model families only (SDXL, Anima); tag
+  captions only, no natural-language captioning; the recommended settings
+  rest on one or two datasets each; no proper comparison of ranks, adapter
+  types and text-encoder training on good datasets (today's rank-32 run on a
+  poor dataset scored the same as rank 16 and proves little); no recent
+  feature-by-feature audit against CivitAI's trainers. To do, as its own
+  work: that audit, then each gap, then the settings comparison.
+- The Raww test LoRA (test-bot jobs 189 to 196): limited by its source
+  pictures, not by settings; to be redone from the film when it is available.
+
+### 9.13 Order of building
+
+Each piece tested before the next; each production schema change on the
+owner's go.
+
+- **(a) Training as a queue job:** the `TRAIN` type, `parent_id`,
+  `training_job_id`, the redesigned training tables; parent and children;
+  the burrow's training opening and the bot assigning against it; the claim,
+  pictures by hash and all of the burrow's reports over the normal
+  connection; the Telegram and web messages; the budgets and exemptions of
+  §9.2; stage rows and the fixes of §9.7 and §9.8.
+- **(b) State:** every epoch pushed and kept; pause; resume from the last
+  epoch on any burrow; ten minutes hot.
+- **(c) Every job type:** the shared "can this run at this size" functions;
+  re-attach after a bot restart; the burrow-unreachable rules and the
+  shutdown notice; the one-hour unplaceable rule; the waiting message.
+
+Built so far of this section: only what §9.11 lists, and the removal of the
+burrow picker.

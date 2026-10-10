@@ -4038,6 +4038,36 @@ After midnight (burrow `9ea19c32` `b97562ae`, bot `3d07cb4c` `fa6f6f69`):
   the correct behavior"): every run of a job, a resume included, is a new
   row and has its own message.
 
+The trainer page, 2026-10-10 (bot `5ec0a85a` `d20d675a` `7a94d509`; owner:
+"this isn't acceptable. Use the websocket", then "Test it. Completely."):
+
+- **The page reads nothing on a timer.** `LoraTraining:Changed` carries what
+  the list shows of a job (status, pausing, step, total), so a list line is
+  rewritten in place from the frame; the open job is read on that frame; the
+  list is read again only when a job changes status or is new, renamed or
+  removed (`Listed`); both are read once when the connection is made anew.
+- **Two pages on one job.** A page saves only the settings its user changed
+  (`Patch`, `Removed`), every edit of a job's form (settings, pictures,
+  captions) is told to the other pages that show it (`Form`, with `Own` for
+  the page that made it), and they show it. Before this a page with an older
+  copy put back everything another page had changed (a job's preview prompts
+  were lost that way during the tests).
+- **A page names its scripts and stylesheets by their versions**
+  (`js/x.js?v=size-time`, added by the bot as it serves any `.html`). The
+  cache in front of the site tells browsers to keep `.js`/`.css` four hours,
+  whatever the bot says, so a browser ran an old script against the new page
+  after a release.
+- Tested in a real browser with two tabs and a second account
+  (`~/dev/tmp/trainer-test/`: `live.sh`, `checks.sh`, `finish.sh`,
+  `edits.sh`, `others.sh`), every websocket frame recorded: an idle page
+  sends only its keep-alive; a run is followed step by step in a tab that
+  only watches, through "Pausing" to its end and through a whole run to
+  "Finished"; a dropped connection catches up; the list line is not rebuilt
+  while a run only advances; the log keeps its scroll; another user's page is
+  sent nothing of the run, and an administrator sees another user's job
+  appear, change and go. Not pressed: the Pause button in Telegram with the
+  page open (it calls the same function as the page's Pause, which was).
+
 Left as they are, on purpose:
 
 - **No job-id tags on the burrow's pictures** (§9.4). The burrow already

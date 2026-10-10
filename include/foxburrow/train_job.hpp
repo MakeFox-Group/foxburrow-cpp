@@ -449,6 +449,12 @@ struct TrainState {
     std::vector<double> scalars;
     torch::Tensor ema;                     // CPU fp32 [numel]; only with optimizer.ema_decay
     std::int64_t step = 0;                 // committed optimizer steps
+    // The step at which the optimizer's moments were empty: 0 for a run from
+    // its beginning, the step it goes on from for one that continues an
+    // epoch's LoRA with a cold optimizer (`start.step`). The optimizer's own
+    // clock (bias corrections, the first-step seeding, the decays that depend
+    // on its age) counts from here; the learning-rate schedule counts from 0.
+    std::int64_t optimizer_born = 0;
     double loss_scale = 65536.0;           // fp16 dynamic loss scale
     int scale_growth = 0;                  // consecutive finite steps since the last change
     double loss_ema = 0.0;

@@ -279,8 +279,32 @@ void load_starting_point(const TrainParams& params, TrainState& state) {
             + params.init_lora + ") is not among this burrow's private LoRAs");
     train::load_initial_adapter(params, state, file);
     // A run that goes on from where it had got to elsewhere: the LoRA is what
-    // the steps before `start_step` learned, and the optimizer begins there.
+    // the steps before `start_step` learned, and the optimizer begins there,
+    // with empty moments. Its own clock counts from this step (a zeroed
+    // moment corrected as if it were `start_step` steps old is not corrected
+    // at all, and the first updates come out several times too large).
     state.step = params.start_step;
+    state.optimizer_born = params.start_step;
+    // Prodigy's learned step size is the one thing of the optimizer that the
+    // LoRA carries (write_trained_lora): it took the whole run so far to
+    // find, and from its starting value the rest of a decayed schedule would
+    // not find it again.
+    if (params.start_step > 0
+        && (params.optimizer.name == "prodigy" || params.optimizer.name == "prodigy_schedulefree")) {
+        double d = 0.0;
+        if (const auto opened = SafetensorsFile::open_header(file)) {
+            const auto learned = opened->metadata().find("foxburrow_prodigy_d");
+            if (learned != opened->metadata().end()) {
+                try { d = std::stod(learned->second); }
+                catch (const std::exception&) { d = 0.0; }   // (not a number: as if it were not there)
+            }
+        }
+        if (std::isfinite(d) && !state.scalars.empty() && d > state.scalars[0]) {
+            state.scalars[0] = d;
+            // (prodigy keeps the largest d it has had beside d itself)
+            if (params.optimizer.name == "prodigy" && state.scalars.size() > 1) state.scalars[1] = d;
+        }
+    }
     spdlog::info("[train] adapter continues from private lora sha256={}{}", params.init_lora,
                  params.start_step > 0 ? " at step " + std::to_string(params.start_step) : std::string());
 }
@@ -1278,7 +1302,10 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
     // One step, on the card (see on_card).
     const auto run_step = [&](int index, const TrainStep& step, double lr) {
         const auto inputs = make_inputs(step);
-        train::set_step_hyper(params.optimizer, state, lr, index);
+        // (the optimizer's own clock: steps since its moments were empty,
+        // which is not the schedule's step for a run that went on from an
+        // epoch's LoRA)
+        train::set_step_hyper(params.optimizer, state, lr, index - host.optimizer_born);
         train::set_step_dropout(params.adapter, host, state, step.seed);
 
         const auto step_shape = train_step_shape(dataset, index);
@@ -5214,6 +5241,15 @@ std::pair<std::filesystem::path, std::size_t> write_trained_lora(const TrainJob&
         {"modelspec.architecture", params.family == ModelFamily::SDXL
             ? "stable-diffusion-xl-v1-base/lora" : "anima/lora"},
     };
+    // (Prodigy's learned step size, for a run that goes on from this LoRA
+    // with a new optimizer: see load_starting_point)
+    if ((params.optimizer.name == "prodigy" || params.optimizer.name == "prodigy_schedulefree")
+        && !state.scalars.empty()) {
+        std::ostringstream d;
+        d.precision(17);
+        d << state.scalars[0];
+        metadata["foxburrow_prodigy_d"] = d.str();
+    }
     const auto directory = train_job_directory(job.id());
     std::filesystem::create_directories(directory);
     const auto path = directory / file_name;

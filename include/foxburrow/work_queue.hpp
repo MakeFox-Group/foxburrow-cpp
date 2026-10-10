@@ -88,6 +88,17 @@ public:
     void set_accepting(bool accepting);
     bool accepting() const;
     void submit(std::shared_ptr<Job> job);
+    // A claim for a job that may already be here, asked BEFORE anything of
+    // the claim is checked: a job that is running is kept as it is, and a
+    // finished one whose result is still held has that result said again
+    // (JobDone is published, as submit does for the same case). The caller
+    // then only points the job's reports at the claiming session; no new job
+    // is made, so nothing of a new job (its payload, its model, room for it)
+    // is asked. Nothing: the id is free, or its job ended with nothing kept,
+    // and the claim is a claim for new work. Throws QueueUnavailable like
+    // submit.
+    enum class Reclaimed { Nothing, Running, Result };
+    Reclaimed reclaim(const JobId& id);
     // Cancel only the owner observed by the caller. Offline handling also
     // requires a current assignment/pin on the failed logical lane, checked
     // under the same lock as the terminal transition.

@@ -244,6 +244,11 @@ JobResult Job::result() const {
     return result_;               // copy under the lock — see job.hpp
 }
 
+std::size_t Job::result_size() const {
+    std::lock_guard lk(mu_);
+    return result_.bytes.size();
+}
+
 Job::ResultMeta Job::result_meta() const {
     std::lock_guard lk(mu_);
     return ResultMeta{result_.content_type, result_.bytes.size(), result_.revision,
@@ -269,6 +274,10 @@ bool Job::renew_result_revision() {
     // moment the result is re-offered, which is the point of renewing.
     result_.revision = next_result_revision();
     result_.secret   = secret;
+    // (And it is kept its full time from here: a result offered again a
+    // moment before its keeping time ran out would be reaped between the
+    // offer and its collection.)
+    timings_.completed_at = std::chrono::steady_clock::now();
     return true;
 }
 

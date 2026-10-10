@@ -871,6 +871,7 @@ void write_train_state(const std::string& job_id, const TrainParams& params, con
     safetensors_write(path, tensors, {
         {"optimizer_scalars", scalars.str()},
         {"step", std::to_string(state.step)},
+        {"optimizer_born", std::to_string(state.optimizer_born)},
         {"loss_scale", scale.str()},
         {"scale_growth", std::to_string(state.scale_growth)},
         {"loss_ema", ema.str()},
@@ -920,6 +921,9 @@ void load_train_state(const TrainParams& params, TrainState& state) {
             throw std::runtime_error("the committed training state has the wrong optimizer scalars");
     }
     state.step = std::stoll(state_field(*file, "step"));
+    // (a state written before this was kept is one whose optimizer began at 0)
+    const auto born = file->metadata().find("optimizer_born");
+    state.optimizer_born = born == file->metadata().end() ? 0 : std::stoll(born->second);
     state.loss_scale = std::stod(state_field(*file, "loss_scale"));
     state.scale_growth = std::stoi(state_field(*file, "scale_growth"));
     state.loss_ema = std::stod(state_field(*file, "loss_ema"));

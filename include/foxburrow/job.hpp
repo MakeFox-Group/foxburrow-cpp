@@ -246,6 +246,9 @@ public:
         std::string secret;      // see JobResult::secret
     };
     ResultMeta       result_meta()  const;
+    // The size alone (0: no result is held), for callers that ask it of many
+    // jobs at once and want none of the strings copied.
+    std::size_t      result_size()  const;
 
     // Every job declares its complete dependency graph before GPU execution.
     virtual std::vector<std::shared_ptr<Stage>>

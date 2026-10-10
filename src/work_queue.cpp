@@ -57,6 +57,35 @@ bool WorkQueue::accepting() const {
     return accepting_;
 }
 
+WorkQueue::Reclaimed WorkQueue::reclaim(const JobId& id) {
+    Reclaimed found = Reclaimed::Nothing;
+    std::size_t done_bytes = 0;
+    {
+        std::lock_guard lk(mu_);
+        if (!accepting_) throw QueueUnavailable();
+        const auto existing = jobs_.find(id);
+        if (existing == jobs_.end()) return Reclaimed::Nothing;
+        const JobState state = existing->second->state();
+        if (state != JobState::Done && state != JobState::Failed && state != JobState::Cancelled) {
+            found = Reclaimed::Running;
+        } else if (state == JobState::Done && existing->second->renew_result_revision()) {
+            // (As in submit: a new credential for the result, taken while mu_
+            // excludes release_result, and the result said again to whoever
+            // claims. renew_result_revision also starts the result's keeping
+            // time afresh, so one claimed again near its end is not reaped
+            // between this and its delivery.)
+            found = Reclaimed::Result;
+            done_bytes = existing->second->result_meta().size;
+            if (bus_) bus_->publish(JobDone{id, done_bytes, -1.0, -1.0, existing->second->attempt_id()});
+        }
+    }
+    if (found == Reclaimed::Result)
+        spdlog::info("[reclaim] job {} claimed again: re-delivering its kept result ({} bytes), no re-run", id, done_bytes);
+    else if (found == Reclaimed::Running)
+        spdlog::info("[reclaim] job {} claimed again while it runs here: kept as it is", id);
+    return found;
+}
+
 void WorkQueue::submit(std::shared_ptr<Job> job) {
     if (!job) return;
     // The transport allocation already exists when the request reaches this
@@ -1452,7 +1481,7 @@ std::vector<JobId> WorkQueue::kept_result_ids() const {
     for (const auto& [id, job] : jobs_) {
         if (!job || job->state() != JobState::Done) continue;
         // (an acknowledged result has given its bytes back)
-        if (job->result_meta().size > 0) out.push_back(id);
+        if (job->result_size() > 0) out.push_back(id);
     }
     return out;
 }

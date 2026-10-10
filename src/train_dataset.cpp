@@ -390,7 +390,25 @@ TrainParams parse_train_params(const nlohmann::json& p) {
             // and the LoRA it goes on from: `start`, and `init_lora` beside it.
             // A request that continues a LoRA from its first step names
             // init_lora without `start`, and that one does define it.)
-            if (defining.contains("start")) defining.erase("init_lora");
+            //
+            // The bot names the LoRA the run was STARTED from, if any, in
+            // `origin_lora` on every claim of the run (null for none), and
+            // that is what defines it: `init_lora` itself becomes the last
+            // epoch's LoRA once the run has one. Without that, a run started
+            // from a LoRA would be one request before its first epoch and
+            // another after it, and could not go on from its own state.
+            if (defining.contains("origin_lora")) {
+                const auto origin = defining["origin_lora"];
+                defining.erase("origin_lora");
+                if (origin.is_string() && !origin.get<std::string>().empty()) defining["init_lora"] = origin;
+                else defining.erase("init_lora");
+            } else if (defining.contains("start") && defining["start"].is_object()
+                       && defining["start"].contains("step") && defining["start"]["step"].is_number_integer()
+                       && defining["start"]["step"].get<std::int64_t>() > 0) {
+                // (a bot that does not say: a start past the first step means
+                // the LoRA is an epoch of this run, not what it began from)
+                defining.erase("init_lora");
+            }
             // (Nor by the card the bot names for it, `gpu`: a run found
             // again on its burrow is claimed with none, and one that
             // continues from its state may be given another.)

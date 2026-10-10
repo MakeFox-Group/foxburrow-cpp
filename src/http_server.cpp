@@ -187,6 +187,19 @@ std::optional<foxburrow::Epoch> highest_claim_epoch_locked(const std::string& jo
     return std::nullopt;
 }
 
+// The finished jobs whose result is still held here and that a bot claimed:
+// what a bot can collect by claiming the job again (`kept_results` in the
+// welcome and the ownership lists). REST and direct submissions are left out,
+// as they are from the terminal outbox: no bot claims them.
+nlohmann::json kept_results_json() {
+    nlohmann::json kept = nlohmann::json::array();
+    const auto ids = foxburrow::WorkQueue::instance().kept_result_ids();
+    std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+    for (const auto& id : ids)
+        if (highest_claim_epoch_locked(id)) kept.push_back(id);
+    return kept;
+}
+
 // `keep_training_state`: the client stops this attempt but will claim again
 // with `resume` (it restarted, or lost its connection): a training job's
 // committed state and dataset stay for that claim.
@@ -335,10 +348,7 @@ void append_ownership_snapshot(nlohmann::json& out) {
     out["active_jobs"] = std::move(active);
 
     // (and the finished ones whose result is still waiting to be collected)
-    nlohmann::json kept = nlohmann::json::array();
-    for (const auto& id : foxburrow::WorkQueue::instance().kept_result_ids())
-        kept.push_back(id);
-    out["kept_results"] = std::move(kept);
+    out["kept_results"] = kept_results_json();
 
     std::lock_guard<std::mutex> lk(g_term_outbox_mu);
     if (g_term_outbox.empty()) return;
@@ -682,6 +692,13 @@ public:
         kick_writer();
     }
 
+    // Nothing queued and nothing being written (or the session is closing and
+    // will write no more).
+    bool output_drained() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return closing_ || (outbound_.empty() && !writing_);
+    }
+
     // Abort pending output; retained job results remain available for recovery.
     void mark_closing() {
         { std::lock_guard<std::mutex> lk(mu_); closing_ = true; }
@@ -1015,6 +1032,7 @@ public:
         info.req_id  = std::move(req_id);
         info.epoch   = epoch;
         submitters_[job_id] = std::move(info);
+        departed_.erase(job_id);
     }
 
     std::optional<SubmitterInfo> pop_submitter(const std::string& job_id) {
@@ -1023,6 +1041,23 @@ public:
         if (it == submitters_.end()) return std::nullopt;
         auto info = std::move(it->second);
         submitters_.erase(it);
+        // (kept a while for the one frame that comes after a job's end: see
+        // last_submitter)
+        if (departed_.size() >= kDepartedCap) departed_.clear();
+        departed_[job_id] = info;
+        return info;
+    }
+
+    // Who a job that has ended was last reporting to. One frame is made after
+    // a job's end and still has to reach its bot and no other: the LoRA of a
+    // paused training run, saved after the run has given up its card. Taken
+    // once; forgotten when the job is claimed again (register_submitter).
+    std::optional<SubmitterInfo> last_submitter(const std::string& job_id) {
+        std::lock_guard<std::mutex> lk(submit_mu_);
+        auto it = departed_.find(job_id);
+        if (it == departed_.end()) return std::nullopt;
+        auto info = std::move(it->second);
+        departed_.erase(it);
         return info;
     }
 
@@ -1040,6 +1075,18 @@ public:
         return sessions_.size();
     }
 
+    // Whether every live session has written out what was queued for it.
+    bool all_output_drained() {
+        std::vector<std::shared_ptr<WSSession>> live;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& weak : sessions_)
+                if (auto session = weak.lock()) live.push_back(std::move(session));
+        }
+        return std::all_of(live.begin(), live.end(),
+                           [](const auto& session) { return session->output_drained(); });
+    }
+
 private:
     WSManager() = default;
     std::mutex mu_;
@@ -1048,6 +1095,10 @@ private:
 
     std::mutex submit_mu_;
     std::unordered_map<std::string, SubmitterInfo> submitters_;
+    // (see last_submitter; emptied whole at the cap, which only a burrow that
+    // ends hundreds of jobs between two pauses could reach)
+    static constexpr std::size_t kDepartedCap = 1024;
+    std::unordered_map<std::string, SubmitterInfo> departed_;
 };
 
 // ===========================================================================
@@ -2075,6 +2126,55 @@ void ws_handle_submit(WSSession& session,
 // denoise running twice across a reclaim) as that unit lands.
 // Slice scope: generate / img2img (text-frame, no binary). img2img-with-binary
 // and the other kinds' claim paths follow; the push path above is untouched.
+// The LoRAs a training job here has saved, announced again, all of them, in
+// order (`train_checkpoint` frames): to a bot that claims the job a second
+// time (it restarted, or lost its connection) and was away when some of them
+// were announced. The bot knows each by its hash and takes those it lacks.
+//
+// A run that is continued from the state it saved before this burrow was
+// restarted knows what it had saved by then from the list kept beside that
+// state (saved.json): what is still here of it is said again too, the LoRA
+// written as the burrow went down included.
+//
+// Nothing is said of a job that is not a training job of this burrow.
+void announce_saved_loras(const std::string& id) {
+    const auto live = std::dynamic_pointer_cast<foxburrow::TrainJob>(
+        foxburrow::WorkQueue::instance().get_job(id));
+    if (!live) return;
+    std::vector<foxburrow::TrainRun::Saved> before;
+    if (live->resume_step() > 0) {
+        for (auto& entry : foxburrow::read_train_saved(id)) {
+            if (entry.step <= live->resume_step() && entry.tag != "paused"
+                && !foxburrow::installed_private_lora(entry.sha256).empty())
+                before.push_back(std::move(entry));
+        }
+    }
+    std::vector<foxburrow::TrainRun::Saved> saved;
+    {
+        std::lock_guard lock(live->run()->mu);
+        auto& known = live->run()->saved;
+        for (auto& entry : before) {
+            const bool have = std::any_of(known.begin(), known.end(),
+                [&](const auto& one) { return one.tag == entry.tag; });
+            if (!have) known.push_back(std::move(entry));
+        }
+        std::stable_sort(known.begin(), known.end(),
+            [](const auto& a, const auto& b) { return a.step < b.step; });
+        saved = known;
+    }
+    for (const auto& entry : saved) {
+        foxburrow::TrainCheckpoint checkpoint;
+        checkpoint.job_id = id;
+        checkpoint.attempt_id = live->attempt_id();
+        checkpoint.tag = entry.tag;
+        checkpoint.epoch = entry.epoch;
+        checkpoint.step = entry.step;
+        checkpoint.sha256 = entry.sha256;
+        checkpoint.bytes = entry.bytes;
+        foxburrow::publish_train_checkpoint(checkpoint);
+    }
+}
+
 void ws_handle_claim(WSSession& session,
                      Dispatcher& dispatcher,
                      const std::string& req_id,
@@ -2172,6 +2272,74 @@ void ws_handle_claim(WSSession& session,
         // unknown_kind / wont_fit) would poison a rejected (job_id, epoch) forever:
         // no job enters the queue, so no terminal ever prunes the fence, and the
         // bot's re-offer at the same epoch then fails the strictly-greater check.
+    }
+
+    // A JOB THIS BURROW ALREADY HAS, running or finished with its result
+    // still held, is taken up here, before anything of the claim is looked
+    // at: the claim is its bot finding it again after a restart or a lost
+    // connection. The job stays as it is (or its result is said again), its
+    // reports are pointed at this session, and nothing that is asked of new
+    // work is asked: not its payload, not whether its model is ready or in
+    // host memory now, not whether there is room (it has its room, or needs
+    // none). Asked later, any of those could refuse the collection of a
+    // result that costs nothing to hand over, until the result expired.
+    if (!bot_job_id.empty()) {
+        std::unique_lock<std::mutex> admission;
+        try {
+            admission = foxburrow::WorkQueue::instance().acquire_admission();
+        } catch (const foxburrow::QueueUnavailable& e) {
+            return err("wont_fit", e.what());
+        }
+        // (Event delivery for this id waits on this lock: the frames below
+        // reach the session in the order they are made here, after the
+        // submitter and the fence are in place.)
+        std::lock_guard delivery_lock(job_delivery_mutex(job_id));
+        {
+            // (two claims for one job: the second to get here is superseded)
+            std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+            const auto fenced = highest_claim_epoch_locked(job_id);
+            if (fenced && !(attempt_epoch > *fenced)) {
+                nlohmann::json e;
+                e["type"]    = "claim_error";
+                e["req_id"]  = req_id;
+                e["code"]    = "superseded";
+                e["job_id"]  = job_id;
+                e["message"] = "claim attempt_epoch superseded by a concurrent accepted claim";
+                session.push_json(e);
+                return;
+            }
+        }
+        // What a training run saved is said before its result is: a bot that
+        // was away for the run's end takes the epochs first, then the result.
+        if (kind_str == "train") announce_saved_loras(job_id);
+        auto taken = foxburrow::WorkQueue::Reclaimed::Nothing;
+        try {
+            taken = foxburrow::WorkQueue::instance().reclaim(job_id);
+        } catch (const foxburrow::QueueUnavailable& e) {
+            return err("wont_fit", e.what());
+        }
+        if (taken != foxburrow::WorkQueue::Reclaimed::Nothing) {
+            outbox_clear(job_id);
+            WSManager::get().register_submitter(
+                job_id,
+                std::const_pointer_cast<WSSession>(session.shared_from_this()),
+                req_id, attempt_epoch);
+            {
+                std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+                g_claim_fence[job_id] = attempt_epoch;
+                g_retired_claim_fence.erase(job_id);
+            }
+            nlohmann::json ok;
+            ok["type"]          = "claim_ok";
+            ok["req_id"]        = req_id;
+            ok["job_id"]        = job_id;
+            ok["kind"]          = kind_str;
+            ok["phase"]         = "accepted";
+            ok["attempt_epoch"] = nlohmann::json{{"gen", attempt_epoch.gen},
+                                                 {"seq", attempt_epoch.seq}};
+            session.push_json(ok);
+            return;
+        }
     }
 
     std::shared_ptr<foxburrow::Job> job;
@@ -2476,6 +2644,17 @@ void ws_handle_claim(WSSession& session,
             // (found above); without one, a request that says where it had
             // got to elsewhere (`start`) goes on from that step, from the
             // LoRA it names.
+            //
+            // (A state here that is OLDER than where the request says the run
+            // had got to is not gone on from: the run went elsewhere after
+            // this burrow last had it, and going back to that state would do
+            // again, under the same names, the epochs done since.)
+            if (!train.resume_job.empty() && !train.init_lora.empty() && train.start_step > resume_step) {
+                spdlog::info("[train] job={} has a committed state at step {}, and the run had got to step {} "
+                             "elsewhere: going on from the LoRA of that step", job_id, resume_step, train.start_step);
+                train.resume_job.clear();
+                resume_step = 0;
+            }
             if (!train.resume_job.empty()) {
                 train.start_step = 0;
             } else if (train.start_step > 0) {
@@ -2591,19 +2770,9 @@ void ws_handle_claim(WSSession& session,
     // over-subscribed onto a full burrow. This is what makes "gpu_count + overprovision_slots" a HARD
     // invariant regardless of any bot-side timing race.
     //
-    // (None of it is asked of a job this burrow ALREADY HAS, running or
-    // finished with its result still held: that claim is its bot finding it
-    // again after a restart or a lost connection, WorkQueue::submit keeps the
-    // job as it is, and counting it against the room it occupies itself
-    // refused exactly the claims that cost nothing.)
-    bool already_here = false;
-    if (const auto existing = foxburrow::WorkQueue::instance().get_job(job->id())) {
-        const auto state = existing->state();
-        already_here = state == foxburrow::JobState::Done
-            ? existing->result_meta().size > 0
-            : (state != foxburrow::JobState::Failed && state != foxburrow::JobState::Cancelled);
-    }
-    if (!already_here && job->sched_class() != foxburrow::SchedulingClass::Tag) {
+    // (A job this burrow already has never gets here: it is taken up at the
+    // top of this function.)
+    if (job->sched_class() != foxburrow::SchedulingClass::Tag) {
         const int ovp = dispatcher.config().overprovision_slots;
         const std::size_t cap = dispatcher.total_main_lane()
             + static_cast<std::size_t>(ovp > 0 ? ovp : 0);
@@ -2794,51 +2963,10 @@ void ws_handle_claim(WSSession& session,
                                          {"seq", attempt_epoch.seq}};
     session.push_json(ok);
 
-    // A training job that was already running here (its bot is claiming it a
-    // second time: it restarted, or lost its connection): the LoRAs the job
-    // saved while nobody was listening are announced again, all of them, in
-    // order. The bot knows each by its hash and takes those it lacks.
-    if (kind_str == "train") {
-        if (const auto live = std::dynamic_pointer_cast<foxburrow::TrainJob>(
-                foxburrow::WorkQueue::instance().get_job(id))) {
-            // (A run that is continued from the state it saved before this
-            // burrow was restarted knows what it had saved by then from the
-            // list kept beside that state: what is still here of it is said
-            // again too, the LoRA written as the burrow went down included.)
-            std::vector<foxburrow::TrainRun::Saved> before;
-            if (live->resume_step() > 0) {
-                for (auto& entry : foxburrow::read_train_saved(id)) {
-                    if (entry.step <= live->resume_step() && entry.tag != "paused"
-                        && !foxburrow::installed_private_lora(entry.sha256).empty())
-                        before.push_back(std::move(entry));
-                }
-            }
-            std::vector<foxburrow::TrainRun::Saved> saved;
-            {
-                std::lock_guard lock(live->run()->mu);
-                auto& known = live->run()->saved;
-                for (auto& entry : before) {
-                    const bool have = std::any_of(known.begin(), known.end(),
-                        [&](const auto& one) { return one.tag == entry.tag; });
-                    if (!have) known.push_back(std::move(entry));
-                }
-                std::stable_sort(known.begin(), known.end(),
-                    [](const auto& a, const auto& b) { return a.step < b.step; });
-                saved = known;
-            }
-            for (const auto& entry : saved) {
-                foxburrow::TrainCheckpoint checkpoint;
-                checkpoint.job_id = id;
-                checkpoint.attempt_id = live->attempt_id();
-                checkpoint.tag = entry.tag;
-                checkpoint.epoch = entry.epoch;
-                checkpoint.step = entry.step;
-                checkpoint.sha256 = entry.sha256;
-                checkpoint.bytes = entry.bytes;
-                foxburrow::publish_train_checkpoint(checkpoint);
-            }
-        }
-    }
+    // A training run that is continued from the state it saved before this
+    // burrow was restarted: what it had saved by then is said again (see
+    // announce_saved_loras).
+    if (kind_str == "train") announce_saved_loras(id);
 }
 
 // Per-GPU snapshot array — names, free/used VRAM, the resident model set,
@@ -4411,10 +4539,15 @@ bool handle_dataset_upload(tcp::socket& socket,
         send(http::status::ok, false, ok);
         return false;   // body not consumed → close
     }
+    // (the one size limit the trainer's uploads have, [training]
+    // dataset_max_mib: it is named for the dataset it was made for and holds
+    // for a LoRA sent to continue from as well)
     const auto limit = foxburrow::training_tuning().dataset_max_bytes;
+    const std::string what = private_lora ? "LoRA" : "dataset";
     if (const auto declared = hparser_in.content_length(); declared && *declared > limit) {
         send(http::status::payload_too_large, false,
-             err_json("dataset exceeds the configured size limit", "body_too_large"));
+             err_json("the " + what + " exceeds the size limit for training uploads ([training] dataset_max_mib)",
+                      "body_too_large"));
         return false;
     }
     std::filesystem::create_directories(dest.parent_path(), fec);
@@ -4449,14 +4582,14 @@ bool handle_dataset_upload(tcp::socket& socket,
     out.close();
     if (ec || io_failed || !out) {
         std::filesystem::remove(tmp, fec);
-        spdlog::warn("http[{}] dataset upload failed mid-stream: {}",
-                     conn_id, ec ? ec.message() : std::string("disk write error"));
+        spdlog::warn("http[{}] {} upload failed mid-stream: {}",
+                     conn_id, what, ec ? ec.message() : std::string("disk write error"));
         return false;
     }
     if (foxburrow::sha256_file(tmp) != sha256) {
         std::filesystem::remove(tmp, fec);
         send(http::status::unprocessable_entity, keep_alive,
-             err_json("dataset bytes do not match the sha256 in the URL", "hash_mismatch"));
+             err_json("the " + what + "'s bytes do not match the sha256 in the URL", "hash_mismatch"));
         return keep_alive;
     }
     // Publish without clobber. EEXIST means a concurrent upload of the same
@@ -4469,8 +4602,8 @@ bool handle_dataset_upload(tcp::socket& socket,
         return keep_alive;
     }
     std::filesystem::remove(tmp, fec);
-    spdlog::info("http[{}] dataset upload {} ({:.1f} MiB) -> {}",
-                 conn_id, sha256, total / 1048576.0, dest.string());
+    spdlog::info("http[{}] {} upload {} ({:.1f} MiB) -> {}",
+                 conn_id, what, sha256, total / 1048576.0, dest.string());
     nlohmann::json ok;
     ok["ok"] = true; ok["sha256"] = sha256; ok["bytes"] = total; ok["status"] = "stored";
     send(http::status::created, keep_alive, ok);
@@ -5540,9 +5673,7 @@ void handle_one_request(
                             welcome["in_flight"] = std::move(inflight);
                             // (and the finished jobs whose result nobody has
                             // collected: a bot that claims one again gets it)
-                            nlohmann::json kept = nlohmann::json::array();
-                            for (const auto& kept_id : wq.kept_result_ids()) kept.push_back(kept_id);
-                            welcome["kept_results"] = std::move(kept);
+                            welcome["kept_results"] = kept_results_json();
                         }
                         // Error-class catalog advertisement per PLAN.md
                         // §8 Q3 — bot asserts its hand-maintained
@@ -7689,10 +7820,18 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         // (The checkpoint of a paused run is the last thing the run does
         // before it ends itself: by the time this is delivered the job is
-        // over, and it is still to be told.)
-        if (!j || j->attempt_id() != ev.attempt_id
-            || (terminal_job_state(j->state()) && ev.tag != "paused")) return;
-        const auto info = WSManager::get().find_submitter(ev.job_id);
+        // over, and it is still to be told. And what a FINISHED run saved is
+        // said again to a bot that claims it after its end, ahead of its
+        // result: only a failed or cancelled job's are dropped.)
+        if (!j || j->attempt_id() != ev.attempt_id) return;
+        const auto job_state = j->state();
+        if ((job_state == foxburrow::JobState::Failed || job_state == foxburrow::JobState::Cancelled)
+            && ev.tag != "paused") return;
+        // (A paused run's checkpoint comes after the job's end, when the job
+        // has no submitter any more: it goes to the session the job last
+        // reported to, and to no other.)
+        auto info = WSManager::get().find_submitter(ev.job_id);
+        if (!info && ev.tag == "paused") info = WSManager::get().last_submitter(ev.job_id);
         const auto session = info ? info->session.lock() : nullptr;
         nlohmann::json f;
         f["type"]      = "train_checkpoint";
@@ -7704,9 +7843,10 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["sha256"]    = ev.sha256;
         f["bytes"]     = ev.bytes;
         if (!session) {
-            // A job that is over has no submitter any more, and a paused
-            // run's checkpoint comes after its end: it goes out as the job's
-            // events do, to whoever listens for them.
+            // Its session is gone too (the bot lost its connection in those
+            // seconds): the bot that is back has another session, and the
+            // run's last word goes out as the job's events do, to whoever
+            // listens for them, rather than being lost.
             if (ev.tag == "paused")
                 WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f);
             return;
@@ -8146,6 +8286,13 @@ void HttpServer::stop() {
         leaving["type"] = "shutting_down";
         leaving["ts_ms"] = foxburrow::now_utc_ms();
         WSManager::get().broadcast({"status", "jobs"}, leaving);
+        // The notice is only queued by that. It is given half a second to
+        // leave (the io threads are still running here) before the work
+        // below starts closing things; a session with a large frame ahead of
+        // it does not hold the stop up for longer than that.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (!WSManager::get().all_output_drained() && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     for (const auto& job : queue.list_jobs()) queue.cancel(*job);
     asio::post(impl_->ioc, [this] {

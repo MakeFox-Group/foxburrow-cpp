@@ -4000,6 +4000,30 @@ Third pass, the same night (burrow `b4cb9b7c` `85666ae2`, bot `932db84b`
 - A size is refused at creation only when every enabled burrow is known to
   the bot and none takes it.
 
+After midnight (burrow `9ea19c32` `b97562ae`, bot `3d07cb4c` `fa6f6f69`):
+
+- **A masked run through its children**: seen working (twenty background
+  removals as child jobs, the run held until they were done, then trained).
+- **A run's pictures are made in parallel and ahead**: as soon as its
+  children are done, half the cores at a time, once per run. They were made
+  one after another at the moment a card had come free (eleven seconds for
+  twenty masked pictures; a very large set would have run past the
+  assignment's three minutes).
+- **The first segment's plan is built while the stages before it run.** The
+  idle check's first finding: 3 to 4 s of idle card at the start of every
+  run and continuation, the segment's plan being replayed only once the
+  segment was ready (later segments were already planned ahead).
+- Two rounds of adversarial audits of everything above, all findings fixed.
+  The ones that changed behaviour: the optimizer clock (above); a burrow's
+  "no limit" during warm-up no longer wipes the size limit it had said; the
+  saved-LoRA list is read only by a job that really continues the state it
+  stands beside; the start ramp is kept in the run's state; a run's message
+  that its user deleted is replaced by a new one; pushes to the page also
+  reach an administrator who has someone else's job open.
+- **One Telegram message per queue id** (owner, during the tests: "this is
+  the correct behavior"): every run of a job, a resume included, is a new
+  row and has its own message.
+
 Left as they are, on purpose:
 
 - **No job-id tags on the burrow's pictures** (§9.4). The burrow already

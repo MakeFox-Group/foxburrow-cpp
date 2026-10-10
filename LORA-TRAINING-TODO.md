@@ -3908,10 +3908,58 @@ Deviations from the text above, to be put to the owner:
   id) is still accepted by the burrow, because production's bot speaks it.
   It goes when production runs the new bot.
 
-Not built yet: resume from the last epoch's LoRA on another burrow (the bot
-sending the LoRA and the schedule position; today a run that leaves its
-burrow starts again from step 0 there); the per-picture job-id tags on the
-burrow; previews' file rows; the idle-gap warning; parallel component reads
-and early encoding (§9.8 items 5 and 6); web push of status; everything of
-(c) except re-attach of a training run, which works through the queue's own
-restart path (the burrow keeps a running job when it is claimed again).
+Added later the same day (burrow `3132d52b` `5bc73c72` `970b2a7c`
+`98bc877e`, bot `824fbbd7` … `43c1b1f7`):
+
+- (b) **Going on from the last epoch on any burrow.** A claim names the last
+  epoch's LoRA the bot holds and the step it was saved at (`init_lora`,
+  `start: {step, ramp_steps}`); a burrow with the run's own state continues
+  from that, exactly, and any other starts from the LoRA with a cold
+  optimizer and the learning rate ramped up. The bot sends the LoRA to a
+  burrow that lacks it (`PUT /api/v1/loras/private/<sha256>`). Not yet
+  exercised between two burrows (only glucose trains), and the comparison
+  against an uninterrupted run (§9.5) has not been made.
+- **Pause** frees the card at once: the LoRA as it stands is written beside,
+  and its announcement reaches the bot after the job has ended. The Telegram
+  message loses its button and says "pausing" the moment it is pressed.
+- **A run's Telegram message is on its queue row** (`queue.msg_id`), so a
+  run found again after a bot restart edits it instead of sending another.
+  It goes to the user's private chat only, and where it landed is checked.
+- **Bot restart in the middle of a run**: seen working. The run is found
+  again, claimed on its burrow (which never stopped), and the epochs the
+  burrow saved meanwhile are announced again straight after the claim and
+  taken. (Two faults found doing this and fixed: the bot did not listen to a
+  burrow it was only just claiming on, and the card named in a claim was
+  part of the request's identity, so a run claimed again without one could
+  not have continued from its saved state.)
+- (c) **One answer to "can this run here"** (bot `FoxPlacement`): what a job
+  needs of a burrow and what a burrow or the fleet lacks for it, asked by
+  the dispatch pass, the unplaceable rule, the waiting message and job
+  creation. A size no burrow takes is refused when the job is made; what a
+  burrow last said stands in for it while it is away.
+- (c) **The unplaceable rule waits an hour** (`DispatchStructuralFailSec`
+  3600); training three days.
+- (c) **The waiting message**, in the owner's words, after a steady 30 s
+  without a worker and taken back after a steady 30 s with one; time left in
+  coarse steps. The status pass sends a message only when its text changed
+  and no longer sleeps between edits.
+- (c) **Re-attach for every job type.** A job that was running when the bot
+  restarted is held for its burrow until the burrow says what it has
+  (running jobs and `kept_results`, in the welcome and every status frame);
+  one it has is claimed there again (kept running, or its kept result
+  delivered again), one it lacks is placed afresh, and a burrow that cannot
+  be reached ends the hold. The burrow does not count such a claim against
+  the room the job already occupies.
+- (c) **Burrow unreachable.** Pictures go elsewhere at once (as before). A
+  video is held four minutes for a burrow that fell silent
+  (`VideoHeldForBurrowSeconds`) and kept if the burrow is back with it. A
+  burrow that is stopped says so first (`shutting_down`), and then nothing
+  is held for it, a training run included.
+- (c) A burrow keeps an uncollected result for 5 minutes
+  (`metadata_ttl_seconds` 300).
+
+Not built yet: the per-picture job-id tags on the burrow; previews' file
+rows; the idle-gap warning; parallel component reads and early encoding
+(§9.8 items 5 and 6); web push of status. Not yet tested: a burrow restart
+in the middle of a run; a masked run through its children; the video rules
+above with a real video.

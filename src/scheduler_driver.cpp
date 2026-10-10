@@ -814,24 +814,27 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         // its own by then, and built only when the segment became ready the
         // replay left the card idle for its 3 to 4 s at the start of every
         // run and of every continuation (glucose, 2026-10-09, found by the
-        // idle-card check). One that cannot be made yet is simply asked for
-        // at the segment's turn, as before.
-        // (A stage before any segment has been placed, is running or is done.
-        // Not "is running" alone: this is asked in the scheduler's passes,
-        // which come at the stages' boundaries, where the stage just placed
-        // is not running yet and the one before it no longer is. The job's
-        // preparation is the first of them, and after it the state the
-        // segment's plan is replayed on exists.)
-        bool before_first = false;
+        // idle-card check).
+        //
+        // ONLY ONCE THE JOB'S STATE EXISTS, which its preparation makes at
+        // its very end (TrainRun::state.initialised). The segment's plan is
+        // replayed on that state: asked for before it, the replay does not
+        // fail, it comes back with no plan, and "no plan" is kept as the
+        // answer (the stage's plan cache has no notion of "not yet"), so the
+        // segment would never be placed. The base model is loaded before the
+        // preparation runs, so with the state there is everything the replay
+        // reads.
+        bool state_exists = false;
+        if (const auto training = std::dynamic_pointer_cast<TrainJob>(job)) {
+            std::lock_guard held(training->run()->mu);
+            state_exists = training->run()->state.initialised;
+        }
         bool segments_begun = false;
         std::shared_ptr<Stage> next;
         for (const auto& stage : wq.stages_of(job->id())) {
             if (!stage || stage->sched_class() != SchedulingClass::Train) continue;
             const bool segment = stage->op_tag().ends_with("_segment");
             if (segment && stage->state() != StageState::Pending) segments_begun = true;
-            if (!segment && (stage->state() == StageState::Assigned || stage->state() == StageState::Running
-                             || stage->state() == StageState::Done))
-                before_first = true;
             // NOT WHILE THE RUNNING SEGMENT IS STILL SETTLING IN. Its first
             // steps capture its step graphs, and a capture cannot begin while
             // any thread holds the driver for a convolution plan, which a
@@ -848,7 +851,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         // (kept for as long as the job lives: a replay already made is not
         // forgotten in the pass between two segments, when none is running)
         if (plan_asked_.count(next->id())) pooled.insert(next->id());
-        if (!underway && !(before_first && !segments_begun)) continue;
+        if (!underway && !(state_exists && !segments_begun)) continue;
         pooled.insert(next->id());
         ask(next, job, /*ahead=*/true);
     }
@@ -960,7 +963,13 @@ void SchedulerDriver::plan_worker() {
             // set_ahead_plan_replay)
             set_ahead_plan_replay(task.ahead);
             try {
-                (void)task.stage->resource_plans_for_inputs(Gpus::instance().lane(task.lane).card(), task.inputs);
+                const auto plans = task.stage->resource_plans_for_inputs(
+                    Gpus::instance().lane(task.lane).card(), task.inputs);
+                // (A replay made ahead that comes back with no plan was made
+                // before the stage could be planned. It is not "built": left
+                // so, nothing would ask again at the stage's turn, and the
+                // whole replay would run then on the scheduler's own thread.)
+                if (task.ahead && plans.empty()) failure = "no plan could be made ahead yet";
             } catch (const std::exception& error) {
                 failure = error.what();
             } catch (...) {

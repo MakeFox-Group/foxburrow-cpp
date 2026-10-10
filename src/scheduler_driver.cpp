@@ -808,10 +808,22 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     for (const auto& job : wq.list_jobs()) {
         if (job->kind() != JobKind::Train || terminal_job(job)) continue;
         bool underway = false;
+        // THE FIRST SEGMENT TOO, while the job's stages before it run (its
+        // captions and pictures being encoded, its first preview): none of
+        // them leaves anything the segment's plan reads, the job's card is
+        // its own by then, and built only when the segment became ready the
+        // replay left the card idle for its 3 to 4 s at the start of every
+        // run and of every continuation (glucose, 2026-10-09, found by the
+        // idle-card check). One that cannot be made yet is simply asked for
+        // at the segment's turn, as before.
+        bool before_first = false;   // a stage before any segment is running
+        bool segments_begun = false;
         std::shared_ptr<Stage> next;
         for (const auto& stage : wq.stages_of(job->id())) {
             if (!stage || stage->sched_class() != SchedulingClass::Train) continue;
             const bool segment = stage->op_tag().ends_with("_segment");
+            if (segment && stage->state() != StageState::Pending) segments_begun = true;
+            if (!segment && stage->state() == StageState::Running) before_first = true;
             // NOT WHILE THE RUNNING SEGMENT IS STILL SETTLING IN. Its first
             // steps capture its step graphs, and a capture cannot begin while
             // any thread holds the driver for a convolution plan, which a
@@ -828,7 +840,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         // (kept for as long as the job lives: a replay already made is not
         // forgotten in the pass between two segments, when none is running)
         if (plan_asked_.count(next->id())) pooled.insert(next->id());
-        if (!underway) continue;
+        if (!underway && !(before_first && !segments_begun)) continue;
         pooled.insert(next->id());
         ask(next, job, /*ahead=*/true);
     }

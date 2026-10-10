@@ -2910,6 +2910,7 @@ nlohmann::json build_readiness_json(
         // names (`gpu`) to have it there. Always present, empty when none.
         e["train_caps"] = op.train_caps;
         e["train_lane"] = op.train_lane;
+        e["video_caps"] = op.video_caps;
         nlohmann::json res = nlohmann::json::array();
         if (dev >= 0 && dev < static_cast<int>(foxburrow::Gpus::instance().card_count())) {
             auto& card = foxburrow::Gpus::instance().card(dev);

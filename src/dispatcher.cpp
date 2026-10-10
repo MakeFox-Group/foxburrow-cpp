@@ -3201,6 +3201,14 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         bool video = card.video_stages_active() || card.video_demanded();
         for (auto member : kVideoFamilies)
             video = video || card.family_active_jobs(std::string(family_to_string(member))) > 0;
+        // (which video this card serves at all, busy or not: see Opening::video_caps)
+        for (auto member : kVideoFamilies) {
+            const auto name = std::string(family_to_string(member));
+            auto& served = out[device].video_caps;
+            if (worker->gpu.capabilities_derived.count(name)
+                && std::find(served.begin(), served.end(), name) == served.end())
+                served.push_back(name);
+        }
         if (!training_unseated && !video && card.training_owner().empty()) {
             auto& opening = out[device];
             for (const char* capability : {"sdxl_train", "anima_train"}) {

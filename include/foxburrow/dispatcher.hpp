@@ -652,6 +652,11 @@ public:
         // the ones there finish. Empty: no run can start here now.
         std::vector<std::string> train_caps;
         int                      train_lane = -1;
+        // The video families this card may run at all, whatever it is doing
+        // now. The bot holds a training run back from a card while a video
+        // that was queued before it waits for a card of that kind, and only
+        // then: a video this card does not serve is not ahead of the run here.
+        std::vector<std::string> video_caps;
     };
     std::map<int, Opening> slot_openings() const;
     // slot_groups() == aggregate_slot_groups(slot_openings()). Exposed so one

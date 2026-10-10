@@ -2151,7 +2151,9 @@ void announce_saved_loras(const std::string& id) {
     // an older state here is then of another line of the run: its epochs are
     // not this one's.)
     if (live->resume_step() > 0 && !live->train().resume_job.empty()) {
-        for (auto& entry : foxburrow::read_train_saved(id)) {
+        // (the list beside the state that is gone on from: the job that state
+        // is of, which a claim may name apart from its own id)
+        for (auto& entry : foxburrow::read_train_saved(live->train().resume_job)) {
             if (entry.step <= live->resume_step() && entry.tag != "paused"
                 && !foxburrow::installed_private_lora(entry.sha256).empty())
                 before.push_back(std::move(entry));
@@ -2656,8 +2658,9 @@ void ws_handle_claim(WSSession& session,
                     if (!train.resume_if_any) return err("no_resume_state", e.what());
                     spdlog::info("[train] job={} has nothing to continue ({}): starting from its beginning",
                                  job_id, e.what());
+                    // (the list is the state's: of the job the state is of)
+                    foxburrow::forget_train_saved(train.resume_job);
                     train.resume_job.clear();
-                    foxburrow::forget_train_saved(job_id);
                 }
             }
             // Where the run begins. A committed state of it here comes first
@@ -2672,9 +2675,9 @@ void ws_handle_claim(WSSession& session,
             if (!train.resume_job.empty() && !train.init_lora.empty() && train.start_step > resume_step) {
                 spdlog::info("[train] job={} has a committed state at step {}, and the run had got to step {} "
                              "elsewhere: going on from the LoRA of that step", job_id, resume_step, train.start_step);
+                foxburrow::forget_train_saved(train.resume_job);
                 train.resume_job.clear();
                 resume_step = 0;
-                foxburrow::forget_train_saved(job_id);
             }
             if (!train.resume_job.empty()) {
                 train.start_step = 0;

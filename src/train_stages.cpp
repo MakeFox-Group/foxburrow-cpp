@@ -201,6 +201,13 @@ void write_train_saved(const std::string& job_id, const std::vector<TrainRun::Sa
         std::filesystem::remove(beside, error);
         throw std::runtime_error("cannot write the list of saved LoRAs");
     }
+    // (the new name is on disk once its directory is: without this the list
+    // is whole in the file and may still be the old one after a power loss)
+    if (const int directory = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        directory >= 0) {
+        (void)::fsync(directory);
+        ::close(directory);
+    }
 }
 
 void forget_train_saved(const std::string& job_id) {
@@ -325,6 +332,9 @@ void load_starting_point(const TrainParams& params, TrainState& state) {
         }
         // (a number a Prodigy run could have learned: its d starts at a
         // millionth and ends, for these adapters, well under one)
+        if (std::isfinite(d) && d > 1.0)
+            spdlog::warn("[train] the LoRA to go on from carries a Prodigy step size of {}: not one a run learns, "
+                         "not taken (the optimizer finds its own from the start value)", d);
         if (std::isfinite(d) && d <= 1.0 && !state.scalars.empty() && d > state.scalars[0]) {
             state.scalars[0] = d;
             // (prodigy keeps the largest d it has had beside d itself)

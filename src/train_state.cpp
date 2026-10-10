@@ -891,7 +891,19 @@ std::int64_t read_train_state_step(const TrainParams& params) {
     if (state_field(*file, "request_digest") != params.request_digest)
         throw std::runtime_error("the committed training state of job '" + params.resume_job
             + "' belongs to a different request");
-    return std::stoll(state_field(*file, "step"));
+    const auto step = std::stoll(state_field(*file, "step"));
+    // (Asked here too, where a claim is still being decided: a state that
+    // load_train_state would refuse is one there is nothing to continue
+    // from, and the claim says so or starts the run afresh. Found only at
+    // preparation, it would fail the job after the base model was loaded,
+    // and every claim after it the same way.)
+    if (const auto born = file->metadata().find("optimizer_born"); born != file->metadata().end()) {
+        const auto began = std::stoll(born->second);
+        if (began < 0 || began > step)
+            throw std::runtime_error("the committed training state of job '" + params.resume_job
+                + "' has an optimizer start outside its steps");
+    }
+    return step;
 }
 
 void load_train_state(const TrainParams& params, TrainState& state) {

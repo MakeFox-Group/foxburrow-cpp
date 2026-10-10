@@ -39,6 +39,7 @@
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/stage_decomposers.hpp"
+#include "foxburrow/thread_guard.hpp"
 #include "foxburrow/train_adapter.hpp"
 #include "foxburrow/train_autograd.hpp"
 #include "foxburrow/train_loss.hpp"
@@ -1356,8 +1357,6 @@ public:
         const auto& params = job->train();
         const auto& run = job->run();
         const auto& dataset = *run->dataset;
-        std::ifstream in(dataset.path, std::ios::binary);
-        if (!in) throw std::runtime_error("training dataset disappeared before preparation");
         // What the request asks of the base model that only the model can
         // answer, before any image is decoded for it.
         if (params.family == ModelFamily::SDXL && params.noise.input_perturbation > 0.0) {
@@ -1407,77 +1406,128 @@ public:
         auto funding = fund(nullptr, checked_resource_add(pixel_bytes, mask_bytes));
         const bool alpha_masks = params.mask_source == "alpha";
         std::vector<torch::Tensor> masks(params.masked() ? dataset.images.size() : 0);
-        torch::Tensor decoded_alpha;   // uint8 [H, W, 1] of the decoded file, when it has an alpha channel
-        int alpha_pictures = 0, trained_pictures = 0;
-        bool alpha_covers = false;     // some trained picture's alpha is above zero somewhere
+        std::atomic<int> alpha_pictures{0}, trained_pictures{0};
+        std::atomic<bool> alpha_covers{false};   // some trained picture's alpha is above zero somewhere
 
         std::vector<torch::Tensor> pixels(dataset.images.size());
         std::vector<std::vector<std::string>> variants(dataset.images.size());
-        std::vector<std::uint8_t> encoded;
-        // (An image trained at several resolutions is that many entries in a
-        // row, all of one file: decoded once.)
-        torch::Tensor decoded;
-        const TrainImage* decoded_from = nullptr;
+        // THE PICTURES ARE DECODED ON EVERY CORE. One file at a time took a
+        // dataset's whole decode on one core while the card the job is given
+        // next waited for it (measured 2026-10-09: 130 pictures, most of 14 s).
+        // An image trained at several resolutions is that many entries in a
+        // row, all of one file: a file is one piece of work, decoded once for
+        // all of its entries. Each worker holds one decoded file at a time;
+        // what it leaves behind are its entries' bucket-sized pictures, which
+        // is the working set funded above.
+        std::vector<std::pair<std::size_t, std::size_t>> files;   // [first entry, one past its last)
         for (std::size_t index = 0; index < dataset.images.size(); ++index) {
-            throw_if_cancelled();
-            const auto& image = dataset.images[index];
-            const auto& bucket = dataset.buckets[static_cast<std::size_t>(image.bucket)];
-            if (!decoded_from || decoded_from->offset != image.offset || decoded_from->length != image.length) {
-                decoded_from = nullptr;
-                encoded.resize(image.length);
-                in.seekg(static_cast<std::streamoff>(dataset.blob_offset + image.offset));
-                in.read(reinterpret_cast<char*>(encoded.data()), static_cast<std::streamsize>(image.length));
-                if (!in) throw std::runtime_error("invalid training dataset: truncated image bytes");
-                // (the picture before goes first: one decoded file at a time)
-                decoded = torch::Tensor();
-                decoded_alpha = torch::Tensor();
-                try {
-                    auto raw = decode_image_bytes(encoded.data(), encoded.size(), false);
-                    // (grey + alpha or RGBA: the last channel. A picture
-                    // without one has no mask and is trained whole.)
-                    if (alpha_masks && raw.dim() == 3 && (raw.size(2) == 2 || raw.size(2) == 4))
-                        decoded_alpha = raw.slice(2, raw.size(2) - 1, raw.size(2)).contiguous();
-                    decoded = to_rgb_hwc(std::move(raw));
-                }
-                catch (const std::exception& e) {
-                    throw std::runtime_error("invalid training dataset: image " + std::to_string(image.source)
-                        + " cannot be decoded (" + e.what() + ")");
-                }
-                decoded_from = &image;
-            }
-            if (decoded.size(0) != image.height || decoded.size(1) != image.width)
-                throw std::runtime_error("invalid training dataset: image " + std::to_string(image.source)
-                    + " does not have its manifest dimensions");
-            auto resized = (decoded.size(0) == image.resized_height && decoded.size(1) == image.resized_width)
-                ? decoded : lanczos_resize_u8(decoded, image.resized_height, image.resized_width);
-            // (A copy of its own, of the bucket's size: a crop of rows alone,
-            // or none, would otherwise be a view that keeps the whole picture
-            // alive beside the working set funded for it.)
-            pixels[index] = resized.narrow(0, image.crop_top, bucket.height)
-                                   .narrow(1, image.crop_left, bucket.width).clone(at::MemoryFormat::Contiguous);
-            trained_pictures += image.validation ? 0 : 1;
-            if (decoded_alpha.defined() && !image.validation) {
-                // The alpha channel through the picture's own resize and crop.
-                const auto plane = (decoded_alpha.size(0) == image.resized_height
-                        && decoded_alpha.size(1) == image.resized_width)
-                    ? decoded_alpha : lanczos_resize_u8(decoded_alpha, image.resized_height, image.resized_width);
-                const auto coverage = plane.narrow(0, image.crop_top, bucket.height)
-                    .narrow(1, image.crop_left, bucket.width).squeeze(2).contiguous();
-                alpha_covers = alpha_covers || coverage.max().item<std::uint8_t>() != 0;
-                masks[index] = mask_loss_weights(coverage, params.mask_unmasked_weight);
-                ++alpha_pictures;
-            }
-            variants[index] = train_caption_variants(params, image, index);
-            report_step(static_cast<int>(index + 1), static_cast<int>(dataset.images.size()));
+            if (files.empty() || dataset.images[files.back().first].source != dataset.images[index].source)
+                files.emplace_back(index, index + 1);
+            else
+                files.back().second = index + 1;
         }
-        // (The last file's picture is not part of the working set funded
-        // below: it goes before anything else is taken.)
-        decoded = torch::Tensor();
-        decoded_alpha = torch::Tensor();
-        decoded_from = nullptr;
+        std::atomic<std::size_t> next_file{0};
+        std::atomic<bool> stop{false};
+        const auto job_stopped = [&] {
+            const auto state = job->state();
+            return state == JobState::Cancelled || state == JobState::Failed;
+        };
+        const auto decode_files = [&] {
+            std::ifstream container;
+            if (!dataset.path.empty()) {
+                container.open(dataset.path, std::ios::binary);
+                if (!container) throw std::runtime_error("training dataset disappeared before preparation");
+            }
+            std::vector<std::uint8_t> encoded;
+            try {
+                for (auto at = next_file.fetch_add(1); at < files.size(); at = next_file.fetch_add(1)) {
+                    if (stop.load(std::memory_order_relaxed) || job_stopped()) {
+                        stop = true;
+                        return;
+                    }
+                    const auto& first = dataset.images[files[at].first];
+                    encoded.resize(first.length);
+                    if (first.sha256.empty()) {
+                        container.seekg(static_cast<std::streamoff>(dataset.blob_offset + first.offset));
+                        container.read(reinterpret_cast<char*>(encoded.data()),
+                                       static_cast<std::streamsize>(first.length));
+                        if (!container) throw std::runtime_error("invalid training dataset: truncated image bytes");
+                    } else {
+                        std::ifstream picture(train_picture_path(first.sha256), std::ios::binary);
+                        picture.read(reinterpret_cast<char*>(encoded.data()),
+                                     static_cast<std::streamsize>(first.length));
+                        if (!picture)
+                            throw std::runtime_error("training picture " + first.sha256
+                                + " disappeared before preparation");
+                    }
+                    torch::Tensor decoded;
+                    torch::Tensor decoded_alpha;   // uint8 [H, W, 1] of the file, when it has an alpha channel
+                    try {
+                        auto raw = decode_image_bytes(encoded.data(), encoded.size(), false);
+                        // (grey + alpha or RGBA: the last channel. A picture
+                        // without one has no mask and is trained whole.)
+                        if (alpha_masks && raw.dim() == 3 && (raw.size(2) == 2 || raw.size(2) == 4))
+                            decoded_alpha = raw.slice(2, raw.size(2) - 1, raw.size(2)).contiguous();
+                        decoded = to_rgb_hwc(std::move(raw));
+                    }
+                    catch (const std::exception& e) {
+                        throw std::runtime_error("invalid training dataset: image " + std::to_string(first.source)
+                            + " cannot be decoded (" + e.what() + ")");
+                    }
+                    for (std::size_t index = files[at].first; index < files[at].second; ++index) {
+                        const auto& image = dataset.images[index];
+                        const auto& bucket = dataset.buckets[static_cast<std::size_t>(image.bucket)];
+                        if (decoded.size(0) != image.height || decoded.size(1) != image.width)
+                            throw std::runtime_error("invalid training dataset: image "
+                                + std::to_string(image.source) + " does not have its manifest dimensions");
+                        auto resized = (decoded.size(0) == image.resized_height
+                                && decoded.size(1) == image.resized_width)
+                            ? decoded : lanczos_resize_u8(decoded, image.resized_height, image.resized_width);
+                        // (A copy of its own, of the bucket's size: a crop of
+                        // rows alone, or none, would otherwise be a view that
+                        // keeps the whole picture alive beside the working
+                        // set funded for it.)
+                        pixels[index] = resized.narrow(0, image.crop_top, bucket.height)
+                            .narrow(1, image.crop_left, bucket.width).clone(at::MemoryFormat::Contiguous);
+                        trained_pictures += image.validation ? 0 : 1;
+                        if (decoded_alpha.defined() && !image.validation) {
+                            // The alpha channel through the picture's own resize and crop.
+                            const auto plane = (decoded_alpha.size(0) == image.resized_height
+                                    && decoded_alpha.size(1) == image.resized_width)
+                                ? decoded_alpha
+                                : lanczos_resize_u8(decoded_alpha, image.resized_height, image.resized_width);
+                            const auto coverage = plane.narrow(0, image.crop_top, bucket.height)
+                                .narrow(1, image.crop_left, bucket.width).squeeze(2).contiguous();
+                            if (coverage.max().item<std::uint8_t>() != 0) alpha_covers = true;
+                            masks[index] = mask_loss_weights(coverage, params.mask_unmasked_weight);
+                            ++alpha_pictures;
+                        }
+                        variants[index] = train_caption_variants(params, image, index);
+                    }
+                }
+            } catch (...) {
+                // (one file that cannot be read fails the job: the others stop)
+                stop = true;
+                throw;
+            }
+        };
+        const auto decode_begin = std::chrono::steady_clock::now();
+        const auto decoders = static_cast<unsigned>(std::min<std::size_t>(
+            files.size(), std::max(1u, std::thread::hardware_concurrency())));
+        run_pool(decoders, decode_files, "train-decode");
+        // (the workers have no stage hooks of their own: a job cancelled
+        // while they ran is found here, by this thread's)
+        report_step(static_cast<int>(dataset.images.size()), static_cast<int>(dataset.images.size()));
+        // (stopped for a job that is over, and this thread was not told: the
+        // pictures are not all there, and nothing may go on as if they were)
+        if (stop) throw CancelledSignal{};
+        spdlog::info("[train] job={} decoded {} file(s) into {} picture(s) on {} thread(s) in {:.0f} ms",
+                     job->id(), files.size(), dataset.images.size(), decoders,
+                     std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - decode_begin).count());
         if (alpha_masks) {
             spdlog::info("[train] job={} alpha masks: {} of {} trained picture entries have an alpha channel; the "
-                         "rest are trained whole", job->id(), alpha_pictures, trained_pictures);
+                         "rest are trained whole", job->id(), alpha_pictures.load(), trained_pictures.load());
             // A MASKED REQUEST WITH NO MASK IN IT: no trained picture has an
             // alpha channel, or every alpha is zero everywhere. Trained so,
             // the run would be an unmasked one, or one that counts every
@@ -1489,7 +1539,7 @@ public:
             // from an uncovered one.
             if (!alpha_pictures)
                 throw std::runtime_error("invalid training request: mask source alpha, and none of the "
-                    + std::to_string(trained_pictures) + " pictures has an alpha channel");
+                    + std::to_string(trained_pictures.load()) + " pictures has an alpha channel");
             if (!alpha_covers)
                 throw std::runtime_error("invalid training request: mask source alpha, and the alpha of every "
                                          "picture that has one is zero everywhere: nothing would be learned");

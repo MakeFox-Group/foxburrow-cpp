@@ -111,6 +111,9 @@ std::vector<std::pair<int, int>> bucket_shapes(const TrainParams& params, int gr
     return shapes;
 }
 
+TrainImage manifest_image(const nlohmann::json& entry);
+void schedule_dataset(TrainDataset& dataset, std::vector<TrainImage> sources, const TrainParams& params);
+
 }  // namespace
 
 TrainingTuning& training_tuning() {
@@ -236,7 +239,8 @@ void remove_train_dataset(const std::string& sha256) {
 }
 
 std::size_t sweep_train_data(std::chrono::seconds retention, const std::set<std::string>& live_jobs,
-                             const std::set<std::string>& live_datasets) {
+                             const std::set<std::string>& live_datasets,
+                             const std::set<std::string>& live_pictures) {
     namespace fs = std::filesystem;
     const auto root = train_data_root();
     const auto cutoff = fs::file_time_type::clock::now() - retention;
@@ -250,6 +254,14 @@ std::size_t sweep_train_data(std::chrono::seconds retention, const std::set<std:
          entry.increment(error)) {
         const auto path = entry->path();
         if (!entry->is_regular_file(error) || live_datasets.count(path.stem().string())) continue;
+        if (stale(path) && fs::remove(path, error)) ++removed;
+    }
+    // (A picture's time is when a claim last listed it. A partial one that
+    // was never finished goes by the same rule.)
+    for (fs::directory_iterator entry(root / "pictures", error), end; !error && entry != end;
+         entry.increment(error)) {
+        const auto path = entry->path();
+        if (!entry->is_regular_file(error) || live_pictures.count(path.filename().string())) continue;
         if (stale(path) && fs::remove(path, error)) ++removed;
     }
     for (fs::directory_iterator entry(root / "jobs", error), end; !error && entry != end;
@@ -285,6 +297,21 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.model = field<std::string>(p, "model", "");
     if (out.model.empty()) throw std::runtime_error("invalid training request: model is required");
     out.dataset_sha256 = field<std::string>(p, "dataset_sha256", "");
+    // (A request that lists its pictures has no container: the list itself,
+    // which is part of what the digest below is taken over, is its dataset.)
+    if (const auto dataset = p.find("dataset"); dataset != p.end() && !dataset->is_null()) {
+        if (!dataset->is_object() || !dataset->contains("images") || !(*dataset)["images"].is_array())
+            throw std::runtime_error("invalid training request: dataset is an object with a list of images");
+        if (!out.dataset_sha256.empty())
+            throw std::runtime_error("invalid training request: dataset and dataset_sha256 are one or the other");
+        // (what stands for the container's hash wherever one is recorded:
+        // the hash of the list, which names every picture by its own)
+        ContentDigest identity;
+        identity.field("foxburrow-train-pictures-v1");
+        identity.field((*dataset)["images"].dump());
+        out.dataset_sha256 = identity.finish();
+        out.dataset_pictures = true;
+    }
     out.output_name = field<std::string>(p, "output_name", "");
     out.epochs = field<int>(p, "epochs", out.epochs);
     out.max_steps = field<int>(p, "max_steps", 0);
@@ -320,6 +347,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.deterministic = field<bool>(p, "deterministic", false);
     out.segment_steps = field<int>(p, "segment_steps", 0);
     out.resume_job = field<std::string>(section(p, "resume"), "job", "");
+    out.resume_if_any = field<bool>(section(p, "resume"), "if_any", false);
     out.init_lora = field<std::string>(p, "init_lora", "");
     out.save_epoch_loras = field<bool>(p, "save_epoch_loras", false);
     if (!out.init_lora.empty() && !is_sha256_digest(out.init_lora))
@@ -679,42 +707,137 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
     dataset.path = path;
     dataset.blob_offset = 14 + manifest_length;
     const auto blob_size = file_size - dataset.blob_offset;
+    std::vector<TrainImage> sources;
+    for (const auto& entry : manifest["images"]) {
+        auto image = manifest_image(entry);
+        image.offset = field<std::uint64_t>(entry, "offset", 0);
+        image.length = field<std::uint64_t>(entry, "length", 0);
+        if (image.length == 0 || image.offset > blob_size || image.length > blob_size - image.offset)
+            throw std::runtime_error("invalid training dataset: image bytes are out of range");
+        image.source = static_cast<int>(sources.size());
+        sources.push_back(std::move(image));
+    }
+    schedule_dataset(dataset, std::move(sources), params);
+    return dataset;
+}
+
+std::filesystem::path train_picture_path(const std::string& sha256) {
+    if (!is_sha256_digest(sha256))
+        throw std::runtime_error("invalid picture sha256 (expected 64 lowercase hex characters)");
+    return train_data_root() / "pictures" / sha256;
+}
+
+std::vector<std::string> missing_train_pictures(const std::vector<std::string>& hashes) {
+    std::vector<std::string> missing;
+    std::unordered_set<std::string> asked;
+    for (const auto& sha256 : hashes) {
+        const auto path = train_picture_path(sha256);
+        if (!asked.insert(sha256).second) continue;
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(path, error)) missing.push_back(sha256);
+    }
+    return missing;
+}
+
+void store_train_picture(const std::string& sha256, const std::uint8_t* data, std::size_t size) {
+    namespace fs = std::filesystem;
+    const auto destination = train_picture_path(sha256);
+    if (!size) throw std::runtime_error("a picture of no bytes");
+    std::error_code error;
+    if (fs::file_size(destination, error) == size && !error) return;
+    fs::create_directories(destination.parent_path());
+    // Under a name of this call's own until it is whole and is what its name
+    // says: two sessions may send the same picture at once, and each renames
+    // its own equal file into place.
+    static std::atomic<std::uint64_t> sequence{0};
+    const auto partial = destination.parent_path()
+        / ("." + sha256 + "." + std::to_string(::getpid()) + "." + std::to_string(sequence.fetch_add(1))
+           + ".partial");
+    try {
+        {
+            std::ofstream out(partial, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+            out.flush();
+            if (!out) throw std::runtime_error("cannot write a picture to the training data directory");
+        }
+        if (sha256_file(partial) != sha256)
+            throw std::runtime_error("the picture's bytes are not the ones its sha256 names");
+        fs::rename(partial, destination);
+    } catch (...) {
+        fs::remove(partial, error);
+        throw;
+    }
+}
+
+TrainDataset train_dataset_from_pictures(const nlohmann::json& images, const TrainParams& params) {
+    if (!images.is_array()) throw std::runtime_error("invalid training request: dataset.images is a list");
+    TrainDataset dataset;
+    std::vector<TrainImage> sources;
+    std::size_t absent = 0;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    for (const auto& entry : images) {
+        if (!entry.is_object()) throw std::runtime_error("invalid training request: dataset.images holds objects");
+        auto image = manifest_image(entry);
+        image.sha256 = field<std::string>(entry, "sha256", "");
+        const auto path = train_picture_path(image.sha256);
+        std::error_code error;
+        const auto size = std::filesystem::file_size(path, error);
+        if (error) {
+            ++absent;
+            continue;
+        }
+        if (!size) throw std::runtime_error("invalid training dataset: a picture of no bytes");
+        image.offset = 0;
+        image.length = size;
+        // (in use from now: the retention sweep goes by this)
+        std::filesystem::last_write_time(path, now, error);
+        image.source = static_cast<int>(sources.size());
+        sources.push_back(std::move(image));
+    }
+    if (absent)
+        throw TrainPicturesMissing(std::to_string(absent) + " of the dataset's " + std::to_string(images.size())
+            + " pictures are not on this burrow");
+    schedule_dataset(dataset, std::move(sources), params);
+    return dataset;
+}
+
+namespace {
+
+// One image of a manifest, without where its bytes are.
+TrainImage manifest_image(const nlohmann::json& entry) {
+    TrainImage image;
+    image.width = field<int>(entry, "width", 0);
+    image.height = field<int>(entry, "height", 0);
+    image.repeats = field<int>(entry, "repeats", 0);
+    image.regularisation = field<bool>(entry, "regularisation", false);
+    if (const auto captions = entry.find("captions"); captions != entry.end() && captions->is_array())
+        image.captions = captions->get<std::vector<std::string>>();
+    else if (const auto caption = entry.find("caption"); caption != entry.end() && caption->is_string())
+        image.captions.push_back(caption->get<std::string>());
+    if (image.captions.empty()) image.captions.emplace_back();
+    if (const auto natural = entry.find("natural"); natural != entry.end() && natural->is_array())
+        image.natural = natural->get<std::vector<std::string>>();
+    else if (natural != entry.end() && natural->is_string())
+        image.natural.push_back(natural->get<std::string>());
+    image.timestep_offset = field<double>(entry, "timestep_offset", 0.0);
+    if (!std::isfinite(image.timestep_offset) || std::abs(image.timestep_offset) > 16.0)
+        throw std::runtime_error("invalid training dataset: timestep_offset is out of range");
+    if (image.width < 64 || image.height < 64 || image.width > 16384 || image.height > 16384)
+        throw std::runtime_error("invalid training dataset: image dimensions are out of range");
+    if (image.repeats < 0 || image.repeats > 1000)
+        throw std::runtime_error("invalid training dataset: image repeats are out of range");
+    return image;
+}
+
+// The rest of a dataset from its images in manifest order: the held-out
+// ones, an entry per resolution, the buckets and the whole run's steps.
+void schedule_dataset(TrainDataset& dataset, std::vector<TrainImage> sources, const TrainParams& params) {
     // An image is in the dataset once for each resolution it is trained at:
     // every entry is an image of its own from here on (its own bucket, latent
     // and caption variants), one after the other so that the preparation
     // decodes the file once for all of them.
     // (a request built in code, not parsed, names its one resolution only)
     const auto resolutions = params.resolutions.empty() ? std::vector<int>{params.resolution} : params.resolutions;
-    std::vector<TrainImage> sources;
-    for (const auto& entry : manifest["images"]) {
-        TrainImage image;
-        image.offset = field<std::uint64_t>(entry, "offset", 0);
-        image.length = field<std::uint64_t>(entry, "length", 0);
-        image.width = field<int>(entry, "width", 0);
-        image.height = field<int>(entry, "height", 0);
-        image.repeats = field<int>(entry, "repeats", 0);
-        image.regularisation = field<bool>(entry, "regularisation", false);
-        if (const auto captions = entry.find("captions"); captions != entry.end() && captions->is_array())
-            image.captions = captions->get<std::vector<std::string>>();
-        else if (const auto caption = entry.find("caption"); caption != entry.end() && caption->is_string())
-            image.captions.push_back(caption->get<std::string>());
-        if (image.captions.empty()) image.captions.emplace_back();
-        if (const auto natural = entry.find("natural"); natural != entry.end() && natural->is_array())
-            image.natural = natural->get<std::vector<std::string>>();
-        else if (natural != entry.end() && natural->is_string())
-            image.natural.push_back(natural->get<std::string>());
-        image.timestep_offset = field<double>(entry, "timestep_offset", 0.0);
-        if (!std::isfinite(image.timestep_offset) || std::abs(image.timestep_offset) > 16.0)
-            throw std::runtime_error("invalid training dataset: timestep_offset is out of range");
-        if (image.length == 0 || image.offset > blob_size || image.length > blob_size - image.offset)
-            throw std::runtime_error("invalid training dataset: image bytes are out of range");
-        if (image.width < 64 || image.height < 64 || image.width > 16384 || image.height > 16384)
-            throw std::runtime_error("invalid training dataset: image dimensions are out of range");
-        if (image.repeats < 0 || image.repeats > 1000)
-            throw std::runtime_error("invalid training dataset: image repeats are out of range");
-        image.source = static_cast<int>(sources.size());
-        sources.push_back(std::move(image));
-    }
     if (sources.empty()) throw std::runtime_error("invalid training dataset: no images");
     if (static_cast<int>(sources.size()) > training_tuning().max_images)
         throw std::runtime_error("invalid training dataset: more than "
@@ -853,8 +976,9 @@ TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainPa
         }
     }
     if (wanted && dataset.steps.size() > wanted) dataset.steps.resize(wanted);
-    return dataset;
 }
+
+}  // namespace
 
 // Which section of an Anima caption a tag belongs in (see
 // train_caption_variants): 0 quality, meta, year and safety tags; 1 the

@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -155,6 +156,10 @@ struct TrainParams {
     ModelFamily family = ModelFamily::SDXL;
     std::string model;                     // base checkpoint short name
     std::string dataset_sha256;
+    // The request lists its pictures itself (its dataset.images) and each is
+    // a file of its own on this burrow (train_picture_path): there is no
+    // container, and `dataset_sha256` is the hash of that list.
+    bool dataset_pictures = false;
     std::string output_name;               // file stem of the result
     // CONTINUING A LoRA: the full sha256 of a private LoRA on this burrow whose
     // weights the adapter starts from, in place of a fresh initialisation. It
@@ -252,6 +257,10 @@ struct TrainParams {
     // Continue from the committed state of this job id (its own id when the
     // same job is claimed again) instead of from step 0. Empty = start fresh.
     std::string resume_job;
+    // The request's resume.if_any: a claim that names a job to continue and
+    // finds no committed state of it starts from step 0 instead of being
+    // refused (no_resume_state).
+    bool resume_if_any = false;
     // Digest of everything in the request that decides what a step does (the
     // request without `resume` and the previews). A committed state is only
     // continued by a request with the same digest.
@@ -261,7 +270,11 @@ struct TrainParams {
 TrainParams parse_train_params(const nlohmann::json& params);
 
 struct TrainImage {
-    std::uint64_t offset = 0, length = 0;  // within the dataset blob
+    std::uint64_t offset = 0, length = 0;  // within the dataset blob (a picture file of its own: 0 and its size)
+    // The hash of the picture's encoded bytes when it is a file of its own
+    // (train_picture_path), as a claim that lists its pictures names them.
+    // Empty for an image of a dataset container.
+    std::string sha256;
     int width = 0, height = 0;             // source pixels
     std::vector<std::string> captions;
     std::vector<std::string> natural;      // natural-language captions, for caption modes natural / both
@@ -300,7 +313,7 @@ struct TrainStep {
 // deterministic step schedule. Built once at claim time from the manifest
 // alone (no image decode), so the stage graph and every plan know their shapes.
 struct TrainDataset {
-    std::filesystem::path path;
+    std::filesystem::path path;            // the container; empty when every image is a picture file of its own
     std::uint64_t blob_offset = 0;
     std::vector<TrainImage> images;
     std::vector<TrainBucket> buckets;
@@ -313,6 +326,29 @@ struct TrainDataset {
 // the concatenated encoded images the manifest's offsets index.
 TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainParams& params);
 std::filesystem::path train_dataset_path(const std::string& sha256);
+
+// A DATASET AS PICTURES. A claim may list its pictures itself (the request's
+// dataset.images: each a manifest entry as a container's has them, with the
+// sha256 and byte count of the encoded picture in place of an offset into a
+// blob). Each picture is then a file of its own on this burrow, named by the
+// hash of its bytes (<root>/pictures/<sha256>), sent once and found again by
+// every later claim that lists it: a second run, a resumed one, a dataset with
+// a few pictures changed. The hash is the picture's identity; nothing else is.
+std::filesystem::path train_picture_path(const std::string& sha256);
+// Which of these pictures this burrow does not hold (in the order asked, each
+// once). A hash that is not one is an error.
+std::vector<std::string> missing_train_pictures(const std::vector<std::string>& hashes);
+// Keeps a picture under its hash. The bytes are written beside it first and
+// hashed from the file: bytes that are not what `sha256` says are refused
+// (std::runtime_error) and nothing is kept. One already held is left as it is.
+void store_train_picture(const std::string& sha256, const std::uint8_t* data, std::size_t size);
+// The dataset of a claim that lists its pictures. Every picture must be held
+// (TrainPicturesMissing, saying how many are not, otherwise); each is marked
+// as used now, which is what the retention sweep goes by.
+struct TrainPicturesMissing : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+TrainDataset train_dataset_from_pictures(const nlohmann::json& images, const TrainParams& params);
 std::filesystem::path train_data_root();
 void set_train_data_root(std::filesystem::path root);
 
@@ -336,8 +372,11 @@ void remove_train_dataset(const std::string& sha256);
 // result never acknowledged, a retryable failure never resumed): removes job
 // directories and datasets whose newest file is older than `retention`,
 // except those named live. Returns the number of files removed.
+// Pictures (train_picture_path) go the same way, by when a claim last listed
+// them, except those a live job reads.
 std::size_t sweep_train_data(std::chrono::seconds retention, const std::set<std::string>& live_jobs,
-                             const std::set<std::string>& live_datasets);
+                             const std::set<std::string>& live_datasets,
+                             const std::set<std::string>& live_pictures = {});
 
 // Every trainable tensor is a slice of one flat fp32 vector, so the optimizer,
 // the gradient buffer and both moments are single contiguous tensors: an

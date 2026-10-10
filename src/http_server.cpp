@@ -702,6 +702,9 @@ public:
         // img2img) stashes here too; is_claim routes the binary frame to
         // ws_handle_claim instead of ws_handle_submit.
         bool             is_claim = false;
+        // A picture of a training dataset (`train_picture`): the binary frame
+        // is kept under params["sha256"], and starts no job.
+        bool             is_picture = false;
         std::string      job_id;
         foxburrow::Epoch attempt_epoch{};
         // Abandon deadline: a submit/claim stashes here awaiting its binary frame. If
@@ -1605,7 +1608,7 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
 // must not touch them: releasing a dataset another job still uses, and the
 // retention sweep.
 struct LiveTraining {
-    std::set<std::string> jobs, datasets;
+    std::set<std::string> jobs, datasets, pictures;
 };
 LiveTraining live_training(const foxburrow::Job* except = nullptr) {
     LiveTraining live;
@@ -1616,8 +1619,13 @@ LiveTraining live_training(const foxburrow::Job* except = nullptr) {
         if (state == foxburrow::JobState::Failed || state == foxburrow::JobState::Cancelled) continue;
         live.jobs.insert(other->id());
         if (state == foxburrow::JobState::Done) continue;
-        if (const auto* train = dynamic_cast<const foxburrow::TrainJob*>(other.get()))
+        if (const auto* train = dynamic_cast<const foxburrow::TrainJob*>(other.get())) {
             live.datasets.insert(train->train().dataset_sha256);
+            // (a job that lists its pictures reads each from its own file)
+            if (const auto& run = train->run(); run && run->dataset)
+                for (const auto& image : run->dataset->images)
+                    if (!image.sha256.empty()) live.pictures.insert(image.sha256);
+        }
     }
     return live;
 }
@@ -1657,10 +1665,14 @@ void release_training_files(const std::shared_ptr<foxburrow::Job>& job) {
             run.host_funding.reset();
         }
         foxburrow::remove_train_job_files(train->id(), files);
+        // (A dataset that came as pictures stays: each picture is kept under
+        // its own hash for the next run that lists it, and goes by the
+        // retention sweep once no claim has listed it for that long.)
         const auto& dataset = train->train().dataset_sha256;
-        if (!live_training(job.get()).datasets.count(dataset))
+        if (!train->train().dataset_pictures && !live_training(job.get()).datasets.count(dataset))
             foxburrow::remove_train_dataset(dataset);
-        spdlog::info("[train] job={} released {} file(s) and its dataset", train->id(), files.size());
+        spdlog::info("[train] job={} released {} file(s){}", train->id(), files.size(),
+                     train->train().dataset_pictures ? "" : " and its dataset");
     } catch (const std::exception& error) {
         spdlog::warn("[train] job={} file release failed: {}", job->id(), error.what());
     }
@@ -2380,11 +2392,33 @@ void ws_handle_claim(WSSession& session,
             {
                 // This claim's dataset counts as in use from here on.
                 std::error_code touch_error;
-                std::filesystem::last_write_time(foxburrow::train_dataset_path(train.dataset_sha256),
-                    std::filesystem::file_time_type::clock::now(), touch_error);
+                if (!train.dataset_pictures)
+                    std::filesystem::last_write_time(foxburrow::train_dataset_path(train.dataset_sha256),
+                        std::filesystem::file_time_type::clock::now(), touch_error);
+            }
+            // (A dataset that came as pictures: each one this claim lists is
+            // marked as in use as the list is read, before the sweep below.)
+            std::shared_ptr<foxburrow::TrainDataset> listed;
+            if (train.dataset_pictures) {
+                try {
+                    listed = std::make_shared<foxburrow::TrainDataset>(
+                        foxburrow::train_dataset_from_pictures(params["dataset"]["images"], train));
+                } catch (const foxburrow::TrainPicturesMissing& e) {
+                    // Pictures that are not here (the claim came before they
+                    // did, or the sweep took them since the bot asked): the
+                    // bot sends them and claims again. Anything else the list
+                    // has wrong is the request's (bad_params, below).
+                    return err("missing_pictures", e.what());
+                }
+            }
+            {
                 const auto live = live_training();
+                auto pictures = live.pictures;
+                if (listed)
+                    for (const auto& image : listed->images) pictures.insert(image.sha256);
                 const auto swept = foxburrow::sweep_train_data(
-                    std::chrono::hours(foxburrow::training_tuning().retention_hours), live.jobs, live.datasets);
+                    std::chrono::hours(foxburrow::training_tuning().retention_hours), live.jobs, live.datasets,
+                    pictures);
                 if (swept) spdlog::info("[train] retention sweep removed {} file(s)", swept);
             }
             auto entry = dispatcher.registry().find_checkpoint(train.model);
@@ -2402,6 +2436,11 @@ void ws_handle_claim(WSSession& session,
             std::size_t training = 0;
             for (const auto& other : foxburrow::WorkQueue::instance().list_jobs()) {
                 const auto state = other->state();
+                // (Not this job itself: a claim for a job that is still
+                // running here is its bot finding it again, after a restart
+                // or a lost connection. WorkQueue::submit keeps the running
+                // job and the claim only points its reports at this session.)
+                if (other->id() == job_id) continue;
                 if (other->kind() == foxburrow::JobKind::Train && state != foxburrow::JobState::Done
                     && state != foxburrow::JobState::Failed && state != foxburrow::JobState::Cancelled)
                     ++training;
@@ -2409,14 +2448,23 @@ void ws_handle_claim(WSSession& session,
             if (training >= trainers)
                 return err("wont_fit", "every training card on this burrow already has a training job",
                            /*retry_after_ms=*/60000);
-            auto dataset = std::make_shared<foxburrow::TrainDataset>(foxburrow::load_train_dataset(
-                foxburrow::train_dataset_path(train.dataset_sha256), train));
+            auto dataset = listed ? listed : std::make_shared<foxburrow::TrainDataset>(
+                foxburrow::load_train_dataset(foxburrow::train_dataset_path(train.dataset_sha256), train));
             // A resume names the job whose committed state to continue. With
             // no such state the claim is refused, and the bot claims afresh.
             std::int64_t resume_step = 0;
             if (!train.resume_job.empty()) {
                 try { resume_step = foxburrow::train::read_train_state_step(train); }
-                catch (const std::exception& e) { return err("no_resume_state", e.what()); }
+                catch (const std::exception& e) {
+                    // `resume.if_any`: continue what is here, and start from
+                    // the beginning when nothing is (the bot does not know
+                    // whether this burrow still has the run's state, and is
+                    // not to find out by being refused).
+                    if (!train.resume_if_any) return err("no_resume_state", e.what());
+                    spdlog::info("[train] job={} has nothing to continue ({}): starting from its beginning",
+                                 job_id, e.what());
+                    train.resume_job.clear();
+                }
             }
             // A LoRA to continue must be here now: found missing only at
             // preparation, the job would fail after loading the base model.
@@ -2857,6 +2905,11 @@ nlohmann::json build_readiness_json(
         e["lanes"]      = op.lanes;
         e["lanes_free"] = op.lanes_free;
         e["caps"]       = op.caps;
+        // The training opening (Dispatcher::Opening::train_caps): which
+        // training a run could start on this card now, and the lane a claim
+        // names (`gpu`) to have it there. Always present, empty when none.
+        e["train_caps"] = op.train_caps;
+        e["train_lane"] = op.train_lane;
         nlohmann::json res = nlohmann::json::array();
         if (dev >= 0 && dev < static_cast<int>(foxburrow::Gpus::instance().card_count())) {
             auto& card = foxburrow::Gpus::instance().card(dev);
@@ -4371,6 +4424,21 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             session->push_json(err);
             return;
         }
+        if (pending->is_picture) {
+            nlohmann::json a;
+            a["type"]   = "train_picture_stored";
+            a["req_id"] = pending->req_id;
+            a["sha256"] = pending->params.value("sha256", std::string{});
+            try {
+                foxburrow::store_train_picture(a["sha256"].get<std::string>(), payload.data(), payload.size());
+                a["ok"] = true;
+            } catch (const std::exception& e) {
+                a["ok"] = false;
+                a["error"] = e.what();
+            }
+            session->push_json(a);
+            return;
+        }
         if (pending->is_claim) {
             ws_handle_claim(*session, dispatcher,
                             pending->req_id,
@@ -4785,6 +4853,62 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         a["job_id"] = jid;
         a["ok"]     = ok;
         session->push_json(a);
+    } else if (type == "train_pictures_check") {
+        // A training dataset's pictures are files of their own here, each
+        // named by the hash of its bytes (train_picture_path). Before it
+        // claims a training job the bot asks which of the dataset's pictures
+        // this burrow does not hold, and sends those alone (`train_picture`).
+        // Nothing is reserved by asking: the claim that follows lists the
+        // same hashes and is refused (missing_pictures) if one is not there.
+        const std::string req_id = jstr(j, "req_id");
+        nlohmann::json a;
+        a["type"]   = "train_pictures_missing";
+        a["req_id"] = req_id;
+        try {
+            std::vector<std::string> hashes;
+            const auto listed = j.find("sha256");
+            if (listed == j.end() || !listed->is_array())
+                throw std::runtime_error("train_pictures_check: sha256 is a list of picture hashes");
+            if (listed->size() > static_cast<std::size_t>(foxburrow::training_tuning().max_images))
+                throw std::runtime_error("train_pictures_check: more pictures than a dataset may have");
+            for (const auto& entry : *listed) {
+                if (!entry.is_string())
+                    throw std::runtime_error("train_pictures_check: sha256 is a list of picture hashes");
+                hashes.push_back(entry.get<std::string>());
+            }
+            a["missing"] = foxburrow::missing_train_pictures(hashes);
+            a["ok"] = true;
+        } catch (const std::exception& e) {
+            a["ok"] = false;
+            a["error"] = e.what();
+        }
+        session->push_json(a);
+    } else if (type == "train_picture") {
+        // One picture of a training dataset: this frame says which (its
+        // sha256) and how long, the binary frame that follows is its bytes.
+        // Answered by `train_picture_stored` once it is kept and verified.
+        const std::string req_id = jstr(j, "req_id");
+        const std::string sha256 = jstr(j, "sha256");
+        const auto bytes = static_cast<std::size_t>(std::max(0LL, jnum(j, "payload_bytes", 0)));
+        const auto refuse = [&](const std::string& why) {
+            nlohmann::json a;
+            a["type"]   = "train_picture_stored";
+            a["req_id"] = req_id;
+            a["sha256"] = sha256;
+            a["ok"]     = false;
+            a["error"]  = why;
+            session->push_json(a);
+        };
+        if (!foxburrow::is_sha256_digest(sha256)) return refuse("train_picture: sha256 is not a sha256");
+        if (!bytes) return refuse("train_picture: payload_bytes is missing");
+        if (session->has_pending_submit()) return refuse("a previous frame is still awaiting its binary frame");
+        WSSession::PendingSubmit p;
+        p.req_id         = req_id;
+        p.kind_str       = "train_picture";
+        p.params         = nlohmann::json{{"sha256", sha256}};
+        p.expected_bytes = bytes;
+        p.is_picture     = true;
+        session->set_pending_submit(std::move(p));
     } else if (type == "claim") {
         // PULL/CREDIT redesign: bot -> burrow claim.
         // Carries the same generate params payload as
@@ -5322,7 +5446,12 @@ void handle_one_request(
                                  // <lora:sha256=HEX:w> resolves by content (validate_models_ready).
                                  "lora_sha256",
                                  // inventory_done / inventory_delta carry private_loras.
-                                 "lora_private"});
+                                 "lora_private",
+                                 // A training claim may list its pictures (params.dataset.images, each
+                                 // by sha256; train_pictures_check / train_picture bring them), and
+                                 // readiness[] says per card which training could start now
+                                 // (train_caps, train_lane).
+                                 "train_pictures"});
                             // hint / cold_model only where a hint read can
                             // actually START: a warm never takes the loader
                             // gate's last permit (accepted work never waits

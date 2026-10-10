@@ -3175,6 +3175,19 @@ Dispatcher::aggregate_slot_groups(const std::map<int, Opening>& openings) {
 std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
     std::map<int, Opening> out;
     std::map<int, std::set<std::string>> capabilities;
+    // A training job that has been accepted and has no card yet will take one
+    // on the scheduler's next pass: until it has, no card says it is open for
+    // another.
+    bool training_unseated = false;
+    for (const auto& job : WorkQueue::instance().list_jobs()) {
+        if (!job || job->kind() != JobKind::Train) continue;
+        const auto state = job->state();
+        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) continue;
+        const auto key = job->id() + "@" + std::to_string(job->attempt_id());
+        bool seated = false;
+        for (auto* card : Gpus::instance().all()) seated = seated || card->training_owner() == key;
+        training_unseated = training_unseated || !seated;
+    }
     for (const auto& worker : workers_) {
         if (worker->warming_up.load(std::memory_order_acquire)
             || worker->health.load(std::memory_order_acquire) == Worker::Health::Quarantined)
@@ -3184,6 +3197,20 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         if (card.power_status() != Gpu::Power::Online || card.defragging()) continue;
         ++out[device].lanes;
         std::shared_lock lk(worker->gpu_mu);
+        // (the training opening: see Opening::train_caps)
+        bool video = card.video_stages_active() || card.video_demanded();
+        for (auto member : kVideoFamilies)
+            video = video || card.family_active_jobs(std::string(family_to_string(member))) > 0;
+        if (!training_unseated && !video && card.training_owner().empty()) {
+            auto& opening = out[device];
+            for (const char* capability : {"sdxl_train", "anima_train"}) {
+                if (!worker->gpu.capabilities_derived.count(capability)) continue;
+                if (std::find(opening.train_caps.begin(), opening.train_caps.end(), capability)
+                        != opening.train_caps.end()) continue;
+                opening.train_caps.emplace_back(capability);
+                if (opening.train_lane < 0) opening.train_lane = worker->index;
+            }
+        }
         for (const auto& capability : worker->gpu.capabilities_derived) {
             // TAG WORK HAS NO OPENING AMONG A CARD'S SCHEDULER SLOTS. These
             // openings are counted in free slots, and a tag job takes none:

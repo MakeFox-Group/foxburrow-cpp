@@ -642,6 +642,16 @@ public:
         std::size_t              headroom_bytes = 0;
         std::size_t              lanes = 0;
         std::size_t              lanes_free = 0;
+        // THE TRAINING OPENING. The training capabilities (sdxl_train,
+        // anima_train) a run could start on this card NOW, and the lane the
+        // bot names in the claim (its `gpu`) to have it there. Not a matter
+        // of free lanes: a card is open for training when it is online, has
+        // no training job (and none accepted that has no card yet), and
+        // neither runs nor holds video. Image jobs on it do not count: the
+        // card stops starting new ones the moment it is given to the run, and
+        // the ones there finish. Empty: no run can start here now.
+        std::vector<std::string> train_caps;
+        int                      train_lane = -1;
     };
     std::map<int, Opening> slot_openings() const;
     // slot_groups() == aggregate_slot_groups(slot_openings()). Exposed so one

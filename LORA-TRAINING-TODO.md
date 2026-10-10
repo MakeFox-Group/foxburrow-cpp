@@ -4009,11 +4009,22 @@ After midnight (burrow `9ea19c32` `b97562ae`, bot `3d07cb4c` `fa6f6f69`):
   one after another at the moment a card had come free (eleven seconds for
   twenty masked pictures; a very large set would have run past the
   assignment's three minutes).
-- **The first segment's plan is built while the stages before it run.** The
-  idle check's first finding: 3 to 4 s of idle card at the start of every
-  run and continuation, the segment's plan being replayed only once the
-  segment was ready (later segments were already planned ahead).
-- Two rounds of adversarial audits of everything above, all findings fixed.
+- **The first segment's plan is built while the stages before it run**
+  (burrow `55d51b88`), from the moment the job's preparation has made its
+  state. The idle check's first finding: 3 to 4 s of idle card at the start
+  of every run and continuation, the segment's plan being replayed only once
+  the segment was ready (later segments were already planned ahead). Seen
+  after the change: the plan built on a plan worker during the caching
+  stages, and no idle warning for the run. (A first attempt asked for it
+  from the job's first stage on, before the state existed; the last audit
+  caught that it gained nothing and could, with unlucky timing, have left a
+  segment with "no plan" for good. It was live on glucose for about twenty
+  minutes of test runs.)
+- A run is offered to a burrow only once its pictures are made, and a set
+  that cannot be made ends the run at once (bot `4f4baa23`).
+- Three rounds of adversarial audits of everything above, all findings fixed
+  (burrow `85666ae2` `b97562ae` `55d51b88` `075715f3`, bot `6bc0ec2f`
+  `fa6f6f69` `4f4baa23`).
   The ones that changed behaviour: the optimizer clock (above); a burrow's
   "no limit" during warm-up no longer wipes the size limit it had said; the
   saved-LoRA list is read only by a job that really continues the state it

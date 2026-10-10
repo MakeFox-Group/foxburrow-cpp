@@ -3853,5 +3853,65 @@ owner's go.
   re-attach after a bot restart; the burrow-unreachable rules and the
   shutdown notice; the one-hour unplaceable rule; the waiting message.
 
-Built so far of this section: only what §9.11 lists, and the removal of the
-burrow picker.
+### 9.14 Built (kept current)
+
+2026-10-09, burrow `948bf0cf` `4304dbc5` `84bdea80`, bot `1bf9db92`
+`370048f5` `050740d2`. On the test bot and glucose only. **Production has
+none of the schema** (the queue columns, `TRAIN`, `lora_training_runs`, the
+run-keyed training tables): no bot build from `1bf9db92` on may be started
+against production before that DDL is run.
+
+Built and seen working once (a short run from the page, started and
+cancelled; no whole run yet, on the owner's instruction to test only briefly
+while building):
+
+- (a) A run is a `queue` row of type `TRAIN` (source `TRAINING`), with
+  `lora_training_runs` linking job, run and queue row; job rows hold only the
+  project. Children by `queue.parent_id`; the scheduler holds the run until
+  they finish. The burrow says per card which training could start now
+  (`readiness[].train_caps`, `train_lane`) and which video kinds the card
+  serves (`video_caps`); the bot assigns only against that, names the lane in
+  the claim, and holds a run back from a card for an older waiting video that
+  card could run. Pictures by hash over the websocket
+  (`train_pictures_check`, `train_picture`), only the missing ones; the claim
+  lists them. Reports (progress, previews, epoch LoRAs, validation, result)
+  arrive on the bot's one connection by the run's queue id. The trainer's own
+  socket, the HTTP dataset upload from the bot, trial claims and every sleep
+  are gone from the bot. Budgets: forced after 6 h / 12 h; three days
+  unplaceable for training; three minutes from assignment to training;
+  retries count only between saved epochs; twenty minutes of silence before a
+  run counts as stuck. One Telegram message per run with the 8-second rule.
+  Stage rows: the card stages are stored now (they have a queue id), and the
+  file work has rows of its own (`TRAIN_DECODE`, `TRAIN_SAVE`,
+  `TRAIN_STATE`, `TRAIN_EXPORT`). Pictures are decoded on every core
+  (20 pictures: 161 ms).
+- (b) A LoRA at every epoch, saved beside the training (the segment does not
+  stop; the state file is written the same way). Each is taken by the bot at
+  once and kept. Pause (page and Telegram button); Resume is a new run from
+  the paused LoRA. Ten minutes "hot": an interrupted run goes back to its
+  burrow first, with `resume.if_any`.
+
+Deviations from the text above, to be put to the owner:
+
+- **Large files are announced by push and collected by the bot**, not sent
+  through the websocket: a LoRA is 84 MB at rank 16 and several hundred at
+  higher ranks, the burrow's websocket hands anything over 64 MiB to its
+  retained-result route by design, and one such frame would hold up every
+  other frame of the connection (heartbeats included). So: the result uses
+  the standard result transport (websocket up to 64 MiB, the retained-result
+  fetch above), and an epoch's LoRA is fetched from the burrow's private-LoRA
+  route the moment its `train_checkpoint` frame arrives. Nothing is fetched
+  later or on demand.
+- A run's own row has source `TRAINING`, so an administrator's run ranks as a
+  premium one (as its children do) rather than in the admin band.
+- The old trainer protocol (dataset container, `resume.job` of another job
+  id) is still accepted by the burrow, because production's bot speaks it.
+  It goes when production runs the new bot.
+
+Not built yet: resume from the last epoch's LoRA on another burrow (the bot
+sending the LoRA and the schedule position; today a run that leaves its
+burrow starts again from step 0 there); the per-picture job-id tags on the
+burrow; previews' file rows; the idle-gap warning; parallel component reads
+and early encoding (§9.8 items 5 and 6); web push of status; everything of
+(c) except re-attach of a training run, which works through the queue's own
+restart path (the burrow keeps a running job when it is claimed again).

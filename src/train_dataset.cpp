@@ -198,6 +198,18 @@ std::string install_private_lora(const std::filesystem::path& source) {
     return sha256;
 }
 
+std::filesystem::path installed_private_lora(const std::string& sha256) {
+    std::filesystem::path dir;
+    {
+        std::lock_guard lock(g_train_root_mu);
+        dir = g_private_lora_dir;
+    }
+    if (dir.empty() || !is_sha256_digest(sha256)) return {};
+    const auto path = dir / (sha256 + ".safetensors");
+    std::error_code error;
+    return std::filesystem::is_regular_file(path, error) ? path : std::filesystem::path{};
+}
+
 std::filesystem::path train_dataset_path(const std::string& sha256) {
     if (sha256.size() != 64 || !std::all_of(sha256.begin(), sha256.end(), [](unsigned char c) {
             return std::isdigit(c) || (c >= 'a' && c <= 'f'); }))

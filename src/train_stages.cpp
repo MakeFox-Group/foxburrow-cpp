@@ -1345,11 +1345,17 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
     // "paused", and then the job ends itself, as a cancelled one ends: the
     // card is free from that moment. Whoever asked gets the checkpoint first
     // and the job's end after it.
+    // The card is given up at once: the LoRA is written by the run's saver,
+    // beside whatever the card does next, and announced when it is there
+    // (after the job's end, then; with no hash when it could not be saved,
+    // so that whoever asked is answered either way).
     const auto pause_here = [&](int index) {
         commit();
         spdlog::info("[train] job={} paused at step={}/{}", job.id(), host.step, total_steps);
         const int epoch = dataset.steps_per_epoch > 0 ? index / dataset.steps_per_epoch : 0;
-        save_checkpoint(job, host, "paused", epoch);
+        saver().post([self, snapshot = host, epoch] {
+            if (self) save_checkpoint(*self, snapshot, "paused", epoch);
+        });
         if (self) WorkQueue::instance().cancel(*self);
         throw CancelledSignal{};
     };
@@ -5177,8 +5183,21 @@ void save_checkpoint(const TrainJob& job, const TrainState& state, const std::st
         spdlog::info("[train] job={} {} (step {}) saved as private lora sha256={} ({} tensors)", job.id(), tag,
                      state.step, sha256, count);
         publish_train_checkpoint(checkpoint);
+        return;
     } catch (const std::exception& error) {
         spdlog::error("[train] job={} could not save {}: {}", job.id(), tag, error.what());
+    }
+    // A paused run's last word is said even when there is nothing to show
+    // for it: the frame with no hash tells whoever asked that the run has
+    // stopped and left no LoRA of that moment.
+    if (tag == "paused") {
+        TrainCheckpoint checkpoint;
+        checkpoint.job_id = job.id();
+        checkpoint.attempt_id = job.attempt_id();
+        checkpoint.tag = tag;
+        checkpoint.epoch = epoch;
+        checkpoint.step = state.step;
+        publish_train_checkpoint(checkpoint);
     }
 }
 

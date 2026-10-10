@@ -5833,6 +5833,15 @@ void handle_one_request(
                             if (!files.empty()) {
                                 entry.emplace();
                                 entry->path = files.front();
+                            } else if (const auto fresh = foxburrow::installed_private_lora(sha256);
+                                       !fresh.empty()) {
+                                // One a training job has just put there, which
+                                // the registry has not read yet: the bot takes
+                                // each LoRA a run saves the moment it is
+                                // announced, and the file is whole by then
+                                // (it is renamed into place under its hash).
+                                entry.emplace();
+                                entry->path = fresh;
                             }
                         }
                     } else {

@@ -366,6 +366,9 @@ std::filesystem::path train_job_directory(const std::string& job_id);
 // an empty string when this burrow has no private LoRA directory.
 void set_private_lora_dir(std::filesystem::path dir);
 std::string install_private_lora(const std::filesystem::path& source);
+// Where install_private_lora put the LoRA of this hash, when it is there
+// (whether or not the registry has read it yet); empty otherwise.
+std::filesystem::path installed_private_lora(const std::string& sha256);
 
 // Release of a job's files (owner decision 7). Each removes exact paths: the
 // files the job recorded as it wrote them, then its two directories if empty.

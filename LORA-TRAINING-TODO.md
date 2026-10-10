@@ -3958,8 +3958,58 @@ Added later the same day (burrow `3132d52b` `5bc73c72` `970b2a7c`
 - (c) A burrow keeps an uncollected result for 5 minutes
   (`metadata_ttl_seconds` 300).
 
-Not built yet: the per-picture job-id tags on the burrow; previews' file
-rows; the idle-gap warning; parallel component reads and early encoding
-(§9.8 items 5 and 6); web push of status. Not yet tested: a burrow restart
-in the middle of a run; a masked run through its children; the video rules
-above with a real video.
+Third pass, the same night (burrow `b4cb9b7c` `85666ae2`, bot `932db84b`
+`ea419584` `6bc0ec2f`):
+
+- **Preview pictures have file rows** (`TRAIN_PREVIEW`), and **the burrow
+  checks its own card for idle gaps**: a run's stages, on the card and beside
+  it, are watched, and when none has been under way for more than half a
+  second the next one logs how long and between which two (§9.7).
+- **Web push of status**: the bot tells the user's open trainer pages the
+  moment a job changes (`LoraTraining:Changed`), bursts about five times a
+  second; the page's own timer is ten seconds and only covers a lost
+  connection (§9.9).
+- **A burrow restart in the middle of a run**: seen working. The burrow says
+  it is shutting down, the run goes back into the queue, and when the burrow
+  is back the run continues from its saved state at the exact step (the first
+  step after it had the same loss to five digits as in the run before). The
+  list of the LoRAs a run saved is kept beside its state (`saved.json`) and
+  said again on that claim, so the epoch written as the burrow went down
+  reaches the bot.
+- **Re-attach with a picture job**: seen working. The bot was killed while a
+  picture was being made; the burrow finished it alone and kept it; the bot,
+  started again twenty seconds later, held the job for its burrow, claimed it
+  there and was handed the kept result. Nothing ran twice.
+- **A claim for a job the burrow already has** is taken up before anything
+  of the claim is checked (`WorkQueue::reclaim`): no model, payload or
+  capacity check can refuse the collection of a kept result.
+- **Going on from an epoch's LoRA, corrected.** The optimizer's own clock
+  counts from the step the run goes on from (its moments are empty there);
+  fed the schedule's step, the first updates came out several times too
+  large (AdamW) or never settled (ADOPT). Prodigy's learned step size
+  travels in the epoch LoRA's metadata. The schedule-free optimizers'
+  averaging starts afresh, as a cold start does. A state on a burrow that is
+  older than where the run had got to elsewhere is not gone on from. The
+  comparison against an uninterrupted run (§9.5) is still to be made.
+- Every claim names the LoRA the run was started from (`origin_lora`), which
+  is what the burrow knows the run by.
+- The hold of a job that was running at a bot restart ends after a minute at
+  the latest (`RestartHeldForBurrowSeconds`). A video is held only for a
+  burrow whose daemon says when it shuts down (the fleet's older daemons do
+  not, and a restart of one would otherwise cost its videos minutes).
+- A size is refused at creation only when every enabled burrow is known to
+  the bot and none takes it.
+
+Left as they are, on purpose:
+
+- **No job-id tags on the burrow's pictures** (§9.4). The burrow already
+  drops a picture that no claim has listed for its retention time, which is
+  the "long unused" half; nothing tells it that a job was deleted.
+- **Edits of waiting messages are not spaced out**: the half-second sleep
+  between them is gone (§9.10 item 3). When every burrow drops at once, every
+  waiting message changes in one pass; Telegram's per-chat limits are handled
+  per chat as before.
+
+Not built yet: parallel component reads and early encoding (§9.8 items 5 and
+6). Not yet tested: a masked run through its children; the video rules with
+a real video; a run moved between two burrows.

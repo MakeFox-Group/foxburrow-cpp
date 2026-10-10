@@ -1446,6 +1446,17 @@ std::size_t WorkQueue::job_count() const {
     return jobs_.size();
 }
 
+std::vector<JobId> WorkQueue::kept_result_ids() const {
+    std::lock_guard lk(mu_);
+    std::vector<JobId> out;
+    for (const auto& [id, job] : jobs_) {
+        if (!job || job->state() != JobState::Done) continue;
+        // (an acknowledged result has given its bytes back)
+        if (job->result_meta().size > 0) out.push_back(id);
+    }
+    return out;
+}
+
 std::vector<JobId> WorkQueue::active_job_ids() const {
     std::lock_guard lk(mu_);
     std::vector<JobId> out;

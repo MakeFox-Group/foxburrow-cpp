@@ -334,6 +334,12 @@ void append_ownership_snapshot(nlohmann::json& out) {
         active.push_back(id);
     out["active_jobs"] = std::move(active);
 
+    // (and the finished ones whose result is still waiting to be collected)
+    nlohmann::json kept = nlohmann::json::array();
+    for (const auto& id : foxburrow::WorkQueue::instance().kept_result_ids())
+        kept.push_back(id);
+    out["kept_results"] = std::move(kept);
+
     std::lock_guard<std::mutex> lk(g_term_outbox_mu);
     if (g_term_outbox.empty()) return;
     nlohmann::json terms = nlohmann::json::array();
@@ -2584,7 +2590,20 @@ void ws_handle_claim(WSSession& session,
     // multi-burrow, tries a less-loaded burrow first), so the job is never lost — just never
     // over-subscribed onto a full burrow. This is what makes "gpu_count + overprovision_slots" a HARD
     // invariant regardless of any bot-side timing race.
-    if (job->sched_class() != foxburrow::SchedulingClass::Tag) {
+    //
+    // (None of it is asked of a job this burrow ALREADY HAS, running or
+    // finished with its result still held: that claim is its bot finding it
+    // again after a restart or a lost connection, WorkQueue::submit keeps the
+    // job as it is, and counting it against the room it occupies itself
+    // refused exactly the claims that cost nothing.)
+    bool already_here = false;
+    if (const auto existing = foxburrow::WorkQueue::instance().get_job(job->id())) {
+        const auto state = existing->state();
+        already_here = state == foxburrow::JobState::Done
+            ? existing->result_meta().size > 0
+            : (state != foxburrow::JobState::Failed && state != foxburrow::JobState::Cancelled);
+    }
+    if (!already_here && job->sched_class() != foxburrow::SchedulingClass::Tag) {
         const int ovp = dispatcher.config().overprovision_slots;
         const std::size_t cap = dispatcher.total_main_lane()
             + static_cast<std::size_t>(ovp > 0 ? ovp : 0);
@@ -5499,6 +5518,11 @@ void handle_one_request(
                                 }
                             }
                             welcome["in_flight"] = std::move(inflight);
+                            // (and the finished jobs whose result nobody has
+                            // collected: a bot that claims one again gets it)
+                            nlohmann::json kept = nlohmann::json::array();
+                            for (const auto& kept_id : wq.kept_result_ids()) kept.push_back(kept_id);
+                            welcome["kept_results"] = std::move(kept);
                         }
                         // Error-class catalog advertisement per PLAN.md
                         // §8 Q3 — bot asserts its hand-maintained
@@ -5537,7 +5561,10 @@ void handle_one_request(
                                  // by sha256; train_pictures_check / train_picture bring them), and
                                  // readiness[] says per card which training could start now
                                  // (train_caps, train_lane).
-                                 "train_pictures"});
+                                 "train_pictures",
+                                 // The ownership lists (welcome, status_update) carry kept_results:
+                                 // the finished jobs whose result has not been acknowledged.
+                                 "kept_results"});
                             // hint / cold_model only where a hint read can
                             // actually START: a warm never takes the loader
                             // gate's last permit (accepted work never waits
@@ -8090,6 +8117,16 @@ void HttpServer::stop() {
     request_stop();
     auto& queue = WorkQueue::instance();
     queue.set_accepting(false);
+    // Said before anything is stopped: this burrow is going down on purpose,
+    // and every job it has is abandoned with it. A bot that hears this waits
+    // for none of them (without it, a burrow that falls silent might still
+    // be working, and a bot holds a video for it for minutes).
+    {
+        nlohmann::json leaving;
+        leaving["type"] = "shutting_down";
+        leaving["ts_ms"] = foxburrow::now_utc_ms();
+        WSManager::get().broadcast({"status", "jobs"}, leaving);
+    }
     for (const auto& job : queue.list_jobs()) queue.cancel(*job);
     asio::post(impl_->ioc, [this] {
         beast::error_code ignored;

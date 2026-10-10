@@ -208,6 +208,13 @@ public:
     // AND no result) still expires so the bot reclaims it. The lease thus tracks real daemon ownership.
     std::vector<JobId> active_job_ids() const;
 
+    // The ids of the finished jobs whose result is still held here because
+    // nobody has acknowledged receiving it. A bot that lost its connection,
+    // or restarted, finds in this list what it can still collect (it claims
+    // the job again and the result is delivered again) instead of running
+    // the job a second time.
+    std::vector<JobId> kept_result_ids() const;
+
     // Count of NON-TERMINAL jobs (Queued/Assigned/Running) that occupy the shared main GPU lane — i.e.
     // every scheduling class EXCEPT Tag, which runs on the separate tagger thread. This is the burrow's
     // authoritative in-flight occupancy of the physical GPU pool; the claim accept path caps it at

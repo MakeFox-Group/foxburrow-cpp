@@ -3904,9 +3904,12 @@ Deviations from the text above, to be put to the owner:
   later or on demand.
 - A run's own row has source `TRAINING`, so an administrator's run ranks as a
   premium one (as its children do) rather than in the admin band.
-- The old trainer protocol (dataset container, `resume.job` of another job
-  id) is still accepted by the burrow, because production's bot speaks it.
-  It goes when production runs the new bot.
+- (The old trainer protocol was first kept on the burrow "because
+  production's bot speaks it". Owner, 2026-10-10: "prod does not run training
+  jobs. Remove all legacy support immediately." Removed in burrow `70b5ad97`:
+  the dataset container and its HTTP routes, a resume of another job's state,
+  the refusal for want of a state, and the client tool that spoke it. A
+  training claim lists its pictures and nothing else.)
 
 Added later the same day (burrow `3132d52b` `5bc73c72` `970b2a7c`
 `98bc877e`, bot `824fbbd7` … `43c1b1f7`):
@@ -4040,10 +4043,11 @@ Left as they are, on purpose:
 - **No job-id tags on the burrow's pictures** (§9.4). The burrow already
   drops a picture that no claim has listed for its retention time, which is
   the "long unused" half; nothing tells it that a job was deleted.
-- **Edits of waiting messages are not spaced out**: the half-second sleep
-  between them is gone (§9.10 item 3). When every burrow drops at once, every
-  waiting message changes in one pass; Telegram's per-chat limits are handled
-  per chat as before.
+- **The half-second pause after each queue-status edit stays** (bot
+  `24f92b26`). §9.10 item 3 had it go, and it was taken out for a few hours;
+  owner, 2026-10-10: "the bot has per user and also global rate limits. You
+  can't edit more than about 3 messages per second… Just put the sleep back."
+  What did go for good is the re-sending of unchanged text.
 
 Not built yet: parallel component reads and early encoding (§9.8 items 5 and
 6). Not yet tested: a masked run through its children; the video rules with

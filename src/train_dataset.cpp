@@ -391,7 +391,10 @@ TrainParams parse_train_params(const nlohmann::json& p) {
             // A request that continues a LoRA from its first step names
             // init_lora without `start`, and that one does define it.)
             if (defining.contains("start")) defining.erase("init_lora");
-            for (const char* key : {"resume", "start", "samples", "sample_baseline", "sample_every_epochs",
+            // (Nor by the card the bot names for it, `gpu`: a run found
+            // again on its burrow is claimed with none, and one that
+            // continues from its state may be given another.)
+            for (const char* key : {"resume", "start", "gpu", "samples", "sample_baseline", "sample_every_epochs",
                                     "segment_steps", "output_name", "save_epoch_loras"})
                 defining.erase(key);
         }

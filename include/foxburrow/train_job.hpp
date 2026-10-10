@@ -492,6 +492,16 @@ struct TrainRun {
     std::atomic<bool> pause_requested{false};
     // (made by the first segment that has something to hand over)
     std::shared_ptr<TrainSaver> saver;
+    // Every LoRA this attempt has saved and announced, in order (guarded by
+    // mu): said again to a bot that claims the job a second time, which was
+    // away when some of them were announced.
+    struct Saved {
+        std::string tag, sha256;
+        int epoch = 0;
+        std::int64_t step = 0;
+        std::size_t bytes = 0;
+    };
+    std::vector<Saved> saved;
     std::shared_ptr<const TrainDataset> dataset;
     // Per image, in bucket geometry. Pixels are dropped once their latent exists.
     std::vector<torch::Tensor> pixels;     // uint8 [H, W, 3]

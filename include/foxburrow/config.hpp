@@ -969,7 +969,11 @@ struct SchedulerConfig {
     // result polls still resolve; afterwards the SchedulerDriver reaper
     // reclaims the Job, its Stage bookkeeping, and its StageBus slots.
     // 0 disables reaping (NOT recommended — the maps then grow unbounded).
-    int metadata_ttl_seconds = 120;
+    // Five minutes: a result nobody has collected is kept that long, which
+    // covers the four minutes the bot holds a video for a burrow it cannot
+    // reach before it gives the job to another (it was two minutes, less
+    // than that wait).
+    int metadata_ttl_seconds = 300;
 
     // Wall-clock watchdog for jobs wedged in Assigned/Running. A stage that
     // hangs without throwing (a stalled CUDA op, or a consumer parked in

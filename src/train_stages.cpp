@@ -5193,6 +5193,10 @@ void save_checkpoint(const TrainJob& job, const TrainState& state, const std::st
         checkpoint.bytes = static_cast<std::size_t>(std::filesystem::file_size(path));
         spdlog::info("[train] job={} {} (step {}) saved as private lora sha256={} ({} tensors)", job.id(), tag,
                      state.step, sha256, count);
+        {
+            std::lock_guard lock(job.run()->mu);
+            job.run()->saved.push_back({tag, sha256, epoch, state.step, checkpoint.bytes});
+        }
         publish_train_checkpoint(checkpoint);
         return;
     } catch (const std::exception& error) {

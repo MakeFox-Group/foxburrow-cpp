@@ -2774,6 +2774,32 @@ void ws_handle_claim(WSSession& session,
     ok["attempt_epoch"] = nlohmann::json{{"gen", attempt_epoch.gen},
                                          {"seq", attempt_epoch.seq}};
     session.push_json(ok);
+
+    // A training job that was already running here (its bot is claiming it a
+    // second time: it restarted, or lost its connection): the LoRAs the job
+    // saved while nobody was listening are announced again, all of them, in
+    // order. The bot knows each by its hash and takes those it lacks.
+    if (kind_str == "train") {
+        if (const auto live = std::dynamic_pointer_cast<foxburrow::TrainJob>(
+                foxburrow::WorkQueue::instance().get_job(id))) {
+            std::vector<foxburrow::TrainRun::Saved> saved;
+            {
+                std::lock_guard lock(live->run()->mu);
+                saved = live->run()->saved;
+            }
+            for (const auto& entry : saved) {
+                foxburrow::TrainCheckpoint checkpoint;
+                checkpoint.job_id = id;
+                checkpoint.attempt_id = live->attempt_id();
+                checkpoint.tag = entry.tag;
+                checkpoint.epoch = entry.epoch;
+                checkpoint.step = entry.step;
+                checkpoint.sha256 = entry.sha256;
+                checkpoint.bytes = entry.bytes;
+                foxburrow::publish_train_checkpoint(checkpoint);
+            }
+        }
+    }
 }
 
 // Per-GPU snapshot array — names, free/used VRAM, the resident model set,

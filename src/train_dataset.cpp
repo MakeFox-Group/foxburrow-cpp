@@ -198,6 +198,18 @@ std::string install_private_lora(const std::filesystem::path& source) {
     return sha256;
 }
 
+std::filesystem::path private_lora_destination(const std::string& sha256) {
+    std::filesystem::path dir;
+    {
+        std::lock_guard lock(g_train_root_mu);
+        dir = g_private_lora_dir;
+    }
+    if (dir.empty()) throw std::runtime_error("this burrow has no private LoRA directory");
+    if (!is_sha256_digest(sha256))
+        throw std::runtime_error("invalid LoRA sha256 (expected 64 lowercase hex characters)");
+    return dir / (sha256 + ".safetensors");
+}
+
 std::filesystem::path installed_private_lora(const std::string& sha256) {
     std::filesystem::path dir;
     {
@@ -360,6 +372,10 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.segment_steps = field<int>(p, "segment_steps", 0);
     out.resume_job = field<std::string>(section(p, "resume"), "job", "");
     out.resume_if_any = field<bool>(section(p, "resume"), "if_any", false);
+    out.start_step = field<std::int64_t>(section(p, "start"), "step", 0);
+    out.start_ramp_steps = field<int>(section(p, "start"), "ramp_steps", 0);
+    if (out.start_step < 0 || out.start_ramp_steps < 0 || out.start_ramp_steps > 100000)
+        throw std::runtime_error("invalid training request: start step / ramp_steps out of range");
     out.init_lora = field<std::string>(p, "init_lora", "");
     out.save_epoch_loras = field<bool>(p, "save_epoch_loras", false);
     if (!out.init_lora.empty() && !is_sha256_digest(out.init_lora))
@@ -369,10 +385,16 @@ TrainParams parse_train_params(const nlohmann::json& p) {
         // from, the previews, what is saved along the way, and how the steps
         // are cut into segments.
         auto defining = p;
-        if (defining.is_object())
-            for (const char* key : {"resume", "samples", "sample_baseline", "sample_every_epochs",
+        if (defining.is_object()) {
+            // (Nor by where a run that is sent to another burrow goes on from,
+            // and the LoRA it goes on from: `start`, and `init_lora` beside it.
+            // A request that continues a LoRA from its first step names
+            // init_lora without `start`, and that one does define it.)
+            if (defining.contains("start")) defining.erase("init_lora");
+            for (const char* key : {"resume", "start", "samples", "sample_baseline", "sample_every_epochs",
                                     "segment_steps", "output_name", "save_epoch_loras"})
                 defining.erase(key);
+        }
         // (How many images are held out for validation decides the steps;
         // the levels they are measured at do not, and a request that holds
         // none out is the request without the section.)

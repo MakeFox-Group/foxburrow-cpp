@@ -218,11 +218,17 @@ void load_starting_point(const TrainParams& params, TrainState& state) {
     const auto* dispatcher = dispatcher_for_generate();
     if (!dispatcher) throw std::logic_error("training preparation has no dispatcher");
     const auto files = dispatcher->registry().private_lora_files(params.init_lora);
-    if (files.empty())
+    // (one sent a moment ago is in the directory before the registry has read it)
+    const auto file = !files.empty() ? files.front() : installed_private_lora(params.init_lora);
+    if (file.empty())
         throw std::runtime_error("invalid training request: the LoRA to continue from (sha256 "
             + params.init_lora + ") is not among this burrow's private LoRAs");
-    train::load_initial_adapter(params, state, files.front());
-    spdlog::info("[train] adapter continues from private lora sha256={}", params.init_lora);
+    train::load_initial_adapter(params, state, file);
+    // A run that goes on from where it had got to elsewhere: the LoRA is what
+    // the steps before `start_step` learned, and the optimizer begins there.
+    state.step = params.start_step;
+    spdlog::info("[train] adapter continues from private lora sha256={}{}", params.init_lora,
+                 params.start_step > 0 ? " at step " + std::to_string(params.start_step) : std::string());
 }
 
 // The base request as a generation stage would see it: dispatcher defaults
@@ -1366,7 +1372,12 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
         throw_if_cancelled();
         if (run->pause_requested.load(std::memory_order_acquire)) pause_here(index);
         const auto& step = dataset.steps[static_cast<std::size_t>(index)];
-        const double lr = train::learning_rate(params.optimizer, index, total_steps);
+        double lr = train::learning_rate(params.optimizer, index, total_steps);
+        // (a run that began part-way, with an optimizer that knows nothing
+        // yet: the rate is brought up to the schedule's over the ramp)
+        if (params.start_step > 0 && params.start_ramp_steps > 0 && index >= params.start_step
+            && index < params.start_step + params.start_ramp_steps)
+            lr *= static_cast<double>(index - params.start_step + 1) / params.start_ramp_steps;
         on_card([&] { run_step(index, step, lr); });
         ++host.step;
         segment_samples += static_cast<std::int64_t>(step.images.size());

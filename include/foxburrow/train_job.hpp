@@ -264,6 +264,17 @@ struct TrainParams {
     // finds no committed state of it starts from step 0 instead of being
     // refused (no_resume_state).
     bool resume_if_any = false;
+    // GOING ON FROM A LoRA, part-way through the schedule (the request's
+    // start.step, with init_lora): the run's steps before `start_step` were
+    // taken somewhere else and what they learned is that LoRA. This burrow
+    // has no state of them, so the optimizer begins anew at that step: its
+    // moments are not carried over. The schedule is the request's own (which
+    // pictures, captions and noise each step uses, and the learning rate at
+    // it), and the rate is brought up to it over `start_ramp_steps` steps,
+    // as a warmup is. Ignored when this burrow has a committed state to
+    // continue instead (resume). 0 = the run starts at its first step.
+    std::int64_t start_step = 0;
+    int start_ramp_steps = 0;
     // Digest of everything in the request that decides what a step does (the
     // request without `resume` and the previews). A committed state is only
     // continued by a request with the same digest.
@@ -369,6 +380,9 @@ std::string install_private_lora(const std::filesystem::path& source);
 // Where install_private_lora put the LoRA of this hash, when it is there
 // (whether or not the registry has read it yet); empty otherwise.
 std::filesystem::path installed_private_lora(const std::string& sha256);
+// Where a private LoRA of this hash belongs, there or not (throws when this
+// burrow has no private LoRA directory, or the hash is not one).
+std::filesystem::path private_lora_destination(const std::string& sha256);
 
 // Release of a job's files (owner decision 7). Each removes exact paths: the
 // files the job recorded as it wrote them, then its two directories if empty.

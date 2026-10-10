@@ -2466,10 +2466,26 @@ void ws_handle_claim(WSSession& session,
                     train.resume_job.clear();
                 }
             }
+            // Where the run begins. A committed state of it here comes first
+            // (found above); without one, a request that says where it had
+            // got to elsewhere (`start`) goes on from that step, from the
+            // LoRA it names.
+            if (!train.resume_job.empty()) {
+                train.start_step = 0;
+            } else if (train.start_step > 0) {
+                if (train.init_lora.empty())
+                    return err("bad_params", "invalid training request: start.step needs the init_lora it goes on from");
+                if (train.start_step >= static_cast<std::int64_t>(dataset->steps.size()))
+                    return err("bad_params", "invalid training request: start.step is at or beyond the run's last step");
+                resume_step = train.start_step;
+            }
             // A LoRA to continue must be here now: found missing only at
             // preparation, the job would fail after loading the base model.
-            if (!train.init_lora.empty()
-                && dispatcher.registry().private_lora_files(train.init_lora).empty())
+            // (One the bot has just sent is in the directory before the
+            // registry has read it.)
+            if (!train.init_lora.empty() && train.resume_job.empty()
+                && dispatcher.registry().private_lora_files(train.init_lora).empty()
+                && foxburrow::installed_private_lora(train.init_lora).empty())
                 return err("no_init_lora", "the LoRA to continue from (sha256 " + train.init_lora
                     + ") is not among this burrow's private LoRAs");
             job = std::make_shared<foxburrow::TrainJob>(job_id, std::move(train), std::move(dataset),
@@ -4287,11 +4303,17 @@ bool handle_lora_upload(Dispatcher& dispatcher,
 // hash: the body is verified against it before it is published, and an upload
 // of a dataset that is already present succeeds without rewriting it. Same
 // streaming and return contract as handle_lora_upload.
+//
+// `private_lora`: the body is a LoRA file instead, kept among this burrow's
+// private LoRAs under its hash (PUT /api/v1/loras/private/<sha256>): the bot
+// sends the LoRA a training run is to go on from to a burrow that does not
+// have it.
 bool handle_dataset_upload(tcp::socket& socket,
                            beast::flat_buffer& buf,
                            http::request_parser<http::empty_body>&& hparser_in,
                            const std::string& sha256,
-                           std::uint64_t conn_id)
+                           std::uint64_t conn_id,
+                           bool private_lora = false)
 {
     const unsigned version  = hparser_in.get().version();
     const bool keep_alive   = hparser_in.get().keep_alive();
@@ -4309,7 +4331,10 @@ bool handle_dataset_upload(tcp::socket& socket,
     };
 
     std::filesystem::path dest;
-    try { dest = foxburrow::train_dataset_path(sha256); }
+    try {
+        dest = private_lora ? foxburrow::private_lora_destination(sha256)
+                            : foxburrow::train_dataset_path(sha256);
+    }
     catch (const std::exception& e) {
         send(http::status::bad_request, false, err_json(e.what(), "bad_args"));
         return false;   // body not consumed → close
@@ -5180,6 +5205,17 @@ void handle_one_request(
                 if (hparser.get().method() == http::verb::put
                     && rp.rfind(kUploadPrefix, 0) == 0) {
                     const std::string name = rp.substr(kUploadPrefix.size());
+                    // PUT /api/v1/loras/private/<sha256>: a private LoRA sent
+                    // by the bot (the LoRA a training run goes on from), kept
+                    // under its hash and verified against it.
+                    static const std::string kPrivate = "private/";
+                    if (name.rfind(kPrivate, 0) == 0) {
+                        if (!handle_dataset_upload(socket, buf, std::move(hparser),
+                                                   name.substr(kPrivate.size()), conn_id,
+                                                   /*private_lora=*/true))
+                            break;
+                        continue;
+                    }
                     if (!handle_lora_upload(dispatcher, socket, buf,
                                             std::move(hparser), name, conn_id))
                         break;
@@ -7585,7 +7621,6 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             || (terminal_job_state(j->state()) && ev.tag != "paused")) return;
         const auto info = WSManager::get().find_submitter(ev.job_id);
         const auto session = info ? info->session.lock() : nullptr;
-        if (!session) return;
         nlohmann::json f;
         f["type"]      = "train_checkpoint";
         f["ts_ms"]     = foxburrow::now_utc_ms();
@@ -7595,6 +7630,14 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["step"]      = ev.step;
         f["sha256"]    = ev.sha256;
         f["bytes"]     = ev.bytes;
+        if (!session) {
+            // A job that is over has no submitter any more, and a paused
+            // run's checkpoint comes after its end: it goes out as the job's
+            // events do, to whoever listens for them.
+            if (ev.tag == "paused")
+                WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f);
+            return;
+        }
         f["req_id"]    = info->req_id;
         f["epoch_gen"] = info->epoch.gen;
         f["epoch_seq"] = info->epoch.seq;

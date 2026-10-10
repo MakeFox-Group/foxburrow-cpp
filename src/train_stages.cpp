@@ -161,6 +161,56 @@ void TrainSaver::drain() {
 }
 
 namespace {
+std::filesystem::path train_saved_path(const std::string& job_id) {
+    return train_job_directory(job_id) / "saved.json";
+}
+}  // namespace
+
+void write_train_saved(const std::string& job_id, const std::vector<TrainRun::Saved>& saved) {
+    nlohmann::json list = nlohmann::json::array();
+    for (const auto& entry : saved)
+        list.push_back({{"tag", entry.tag}, {"sha256", entry.sha256}, {"epoch", entry.epoch},
+                        {"step", entry.step}, {"bytes", entry.bytes}});
+    const auto path = train_saved_path(job_id);
+    std::filesystem::create_directories(path.parent_path());
+    // (written whole beside, then put in place: a burrow stopped in the
+    // middle leaves the list as it was)
+    auto beside = path;
+    beside += ".new";
+    {
+        std::ofstream out(beside, std::ios::binary | std::ios::trunc);
+        out << list.dump();
+        if (!out) throw std::runtime_error("cannot write the list of saved LoRAs");
+    }
+    std::filesystem::rename(beside, path);
+}
+
+std::vector<TrainRun::Saved> read_train_saved(const std::string& job_id) {
+    std::vector<TrainRun::Saved> saved;
+    try {
+        std::ifstream in(train_saved_path(job_id), std::ios::binary);
+        if (!in) return saved;
+        const auto list = nlohmann::json::parse(in);
+        if (!list.is_array()) return saved;
+        for (const auto& entry : list) {
+            TrainRun::Saved one;
+            one.tag = entry.at("tag").get<std::string>();
+            one.sha256 = entry.at("sha256").get<std::string>();
+            one.epoch = entry.at("epoch").get<int>();
+            one.step = entry.at("step").get<std::int64_t>();
+            one.bytes = entry.at("bytes").get<std::size_t>();
+            saved.push_back(std::move(one));
+        }
+    } catch (const std::exception& error) {
+        // (a list that cannot be read is a list of nothing: the run goes on,
+        // and saves what it saves from here)
+        spdlog::warn("[train] job={} the list of its saved LoRAs is unreadable: {}", job_id, error.what());
+        saved.clear();
+    }
+    return saved;
+}
+
+namespace {
 
 // One piece of a training job's file work, timed as a stage row of its own:
 // which file, from when to when, on the CPU (it uses no card). The thread is
@@ -170,7 +220,8 @@ class TrainFileWork {
 public:
     TrainFileWork(const std::string& job_id, StageKind kind, std::string file)
         : stage_id_(job_id + "#file" + std::to_string(sequence_.fetch_add(1))), job_id_(job_id), kind_(kind),
-          file_(std::move(file)), began_(now_utc_ms()), meter_(stage_id_) {}
+          file_(std::move(file)), began_(now_utc_ms()), meter_(stage_id_),
+          cover_((watch_train_cover(job_id), job_id), std::string(to_string(kind)) + " " + file_) {}
     ~TrainFileWork() {
         try { publish_stage_timing(stage_id_, job_id_, -1, kind_, file_, began_, now_utc_ms()); }
         catch (...) {}
@@ -185,6 +236,9 @@ private:
     std::string file_;
     std::int64_t began_;
     CpuMeter::Scope meter_;
+    // (a run is watched for idle gaps from its first file work on, which is
+    // the decoding of its pictures, before any card is its)
+    TrainCoverScope cover_;
 };
 
 bool job_is_over(const Job& job) {
@@ -529,6 +583,9 @@ void write_preview(const TrainJob& job, const std::string& tag, int sample, int 
     std::filesystem::create_directories(directory);
     const auto name = tag + "_" + std::to_string(sample) + ".png";
     const auto path = directory / name;
+    // (the picture's encoding and its write are file work with a row of
+    // their own, like every file a run writes)
+    TrainFileWork timed(job.id(), StageKind::TRAIN_PREVIEW, "previews/" + name);
     const auto png = encode_png_rgb(width, height, rgb);
     {
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -5193,9 +5250,23 @@ void save_checkpoint(const TrainJob& job, const TrainState& state, const std::st
         checkpoint.bytes = static_cast<std::size_t>(std::filesystem::file_size(path));
         spdlog::info("[train] job={} {} (step {}) saved as private lora sha256={} ({} tensors)", job.id(), tag,
                      state.step, sha256, count);
+        std::vector<TrainRun::Saved> saved;
         {
             std::lock_guard lock(job.run()->mu);
             job.run()->saved.push_back({tag, sha256, epoch, state.step, checkpoint.bytes});
+            saved = job.run()->saved;
+            // (the list is one of the attempt's files, released with its state)
+            auto& files = job.run()->files;
+            if (std::find(files.begin(), files.end(), train_saved_path(job.id())) == files.end())
+                files.push_back(train_saved_path(job.id()));
+        }
+        // The list is kept beside the run's state too: a run that is
+        // continued from that state after this burrow was restarted says
+        // again what it had saved, to a bot that may not have heard of the
+        // last of it (the LoRA written as the burrow was going down).
+        try { write_train_saved(job.id(), saved); }
+        catch (const std::exception& error) {
+            spdlog::warn("[train] job={} could not keep the list of its saved LoRAs: {}", job.id(), error.what());
         }
         publish_train_checkpoint(checkpoint);
         return;

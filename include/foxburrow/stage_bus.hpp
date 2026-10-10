@@ -89,6 +89,27 @@ void publish_train_checkpoint(const TrainCheckpoint& checkpoint);
 struct TrainValidation;
 void publish_train_validation(const TrainValidation& validation);
 
+// A TRAINING RUN'S CARD IS NEVER TO BE HELD IDLE: from the run's first stage
+// to its last, some stage of it (on the card, or file work beside it) is to be
+// under way at every moment. This is the burrow checking that itself. A run is
+// watched from watch_train_cover on; every stage of it lives inside a
+// TrainCoverScope; and a scope that opens when none of the run's stages has
+// been under way for more than half a second logs a warning that names the
+// length of the gap and the stages on either side of it. A job that is not
+// watched costs a map lookup and nothing else.
+void watch_train_cover(const std::string& job_id);
+class TrainCoverScope {
+public:
+    TrainCoverScope(const std::string& job_id, std::string what);
+    ~TrainCoverScope();
+    TrainCoverScope(const TrainCoverScope&) = delete;
+    TrainCoverScope& operator=(const TrainCoverScope&) = delete;
+
+private:
+    std::string job_id_, what_;
+    bool watched_ = false;
+};
+
 // At-output LoRA apply timing (z-image DiT). apply_one_zimage_lora_to_block calls add_lora_apply_us with
 // its measured µs (interleaved per-block per-step); the stage calls emit_lora_apply_timing once after the
 // forward to flush a SINGLE APPLY_LORA row and bill that time out of the stage's pure compute. Reset by

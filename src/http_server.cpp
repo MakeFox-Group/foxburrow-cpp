@@ -2801,10 +2801,30 @@ void ws_handle_claim(WSSession& session,
     if (kind_str == "train") {
         if (const auto live = std::dynamic_pointer_cast<foxburrow::TrainJob>(
                 foxburrow::WorkQueue::instance().get_job(id))) {
+            // (A run that is continued from the state it saved before this
+            // burrow was restarted knows what it had saved by then from the
+            // list kept beside that state: what is still here of it is said
+            // again too, the LoRA written as the burrow went down included.)
+            std::vector<foxburrow::TrainRun::Saved> before;
+            if (live->resume_step() > 0) {
+                for (auto& entry : foxburrow::read_train_saved(id)) {
+                    if (entry.step <= live->resume_step() && entry.tag != "paused"
+                        && !foxburrow::installed_private_lora(entry.sha256).empty())
+                        before.push_back(std::move(entry));
+                }
+            }
             std::vector<foxburrow::TrainRun::Saved> saved;
             {
                 std::lock_guard lock(live->run()->mu);
-                saved = live->run()->saved;
+                auto& known = live->run()->saved;
+                for (auto& entry : before) {
+                    const bool have = std::any_of(known.begin(), known.end(),
+                        [&](const auto& one) { return one.tag == entry.tag; });
+                    if (!have) known.push_back(std::move(entry));
+                }
+                std::stable_sort(known.begin(), known.end(),
+                    [](const auto& a, const auto& b) { return a.step < b.step; });
+                saved = known;
             }
             for (const auto& entry : saved) {
                 foxburrow::TrainCheckpoint checkpoint;

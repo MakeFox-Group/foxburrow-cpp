@@ -547,6 +547,9 @@ void GpuRunner::loop() {
             c10::cuda::CUDAStreamGuard fox_stream_guard(lane_.stream());
             if (auto* sp = &w) {
                 auto& stage = **sp;
+                // (a training run's stages are watched for gaps between them:
+                // a no-op for every other job)
+                const foxburrow::TrainCoverScope train_cover(stage.job_id(), stage.op_tag());
                 const std::int64_t t0_wall = foxburrow::now_utc_ms();
                 const auto t0 = std::chrono::steady_clock::now();
                 // Load baseline PER INVOCATION: the thread-local load total

@@ -187,6 +187,71 @@ void add_stage_vram_wait_ms(std::int64_t ms) { if (t_load_active && ms > 0) t_vr
 std::int64_t stage_alloc_ms() { return t_alloc_ms; }
 void add_stage_alloc_ms(std::int64_t ms) { if (t_load_active && ms > 0) t_alloc_ms += ms; }
 
+namespace {
+
+struct TrainCover {
+    int active = 0;                  // the run's stages under way now
+    std::int64_t last_ended_ms = 0;  // when the last of them ended (0: none has yet)
+    std::string last;                // which it was
+    std::int64_t touched_ms = 0;
+};
+
+std::mutex g_train_cover_mu;
+std::unordered_map<std::string, TrainCover> g_train_cover;
+
+// (longer than a hand-over between two stages takes; shorter than anything
+// worth calling idle would be missed by)
+constexpr std::int64_t kTrainIdleGapMs = 500;
+
+}  // namespace
+
+void watch_train_cover(const std::string& job_id) {
+    const auto now = now_utc_ms();
+    std::lock_guard lock(g_train_cover_mu);
+    // (a run that ended is not told to anyone here: what it left is dropped
+    // once it has been quiet for an hour)
+    std::erase_if(g_train_cover, [&](const auto& entry) {
+        return entry.second.active == 0 && now - entry.second.touched_ms > 3'600'000;
+    });
+    g_train_cover.try_emplace(job_id).first->second.touched_ms = now;
+}
+
+TrainCoverScope::TrainCoverScope(const std::string& job_id, std::string what)
+    : job_id_(job_id), what_(std::move(what)) {
+    const auto now = now_utc_ms();
+    std::int64_t gap = 0;
+    std::string before;
+    {
+        std::lock_guard lock(g_train_cover_mu);
+        const auto found = g_train_cover.find(job_id_);
+        if (found == g_train_cover.end()) return;
+        watched_ = true;
+        auto& cover = found->second;
+        if (cover.active == 0 && cover.last_ended_ms > 0) {
+            gap = now - cover.last_ended_ms;
+            before = cover.last;
+        }
+        ++cover.active;
+        cover.touched_ms = now;
+    }
+    if (gap > kTrainIdleGapMs)
+        spdlog::warn("[train] job={} held its card with no stage under way for {} ms, between {} and {}",
+                     job_id_, gap, before, what_);
+}
+
+TrainCoverScope::~TrainCoverScope() {
+    if (!watched_) return;
+    const auto now = now_utc_ms();
+    std::lock_guard lock(g_train_cover_mu);
+    const auto found = g_train_cover.find(job_id_);
+    if (found == g_train_cover.end()) return;
+    auto& cover = found->second;
+    if (cover.active > 0) --cover.active;
+    cover.last_ended_ms = now;
+    cover.last = what_;
+    cover.touched_ms = now;
+}
+
 void publish_stage_timing(const std::string& stage_id, const std::string& job_id, int gpu_index,
                           StageKind kind, const std::string& model,
                           std::int64_t started_at_ms, std::int64_t ended_at_ms) {

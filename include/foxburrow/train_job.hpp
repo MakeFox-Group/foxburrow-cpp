@@ -543,6 +543,13 @@ struct TrainRun {
     std::vector<double> segment_step_ms;
 };
 
+// The LoRAs a run has saved (TrainRun::saved), kept as a small file in the
+// job's directory beside its state: written whole after every save, read
+// when the run is continued from that state. An absent or unreadable file is
+// an empty list.
+void write_train_saved(const std::string& job_id, const std::vector<TrainRun::Saved>& saved);
+std::vector<TrainRun::Saved> read_train_saved(const std::string& job_id);
+
 class TrainJob final : public GenerateJob {
 public:
     // `resume_step` is the committed step of the state named by

@@ -1,7 +1,8 @@
 // train_bucket_check -- a training dataset's buckets and schedule, checked.
 //
-// Writes a dataset container of made-up images (the loader reads the manifest
-// only: no image is decoded) and loads it as training requests do:
+// Lists made-up pictures as a claim does (each a file named by a hash; the
+// loader reads the list and the files' sizes only: no image is decoded) and
+// loads the list as training requests do:
 //   - at one resolution, every image is one entry in the bucket nearest its
 //     aspect, of about resolution^2 pixels, on the family's pixel grid;
 //   - with `resolutions` (multi-resolution training) every image is one entry
@@ -37,29 +38,34 @@ int main() {
     using namespace foxburrow;
     const std::vector<std::pair<int, int>> sources{{1024, 1024}, {832, 1216}, {1216, 832}, {2048, 1152},
                                                    {600, 1500}, {3000, 2000}, {512, 512}};
+    // The pictures: one byte each, in a training data directory of this
+    // run's own, each under a name that has the shape of a hash.
+    const auto root = std::filesystem::temp_directory_path()
+        / ("train_bucket_check." + std::to_string(::getpid()));
+    set_train_data_root(root);
     nlohmann::json manifest;
     manifest["images"] = nlohmann::json::array();
-    for (std::size_t index = 0; index < sources.size(); ++index)
-        manifest["images"].push_back({{"offset", index}, {"length", 1}, {"width", sources[index].first},
+    for (std::size_t index = 0; index < sources.size(); ++index) {
+        const auto sha256 = std::string(63, '0') + static_cast<char>('1' + index);
+        const auto file = train_picture_path(sha256);
+        std::filesystem::create_directories(file.parent_path());
+        std::ofstream(file, std::ios::binary) << 'x';
+        manifest["images"].push_back({{"sha256", sha256}, {"width", sources[index].first},
                                       {"height", sources[index].second}, {"caption", "a picture"}});
-    const auto text = manifest.dump();
-    const auto path = std::filesystem::temp_directory_path()
-        / ("train_bucket_check." + std::to_string(::getpid()) + ".fbds");
-    {
-        std::ofstream out(path, std::ios::binary);
-        out.write("FBDS1\n", 6);
-        std::uint64_t length = text.size();
-        for (int byte = 0; byte < 8; ++byte) out.put(static_cast<char>((length >> (8 * byte)) & 0xff));
-        out << text << std::string(sources.size(), 'x');
     }
 
-    const auto request = [](ModelFamily family, nlohmann::json more) {
+    const auto request = [&](ModelFamily family, nlohmann::json more) {
         more["family"] = family == ModelFamily::Anima ? "anima" : "sdxl";
         more["model"] = "check";
         if (!more.contains("repeats")) more["repeats"] = 2;
         more["epochs"] = 3;
         more["seed"] = 7;
+        more["dataset"] = {{"images", manifest["images"]}};
         return parse_train_params(more);
+    };
+    // The dataset of a list of pictures, as a claim's is made.
+    const auto load = [](const nlohmann::json& listed, const TrainParams& params) {
+        return train_dataset_from_pictures(listed["images"], params);
     };
     // Every entry sits in a bucket on the grid, of about its resolution's
     // area, and of the orientation the picture has.
@@ -83,7 +89,7 @@ int main() {
         const int grid = family == ModelFamily::SDXL ? 64 : 16;
         const std::string name = family == ModelFamily::SDXL ? "sdxl" : "anima";
         const auto one_params = request(family, {{"resolution", 1024}});
-        const auto one = load_train_dataset(path, one_params);
+        const auto one = load(manifest,one_params);
         check(one_params.resolutions == std::vector<int>{1024},
               name + ": a request without `resolutions` trains at its resolution alone");
         check(one.images.size() == sources.size() && well_bucketed(one, grid),
@@ -93,7 +99,7 @@ int main() {
               name + ": an epoch is every image at its repeats (batch 1)");
 
         const auto many_params = request(family, {{"resolutions", {1024, 768, 512}}});
-        const auto many = load_train_dataset(path, many_params);
+        const auto many = load(manifest,many_params);
         check(many_params.resolution == 1024,
               name + ": the request's resolution is the largest it trains at, unless it names one");
         check(many.images.size() == sources.size() * 3 && well_bucketed(many, grid),
@@ -103,7 +109,7 @@ int main() {
             const auto& first = many.images[3 * index];
             for (int copy = 0; copy < 3; ++copy) {
                 const auto& entry = many.images[3 * index + static_cast<std::size_t>(copy)];
-                in_a_row = in_a_row && entry.offset == first.offset
+                in_a_row = in_a_row && entry.sha256 == first.sha256
                     && entry.resolution == many_params.resolutions[static_cast<std::size_t>(copy)];
             }
             const auto& alone = one.images[index];
@@ -131,7 +137,7 @@ int main() {
         // resolution, and half of it at half the resolution.
         const auto params = request(ModelFamily::Anima, {{"resolutions", {1024, 512}},
             {"bucket", {{"min", 768}, {"max", 1536}, {"step", 128}}}});
-        const auto dataset = load_train_dataset(path, params);
+        const auto dataset = load(manifest,params);
         bool in_range = true;
         for (const auto& image : dataset.images) {
             const auto& bucket = dataset.buckets.at(static_cast<std::size_t>(image.bucket));
@@ -147,7 +153,7 @@ int main() {
         const auto params = request(ModelFamily::Anima, {{"resolutions", {1024, 700}},
             {"bucket", {{"min", 1024}, {"max", 1024}}}});
         std::string refusal;
-        try { load_train_dataset(path, params); } catch (const std::exception& error) { refusal = error.what(); }
+        try { load(manifest,params); } catch (const std::exception& error) { refusal = error.what(); }
         check(refusal.find("admits no shape") != std::string::npos,
               "refused: a bucket range that admits no shape at one of the resolutions");
     }
@@ -157,10 +163,10 @@ int main() {
         const auto params = request(ModelFamily::Anima, {{"resolutions", {1024, 768, 512}}});
         training_tuning().max_images = static_cast<int>(sources.size());
         bool loaded = true;
-        try { load_train_dataset(path, params); } catch (const std::exception&) { loaded = false; }
+        try { load(manifest,params); } catch (const std::exception&) { loaded = false; }
         training_tuning().max_images = static_cast<int>(sources.size()) - 1;
         bool refused = false;
-        try { load_train_dataset(path, params); } catch (const std::exception&) { refused = true; }
+        try { load(manifest,params); } catch (const std::exception&) { refused = true; }
         training_tuning().max_images = limit;
         check(loaded && refused, "the image limit counts images, whatever the number of resolutions");
     }
@@ -176,22 +182,10 @@ int main() {
             mixed["images"][index]["regularisation"] = true;
             mixed["images"][index]["repeats"] = 4;
         }
-        const auto mixed_text = mixed.dump();
-        const auto mixed_path = std::filesystem::temp_directory_path()
-            / ("train_bucket_check." + std::to_string(::getpid()) + ".reg.fbds");
-        {
-            std::ofstream out(mixed_path, std::ios::binary);
-            out.write("FBDS1\n", 6);
-            std::uint64_t length = mixed_text.size();
-            for (int byte = 0; byte < 8; ++byte) out.put(static_cast<char>((length >> (8 * byte)) & 0xff));
-            out << mixed_text << std::string(sources.size(), 'x');
-        }
         const auto params = request(ModelFamily::Anima, {{"resolutions", {1024, 768, 512}}, {"repeats", 1}});
         TrainDataset dataset;
-        try { dataset = load_train_dataset(mixed_path, params); }
+        try { dataset = load(mixed,params); }
         catch (const std::exception& error) { check(false, std::string("the mixed dataset loads: ") + error.what()); }
-        std::error_code gone;
-        std::filesystem::remove(mixed_path, gone);
         std::vector<int> uses(dataset.images.size(), 0);
         for (const auto& step : dataset.steps)
             if (step.epoch == 0)
@@ -215,7 +209,7 @@ int main() {
         // names levels outside (0, 1), is refused.
         const nlohmann::json held{{"resolutions", {1024, 512}}, {"validation", {{"images", 2}}}};
         const auto params = request(ModelFamily::Anima, held);
-        const auto dataset = load_train_dataset(path, params);
+        const auto dataset = load(manifest,params);
         check(dataset.validation.size() == 2 && dataset.images.size() == (sources.size() - 2) * 2 + 2,
               "two images held out: one entry each, the others one per resolution");
         bool apart = true;
@@ -234,7 +228,7 @@ int main() {
         check(apart && flagged == 2, "a held-out image is bucketed at the request's resolution and is in no step");
         check(dataset.steps_per_epoch == static_cast<int>(sources.size() - 2) * 2 * 2,
               "an epoch is the images that are left, at their repeats and resolutions");
-        const auto again = load_train_dataset(path, request(ModelFamily::Anima, held));
+        const auto again = load(manifest,request(ModelFamily::Anima, held));
         bool same = again.validation == dataset.validation;
         for (std::size_t index = 0; same && index < dataset.validation.size(); ++index)
             same = again.images[static_cast<std::size_t>(again.validation[index])].source
@@ -242,7 +236,7 @@ int main() {
         check(same, "the same request holds out the same images");
         std::string refusal;
         try {
-            load_train_dataset(path, request(ModelFamily::Anima,
+            load(manifest,request(ModelFamily::Anima,
                 {{"validation", {{"images", static_cast<int>(sources.size())}}}}));
         } catch (const std::exception& error) { refusal = error.what(); }
         check(refusal.find("leaves no image to train on") != std::string::npos,
@@ -258,8 +252,8 @@ int main() {
         }
         // A request that holds nothing out is the request without the option:
         // the same entries and the same steps.
-        const auto plain = load_train_dataset(path, request(ModelFamily::Anima, {{"resolutions", {1024, 512}}}));
-        const auto none = load_train_dataset(path, request(ModelFamily::Anima,
+        const auto plain = load(manifest,request(ModelFamily::Anima, {{"resolutions", {1024, 512}}}));
+        const auto none = load(manifest,request(ModelFamily::Anima,
             {{"resolutions", {1024, 512}}, {"validation", {{"images", 0}}}}));
         bool unchanged = none.validation.empty() && !plain.steps.empty() && none.images.size() == plain.images.size()
             && none.steps.size() == plain.steps.size();
@@ -297,28 +291,16 @@ int main() {
         // four of the other five can be, and five cannot.
         auto mixed = manifest;
         for (const std::size_t index : {std::size_t{0}, std::size_t{3}}) mixed["images"][index]["regularisation"] = true;
-        const auto mixed_text = mixed.dump();
-        const auto mixed_path = std::filesystem::temp_directory_path()
-            / ("train_bucket_check." + std::to_string(::getpid()) + ".held.fbds");
-        {
-            std::ofstream out(mixed_path, std::ios::binary);
-            out.write("FBDS1\n", 6);
-            std::uint64_t length = mixed_text.size();
-            for (int byte = 0; byte < 8; ++byte) out.put(static_cast<char>((length >> (8 * byte)) & 0xff));
-            out << mixed_text << std::string(sources.size(), 'x');
-        }
         bool spared = false;
         std::string refusal;
         try {
-            const auto dataset = load_train_dataset(mixed_path, request(ModelFamily::Anima,
+            const auto dataset = load(mixed,request(ModelFamily::Anima,
                 {{"validation", {{"images", 4}}}}));
             spared = dataset.validation.size() == 4;
             for (const int entry : dataset.validation)
                 spared = spared && !dataset.images[static_cast<std::size_t>(entry)].regularisation;
-            load_train_dataset(mixed_path, request(ModelFamily::Anima, {{"validation", {{"images", 5}}}}));
+            load(mixed, request(ModelFamily::Anima, {{"validation", {{"images", 5}}}}));
         } catch (const std::exception& error) { refusal = error.what(); }
-        std::error_code gone;
-        std::filesystem::remove(mixed_path, gone);
         check(spared && refusal.find("leaves no image to train on") != std::string::npos,
               "regularisation images are never held out, and do not count as images left to train on");
     }
@@ -335,7 +317,7 @@ int main() {
     }
 
     std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(root, ignored);
     std::printf("%s\n", failures ? "FAILED" : "OK");
     return failures ? 1 : 0;
 }

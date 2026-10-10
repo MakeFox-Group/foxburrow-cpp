@@ -1726,11 +1726,6 @@ public:
             return state == JobState::Cancelled || state == JobState::Failed;
         };
         const auto decode_files = [&] {
-            std::ifstream container;
-            if (!dataset.path.empty()) {
-                container.open(dataset.path, std::ios::binary);
-                if (!container) throw std::runtime_error("training dataset disappeared before preparation");
-            }
             std::vector<std::uint8_t> encoded;
             try {
                 for (auto at = next_file.fetch_add(1); at < files.size(); at = next_file.fetch_add(1)) {
@@ -1740,12 +1735,7 @@ public:
                     }
                     const auto& first = dataset.images[files[at].first];
                     encoded.resize(first.length);
-                    if (first.sha256.empty()) {
-                        container.seekg(static_cast<std::streamoff>(dataset.blob_offset + first.offset));
-                        container.read(reinterpret_cast<char*>(encoded.data()),
-                                       static_cast<std::streamsize>(first.length));
-                        if (!container) throw std::runtime_error("invalid training dataset: truncated image bytes");
-                    } else {
+                    {
                         std::ifstream picture(train_picture_path(first.sha256), std::ios::binary);
                         picture.read(reinterpret_cast<char*>(encoded.data()),
                                      static_cast<std::streamsize>(first.length));

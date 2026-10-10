@@ -222,13 +222,6 @@ std::filesystem::path installed_private_lora(const std::string& sha256) {
     return std::filesystem::is_regular_file(path, error) ? path : std::filesystem::path{};
 }
 
-std::filesystem::path train_dataset_path(const std::string& sha256) {
-    if (sha256.size() != 64 || !std::all_of(sha256.begin(), sha256.end(), [](unsigned char c) {
-            return std::isdigit(c) || (c >= 'a' && c <= 'f'); }))
-        throw std::runtime_error("invalid dataset sha256 (expected 64 lowercase hex characters)");
-    return train_data_root() / "datasets" / (sha256 + ".fbds");
-}
-
 std::filesystem::path train_job_directory(const std::string& job_id) {
     const bool plain = !job_id.empty() && job_id.size() <= 128
         && std::all_of(job_id.begin(), job_id.end(), [](unsigned char c) {
@@ -257,13 +250,7 @@ void remove_train_job_files(const std::string& job_id, const std::vector<std::fi
     }
 }
 
-void remove_train_dataset(const std::string& sha256) {
-    std::error_code ignored;
-    std::filesystem::remove(train_dataset_path(sha256), ignored);
-}
-
 std::size_t sweep_train_data(std::chrono::seconds retention, const std::set<std::string>& live_jobs,
-                             const std::set<std::string>& live_datasets,
                              const std::set<std::string>& live_pictures) {
     namespace fs = std::filesystem;
     const auto root = train_data_root();
@@ -274,12 +261,6 @@ std::size_t sweep_train_data(std::chrono::seconds retention, const std::set<std:
         const auto written = fs::last_write_time(file, error);
         return !error && written < cutoff;
     };
-    for (fs::directory_iterator entry(root / "datasets", error), end; !error && entry != end;
-         entry.increment(error)) {
-        const auto path = entry->path();
-        if (!entry->is_regular_file(error) || live_datasets.count(path.stem().string())) continue;
-        if (stale(path) && fs::remove(path, error)) ++removed;
-    }
     // (A picture's time is when a claim last listed it. A partial one that
     // was never finished goes by the same rule.)
     for (fs::directory_iterator entry(root / "pictures", error), end; !error && entry != end;
@@ -320,21 +301,20 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     else throw std::runtime_error("invalid training family '" + family + "'");
     out.model = field<std::string>(p, "model", "");
     if (out.model.empty()) throw std::runtime_error("invalid training request: model is required");
-    out.dataset_sha256 = field<std::string>(p, "dataset_sha256", "");
-    // (A request that lists its pictures has no container: the list itself,
-    // which is part of what the digest below is taken over, is its dataset.)
-    if (const auto dataset = p.find("dataset"); dataset != p.end() && !dataset->is_null()) {
-        if (!dataset->is_object() || !dataset->contains("images") || !(*dataset)["images"].is_array())
+    // A request lists its pictures (dataset.images, each by the sha256 of its
+    // bytes); the list, which is part of what the digest below is taken over,
+    // is its dataset.
+    {
+        const auto dataset = p.find("dataset");
+        if (dataset == p.end() || !dataset->is_object() || !dataset->contains("images")
+            || !(*dataset)["images"].is_array())
             throw std::runtime_error("invalid training request: dataset is an object with a list of images");
-        if (!out.dataset_sha256.empty())
-            throw std::runtime_error("invalid training request: dataset and dataset_sha256 are one or the other");
-        // (what stands for the container's hash wherever one is recorded:
-        // the hash of the list, which names every picture by its own)
+        // (the dataset's name wherever one is recorded: the hash of the
+        // list, which names every picture by its own)
         ContentDigest identity;
         identity.field("foxburrow-train-pictures-v1");
         identity.field((*dataset)["images"].dump());
         out.dataset_sha256 = identity.finish();
-        out.dataset_pictures = true;
     }
     out.output_name = field<std::string>(p, "output_name", "");
     out.epochs = field<int>(p, "epochs", out.epochs);
@@ -371,7 +351,6 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.deterministic = field<bool>(p, "deterministic", false);
     out.segment_steps = field<int>(p, "segment_steps", 0);
     out.resume_job = field<std::string>(section(p, "resume"), "job", "");
-    out.resume_if_any = field<bool>(section(p, "resume"), "if_any", false);
     out.start_step = field<std::int64_t>(section(p, "start"), "step", 0);
     out.start_ramp_steps = field<int>(section(p, "start"), "ramp_steps", 0);
     if (out.start_step < 0 || out.start_ramp_steps < 0 || out.start_ramp_steps > 100000)
@@ -402,12 +381,6 @@ TrainParams parse_train_params(const nlohmann::json& p) {
                 defining.erase("origin_lora");
                 if (origin.is_string() && !origin.get<std::string>().empty()) defining["init_lora"] = origin;
                 else defining.erase("init_lora");
-            } else if (defining.contains("start") && defining["start"].is_object()
-                       && defining["start"].contains("step") && defining["start"]["step"].is_number_integer()
-                       && defining["start"]["step"].get<std::int64_t>() > 0) {
-                // (a bot that does not say: a start past the first step means
-                // the LoRA is an epoch of this run, not what it began from)
-                defining.erase("init_lora");
             }
             // (Nor by the card the bot names for it, `gpu`: a run found
             // again on its burrow is claimed with none, and one that
@@ -435,9 +408,6 @@ TrainParams parse_train_params(const nlohmann::json& p) {
                 && (!mask.contains("source") || mask["source"].is_null()
                     || (mask["source"].is_string() && mask["source"].get<std::string>() == "none")));
             if (none) defining.erase("mask");
-            // (`model` named the background remover of the burrow-made masks
-            // there once were: it is read no more and decides nothing)
-            else if (defining["mask"].is_object()) defining["mask"].erase("model");
         }
         out.request_digest = payload_hash_of(defining.dump()).digest.hex();
     }
@@ -734,48 +704,6 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     return out;
 }
 
-TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainParams& params) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("training dataset is not present on this burrow");
-    char magic[6];
-    in.read(magic, sizeof magic);
-    if (!in || std::string(magic, sizeof magic) != "FBDS1\n")
-        throw std::runtime_error("invalid training dataset container");
-    std::uint8_t length_bytes[8];
-    in.read(reinterpret_cast<char*>(length_bytes), 8);
-    std::uint64_t manifest_length = 0;
-    for (int i = 7; i >= 0; --i) manifest_length = (manifest_length << 8) | length_bytes[i];
-    std::error_code ec;
-    const auto file_size = std::filesystem::file_size(path, ec);
-    if (!in || ec || manifest_length == 0 || manifest_length > (64ULL << 20) ||
-        14 + manifest_length > file_size)
-        throw std::runtime_error("invalid training dataset manifest length");
-    std::string text(manifest_length, '\0');
-    in.read(text.data(), static_cast<std::streamsize>(manifest_length));
-    if (!in) throw std::runtime_error("truncated training dataset manifest");
-    const auto manifest = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
-    if (manifest.is_discarded() || !manifest.is_object() || !manifest.contains("images") ||
-        !manifest["images"].is_array())
-        throw std::runtime_error("invalid training dataset manifest");
-
-    TrainDataset dataset;
-    dataset.path = path;
-    dataset.blob_offset = 14 + manifest_length;
-    const auto blob_size = file_size - dataset.blob_offset;
-    std::vector<TrainImage> sources;
-    for (const auto& entry : manifest["images"]) {
-        auto image = manifest_image(entry);
-        image.offset = field<std::uint64_t>(entry, "offset", 0);
-        image.length = field<std::uint64_t>(entry, "length", 0);
-        if (image.length == 0 || image.offset > blob_size || image.length > blob_size - image.offset)
-            throw std::runtime_error("invalid training dataset: image bytes are out of range");
-        image.source = static_cast<int>(sources.size());
-        sources.push_back(std::move(image));
-    }
-    schedule_dataset(dataset, std::move(sources), params);
-    return dataset;
-}
-
 std::filesystem::path train_picture_path(const std::string& sha256) {
     if (!is_sha256_digest(sha256))
         throw std::runtime_error("invalid picture sha256 (expected 64 lowercase hex characters)");
@@ -842,7 +770,6 @@ TrainDataset train_dataset_from_pictures(const nlohmann::json& images, const Tra
             continue;
         }
         if (!size) throw std::runtime_error("invalid training dataset: a picture of no bytes");
-        image.offset = 0;
         image.length = size;
         // (in use from now: the retention sweep goes by this)
         std::filesystem::last_write_time(path, now, error);

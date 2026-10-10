@@ -158,11 +158,10 @@ struct TrainSample {
 struct TrainParams {
     ModelFamily family = ModelFamily::SDXL;
     std::string model;                     // base checkpoint short name
+    // The request lists its pictures (its dataset.images), each a file of
+    // its own on this burrow (train_picture_path). This is the hash of that
+    // list: the dataset's name wherever one is recorded.
     std::string dataset_sha256;
-    // The request lists its pictures itself (its dataset.images) and each is
-    // a file of its own on this burrow (train_picture_path): there is no
-    // container, and `dataset_sha256` is the hash of that list.
-    bool dataset_pictures = false;
     std::string output_name;               // file stem of the result
     // CONTINUING A LoRA: the full sha256 of a private LoRA on this burrow whose
     // weights the adapter starts from, in place of a fresh initialisation. It
@@ -257,13 +256,11 @@ struct TrainParams {
     std::vector<TrainSample> samples;
     bool sample_baseline = true;           // also render every sample without the adapter
     int sample_every_epochs = 0;           // 0 = only after the last step
-    // Continue from the committed state of this job id (its own id when the
-    // same job is claimed again) instead of from step 0. Empty = start fresh.
+    // The request's resume.job, which is the claimed job's own id: go on from
+    // the state this burrow committed for the job, if it has one (the claim
+    // handler clears this when it has none, and the run starts from its
+    // beginning or from the LoRA the request names). Empty = start fresh.
     std::string resume_job;
-    // The request's resume.if_any: a claim that names a job to continue and
-    // finds no committed state of it starts from step 0 instead of being
-    // refused (no_resume_state).
-    bool resume_if_any = false;
     // GOING ON FROM A LoRA, part-way through the schedule (the request's
     // start.step, with init_lora): the run's steps before `start_step` were
     // taken somewhere else and what they learned is that LoRA. This burrow
@@ -284,10 +281,9 @@ struct TrainParams {
 TrainParams parse_train_params(const nlohmann::json& params);
 
 struct TrainImage {
-    std::uint64_t offset = 0, length = 0;  // within the dataset blob (a picture file of its own: 0 and its size)
-    // The hash of the picture's encoded bytes when it is a file of its own
-    // (train_picture_path), as a claim that lists its pictures names them.
-    // Empty for an image of a dataset container.
+    std::uint64_t length = 0;              // the size of the picture's file
+    // The hash of the picture's encoded bytes, which names its file
+    // (train_picture_path), as the claim's list names it.
     std::string sha256;
     int width = 0, height = 0;             // source pixels
     std::vector<std::string> captions;
@@ -323,12 +319,10 @@ struct TrainStep {
     std::uint64_t seed = 0;
 };
 
-// The dataset as read from its container's manifest, bucketed, with the full
-// deterministic step schedule. Built once at claim time from the manifest
-// alone (no image decode), so the stage graph and every plan know their shapes.
+// The dataset as the claim lists it, bucketed, with the full deterministic
+// step schedule. Built once at claim time from the list alone (no image
+// decode), so the stage graph and every plan know their shapes.
 struct TrainDataset {
-    std::filesystem::path path;            // the container; empty when every image is a picture file of its own
-    std::uint64_t blob_offset = 0;
     std::vector<TrainImage> images;
     std::vector<TrainBucket> buckets;
     std::vector<TrainStep> steps;
@@ -336,15 +330,9 @@ struct TrainDataset {
     std::vector<int> validation;           // the entries held out for validation, in manifest order
 };
 
-// Container: "FBDS1\n", u64 little-endian manifest length, manifest JSON, then
-// the concatenated encoded images the manifest's offsets index.
-TrainDataset load_train_dataset(const std::filesystem::path& path, const TrainParams& params);
-std::filesystem::path train_dataset_path(const std::string& sha256);
-
-// A DATASET AS PICTURES. A claim may list its pictures itself (the request's
-// dataset.images: each a manifest entry as a container's has them, with the
-// sha256 and byte count of the encoded picture in place of an offset into a
-// blob). Each picture is then a file of its own on this burrow, named by the
+// THE DATASET IS A LIST OF PICTURES. A claim lists its pictures (the request's
+// dataset.images: each with its size in pixels, its captions and the sha256
+// of the encoded picture). Each picture is a file of its own on this burrow, named by the
 // hash of its bytes (<root>/pictures/<sha256>), sent once and found again by
 // every later claim that lists it: a second run, a resumed one, a dataset with
 // a few pictures changed. The hash is the picture's identity; nothing else is.
@@ -387,15 +375,13 @@ std::filesystem::path private_lora_destination(const std::string& sha256);
 // Release of a job's files (owner decision 7). Each removes exact paths: the
 // files the job recorded as it wrote them, then its two directories if empty.
 void remove_train_job_files(const std::string& job_id, const std::vector<std::filesystem::path>& files);
-void remove_train_dataset(const std::string& sha256);
 // What a job that never reached its release left behind (a burrow restart, a
 // result never acknowledged, a retryable failure never resumed): removes job
-// directories and datasets whose newest file is older than `retention`,
-// except those named live. Returns the number of files removed.
+// directories whose newest file is older than `retention`, except those
+// named live. Returns the number of files removed.
 // Pictures (train_picture_path) go the same way, by when a claim last listed
 // them, except those a live job reads.
 std::size_t sweep_train_data(std::chrono::seconds retention, const std::set<std::string>& live_jobs,
-                             const std::set<std::string>& live_datasets,
                              const std::set<std::string>& live_pictures = {});
 
 // Every trainable tensor is a slice of one flat fp32 vector, so the optimizer,

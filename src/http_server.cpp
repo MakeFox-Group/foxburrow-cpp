@@ -1661,11 +1661,10 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     session.push_json(done);
 }
 
-// Live training jobs and the datasets they read, for the two decisions that
-// must not touch them: releasing a dataset another job still uses, and the
-// retention sweep.
+// Live training jobs and the pictures they read, which the retention sweep
+// must not touch.
 struct LiveTraining {
-    std::set<std::string> jobs, datasets, pictures;
+    std::set<std::string> jobs, pictures;
 };
 LiveTraining live_training(const foxburrow::Job* except = nullptr) {
     LiveTraining live;
@@ -1677,11 +1676,9 @@ LiveTraining live_training(const foxburrow::Job* except = nullptr) {
         live.jobs.insert(other->id());
         if (state == foxburrow::JobState::Done) continue;
         if (const auto* train = dynamic_cast<const foxburrow::TrainJob*>(other.get())) {
-            live.datasets.insert(train->train().dataset_sha256);
-            // (a job that lists its pictures reads each from its own file)
+            // (each picture of its list is a file of its own)
             if (const auto& run = train->run(); run && run->dataset)
-                for (const auto& image : run->dataset->images)
-                    if (!image.sha256.empty()) live.pictures.insert(image.sha256);
+                for (const auto& image : run->dataset->images) live.pictures.insert(image.sha256);
         }
     }
     return live;
@@ -1722,14 +1719,10 @@ void release_training_files(const std::shared_ptr<foxburrow::Job>& job) {
             run.host_funding.reset();
         }
         foxburrow::remove_train_job_files(train->id(), files);
-        // (A dataset that came as pictures stays: each picture is kept under
-        // its own hash for the next run that lists it, and goes by the
-        // retention sweep once no claim has listed it for that long.)
-        const auto& dataset = train->train().dataset_sha256;
-        if (!train->train().dataset_pictures && !live_training(job.get()).datasets.count(dataset))
-            foxburrow::remove_train_dataset(dataset);
-        spdlog::info("[train] job={} released {} file(s){}", train->id(), files.size(),
-                     train->train().dataset_pictures ? "" : " and its dataset");
+        // (Its pictures stay: each is kept under its own hash for the next
+        // run that lists it, and goes by the retention sweep once no claim
+        // has listed it for that long.)
+        spdlog::info("[train] job={} released {} file(s)", train->id(), files.size());
     } catch (const std::exception& error) {
         spdlog::warn("[train] job={} file release failed: {}", job->id(), error.what());
     }
@@ -2571,10 +2564,11 @@ void ws_handle_claim(WSSession& session,
                 job_id, family, std::move(p));
             if (held_master) job->add_hold(std::move(held_master));
         } else if (kind_str == "train") {
-            // LoRA training. The dataset was uploaded beforehand (PUT
-            // /api/v1/datasets/<sha256>); its manifest fixes the buckets and
-            // the whole step schedule here, so the job's stage graph and every
-            // plan know their shapes before anything is decoded.
+            // LoRA training. The claim lists its pictures (dataset.images),
+            // which were sent beforehand over this connection, each by its
+            // hash; the list fixes the buckets and the whole step schedule
+            // here, so the job's stage graph and every plan know their shapes
+            // before anything is decoded.
             auto train = foxburrow::parse_train_params(params);
             // SDXL trains against the UNet generation keeps resident, fp8
             // where [sdxl] fp8 promotes it. Anima's base is never fp8 here.
@@ -2584,36 +2578,25 @@ void ws_handle_claim(WSSession& session,
                                          "and the request does not allow an fp8 base");
             // The job id names a directory; refuse one that is not a plain name.
             (void)foxburrow::train_job_directory(job_id);
-            {
-                // This claim's dataset counts as in use from here on.
-                std::error_code touch_error;
-                if (!train.dataset_pictures)
-                    std::filesystem::last_write_time(foxburrow::train_dataset_path(train.dataset_sha256),
-                        std::filesystem::file_time_type::clock::now(), touch_error);
-            }
-            // (A dataset that came as pictures: each one this claim lists is
-            // marked as in use as the list is read, before the sweep below.)
-            std::shared_ptr<foxburrow::TrainDataset> listed;
-            if (train.dataset_pictures) {
-                try {
-                    listed = std::make_shared<foxburrow::TrainDataset>(
-                        foxburrow::train_dataset_from_pictures(params["dataset"]["images"], train));
-                } catch (const foxburrow::TrainPicturesMissing& e) {
-                    // Pictures that are not here (the claim came before they
-                    // did, or the sweep took them since the bot asked): the
-                    // bot sends them and claims again. Anything else the list
-                    // has wrong is the request's (bad_params, below).
-                    return err("missing_pictures", e.what());
-                }
+            // (Each picture this claim lists is marked as in use as the list
+            // is read, before the sweep below.)
+            std::shared_ptr<foxburrow::TrainDataset> dataset;
+            try {
+                dataset = std::make_shared<foxburrow::TrainDataset>(
+                    foxburrow::train_dataset_from_pictures(params["dataset"]["images"], train));
+            } catch (const foxburrow::TrainPicturesMissing& e) {
+                // Pictures that are not here (the claim came before they
+                // did, or the sweep took them since the bot asked): the
+                // bot sends them and claims again. Anything else the list
+                // has wrong is the request's (bad_params, below).
+                return err("missing_pictures", e.what());
             }
             {
                 const auto live = live_training();
                 auto pictures = live.pictures;
-                if (listed)
-                    for (const auto& image : listed->images) pictures.insert(image.sha256);
+                for (const auto& image : dataset->images) pictures.insert(image.sha256);
                 const auto swept = foxburrow::sweep_train_data(
-                    std::chrono::hours(foxburrow::training_tuning().retention_hours), live.jobs, live.datasets,
-                    pictures);
+                    std::chrono::hours(foxburrow::training_tuning().retention_hours), live.jobs, pictures);
                 if (swept) spdlog::info("[train] retention sweep removed {} file(s)", swept);
             }
             auto entry = dispatcher.registry().find_checkpoint(train.model);
@@ -2643,19 +2626,18 @@ void ws_handle_claim(WSSession& session,
             if (training >= trainers)
                 return err("wont_fit", "every training card on this burrow already has a training job",
                            /*retry_after_ms=*/60000);
-            auto dataset = listed ? listed : std::make_shared<foxburrow::TrainDataset>(
-                foxburrow::load_train_dataset(foxburrow::train_dataset_path(train.dataset_sha256), train));
-            // A resume names the job whose committed state to continue. With
-            // no such state the claim is refused, and the bot claims afresh.
+            // `resume`: the run's own committed state on this burrow is gone
+            // on from when there is one, and the run starts from its
+            // beginning (or from the LoRA the claim names) when there is not.
+            // The bot does not know whether this burrow still has the state,
+            // and is not to find out by being refused. The state is the
+            // claimed job's own: a run is one queue id for its whole life.
+            if (!train.resume_job.empty() && train.resume_job != job_id)
+                return err("bad_params", "invalid training request: resume.job is the claimed job's own id");
             std::int64_t resume_step = 0;
             if (!train.resume_job.empty()) {
                 try { resume_step = foxburrow::train::read_train_state_step(train); }
                 catch (const std::exception& e) {
-                    // `resume.if_any`: continue what is here, and start from
-                    // the beginning when nothing is (the bot does not know
-                    // whether this burrow still has the run's state, and is
-                    // not to find out by being refused).
-                    if (!train.resume_if_any) return err("no_resume_state", e.what());
                     spdlog::info("[train] job={} has nothing to continue ({}): starting from its beginning",
                                  job_id, e.what());
                     // (the list is the state's: of the job the state is of)
@@ -4523,22 +4505,17 @@ bool handle_lora_upload(Dispatcher& dispatcher,
     return keep_alive;
 }
 
-// Stream a `PUT /api/v1/datasets/<sha256>` body (a training dataset container,
-// see train_job.hpp) to the training data directory. The name IS the content
-// hash: the body is verified against it before it is published, and an upload
-// of a dataset that is already present succeeds without rewriting it. Same
-// streaming and return contract as handle_lora_upload.
-//
-// `private_lora`: the body is a LoRA file instead, kept among this burrow's
-// private LoRAs under its hash (PUT /api/v1/loras/private/<sha256>): the bot
-// sends the LoRA a training run is to go on from to a burrow that does not
-// have it.
-bool handle_dataset_upload(tcp::socket& socket,
-                           beast::flat_buffer& buf,
-                           http::request_parser<http::empty_body>&& hparser_in,
-                           const std::string& sha256,
-                           std::uint64_t conn_id,
-                           bool private_lora = false)
+// Stream a `PUT /api/v1/loras/private/<sha256>` body to this burrow's private
+// LoRAs: the bot sends the LoRA a training run is to go on from to a burrow
+// that does not have it. The name IS the content hash: the body is verified
+// against it before it is published, and an upload of a LoRA that is already
+// present succeeds without rewriting it. Same streaming and return contract
+// as handle_lora_upload.
+bool handle_private_lora_upload(tcp::socket& socket,
+                                beast::flat_buffer& buf,
+                                http::request_parser<http::empty_body>&& hparser_in,
+                                const std::string& sha256,
+                                std::uint64_t conn_id)
 {
     const unsigned version  = hparser_in.get().version();
     const bool keep_alive   = hparser_in.get().keep_alive();
@@ -4557,8 +4534,7 @@ bool handle_dataset_upload(tcp::socket& socket,
 
     std::filesystem::path dest;
     try {
-        dest = private_lora ? foxburrow::private_lora_destination(sha256)
-                            : foxburrow::train_dataset_path(sha256);
+        dest = foxburrow::private_lora_destination(sha256);
     }
     catch (const std::exception& e) {
         send(http::status::bad_request, false, err_json(e.what(), "bad_args"));
@@ -4571,11 +4547,10 @@ bool handle_dataset_upload(tcp::socket& socket,
         send(http::status::ok, false, ok);
         return false;   // body not consumed → close
     }
-    // (the one size limit the trainer's uploads have, [training]
-    // dataset_max_mib: it is named for the dataset it was made for and holds
-    // for a LoRA sent to continue from as well)
+    // (the size limit of what is sent for training, [training]
+    // dataset_max_mib: named for the dataset, and the LoRA's limit too)
     const auto limit = foxburrow::training_tuning().dataset_max_bytes;
-    const std::string what = private_lora ? "LoRA" : "dataset";
+    const std::string what = "LoRA";
     if (const auto declared = hparser_in.content_length(); declared && *declared > limit) {
         send(http::status::payload_too_large, false,
              err_json("the " + what + " exceeds the size limit for training uploads ([training] dataset_max_mib)",
@@ -5440,9 +5415,8 @@ void handle_one_request(
                     // under its hash and verified against it.
                     static const std::string kPrivate = "private/";
                     if (name.rfind(kPrivate, 0) == 0) {
-                        if (!handle_dataset_upload(socket, buf, std::move(hparser),
-                                                   name.substr(kPrivate.size()), conn_id,
-                                                   /*private_lora=*/true))
+                        if (!handle_private_lora_upload(socket, buf, std::move(hparser),
+                                                        name.substr(kPrivate.size()), conn_id))
                             break;
                         continue;
                     }
@@ -5450,42 +5424,6 @@ void handle_one_request(
                                             std::move(hparser), name, conn_id))
                         break;
                     continue;
-                }
-                // Training dataset upload: streamed the same way, named by content.
-                static const std::string kDatasetPrefix = "/api/v1/datasets/";
-                if (hparser.get().method() == http::verb::put
-                    && rp.rfind(kDatasetPrefix, 0) == 0) {
-                    if (!handle_dataset_upload(socket, buf, std::move(hparser),
-                                               rp.substr(kDatasetPrefix.size()), conn_id))
-                        break;
-                    continue;
-                }
-                // Whether a dataset is already here, so a client need not send
-                // a container this burrow holds. Asking restarts its retention.
-                if (hparser.get().method() == http::verb::get
-                    && rp.rfind(kDatasetPrefix, 0) == 0) {
-                    nlohmann::json body;
-                    auto status = http::status::ok;
-                    try {
-                        const auto path = foxburrow::train_dataset_path(rp.substr(kDatasetPrefix.size()));
-                        std::error_code fec;
-                        const auto bytes = std::filesystem::file_size(path, fec);
-                        if (fec) {
-                            status = http::status::not_found;
-                            body["ok"] = false; body["present"] = false; body["code"] = "no_such_dataset";
-                        } else {
-                            std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), fec);
-                            body["ok"] = true; body["present"] = true; body["bytes"] = bytes;
-                        }
-                    } catch (const std::exception& e) {
-                        status = http::status::bad_request;
-                        body["ok"] = false; body["error"] = e.what(); body["code"] = "bad_args";
-                    }
-                    auto r = make_json_response<http::string_body>(hparser.get().version(), false, body);
-                    r.result(status);
-                    r.prepare_payload();
-                    write_http(socket, r, ec);
-                    break;
                 }
             }
 

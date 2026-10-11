@@ -2618,10 +2618,10 @@ void Gpu::record_error() {
 void Gpu::set_throttling(bool throttling, int temperature_c, std::string reason, bool serious) {
     temperature_c_.store(temperature_c, std::memory_order_release);
     const bool prev = throttled_.exchange(throttling, std::memory_order_acq_rel);
-    // Announced when the card starts or stops throttling, and also when, still throttling, a reason of the
-    // kind that matters comes or goes: a card at its power cap that then starts to slow down for heat is a
-    // different thing, and whoever reads this must hear of it. (Not at every change of the reasons: the routine
-    // ones, the power cap and the board's own limit, come and go by the second.)
+    // Announced when the card starts or stops throttling, and also when, still throttling, it begins or ceases
+    // to have a reason other than the routine ones: a card at its power cap that then starts to slow down for
+    // heat is a different thing, and whoever reads this must hear of it. (Not at every change of the reasons:
+    // the routine ones, the power cap and the board's own limit, come and go by the second.)
     const bool was_serious = throttle_serious_;
     throttle_serious_ = throttling && serious;
     if (prev != throttling || was_serious != throttle_serious_) {
@@ -2940,13 +2940,12 @@ void Gpu::start_nvml_probe() {
             const bool thermal_throttle =
                 (throttle_reasons & (nvmlClocksThrottleReasonHwThermalSlowdown
                                    | nvmlClocksThrottleReasonSwThermalSlowdown)) != 0;
-            // The reasons that matter: heat, a hardware slowdown, the power brake. The power cap and the
-            // board's own limit are a card working within what it was given.
-            const bool serious_throttle =
-                (throttle_reasons & (nvmlClocksThrottleReasonHwSlowdown
-                                   | nvmlClocksThrottleReasonHwThermalSlowdown
-                                   | nvmlClocksThrottleReasonSwThermalSlowdown
-                                   | nvmlClocksThrottleReasonHwPowerBrakeSlowdown)) != 0;
+            // The reasons that matter: every one but the two that are a card working within what it was
+            // given, its software power cap and the board's own limit (0x200, see decode_throttle_reasons).
+            // Heat, a hardware slowdown, the power brake, and any reason this build has no name for.
+            constexpr unsigned long long kRoutineThrottle =
+                nvmlClocksThrottleReasonSwPowerCap | 0x0000000000000200ULL;
+            const bool serious_throttle = (real & ~kRoutineThrottle) != 0;
             set_throttling(throttling, static_cast<int>(temp),
                            throttling ? decode_throttle_reasons(real)
                                       : std::string{},

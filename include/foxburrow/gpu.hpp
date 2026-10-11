@@ -796,12 +796,11 @@ public:
     int                 gpu_margin_c()           const { return gpu_margin_c_.load(std::memory_order_relaxed); }
     bool                throttled_now()          const { return throttled_.load(std::memory_order_acquire); }
 
-    // Producer for GpuThrottle event. Idempotent on same value — only
-    // publishes on a real transition. Watchdog (NVML probe / fallback
-    // log scan) wires later; explicit setter today lets tests and any
-    // future probe drive the catalog event.
-    // serious: one of the reasons is of the kind that matters (heat, a hardware
-    // slowdown, the power brake), not only a routine cap.
+    // Producer for GpuThrottle event. Idempotent on same value — publishes
+    // when the card starts or stops throttling, and when, still throttling,
+    // `serious` changes. Driven by the NVML probe.
+    // serious: one of the reasons is other than the routine ones (the software
+    // power cap, the board's own limit).
     void                set_throttling(bool throttling, int temperature_c,
                                         std::string reason = {}, bool serious = false);
 
@@ -937,8 +936,8 @@ private:
     std::atomic<Power>  power_{Power::Online};
     std::atomic<std::int64_t> error_count_{0};
     std::atomic<bool>   throttled_{false};
-    // Whether the throttle last announced had a reason of the kind that matters (heat, a hardware slowdown, the
-    // power brake); false when not throttling. Touched only by the telemetry probe thread, in set_throttling.
+    // Whether the throttle last announced had a reason other than the routine ones (see set_throttling); false
+    // when not throttling. Touched only by the telemetry probe thread, in set_throttling.
     bool                throttle_serious_ = false;
     std::atomic<int>    temperature_c_{0};
     std::atomic<int>    power_draw_w_{0};

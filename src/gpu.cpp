@@ -2667,12 +2667,23 @@ std::string decode_throttle_reasons(unsigned long long bits) {
         { nvmlClocksThrottleReasonHwPowerBrakeSlowdown, "hw_power_brake" },
         { nvmlClocksThrottleReasonSyncBoost,            "sync_boost"     },
         { nvmlClocksThrottleReasonDisplayClockSetting,  "display_clock"  },
+        // Two reasons newer drivers report (nvml.h of CUDA 13.4, driver 615: nvmlClocksEventReasonBoardLimit
+        // and ...Reliability). By value: the fleet builds against headers that do not all have them yet.
+        { 0x0000000000000200ULL,                        "board_limit"    },
+        { 0x0000000000000400ULL,                        "reliability"    },
     };
     std::string out;
+    unsigned long long named = 0;
     for (const auto& r : kReasons) {
+        named |= r.bit;
         if (bits & r.bit) { if (!out.empty()) out += ","; out += r.name; }
     }
-    if (out.empty() && bits != 0) out = "unknown";   // a bit we don't name
+    // A bit with no name here (a driver newer than this list) is said by its value, never as "unknown":
+    // which bit it is is the one thing worth knowing about it.
+    if (const unsigned long long rest = bits & ~named; rest != 0) {
+        if (!out.empty()) out += ",";
+        out += fmt::format("0x{:x}", rest);
+    }
     return out;
 }
 

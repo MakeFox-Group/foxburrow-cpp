@@ -800,8 +800,10 @@ public:
     // publishes on a real transition. Watchdog (NVML probe / fallback
     // log scan) wires later; explicit setter today lets tests and any
     // future probe drive the catalog event.
+    // serious: one of the reasons is of the kind that matters (heat, a hardware
+    // slowdown, the power brake), not only a routine cap.
     void                set_throttling(bool throttling, int temperature_c,
-                                        std::string reason = {});
+                                        std::string reason = {}, bool serious = false);
 
     // Start a 5-second NVML poll thread that calls set_throttling with
     // the real driver-reported state. Joined by destructor. Safe to call
@@ -935,6 +937,9 @@ private:
     std::atomic<Power>  power_{Power::Online};
     std::atomic<std::int64_t> error_count_{0};
     std::atomic<bool>   throttled_{false};
+    // Whether the throttle last announced had a reason of the kind that matters (heat, a hardware slowdown, the
+    // power brake); false when not throttling. Touched only by the telemetry probe thread, in set_throttling.
+    bool                throttle_serious_ = false;
     std::atomic<int>    temperature_c_{0};
     std::atomic<int>    power_draw_w_{0};
     std::atomic<std::size_t> cudnn_ws_bytes_{0};

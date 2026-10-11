@@ -2615,10 +2615,16 @@ void Gpu::record_error() {
 // Active-model / current-op / busy / pending_work moved to Lane (lane.cpp):
 // they describe the scheduler slot, not the silicon.
 
-void Gpu::set_throttling(bool throttling, int temperature_c, std::string reason) {
+void Gpu::set_throttling(bool throttling, int temperature_c, std::string reason, bool serious) {
     temperature_c_.store(temperature_c, std::memory_order_release);
     const bool prev = throttled_.exchange(throttling, std::memory_order_acq_rel);
-    if (prev != throttling) {
+    // Announced when the card starts or stops throttling, and also when, still throttling, a reason of the
+    // kind that matters comes or goes: a card at its power cap that then starts to slow down for heat is a
+    // different thing, and whoever reads this must hear of it. (Not at every change of the reasons: the routine
+    // ones, the power cap and the board's own limit, come and go by the second.)
+    const bool was_serious = throttle_serious_;
+    throttle_serious_ = throttling && serious;
+    if (prev != throttling || was_serious != throttle_serious_) {
         spdlog::info("[cuda:{}] {} @ {}°C{}", cuda_index_,
                      throttling ? "THROTTLING" : "throttle cleared",
                      temperature_c,
@@ -2934,9 +2940,17 @@ void Gpu::start_nvml_probe() {
             const bool thermal_throttle =
                 (throttle_reasons & (nvmlClocksThrottleReasonHwThermalSlowdown
                                    | nvmlClocksThrottleReasonSwThermalSlowdown)) != 0;
+            // The reasons that matter: heat, a hardware slowdown, the power brake. The power cap and the
+            // board's own limit are a card working within what it was given.
+            const bool serious_throttle =
+                (throttle_reasons & (nvmlClocksThrottleReasonHwSlowdown
+                                   | nvmlClocksThrottleReasonHwThermalSlowdown
+                                   | nvmlClocksThrottleReasonSwThermalSlowdown
+                                   | nvmlClocksThrottleReasonHwPowerBrakeSlowdown)) != 0;
             set_throttling(throttling, static_cast<int>(temp),
                            throttling ? decode_throttle_reasons(real)
-                                      : std::string{});
+                                      : std::string{},
+                           serious_throttle);
             power_draw_w_.store(static_cast<int>(power_mw / 1000),
                                 std::memory_order_release);
 

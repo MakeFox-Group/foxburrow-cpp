@@ -14,8 +14,11 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <system_error>
 
 namespace foxburrow {
 
@@ -63,12 +66,15 @@ SplitBudget split_budget(double budget, int64_t n_cols) {
 }
 
 // [n_rows] int64: 1 where row r keeps k_hi, i.e. floor((r+1) f) > floor(r f).
-torch::Tensor bresenham_extra(int64_t n_rows, double frac, torch::Device device) {
+// `total` receives how many rows that is.
+torch::Tensor bresenham_extra(int64_t n_rows, double frac, torch::Device device, int64_t& total) {
     std::vector<int64_t> extra(static_cast<std::size_t>(n_rows));
     double previous = 0.0;
+    total = 0;
     for (int64_t r = 0; r < n_rows; ++r) {
         const double next = std::floor(static_cast<double>(r + 1) * frac);
         extra[static_cast<std::size_t>(r)] = next > previous ? 1 : 0;
+        total += extra[static_cast<std::size_t>(r)];
         previous = next;
     }
     return torch::tensor(extra, torch::TensorOptions().dtype(torch::kInt64)).to(device);
@@ -321,7 +327,11 @@ std::size_t VedaBundle::resident_bytes(const std::filesystem::path& path) {
            static_cast<std::size_t>(3 * h.head_dim) * static_cast<std::size_t>(h.head_dim) * 2;
 }
 
-std::shared_ptr<VedaBundle> VedaBundle::load(const std::filesystem::path& path, torch::Device device) {
+namespace {
+
+// The bundle with its projections on the host in bf16. Reading and decoding the
+// file costs about a second; a denoise only pays the copy to the card.
+std::shared_ptr<const VedaBundle> read_host_bundle(const std::filesystem::path& path) {
     const auto file = SafetensorsFile::open(path);
     const auto h = read_bundle_header(path, *file);
     if (h.dtype != "float32" && h.dtype != "bfloat16" && h.dtype != "float8_e4m3fn")
@@ -364,11 +374,43 @@ std::shared_ptr<VedaBundle> VedaBundle::load(const std::filesystem::path& path, 
                 value = stored.to(torch::kFloat32);
             }
             (std::strcmp(name, "proj_q") == 0 ? bundle->proj_q : bundle->proj_k)
-                .push_back(value.to(torch::kBFloat16).contiguous().to(device));
+                .push_back(value.to(torch::kBFloat16).contiguous());
         }
     }
     for (const auto& key : file->keys())
         if (!seen.count(key)) throw bundle_error(path, "unexpected tensor " + key);
+    return bundle;
+}
+
+}  // namespace
+
+std::shared_ptr<VedaBundle> VedaBundle::load(const std::filesystem::path& path, torch::Device device) {
+    // One host copy per file version, shared by every load.
+    struct Cached {
+        std::uintmax_t size = 0;
+        std::filesystem::file_time_type written;
+        std::shared_ptr<const VedaBundle> host;
+    };
+    static std::mutex mutex;
+    static std::map<std::string, Cached> cache;
+    std::shared_ptr<const VedaBundle> host;
+    {
+        std::lock_guard lock(mutex);
+        std::error_code error;
+        const auto size = std::filesystem::file_size(path, error);
+        if (error) throw bundle_error(path, "cannot be read (" + error.message() + ")");
+        const auto written = std::filesystem::last_write_time(path, error);
+        if (error) throw bundle_error(path, "cannot be read (" + error.message() + ")");
+        auto& slot = cache[path.string()];
+        if (!slot.host || slot.size != size || slot.written != written) {
+            slot.host = read_host_bundle(path);
+            slot.size = size; slot.written = written;
+        }
+        host = slot.host;
+    }
+    auto bundle = std::make_shared<VedaBundle>(*host);
+    for (auto& tensor : bundle->proj_q) tensor = tensor.to(device);
+    for (auto& tensor : bundle->proj_k) tensor = tensor.to(device);
     return bundle;
 }
 
@@ -526,17 +568,19 @@ VedaSelection veda_select(const torch::Tensor& scores, const VedaTileLayout& lay
     if (layout.n_ref_tiles > 0) blocks.push_back({0, layout.n_ref_tiles, &reference, layout.ref_tokens});
 
     std::vector<torch::Tensor> indices, counts;
+    double kept = 0.0;
     for (const auto& block : blocks) {
         const int64_t n_cols = block.stop - block.start;
         if (block.budget->keeps_all()) {
             // Every key tile of the block that has a real row.
-            std::vector<int32_t> kept;
+            std::vector<int32_t> every;
             for (int64_t tile = block.start; tile < block.stop; ++tile)
-                if (layout.host_valid_count[static_cast<std::size_t>(tile)] > 0) kept.push_back(static_cast<int32_t>(tile));
-            const auto width = static_cast<int64_t>(kept.size());
-            auto idx = torch::tensor(kept, torch::TensorOptions().dtype(torch::kInt32)).to(device);
+                if (layout.host_valid_count[static_cast<std::size_t>(tile)] > 0) every.push_back(static_cast<int32_t>(tile));
+            const auto width = static_cast<int64_t>(every.size());
+            auto idx = torch::tensor(every, torch::TensorOptions().dtype(torch::kInt32)).to(device);
             indices.push_back(idx.view({1, 1, width}).expand({heads, n_video, width}).contiguous());
             counts.push_back(torch::full({heads, n_video}, width, torch::TensorOptions().dtype(torch::kInt64).device(device)));
+            kept += static_cast<double>(heads) * static_cast<double>(n_video) * static_cast<double>(width);
             continue;
         }
         auto s = scores.narrow(2, block.start, n_cols).to(torch::kFloat32).clone();
@@ -550,7 +594,9 @@ VedaSelection veda_select(const torch::Tensor& scores, const VedaTileLayout& lay
         auto top = torch::topk(s, split.k_hi, -1, /*largest=*/true, /*sorted=*/true);
         const auto vals = std::get<0>(top), idx = std::get<1>(top);
         // Sorted descending, so both conditions cut a prefix.
-        const auto allowed = bresenham_extra(n_video, split.frac, device) + split.k_lo;
+        int64_t rows_with_extra = 0;
+        const auto allowed = bresenham_extra(n_video, split.frac, device, rows_with_extra) + split.k_lo;
+        kept += static_cast<double>(heads) * static_cast<double>(n_video * split.k_lo + rows_with_extra);
         const auto position = torch::arange(split.k_hi, torch::TensorOptions().dtype(torch::kInt64).device(device));
         const auto keep = (position.view({1, 1, split.k_hi}) < allowed.view({1, n_video, 1}))
             .logical_and(vals > -inf);
@@ -561,11 +607,7 @@ VedaSelection veda_select(const torch::Tensor& scores, const VedaTileLayout& lay
     selection.seg1_width = indices.front().size(2);
     selection.tile_index = indices.size() == 1 ? indices.front().contiguous() : torch::cat(indices, -1).contiguous();
     auto packed = counts.front();
-    auto kept = counts.front().sum();
-    if (counts.size() > 1) {
-        packed = packed + counts[1] * 65536;
-        kept = kept + counts[1].sum();
-    }
+    if (counts.size() > 1) packed = packed + counts[1] * 65536;
     selection.tile_count = packed.to(torch::kInt32).contiguous();
     selection.kept = kept;
     return selection;
@@ -624,9 +666,8 @@ const char* H3VedaCtx::section_name(int s) {
 }
 
 double H3VedaCtx::compute_fraction() const {
-    if (!kept_pairs.defined() || dense_blocks <= 0.0) return 0.0;
-    const double kept = static_cast<double>(kept_pairs.item<int64_t>());
-    return std::min(1.0, (kept + work_blocks) / dense_blocks);
+    if (dense_blocks <= 0.0) return 0.0;
+    return std::min(1.0, (kept_pairs + work_blocks) / dense_blocks);
 }
 
 const VedaTileLayout& H3VedaCtx::layout_for(const VedaTileShape& shape, torch::Device device) {
@@ -661,6 +702,36 @@ const std::vector<H3VedaCtx::HeadGroup>& H3VedaCtx::groups_for(int which, torch:
 H3VedaCtx* current_h3_veda() { return g_veda_ctx; }
 H3VedaScope::H3VedaScope(H3VedaCtx* ctx) : previous_(g_veda_ctx) { g_veda_ctx = ctx; }
 H3VedaScope::~H3VedaScope() { g_veda_ctx = previous_; }
+
+std::string h3_veda_prepare(H3VedaCtx& ctx, const std::filesystem::path& predictor,
+                            const H3VedaGeometry& g, int heads, int64_t head_dim,
+                            int layers, torch::Device device) {
+    auto bundle = VedaBundle::load(predictor, device);
+    if (bundle->num_heads != heads || bundle->head_dim != head_dim || bundle->num_layers != layers)
+        throw bundle_error(predictor, "is for " + std::to_string(bundle->num_layers) + " blocks x " +
+            std::to_string(bundle->num_heads) + " heads x " + std::to_string(bundle->head_dim) +
+            ", this DiT has " + std::to_string(layers) + " x " + std::to_string(heads) + " x " + std::to_string(head_dim));
+    const int64_t frame_rows = g.grid_h * g.grid_w;
+    if (frame_rows <= 0 || g.lat_t <= 0 || g.video_start + g.lat_t * frame_rows != g.seq_len)
+        throw std::logic_error("veda: the target video is not the last segment of the pack");
+    ctx.bundle = bundle;
+    ctx.generated = bundle->generated;
+    ctx.reference = bundle->reference;
+    ctx.spec = {};
+    ctx.spec.seq_len = g.seq_len;
+    ctx.spec.target = {g.video_start, {g.lat_t, g.grid_h, g.grid_w}};
+    // Keyframe conditioning: whole frames in frame order, each h, w row-major,
+    // i.e. one (frames, H, W) grid. Anything else stays global (dense).
+    if (g.cond_rows > 0 && g.cond_rows % frame_rows == 0)
+        ctx.spec.references.push_back({g.text_len, {g.cond_rows / frame_rows, g.grid_h, g.grid_w}});
+    ctx.choice = bundle->select(ctx.spec.target.grid);
+    ctx.layouts.clear();
+    ctx.head_groups.clear();
+    ctx.layer = -1;
+    ctx.enabled = true;
+    return "plan " + ctx.choice.plan.name + ", " + ctx.choice.how + "; generated " + ctx.generated.str() +
+           ", reference " + ctx.reference.str() + (ctx.spec.references.empty() ? " (no tiled reference)" : "");
+}
 
 bool h3_veda_active(const H3VedaCtx* ctx) {
     return ctx && ctx->enabled && ctx->bundle && ctx->layer >= 0 && ctx->layer < ctx->bundle->num_layers;
@@ -701,7 +772,7 @@ torch::Tensor h3_veda_attention(const torch::Tensor& q, const torch::Tensor& k,
                 selection = veda_select(scores, layout, ctx.generated, ctx.reference);
             }
             scores.reset();
-            ctx.kept_pairs = ctx.kept_pairs.defined() ? ctx.kept_pairs + selection.kept : selection.kept;
+            ctx.kept_pairs += selection.kept;
             ctx.video_pairs  += static_cast<double>(chunk_heads) * static_cast<double>(layout.n_video_tiles) * static_cast<double>(layout.n_video_tiles);
             ctx.work_blocks  += static_cast<double>(chunk_heads) * static_cast<double>(layout.n_global_tiles) *
                                 static_cast<double>(layout.n_tiles() + layout.n_video_tiles);

@@ -18,6 +18,8 @@
 #include "foxburrow/fbcache.hpp"          // First-Block-Cache step skipping
 #include "foxburrow/h3_attn_profile.hpp"  // sparse-attention feasibility probe
 #include "foxburrow/h3_vdn.hpp"           // VDN hybrid attention: load + per-denoise geometry
+#include "foxburrow/h3_veda.hpp"          // Veda sparse attention: per-denoise setup
+#include "foxburrow/sage_attention.hpp"   // sage_fp8_supported: the sparse kernel's card requirement
 #include "foxburrow/sampler.hpp"
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/video_encoder.hpp"
@@ -1182,6 +1184,29 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
                      vdn.num_frames, vdn.tokens_per_frame, vdn.grid_h, vdn.grid_w,
                      vdn.chunk, vdn.radius, vdn.text_len);
     foxburrow::H3VdnScope _vdnscope(&vdn);
+
+    // Veda sparse attention (h3_veda.hpp). Armed for this denoise when the
+    // request's MODEL is one of [minimax_h3] veda_models; the model decides and
+    // nothing else does (no size rule). Every other model takes the dense path
+    // untouched. The predictor's device copy lives for this denoise: it is
+    // activation, counted by the stage plan's trace like any other tensor.
+    foxburrow::H3VedaCtx veda;
+    if (runtime_tuning().h3_veda_for(req.model)) {
+        // A card without the sparse kernel cannot serve a Veda model at all:
+        // running it dense would be a different model under the same name.
+        if (!foxburrow::sage_fp8_supported(device_))
+            throw std::runtime_error("h3: model '" + req.model + "' runs Veda sparse attention, which this card cannot (no fp8 tensor cores)");
+        foxburrow::H3VedaGeometry vg;
+        vg.seq_len = pack.total; vg.text_len = pack.text_len; vg.cond_rows = pack.cond_rows;
+        vg.video_start = pack.video_start; vg.lat_t = geo.lat_t;
+        vg.grid_h = geo.lat_h / cfg.patch_h; vg.grid_w = geo.lat_w / cfg.patch_w;
+        const auto line = foxburrow::h3_veda_prepare(veda, foxburrow::h3_dir() / runtime_tuning().h3_veda_predictor,
+            vg, cfg.num_heads, cfg.head_dim, cfg.num_layers, device_);
+        veda.profile = runtime_tuning().h3_attn_profile;
+        spdlog::info("[minimax-h3] Veda sparse attention ON for model '{}': {} video tokens, {}",
+                     req.model, pack.video_rows, line);
+    }
+    foxburrow::H3VedaScope _vedascope(&veda);
     if (fb.active)
         spdlog::info("[minimax-h3] fbcache ON (thr={:.3f} warmup={} maxskip={} taylor={}) [{}]",
                      fb.threshold, fb.warmup_steps, fb.max_consec_skips, fb.taylor_order,
@@ -1202,6 +1227,17 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         spdlog::info("[minimax-h3] fbcache: skipped {}/{} steps ({:.0f}% of the stack avoided)",
                      fb.skipped, fb.total_steps,
                      100.0 * fb.skipped / std::max(1, fb.total_steps));
+    if (veda.enabled) {
+        spdlog::info("[minimax-h3] Veda: {} sparse attention calls, {:.1f}% of full attention computed",
+                     veda.calls, 100.0 * veda.compute_fraction());
+        if (veda.profile) {
+            std::string parts;
+            for (int s = 0; s < foxburrow::H3VedaCtx::kSections; ++s)
+                parts += fmt::format("{}{}={:.0f}ms", s ? " " : "",
+                                     foxburrow::H3VedaCtx::section_name(s), veda.section_ms[s]);
+            spdlog::info("[minimax-h3] Veda profile (synchronised, all blocks x steps): {}", parts);
+        }
+    }
     if (vdn.enabled && vdn.profile) {
         std::string parts;
         double total = 0.0;

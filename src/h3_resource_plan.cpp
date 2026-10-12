@@ -274,6 +274,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         << ':' << tuning.h3_attn_window << ':' << tuning.h3_vdn
         << ':' << tuning.h3_vdn_fp8_out << ':' << tuning.h3_vdn_split_window
         << ':' << tuning.h3_vdn_fused_window << ':' << tuning.h3_vdn_min_frames
+        << ":veda:" << tuning.h3_veda_for(req.model) << ':' << tuning.h3_veda_predictor
         << ':' << tuning.h3_fbcache << ':' << tuning.h3_fbcache_threshold
         << ':' << tuning.h3_fbcache_warmup << ':' << tuning.h3_fbcache_max_consec_skips
         << ':' << tuning.h3_fbcache_taylor_order << ':' << tuning.h3_stream_text_encoder
@@ -561,6 +562,19 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             pack.mod_tag = pack.mod_tag.to(meta); pack.t_class = pack.t_class.to(meta);
             auto rope = minimax_h3_rope(pack.position_ids, model->rope_inv_freq, meta, dtype);
             auto text = model->refine_text(states[0].to(dtype));
+            // Veda sparse attention, under the pipeline's own conditions
+            // (minimax_h3_pipeline.cpp): the predictor's device copy and every
+            // tensor of the sparse path are part of this trace.
+            H3VedaCtx veda;
+            if (runtime_tuning().h3_veda_for(req.model)) {
+                H3VedaGeometry vg;
+                vg.seq_len = pack.total; vg.text_len = pack.text_len; vg.cond_rows = pack.cond_rows;
+                vg.video_start = pack.video_start; vg.lat_t = geometry.lat_t;
+                vg.grid_h = geometry.lat_h / config.patch_h; vg.grid_w = geometry.lat_w / config.patch_w;
+                (void)h3_veda_prepare(veda, h3_dir() / runtime_tuning().h3_veda_predictor, vg,
+                                      config.num_heads, config.head_dim, config.num_layers, meta);
+            }
+            H3VedaScope veda_scope(&veda);
             auto video = cpu.video_noise.to(meta), audio = cpu.audio_noise.to(meta);
             auto output = h3_integrate_latents(video, audio, cpu.sigmas, req.sampler, 4.0,
                 [&](const torch::Tensor& v, const torch::Tensor& a, double sigma, int step) {

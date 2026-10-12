@@ -48,6 +48,7 @@
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/h3_vdn.hpp"
+#include "foxburrow/h3_veda.hpp"
 
 #include <torch/torch.h>
 

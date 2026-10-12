@@ -2,6 +2,7 @@
 
 #include <set>
 #include <string>
+#include <vector>
 
 // Process-global runtime tuning — populated ONCE by main() from the INI, read by deep modules
 // that can't reach the threaded config object (cosmos_dit, fbcache, block_prefetcher, gpu_runner).
@@ -208,6 +209,27 @@ struct RuntimeTuning {
     // there is a clip length below which the hybrid loses (measured on the
     // 5090 at 704x416: slower at 5 s and 15 s, break-even ~20-25 s). 0 = always.
     int  h3_vdn_min_frames   = 0;
+    // [minimax_h3] veda_models -- the H3 models whose requests run Veda
+    // learned sparse attention (h3_veda.hpp): the predictor at
+    // <models>/minimax_h3/<veda_predictor> picks the key tiles every DiT block
+    // attends. The request's model decides and nothing else does; empty =
+    // Veda nowhere.
+    std::vector<std::string> h3_veda_models;
+    std::string h3_veda_predictor = "veda/minimax_h3_t2va_veda_8nfe_600step_preview_fp8.safetensors";
+    // Whether a request for `model` runs Veda. A model is named as the request
+    // names it; a trailing ".safetensors" on either side is not part of it.
+    bool h3_veda_for(const std::string& model) const {
+        const auto stem = [](const std::string& name) {
+            static const std::string extension = ".safetensors";
+            return name.size() > extension.size()
+                && name.compare(name.size() - extension.size(), extension.size(), extension) == 0
+                ? name.substr(0, name.size() - extension.size()) : name;
+        };
+        const auto wanted = stem(model);
+        for (const auto& listed : h3_veda_models)
+            if (stem(listed) == wanted) return true;
+        return false;
+    }
     // [ltx] sage — SageAttention2++ for the LTX DiT's video self-attention only.
     bool ltx_sage = true;
     // [ltx] LTXVScheduler ladder parameters — distilled and dev checkpoints want

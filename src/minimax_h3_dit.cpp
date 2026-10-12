@@ -229,6 +229,16 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
         k = apply(k);
     }
 
+    // Veda sparse attention (h3_veda.hpp): armed per denoise by the pipeline,
+    // and only inside the DiT's block loop, which publishes the block index
+    // (the token refiner never runs sparse). It consumes exactly what the
+    // dense kernels below consume: q / k after QK-norm and RoPE.
+    if (auto* veda = foxburrow::current_h3_veda();
+        foxburrow::h3_veda_active(veda) && rope.size() == 2 && rope[0].defined()) {
+        auto o = foxburrow::h3_veda_attention(q, k, v, *veda);   // [S, H, D]
+        return out_proj->forward(o.reshape({s, inner}));
+    }
+
     if (use_vdn) {
         // Both branches, then out_proj (carrying the VDN default LoRA and any
         // user stack) on the gated softmax output; the linear branch's own
@@ -1280,6 +1290,13 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
 
     // ---- blocks ----------------------------------------------------------
     const auto row_map = seg_row_map(segs, pack.total, device);
+    // Tells Veda (h3_veda.hpp) which DiT block is running, and that none is
+    // once the loop is left by any path -- a skip, a cancel, an exception.
+    struct VedaBlock {
+        foxburrow::H3VedaCtx* ctx = foxburrow::current_h3_veda();
+        void set(int block) const { if (ctx) ctx->layer = block; }
+        ~VedaBlock() { if (ctx) ctx->layer = -1; }
+    } veda_block;
     if (!streaming()) {
         // First-Block-Cache: run block 0, then use its residual to decide whether
         // the other 49 will change enough to be worth computing. H3's shift-12
@@ -1296,6 +1313,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             auto in0 = h;
             foxburrow::throw_if_cancelled();
             if (pf0) pf0->block = 0;
+            veda_block.set(0);
             h = blocks_[0]->forward(h, t_emb, segs, rope, row_map, silu_temb);
             auto first_residual = h - in0;
             auto after0 = h;
@@ -1305,6 +1323,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                 for (int64_t i = 1; i < n_blocks; ++i) {
                     foxburrow::throw_if_cancelled();
                     if (pf0) pf0->block = static_cast<int>(i);
+                    veda_block.set(static_cast<int>(i));
                     h = blocks_[static_cast<std::size_t>(i)]
                             ->forward(h, t_emb, segs, rope, row_map, silu_temb);
                 }
@@ -1316,6 +1335,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             for (auto& b : blocks_) {
                 foxburrow::throw_if_cancelled();   // ~95 ms granularity — see below
                 if (pf) pf->block = bi;
+                veda_block.set(bi);
                 h = b->forward(h, t_emb, segs, rope, row_map, silu_temb);
                 ++bi;
             }
@@ -1359,6 +1379,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             foxburrow::throw_if_cancelled();
             prefetch_->wait_for_next();
             if (auto* profile = foxburrow::current_h3_attn_profile()) profile->block = i;
+            veda_block.set(i);
             if (fb_on && i == 0) {
                 auto in0 = h;
                 h = blocks_[0]->forward(h, t_emb, segs, rope, row_map, silu_temb);

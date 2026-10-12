@@ -837,6 +837,28 @@ struct MinimaxH3Config_ {
     // dense path runs even with vdn = true (0 = always hybrid).
     int  vdn_min_frames   = 0;
 
+    // [minimax_h3] veda_models -- the H3 models whose requests run Veda
+    // learned sparse attention (veda-sparse/Veda-on-ComfyUI; see h3_veda.hpp),
+    // by model name as a request names it, comma separated. A distilled
+    // predictor picks, per DiT block and head, the key tiles of the video each
+    // query tile attends, and attention runs over those only. It is an
+    // attention override, not a weight patch: the DiT, its LoRAs and every
+    // other setting are untouched.
+    //
+    // THE MODEL DECIDES, NOTHING ELSE (owner, 2026-10-12): a request for a
+    // listed model runs sparse at every size, a request for any other model
+    // runs exactly as before. There is no size threshold. Selection and
+    // gathering cost a fixed share that dense attention does not pay, so a
+    // listed model is slower than dense on small clips (measured on the 5090
+    // against FP4 attention: slower at 10.6k video tokens, 704x416 5 s; 1.2x
+    // faster at 20.6k, 704x416 10 s; 2.2x at 37.3k, 1344x768 5 s); what sizes
+    // a Veda model is offered at is the bot's business.
+    // Empty = Veda nowhere. The predictor loads from
+    // <models>/minimax_h3/<veda_predictor>; the released one is trained at
+    // 1344x768-class sizes only.
+    std::vector<std::string> veda_models;
+    std::string veda_predictor = "veda/minimax_h3_t2va_veda_8nfe_600step_preview_fp8.safetensors";
+
     // [minimax_h3] fbcache — First-Block-Cache step skipping for the DiT.
     //
     // Worth more here than anywhere else because of the SHAPE of H3's ladder.

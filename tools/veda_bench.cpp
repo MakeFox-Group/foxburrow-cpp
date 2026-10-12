@@ -189,8 +189,7 @@ int main(int argc, char** argv) {
                 // Padding slots carry nothing: compare the real rows.
                 const auto real = (layout.scatter_index < layout.seq_len).to(torch::kFloat32).view({-1, 1, 1});
                 const double error = relative_error(got.to(torch::kFloat32) * real, want);
-                const double kept = static_cast<double>(selection.kept.item<int64_t>()) /
-                                    static_cast<double>(layout.n_video_tiles * layout.n_video_tiles);
+                const double kept = selection.kept / static_cast<double>(layout.n_video_tiles * layout.n_video_tiles);
                 std::printf("check layer %2d shape %-6s: %lld video + %lld global tiles, kept %.1f%% of video pairs, "
                             "kernel vs exact fp32 = %.3f%%\n", layer, group.shape.str().c_str(),
                             static_cast<long long>(layout.n_video_tiles), static_cast<long long>(layout.n_global_tiles),
@@ -201,7 +200,7 @@ int main(int argc, char** argv) {
         // 2. The whole engine keeping everything against dense attention.
         H3VedaCtx all = ctx;
         all.generated = {false, 1.0}; all.reference = {false, 1.0};
-        all.layouts.clear(); all.kept_pairs.reset();
+        all.layouts.clear(); all.kept_pairs = 0.0;
         all.layer = 0;
         const auto engine = h3_veda_attention(q, k, v, all);
         const auto qT = q.transpose(0, 1).unsqueeze(0).contiguous(), kT = k.transpose(0, 1).unsqueeze(0).contiguous();

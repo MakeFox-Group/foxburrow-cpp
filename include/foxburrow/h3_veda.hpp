@@ -182,7 +182,9 @@ struct VedaSelection {
     torch::Tensor tile_index;   // [H', n_video_tiles, list_width] int32
     torch::Tensor tile_count;   // [H', n_video_tiles] int32, two packed prefix lengths
     int64_t seg1_width = 0;     // width of the first (generated) segment
-    torch::Tensor kept;         // 0-dim int64: tile pairs kept, on the device (statistics)
+    // Tile pairs kept (statistics). Computed from the budget on the host, so it
+    // is an upper bound in a block that has empty key tiles.
+    double kept = 0.0;
 };
 VedaSelection veda_select(const torch::Tensor& scores, const VedaTileLayout& layout,
                           const VedaBudget& generated, const VedaBudget& reference);
@@ -221,8 +223,8 @@ struct H3VedaCtx {
     static const char* section_name(int s);
     double section_ms[kSections] = {};
 
-    // Statistics, accumulated on the device and read once at the end.
-    torch::Tensor kept_pairs;    // 0-dim int64
+    // Statistics, in host arithmetic (nothing is read back from the device).
+    double kept_pairs = 0.0;     // tile pairs kept in the sparse quadrant
     double video_pairs = 0.0;    // head x query tile x key tile pairs of the sparse quadrant
     double work_blocks = 0.0;    // dense share of the work in 128x128 blocks (global rows / columns)
     double dense_blocks = 0.0;   // what full attention would have been
@@ -248,6 +250,24 @@ public:
 private:
     H3VedaCtx* previous_;
 };
+
+// What the pipeline knows of one clip's packed sequence.
+struct H3VedaGeometry {
+    int64_t seq_len = 0;       // packed rows
+    int64_t text_len = 0;      // prompt rows, first in the pack
+    int64_t cond_rows = 0;     // keyframe conditioning rows, right after the text
+    int64_t video_start = 0;   // first row of the target video (the last segment)
+    int64_t lat_t = 0, grid_h = 0, grid_w = 0;   // target token grid
+};
+
+// Arms `ctx` for one denoise: loads the predictor onto `device`, checks it
+// against the DiT (heads, head_dim, layers), lays out the spans and picks the
+// tile plan. Returns the line that describes the choice. Throws
+// std::runtime_error when the predictor cannot serve this DiT: a clip asked to
+// run sparse must not quietly run dense.
+std::string h3_veda_prepare(H3VedaCtx& ctx, const std::filesystem::path& predictor,
+                            const H3VedaGeometry& geometry, int heads, int64_t head_dim,
+                            int layers, torch::Device device);
 
 // Whether block `ctx.layer` runs sparse on this call.
 bool h3_veda_active(const H3VedaCtx* ctx);

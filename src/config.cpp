@@ -1207,6 +1207,15 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             throw std::runtime_error("minimax_h3.vdn_min_frames must be >= 0");
         if (c.minimax_h3.vdn && c.minimax_h3.vdn_dir.empty())
             throw std::runtime_error("minimax_h3.vdn_dir must name a directory when vdn = true");
+        c.minimax_h3.veda_models.clear();
+        for (const auto& model : split_csv(get_or<std::string>(*s, "veda_models", "")))
+            if (!model.empty()) c.minimax_h3.veda_models.push_back(model);
+        c.minimax_h3.veda_predictor =
+            get_or<std::string>(*s, "veda_predictor", c.minimax_h3.veda_predictor);
+        if (!c.minimax_h3.veda_models.empty() && c.minimax_h3.veda_predictor.empty())
+            throw std::runtime_error("minimax_h3.veda_predictor must name a file when veda_models lists a model");
+        if (!c.minimax_h3.veda_models.empty() && c.minimax_h3.vdn)
+            throw std::runtime_error("minimax_h3.veda_models and minimax_h3.vdn both replace the DiT's attention; use one");
         c.minimax_h3.text_cache_entries =
             get_or<int>(*s, "text_cache_entries", c.minimax_h3.text_cache_entries);
         if (c.minimax_h3.text_cache_entries < 0)

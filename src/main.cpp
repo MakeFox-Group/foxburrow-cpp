@@ -1113,6 +1113,8 @@ int main(int argc, char** argv) {
             rt.h3_vdn_split_window          = ini.minimax_h3.vdn_split_window;
             rt.h3_vdn_fused_window          = ini.minimax_h3.vdn_fused_window;
             rt.h3_vdn_min_frames            = ini.minimax_h3.vdn_min_frames;
+            rt.h3_veda_models               = ini.minimax_h3.veda_models;
+            rt.h3_veda_predictor            = ini.minimax_h3.veda_predictor;
             rt.ltx_sage                     = ini.ltx.sage;
             rt.ltx_eta                      = ini.ltx.eta;
             rt.ltx_audio                    = ini.ltx.audio;

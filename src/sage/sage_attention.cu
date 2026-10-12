@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <optional>
 
 namespace foxburrow {
 
@@ -311,7 +312,13 @@ torch::Tensor sage_attn_fp8_veda(const torch::Tensor& q_in, const torch::Tensor&
 {
     TORCH_CHECK(sage_fp8_supported(v_in.device()),
                 "sage_attn_fp8_veda: FP8 unsupported on this card (caller must check)");
-    const c10::cuda::CUDAGuard guard(v_in.device());
+    // On the planning device every tensor below is declared exactly as the
+    // real run allocates it, and no kernel is launched.
+    const bool planning = q_in.is_meta();
+    auto* scope = planning ? MetaOperatorPlanningScope::current() : nullptr;
+    TORCH_CHECK(!planning || scope, "sage_attn_fp8_veda: metadata execution requires a native planning scope");
+    std::optional<c10::cuda::CUDAGuard> guard;
+    if (!planning) guard.emplace(v_in.device());
     // Tile-ordered [N,H,D] IS the quantisers' NHD layout with B=1.
     constexpr int kTensorLayout = 0;   // NHD
     TORCH_CHECK(q_in.dim() == 3, "sage_attn_fp8_veda: [N,H,D] only");
@@ -330,21 +337,32 @@ torch::Tensor sage_attn_fp8_veda(const torch::Tensor& q_in, const torch::Tensor&
     // over the padding slots too (they are zeros); that only changes which
     // constant is subtracted.
     constexpr int BLKQ = 128, WARPQ = 32, BLKK = 64;
-    auto km = k.mean(1, false);                                   // [1,H,D]
+    auto km = reduce_tensor(k, 1, Fp32Reduction::Mean);           // [1,H,D], a planned reduction
     auto q_int8 = torch::empty(q.sizes(), q.options().dtype(torch::kInt8));
     auto k_int8 = torch::empty(k.sizes(), k.options().dtype(torch::kInt8));
     auto q_scale = torch::empty({1, h, (S / BLKQ) * (BLKQ / WARPQ)}, f32);
     auto k_scale = torch::empty({1, h, S / BLKK}, f32);
-    quant_per_warp_int8_cuda(q, q_int8, q_scale, BLKQ, WARPQ, kTensorLayout);
-    quant_per_block_int8_fuse_sub_mean_cuda(k, km, k_int8, k_scale, BLKK, kTensorLayout);
     constexpr float kVScaleMax = 2.25f;
     auto v_tpp = torch::empty({1, head_dim, h, S}, v.options());   // NHD target [1,D,H,N]
-    transpose_pad_permute_cuda(v, v_tpp, kTensorLayout);
     auto v_fp8 = torch::empty(v_tpp.sizes(), v.options().dtype(torch::kFloat8_e4m3fn));
     auto v_scale = torch::empty({1, h, head_dim}, f32);
+    auto o = torch::empty(q.sizes(), q.options());
+    if (planning) {
+        // Work in the dense kernel's unit (4 x heads x queries x keys x width):
+        // a video query tile reads its listed tiles and the global ones, a
+        // global query tile reads everything.
+        const double tiles = static_cast<double>(S / 128), video = static_cast<double>(num_video_tiles);
+        const double listed = static_cast<double>(tile_index.size(2));
+        const double pairs = video * (listed + (tiles - video)) + (tiles - video) * tiles;
+        scope->plan().compute_operations += 4.0 * static_cast<double>(h) * pairs * 128.0 * 128.0 * static_cast<double>(head_dim);
+        scope->plan().operator_invocations += 6;
+        return o.squeeze(0);
+    }
+    quant_per_warp_int8_cuda(q, q_int8, q_scale, BLKQ, WARPQ, kTensorLayout);
+    quant_per_block_int8_fuse_sub_mean_cuda(k, km, k_int8, k_scale, BLKK, kTensorLayout);
+    transpose_pad_permute_cuda(v, v_tpp, kTensorLayout);
     scale_fuse_quant_cuda(v_tpp, v_fp8, v_scale, S, kVScaleMax, kTensorLayout);
 
-    auto o = torch::empty(q.sizes(), q.options());
     qk_int8_sv_f8_veda_attn(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale,
                             tile_index, tile_count, block_valid,
                             static_cast<int>(num_video_tiles), static_cast<int>(seg1_width), sm_scale);

@@ -804,3 +804,14 @@ max_output_edge = 2048
 #                                 # the named alternative does not exist for is offered all of them
 # pool_trace             = false  # diagnostic: log each segment's pool block sizes, plan and stage
 # pool_trace_mib         = 96     # with pool_trace: also log the call stack of every pool growth this large
+
+# [minimax_h3]
+# veda_models    =                # comma list of H3 model names whose requests run Veda sparse
+#                                 # attention (a learned per-head choice of which video tiles attend
+#                                 # to which); every other H3 model keeps dense attention. The model
+#                                 # a request names decides, nothing else. A second name for the
+#                                 # same weights is a hard link of the file. Measured on a 5090
+#                                 # (2026-10-12): no gain at 704x416; denoise 105 s -> 74 s for 5 s
+#                                 # at 1344x768. Needs fp8 tensor cores; not together with vdn
+# veda_predictor = veda/minimax_h3_t2va_veda_8nfe_600step_preview_fp8.safetensors
+#                                 # the predictor file, relative to the minimax_h3 model directory

@@ -738,6 +738,33 @@ std::string h3_veda_prepare(H3VedaCtx& ctx, const std::filesystem::path& predict
     ctx.choice = bundle->select(ctx.spec.target.grid);
     ctx.layouts.clear();
     ctx.head_groups.clear();
+    // Everything that lives as long as the denoise is made here, ahead of the
+    // first forward. The workspace pool hands a request the smallest free
+    // block that holds it and never splits one, so a small tensor first made
+    // in the middle of a forward would pin a large block until the denoise
+    // ends. The head lists of every block are views of one tensor.
+    std::vector<int64_t> all_heads;
+    struct Pending { int layer; VedaTileShape shape; int64_t start, count; };
+    std::vector<Pending> pending;
+    for (int layer = 0; layer < bundle->num_layers; ++layer) {
+        const auto& row = ctx.choice.plan.head_shape.at(static_cast<std::size_t>(layer));
+        for (const int index : std::set<int>(row.begin(), row.end())) {
+            const auto start = static_cast<int64_t>(all_heads.size());
+            for (std::size_t head = 0; head < row.size(); ++head)
+                if (row[head] == index) all_heads.push_back(static_cast<int64_t>(head));
+            pending.push_back({layer, ctx.choice.plan.shapes.at(static_cast<std::size_t>(index)), start,
+                               static_cast<int64_t>(all_heads.size()) - start});
+        }
+    }
+    const auto heads_on_device = torch::tensor(all_heads, torch::TensorOptions().dtype(torch::kInt64)).to(device);
+    for (const auto& entry : pending) {
+        H3VedaCtx::HeadGroup group;
+        group.shape = entry.shape;
+        group.count = entry.count;
+        group.heads = heads_on_device.narrow(0, entry.start, entry.count);
+        ctx.head_groups[entry.layer].push_back(std::move(group));
+        (void)ctx.layout_for(entry.shape, device);
+    }
     ctx.layer = -1;
     ctx.enabled = true;
     return "plan " + ctx.choice.plan.name + ", " + ctx.choice.how + "; generated " + ctx.generated.str() +

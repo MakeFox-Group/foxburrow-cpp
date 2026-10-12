@@ -583,6 +583,10 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                     return model->forward(v, a, condition, text, pack, rope, sigma, shift_v, shift_v / 4.0);
                 });
             finish_trace(plan, trace, {output.first, output.second});
+            if (veda.enabled)
+                spdlog::info("[minimax-h3] Veda plan on cuda:{}: workspace {:.1f} MiB, with weights {:.1f} MiB, card places {:.1f} MiB",
+                             card.cuda_index(), plan.workspace_bytes() / 1048576.0, plan.total_bytes() / 1048576.0,
+                             placeable / 1048576.0);
             // As for the text encoder: resident-only for a short video only
             // when a resident DiT fits this card at all.
             const bool short_video = geometry.output_frames <= geometry.fps * 5 + 1;

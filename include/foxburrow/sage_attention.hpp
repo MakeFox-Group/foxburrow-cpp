@@ -77,6 +77,19 @@ torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q, const torch::Tens
                                        const torch::Tensor& v, const SageWindowSpec& spec,
                                        double sm_scale = 0.0);
 
+// Block-sparse SageAttention2++ for Veda (h3_veda.hpp): q, k, v [N, H, D] in
+// TILE ORDER (N whole 128-row tiles: num_video_tiles video tiles, then the
+// global tiles; a tile's real rows are a prefix), quantised once; returns
+// [N, H, D]. A video query tile attends the key tiles listed for it plus every
+// global tile; a global query tile attends everything. tile_index / tile_count
+// / block_valid / seg1_width are as src/sage/qattn/veda_attn.h describes them.
+// One exact single-pass softmax per row. REQUIRES sage_fp8_supported().
+torch::Tensor sage_attn_fp8_veda(const torch::Tensor& q, const torch::Tensor& k,
+                                 const torch::Tensor& v, const torch::Tensor& tile_index,
+                                 const torch::Tensor& tile_count, const torch::Tensor& block_valid,
+                                 int64_t num_video_tiles, int64_t seg1_width,
+                                 double sm_scale = 0.0);
+
 // Merge two partial attentions over disjoint key sets (see sage_attn_fp8_lse).
 // o1, o2 [B,H,L,D] (same dtype); l1, l2 [B,H,L] fp32 natural-log. Returns
 // [B,H,L,D] in o1's dtype.

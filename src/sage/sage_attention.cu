@@ -16,6 +16,7 @@
 #include "fused/fused.h"
 #include "qattn/attn_cuda_sm89.h"
 #include "qattn/vdn_window_attn.h"
+#include "qattn/veda_attn.h"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -301,6 +302,53 @@ torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q_in, const torch::T
     auto o = torch::empty(q.sizes(), q.options());
     qk_int8_sv_f8_vdn_window_attn(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, w, sm_scale, kTensorLayout);
     return o.squeeze(0);   // [S,H,D]
+}
+
+torch::Tensor sage_attn_fp8_veda(const torch::Tensor& q_in, const torch::Tensor& k_in,
+                                 const torch::Tensor& v_in, const torch::Tensor& tile_index,
+                                 const torch::Tensor& tile_count, const torch::Tensor& block_valid,
+                                 int64_t num_video_tiles, int64_t seg1_width, double sm_scale_in)
+{
+    TORCH_CHECK(sage_fp8_supported(v_in.device()),
+                "sage_attn_fp8_veda: FP8 unsupported on this card (caller must check)");
+    const c10::cuda::CUDAGuard guard(v_in.device());
+    // Tile-ordered [N,H,D] IS the quantisers' NHD layout with B=1.
+    constexpr int kTensorLayout = 0;   // NHD
+    TORCH_CHECK(q_in.dim() == 3, "sage_attn_fp8_veda: [N,H,D] only");
+    auto q = q_in.contiguous().unsqueeze(0), k = k_in.contiguous().unsqueeze(0), v = v_in.contiguous().unsqueeze(0);
+    const int64_t S = q.size(1), h = q.size(2), head_dim = q.size(3);
+    TORCH_CHECK(k.size(1) == S && v.size(1) == S, "sage_attn_fp8_veda: q/k/v share N");
+    TORCH_CHECK(S % 128 == 0, "sage_attn_fp8_veda: N must be whole 128-row tiles");
+    const float sm_scale = (sm_scale_in > 0.0)
+        ? static_cast<float>(sm_scale_in)
+        : static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
+    auto f32 = q.options().dtype(torch::kFloat32);
+
+    // Same recipe as sage_attn_impl. The smooth_k mean shift is a per-query
+    // constant across ALL keys, so the single-pass softmax inside the kernel
+    // is exactly invariant to it whichever keys a row keeps. The mean runs
+    // over the padding slots too (they are zeros); that only changes which
+    // constant is subtracted.
+    constexpr int BLKQ = 128, WARPQ = 32, BLKK = 64;
+    auto km = k.mean(1, false);                                   // [1,H,D]
+    auto q_int8 = torch::empty(q.sizes(), q.options().dtype(torch::kInt8));
+    auto k_int8 = torch::empty(k.sizes(), k.options().dtype(torch::kInt8));
+    auto q_scale = torch::empty({1, h, (S / BLKQ) * (BLKQ / WARPQ)}, f32);
+    auto k_scale = torch::empty({1, h, S / BLKK}, f32);
+    quant_per_warp_int8_cuda(q, q_int8, q_scale, BLKQ, WARPQ, kTensorLayout);
+    quant_per_block_int8_fuse_sub_mean_cuda(k, km, k_int8, k_scale, BLKK, kTensorLayout);
+    constexpr float kVScaleMax = 2.25f;
+    auto v_tpp = torch::empty({1, head_dim, h, S}, v.options());   // NHD target [1,D,H,N]
+    transpose_pad_permute_cuda(v, v_tpp, kTensorLayout);
+    auto v_fp8 = torch::empty(v_tpp.sizes(), v.options().dtype(torch::kFloat8_e4m3fn));
+    auto v_scale = torch::empty({1, h, head_dim}, f32);
+    scale_fuse_quant_cuda(v_tpp, v_fp8, v_scale, S, kVScaleMax, kTensorLayout);
+
+    auto o = torch::empty(q.sizes(), q.options());
+    qk_int8_sv_f8_veda_attn(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale,
+                            tile_index, tile_count, block_valid,
+                            static_cast<int>(num_video_tiles), static_cast<int>(seg1_width), sm_scale);
+    return o.squeeze(0);   // [N,H,D]
 }
 
 torch::Tensor merge_attention_partials(const torch::Tensor& o1, const torch::Tensor& l1,

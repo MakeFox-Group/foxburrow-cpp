@@ -406,6 +406,7 @@ add_library(foxburrow_core STATIC
     src/sage/fused/fused.cu
     src/sage/qattn/sm89_qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf.cu
     src/sage/qattn/sm89_vdn_window_attn.cu
+    src/sage/qattn/sm89_veda_attn.cu
     src/sage/sage_attention.cu
     src/flux2_dit.cpp
     src/flux2_vae.cpp
@@ -501,6 +502,7 @@ add_library(foxburrow_core STATIC
     src/h3_attn_profile.cpp
     src/h3_vdn.cpp
     src/h3_vdn_kernels.cu
+    src/h3_veda.cpp
     src/minimax_h3_vae.cpp
     src/nvfp4_w4a16.cu
     src/int8_convrot.cu
@@ -636,6 +638,15 @@ target_link_libraries(model_ownership_check PRIVATE foxburrow_core Threads::Thre
 # replaces, on synthetic tensors. Needs a GPU; not part of `all`.
 add_executable(vdn_bench EXCLUDE_FROM_ALL tools/vdn_bench.cpp)
 target_link_libraries(vdn_bench PRIVATE foxburrow_core spdlog::spdlog_header_only Threads::Threads)
+
+# veda_bench — correctness check and micro-benchmark for Veda sparse attention
+# (h3_veda.hpp): the block-sparse kernel against exact fp32 attention, and one
+# Veda attention per DiT block against the dense kernels, on synthetic tensors.
+# Reaches the sage quantisers and the dense kernel launcher directly (this tool
+# has no stage plan), hence src/sage. Needs a GPU; not part of `all`.
+add_executable(veda_bench EXCLUDE_FROM_ALL tools/veda_bench.cpp)
+target_include_directories(veda_bench PRIVATE src/sage)
+target_link_libraries(veda_bench PRIVATE foxburrow_core spdlog::spdlog_header_only Threads::Threads)
 
 # st_roundtrip — acceptance for the safetensors writer, read back through the
 # tree's own reader. HOST-ONLY, default target, same reasoning as layout_check.
@@ -876,7 +887,7 @@ set(FB_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}:${_FB_TORCH_LIBS_DIR}:/usr/lib6
 # does not change any target property and therefore does not force a relink on
 # hosts that already built.
 set(FB_RPATH_TARGETS foxburrowd vmm_check ledger_check layout_check ws_probe
-                     st_roundtrip st_read_check vdn_bench)
+                     st_roundtrip st_read_check vdn_bench veda_bench)
 foreach(_t IN LISTS FB_RPATH_TARGETS)
     if(TARGET ${_t})
         set_target_properties(${_t} PROPERTIES

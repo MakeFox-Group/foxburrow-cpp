@@ -467,16 +467,24 @@ VedaTileLayout veda_build_layout(const std::vector<std::pair<VedaSpan, VedaTileS
     perm.resize(static_cast<std::size_t>(layout.n_tiles() * kVedaTile), -1);
 
     const auto n_tiles = layout.n_tiles();
-    std::vector<int64_t> gather(perm.size()), scatter(perm.size()), pad, partial;
+    std::vector<int64_t> gather(perm.size()), scatter(perm.size()), pad;
     std::vector<int32_t> block_valid(static_cast<std::size_t>(n_tiles * 2));
     std::vector<uint8_t> ok(static_cast<std::size_t>(n_tiles));
     std::vector<float> count_f(static_cast<std::size_t>(layout.n_video_tiles));
+    std::vector<float> pad_count_f(static_cast<std::size_t>(layout.n_video_tiles));
+    std::vector<float> video_ok_f(static_cast<std::size_t>(layout.n_video_tiles));
+    bool video_padding = false, video_empty = false;
     layout.host_valid_count.assign(static_cast<std::size_t>(n_tiles), 0);
     for (int64_t tile = 0; tile < n_tiles; ++tile) {
         int32_t valid = 0;
+        // Real rows are a prefix of the tile, so its first slot is real unless
+        // the tile is empty. A padding slot reads that row again: the kernel
+        // never reads padding, and a repeated row leaves the tile's maximum
+        // and minimum what they are.
+        const auto first = std::max<int64_t>(perm[static_cast<std::size_t>(tile * kVedaTile)], 0);
         for (int64_t slot = tile * kVedaTile; slot < (tile + 1) * kVedaTile; ++slot) {
             const auto row = perm[static_cast<std::size_t>(slot)];
-            gather[static_cast<std::size_t>(slot)]  = row < 0 ? 0 : row;
+            gather[static_cast<std::size_t>(slot)]  = row < 0 ? first : row;
             scatter[static_cast<std::size_t>(slot)] = row < 0 ? seq_len : row;
             if (row < 0) pad.push_back(slot); else ++valid;
         }
@@ -486,7 +494,10 @@ VedaTileLayout veda_build_layout(const std::vector<std::pair<VedaSpan, VedaTileS
         ok[static_cast<std::size_t>(tile)] = valid > 0;
         if (tile < layout.n_video_tiles) {
             count_f[static_cast<std::size_t>(tile)] = static_cast<float>(std::max<int32_t>(valid, 1));
-            if (valid > 0 && valid < kVedaTile) partial.push_back(tile);
+            pad_count_f[static_cast<std::size_t>(tile)] = static_cast<float>(kVedaTile - valid);
+            video_ok_f[static_cast<std::size_t>(tile)] = valid > 0 ? 1.0f : 0.0f;
+            video_padding = video_padding || valid < kVedaTile;
+            video_empty = video_empty || valid == 0;
         }
     }
     const auto i64 = torch::TensorOptions().dtype(torch::kInt64);
@@ -497,24 +508,15 @@ VedaTileLayout veda_build_layout(const std::vector<std::pair<VedaSpan, VedaTileS
     layout.block_valid   = torch::tensor(block_valid, torch::TensorOptions().dtype(torch::kInt32)).to(device);
     layout.kv_ok         = torch::tensor(ok, torch::TensorOptions().dtype(torch::kUInt8)).to(torch::kBool).to(device);
     layout.count_f       = torch::tensor(count_f, torch::TensorOptions().dtype(torch::kFloat32)).view({-1, 1, 1}).to(device);
-    layout.partial_video_tiles = torch::tensor(partial, i64).to(device);
-    if (!partial.empty()) {
-        std::vector<uint8_t> real(partial.size() * static_cast<std::size_t>(kVedaTile));
-        for (std::size_t i = 0; i < partial.size(); ++i)
-            for (int64_t slot = 0; slot < kVedaTile; ++slot)
-                real[i * static_cast<std::size_t>(kVedaTile) + static_cast<std::size_t>(slot)] =
-                    slot < layout.host_valid_count[static_cast<std::size_t>(partial[i])];
-        layout.partial_valid = torch::tensor(real, torch::TensorOptions().dtype(torch::kUInt8))
-            .to(torch::kBool).view({static_cast<int64_t>(partial.size()), kVedaTile, 1, 1}).to(device);
-    }
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat32);
+    if (video_padding) layout.pad_count_f = torch::tensor(pad_count_f, f32).view({-1, 1, 1}).to(device);
+    if (video_empty) layout.video_ok_f = torch::tensor(video_ok_f, f32).view({1, -1, 1}).to(device);
     return layout;
 }
 
 torch::Tensor veda_gather_tiles(const torch::Tensor& x, const VedaTileLayout& layout,
                                 const torch::Tensor& heads) {
-    auto out = x.index({layout.gather_index.unsqueeze(1), heads.unsqueeze(0)});   // [N, H', D]
-    if (layout.pad_slots.numel() > 0) out.index_fill_(0, layout.pad_slots, 0);
-    return out;
+    return x.index({layout.gather_index.unsqueeze(1), heads.unsqueeze(0)});   // [N, H', D]
 }
 
 // ---------------------------------------------------------------------------
@@ -524,32 +526,41 @@ torch::Tensor veda_pool_video_tiles(const torch::Tensor& x, const VedaTileLayout
     const int64_t n_tiles = layout.n_video_tiles;
     const int64_t heads = x.size(1), dim = x.size(2);
     auto tiles = x.narrow(0, 0, n_tiles * kVedaTile).view({n_tiles, kVedaTile, heads, dim});
+    // Every tensor made here has a twin in pool_plan, in the same order.
     // Sum with fp32 accumulation instead of upcasting the whole tensor.
-    auto mean = torch::sum(tiles, std::vector<int64_t>{1}, /*keepdim=*/false, torch::kFloat32) / layout.count_f;
-    auto extremes = torch::aminmax(tiles, 1);
-    auto tmin = std::get<0>(extremes), tmax = std::get<1>(extremes);
-    // Padding rows are 0, a legal value, so max / min are recomputed with
-    // masking for the partial tiles only.
-    if (layout.partial_video_tiles.numel() > 0) {
-        auto sub = tiles.index_select(0, layout.partial_video_tiles);
-        const auto pad = layout.partial_valid.logical_not();
-        tmax.index_copy_(0, layout.partial_video_tiles,
-                         sub.masked_fill(pad, -std::numeric_limits<double>::infinity()).amax(std::vector<int64_t>{1}));
-        tmin.index_copy_(0, layout.partial_video_tiles,
-                         sub.masked_fill(pad, std::numeric_limits<double>::infinity()).amin(std::vector<int64_t>{1}));
+    auto mean = torch::sum(tiles, std::vector<int64_t>{1}, /*keepdim=*/false, torch::kFloat32);
+    if (layout.pad_count_f.defined()) {
+        // A padding slot repeats the tile's first row: take those repeats out.
+        auto first = tiles.select(1, 0).to(torch::kFloat32, /*non_blocking=*/false, /*copy=*/true);
+        mean.sub_(first.mul_(layout.pad_count_f));
     }
-    auto feats = torch::cat({mean, tmax.to(torch::kFloat32), tmin.to(torch::kFloat32)}, -1);   // [n, H', 3D]
-    // where, not multiply: -inf * 0 would be NaN for empty tiles.
-    feats = torch::where(layout.kv_ok.narrow(0, 0, n_tiles).view({-1, 1, 1}), feats, torch::zeros_like(feats));
-    return feats.permute({1, 0, 2}).contiguous();
+    mean.div_(layout.count_f);
+    auto extremes = torch::aminmax(tiles, 1);
+    auto joined = torch::cat({mean, std::get<1>(extremes).to(torch::kFloat32),
+                              std::get<0>(extremes).to(torch::kFloat32)}, -1);   // [n, H', 3D]
+    auto feats = joined.permute({1, 0, 2}).contiguous();
+    if (layout.video_ok_f.defined()) feats.mul_(layout.video_ok_f);
+    return feats;
 }
 
 torch::Tensor veda_tile_logits(const torch::Tensor& feats_q, const torch::Tensor& feats_k,
                                const torch::Tensor& proj_q, const torch::Tensor& proj_k) {
+    // Every tensor made here has a twin in logits_plan, in the same order.
     const int64_t dim = proj_q.size(-1);
-    auto q_hat = torch::bmm(feats_q, proj_q.to(torch::kFloat32)) + feats_q.narrow(-1, 0, dim);
-    auto k_hat = torch::bmm(feats_k, proj_k.to(torch::kFloat32)) + feats_k.narrow(-1, 0, dim);
-    return torch::bmm(q_hat, k_hat.transpose(1, 2)) / std::sqrt(static_cast<double>(dim));
+    torch::Tensor q_hat, k_hat;
+    {
+        auto wide = proj_q.to(torch::kFloat32);
+        q_hat = torch::bmm(feats_q, wide);
+    }
+    q_hat.add_(feats_q.narrow(-1, 0, dim));
+    {
+        auto wide = proj_k.to(torch::kFloat32);
+        k_hat = torch::bmm(feats_k, wide);
+    }
+    k_hat.add_(feats_k.narrow(-1, 0, dim));
+    auto scores = torch::bmm(q_hat, k_hat.transpose(1, 2));
+    scores.div_(std::sqrt(static_cast<double>(dim)));
+    return scores;
 }
 
 // ---------------------------------------------------------------------------
@@ -737,11 +748,139 @@ bool h3_veda_active(const H3VedaCtx* ctx) {
     return ctx && ctx->enabled && ctx->bundle && ctx->layer >= 0 && ctx->layer < ctx->bundle->num_layers;
 }
 
+// ---------------------------------------------------------------------------
+// Planning twins. On the planning device nothing is computed: each function
+// declares the tensors its real counterpart allocates, in the same order and
+// with the same lifetimes, so the stage plan is sized from the real shapes.
+namespace {
+
+torch::Tensor pool_plan(const torch::Tensor& x, const VedaTileLayout& layout) {
+    const int64_t n = layout.n_video_tiles, heads = x.size(1), dim = x.size(2);
+    const auto f32 = x.options().dtype(torch::kFloat32);
+    const bool widen = x.scalar_type() != torch::kFloat32;
+    auto mean = torch::empty({n, heads, dim}, f32);
+    if (layout.pad_count_f.defined()) { auto first = torch::empty({n, heads, dim}, f32); }
+    auto lo = torch::empty({n, heads, dim}, x.options()), hi = torch::empty({n, heads, dim}, x.options());
+    torch::Tensor joined;
+    {
+        torch::Tensor hi_wide, lo_wide;
+        if (widen) {
+            hi_wide = torch::empty({n, heads, dim}, f32);
+            lo_wide = torch::empty({n, heads, dim}, f32);
+        }
+        joined = torch::empty({n, heads, 3 * dim}, f32);
+    }
+    return torch::empty({heads, n, 3 * dim}, f32);
+}
+
+torch::Tensor logits_plan(const torch::Tensor& feats_q, const torch::Tensor& proj_q) {
+    const int64_t heads = feats_q.size(0), n = feats_q.size(1), dim = proj_q.size(-1);
+    const auto f32 = feats_q.options();
+    const bool widen = proj_q.scalar_type() != torch::kFloat32;
+    torch::Tensor q_hat, k_hat;
+    for (auto* hat : {&q_hat, &k_hat}) {
+        torch::Tensor wide;
+        if (widen) wide = torch::empty({heads, 3 * dim, dim}, f32);
+        *hat = torch::empty({heads, n, dim}, f32);
+    }
+    return torch::empty({heads, n, n}, f32);
+}
+
+VedaSelection select_plan(const torch::Tensor& scores, const VedaTileLayout& layout,
+                          const VedaBudget& generated, const VedaBudget& reference) {
+    const int64_t heads = scores.size(0), n_video = layout.n_video_tiles;
+    const auto f32 = scores.options();
+    const auto i64 = scores.options().dtype(torch::kInt64), i32 = scores.options().dtype(torch::kInt32);
+    const auto flag = scores.options().dtype(torch::kBool);
+    struct Block { int64_t start, stop; const VedaBudget* budget; int64_t real_tokens; };
+    std::vector<Block> blocks{{layout.n_ref_tiles, n_video, &generated, layout.target_tokens}};
+    if (layout.n_ref_tiles > 0) blocks.push_back({0, layout.n_ref_tiles, &reference, layout.ref_tokens});
+
+    std::vector<torch::Tensor> indices, counts;
+    for (const auto& block : blocks) {
+        const int64_t n_cols = block.stop - block.start;
+        if (block.budget->keeps_all()) {
+            int64_t width = 0;
+            for (int64_t tile = block.start; tile < block.stop; ++tile)
+                if (layout.host_valid_count[static_cast<std::size_t>(tile)] > 0) ++width;
+            auto idx = torch::empty({width}, i32);
+            indices.push_back(torch::empty({heads, n_video, width}, i32));
+            counts.push_back(torch::empty({heads, n_video}, i64));
+            continue;
+        }
+        auto s = torch::empty({heads, n_video, n_cols}, f32);
+        {
+            auto fill = torch::empty({heads, n_video, 1}, f32), own = torch::empty({heads, n_video, 1}, f32);
+            auto diagonal = torch::empty({heads, n_video, 1}, f32);
+        }
+        const auto split = split_budget(block.budget->per_row(block.real_tokens, n_cols), n_cols);
+        auto vals = torch::empty({heads, n_video, split.k_hi}, f32);
+        auto idx = torch::empty({heads, n_video, split.k_hi}, i64);
+        torch::Tensor keep;
+        {
+            auto within = torch::empty({1, n_video, split.k_hi}, flag);
+            auto finite = torch::empty({heads, n_video, split.k_hi}, flag);
+            keep = torch::empty({heads, n_video, split.k_hi}, flag);
+        }
+        {
+            auto shifted = torch::empty({heads, n_video, split.k_hi}, i64);
+            indices.push_back(torch::empty({heads, n_video, split.k_hi}, i32));
+        }
+        counts.push_back(torch::empty({heads, n_video}, i64));
+    }
+    VedaSelection selection;
+    selection.seg1_width = indices.front().size(2);
+    int64_t width = 0;
+    for (const auto& index : indices) width += index.size(2);
+    selection.tile_index = indices.size() == 1 ? indices.front() : torch::empty({heads, n_video, width}, i32);
+    {
+        torch::Tensor scaled, packed;
+        if (counts.size() > 1) {
+            scaled = torch::empty({heads, n_video}, i64);
+            packed = torch::empty({heads, n_video}, i64);
+        }
+        selection.tile_count = torch::empty({heads, n_video}, i32);
+    }
+    return selection;
+}
+
+torch::Tensor attention_plan(const torch::Tensor& q, H3VedaCtx& ctx) {
+    const int64_t seq_len = q.size(0), heads = q.size(1), dim = q.size(2);
+    const auto device = q.device();
+    auto out = torch::empty({seq_len + 1, heads, dim}, q.options());
+    const auto& proj_q = ctx.bundle->proj_q.at(static_cast<std::size_t>(ctx.layer));
+    for (const auto& group : ctx.groups_for(ctx.layer, device)) {
+        const auto& layout = ctx.layout_for(group.shape, device);
+        const auto per_head = static_cast<std::size_t>(layout.num_slots() * dim) * q.element_size();
+        const auto step = static_cast<int64_t>(std::max<std::size_t>(1, ctx.chunk_bytes / per_head));
+        for (int64_t offset = 0; offset < group.count; offset += step) {
+            const int64_t chunk_heads = std::min(step, group.count - offset);
+            const auto tiled = [&] { return torch::empty({layout.num_slots(), chunk_heads, dim}, q.options()); };
+            auto q_t = tiled(), k_t = tiled();
+            torch::Tensor scores;
+            {
+                auto feats_q = pool_plan(q_t, layout), feats_k = pool_plan(k_t, layout);
+                const auto picked = [&] { return torch::empty({chunk_heads, 3 * dim, dim}, proj_q.options()); };
+                auto pq = picked(), pk = picked();
+                scores = logits_plan(feats_q, pq);
+            }
+            auto selection = select_plan(scores, layout, ctx.generated, ctx.reference);
+            scores.reset();
+            auto v_t = tiled();
+            auto o_t = veda_sparse_attention(q_t, k_t, v_t, selection, layout);
+        }
+    }
+    return out.narrow(0, 0, seq_len);
+}
+
+}  // namespace
+
 torch::Tensor h3_veda_attention(const torch::Tensor& q, const torch::Tensor& k,
                                 const torch::Tensor& v, H3VedaCtx& ctx) {
     const int64_t seq_len = q.size(0), heads = q.size(1), dim = q.size(2);
     if (seq_len != ctx.spec.seq_len || heads != ctx.bundle->num_heads || dim != ctx.bundle->head_dim)
         throw std::logic_error("veda: the attention call does not match the prepared layout");
+    if (q.is_meta()) return attention_plan(q, ctx);
     const auto device = q.device();
     // One spare row takes what the padding slots scatter.
     auto out = torch::empty({seq_len + 1, heads, dim}, q.options());
@@ -764,8 +903,12 @@ torch::Tensor h3_veda_attention(const torch::Tensor& q, const torch::Tensor& k,
             torch::Tensor scores;
             {
                 SectionTimer timer(ctx, H3VedaCtx::kScore);
-                scores = veda_tile_logits(veda_pool_video_tiles(q_t, layout), veda_pool_video_tiles(k_t, layout),
-                                          proj_q.index_select(0, chunk), proj_k.index_select(0, chunk));
+                // In this order: attention_plan declares the same tensors.
+                auto feats_q = veda_pool_video_tiles(q_t, layout);
+                auto feats_k = veda_pool_video_tiles(k_t, layout);
+                auto pq = proj_q.index_select(0, chunk);
+                auto pk = proj_k.index_select(0, chunk);
+                scores = veda_tile_logits(feats_q, feats_k, pq, pk);
             }
             {
                 SectionTimer timer(ctx, H3VedaCtx::kSelect);

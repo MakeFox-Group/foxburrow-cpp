@@ -169,6 +169,12 @@ int main(int argc, char** argv) {
     const auto k = unit(torch::randn({seq_len, heads, dim}, options.dtype(torch::kFloat32)));
     const auto v = torch::randn({seq_len, heads, dim}, options);
     H3VedaScope scope(&ctx);
+    // The attention paths take planned reductions; this tool has no stage, so
+    // it commits a plan that grants them whatever staging they ask.
+    auto granted = std::make_shared<StageResourcePlan>();
+    granted->complete = true;
+    granted->library_workspace_bytes = std::size_t{8} << 30;
+    const StageResourcePlanScope plan_scope(granted);
 
     if (check) {
         // 1. The kernel against exact fp32 attention over the SAME selection.
@@ -224,12 +230,6 @@ int main(int argc, char** argv) {
     const double dense = time_ms(reps, [&] { (void)dense_sage(qT, kT, vT); });
     std::printf("dense sage2++ (INT8/FP8):  %8.2f ms per block\n", dense);
     if (sage3::available(device)) {
-        // The FP4 path takes a planned reduction; this tool has no stage, so it
-        // commits a plan that grants the reduction whatever staging it asks.
-        auto granted = std::make_shared<StageResourcePlan>();
-        granted->complete = true;
-        granted->library_workspace_bytes = std::size_t{8} << 30;
-        const StageResourcePlanScope plan_scope(granted);
         try {
             const double fp4 = time_ms(reps, [&] { (void)sage3::attention(qT, kT, vT); });
             std::printf("dense sage3 (FP4):         %8.2f ms per block\n", fp4);

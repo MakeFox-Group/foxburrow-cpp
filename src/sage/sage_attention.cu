@@ -334,7 +334,7 @@ torch::Tensor sage_attn_fp8_veda(const torch::Tensor& q_in, const torch::Tensor&
     // Same recipe as sage_attn_impl. The smooth_k mean shift is a per-query
     // constant across ALL keys, so the single-pass softmax inside the kernel
     // is exactly invariant to it whichever keys a row keeps. The mean runs
-    // over the padding slots too (they are zeros); that only changes which
+    // over the padding slots too (repeats of a real row); that only changes which
     // constant is subtracted.
     constexpr int BLKQ = 128, WARPQ = 32, BLKK = 64;
     auto km = reduce_tensor(k, 1, Fp32Reduction::Mean);           // [1,H,D], a planned reduction

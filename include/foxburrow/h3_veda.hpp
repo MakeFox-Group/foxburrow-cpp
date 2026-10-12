@@ -145,15 +145,15 @@ struct VedaTileLayout {
     int64_t n_tiles() const { return n_video_tiles + n_global_tiles; }
     int64_t num_slots() const { return n_tiles() * kVedaTile; }
 
-    torch::Tensor gather_index;         // [N] int64: packed row of every slot, padding -> row 0
+    torch::Tensor gather_index;         // [N] int64: packed row of every slot, padding -> the tile's first row
     torch::Tensor scatter_index;        // [N] int64: the same, padding -> row S (a spare row)
     torch::Tensor pad_slots;            // [P] int64: slots that are padding
     torch::Tensor valid_count;          // [n_tiles] int32: real rows per tile (a prefix)
     torch::Tensor block_valid;          // [2 * n_tiles] int32: real rows per 64-row key block
     torch::Tensor kv_ok;                // [n_tiles] bool: the tile has a real row
     torch::Tensor count_f;              // [n_video_tiles, 1, 1] fp32: max(valid_count, 1)
-    torch::Tensor partial_video_tiles;  // [Q] int64: video tiles with 0 < valid_count < 128
-    torch::Tensor partial_valid;        // [Q, 128, 1, 1] bool: the real slots of those tiles
+    torch::Tensor pad_count_f;          // [n_video_tiles, 1, 1] fp32: padding slots per tile; undefined when none
+    torch::Tensor video_ok_f;           // [1, n_video_tiles, 1] fp32: 1 for a tile with a real row; undefined when all have
     std::vector<int32_t> host_valid_count;   // valid_count on the host (selection widths)
 };
 

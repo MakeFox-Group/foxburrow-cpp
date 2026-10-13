@@ -38,9 +38,12 @@ constexpr int kGroup = 128;   // token group for Q smoothing (their GROUP_SIZE)
 // Per-128-token-group mean removal for Q: one block per (b, h, group); each
 // thread owns one of the D channels, walks the 128 tokens, writes the mean to
 // qm and the centred values back to q_out. Mirrors their triton group_mean.
+// q and q_out may be the SAME buffer (attention_owned centres in place): a
+// thread reads its channel's 128 tokens, then writes them, and touches no
+// other thread's elements -- so neither is declared restrict.
 template <typename T>
-__global__ void group_mean_kernel(const T* __restrict__ q,
-                                  T* __restrict__ q_out,
+__global__ void group_mean_kernel(const T* q,
+                                  T* q_out,
                                   T* __restrict__ qm,
                                   long long H, long long L, int D,
                                   long long groups)
@@ -200,6 +203,121 @@ torch::Tensor attention(const torch::Tensor& q_in, const torch::Tensor& k_in,
                                  : at::cat(ochunks, /*dim=*/1);
     if (o.size(2) != QL) o = o.narrow(2, 0, QL);
     return o;
+}
+
+torch::Tensor attention_owned(torch::Tensor& q, torch::Tensor& k,
+                              torch::Tensor& v, int64_t tokens)
+{
+    TORCH_CHECK(q.dim() == 4 && q.size(-1) <= 128 && q.sizes() == k.sizes() && q.sizes() == v.sizes() &&
+                q.is_contiguous() && k.is_contiguous() && v.is_contiguous() &&
+                q.size(2) % kGroup == 0 && tokens > 0 && tokens <= q.size(2),
+                "sage3: owned inputs are contiguous [B, H, L, D<=128] with L a multiple of 128");
+    std::optional<c10::cuda::CUDAGuard> guard;
+    if (q.is_cuda()) guard.emplace(q.device());
+    const bool is_bf16 = q.scalar_type() == torch::kBFloat16;
+    const auto options = q.options();
+
+    // preprocess_qkv, with nothing copied: K is centred over its real tokens
+    // where it lies (its padding rows stay zero, as centre-then-pad leaves them).
+    // The reduction reads a contiguous tensor, so the mean is taken over all L
+    // rows (the padding adds nothing to the sum) and rescaled to the real ones.
+    // Any one vector subtracted from every key leaves the softmax as it was;
+    // centring only tightens what the quantiser has to cover.
+    {
+        auto mean = foxburrow::reduce_tensor(k, 2, foxburrow::Fp32Reduction::Mean, true);
+        if (tokens != k.size(2)) {
+            mean = (mean.to(torch::kFloat32) * (static_cast<double>(k.size(2)) / static_cast<double>(tokens)))
+                       .to(k.scalar_type());
+        }
+        k.narrow(2, 0, tokens).sub_(mean);
+    }
+
+    // Q group-mean smoothing, written back onto Q.
+    const auto B = q.size(0), H = q.size(1), L = q.size(2);
+    const int D = static_cast<int>(q.size(3));
+    const auto groups = L / kGroup;
+    auto qm = at::empty({B, H, groups, D}, options);
+    if (!q.is_meta()) {
+        dim3 grid(static_cast<unsigned>(B * H), static_cast<unsigned>(groups));
+        auto stream = at::cuda::getCurrentCUDAStream(q.device().index());
+        if (is_bf16) {
+            group_mean_kernel<__nv_bfloat16><<<grid, 128, 0, stream.stream()>>>(
+                reinterpret_cast<const __nv_bfloat16*>(q.const_data_ptr()),
+                reinterpret_cast<__nv_bfloat16*>(q.mutable_data_ptr()),
+                reinterpret_cast<__nv_bfloat16*>(qm.mutable_data_ptr()),
+                H, L, D, groups);
+        } else {
+            group_mean_kernel<__half><<<grid, 128, 0, stream.stream()>>>(
+                reinterpret_cast<const __half*>(q.const_data_ptr()),
+                reinterpret_cast<__half*>(q.mutable_data_ptr()),
+                reinterpret_cast<__half*>(qm.mutable_data_ptr()),
+                H, L, D, groups);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    // FP4 quantisation (as attention() above). Q and V are let go as soon as
+    // their packed forms exist; K stays for the delta_s correction.
+    auto quant = [](const torch::Tensor& x, int mode) {
+        const auto b = x.size(0), h = x.size(1), n = x.size(2), d = x.size(3);
+        torch::Tensor packed, sf;
+        if (mode == 2) {
+            packed = at::empty({b, h, d, n / 2}, x.options().dtype(torch::kUInt8));
+            sf     = at::empty({b, h, d, n / 16}, x.options().dtype(at::kFloat8_e4m3fn));
+        } else {
+            packed = at::empty({b, h, n, d / 2}, x.options().dtype(torch::kUInt8));
+            sf     = at::empty({b, h, n, d / 16}, x.options().dtype(at::kFloat8_e4m3fn));
+        }
+        if (x.is_meta()) return std::make_pair(packed, sf);
+        if (mode == 0)      scaled_fp4_quant(x, packed, sf, 1);
+        else if (mode == 1) scaled_fp4_quant_permute(x, packed, sf, 1);
+        else                scaled_fp4_quant_trans(x, packed, sf, 1);
+        return std::make_pair(packed, sf);
+    };
+    auto [q4, qs] = quant(q, 0);
+    q = torch::Tensor{};
+    auto [k4, ks] = quant(k, 1);
+    auto [v4, vs] = quant(v, 2);
+    v = torch::Tensor{};
+
+    const float softmax_scale = std::pow(static_cast<float>(q4.size(-1) * 2), -0.5f);
+    const std::size_t ds_per_head = static_cast<std::size_t>(qm.size(2))
+                                  * static_cast<std::size_t>(k.size(2)) * 4;
+    int64_t hc = H;
+    if (B == 1 && ds_per_head > 0) {
+        hc = static_cast<int64_t>((std::size_t(768) << 20) / ds_per_head);
+        hc = std::max<int64_t>(1, std::min<int64_t>(hc, H));
+    }
+    // ONE output for every head chunk, made before the first chunk's delta_s.
+    // A chunk's own output is small (one head: 37 MiB at 146k tokens) and
+    // outlives the loop, and the stage's pool hands a request the smallest
+    // free block that fits without splitting it: allocated chunk by chunk,
+    // each took the block the last chunk's delta_s intermediate had just let
+    // go (hundreds of MiB), and the next chunk grew the pool another.
+    auto out = at::empty({B, H, L, D}, options);
+    for (int64_t h0 = 0; h0 < H; h0 += hc) {
+        const int64_t hn = std::min<int64_t>(hc, H - h0);
+        auto delta_c = at::matmul(qm.narrow(1, h0, hn),
+                                  k.narrow(1, h0, hn).transpose(-2, -1))
+                           .to(torch::kFloat32)
+                           .contiguous();
+        auto q4c = q4.narrow(1, h0, hn);     // mha_fwd takes q by non-const ref
+        if (q4c.is_meta()) {
+            auto lse = at::empty({B, hn, q4c.size(2)}, options.dtype(at::kFloat));
+            auto semaphore = at::empty({1}, options.dtype(at::kInt));
+            continue;
+        }
+        c10::optional<at::Tensor> out_opt = out.narrow(1, h0, hn);
+        (void)mha_fwd(q4c, k4.narrow(1, h0, hn),
+                      v4.narrow(1, h0, hn), qs.narrow(1, h0, hn),
+                      ks.narrow(1, h0, hn), vs.narrow(1, h0, hn),
+                      delta_c, static_cast<int>(tokens), out_opt,
+                      softmax_scale,
+                      /*is_causal=*/false, /*per_block_mean=*/true,
+                      is_bf16);
+    }
+    k = torch::Tensor{};
+    return out;
 }
 
 }  // namespace foxburrow::sage3

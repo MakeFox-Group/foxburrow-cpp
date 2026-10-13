@@ -61,9 +61,13 @@ std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
         for (auto tile = std::max(shape[3], shape[4]) / 2; tile > 0; tile /= 2)
             if (tile + 2 * ltx_vae_spatial_halo() < std::max(shape[3], shape[4]))
                 tiles.push_back(static_cast<int>(tile));
-        for (auto tile = shape[1] / 2; tile > 0; tile /= 2)
-            if (tile + 2 * ltx_vae_temporal_halo() < shape[1])
-                temporal_tiles.push_back(static_cast<int>(tile));
+        // The last stage in windows of its own frames (LtxVideoVAEImpl::decode),
+        // from as many kept per window as the halo costs twice over, down to
+        // as few as the halo itself.
+        const auto output_frames = (shape[1] - 1) * LtxVideoVAEImpl::kTemporalScale + 1;
+        for (auto kept = 4 * ltx_vae_tail_halo(); kept >= ltx_vae_tail_halo(); kept /= 2)
+            if (kept + 2 * ltx_vae_tail_halo() < output_frames)
+                temporal_tiles.push_back(static_cast<int>(kept));
     }
     for (const auto temporal_tile : temporal_tiles) for (const auto tile : tiles) {
         StageResourcePlan plan;

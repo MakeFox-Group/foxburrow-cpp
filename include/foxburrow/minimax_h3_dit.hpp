@@ -184,6 +184,15 @@ struct H3AttentionImpl : torch::nn::Cloneable<H3AttentionImpl> {
     void reset() override;
     // `rope` is the {cos, sin} pair; empty for the token refiner.
     torch::Tensor forward(const torch::Tensor& x, const std::vector<torch::Tensor>& rope);
+    // The same attention for an input the caller hands over (`x` is RESET),
+    // with no full-size copy made on the way, after ComfyUI's forward: the
+    // projection is normed and rotated a slice of rows at a time straight
+    // into the layout the attention kernel reads, the kernel lets each of q,
+    // k, v go once quantised, and its output is projected a slice at a time.
+    // forward() holds about nine tensors the size of q around the kernel;
+    // this holds q, k and v. The plain dense case only: anything else (VDN,
+    // Veda, the attention probes, a card with no sage kernel) runs forward().
+    torch::Tensor forward_owned(torch::Tensor& x, const std::vector<torch::Tensor>& rope);
 
     nn::Linear qkv_proj{nullptr}, out_proj{nullptr};
     torch::Tensor q_norm_w, k_norm_w;
@@ -264,11 +273,18 @@ struct H3DiTBlockImpl : torch::nn::Cloneable<H3DiTBlockImpl> {
     // `segs` is {start, stop, adaln_row} per contiguous run; modulation is
     // broadcast over each run rather than gathered per token. See
     // MinimaxH3Pack::segments for why that distinction is worth the loop.
+    // `consume_input`: x is the caller's only use of that tensor, and the
+    // block accumulates its two residuals INTO it and returns it (ComfyUI's
+    // block does the same); otherwise x is left as it was and the block works
+    // on a copy. The block loop passes true wherever nothing else holds the
+    // running state (the first-block cache holds the first block's input and
+    // output).
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& t_emb,
                           const std::vector<std::array<int64_t, 3>>& segs,
                           const std::vector<torch::Tensor>& rope,
                           const torch::Tensor& row_map,
-                          const torch::Tensor& silu_temb = {});
+                          const torch::Tensor& silu_temb = {},
+                          bool consume_input = false);
 
     // EXACT bytes this block occupies right now, measured from its own tensors.
     //

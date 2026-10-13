@@ -19,6 +19,8 @@
 
 #include <torch/torch.h>
 
+#include <algorithm>
+
 namespace foxburrow {
 
 struct FBCacheBranch {
@@ -33,16 +35,22 @@ struct FBCacheBranch {
     int  consec_skips = 0;
     bool has_full  = false;              // ≥1 real compute happened (hist populated)
 
-    void push_computed(const torch::Tensor& r, int step) {
+    // `order`: the forecast order the run uses. A forecast of that order reads
+    // order+1 residuals, so no more than that are kept: each is a whole
+    // activation of the model, held through every block of every later step.
+    void push_computed(const torch::Tensor& r, int step, int order = 2) {
         // Histories belong to the active stage and remain covered by its
         // transient claim until every sampling operation has completed.
-        return push_computed_homed(r, step);
+        return push_computed_homed(r, step, order);
     }
-    void push_computed_homed(const torch::Tensor& r, int step) {
+    void push_computed_homed(const torch::Tensor& r, int step, int order = 2) {
         hist_r[2] = hist_r[1]; hist_s[2] = hist_s[1];
         hist_r[1] = hist_r[0]; hist_s[1] = hist_s[0];
         hist_r[0] = r;         hist_s[0] = step;
         if (hist_n < 3) ++hist_n;
+        const int kept = std::min(std::max(order, 0), 2) + 1;
+        for (int i = kept; i < 3; ++i) { hist_r[i] = torch::Tensor{}; hist_s[i] = -1; }
+        hist_n = std::min(hist_n, kept);
         has_full = true;
     }
 

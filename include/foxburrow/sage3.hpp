@@ -2,7 +2,8 @@
 // SageAttention3 (thu-ml, Apache-2.0) -- microscaling FP4 attention on
 // Blackwell's fp4 tensor cores, vendored from sageattention3_blackwell at
 // their repo HEAD (2026-08). The kernels are unmodified except for guarding
-// out the pybind module; the orchestration below re-implements their
+// out the pybind module and mha_fwd honouring its output argument (reserved
+// and ignored upstream); the orchestration below re-implements their
 // api.py preprocess (K mean-centering, 128-pad, per-128-group Q smoothing,
 // the delta_s correction) in C++/CUDA.
 //
@@ -22,5 +23,14 @@ bool available(torch::Device device);
 // input dtype. Not causal (H3 is bidirectional).
 torch::Tensor attention(const torch::Tensor& q, const torch::Tensor& k,
                         const torch::Tensor& v);
+
+// The same attention for inputs the caller hands over, with nothing copied
+// (ComfyUI's attention takes single-owner inputs the same way). q, k, v:
+// contiguous [B, H, L, D] with L a multiple of 128; the first `tokens` rows
+// are the sequence and the rest are zero. All three are modified in place and
+// RESET: Q and V once quantised, K at the end. Returns [B, H, L, D]; rows from
+// `tokens` on mean nothing.
+torch::Tensor attention_owned(torch::Tensor& q, torch::Tensor& k,
+                              torch::Tensor& v, int64_t tokens);
 
 }  // namespace foxburrow::sage3

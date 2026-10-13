@@ -15,6 +15,8 @@
 #include "foxburrow/stage.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/video_encoder.hpp"
+#include "foxburrow/meta_pool_state.hpp"
+#include <spdlog/spdlog.h>
 #include <algorithm>
 #include <sstream>
 
@@ -187,6 +189,14 @@ std::vector<StageResourcePlan> dit_plans(const Stage& stage, const Gpu& card,
             refine ? &*refine : nullptr);
         const auto flag = torch::empty({1}, output.options().dtype(torch::kInt32));
         finish_trace(plan, trace, output, retained);
+        // What the run holds at its fullest against what the reuse pool grows
+        // to holding it (the pool never splits a block).
+        spdlog::info("[ltx] DiT plan on cuda:{}: {}x{} latent, {} latent frames{}, live peak {:.1f} MiB, "
+                     "reuse pool {:.1f} MiB in {} blocks",
+                     card.cuda_index(), geometry.lw, geometry.lh, geometry.lt,
+                     geometry.two_stage() ? ", two stages" : "",
+                     trace.peak_bytes() / 1048576.0, trace.graph_pool_bytes() / 1048576.0,
+                     current_meta_pool_slot_sizes().size());
     }
     const auto lora_key = resolved_stack_sig(prepared.loras);
     const auto make_identity = [&](StageResourcePlan& alternative) {

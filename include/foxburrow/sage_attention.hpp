@@ -49,6 +49,14 @@ torch::Tensor sage_attn_fp8(const torch::Tensor& q,
                             bool   is_causal = false,
                             double sm_scale  = 0.0);
 
+// The same attention for inputs the caller hands over: q, k and v ([B, H, L, D],
+// contiguous) are RESET here as soon as each has been quantised, so the kernel
+// runs beside the int8/fp8 copies alone rather than the three originals too
+// (ComfyUI's int8 attention takes single-owner inputs the same way). On a card
+// without FP8 the inputs are left as they are and the SDPA result is returned.
+torch::Tensor sage_attn_fp8_owned(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
+                                  bool is_causal = false, double sm_scale = 0.0);
+
 // The same attention, ALSO returning each query row's log-sum-exp of the scaled
 // scores in NATURAL-log units, [B, H, L] fp32. Two partial attentions of one
 // query over disjoint key sets (o1, l1) and (o2, l2) combine exactly as

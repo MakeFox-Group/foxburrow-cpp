@@ -58,11 +58,14 @@ struct LtxVaeBlockSpec { int res; int64_t ch; int64_t up_in, up_out, st, sh, sw;
 const std::vector<LtxVaeBlockSpec>& ltx_vae_decoder_spec();
 const std::vector<LtxVaeBlockSpec>& ltx_vae_encoder_spec();
 std::int64_t ltx_vae_spatial_halo();
-std::int64_t ltx_vae_temporal_halo();
+// Frames a window of the decoder's last stage needs beyond the ones it keeps,
+// at each end.
+std::int64_t ltx_vae_tail_halo();
 at::Tensor ltx_pixel_norm_silu(const at::Tensor& input, int front = 0, int back = 0);
 // Decoded frames [T, 3, H, W] cut to out_height x out_width about their
-// centre (a view; the frames themselves when the size is already that, or
-// when either is 0). The decode stage and its plan both run this.
+// centre, in place: the result is a view of the same storage and `frames`
+// must not be read afterwards (the frames themselves when the size is already
+// that, or when either is 0). The decode stage and its plan both run this.
 torch::Tensor ltx_crop_frames(const torch::Tensor& frames, int64_t out_height, int64_t out_width);
 
 // `base_guide`: an encode that also makes the half-size guide of a two-stage
@@ -106,6 +109,8 @@ TORCH_MODULE(LtxVaeResBlock);
 struct LtxVaeUpsampleImpl : torch::nn::Module {
     LtxVaeUpsampleImpl(int64_t in_ch, int64_t out_ch, int64_t st, int64_t sh, int64_t sw);
     torch::Tensor forward(const torch::Tensor& x);
+    // The conv and the fold alone, every frame kept: [B, C, T*st, H*sh, W*sw].
+    torch::Tensor expand(const torch::Tensor& x);
     LtxVaeConv conv{nullptr};
     int64_t st_, sh_, sw_;
 };
@@ -129,12 +134,16 @@ public:
     // latent [B,T,128,h,w] in the DiT's NORMALISED space
     //   -> pixels [B, 8T, 3, h*32, w*32] in [0,1]
     // The caller trims the temporal warm-up; see ltx_pipeline.
-    torch::Tensor decode(const torch::Tensor& z);
+    // `tail_frames` > 0 runs the last stage window by window, that many
+    // frames kept from each: the same pixels for less memory and more
+    // arithmetic (ltx_vae.cpp has the account).
+    torch::Tensor decode(const torch::Tensor& z, int64_t tail_frames = 0);
 
-    // Expand spatial/temporal cores by the full receptive-field halo, then
-    // copy only valid centers. Zero on an axis means keep that axis intact.
+    // Spatial tiles of `tile_lat` latent pixels, each expanded by the full
+    // receptive-field halo and only its valid centre copied (zero = the frame
+    // whole), every one decoded with `tail_frames`.
     torch::Tensor decode_tiled(const torch::Tensor& z,
-                               int64_t tile_lat, int64_t tile_frames = 0);
+                               int64_t tile_lat, int64_t tail_frames = 0);
 
     // pixels [B,T,3,H,W] in [0,1] -> latent [B,ceil(T/8),128,H/32,W/32],
     // NORMALISED (per_channel_statistics applied), i.e. the DiT's space.
@@ -147,6 +156,14 @@ public:
     static constexpr int64_t kTemporalScale  = 8;
 
 private:
+    // The last stage's activation [B, 128, T, H, W] -> pixels [B, T, 3, 4H, 4W]
+    // in [0,1], in windows of time (ltx_vae.cpp has the account).
+    torch::Tensor pixels_by_time(const torch::Tensor& x);
+    // conv_out's result [B, 48, T, H, W] -> pixels [B, T, 3, 4H, 4W] in [0,1].
+    torch::Tensor to_pixels(const torch::Tensor& y);
+    // The last stage's INPUT -> pixels, window by window.
+    torch::Tensor tail_by_time(const torch::Tensor& x, int64_t core_frames);
+
     LtxVaeConv conv_in{nullptr}, conv_out{nullptr};
     LtxVaeConv enc_conv_in{nullptr}, enc_conv_out{nullptr};
     std::vector<std::pair<int, torch::nn::AnyModule>> enc_blocks_;

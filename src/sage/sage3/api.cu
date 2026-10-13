@@ -209,7 +209,7 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
         const at::Tensor &sfv,
         const at::Tensor &delta_s,
         int unpadded_k,
-        c10::optional<at::Tensor> &,                // reserved output argument; output is allocated below
+        c10::optional<at::Tensor> &out_,            // batch_size x num_heads x seqlen_q x head_size, or none: allocated below
         const float softmax_scale,
         bool is_causal, 
         bool per_block_mean,
@@ -269,7 +269,16 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
     TORCH_CHECK(unpacked_head_size % 8 == 0, "head_size must be a multiple of 8");
     
     auto dtype = is_bf16 ? at::ScalarType::BFloat16 : at::ScalarType::Half;
-    at::Tensor out = torch::empty({batch_size, num_heads, seqlen_q, unpacked_head_size}, opts.dtype(dtype));
+    at::Tensor out;
+    if (out_.has_value()) {
+        out = out_.value();
+        TORCH_CHECK(out.dtype() == dtype, "Output must have the requested dtype");
+        CHECK_DEVICE(out);
+        TORCH_CHECK(out.is_contiguous(), "Output tensor must be contiguous");
+        CHECK_SHAPE(out, batch_size, num_heads, seqlen_q, unpacked_head_size);
+    } else {
+        out = torch::empty({batch_size, num_heads, seqlen_q, unpacked_head_size}, opts.dtype(dtype));
+    }
 
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
     // const int head_size = round_multiple(head_size_og, 8);

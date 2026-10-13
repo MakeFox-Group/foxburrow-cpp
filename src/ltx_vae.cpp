@@ -1,4 +1,5 @@
 #include "foxburrow/ltx_vae.hpp"
+#include "foxburrow/video_frames.hpp"
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/weights.hpp"
 
@@ -93,16 +94,19 @@ LtxVaeUpsampleImpl::LtxVaeUpsampleImpl(int64_t in_ch, int64_t out_ch,
     conv = register_module("conv", conv3d_k3(in_ch, out_ch));
 }
 
-torch::Tensor LtxVaeUpsampleImpl::forward(const torch::Tensor& x) {
+torch::Tensor LtxVaeUpsampleImpl::expand(const torch::Tensor& x) {
     auto y = causal_conv(conv, x, kDecoderCausal);       // [B, C*st*sh*sw, T, H, W]
     const int64_t B = y.size(0), T = y.size(2), H = y.size(3), W = y.size(4);
     const int64_t C = y.size(1) / (st_ * sh_ * sw_);
 
     // "b (c p1 p2 p3) d h w -> b c (d p1) (h p2) (w p3)"
-    y = y.view({B, C, st_, sh_, sw_, T, H, W})
-         .permute({0, 1, 5, 2, 6, 3, 7, 4})              // b c d p1 h p2 w p3
-         .reshape({B, C, T * st_, H * sh_, W * sw_});
+    return y.view({B, C, st_, sh_, sw_, T, H, W})
+            .permute({0, 1, 5, 2, 6, 3, 7, 4})           // b c d p1 h p2 w p3
+            .reshape({B, C, T * st_, H * sh_, W * sw_});
+}
 
+torch::Tensor LtxVaeUpsampleImpl::forward(const torch::Tensor& x) {
+    auto y = expand(x);
     // The first temporal frame is the one the causal padding invented.
     if (st_ == 2 && y.size(2) > 0) y = y.narrow(2, 1, y.size(2) - 1);
     return y.contiguous();
@@ -185,10 +189,9 @@ const std::vector<LtxVaeBlockSpec>& ltx_vae_encoder_spec() {
 }
 
 torch::Tensor ltx_crop_frames(const torch::Tensor& frames, int64_t out_height, int64_t out_width) {
-    const auto h = frames.size(2), w = frames.size(3);
-    if (out_height <= 0 || out_width <= 0 || (out_height == h && out_width == w)) return frames;
-    if (out_height > h || out_width > w) throw std::logic_error("ltx: output size exceeds the decoded frames");
-    return frames.narrow(2, (h - out_height) / 2, out_height).narrow(3, (w - out_width) / 2, out_width);
+    // In place: a second copy of the decoded clip is what 1920x1080 for ten
+    // seconds did not have room for (video_frames.hpp).
+    return crop_frames_in_place(frames.contiguous(), out_height, out_width);
 }
 
 torch::Tensor ltx_encode_guide(LtxVideoVAEImpl& vae, const torch::Tensor& image, bool base_too) {
@@ -316,67 +319,59 @@ std::int64_t ltx_vae_spatial_halo() {
     return static_cast<std::int64_t>(std::ceil(radius)) + 1;
 }
 
-std::int64_t ltx_vae_temporal_halo() {
-    double radius = 1.0, scale = 1.0;
-    for (const auto& spec : ltx_vae_decoder_spec()) {
-        radius += (spec.res > 0 ? 2.0 * spec.res : 1.0) / scale;
-        if (spec.res == 0) scale *= spec.st;
-    }
-    radius += 1.0 / scale;
-    return static_cast<std::int64_t>(std::ceil(radius)) + 1;
+namespace {
+// Where the decoder's last stage begins: its last upsample.
+std::size_t tail_begin() {
+    const auto& spec = ltx_vae_decoder_spec();
+    std::size_t begin = 0;
+    for (std::size_t i = 0; i < spec.size(); ++i)
+        if (spec[i].res == 0) begin = i;
+    return begin;
+}
+}  // namespace
+
+std::int64_t ltx_vae_tail_halo() {
+    // One frame for each convolution from the last upsample to conv_out.
+    const auto& spec = ltx_vae_decoder_spec();
+    std::int64_t halo = 1;   // conv_out
+    for (std::size_t i = tail_begin(); i < spec.size(); ++i)
+        halo += spec[i].res > 0 ? 2 * spec[i].res : 1;
+    return halo;
 }
 
 torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z,
-                                           int64_t tile_lat, int64_t tile_frames) {
+                                           int64_t tile_lat, int64_t tail_frames) {
     torch::NoGradGuard ng;
-    TORCH_CHECK(z.dim() == 5 && tile_lat >= 0 && tile_frames >= 0,
+    TORCH_CHECK(z.dim() == 5 && tile_lat >= 0 && tail_frames >= 0,
                 "ltx-vae: invalid tiled decode geometry");
-    const auto frames = z.size(1), height = z.size(3), width = z.size(4);
+    const auto height = z.size(3), width = z.size(4);
     const auto spatial_step = tile_lat ? tile_lat : std::max(height, width);
-    const auto temporal_step = tile_frames ? tile_frames : frames;
-    if (height <= spatial_step && width <= spatial_step && frames <= temporal_step)
-        return decode(z);
+    if (height <= spatial_step && width <= spatial_step) return decode(z, tail_frames);
     const auto halo = ltx_vae_spatial_halo();
-    const auto temporal_halo = ltx_vae_temporal_halo();
-    const auto output_frames = (frames - 1) * 8 + 1;
     // Keep every window's shape identical, including the edges. The stage's
     // asynchronous reuse pool then reuses the same buffers and library plans
     // instead of retaining several incompatible edge/interior working sets.
-    const auto temporal_window = std::min(frames, temporal_step + 2 * temporal_halo);
     const auto height_window = std::min(height, spatial_step + 2 * halo);
     const auto width_window = std::min(width, spatial_step + 2 * halo);
     torch::Tensor result;
-    for (int64_t t = 0; t < frames;) {
-        const auto t0 = std::min(std::max<int64_t>(0, t - temporal_halo), frames - temporal_window);
-        const auto t1 = t0 + temporal_window;
-        // Each temporal shuffle drops one leading frame: three shuffles give
-        // 8*T-7 frames. A window beginning at latent t0 has global offset 8*t0.
-        const auto frame_begin = t * 8;
-        const auto next_t = t1 == frames ? frames : t1 - temporal_halo;
-        const auto frame_end = std::min(output_frames, next_t * 8);
-        for (int64_t y = 0; y < height; y += spatial_step) {
-            const auto y0 = std::min(std::max<int64_t>(0, y - halo), height - height_window);
-            const auto y1 = y0 + height_window;
-            const auto core_h = std::min(spatial_step, height - y);
-            for (int64_t x = 0; x < width; x += spatial_step) {
-                const auto x0 = std::min(std::max<int64_t>(0, x - halo), width - width_window);
-                const auto x1 = x0 + width_window;
-                const auto core_w = std::min(spatial_step, width - x);
-                const auto tile = z.narrow(1, t0, t1 - t0)
-                    .narrow(3, y0, y1 - y0).narrow(4, x0, x1 - x0).contiguous();
-                const auto decoded = decode(tile);
-                if (!result.defined()) result = torch::empty(
-                    {decoded.size(0), output_frames, decoded.size(2),
-                     height * kSpatialScale, width * kSpatialScale}, decoded.options());
-                result.narrow(1, frame_begin, frame_end - frame_begin)
-                      .narrow(3, y * kSpatialScale, core_h * kSpatialScale)
-                      .narrow(4, x * kSpatialScale, core_w * kSpatialScale)
-                      .copy_(decoded.narrow(1, frame_begin - t0 * 8, frame_end - frame_begin)
-                                     .narrow(3, (y - y0) * kSpatialScale, core_h * kSpatialScale)
-                                     .narrow(4, (x - x0) * kSpatialScale, core_w * kSpatialScale));
-            }
+    for (int64_t y = 0; y < height; y += spatial_step) {
+        const auto y0 = std::min(std::max<int64_t>(0, y - halo), height - height_window);
+        const auto y1 = y0 + height_window;
+        const auto core_h = std::min(spatial_step, height - y);
+        for (int64_t x = 0; x < width; x += spatial_step) {
+            const auto x0 = std::min(std::max<int64_t>(0, x - halo), width - width_window);
+            const auto x1 = x0 + width_window;
+            const auto core_w = std::min(spatial_step, width - x);
+            const auto tile = z.narrow(3, y0, y1 - y0).narrow(4, x0, x1 - x0).contiguous();
+            const auto decoded = decode(tile, tail_frames);
+            if (!result.defined()) result = torch::empty(
+                {decoded.size(0), decoded.size(1), decoded.size(2),
+                 height * kSpatialScale, width * kSpatialScale}, decoded.options());
+            result.narrow(3, y * kSpatialScale, core_h * kSpatialScale)
+                  .narrow(4, x * kSpatialScale, core_w * kSpatialScale)
+                  .copy_(decoded.narrow(3, (y - y0) * kSpatialScale, core_h * kSpatialScale)
+                                 .narrow(4, (x - x0) * kSpatialScale, core_w * kSpatialScale));
         }
-        t = next_t;
     }
     return result;
 }
@@ -393,9 +388,165 @@ torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z,
 // A decode speedup here needs a different lever (fixed-shape tiled mode,
 // channels-last, or a baked int8 decoder like H3's), not autotune.
 
-torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z) {
+// THE DECODER RUNS IN WINDOWS OF TIME, LAYER BY LAYER.
+//
+// Every layer here is a 3x3x3 convolution between per-position operations, so
+// a frame of a layer's output depends on that frame of its input and one
+// neighbour each side (two for a residual pair). A layer can therefore be run
+// over a window of frames at a time and give exactly what running it over the
+// whole clip gives, as long as the window carries that many extra frames at
+// each end that is not an end of the clip: the frames the convolution's own
+// edge padding has touched are the ones thrown away.
+//
+// What that buys is memory. Run whole, a residual pair holds four or five
+// activations of the full clip at once, and at 1920x1088 for ten seconds one
+// of the last stage's is 8 GiB: the decode planned 23 GiB live and 37 GiB of
+// pool, more than a 32 GiB card places. In windows it holds ONE activation of
+// the clip (the pair writes its result back over its input) and a window's
+// worth of the rest. Whole-latent tiling cannot do this: the halo of the whole
+// decoder is most of a 1080p latent, so its tiles were nearly the whole frame.
+//
+// A window is as many frames of the layer's widest activation as fit
+// kLtxDecodeWindowBytes, and never so few that the extra frames outnumber the
+// ones kept; a clip no longer than that runs whole, as it always did.
+namespace {
+
+constexpr int64_t kLtxDecodeWindowBytes = int64_t{1} << 30;
+
+int64_t decode_window_frames(const torch::Tensor& x, int64_t channels, int64_t halo) {
+    const int64_t frame_bytes = x.size(0) * channels * x.size(3) * x.size(4)
+                              * static_cast<int64_t>(x.element_size());
+    return std::max<int64_t>(kLtxDecodeWindowBytes / std::max<int64_t>(frame_bytes, 1), 4 * halo);
+}
+
+// Calls each(begin, end, window_begin, window_end) for consecutive runs of
+// frames [begin, end) covering [0, frames): the run's window is those frames
+// plus `halo` more at each end that is not an end of the clip. Every window
+// but the last is `window` frames long, so the stage's pool reuses one set of
+// blocks for all of them.
+template <class Each>
+void for_time_windows(int64_t frames, int64_t window, int64_t halo, Each&& each) {
+    for (int64_t begin = 0; begin < frames;) {
+        const int64_t window_begin = std::max<int64_t>(0, begin - halo);
+        const int64_t window_end = std::min(frames, window_begin + window);
+        const int64_t end = window_end == frames ? frames : window_end - halo;
+        each(begin, end, window_begin, window_end);
+        begin = end;
+    }
+}
+
+// x = block(x), written back over x ([B, C, T, H, W], contiguous, the
+// caller's alone).
+void res_block_by_time(LtxVaeResBlockImpl& block, torch::Tensor& x) {
+    constexpr int64_t halo = 2;   // two convolutions
+    const int64_t frames = x.size(2);
+    const int64_t window = decode_window_frames(x, x.size(1), halo);
+    if (frames <= window) {
+        x = block.forward(x);
+        return;
+    }
+    // The frames before a run have been overwritten by the time it runs, so
+    // the last `halo` INPUT frames of each run are kept for the next.
+    torch::Tensor kept;
+    for_time_windows(frames, window, halo, [&](int64_t begin, int64_t end, int64_t window_begin, int64_t window_end) {
+        const auto input = begin == 0
+            ? x.narrow(2, 0, window_end).contiguous()
+            : torch::cat({kept, x.narrow(2, begin, window_end - begin)}, 2);
+        if (end < frames) kept = input.narrow(2, end - halo - window_begin, halo).contiguous();
+        const auto output = block.forward(input);
+        x.narrow(2, begin, end - begin).copy_(output.narrow(2, begin - window_begin, end - begin));
+    });
+}
+
+// up(x): [B, C, T, H, W] -> [B, C', T*st (less the first frame when st is 2), H*sh, W*sw].
+torch::Tensor upsample_by_time(LtxVaeUpsampleImpl& up, const torch::Tensor& x) {
+    constexpr int64_t halo = 1;
+    const int64_t frames = x.size(2);
+    const int64_t window = decode_window_frames(x, up.conv->weight.size(0), halo);
+    if (frames <= window) return up.forward(x);
+    const int64_t stride = up.st_;
+    const int64_t dropped = stride == 2 ? 1 : 0;   // the frame the edge padding invented
+    torch::Tensor result;
+    for_time_windows(frames, window, halo, [&](int64_t begin, int64_t end, int64_t window_begin, int64_t window_end) {
+        const auto expanded = up.expand(x.narrow(2, window_begin, window_end - window_begin).contiguous());
+        if (!result.defined()) {
+            result = torch::empty({expanded.size(0), expanded.size(1), frames * stride - dropped,
+                                   expanded.size(3), expanded.size(4)}, expanded.options());
+        }
+        // Frame f of the input is frames [f*stride, (f+1)*stride) of the fold.
+        const int64_t first = std::max(begin * stride, dropped);
+        const int64_t count = end * stride - first;
+        result.narrow(2, first - dropped, count).copy_(expanded.narrow(2, first - window_begin * stride, count));
+    });
+    return result;
+}
+
+}  // namespace
+
+torch::Tensor LtxVideoVAEImpl::to_pixels(const torch::Tensor& y) {
+    // 48 -> 3 by pixel-unshuffle of 4. The channel axis decomposes as
+    // (c p r q) with p the temporal patch (1 here), and the output pairs
+    // h with q — the FASTEST index — and w with r, the middle one.
+    // Swapping those two is shape-compatible (both are 4) and transposes the
+    // pixels inside every 4x4 patch, which reads as a checkerboard dither over
+    // an otherwise plausible image.
+    const int64_t B = y.size(0), T = y.size(2), H = y.size(3), W = y.size(4);
+    auto pixels = y.view({B, 3, kPatch, kPatch, T, H, W})       // dim2 = r, dim3 = q
+                   .permute({0, 4, 1, 5, 3, 6, 2})              // b f c h q w r
+                   .reshape({B, T, 3, H * kPatch, W * kPatch});
+    // The decoder emits in [-1,1]; the encoder's input convention is [0,1].
+    return pixels.add_(1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);
+}
+
+torch::Tensor LtxVideoVAEImpl::pixels_by_time(const torch::Tensor& x) {
+    constexpr int64_t halo = 1;
+    const int64_t frames = x.size(2);
+    const int64_t window = decode_window_frames(x, x.size(1), halo);
+    if (frames <= window) return to_pixels(conv_out->forward(ltx_pixel_norm_silu(x, 1, 1)));
+    torch::Tensor result;
+    for_time_windows(frames, window, halo, [&](int64_t begin, int64_t end, int64_t window_begin, int64_t window_end) {
+        const auto input = x.narrow(2, window_begin, window_end - window_begin).contiguous();
+        const auto y = conv_out->forward(ltx_pixel_norm_silu(input, 1, 1));   // [B,48,T,H,W]
+        const auto pixels = to_pixels(y.narrow(2, begin - window_begin, end - begin));
+        if (!result.defined())
+            result = torch::empty({pixels.size(0), frames, 3, pixels.size(3), pixels.size(4)}, pixels.options());
+        result.narrow(1, begin, end - begin).copy_(pixels);
+    });
+    return result;
+}
+
+// The whole last stage -- its upsample, its residual pairs and conv_out -- run
+// over one window of frames at a time, `core_frames` of them kept from each.
+// The stage's own activation, the largest of the decode (8 GiB at 1920x1088
+// for ten seconds), then never exists for the whole clip: what does is the
+// stage's input, a quarter of that size, and the pixels. The price is the
+// halo, ltx_vae_tail_halo() frames at each end of a window computed and thrown
+// away, so the plan asks for this only when the layer-by-layer form above does
+// not fit.
+torch::Tensor LtxVideoVAEImpl::tail_by_time(const torch::Tensor& x, int64_t core_frames) {
+    const auto first = tail_begin();
+    const int64_t halo = ltx_vae_tail_halo();
+    const int64_t frames = x.size(2);
+    torch::Tensor result;
+    for_time_windows(frames, core_frames + 2 * halo, halo,
+                     [&](int64_t begin, int64_t end, int64_t window_begin, int64_t window_end) {
+        auto y = x.narrow(2, window_begin, window_end - window_begin).contiguous();
+        for (auto& [idx, m] : blocks_) {
+            if (static_cast<std::size_t>(idx) < first) continue;
+            y = m.forward<torch::Tensor>(y);
+        }
+        y = conv_out->forward(ltx_pixel_norm_silu(y, 1, 1));   // [B,48,T,H,W]
+        const auto pixels = to_pixels(y.narrow(2, begin - window_begin, end - begin));
+        if (!result.defined())
+            result = torch::empty({pixels.size(0), frames, 3, pixels.size(3), pixels.size(4)}, pixels.options());
+        result.narrow(1, begin, end - begin).copy_(pixels);
+    });
+    return result;
+}
+
+torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z, int64_t tail_frames) {
     torch::NoGradGuard ng;
-    TORCH_CHECK(z.dim() == 5, "ltx-vae: expected [B,T,C,h,w]");
+    TORCH_CHECK(z.dim() == 5 && tail_frames >= 0, "ltx-vae: expected [B,T,C,h,w]");
 
     // [B,T,C,h,w] -> [B,C,T,h,w]; the decoder is channel-first in 3D.
     auto x = z.permute({0, 2, 1, 3, 4}).contiguous();
@@ -408,25 +559,16 @@ torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z) {
     }
 
     x = causal_conv(conv_in, x, kDecoderCausal);
+    const auto& spec = ltx_vae_decoder_spec();
+    const auto tail = tail_begin();
+    TORCH_CHECK(tail_frames == 0 || spec[tail].st == 1, "ltx-vae: the last stage is windowed in its own frames");
     for (auto& [idx, m] : blocks_) {
-        (void)idx;
-        x = m.forward<torch::Tensor>(x);
+        const auto at = static_cast<std::size_t>(idx);
+        if (tail_frames > 0 && at == tail) return tail_by_time(x, tail_frames);
+        if (spec[at].res > 0) res_block_by_time(m.get<LtxVaeResBlockImpl>(), x);
+        else x = upsample_by_time(m.get<LtxVaeUpsampleImpl>(), x);
     }
-    x = conv_out->forward(ltx_pixel_norm_silu(x, 1, 1));   // [B,48,T,H,W]
-
-    // 48 -> 3 by pixel-unshuffle of 4. The channel axis decomposes as
-    // (c p r q) with p the temporal patch (1 here), and the output pairs
-    // h with q — the FASTEST index — and w with r, the middle one.
-    // Swapping those two is shape-compatible (both are 4) and transposes the
-    // pixels inside every 4x4 patch, which reads as a checkerboard dither over
-    // an otherwise plausible image.
-    const int64_t B = x.size(0), T = x.size(2), H = x.size(3), W = x.size(4);
-    x = x.view({B, 3, kPatch, kPatch, T, H, W})              // dim2 = r, dim3 = q
-         .permute({0, 4, 1, 5, 3, 6, 2})                     // b f c h q w r
-         .reshape({B, T, 3, H * kPatch, W * kPatch});
-
-    // The decoder emits in [-1,1]; the encoder's input convention.
-    return x.add_(1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);
+    return pixels_by_time(x);
 }
 
 Weights ltx_vae_host_weights(const ModelSource& source, c10::ScalarType dtype) {

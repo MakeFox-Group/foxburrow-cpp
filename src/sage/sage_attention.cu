@@ -70,11 +70,18 @@ bool sage_fp8_supported(const torch::Device& device)
 }
 
 namespace {
+// `consume`: q_in, k_in and v_in are the caller's only use of those tensors
+// and are RELEASED here as soon as each has been quantised, the way ComfyUI's
+// int8 attention takes single-owner inputs (prequantize, then drop q/k/v):
+// the kernel then runs with the int8/fp8 copies alone instead of holding the
+// three bf16 originals beside them. Ignored when the LSE is wanted (its
+// correction reads q).
 std::pair<torch::Tensor, torch::Tensor>
-sage_attn_impl(const torch::Tensor& q_in, const torch::Tensor& k_in,
-               const torch::Tensor& v_in, bool is_causal, double sm_scale_in,
-               bool want_lse)
+sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
+               torch::Tensor& v_in, bool is_causal, double sm_scale_in,
+               bool want_lse, bool consume = false)
 {
+    consume = consume && !want_lse;
     // HARDWARE GATE — must come before any kernel launch. See the header: an FP8
     // launch on a pre-Ada card is a sticky context fault that costs the whole GPU
     // until restart, so this is checked here as well as by callers.
@@ -110,18 +117,24 @@ sage_attn_impl(const torch::Tensor& q_in, const torch::Tensor& k_in,
         auto& declarations = scope->plan().sage_plans;
         if (std::find(declarations.begin(), declarations.end(), selected) == declarations.end())
             declarations.push_back(selected);
-        const auto q = q_in.contiguous(), k = k_in.contiguous(), v = v_in.contiguous();
+        auto q = q_in.contiguous(), k = k_in.contiguous(), v = v_in.contiguous();
         const auto b = q.size(0), h = q.size(1), kh = k.size(1), ql = q.size(2), kl = k.size(2), d = q.size(3);
         const auto f32 = q.options().dtype(torch::kFloat32);
+        const auto out_sizes = q.sizes().vec();
+        const auto out_options = q.options(), value_options = v.options();
         const auto mean = reduce_tensor(k, 2, Fp32Reduction::Mean);
         const auto q8 = torch::empty(q.sizes(), q.options().dtype(torch::kInt8));
         const auto k8 = torch::empty(k.sizes(), k.options().dtype(torch::kInt8));
         const auto qs = torch::empty({b, h, (ql + 127) / 128 * 4}, f32);
         const auto ks = torch::empty({b, kh, (kl + 63) / 64}, f32);
-        const auto vt = torch::empty({b, kh, d, (kl + 63) / 64 * 64}, v.options());
-        const auto v8 = torch::empty(vt.sizes(), v.options().dtype(c10::kFloat8_e4m3fn));
+        // (the releases of a consuming call, where the execution makes them)
+        if (consume) { q = torch::Tensor{}; q_in = torch::Tensor{}; k = torch::Tensor{}; k_in = torch::Tensor{}; }
+        auto vt = torch::empty({b, kh, d, (kl + 63) / 64 * 64}, value_options);
+        if (consume) { v = torch::Tensor{}; v_in = torch::Tensor{}; }
+        const auto v8 = torch::empty(vt.sizes(), value_options.dtype(c10::kFloat8_e4m3fn));
         const auto vs = torch::empty({b, kh, d}, f32);
-        const auto output = torch::empty(q.sizes(), q.options());
+        if (consume) vt = torch::Tensor{};
+        const auto output = torch::empty(out_sizes, out_options);
         torch::Tensor lse;
         if (want_lse) {
             const auto lse2 = torch::empty({b, h, ql}, f32);
@@ -194,22 +207,29 @@ sage_attn_impl(const torch::Tensor& q_in, const torch::Tensor& k_in,
     auto q_scale = torch::empty({b, h_qo, ((qo_len + BLKQ - 1) / BLKQ) * (BLKQ / WARPQ)}, f32);
     auto k_scale = torch::empty({b, h_kv, (kv_len + BLKK - 1) / BLKK}, f32);
 
+    const auto out_sizes = q.sizes().vec();
+    const auto out_options = q.options(), value_options = v.options();
     quant_per_warp_int8_cuda(q, q_int8, q_scale, BLKQ, WARPQ, kTensorLayout);
     quant_per_block_int8_fuse_sub_mean_cuda(k, km, k_int8, k_scale, BLKK, kTensorLayout);
+    // A consuming call lets each input go once its quantised copy exists
+    // (stream order keeps the launched kernels ahead of any reuse).
+    if (consume) { q = torch::Tensor{}; q_in = torch::Tensor{}; k = torch::Tensor{}; k_in = torch::Tensor{}; }
 
     // ── V → FP8 E4M3, per-channel, transpose+pad+permute (smooth_v=false) ────────
     // fp32+fp16 accumulate needs scale_max=2.25 (matches core.py's quant_v_scale_max).
     constexpr float kVScaleMax = 2.25f;
     const int64_t padded_len = ((kv_len + 63) / 64) * 64;
-    auto v_tpp  = torch::empty({b, h_kv, head_dim, padded_len}, v.options());  // HND transpose target
+    auto v_tpp  = torch::empty({b, h_kv, head_dim, padded_len}, value_options);  // HND transpose target
     transpose_pad_permute_cuda(v, v_tpp, kTensorLayout);
+    if (consume) { v = torch::Tensor{}; v_in = torch::Tensor{}; }
 
-    auto v_fp8   = torch::empty(v_tpp.sizes(), v.options().dtype(torch::kFloat8_e4m3fn));
+    auto v_fp8   = torch::empty(v_tpp.sizes(), value_options.dtype(torch::kFloat8_e4m3fn));
     auto v_scale = torch::empty({b, h_kv, head_dim}, f32);
     scale_fuse_quant_cuda(v_tpp, v_fp8, v_scale, kv_len, kVScaleMax, kTensorLayout);
+    if (consume) v_tpp = torch::Tensor{};
 
     // ── Fused INT8-QK / FP8-PV attention (fp32+fp16 "++" accumulate) ─────────────
-    auto o = torch::empty(q.sizes(), q.options());
+    auto o = torch::empty(out_sizes, out_options);
     auto lse2 = qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf(
         q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale,
         kTensorLayout, is_causal_i, kQkQuantGran, sm_scale, kReturnLse);
@@ -240,14 +260,22 @@ sage_attn_impl(const torch::Tensor& q_in, const torch::Tensor& k_in,
 torch::Tensor sage_attn_fp8(const torch::Tensor& q, const torch::Tensor& k,
                             const torch::Tensor& v, bool is_causal, double sm_scale)
 {
-    return sage_attn_impl(q, k, v, is_causal, sm_scale, /*want_lse=*/false).first;
+    auto q_held = q, k_held = k, v_held = v;
+    return sage_attn_impl(q_held, k_held, v_held, is_causal, sm_scale, /*want_lse=*/false).first;
+}
+
+torch::Tensor sage_attn_fp8_owned(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
+                                  bool is_causal, double sm_scale)
+{
+    return sage_attn_impl(q, k, v, is_causal, sm_scale, /*want_lse=*/false, /*consume=*/true).first;
 }
 
 std::pair<torch::Tensor, torch::Tensor>
 sage_attn_fp8_lse(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
                   bool is_causal, double sm_scale)
 {
-    return sage_attn_impl(q, k, v, is_causal, sm_scale, /*want_lse=*/true);
+    auto q_held = q, k_held = k, v_held = v;
+    return sage_attn_impl(q_held, k_held, v_held, is_causal, sm_scale, /*want_lse=*/true);
 }
 
 torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q_in, const torch::Tensor& k_in,

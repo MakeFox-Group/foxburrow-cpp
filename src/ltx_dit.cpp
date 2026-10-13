@@ -79,6 +79,36 @@ torch::Tensor apply_rope_interleaved(const torch::Tensor& x,
     return x * cos_f + rot * sin_f;
 }
 
+// The feed-forward, out(gelu(in(y))) for y [B, N, D], kFeedForwardTokens
+// tokens at a time.
+//
+// Both linears treat each token on its own (the packed ones scale per token
+// too), so slicing the tokens changes no arithmetic. What it changes is the
+// widest tensor of the block: in's output is four times the stream's width,
+// and at 1920x1088 for twenty seconds (124k tokens) it and the packed linear's
+// working copy of it were 3.9 GiB each, per block, of a plan that came to
+// 27 GiB. In slices they are the slice's. A sequence of kFeedForwardTokens or
+// fewer runs whole, as it always did.
+constexpr int64_t kFeedForwardTokens = 8192;
+torch::Tensor feed_forward_by_tokens(nn::Linear& in, nn::Linear& out, const torch::Tensor& y) {
+    const auto whole = [&](const torch::Tensor& part) {
+        // gelu_ IN PLACE on in's output: a fresh tensor nothing else holds.
+        auto h = in->forward(part);
+        torch::gelu_(h, "tanh");
+        return out->forward(h);
+    };
+    if (y.dim() != 3 || y.size(1) <= kFeedForwardTokens) return whole(y);
+    const int64_t tokens = y.size(1);
+    torch::Tensor result;
+    for (int64_t at = 0; at < tokens; at += kFeedForwardTokens) {
+        const int64_t count = std::min(kFeedForwardTokens, tokens - at);
+        const auto part = whole(y.narrow(1, at, count).contiguous());
+        if (!result.defined()) result = torch::empty({y.size(0), tokens, part.size(2)}, part.options());
+        result.narrow(1, at, count).copy_(part);
+    }
+    return result;
+}
+
 }  // namespace
 
 // Defined below, next to the rest of the rotary machinery.
@@ -301,14 +331,8 @@ torch::Tensor LtxBlockImpl::forward(const torch::Tensor& x_in, const torch::Tens
 
     // Feed-forward.
     auto y = affine(rms_norm_plain(x, cfg_.eps), 4, 3);
-    // gelu_ IN PLACE on ff_in's output. That output is a fresh tensor nothing
-    // else holds, and it is the widest thing in the block (ff inner 16384
-    // against dim 4096), so the out-of-place form allocated and wrote the
-    // largest buffer here twice per block, 48 blocks per step. Same op, same
-    // values -- bit-identical.
-    auto h = ff_in->forward(y);
-    torch::gelu_(h, "tanh");
-    y = ff_out->forward(h);
+    // (ff inner 16384 against dim 4096: the widest thing in the block)
+    y = feed_forward_by_tokens(ff_in, ff_out, y);
     return x + gate(y, 5);
 }
 
@@ -422,11 +446,8 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
     // ---- feed-forwards ------------------------------------------------------
     {
         auto y = affine(rms_norm_plain(vx, cfg_.eps), 4, 3);
-        // In place on ff_in's output — see the note in forward(). This is the
-        // video FF at ff inner 16384, the widest tensor in the block.
-        auto h = ff_in->forward(y);
-        torch::gelu_(h, "tanh");
-        vx = vx + gate(ff_out->forward(h), 5);
+        // The video FF at ff inner 16384, the widest tensor in the block.
+        vx = vx + gate(feed_forward_by_tokens(ff_in, ff_out, y), 5);
     }
     if (ax.numel() > 0) {
         auto y = rms_norm_plain(ax, cfg_.eps);
@@ -1529,7 +1550,7 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
         } else {
             fbc->cur().push_computed(
                 at::cat({(x - after0_x).flatten(), (ax - after0_ax).flatten()}, 0),
-                fbc->step);
+                fbc->step, fbc->taylor_order);
         }
     }
 

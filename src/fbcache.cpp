@@ -8,6 +8,39 @@
 
 namespace foxburrow {
 
+namespace {
+
+// mean |a - b| over every element (b undefined: mean |a|), accumulated in
+// fp32, as a scalar on a's device.
+//
+// Taken a slice of the leading dimension at a time when that keeps a slice
+// under kMeanAbsElements: the difference, its magnitude and the fp32 copy of
+// it are three more tensors of the model's whole activation otherwise (at
+// 146k tokens of H3, 2.7 GiB to produce one number). A tensor whose leading
+// dimension does not divide that finely -- [B, L, D] -- is reduced whole, as
+// it always was.
+constexpr int64_t kMeanAbsElements = int64_t{1} << 24;
+torch::Tensor mean_abs(const torch::Tensor& a, const torch::Tensor& b) {
+    const auto whole = [&](const torch::Tensor& x, const torch::Tensor& y) {
+        const auto magnitude = y.defined() ? (x - y).abs() : x.abs();
+        return reduce_fp32(magnitude.to(at::kFloat).contiguous(), -1, Fp32Reduction::Mean);
+    };
+    const int64_t rows = a.dim() > 0 ? a.size(0) : 1;
+    const int64_t per_row = rows > 0 ? a.numel() / rows : 0;
+    const int64_t step = per_row > 0 ? std::max<int64_t>(1, kMeanAbsElements / per_row) : rows;
+    if (rows <= step) return whole(a, b);
+    torch::Tensor total;
+    for (int64_t at = 0; at < rows; at += step) {
+        const int64_t count = std::min(step, rows - at);
+        const auto part = whole(a.narrow(0, at, count), b.defined() ? b.narrow(0, at, count) : b)
+                        * (static_cast<double>(count) / static_cast<double>(rows));
+        total = total.defined() ? total + part : part;
+    }
+    return total;
+}
+
+}  // namespace
+
 bool FBCache::decide_skip(const torch::Tensor& first_now) {
     auto& b = cur();
 
@@ -23,10 +56,8 @@ bool FBCache::decide_skip(const torch::Tensor& first_now) {
     bool skip = false;
     if (!rail_block) {
         // Relative L1: mean|Δ(block0 residual)| / mean|prev block0 residual|, accumulated in fp32.
-        auto diff = reduce_fp32((first_now - b.prev_first_residual).abs().to(at::kFloat).contiguous(),
-                                -1, Fp32Reduction::Mean);
-        auto mag  = reduce_fp32(b.prev_first_residual.abs().to(at::kFloat).contiguous(),
-                                -1, Fp32Reduction::Mean).clamp_min(1e-8);
+        auto diff = mean_abs(first_now, b.prev_first_residual);
+        auto mag  = mean_abs(b.prev_first_residual, torch::Tensor{}).clamp_min(1e-8);
         auto relative = diff / mag;
         if (first_now.is_meta()) {
             // Both paths are represented: a computed step is executed after

@@ -811,7 +811,7 @@ torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
             tokens = after0 + fb->cur().forecast(fb->step, fb->taylor_order);
         } else {
             forward_blocks(1, n_blocks);
-            fb->cur().push_computed(tokens - after0, fb->step);   // record blocks-1..N-1 contribution
+            fb->cur().push_computed(tokens - after0, fb->step, fb->taylor_order);   // record blocks-1..N-1 contribution
         }
     } else {
         forward_blocks(0, n_blocks);

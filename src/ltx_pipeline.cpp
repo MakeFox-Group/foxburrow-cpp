@@ -7,6 +7,8 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/ltx_latent_upsampler.hpp"
+#include "foxburrow/dtype.hpp"
+#include "foxburrow/safetensors.hpp"
 #include "foxburrow/reduction_plan.hpp"
 
 #include "foxburrow/progress.hpp"   // report_step: per-step progress + cancel poll
@@ -41,6 +43,8 @@
 
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <map>
 #include <mutex>
 #include <random>
 #include <set>
@@ -949,18 +953,62 @@ torch::Tensor ltx_guidance_std_ratio(const torch::Tensor& conditional, const tor
 }
 }
 
+namespace {
+// The video VAE's two rows of per-channel latent statistics (mean-of-means,
+// std-of-means), fp32 on the host. Read straight from the file, 256 numbers:
+// the denoise stage that needs them does not hold the VAE's prepared host copy
+// (its own stages do), and a first two-stage job after a start found none
+// ("model source reached execution before host preparation"). One read per
+// file version.
+std::pair<torch::Tensor, torch::Tensor> ltx_latent_statistics(const std::filesystem::path& path) {
+    struct Cached {
+        std::uintmax_t size = 0;
+        std::filesystem::file_time_type written;
+        torch::Tensor mean, std;
+    };
+    static std::mutex mutex;
+    static std::map<std::string, Cached> cache;
+    std::lock_guard lock(mutex);
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (error) throw std::runtime_error("ltx: cannot read " + path.string() + " (" + error.message() + ")");
+    const auto written = std::filesystem::last_write_time(path, error);
+    if (error) throw std::runtime_error("ltx: cannot read " + path.string() + " (" + error.message() + ")");
+    auto& slot = cache[path.string()];
+    if (slot.mean.defined() && slot.size == size && slot.written == written) return {slot.mean, slot.std};
+    const auto header = SafetensorsFile::open_header(path);
+    std::ifstream file(path, std::ios::binary);
+    std::uint64_t header_bytes = 0;
+    file.read(reinterpret_cast<char*>(&header_bytes), sizeof header_bytes);
+    const auto row = [&](const std::string& key) {
+        const auto entry = header->get(key);
+        if (!entry || entry->bytes == 0)
+            throw std::runtime_error("ltx: " + path.string() + " has no '" + key + "' for the two-stage path");
+        const auto dtype = safetensors_dtype_to_torch(entry->dtype);
+        auto raw = torch::empty({static_cast<int64_t>(entry->bytes / c10::elementSize(dtype))}, dtype);
+        file.seekg(static_cast<std::streamoff>(sizeof header_bytes + header_bytes + entry->data_offset));
+        file.read(static_cast<char*>(raw.data_ptr()), static_cast<std::streamsize>(entry->bytes));
+        if (!file) throw std::runtime_error("ltx: short read of '" + key + "' in " + path.string());
+        auto value = raw.to(torch::kFloat32);
+        if (value.numel() != LtxVideoVAEImpl::kLatentChannels)
+            throw std::runtime_error("ltx: '" + key + "' in " + path.string() + " is not one value per latent channel");
+        return value;
+    };
+    slot.mean = row("per_channel_statistics.mean-of-means");
+    slot.std = row("per_channel_statistics.std-of-means");
+    slot.size = size;
+    slot.written = written;
+    return {slot.mean, slot.std};
+}
+}  // namespace
+
 LtxPipeline::Refine LtxPipeline::load_refine(const ModelSource& vae, torch::Device device,
                                              c10::ScalarType dtype) {
     Refine refine;
     refine.upsampler = LtxLatentUpsampler::load(ltx_dir() / runtime_tuning().ltx_upsampler, device, dtype);
-    const auto host = ltx_vae_host_weights(vae, dtype);
-    const WeightSource weights(host);
-    // (the names ltx_vae_host_weights gives the file's per_channel_statistics)
-    refine.mean = weights.materialize("per_channel_statistics_mean_of_means").to(device, torch::kFloat32);
-    refine.std = weights.materialize("per_channel_statistics_std_of_means").to(device, torch::kFloat32);
-    if (!refine.mean.defined() || !refine.std.defined() || refine.mean.numel() != LtxVideoVAEImpl::kLatentChannels ||
-        refine.std.numel() != LtxVideoVAEImpl::kLatentChannels)
-        throw std::runtime_error("ltx: the video VAE has no per-channel latent statistics for the two-stage path");
+    const auto [mean, std] = ltx_latent_statistics(vae.path());
+    refine.mean = mean.to(device);
+    refine.std = std.to(device);
     return refine;
 }
 

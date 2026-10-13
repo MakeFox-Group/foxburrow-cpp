@@ -148,6 +148,26 @@ torch::Tensor rms_norm_w(const torch::Tensor& x, const torch::Tensor& w, double 
     return n.to(x.scalar_type());
 }
 
+// Split-half rope over the first rot_dim channels of t ([n, heads, head_dim]);
+// the tail passes through. c / sn: [n, 1, rot_dim/2] cos and sin. The same
+// arithmetic, in the same order, as the rotation in H3AttentionImpl::forward.
+torch::Tensor h3_rope_split_half(const torch::Tensor& t, const torch::Tensor& c,
+                                 const torch::Tensor& sn, int64_t head_dim) {
+    const int64_t half = c.size(-1);
+    auto out  = torch::empty_like(t);
+    auto a    = t.narrow(-1, 0, half);
+    auto b    = t.narrow(-1, half, half);
+    auto o_ra = out.narrow(-1, 0, half);
+    auto o_rb = out.narrow(-1, half, half);
+    torch::mul_out(o_ra, a, c);
+    o_ra.addcmul_(b, sn, -1.0);          // a*c - b*sn
+    torch::mul_out(o_rb, a, sn);
+    o_rb.addcmul_(b, c, 1.0);            // a*sn + b*c
+    if (head_dim > half * 2)
+        out.narrow(-1, half * 2, head_dim - half * 2).copy_(t.narrow(-1, half * 2, head_dim - half * 2));
+    return out;
+}
+
 // A ROW-WISE operation on [S, K] run kH3RowChunk rows at a time, its results
 // written into one [S, N] tensor.
 //
@@ -379,6 +399,85 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
     return project_out(o);
 }
 
+torch::Tensor H3AttentionImpl::forward_owned(torch::Tensor& x,
+                                             const std::vector<torch::Tensor>& rope) {
+    const auto fall_back = [&] {
+        auto out = forward(x, rope);
+        x = torch::Tensor{};
+        return out;
+    };
+    const bool has_rope = rope.size() == 2 && rope[0].defined();
+    if (x.dim() != 2 || !(x.is_cuda() || x.is_meta())) return fall_back();
+    // Everything that reads q/k/v in another form keeps the copying path.
+    if (auto* veda = foxburrow::current_h3_veda(); foxburrow::h3_veda_active(veda) && has_rope) return fall_back();
+    if (auto* vctx = foxburrow::current_h3_vdn(); vdn && vctx && vctx->enabled && has_rope) return fall_back();
+    if (auto* probe = foxburrow::current_h3_attn_profile();
+        probe && ((probe->active && probe->block == probe->report_block) || probe->sim_window > 0))
+        return fall_back();
+    // Which kernel this call runs, by forward()'s own rules: FP4 between the
+    // first and last steps of the denoise, the int8 one on those two.
+    const auto dtype = x.scalar_type();
+    const bool half_width = dtype == torch::kBFloat16 || dtype == torch::kHalf;
+    bool fp4 = false;
+    if (runtime_tuning().h3_sage3 && half_width && head_dim_ == 128 && foxburrow::sage3::available(x.device())) {
+        auto* fb = foxburrow::current_fbcache();
+        fp4 = fb && fb->total_steps > 0 && fb->step > 0 && fb->step < fb->total_steps - 1;
+    }
+    const bool int8 = !fp4 && runtime_tuning().h3_sage && half_width && (head_dim_ == 64 || head_dim_ == 128)
+                   && foxburrow::sage_fp8_supported(x.device());
+    if (!fp4 && !int8) return fall_back();
+
+    const int64_t s = x.size(0);
+    const int64_t inner = heads_ * head_dim_;
+    // Head-major, as both kernels read it; the FP4 one in whole groups of 128
+    // tokens, its padding rows zero.
+    const int64_t length = fp4 ? (s + 127) / 128 * 128 : s;
+    torch::Tensor q, k, v;   // [1, heads, length, head_dim]
+    {
+        const auto expanded = qkv_proj->hold_w4_expanded();
+        for (int64_t at = 0; at < s; at += kH3RowChunk) {
+            const int64_t count = std::min(kH3RowChunk, s - at);
+            const auto part = qkv_proj->forward(x.narrow(0, at, count));   // [count, 3*inner]
+            if (!q.defined()) {
+                for (auto* target : {&q, &k, &v}) {
+                    *target = torch::empty({1, heads_, length, head_dim_}, part.options());
+                    if (length > s) target->narrow(2, s, length - s).zero_();
+                }
+            }
+            // q/k RMSNorm is PER HEAD (over head_dim), then the rotation, on
+            // this slice alone.
+            auto qs = rms_norm_w(part.narrow(-1, 0, inner).view({count, heads_, head_dim_}), q_norm_w, eps_);
+            auto ks = rms_norm_w(part.narrow(-1, inner, inner).view({count, heads_, head_dim_}), k_norm_w, eps_);
+            if (has_rope) {
+                const auto c = rope[0].narrow(0, at, count).unsqueeze(1);
+                const auto sn = rope[1].narrow(0, at, count).unsqueeze(1);
+                qs = h3_rope_split_half(qs, c, sn, head_dim_);
+                ks = h3_rope_split_half(ks, c, sn, head_dim_);
+            }
+            q.select(0, 0).narrow(1, at, count).copy_(qs.transpose(0, 1));
+            k.select(0, 0).narrow(1, at, count).copy_(ks.transpose(0, 1));
+            v.select(0, 0).narrow(1, at, count).copy_(
+                part.narrow(-1, 2 * inner, inner).view({count, heads_, head_dim_}).transpose(0, 1));
+        }
+    }
+    x = torch::Tensor{};
+
+    const auto attended = fp4 ? foxburrow::sage3::attention_owned(q, k, v, s)   // [1, heads, length, head_dim]
+                              : foxburrow::sage_attn_fp8_owned(q, k, v, /*is_causal=*/false);
+
+    torch::Tensor out;
+    const auto expanded = out_proj->hold_w4_expanded();
+    for (int64_t at = 0; at < s; at += kH3RowChunk) {
+        const int64_t count = std::min(kH3RowChunk, s - at);
+        // This slice token-major: [count, inner].
+        const auto rows = attended.select(0, 0).narrow(1, at, count).transpose(0, 1).reshape({count, inner});
+        const auto part = out_proj->forward(rows);
+        if (!out.defined()) out = torch::empty({s, part.size(1)}, part.options());
+        out.narrow(0, at, count).copy_(part);
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 H3MLPImpl::H3MLPImpl(int64_t hidden, int64_t ffn) : hidden_(hidden), ffn_(ffn) {
     H3MLPImpl::reset();
@@ -546,7 +645,8 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
                                       const std::vector<std::array<int64_t, 3>>& segs,
                                       const std::vector<torch::Tensor>& rope,
                                       const torch::Tensor& row_map,
-                                      const torch::Tensor& silu_temb) {
+                                      const torch::Tensor& silu_temb,
+                                      bool consume_input) {
     auto m = adaln_proj->forward(t_emb, silu_temb);   // 6 x [M*3, hidden], fp32
     const auto dt = x_in.scalar_type();
 
@@ -576,8 +676,11 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
                    t.narrow(0, s[0], s[1] - s[0])
                     .mul_(1.0 + row_for(s[2], 1)).add_(row_for(s[2], 0));
                } return t; }();
-    auto attn_out = attn->forward(h, rope);
-    auto x = x_in.clone();
+    // The normed input is the attention's to use up (it is done with it after
+    // the projection), and the residuals go into the running state itself
+    // when the caller gave it up.
+    auto attn_out = attn->forward_owned(h, rope);
+    auto x = consume_input ? x_in : x_in.clone();
     for (const auto& s : segs) {
         x.narrow(0, s[0], s[1] - s[0])
          .addcmul_(attn_out.narrow(0, s[0], s[1] - s[0]), row_for(s[2], 2));
@@ -1401,6 +1504,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             veda_block.set(0);
             h = blocks_[0]->forward(h, t_emb, segs, rope, row_map, silu_temb);
             auto first_residual = h - in0;
+            in0 = torch::Tensor{};   // not held through the other blocks
             auto after0 = h;
             if (fb->decide_skip(first_residual)) {
                 h = after0 + fb->cur().forecast(fb->step, fb->taylor_order);
@@ -1409,10 +1513,11 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                     foxburrow::throw_if_cancelled();
                     if (pf0) pf0->block = static_cast<int>(i);
                     veda_block.set(static_cast<int>(i));
+                    // (block 1's input is after0, which the cache keeps)
                     h = blocks_[static_cast<std::size_t>(i)]
-                            ->forward(h, t_emb, segs, rope, row_map, silu_temb);
+                            ->forward(h, t_emb, segs, rope, row_map, silu_temb, /*consume_input=*/i > 1);
                 }
-                fb->cur().push_computed(h - after0, fb->step);
+                fb->cur().push_computed(h - after0, fb->step, fb->taylor_order);
             }
         } else {
             auto* pf = foxburrow::current_h3_attn_profile();
@@ -1421,7 +1526,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                 foxburrow::throw_if_cancelled();   // ~95 ms granularity — see below
                 if (pf) pf->block = bi;
                 veda_block.set(bi);
-                h = b->forward(h, t_emb, segs, rope, row_map, silu_temb);
+                h = b->forward(h, t_emb, segs, rope, row_map, silu_temb, /*consume_input=*/true);
                 ++bi;
             }
         }
@@ -1466,7 +1571,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             if (auto* profile = foxburrow::current_h3_attn_profile()) profile->block = i;
             veda_block.set(i);
             if (fb_on && i == 0) {
-                auto in0 = h;
+                const auto in0 = h;   // this scope's alone: gone before block 1
                 h = blocks_[0]->forward(h, t_emb, segs, rope, row_map, silu_temb);
                 after0 = h;
                 fb_skipped = fbs->decide_skip(h - in0);
@@ -1476,7 +1581,9 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                     prefetch_->prefetch_via_loader("h3-block", [this, j] { load_block(j); });
                 continue;
             }
-            h = blocks_[static_cast<std::size_t>(i)]->forward(h, t_emb, segs, rope, row_map, silu_temb);
+            // (with the cache on, block 1's input is after0, which it keeps)
+            h = blocks_[static_cast<std::size_t>(i)]->forward(h, t_emb, segs, rope, row_map, silu_temb,
+                                                              /*consume_input=*/!(fb_on && i == 1));
             if (i + D < N) {
                 const int nx = i + D;
                 prefetch_->prefetch_via_loader("h3-block", [this, nx] { load_block(nx); });
@@ -1491,7 +1598,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             if (fb_skipped)
                 h = after0 + fbs->cur().forecast(fbs->step, fbs->taylor_order);
             else
-                fbs->cur().push_computed(h - after0, fbs->step);
+                fbs->cur().push_computed(h - after0, fbs->step, fbs->taylor_order);
         }
     }
 
@@ -1507,14 +1614,27 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     // promotes, then the head runs in fp32). Rounding scale/shift to bf16 first
     // put ~2^-8 relative error directly on the tensor that becomes the velocity
     // -- harmless over 40 steps, not obviously so on a 4-8 step distilled ladder.
-    // Peak memory is unchanged: the fp32 copy existed anyway for the head.
+    //
+    // The head treats each row on its own, so it runs kH3RowChunk rows at a
+    // time: whole, the fp32 copy, its product and its sum were three tensors
+    // of twice the running state's size each (4 GiB at 146k tokens).
     auto normed = rms_norm_w(h, final_norm_w, cfg_.final_norm_eps);
-    auto hv = normed.narrow(0, pack.video_start, pack.video_rows).to(torch::kFloat32)
-                    * (1.0 + scale[vrow].to(torch::kFloat32)) + shift[vrow].to(torch::kFloat32);
-    auto ha = normed.narrow(0, pack.audio_start, pack.audio_rows).to(torch::kFloat32)
-                    * (1.0 + scale[arow].to(torch::kFloat32)) + shift[arow].to(torch::kFloat32);
-    auto v = video_out->forward(hv);
-    auto a = audio_out->forward(ha);
+    h = torch::Tensor{};
+    const auto head = [&](nn::Linear& out, int64_t start, int64_t rows, int64_t row) {
+        const auto gain = 1.0 + scale[row].to(torch::kFloat32);
+        const auto offset = shift[row].to(torch::kFloat32);
+        torch::Tensor result;
+        for (int64_t at = 0; at < rows; at += kH3RowChunk) {
+            const int64_t count = std::min(kH3RowChunk, rows - at);
+            const auto part = out->forward(normed.narrow(0, start + at, count).to(torch::kFloat32) * gain + offset);
+            if (rows <= kH3RowChunk) return part;
+            if (!result.defined()) result = torch::empty({rows, part.size(1)}, part.options());
+            result.narrow(0, at, count).copy_(part);
+        }
+        return result;
+    };
+    auto v = head(video_out, pack.video_start, pack.video_rows, vrow);
+    auto a = head(audio_out, pack.audio_start, pack.audio_rows, arow);
 
     auto video_o = minimax_h3_unpatchify_video(v, pack.lat_t,
                                                pack.lat_h / cfg_.patch_h,

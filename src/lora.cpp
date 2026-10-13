@@ -284,6 +284,31 @@ constexpr SdxlMap kOutputMap[] = {
     {8, 0, "up_blocks_2_resnets_2"},
 };
 
+// What follows the block in a stem is spelled differently too, outside the
+// attention layers. A ResBlock's convolutions, its time-embedding projection
+// and its shortcut, and the resampling convolutions:
+//     SGM  in_layers_2 / out_layers_3 / emb_layers_1 / skip_connection / op / conv
+//     diff conv1       / conv2        / time_emb_proj / conv_shortcut  / (in the block name)
+// Without this a file with kohya's prefix and diffusers' names
+// (lora_unet_down_blocks_1_resnets_0_conv1) had only its attention modules
+// applied: every ResBlock and resampler module went unmatched, in silence.
+std::string_view diffusers_unet_suffix(std::string_view block, std::string_view suffix) {
+    const auto contains = [&](std::string_view part) { return block.find(part) != std::string_view::npos; };
+    if (contains("_resnets_")) {
+        constexpr std::pair<std::string_view, std::string_view> kResnet[] = {
+            {"_in_layers_2", "_conv1"},           {"_out_layers_3", "_conv2"},
+            {"_emb_layers_1", "_time_emb_proj"},  {"_skip_connection", "_conv_shortcut"},
+            {"_in_layers_0", "_norm1"},           {"_out_layers_0", "_norm2"},
+        };
+        for (const auto& [sgm, diffusers] : kResnet)
+            if (suffix == sgm) return diffusers;
+    }
+    // The table's block name already ends in "_conv" for these two.
+    if (contains("_downsamplers_") && suffix == "_op") return {};
+    if (contains("_upsamplers_") && suffix == "_conv") return {};
+    return suffix;
+}
+
 // Convert an SGM-style UNet LoRA stem to its diffusers equivalent.
 // Returns nullopt when the input isn't a UNet stem or the SGM index is
 // outside the SDXL UNet layout (e.g. input_blocks_0 = conv_in, no LoRA
@@ -325,7 +350,7 @@ std::optional<std::string> sgm_to_diffusers_unet_stem(const std::string& sgm_ste
                 out.reserve(kPrefix.size() + std::strlen(row.diff) + suffix.size());
                 out.append(kPrefix);
                 out.append(row.diff);
-                out.append(suffix);
+                out.append(diffusers_unet_suffix(row.diff, suffix));
                 return out;
             }
         }
@@ -351,7 +376,7 @@ std::optional<std::string> sgm_to_diffusers_unet_stem(const std::string& sgm_ste
         out.reserve(kPrefix.size() + std::strlen(infix) + suffix.size());
         out.append(kPrefix);
         out.append(infix);
-        out.append(suffix);
+        out.append(diffusers_unet_suffix(infix, suffix));
         return out;
     }
     return std::nullopt;

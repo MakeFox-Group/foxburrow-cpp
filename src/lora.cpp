@@ -505,6 +505,17 @@ const std::unordered_map<std::string, std::string>& sdxl_sgm_to_diffusers_map() 
                 ++n;
             }
         }
+        // The modules outside the blocks (ComfyUI UNET_MAP_BASIC): the first
+        // and last convolutions, the output norm, and the time and
+        // added-condition embedding layers. A full-model LyCORIS or a
+        // diffusers-trained file can carry any of them.
+        const std::pair<const char*, const char*> BASIC[] = {
+            {"input_blocks.0.0", "conv_in"},
+            {"out.0", "conv_norm_out"},              {"out.2", "conv_out"},
+            {"time_embed.0", "time_embedding.linear_1"}, {"time_embed.2", "time_embedding.linear_2"},
+            {"label_emb.0.0", "add_embedding.linear_1"}, {"label_emb.0.2", "add_embedding.linear_2"},
+        };
+        for (const auto& [sgm, diffusers] : BASIC) map[sgm] = diffusers;
         return map;
     }();
     return kMap;
@@ -929,17 +940,21 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
 // bare diffusers, CLIP-L text_encoder). SHARED by apply_lora (at-output) and
 // bake_loras_into_weights so the two key conventions never drift. Returns the
 // candidate count; sets `diffusers_idx` to the SGM→diffusers remap index (-1 if none).
+// The most a module gets is nine (a UNet attention projection).
+using ModuleCands = std::array<std::string, 10>;
 int build_module_cands(const std::string& prefix, const std::string& mod_name,
-                       std::array<std::string, 7>& cands, int& diffusers_idx) {
+                       ModuleCands& cands, int& diffusers_idx) {
     const std::string sgm_stem = prefix + to_lora_stem(mod_name + ".weight");
     int ncand = 0;
     cands[ncand++] = sgm_stem;
     diffusers_idx = -1;
+    bool underscored = false;
     if (auto d = sgm_to_diffusers_unet_stem(sgm_stem)) {
         const std::string& du = *d;
         if (prefix == "lora_unet_" && du.compare(0, 10, "lora_unet_") == 0)
             cands[ncand++] = "lycoris_" + du.substr(10);
         diffusers_idx = ncand; cands[ncand++] = std::move(*d);
+        underscored = true;
     }
     if (prefix == "lora_unet_") {
         // kohya sd-scripts OFT (networks/oft.py) names its UNet modules
@@ -947,11 +962,33 @@ int build_module_cands(const std::string& prefix, const std::string& mod_name,
         cands[ncand++] = "oft_unet_" + sgm_stem.substr(std::strlen("lora_unet_"));
         cands[ncand++] = "diffusion_model." + mod_name;
         if (auto dd = diffusers_dotted_for(mod_name)) {
+            // The modules outside the blocks (conv_in, the embeddings, the
+            // output layers) have a diffusers name only in the dotted map.
+            if (!underscored) {
+                std::string under = *dd;
+                std::replace(under.begin(), under.end(), '.', '_');
+                cands[ncand++] = "lycoris_" + under;
+                diffusers_idx = ncand; cands[ncand++] = "lora_unet_" + under;
+            }
+            // diffusers' older attention-processor files name a projection
+            // "...attn1.processor.to_q" and the output one "...processor.to_out"
+            // (ComfyUI model_lora_keys_unet); their tensors end "_lora.up.weight".
+            if (const auto to = dd->rfind(".to_"); to != std::string::npos && dd->find(".attn") != std::string::npos) {
+                std::string processor = dd->substr(0, to) + ".processor" + dd->substr(to);
+                if (suffix_eq(processor, ".to_out.0")) processor.erase(processor.size() - 2);
+                cands[ncand++] = "unet." + processor;
+                cands[ncand++] = std::move(processor);
+            }
             cands[ncand++] = "unet." + *dd;
             cands[ncand++] = std::move(*dd);
         }
     } else if (prefix.rfind("lora_te1", 0) == 0) {
         cands[ncand++] = "text_encoder.text_model." + mod_name;
+        // A file made for a one-encoder model names CLIP-L "lora_te_..." and
+        // ComfyUI applies it to SDXL's CLIP-L; its own generic spelling is
+        // "text_encoders.clip_l.transformer.text_model....".
+        cands[ncand++] = "lora_te_" + sgm_stem.substr(std::strlen("lora_te1_"));
+        cands[ncand++] = "text_encoders.clip_l.transformer.text_model." + mod_name;
     }
     return ncand;
 }
@@ -1221,10 +1258,11 @@ std::string clip_g_te2_infix(const std::string& mod_name_in, const char* attn_pa
 }
 // Candidate te2 file stems for an infix: kohya (lora_te2_<underscored>) and
 // diffusers/PEFT (text_encoder_2.<infix>), mirroring Forge model_lora_keys_clip.
-std::array<std::string, 2> clip_g_te2_cands(const std::string& infix) {
+// The third is ComfyUI's generic spelling (model_lora_keys_clip).
+std::array<std::string, 3> clip_g_te2_cands(const std::string& infix) {
     std::string under = infix;
     std::replace(under.begin(), under.end(), '.', '_');
-    return {"lora_te2_" + under, "text_encoder_2." + infix};
+    return {"lora_te2_" + under, "text_encoder_2." + infix, "text_encoders.clip_g.transformer." + infix};
 }
 }  // namespace
 
@@ -1401,7 +1439,7 @@ static bool bake_module_into(
 {
     const bool is_b = !is_wt && !is_normw;
     const std::string mod = key.substr(0, key.size() - (is_b ? 5 : 7));
-    std::array<std::string, 7> cands; int didx = -1;
+    ModuleCands cands; int didx = -1;
     const int nc = build_module_cands(prefix, mod, cands, didx);
     const std::int64_t numel = running.numel();
     bool touched = false;

@@ -181,7 +181,11 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        normalised to kohya keys and classified as LoRAs. Every one already
 //        scanned was cached as "unknown" and never advertised; six on maltose.
 //        The bump costs one header re-read per cached file on the next start.
-static constexpr const char* kClassifierVersion = "6";
+//   "7"  SD-family LoRAs keyed the diffusers / PEFT way (unet.down_blocks.*,
+//        text_encoder.* / text_encoder_2.*, the attention-processor form),
+//        SimpleTuner's lycoris_* and kohya's oft_unet_* are normalised to
+//        kohya keys and classified as LoRAs. Each was cached as "unknown".
+static constexpr const char* kClassifierVersion = "7";
 static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::Unknown, "unknown"}, {ModelKind::SDXLCheckpoint, "sdxl"},
     {ModelKind::SD15Checkpoint, "sd15"}, {ModelKind::LoRA, "lora"},
@@ -332,7 +336,11 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
             // whole LoRA by that stray block: "big hyper bulge v1" (Illustrious/SDXL) has 132
             // attn2_to_k at 2048 and 16 at 768, and its first-serialized one is 768 -> was called
             // sd15 and rejected at bake-prep on every SDXL job.
-            if (k.find("attn2_to_k.lora_down.weight") != std::string::npos)
+            // (the down factor under each of its spellings: kohya, PEFT, diffusers)
+            if (k.find("attn2_to_k.lora_down.weight") != std::string::npos ||
+                k.find("attn2_to_k.lora_A.weight") != std::string::npos ||
+                k.find("attn2_to_k.lora.down.weight") != std::string::npos ||
+                k.find("attn2_to_k.lora_linear_layer.down.weight") != std::string::npos)
             {
                 int cd = shape_at(it.value(), 1);
                 if (cd > lora_cross_attn_context_dim) lora_cross_attn_context_dim = cd;

@@ -83,6 +83,17 @@ std::string h3_text_embedding_key(const GenerateParams& req,
         digest.integer(image->size());
         digest.bytes(image->data(), image->size());
     }
+    // The reference pictures are shown to the encoder at a size that follows
+    // the canvas, so the canvas is part of what was encoded.
+    digest.integer(req.ref_images.size());
+    for (const auto& image : req.ref_images) {
+        digest.integer(image.size());
+        digest.bytes(image.data(), image.size());
+    }
+    if (!req.ref_images.empty()) {
+        digest.integer(static_cast<std::uint64_t>(req.width));
+        digest.integer(static_cast<std::uint64_t>(req.height));
+    }
     return digest.finish();
 }
 
@@ -850,15 +861,39 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     };
     add_image(req.init_image, false);
     add_image(req.end_image, true);
+    // ref2va reference pictures (ComfyUI MiniMaxH3ReferenceToVideo, sizing
+    // "match"): each keeps its aspect and is scaled DOWN, never up, to the
+    // canvas's pixel area, then each side goes to a multiple of 32. The text
+    // encoder is shown that same picture.
+    const auto config = MinimaxH3DiTImpl::config_from_file(bundle.primary.header());
+    std::vector<std::array<int64_t, 2>> ref_grids;
+    for (const auto& bytes : req.ref_images) {
+        if (bytes.empty()) continue;
+        auto image = to_rgb_hwc(decode_image_bytes(bytes, false));
+        const double h = static_cast<double>(image.size(0)), w = static_cast<double>(image.size(1));
+        const double scale = std::min(1.0, std::sqrt(static_cast<double>(geo.width) * geo.height / (w * h)));
+        const auto side = [&](double value) {
+            return std::max<int64_t>(32, std::llround(value * scale / 32.0) * 32);
+        };
+        const int64_t th = side(h), tw = side(w);
+        auto sized = lanczos_resize_u8(image, static_cast<int>(th), static_cast<int>(tw));
+        images.push_back(sized.to(torch::kFloat32).div(255.0f));
+        result->references.push_back(sized.permute({2, 0, 1}).to(torch::kFloat32)
+            .div_(255.0f).mul_(2.0f).sub_(1.0f).unsqueeze(0));
+        ref_grids.push_back({th / 16, tw / 16});
+        // Every condition restarts the same random stream (ComfyUI
+        // _cond_video_rows), so each reference draws from the request seed.
+        const int64_t rows = (th / 16 / config.patch_h) * (tw / 16 / config.patch_w);
+        result->reference_noise.push_back(h3_randn({rows, config.video_patch_dim()}, req.seed, torch::kCPU));
+    }
     result->text = prepare_h3_text(req.positive_prompt, images,
         MinimaxH3TextEncoderImpl::config_from_file(bundle.text_encoder.header()), *h3_tokenizer());
     std::vector<int64_t> keyframes;
     if (!req.init_image.empty()) keyframes.push_back(0);
     if (!req.end_image.empty()) keyframes.push_back(geo.frames - 1);
-    result->pack = MinimaxH3Pack::build(MinimaxH3DiTImpl::config_from_file(bundle.primary.header()),
+    result->pack = MinimaxH3Pack::build(config,
         result->text->tags, result->text->tokens, geo.lat_t, geo.lat_h, geo.lat_w,
-        geo.audio_t, keyframes, geo.frames, torch::kCPU);
-    const auto config = MinimaxH3DiTImpl::config_from_file(bundle.primary.header());
+        geo.audio_t, keyframes, geo.frames, torch::kCPU, ref_grids);
     result->video_noise = h3_randn({1, config.latents_dim, geo.lat_t, geo.lat_h, geo.lat_w}, req.seed, torch::kCPU);
     result->audio_noise = h3_randn({1, config.audio_dim, MinimaxH3Geom::kAudioChannels, geo.audio_t}, req.seed + 1, torch::kCPU);
     if (!result->keyframes.empty())
@@ -917,7 +952,7 @@ torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
     torch::NoGradGuard ng;
     const auto release = c10::make_scope_exit([this] { release_vvae(); });
     set_stage_model(h3_video_vae_path().filename().string());
-    if (req.init_image.empty() && req.end_image.empty()) return {};
+    if (req.init_image.empty() && req.end_image.empty() && req.ref_images.empty()) return {};
 
     auto& vae = load_vvae();
     const auto _pin = Gpus::instance().card(device_.index()).pin(
@@ -945,6 +980,19 @@ torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
     for (const auto& frame : keyframes) {
         auto z = vae->encode(transfer_prepared_tensor(frame, device_));
         rows.push_back(blend(minimax_h3_patchify_video(z.to(torch::kFloat32), dcfg), req.seed));
+    }
+    // ref2va references follow the keyframes, in the pack's order. Each is one
+    // latent frame at its own size, blended toward its own noise the same way.
+    const auto& references = req.prepared_host->h3_inputs->references;
+    const auto& reference_noise = req.prepared_host->h3_inputs->reference_noise;
+    for (std::size_t i = 0; i < references.size(); ++i) {
+        auto z = vae->encode(transfer_prepared_tensor(references[i], device_));
+        auto r = minimax_h3_patchify_video(z.to(torch::kFloat32), dcfg);
+        if (aug < 1.0) {
+            auto n = transfer_prepared_tensor(reference_noise.at(i).to(r.scalar_type()), r.device());
+            r = r * aug + n * (1.0 - aug);
+        }
+        rows.push_back(r);
     }
     return rows.size() == 1 ? rows[0] : torch::cat(rows, 0);
 }
@@ -1011,16 +1059,15 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     std::vector<int64_t> kf;
     if (!req.init_image.empty()) kf.push_back(0);
     if (!req.end_image.empty())  kf.push_back(geo.frames - 1);
-    if (cond_rows.defined() && cond_rows.numel() > 0 &&
-        cond_rows.size(0) != static_cast<int64_t>(kf.size()) * frame_rows) {
-        throw std::runtime_error("h3_dit_sample: conditioning rows do not match the "
-                                 "keyframe count implied by the request");
-    }
-
     const int64_t text_len = text_states.size(1);
     if (!req.prepared_host || !req.prepared_host->h3_inputs)
         throw std::logic_error("H3 sampling requires CPU prepared pack");
     auto pack = req.prepared_host->h3_inputs->pack;
+    if (pack.cond_rows - pack.ref_rows != static_cast<int64_t>(kf.size()) * frame_rows ||
+        (cond_rows.defined() ? cond_rows.size(0) : 0) != pack.cond_rows) {
+        throw std::runtime_error("h3_dit_sample: conditioning rows do not match the "
+                                 "keyframes and reference pictures of the request");
+    }
     if (pack.text_len != text_len) throw std::logic_error("H3 prepared text geometry changed");
     pack.mod_tag = transfer_prepared_tensor(pack.mod_tag, device_);
     pack.t_class = transfer_prepared_tensor(pack.t_class, device_);
@@ -1197,7 +1244,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         if (!foxburrow::sage_fp8_supported(device_))
             throw std::runtime_error("h3: model '" + req.model + "' runs Veda sparse attention, which this card cannot (no fp8 tensor cores)");
         foxburrow::H3VedaGeometry vg;
-        vg.seq_len = pack.total; vg.text_len = pack.text_len; vg.cond_rows = pack.cond_rows;
+        vg.seq_len = pack.total; vg.text_len = pack.text_len; vg.cond_rows = pack.cond_rows - pack.ref_rows;
         vg.video_start = pack.video_start; vg.lat_t = geo.lat_t;
         vg.grid_h = geo.lat_h / cfg.patch_h; vg.grid_w = geo.lat_w / cfg.patch_w;
         const auto line = foxburrow::h3_veda_prepare(veda, foxburrow::h3_dir() / runtime_tuning().h3_veda_predictor,

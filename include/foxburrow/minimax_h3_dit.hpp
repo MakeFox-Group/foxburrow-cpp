@@ -487,7 +487,8 @@ struct MinimaxH3Pack {
     enum Tag : int64_t { kTagVideo = 0, kTagText = 1, kTagAudio = 2 };
 
     int64_t text_len   = 0;
-    int64_t cond_rows  = 0;
+    int64_t cond_rows  = 0;   // every conditioning row after the text: keyframes, then references
+    int64_t ref_rows   = 0;   // of those, the ref2va reference rows
     int64_t audio_rows = 0;
     int64_t video_rows = 0;
     int64_t audio_start = 0, video_start = 0, total = 0;
@@ -517,12 +518,19 @@ struct MinimaxH3Pack {
     // `keyframe_frames` holds each keyframe's PIXEL frame index; only 0 (first)
     // and frame_count-1 (last) are representable, which is the model's own
     // restriction rather than ours.
+    //
+    // `ref_grids` holds the latent (h, w) of each ref2va reference picture, in
+    // prompt order. A reference is one block of video-embedded rows on its OWN
+    // spatial grid, packed between the text and the targets; each takes one
+    // unit of the time axis, so the target timeline starts that much later
+    // (ComfyUI PackedLayout, the `refs` branch).
     static MinimaxH3Pack build(const MinimaxH3Config& cfg,
                                const torch::Tensor& text_tags, int64_t text_len,
                                int64_t lat_t, int64_t lat_h, int64_t lat_w,
                                int64_t audio_t,
                                const std::vector<int64_t>& keyframe_frames,
-                               int64_t frame_count, torch::Device device);
+                               int64_t frame_count, torch::Device device,
+                               const std::vector<std::array<int64_t, 2>>& ref_grids = {});
 };
 
 // Latent <-> packed-row conversions. Public because the pipeline patchifies the

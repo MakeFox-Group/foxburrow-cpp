@@ -3985,6 +3985,17 @@ std::pair<std::string, std::vector<LoraRequest>> extract_loras(const std::string
 // Keyed on FamilyTraits rather than a list here, so a family that gains img2img
 // flips one registration field instead of needing someone to remember this site.
 void validate_init_image_support(const GenerateParams& p, ModelFamily family) {
+    // Reference pictures are MiniMax-H3's ref2va input and nothing else's, and
+    // a request is either that or a keyframe (fl2va) one.
+    if (!p.ref_images.empty()) {
+        if (family != ModelFamily::MinimaxH3)
+            throw BadParamError("ref_images_b64",
+                std::string(family_to_string(family)) + " takes no reference pictures: "
+                "they are the input of a MiniMax-H3 ref2va model", 0);
+        if (!p.init_image.empty() || !p.end_image.empty())
+            throw BadParamError("ref_images_b64",
+                "reference pictures cannot be combined with a first or last frame", 0);
+    }
     if (p.init_image.empty() && p.init_mask.empty()) return;
     const auto* t = FamilyRegistry::instance().find(family);
     if (!t || t->accepts_init_image) return;
@@ -4245,32 +4256,54 @@ GenerateParams parse_generate_query(
     // /api/v1/jobs/img2img and WS submit_img2img, the init image still
     // arrives via the existing binary-attachment path; only the mask is
     // base64-inlined.
+    // Decode RFC 4648 base64 (with optional padding). Whitespace tolerated.
+    // Inline impl to avoid pulling a dep just for this.
+    const auto decode_b64 = [](std::string_view s) {
+        std::vector<std::uint8_t> out;
+        out.reserve((s.size() * 3) / 4);
+        int val = 0, bits = -8;
+        for (unsigned char c : s) {
+            int d;
+            if (c >= 'A' && c <= 'Z') d = c - 'A';
+            else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') d = c - '0' + 52;
+            else if (c == '+' || c == '-') d = 62;        // url-safe '-'
+            else if (c == '/' || c == '_') d = 63;        // url-safe '_'
+            else if (c == '=' || c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+            else continue;   // tolerate unknown
+            val = (val << 6) | d;
+            bits += 6;
+            if (bits >= 0) {
+                out.push_back(static_cast<std::uint8_t>((val >> bits) & 0xFF));
+                bits -= 8;
+            }
+        }
+        return out;
+    };
     {
         auto it = q.find("mask_b64");
+        if (it != q.end() && !it->second.empty()) g.init_mask = decode_b64(it->second);
+    }
+    // ---- MiniMax-H3 ref2va reference pictures ----
+    // `ref_images_b64`: the encoded pictures (PNG/JPEG/WebP), base64, separated
+    // by commas, in the order the prompt names them (<Picture 1>, ...).
+    {
+        auto it = q.find("ref_images_b64");
         if (it != q.end() && !it->second.empty()) {
-            // Decode RFC 4648 base64 (with optional padding). Whitespace
-            // tolerated. Inline impl to avoid pulling a dep just for this.
-            const auto& s = it->second;
-            std::vector<std::uint8_t> out;
-            out.reserve((s.size() * 3) / 4);
-            int val = 0, bits = -8;
-            for (unsigned char c : s) {
-                int d;
-                if (c >= 'A' && c <= 'Z') d = c - 'A';
-                else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
-                else if (c >= '0' && c <= '9') d = c - '0' + 52;
-                else if (c == '+' || c == '-') d = 62;        // url-safe '-'
-                else if (c == '/' || c == '_') d = 63;        // url-safe '_'
-                else if (c == '=' || c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
-                else continue;   // tolerate unknown
-                val = (val << 6) | d;
-                bits += 6;
-                if (bits >= 0) {
-                    out.push_back(static_cast<std::uint8_t>((val >> bits) & 0xFF));
-                    bits -= 8;
+            const std::string_view all = it->second;
+            for (std::size_t begin = 0; begin <= all.size();) {
+                const auto end = std::min(all.find(',', begin), all.size());
+                if (end > begin) {
+                    auto bytes = decode_b64(all.substr(begin, end - begin));
+                    if (bytes.empty())
+                        throw BadParamError("ref_images_b64", "a reference picture did not decode from base64", 0);
+                    if (g.ref_images.size() == GenerateParams::kMaxRefImages)
+                        throw BadParamError("ref_images_b64", "at most " +
+                            std::to_string(GenerateParams::kMaxRefImages) + " reference pictures", 0);
+                    g.ref_images.emplace_back(std::move(bytes));
                 }
+                begin = end + 1;
             }
-            g.init_mask = std::move(out);
         }
     }
     g.inpaint_fill              = std::clamp(get_or<int>(q, "inpaint_fill", 0), 0, 3);

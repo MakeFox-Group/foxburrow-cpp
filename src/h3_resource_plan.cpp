@@ -265,6 +265,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         << ':' << cpu.pack.lat_w << ':' << cpu.pack.audio_t << ':' << cpu.pack.has_visual_cond
         << ':' << cpu.pack.has_audio_cond << ":keyframes:" << cpu.keyframes.size();
     for (const auto& frame : cpu.keyframes) tensor_key(frame);
+    key << ":references:" << cpu.references.size() << ':' << cpu.pack.ref_rows;
+    for (const auto& reference : cpu.references) tensor_key(reference);
     tensor_key(cpu.condition_noise); tensor_key(cpu.video_noise); tensor_key(cpu.audio_noise);
     // FPS controls the mandatory resident-only <=5s alternatives. Runtime
     // settings change operators, cache storage and streaming representations;
@@ -458,6 +460,13 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 auto noise = cpu.condition_noise.to(meta, row.scalar_type());
                 rows.push_back(row * MinimaxH3Geom::kVisualCondTimestep + noise * (1.0 - MinimaxH3Geom::kVisualCondTimestep));
             }
+            // The ref2va references, as stage_image_encode runs them.
+            for (std::size_t i = 0; i < cpu.references.size(); ++i) {
+                auto encoded = model->encode(cpu.references[i].to(meta));
+                auto row = minimax_h3_patchify_video(encoded.to(torch::kFloat32), config);
+                auto noise = cpu.reference_noise.at(i).to(meta, row.scalar_type());
+                rows.push_back(row * MinimaxH3Geom::kVisualCondTimestep + noise * (1.0 - MinimaxH3Geom::kVisualCondTimestep));
+            }
             auto output = rows.size() == 1 ? rows.front() : torch::cat(rows, 0);
             finish_trace(plan, trace, {output});
             plan.initial_h2d_bytes = plan.resident_weights_bytes;
@@ -568,7 +577,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             H3VedaCtx veda;
             if (runtime_tuning().h3_veda_for(req.model)) {
                 H3VedaGeometry vg;
-                vg.seq_len = pack.total; vg.text_len = pack.text_len; vg.cond_rows = pack.cond_rows;
+                vg.seq_len = pack.total; vg.text_len = pack.text_len; vg.cond_rows = pack.cond_rows - pack.ref_rows;
                 vg.video_start = pack.video_start; vg.lat_t = geometry.lat_t;
                 vg.grid_h = geometry.lat_h / config.patch_h; vg.grid_w = geometry.lat_w / config.patch_w;
                 (void)h3_veda_prepare(veda, h3_dir() / runtime_tuning().h3_veda_predictor, vg,

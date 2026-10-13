@@ -85,6 +85,10 @@ struct PreparedH3Inputs {
     // Removing the LRU entry cannot turn an admitted hit into an encoder load.
     std::optional<H3TextEmbeddingSnapshot> cached_text;
     std::vector<torch::Tensor> keyframes;
+    // ref2va reference pictures, [1, 3, h, w] in [-1, 1], each at its own size,
+    // and the condition noise of each ([rows, patch_dim]).
+    std::vector<torch::Tensor> references;
+    std::vector<torch::Tensor> reference_noise;
     MinimaxH3Pack pack;
     torch::Tensor video_noise, audio_noise, condition_noise;
     std::vector<double> sigmas;

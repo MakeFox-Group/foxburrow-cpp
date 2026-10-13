@@ -3638,7 +3638,10 @@ MinimaxH3StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ct
         return static_cast<int>(stages.size()) - 1;
     };
 
-    const bool fl2va = !g.params().init_image.empty() || !g.params().end_image.empty();
+    // Keyframes (fl2va) and reference pictures (ref2va) are both encoded by the
+    // image stage into the conditioning rows the DiT consumes.
+    const bool fl2va = !g.params().init_image.empty() || !g.params().end_image.empty()
+                    || !g.params().ref_images.empty();
 
     auto text_stage = std::make_shared<H3TextEncodeStage>(
         jid, "h3_text_encode", g.sched_class(), mk(ModelSubkind::H3Text), 1);

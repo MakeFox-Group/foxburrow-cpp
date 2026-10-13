@@ -809,12 +809,14 @@ void GenerateJob::fund_request_storage() {
     fund_encoded_image(params_.init_image, type);
     fund_encoded_image(params_.end_image, type);
     fund_encoded_image(params_.init_mask, type);
+    for (auto& image : params_.ref_images) fund_encoded_image(image, type);
 }
 
 void GenerateJob::release_request_storage() noexcept {
     params_.init_image.release_storage();
     params_.end_image.release_storage();
     params_.init_mask.release_storage();
+    for (auto& image : params_.ref_images) image.release_storage();
 }
 
 bool GenerateJob::stage_consumes_request_storage(

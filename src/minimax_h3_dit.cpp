@@ -1033,8 +1033,12 @@ MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg,
                                    int64_t lat_t, int64_t lat_h, int64_t lat_w,
                                    int64_t audio_t,
                                    const std::vector<int64_t>& keyframe_frames,
-                                   int64_t frame_count, torch::Device device) {
+                                   int64_t frame_count, torch::Device device,
+                                   const std::vector<std::array<int64_t, 2>>& ref_grids) {
     MinimaxH3Pack p;
+    // References pack between the text and the targets, one time unit each, so
+    // the target timeline (and a keyframe's anchor on it) starts after them.
+    const double origin = static_cast<double>(text_len) + static_cast<double>(ref_grids.size());
     auto [frame, w_axis] = frame_grid(lat_h, lat_w, cfg.patch_h, cfg.patch_w);
     const int64_t frame_rows = frame.size(0);
     const double w_low  = w_axis[0].item<double>();
@@ -1073,9 +1077,9 @@ MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg,
     for (int64_t pixel_index : keyframe_frames) {
         double cond_t;
         if (pixel_index == 0) {
-            cond_t = static_cast<double>(text_len);
+            cond_t = origin;
         } else if (frame_count > 0 && pixel_index == frame_count - 1) {
-            cond_t = static_cast<double>(text_len) + span_sum - kFrameRescale;
+            cond_t = origin + span_sum - kFrameRescale;
         } else {
             throw std::runtime_error(
                 "minimax-h3: only the first and last frame can anchor a keyframe "
@@ -1089,9 +1093,25 @@ MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg,
         add_rows(kTagVideo, kTVisualCond, frame_rows);
         p.cond_rows += frame_rows;
     }
-    p.has_visual_cond = !keyframe_frames.empty();
 
-    const double cursor = static_cast<double>(text_len);
+    // --- ref2va reference pictures ---
+    // One block each, on the picture's own area-normalised grid, all rows at
+    // the block's place on the time axis. Video modality, pinned like a
+    // keyframe: a reference is never denoised.
+    for (std::size_t i = 0; i < ref_grids.size(); ++i) {
+        auto ref_frame = frame_grid(ref_grids[i][0], ref_grids[i][1], cfg.patch_h, cfg.patch_w).first;
+        const int64_t rows = ref_frame.size(0);
+        auto rg = nn::construction_empty({rows, 3}, torch::TensorOptions().dtype(torch::kFloat64));
+        rg.index_put_({torch::indexing::Slice(), 0}, static_cast<double>(text_len) + static_cast<double>(i));
+        rg.index_put_({torch::indexing::Slice(), torch::indexing::Slice(1, 3)}, ref_frame);
+        pos.push_back(rg);
+        add_rows(kTagVideo, kTVisualCond, rows);
+        p.cond_rows += rows;
+        p.ref_rows += rows;
+    }
+    p.has_visual_cond = p.cond_rows > 0;
+
+    const double cursor = origin;
 
     // --- target audio, then target video: always the last two segments ---
     p.audio_start = text_len + p.cond_rows;

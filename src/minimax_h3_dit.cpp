@@ -1861,6 +1861,8 @@ void MinimaxH3DiTImpl::clear_loras() {
         b->mlp->fc1->loras.clear();
         b->mlp->fc2->loras.clear();
     }
+    for (auto* layer : {&condition_proj, &video_patch_proj, &audio_patch_proj, &video_out, &audio_out})
+        (*layer)->loras.clear();
     // The VDN default adapter is architecture, not stack: put it back.
     for (auto& [lin, rec] : vdn_loras_) (*lin)->loras.push_back(rec);
 }
@@ -1900,6 +1902,21 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
         add(b + "attn.out_proj", blk->attn->out_proj);
         add(b + "mlp.fc1",       blk->mlp->fc1);
         add(b + "mlp.fc2",       blk->mlp->fc2);
+    }
+    // The rest of the model's linears, by the names ComfyUI gives them (its
+    // LoRA key map takes every "<module>.weight" of the model): the patch and
+    // text projections in, and the two heads out. The projections of the
+    // latents and both heads are the checkpoint's fp32 island, so an adapter
+    // on one of them is held in fp32 too. (The time embedder is not here: the
+    // curve-form checkpoint has none, and the adaLN adapters above are how a
+    // LoRA reaches the modulation.)
+    std::unordered_set<nn::Linear*> fp32_layers;
+    add("condition_proj", condition_proj);
+    for (auto [name, layer] : std::initializer_list<std::pair<const char*, nn::Linear*>>{
+             {"video_patch_proj", &video_patch_proj}, {"audio_patch_proj", &audio_patch_proj},
+             {"final_layer.video_out", &video_out}, {"final_layer.audio_out", &audio_out}}) {
+        add(name, *layer);
+        fp32_layers.insert(layer);
     }
 
     int applied = 0, unmatched = 0, skipped = 0;
@@ -1956,9 +1973,10 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
         auto it = map.find(h3_canon(base));
         if (it == map.end()) { plain_stems.insert(base); ++unmatched; continue; }
 
-        auto A = transfer_prepared_tensor(f.materialize(key).to(dtype), device);      // [r, in]
-        auto B = transfer_prepared_tensor(f.materialize(*up).to(dtype), device);      // [out, r]
         nn::Linear& lin = *it->second;
+        const auto factor_dtype = fp32_layers.count(it->second) ? torch::kFloat32 : dtype;
+        auto A = transfer_prepared_tensor(f.materialize(key).to(factor_dtype), device);      // [r, in]
+        auto B = transfer_prepared_tensor(f.materialize(*up).to(factor_dtype), device);      // [out, r]
         // Shape gate. At-output LoRA adds into the GEMM's result, so a B whose
         // rows do not match the layer's output width would either throw deep in
         // the forward or, worse, broadcast. Factors that do not fit the
@@ -1992,7 +2010,8 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
         [&](const std::string& stem) -> nn::Linear* {
             if (adaln_map.count(h3_canon(stem))) return nullptr;
             auto it = map.find(h3_canon(stem));
-            return it == map.end() ? nullptr : it->second;
+            // (a full delta is built in the model's dtype: not for the fp32 layers)
+            return it == map.end() || fp32_layers.count(it->second) ? nullptr : it->second;
         }, "minimax-h3", unmatched);
     applied += lyco;
 
@@ -2000,10 +2019,12 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
     spdlog::info("[minimax-h3] LoRA: {} modules attached ({} adaLN curve-mode, {} full-delta), "
                  "{} unmatched, {} skipped (scale {:.3f})",
                  applied, adaln_hits, lyco, unmatched, skipped, scale);
+    // (Normal for a style, character or motion LoRA, which trains the blocks'
+    // linears only. A step-distilled one co-adapts its backbone and modulation,
+    // and applied without its adaLN adapters leaves a structured artefact on
+    // every generated frame.)
     if (adaln_hits == 0)
-        spdlog::warn("[minimax-h3] LoRA carries NO adaLN adapters. A step-distilled "
-                     "LoRA co-adapts its backbone and modulation; applying only the "
-                     "backbone leaves a structured artefact on every generated frame.");
+        spdlog::info("[minimax-h3] LoRA carries no adaLN adapters");
     if (applied == 0)
         spdlog::warn("[minimax-h3] LoRA matched NOTHING — check the key convention");
     return applied;

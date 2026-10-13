@@ -187,7 +187,9 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        kohya keys and classified as LoRAs. Each was cached as "unknown".
 //   "8"  A diffusers "transformer.*" LoRA whose only SD-looking keys are its
 //        "text_encoder.*" ones stays unknown ("7" called it an SDXL LoRA).
-static constexpr const char* kClassifierVersion = "8";
+//   "9"  An H3 LoRA in kohya's spelling (lora_unet_blocks_N_attn_qkv_proj...)
+//        is an H3 LoRA: it was stamped arch=anima and refused on every H3 job.
+static constexpr const char* kClassifierVersion = "9";
 static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::Unknown, "unknown"}, {ModelKind::SDXLCheckpoint, "sdxl"},
     {ModelKind::SD15Checkpoint, "sd15"}, {ModelKind::LoRA, "lora"},
@@ -558,6 +560,25 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
         {
             h3_lora_keys = true;
         }
+        // The same modules in kohya's spelling (lora_unet_blocks_0_attn_qkv_proj
+        // .lora_down.weight): five of the first sixteen H3 LoRAs in the library
+        // are written this way. Their "lora_unet_blocks_<digit>" is also what
+        // the Anima test below goes by, so the module name decides: Cosmos has
+        // q_proj / k_proj / v_proj / output_proj under self_attn and cross_attn
+        // and layer1 / layer2 under mlp, never these four.
+        if ((k.rfind("lora_unet_blocks_", 0) == 0 ||
+             k.rfind("lora_unet_token_refiner_blocks_", 0) == 0) &&
+            (k.find(".lora_down.weight") != std::string::npos ||
+             k.find(".lora_up.weight")   != std::string::npos ||
+             k.find(".lora_A.weight")    != std::string::npos ||
+             k.find(".lora_B.weight")    != std::string::npos) &&
+            (k.find("_attn_qkv_proj.") != std::string::npos ||
+             k.find("_attn_out_proj.") != std::string::npos ||
+             k.find("_mlp_fc1.")       != std::string::npos ||
+             k.find("_mlp_fc2.")       != std::string::npos))
+        {
+            h3_lora_keys = true;
+        }
 
         // ---- LTX-2.3 DiT LoRA ----
         // Two spellings in the wild, both of which LtxDiTImpl::apply_lora's
@@ -697,6 +718,18 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
         return;
     }
 
+    // ---- MiniMax-H3 DiT LoRA ----
+    // PEFT spelling sets neither has_lora_keys nor has_unet_keys, so without
+    // this it lands on Unknown and never reaches the bot at all. BEFORE the
+    // Anima branches: an H3 LoRA in kohya's spelling begins
+    // "lora_unet_blocks_<digit>" as an Anima one does, and h3_lora_keys is the
+    // test that reads the module names (no Cosmos LoRA has them).
+    if (h3_lora_keys && !has_unet_keys) {
+        out.kind = ModelKind::LoRA;
+        out.lora_arch = "h3";
+        return;
+    }
+
     // ---- Anima (Cosmos DiT) LoRA — a `lora_unet_` LoRA whose modules are Cosmos DiT
     // (adaln_modulation / {self,cross}_attn_*_proj). MUST precede the generic
     // has_lora_keys → SDXL fallback below, which would otherwise stamp it arch=sdxl and
@@ -724,16 +757,6 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     if (ltx_lora_keys && !has_unet_keys) {
         out.kind = ModelKind::LoRA;
         out.lora_arch = "ltx";
-        return;
-    }
-
-    // ---- MiniMax-H3 DiT LoRA ----
-    // Same reasoning as the two branches above: PEFT spelling sets neither
-    // has_lora_keys nor has_unet_keys, so without this it lands on Unknown and
-    // never reaches the bot at all.
-    if (h3_lora_keys && !has_unet_keys) {
-        out.kind = ModelKind::LoRA;
-        out.lora_arch = "h3";
         return;
     }
 

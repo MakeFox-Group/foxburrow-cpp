@@ -940,7 +940,8 @@ std::vector<PromptChunk> build_chunks(
     // An embedding's slots go in together: when the chunk has no room for all
     // of them, it is closed first (A1111: "if len(chunk.tokens) + emb_len >
     // chunk_length: next_chunk()"). The token under a slot is never read, its
-    // embedding is replaced; the comma keeps the chunk's comma search unmoved.
+    // embedding is replaced; it is 0, which is no comma, so the chunk's comma
+    // search never splits inside an embedding.
     auto add_embedding = [&](int index, float weight) {
         const int count = embeddings[static_cast<std::size_t>(index)].vectors;
         if (static_cast<int>(cur_tokens.size()) + count > kContent) finalize();

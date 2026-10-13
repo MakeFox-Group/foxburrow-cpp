@@ -185,7 +185,9 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        text_encoder.* / text_encoder_2.*, the attention-processor form),
 //        SimpleTuner's lycoris_* and kohya's oft_unet_* are normalised to
 //        kohya keys and classified as LoRAs. Each was cached as "unknown".
-static constexpr const char* kClassifierVersion = "7";
+//   "8"  A diffusers "transformer.*" LoRA whose only SD-looking keys are its
+//        "text_encoder.*" ones stays unknown ("7" called it an SDXL LoRA).
+static constexpr const char* kClassifierVersion = "8";
 static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::Unknown, "unknown"}, {ModelKind::SDXLCheckpoint, "sdxl"},
     {ModelKind::SD15Checkpoint, "sd15"}, {ModelKind::LoRA, "lora"},
@@ -248,6 +250,8 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     bool has_sdxl_label_emb = false;
     bool has_sd15_cond_stage = false;
     bool has_lora_te2 = false;   // a second text encoder (CLIP-G) => dual-encoder SDXL, never SD1.5
+    bool has_lora_unet = false;  // an SD-family UNet module, under any of its spellings
+    bool transformer_lora = false;   // diffusers "transformer.*": a DiT family's LoRA (Flux, SD3, ...)
     int lora_cross_attn_context_dim = -1;
 
     // Z-Image discriminators:
@@ -308,6 +312,7 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
         if (it.key() == "__metadata__") continue;
         const auto comfy = comfy_lora_key_to_kohya(it.key());
         const std::string& k = comfy ? *comfy : it.key();
+        if (k.rfind("transformer.", 0) == 0) transformer_lora = true;
         if (k == "v_pred")  out.sdxl_v_pred = true;
         if (k == "ztsnr")   out.sdxl_ztsnr = true;
 
@@ -326,6 +331,7 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
             k.rfind("lora_te_",  0) == 0)
         {
             has_lora_keys = true;
+            if (k.rfind("lora_unet_", 0) == 0) has_lora_unet = true;
             // A second text encoder (CLIP-G) only exists in dual-encoder SDXL; SD1.5 LoRAs never
             // carry lora_te2_ keys. Definitive SDXL signal on its own.
             if (k.rfind("lora_te2_", 0) == 0) has_lora_te2 = true;
@@ -339,6 +345,7 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
             // (the down factor under each of its spellings: kohya, PEFT, diffusers)
             if (k.find("attn2_to_k.lora_down.weight") != std::string::npos ||
                 k.find("attn2_to_k.lora_A.weight") != std::string::npos ||
+                k.find("attn2_to_k.lora_A.default.weight") != std::string::npos ||
                 k.find("attn2_to_k.lora.down.weight") != std::string::npos ||
                 k.find("attn2_to_k.lora_linear_layer.down.weight") != std::string::npos)
             {
@@ -727,6 +734,15 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     if (h3_lora_keys && !has_unet_keys) {
         out.kind = ModelKind::LoRA;
         out.lora_arch = "h3";
+        return;
+    }
+
+    // A diffusers-trained LoRA of a DiT family this daemon has no baker for
+    // (Flux, SD3) spells its CLIP-L "text_encoder.*", which the SD families
+    // share: with no SD UNet module beside it, that is not an SD LoRA.
+    if (has_lora_keys && !has_unet_keys && transformer_lora && !has_lora_unet) {
+        out.kind = ModelKind::Unknown;
+        unknown_reason = "LoRA of a transformer family with no supported key layout";
         return;
     }
 

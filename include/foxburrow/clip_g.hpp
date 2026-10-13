@@ -95,8 +95,12 @@ struct CLIPGEncoderImpl : torch::nn::Module {
     // Returns a pair:
     //   .first  = sequence hidden state at `return_layer` (e.g. -2 penultimate for SDXL)
     //   .second = pooled feature (1280-d), from last layer + ln_final + select(EOS) + text_projection.
+    //
+    // `keep` / `replace`: a textual-inversion embedding's vectors in place of
+    // some token embeddings, as in CLIPLEncoderImpl::forward.
     std::pair<torch::Tensor, torch::Tensor>
-    forward(const torch::Tensor& input_ids, int return_layer = -2);
+    forward(const torch::Tensor& input_ids, int return_layer = -2,
+            const torch::Tensor& keep = {}, const torch::Tensor& replace = {});
 
     // The same for a training step: the EOS row is selected by `eos_mask`, a
     // one-hot [B, T, 1] in the activation dtype built on the host from the

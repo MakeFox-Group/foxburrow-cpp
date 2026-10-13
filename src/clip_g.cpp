@@ -129,9 +129,11 @@ CLIPGEncoderImpl::CLIPGEncoderImpl(int hidden_size, int num_heads, int ffn_size,
 }
 
 std::pair<torch::Tensor, torch::Tensor>
-CLIPGEncoderImpl::forward(const torch::Tensor& input_ids, int return_layer) {
+CLIPGEncoderImpl::forward(const torch::Tensor& input_ids, int return_layer,
+                          const torch::Tensor& keep, const torch::Tensor& replace) {
     const auto T = input_ids.size(-1);
     auto x = token_embedding->forward(input_ids);
+    if (replace.defined()) x = x * keep + replace;
     // positional_embedding is shape [max_pos, hidden]; broadcast over batch.
     x = x + positional_embedding.slice(0, 0, T).unsqueeze(0);
 

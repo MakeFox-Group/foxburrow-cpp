@@ -144,6 +144,19 @@ std::string prompt_weight_overflow(float weight, double cfg_scale);
 struct PromptChunk {
     std::vector<int32_t> tokens;   // size 77
     std::vector<float>   weights;  // size 77
+    // Slots whose token embedding is replaced by a textual-inversion vector:
+    // row `row` of embedding number `embedding` (an index into the list
+    // build_chunks was given) goes in at `slot`. Empty for a prompt that names
+    // no embedding, which is nearly every prompt.
+    struct Override { int slot = 0; int embedding = 0; int row = 0; };
+    std::vector<Override> overrides;
+};
+
+// A textual-inversion embedding a prompt can name: the name as this tokenizer
+// encodes it, and how many vectors (token slots) the embedding fills.
+struct PromptEmbedding {
+    std::vector<int32_t> name_ids;
+    int vectors = 0;
 };
 
 // Hard ceiling on 77-token chunks per prompt (~9,600 content tokens, tens of KB
@@ -161,9 +174,16 @@ enum class PadTokenPolicy {
 
 // Convert an A1111-parsed prompt to 77-token chunks. BREAK forces a boundary.
 // At chunk boundary, BOS/EOS are re-attached. Pad rule per encoder choice.
+//
+// Where the prompt's tokens spell the name of one of `embeddings`, the name is
+// replaced by as many slots as the embedding has vectors, each recorded in the
+// chunk's `overrides` (A1111 sd_hijack_clip: the name is matched on tokens,
+// its slots take the surrounding emphasis, and an embedding is never split
+// across two chunks).
 std::vector<PromptChunk> build_chunks(
     const std::vector<PromptFragment>& fragments,
     const ClipBPE& bpe,
-    PadTokenPolicy pad_policy);
+    PadTokenPolicy pad_policy,
+    const std::vector<PromptEmbedding>& embeddings = {});
 
 }  // namespace foxburrow

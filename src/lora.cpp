@@ -2178,6 +2178,9 @@ void report_unapplied_lora_modules(
         // or on_input is not something that could have been applied.
         std::set<std::string> modules;
         for (const auto& key : bag->keys()) {
+            // A bundled textual-inversion embedding is no module of the model:
+            // the prompt preparation reads it (sdxl_bundled_embeddings).
+            if (key.rfind("bundle_emb.", 0) == 0) continue;
             auto stem = stem_of(key, scalar);
             if (!scalar) modules.insert(std::move(stem));
         }
@@ -2995,6 +2998,7 @@ SDXLCheckpoint bake_loras_into_weights(
                  "cast", bs.stage_ns.load() * kNsToMs, bs.thread_ns.load() * kNsToMs,
                  ms > 0.0 ? (bs.thread_ns.load() * kNsToMs) / ms : 0.0,
                  bs.touched.load(), bs.modules.load());
+    baked.prompt_embeddings = sdxl_bundled_embeddings(stack);
     return baked;
 }
 

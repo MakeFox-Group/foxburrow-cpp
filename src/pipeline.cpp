@@ -40,6 +40,10 @@
 #include <spdlog/spdlog.h>
 #include <spdlog/fmt/fmt.h>
 
+#include "foxburrow/weight_source.hpp"
+#include "foxburrow/weights.hpp"
+
+#include <set>
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -189,15 +193,69 @@ void require_computable_guidance(const GenerateParams& req) {
     require_computable_weights(parts, req.cfg_scale);
 }
 
+std::shared_ptr<const std::vector<SdxlPromptEmbedding>> sdxl_bundled_embeddings(
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack) {
+    constexpr std::string_view kPrefix = "bundle_emb.";
+    auto found = std::make_shared<std::vector<SdxlPromptEmbedding>>();
+    std::set<std::string> seen;
+    for (const auto& [bag, scale] : stack) {
+        (void)scale;   // an embedding is a word, not a strength: the LoRA's weight does not scale it
+        if (!bag) continue;
+        const WeightSource source(*bag);
+        for (const auto& key : bag->keys()) {
+            constexpr std::string_view kLeft = ".clip_l";
+            if (key.compare(0, kPrefix.size(), kPrefix) != 0 || key.size() <= kPrefix.size() + kLeft.size() ||
+                key.compare(key.size() - kLeft.size(), kLeft.size(), kLeft) != 0) continue;
+            const auto name = key.substr(kPrefix.size(), key.size() - kPrefix.size() - kLeft.size());
+            if (!seen.insert(name).second) continue;
+            const std::string right_key = std::string(kPrefix) + name + ".clip_g";
+            if (!source.get(right_key)) {
+                spdlog::warn("[lora] bundled embedding '{}' of '{}' has no CLIP-G vectors (not an SDXL embedding); left out",
+                             name, bag->label());
+                continue;
+            }
+            SdxlPromptEmbedding embedding;
+            embedding.name = name;
+            const auto left = source.materialize(key), right = source.materialize(right_key);
+            // A bag that describes the file without holding it has shapes and
+            // no values: an embedding read from one would be noise.
+            if (left.is_meta() || right.is_meta())
+                throw std::logic_error("bundled embedding '" + name + "' of '" + bag->label() +
+                                       "' was offered to prompt preparation without its values");
+            embedding.clip_l = left.to(torch::kCPU, torch::kFloat32).contiguous();
+            embedding.clip_g = right.to(torch::kCPU, torch::kFloat32).contiguous();
+            if (embedding.clip_l.dim() != 2 || embedding.clip_g.dim() != 2 || embedding.clip_l.size(1) != 768 ||
+                embedding.clip_g.size(1) != 1280 || embedding.clip_l.size(0) != embedding.clip_g.size(0) ||
+                embedding.clip_l.size(0) < 1) {
+                spdlog::warn("[lora] bundled embedding '{}' of '{}' does not fit SDXL's two encoders ({} / {}); left out",
+                             name, bag->label(), c10::str(embedding.clip_l.sizes()), c10::str(embedding.clip_g.sizes()));
+                continue;
+            }
+            spdlog::info("[lora] '{}' bundles the embedding '{}' ({} vector(s)): a prompt that names it uses it",
+                         bag->label(), name, embedding.clip_l.size(0));
+            found->push_back(std::move(embedding));
+        }
+    }
+    return found->empty() ? nullptr : found;
+}
+
 std::shared_ptr<const PreparedSdxlPrompts> prepare_sdxl_prompts_host(
-    const GenerateParams& req, const ClipBPE& tokenizer, bool weights_used) {
+    const GenerateParams& req, const ClipBPE& tokenizer, bool weights_used,
+    std::shared_ptr<const std::vector<SdxlPromptEmbedding>> embeddings) {
     auto prepared = std::make_shared<PreparedSdxlPrompts>();
+    // The names as this tokenizer spells them: the prompt is searched in tokens.
+    std::vector<PromptEmbedding> named;
+    if (embeddings)
+        for (const auto& embedding : *embeddings)
+            named.push_back({tokenizer.encode(embedding.name), static_cast<int>(embedding.clip_l.size(0))});
     const auto add = [&](const std::string& text) {
         if (prepared->by_text.count(text)) return;
         const auto fragments = parse_attention(text);
         auto& entry = prepared->by_text[text];
-        entry.clip_l = build_chunks(fragments, tokenizer, PadTokenPolicy::EOS);
-        entry.clip_g = build_chunks(fragments, tokenizer, PadTokenPolicy::Zero);
+        entry.clip_l = build_chunks(fragments, tokenizer, PadTokenPolicy::EOS, named);
+        entry.clip_g = build_chunks(fragments, tokenizer, PadTokenPolicy::Zero, named);
+        for (const auto& chunk : entry.clip_l)
+            if (!chunk.overrides.empty()) { entry.embeddings = embeddings; break; }
         if (entry.clip_l.size() != entry.clip_g.size() || entry.clip_l.empty())
             throw std::logic_error("CLIP preparation chunk layout mismatch");
     };
@@ -282,17 +340,48 @@ torch::Tensor ids_to_tensor(const std::vector<int32_t>& ids, torch::Device devic
     return transfer_prepared_tensor(t, device);
 }
 
+// The two tensors that put a chunk's textual-inversion vectors in place of
+// its token embeddings: `keep` [1, 77, 1] is 0 at an overridden slot and 1
+// elsewhere, `replace` [1, 77, hidden] holds the vector there and 0 elsewhere,
+// so the encoder computes embedding * keep + replace. Undefined when the chunk
+// overrides nothing. Built on the host and sent once per chunk.
+struct ChunkOverride {
+    torch::Tensor keep, replace;
+};
+ChunkOverride chunk_override(const PromptChunk& chunk, const std::vector<SdxlPromptEmbedding>* embeddings,
+                             bool clip_g, torch::Device device, c10::ScalarType dtype) {
+    if (chunk.overrides.empty()) return {};
+    if (!embeddings) throw std::logic_error("prompt chunk overrides have no embeddings");
+    const auto slots = static_cast<int64_t>(chunk.tokens.size());
+    const int64_t hidden = clip_g ? 1280 : 768;
+    auto keep = torch::ones({1, slots, 1}, torch::kFloat32);
+    auto replace = torch::zeros({1, slots, hidden}, torch::kFloat32);
+    for (const auto& entry : chunk.overrides) {
+        const auto& embedding = embeddings->at(static_cast<std::size_t>(entry.embedding));
+        const auto& vectors = clip_g ? embedding.clip_g : embedding.clip_l;
+        keep[0][entry.slot][0] = 0.0f;
+        replace[0][entry.slot].copy_(vectors[entry.row]);
+    }
+    return {transfer_prepared_tensor(keep.to(dtype), device), transfer_prepared_tensor(replace.to(dtype), device)};
+}
+
 // Run CLIP-L over a chunk; returns penultimate hidden state [1, 77, 768].
-torch::Tensor encode_clip_l_chunk(CLIPLEncoder& clip, const PromptChunk& chunk, torch::Device device) {
+torch::Tensor encode_clip_l_chunk(CLIPLEncoder& clip, const PromptChunk& chunk, torch::Device device,
+                                  const std::vector<SdxlPromptEmbedding>* embeddings) {
     auto input_ids = ids_to_tensor(chunk.tokens, device);
-    return clip->forward(input_ids, /*return_layer=*/-2);
+    const auto override = chunk_override(chunk, embeddings, /*clip_g=*/false, device,
+                                         clip->embeddings->token_embedding->weight.scalar_type());
+    return clip->forward(input_ids, /*return_layer=*/-2, override.keep, override.replace);
 }
 
 // Run CLIP-G over a chunk; returns {penultimate [1,77,1280], pooled [1,1280]}.
 std::pair<torch::Tensor, torch::Tensor>
-encode_clip_g_chunk(CLIPGEncoder& clip, const PromptChunk& chunk, torch::Device device) {
+encode_clip_g_chunk(CLIPGEncoder& clip, const PromptChunk& chunk, torch::Device device,
+                    const std::vector<SdxlPromptEmbedding>* embeddings) {
     auto input_ids = ids_to_tensor(chunk.tokens, device);
-    return clip->forward(input_ids, /*return_layer=*/-2);
+    const auto override = chunk_override(chunk, embeddings, /*clip_g=*/true, device,
+                                         clip->token_embedding->weight.scalar_type());
+    return clip->forward(input_ids, /*return_layer=*/-2, override.keep, override.replace);
 }
 
 // A1111 "EmphasisOriginal": scale token embeddings by per-token weights, then
@@ -421,8 +510,8 @@ EncodedSide encode_prepared_prompt(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
     torch::Tensor first_pooled;
 
     for (int i = 0; i < N; ++i) {
-        auto z_l = encode_clip_l_chunk(clip_l, chunks_l[i], device);
-        auto [z_g, p_g] = encode_clip_g_chunk(clip_g, chunks_g[i], device);
+        auto z_l = encode_clip_l_chunk(clip_l, chunks_l[i], device, prepared.embeddings.get());
+        auto [z_g, p_g] = encode_clip_g_chunk(clip_g, chunks_g[i], device, prepared.embeddings.get());
         z_l = apply_emphasis(z_l, chunks_l[i].weights);
         z_g = apply_emphasis(z_g, chunks_g[i].weights);
         l_pieces.push_back(z_l);

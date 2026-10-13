@@ -325,14 +325,23 @@ public:
         h = pointwise(mlp(norm(h, weights, name + (g ? ".ln_2" : ".layer_norm2")), weights, name + ".mlp", g));
         return h;
     }
-    std::pair<PlannedValue, PlannedValue> encode(bool g, std::int64_t tokens) {
+    // `overridden`: the chunk puts textual-inversion vectors in place of some
+    // token embeddings (pipeline.cpp chunk_override): two more tensors that
+    // live for the whole pass, and a multiply and an add on the embeddings.
+    std::pair<PlannedValue, PlannedValue> encode(bool g, std::int64_t tokens, bool overridden) {
         const auto& weights = g ? right : left;
         const auto& embedding = weight(weights, g ? "token_embedding.weight" : "embeddings.token_embedding.weight");
         const auto hidden = embedding[1];
         const auto ids = memory.tensor({1, tokens}, c10::kLong);
+        PlannedValue keep, replace;
+        if (overridden) {
+            keep = memory.tensor({1, tokens, 1}, dtype);
+            replace = memory.tensor({1, tokens, hidden}, dtype);
+        }
         PlannedValue positions;
         if (!g) positions = memory.tensor({tokens}, c10::kLong);
         auto x = memory.tensor({1, tokens, hidden}, dtype);
+        if (overridden) x = pointwise(pointwise(x));
         if (g) x = pointwise(x);
         else {
             const auto pos_embed = memory.like(x);
@@ -388,8 +397,8 @@ public:
             const auto count = static_cast<std::int64_t>(prepared.clip_l[i].tokens.size());
             if (count != 77 || prepared.clip_g[i].tokens.size() != static_cast<std::size_t>(count))
                 throw std::logic_error("CLIP prepared chunk differs from positional embedding geometry");
-            auto l = encode(false, count).first;
-            auto [g, p] = encode(true, count);
+            auto l = encode(false, count, !prepared.clip_l[i].overrides.empty()).first;
+            auto [g, p] = encode(true, count, !prepared.clip_g[i].overrides.empty());
             l = emphasis(l); g = emphasis(g);
             left_pieces.push_back(l); right_pieces.push_back(g);
             if (!i) pooled = p;

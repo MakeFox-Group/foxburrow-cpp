@@ -80,7 +80,13 @@ struct CLIPLEncoderImpl : torch::nn::Module {
     // return_layer:
     //   -1 → last hidden state (with final_layer_norm applied)
     //   -2 → penultimate hidden state (SDXL default, no final_layer_norm)
-    torch::Tensor forward(const torch::Tensor& input_ids, int return_layer = -2);
+    //
+    // `keep` / `replace`: a textual-inversion embedding's vectors in place of
+    // some token embeddings, as embedding * keep + replace (keep [B, T, 1],
+    // replace [B, T, hidden], both in the embedding's dtype). Undefined, as
+    // for nearly every prompt, leaves the token embeddings alone.
+    torch::Tensor forward(const torch::Tensor& input_ids, int return_layer = -2,
+                          const torch::Tensor& keep = {}, const torch::Tensor& replace = {});
 
     CLIPLEmbeddings embeddings{nullptr};
     CLIPLEncoderInner encoder{nullptr};

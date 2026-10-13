@@ -98,13 +98,15 @@ CLIPLEncoderImpl::CLIPLEncoderImpl(int hidden_size, int num_heads, int ffn_size,
         foxburrow::nn::LayerNorm(static_cast<int64_t>(hidden_size), 1e-5));
 }
 
-torch::Tensor CLIPLEncoderImpl::forward(const torch::Tensor& input_ids, int return_layer) {
+torch::Tensor CLIPLEncoderImpl::forward(const torch::Tensor& input_ids, int return_layer,
+                                        const torch::Tensor& keep, const torch::Tensor& replace) {
     const auto T = input_ids.size(-1);
     auto positions = torch::arange(T, torch::TensorOptions().dtype(torch::kLong).device(input_ids.device()));
     positions = positions.unsqueeze(0).expand_as(input_ids);
 
-    auto h = embeddings->token_embedding   ->forward(input_ids)
-           + embeddings->position_embedding->forward(positions);
+    auto tokens = embeddings->token_embedding->forward(input_ids);
+    if (replace.defined()) tokens = tokens * keep + replace;
+    auto h = tokens + embeddings->position_embedding->forward(positions);
 
     // return_layer counted from the end of the layer stack:
     //   -1 → after the last layer + final_layer_norm

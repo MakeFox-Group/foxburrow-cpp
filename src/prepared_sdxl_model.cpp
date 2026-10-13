@@ -123,7 +123,11 @@ void PreparedSdxlModel::prepare_image_inputs(Job& owner, const GenerateParams& r
     }
     const auto prepared = prepare_sdxl_inpaint_host(req, weights->inference_dtype);
     require_live();
-    const auto prompts = prepare_sdxl_prompts_host(req, tokenizer);
+    // The textual-inversion embeddings bundled in this request's LoRAs can be
+    // named in its prompts. They come with the baked checkpoint: the LoRA
+    // files themselves are released by now.
+    const auto prompts = prepare_sdxl_prompts_host(req, tokenizer, /*weights_used=*/true,
+        weights->checkpoint ? weights->checkpoint->prompt_embeddings : nullptr);
     require_live();
     owner.add_hold(std::const_pointer_cast<PreparedSdxlPrompts>(prompts));
     owner.add_hold(std::const_pointer_cast<PreparedInpaint>(prepared));

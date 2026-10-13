@@ -13,6 +13,21 @@
 
 namespace foxburrow {
 
+// The vectors of one textual-inversion embedding bundled in a LoRA (A1111's
+// "bundle_emb.<name>.clip_l" / ".clip_g"): host fp32, [vectors, 768] and
+// [vectors, 1280]. A prompt that names the embedding gets these in place of
+// the token embeddings of the name.
+struct SdxlPromptEmbedding {
+    std::string name;
+    torch::Tensor clip_l, clip_g;
+};
+// The embeddings bundled in the LoRAs of a stack whose bags hold their values
+// (the bake's stack). One whose two tensors do not fit SDXL's two encoders is
+// left out with a warning; when two LoRAs carry the same name the first in
+// the stack is kept. Null when there is none.
+std::shared_ptr<const std::vector<SdxlPromptEmbedding>> sdxl_bundled_embeddings(
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack);
+
 // SDXL checkpoint as a strongly-typed value: four `Weights` bags (UNet,
 // CLIP-L, CLIP-G, optional VAE) plus the scheduler-relevant metadata
 // (v_pred / ztsnr / sha256 / kohya __metadata__) we used to re-read from
@@ -71,6 +86,12 @@ struct SDXLCheckpoint : Checkpoint {
 
     bool v_pred = false;
     bool ztsnr  = false;
+
+    // The textual-inversion embeddings bundled in the LoRAs baked into this
+    // checkpoint. Kept with the bake because the LoRA files are let go once
+    // it is done, and a warm bake is reused without reading them at all.
+    // Null on a clean checkpoint and on a bake whose LoRAs bundle none.
+    std::shared_ptr<const std::vector<SdxlPromptEmbedding>> prompt_embeddings;
 
     // kohya `__metadata__` block (key/value strings). Reused by anyone who
     // would have called `SafetensorsFile::metadata()` for an SDXL primary.

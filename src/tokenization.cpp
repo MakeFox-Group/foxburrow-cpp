@@ -4,6 +4,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -833,7 +834,8 @@ std::string prompt_weight_refusal(float weight, double cfg_scale) {
 std::vector<PromptChunk> build_chunks(
     const std::vector<PromptFragment>& fragments,
     const ClipBPE& bpe,
-    PadTokenPolicy pad_policy)
+    PadTokenPolicy pad_policy,
+    const std::vector<PromptEmbedding>& embeddings)
 {
     constexpr int kContent = 75;
     constexpr int kTotal = 77;
@@ -844,11 +846,14 @@ std::vector<PromptChunk> build_chunks(
 
     std::vector<PromptChunk> chunks;
 
-    // Current chunk being filled.
+    // Current chunk being filled. `cur_source` is parallel to the tokens: the
+    // embedding and row a slot takes its vector from, or {-1, 0} for a token.
     std::vector<int32_t> cur_tokens;
     std::vector<float>   cur_weights;
+    std::vector<std::array<int, 2>> cur_source;
     cur_tokens.reserve(kContent);
     cur_weights.reserve(kContent);
+    cur_source.reserve(kContent);
 
     auto finalize = [&]() {
         PromptChunk c;
@@ -856,6 +861,8 @@ std::vector<PromptChunk> build_chunks(
         c.weights.reserve(kTotal);
         c.tokens.push_back(ClipBPE::kBOS); c.weights.push_back(1.0f);
         for (std::size_t i = 0; i < cur_tokens.size() && i < static_cast<std::size_t>(kContent); ++i) {
+            if (cur_source[i][0] >= 0)
+                c.overrides.push_back({static_cast<int>(c.tokens.size()), cur_source[i][0], cur_source[i][1]});
             c.tokens.push_back(cur_tokens[i]);
             c.weights.push_back(cur_weights[i]);
         }
@@ -868,6 +875,7 @@ std::vector<PromptChunk> build_chunks(
         chunks.push_back(std::move(c));
         cur_tokens.clear();
         cur_weights.clear();
+        cur_source.clear();
         // Bound the chunk count AS IT GROWS, not after. Chunks are the second
         // factor in the advanced-cond blow-up: the cache pads every entry up to
         // the longest entry's chunk count with real CLIP-L + CLIP-G forwards, so
@@ -912,18 +920,51 @@ std::vector<PromptChunk> build_chunks(
                     // Split: keep [0..back_idx] in current chunk, move rest to next.
                     std::vector<int32_t> spill_t(cur_tokens.begin() + back_idx + 1, cur_tokens.end());
                     std::vector<float>   spill_w(cur_weights.begin() + back_idx + 1, cur_weights.end());
+                    std::vector<std::array<int, 2>> spill_s(cur_source.begin() + back_idx + 1, cur_source.end());
                     cur_tokens.resize(back_idx + 1);
                     cur_weights.resize(back_idx + 1);
+                    cur_source.resize(back_idx + 1);
                     finalize();
                     cur_tokens = std::move(spill_t);
                     cur_weights = std::move(spill_w);
+                    cur_source = std::move(spill_s);
                 } else {
                     finalize();
                 }
             }
             cur_tokens.push_back(ids[k]);
             cur_weights.push_back(weight);
+            cur_source.push_back({-1, 0});
         }
+    };
+    // An embedding's slots go in together: when the chunk has no room for all
+    // of them, it is closed first (A1111: "if len(chunk.tokens) + emb_len >
+    // chunk_length: next_chunk()"). The token under a slot is never read, its
+    // embedding is replaced; the comma keeps the chunk's comma search unmoved.
+    auto add_embedding = [&](int index, float weight) {
+        const int count = embeddings[static_cast<std::size_t>(index)].vectors;
+        if (static_cast<int>(cur_tokens.size()) + count > kContent) finalize();
+        for (int row = 0; row < count; ++row) {
+            cur_tokens.push_back(0);
+            cur_weights.push_back(weight);
+            cur_source.push_back({index, row});
+        }
+    };
+    // The embedding whose name the tokens spell at `at`, the longest when
+    // several do; -1 when none. One that could not fit a chunk at all is
+    // left as the text it is.
+    auto embedding_at = [&](const std::vector<int32_t>& ids, std::size_t at) {
+        int found = -1;
+        std::size_t longest = 0;
+        for (std::size_t e = 0; e < embeddings.size(); ++e) {
+            const auto& name = embeddings[e].name_ids;
+            if (name.empty() || name.size() <= longest || at + name.size() > ids.size()) continue;
+            if (embeddings[e].vectors < 1 || embeddings[e].vectors > kContent) continue;
+            if (!std::equal(name.begin(), name.end(), ids.begin() + static_cast<std::ptrdiff_t>(at))) continue;
+            found = static_cast<int>(e);
+            longest = name.size();
+        }
+        return found;
     };
 
     for (const auto& frag : fragments) {
@@ -936,7 +977,23 @@ std::vector<PromptChunk> build_chunks(
         // token (this mimics A1111's behavior — fragments are concatenated).
         std::string text_to_encode = frag.text;
         auto ids = bpe.encode(text_to_encode);
-        add_run(ids, frag.weight);
+        if (embeddings.empty()) {
+            add_run(ids, frag.weight);
+            continue;
+        }
+        std::vector<int32_t> run;
+        for (std::size_t at = 0; at < ids.size();) {
+            const int found = embedding_at(ids, at);
+            if (found < 0) {
+                run.push_back(ids[at++]);
+                continue;
+            }
+            add_run(run, frag.weight);
+            run.clear();
+            add_embedding(found, frag.weight);
+            at += embeddings[static_cast<std::size_t>(found)].name_ids.size();
+        }
+        add_run(run, frag.weight);
     }
     if (!cur_tokens.empty()) finalize();
     if (chunks.empty()) {

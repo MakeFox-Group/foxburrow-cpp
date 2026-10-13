@@ -3,6 +3,7 @@
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/model_cache.hpp"
 #include "foxburrow/pipeline.hpp"
+#include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/stage_model_identity.hpp"
 #include "foxburrow/tokenization.hpp"
 #include "foxburrow/runtime_tuning.hpp"
@@ -23,6 +24,8 @@ struct SdxlFp8HostPlan;
 
 struct PreparedSdxlPrompt {
     std::vector<PromptChunk> clip_l, clip_g;
+    // What the chunks' overrides index. Null for a prompt that names none.
+    std::shared_ptr<const std::vector<SdxlPromptEmbedding>> embeddings;
 };
 struct PreparedSdxlPrompts {
     std::map<std::string, PreparedSdxlPrompt> by_text;
@@ -31,8 +34,11 @@ struct PreparedSdxlPrompts {
 // picture, and one no picture can be computed at is refused here
 // (require_computable_weights). False for prompts that are only encoded: a
 // training job's preview prompts.
+// `embeddings`: the textual-inversion embeddings the prompts may name (the
+// request's LoRAs' bundled ones); null when there are none.
 std::shared_ptr<const PreparedSdxlPrompts> prepare_sdxl_prompts_host(
-    const GenerateParams& req, const ClipBPE& tokenizer, bool weights_used = true);
+    const GenerateParams& req, const ClipBPE& tokenizer, bool weights_used = true,
+    std::shared_ptr<const std::vector<SdxlPromptEmbedding>> embeddings = nullptr);
 // The same refusal for a request, before any of its stages has done work
 // (the first preparation stage of an SDXL job calls it: a job with LoRAs
 // would otherwise bake them on a card first).

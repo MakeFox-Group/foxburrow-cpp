@@ -60,9 +60,18 @@ const std::vector<LtxVaeBlockSpec>& ltx_vae_encoder_spec();
 std::int64_t ltx_vae_spatial_halo();
 std::int64_t ltx_vae_temporal_halo();
 at::Tensor ltx_pixel_norm_silu(const at::Tensor& input, int front = 0, int back = 0);
+// Decoded frames [T, 3, H, W] cut to out_height x out_width about their
+// centre (a view; the frames themselves when the size is already that, or
+// when either is 0). The decode stage and its plan both run this.
+torch::Tensor ltx_crop_frames(const torch::Tensor& frames, int64_t out_height, int64_t out_width);
+
+// `base_guide`: an encode that also makes the half-size guide of a two-stage
+// request (ltx_encode_guide). out_height / out_width: a decode whose frames
+// are cropped (ltx_crop_frames); 0 = not.
 std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
     const Gpu& card, const std::vector<ContentKey>& components,
-    const torch::Tensor& input, c10::ScalarType dtype, bool encode);
+    const torch::Tensor& input, c10::ScalarType dtype, bool encode, bool base_guide = false,
+    int64_t out_height = 0, int64_t out_width = 0);
 
 
 // act-free residual pair: PixelNorm -> SiLU -> conv -> PixelNorm -> SiLU -> conv,
@@ -146,6 +155,13 @@ private:
     torch::Tensor mean_of_means_, std_of_means_;
 };
 TORCH_MODULE(LtxVideoVAE);
+
+// The image-to-video guide of a prepared picture [1, 1, 3, H, W]: the first
+// latent frame of its encode, flattened. A two-stage request (`base_too`)
+// needs the guide at both sizes: the picture is halved (each 2x2 block
+// averaged) and encoded again, and the result is the half-size guide followed
+// by the full-size one. The stage and its plan both run this.
+torch::Tensor ltx_encode_guide(LtxVideoVAEImpl& vae, const torch::Tensor& image, bool base_too);
 
 
 }  // namespace foxburrow

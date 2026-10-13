@@ -3497,6 +3497,70 @@ private:
     bool has_cond_ = false;
 };
 
+// The second pass of a two-pass request: the first pass's clean latent, doubled
+// by the learned upscaler and finished at the full size by the same DiT. A
+// stage of its own so that the first pass's workspace is handed back before
+// the full-size forwards begin (a stage's pool keeps every block it grows),
+// and so that each pass is placed and budgeted for what it is: the first can
+// keep the DiT resident where the second has to stream it. It carries the
+// first pass's op tag, so every per-card rule written for the denoise covers
+// it; H3RefinePass is how the plan tells the two apart.
+class H3DitRefineStage : public Stage, public foxburrow::H3RefinePass {
+public:
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::H3Dit});
+    }
+    H3DitRefineStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                     OutputRef states, OutputRef tags, OutputRef video, OutputRef audio,
+                     std::optional<OutputRef> cond, int consumers,
+                     foxburrow::MinimaxH3Pipeline::Geometry geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo),
+          has_cond_(cond.has_value())
+    {
+        declare_input(states);
+        declare_input(tags);
+        declare_input(video);
+        declare_input(audio);
+        if (cond) declare_input(*cond);          // input 4, with keyframes or references
+        declare_output({kSlotH3Video, consumers});
+        declare_output({kSlotH3Audio, consumers});
+    }
+    StageRole role() const override { return StageRole::Denoise; }
+    bool retriable() const override { return true; }
+    std::size_t footprint_pixels() const override {
+        return static_cast<std::size_t>(geo_.video_tokens()) * 1024ull;
+    }
+    std::size_t footprint_edge() const override {
+        return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return h3_resource_plans(*this, card, inputs);
+    }
+    void prepare_for_claim(Lane& lane) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj, this);
+        ensure_h3_pipeline_for(lane, req)->release_for_dit_sample();
+    }
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj, this);
+        auto* pipe = ensure_h3_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
+        auto states = take_or_cached(bus, 0, g.device());
+        (void)take_or_cached(bus, 1, g.device());
+        auto video  = take_or_cached(bus, 2, g.device());
+        auto audio  = take_or_cached(bus, 3, g.device());
+        auto cond   = has_cond_ ? take_or_cached(bus, 4, g.device()) : torch::Tensor();
+        auto out = pipe->stage_dit_refine(req, geo_, states, cond, video, audio);
+        bus.publish(id(), kSlotH3Video, out.video, g.device());
+        bus.publish(id(), kSlotH3Audio, out.audio, g.device());
+    }
+private:
+    foxburrow::MinimaxH3Pipeline::Geometry geo_;
+    bool has_cond_ = false;
+};
+
 class H3VaeDecodeStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
@@ -3643,22 +3707,32 @@ MinimaxH3StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ct
     const bool fl2va = !g.params().init_image.empty() || !g.params().end_image.empty()
                     || !g.params().ref_images.empty();
 
+    // A two-pass request's second pass is a second denoise stage: it reads the
+    // text and the conditioning rows as the first does, and the first's latents.
+    const bool two_pass = MinimaxH3Pipeline::two_pass_for(g.params());
+    const int denoises = two_pass ? 2 : 1;
+
     auto text_stage = std::make_shared<H3TextEncodeStage>(
-        jid, "h3_text_encode", g.sched_class(), mk(ModelSubkind::H3Text), 1);
+        jid, "h3_text_encode", g.sched_class(), mk(ModelSubkind::H3Text), denoises);
     const int te = push(text_stage);
 
     std::optional<OutputRef> cond_ref;
     if (fl2va) {
         const int ie = push(std::make_shared<H3ImageEncodeStage>(
             jid, "h3_image_encode", g.sched_class(),
-            mk(ModelSubkind::H3VideoVae), 1, geo));
+            mk(ModelSubkind::H3VideoVae), denoises, geo));
         cond_ref = OutputRef{ie, kSlotH3Cond};
     }
     auto dit_stage = std::make_shared<H3DitSampleStage>(
         jid, "h3_dit_sample", g.sched_class(), mk(ModelSubkind::H3Dit),
         OutputRef{te, kSlotH3States}, OutputRef{te, kSlotH3Tags}, cond_ref, 1, geo);
-    const int dit = push(dit_stage);
+    int dit = push(dit_stage);
     text_stage->set_dit_successor(dit_stage);
+    if (two_pass)
+        dit = push(std::make_shared<H3DitRefineStage>(
+            jid, "h3_dit_sample", g.sched_class(), mk(ModelSubkind::H3Dit),
+            OutputRef{te, kSlotH3States}, OutputRef{te, kSlotH3Tags},
+            OutputRef{dit, kSlotH3Video}, OutputRef{dit, kSlotH3Audio}, cond_ref, 1, geo));
     const int vae = push(std::make_shared<H3VaeDecodeStage>(
         jid, "h3_vae_decode", g.sched_class(), mk(ModelSubkind::H3VideoVae),
         OutputRef{dit, kSlotH3Video}, 1, geo));

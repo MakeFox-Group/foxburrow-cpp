@@ -859,6 +859,23 @@ struct MinimaxH3Config_ {
     std::vector<std::string> veda_models;
     std::string veda_predictor = "veda/minimax_h3_t2va_veda_8nfe_600step_preview_fp8.safetensors";
 
+    // [minimax_h3] upscaler / refine_steps / refine_sigma -- the two-pass path
+    // (h3_latent_upscaler.hpp). A two-pass request is sampled in full at half
+    // the width and height, its clean video latent is doubled by the upscaler
+    // at <models>/minimax_h3/<upscaler>, noise is mixed back in at
+    // refine_sigma, and the same DiT finishes it at full size in refine_steps
+    // steps with the first pass's sound kept as it is. It is the only way to a
+    // size above the single-pass area (768x1344), and the fast way to one near
+    // it. The request may give its own refine_steps and refine_sigma.
+    // refine_sigma is high because H3's schedule is (shift 12): the upscaler's
+    // own recipe, "8 steps at denoise 0.45", starts at sigma 0.90 there.
+    // Measured on glucose 2026-10-13 at 1344x768: 0.4 left the picture soft
+    // (the resize showing through), 0.9 redraws the detail; 8 steps a little
+    // crisper than 4, at about 6 s a step.
+    std::string upscaler = "upscaler/h3_clean_latent_upscaler_film_epoch200.safetensors";
+    int    refine_steps = 8;
+    double refine_sigma = 0.9;
+
     // [minimax_h3] fbcache — First-Block-Cache step skipping for the DiT.
     //
     // Worth more here than anywhere else because of the SHAPE of H3's ladder.
@@ -967,6 +984,13 @@ struct LtxConfig {
     double sched_max_shift  = 2.05;
     double sched_terminal   = 0.10;
     bool   sched_stretch    = true;
+
+    // [ltx] upsampler -- the 2x spatial latent upsampler of the two-stage path
+    // (ltx_latent_upsampler.hpp), relative to the ltx model directory. A
+    // two-stage request is sampled at half the width and height, its latent is
+    // doubled by this model, and three more steps finish it at full size
+    // (Lightricks' two-stage blueprint).
+    std::string upsampler = "ltx-2.3-spatial-upscaler-x2-1.1.safetensors";
 
     // [ltx] fbcache — First-Block-Cache step skipping for the NON-distilled
     // schedule (the pipeline additionally requires steps > 12, so the 8-step
@@ -1124,6 +1148,14 @@ struct GpuConfig {
     // the VAE stages and the NVENC stage. Unknown tags are NOT an error here (a
     // stage tag is not a fixed vocabulary the way leaf ops are).
     std::set<std::string> deny_stages;
+    // Stages this card runs only with their model's weights RESIDENT
+    // (foxburrow.ini: resident_stages, raw stage op_tags like deny_stages). A
+    // stage that would have to stream its weights block by block to fit here
+    // is not offered that way, so a request too large for the card resident
+    // goes to a card that holds it. For a card on a slow bus, where streamed
+    // weights cross it on every step: `resident_stages = ltx_dit_sample`.
+    // Honoured by the stages that plan a streamed alternative (ltx_dit_sample).
+    std::set<std::string> resident_stages;
     // Advisory tie preferences; these never grant or revoke eligibility.
     std::set<std::string> prefer_stages;
     std::set<std::string> prefer_engines;

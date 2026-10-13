@@ -437,16 +437,36 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
     return {q, scale};
 }
 
+torch::Tensor int8_convrot_transposed(const torch::Tensor& weight) {
+    TORCH_CHECK(weight.scalar_type() == torch::kInt8 && weight.dim() == 2,
+                "int8-convrot: weight must be int8 [N, K]");
+    const int64_t N = weight.size(0), K = weight.size(1);
+    const int64_t Kp = ((K + 7) / 8) * 8, Np = ((N + 7) / 8) * 8;
+    auto wb = weight.t();                    // [K, N]
+    if (Kp != K || Np != N) wb = at::pad(wb, {0, Np - N, 0, Kp - K});
+    return wb.contiguous();
+}
+
 torch::Tensor int8_convrot_linear(const torch::Tensor& input,
                                   const torch::Tensor& weight,
                                   const torch::Tensor& weight_scale,
                                   const torch::Tensor& bias,
-                                  int64_t group_size) {
+                                  int64_t group_size,
+                                  bool weight_transposed) {
     TORCH_CHECK(weight.scalar_type() == torch::kInt8,
                 "int8-convrot: weight must be int8, got ", weight.scalar_type());
     TORCH_CHECK(weight.dim() == 2, "int8-convrot: weight must be [N, K]");
 
-    const int64_t N = weight.size(0), K = weight.size(1);
+    // A transposed weight is [Kp, Np], padded; the true N is the scale's
+    // length and the true K the input's width.
+    const int64_t N = weight_transposed
+        ? (weight_scale.numel() > 1 ? weight_scale.numel() : weight.size(1))
+        : weight.size(0);
+    const int64_t K = weight_transposed ? input.size(-1) : weight.size(1);
+    TORCH_CHECK(!weight_transposed ||
+                (weight.size(0) == ((K + 7) / 8) * 8 && weight.size(1) == ((N + 7) / 8) * 8),
+                "int8-convrot: transposed weight ", weight.size(0), "x", weight.size(1),
+                " does not belong to a [", N, ", ", K, "] layer");
     TORCH_CHECK(input.size(-1) == K,
                 "int8-convrot: input features ", input.size(-1), " != weight K ", K);
 
@@ -469,10 +489,10 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
     const int64_t Kp = ((K + 7) / 8) * 8;
     const int64_t Np = ((N + 7) / 8) * 8;
     auto qa = q;
-    auto wb = weight.t();                    // [K, N]
+    auto wb = weight_transposed ? weight : weight.t();   // [K, N]
     if (Mp != M || Kp != K)
         qa = at::pad(qa, {0, Kp - K, 0, Mp - M});
-    if (Kp != K || Np != N)
+    if (!weight_transposed && (Kp != K || Np != N))
         wb = at::pad(wb, {0, Np - N, 0, Kp - K});
     auto acc = [&] {
         auto qa_dense = qa.contiguous();

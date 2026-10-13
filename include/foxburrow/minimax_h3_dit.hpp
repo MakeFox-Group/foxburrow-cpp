@@ -390,12 +390,18 @@ public:
     //   sigma_v      : the sampler's VIDEO sigma; audio's is derived here
     // Returns {video_velocity, audio_velocity}, audio already rescaled by
     // d(sigma_a)/d(sigma_v) so ONE integration serves both streams.
+    //
+    // `audio_kept`: the sound is finished and only the picture is being
+    // sampled (the second of two passes). audio_latent is then the CLEAN
+    // sound, read at the conditioning timestep as a preserved region is
+    // (ComfyUI MiniMaxH3Model._forward with an audio denoise mask of 0), and
+    // the returned audio velocity is zero.
     std::pair<torch::Tensor, torch::Tensor>
     forward(const torch::Tensor& video_latent, const torch::Tensor& audio_latent,
             const torch::Tensor& cond_rows, const torch::Tensor& text_states,
             const struct MinimaxH3Pack& pack,
             const std::vector<torch::Tensor>& rope,
-            double sigma_v, double shift_v, double shift_a);
+            double sigma_v, double shift_v, double shift_a, bool audio_kept = false);
 
     // Qwen3-VL states [L, text_dim] -> refined [L, hidden].
     torch::Tensor refine_text(const torch::Tensor& text_states);

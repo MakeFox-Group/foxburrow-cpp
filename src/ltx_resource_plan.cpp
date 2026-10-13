@@ -175,10 +175,16 @@ std::vector<StageResourcePlan> dit_plans(const Stage& stage, const Gpu& card,
             input.options().device(meta_device)) : torch::Tensor{});
         retained = checked_resource_add(retained, tensor_bytes(input));
     }
+    const auto geometry = LtxPipeline::geometry_for(request);
     {
         MetaAllocationTraceScope trace(512, true);
-        const auto output = LtxPipeline::sample_dit(request, LtxPipeline::geometry_for(request),
-            meta_inputs.front(), meta_inputs.size() > 1 ? meta_inputs[1] : torch::Tensor{}, model, meta_device, dtype);
+        // As stage_dit_sample: a two-stage request's upsampler and latent
+        // statistics are loaded inside the stage and are part of its trace.
+        std::optional<LtxPipeline::Refine> refine;
+        if (geometry.two_stage()) refine = LtxPipeline::load_refine(prepared.bundle.vae, meta_device, dtype);
+        const auto output = LtxPipeline::sample_dit(request, geometry,
+            meta_inputs.front(), meta_inputs.size() > 1 ? meta_inputs[1] : torch::Tensor{}, model, meta_device, dtype,
+            refine ? &*refine : nullptr);
         const auto flag = torch::empty({1}, output.options().dtype(torch::kInt32));
         finish_trace(plan, trace, output, retained);
     }
@@ -203,7 +209,9 @@ std::vector<StageResourcePlan> dit_plans(const Stage& stage, const Gpu& card,
     // replay a fixed graph.  Mirror forward_av_graphed's eligibility rule here
     // so the scheduler never buys graph storage for an execution that must use
     // eager forwards.
-    if (ltx_cuda_graph_enabled()
+    // A two-stage request runs the forward at two geometries; one captured
+    // graph serves one, so it stays on eager forwards.
+    if (ltx_cuda_graph_enabled() && !geometry.two_stage()
         && !(runtime_tuning().ltx_fbcache && request.steps > 12)) {
         auto graph = plan;
         graph.representation = "ltx-dit-cuda-graph";
@@ -222,6 +230,11 @@ std::vector<StageResourcePlan> dit_plans(const Stage& stage, const Gpu& card,
         plans.push_back(std::move(graph));
     }
     plans.push_back(plan);
+    // A card whose [GPU-…] resident_stages lists this stage is offered no
+    // streamed alternative: what does not fit it resident goes elsewhere.
+    if (const auto* dispatcher = dispatcher_for_generate(); dispatcher && !card.lane_indices().empty() &&
+        dispatcher->gpu_config(card.lane_indices().front()).resident_stages.count(stage.op_tag()))
+        return plans;
     // Replay each actual block loader once to measure its bump allocation
     // sequence. A ring retains temporary load storage until that block retires.
     std::size_t maximum_entry = 0, block_live = 0, block_h2d = 0;
@@ -243,7 +256,8 @@ std::vector<StageResourcePlan> dit_plans(const Stage& stage, const Gpu& card,
         streamed.streaming_layouts = {{"ltx-block", layout.hash, maximum_entry}};
         streamed.streaming_ring_bytes = ring_bytes(maximum_entry, depth);
         streamed.h2d_bytes_per_forward = block_h2d;
-        streamed.forward_count = request.steps;
+        streamed.forward_count = request.steps +
+            (geometry.two_stage() ? static_cast<int>(ltx_refine_sigmas().size()) - 1 : 0);
         streamed.initial_h2d_bytes = plan.initial_h2d_bytes > block_h2d ? plan.initial_h2d_bytes - block_h2d : 0;
         make_identity(streamed);
         plans.push_back(std::move(streamed));
@@ -288,8 +302,11 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                 throw std::logic_error("LTX VAE plan has no declared tensor input");
             const auto& source = prepared->bundle.vae;
             const auto component = component_key(stage, source.content_tag() + ":ltx_vae", dtype, ModelSubkind::LtxTae, "ltx_tae");
-            return ltx_vae_resource_plans(source, card, {component}, inputs.front(), dtype,
-                                          stage.op_tag() == "ltx_image_encode");
+            const bool encode = stage.op_tag() == "ltx_image_encode";
+            const auto geometry = LtxPipeline::geometry_for(request);
+            return ltx_vae_resource_plans(source, card, {component}, inputs.front(), dtype, encode,
+                                          encode && geometry.two_stage(),
+                                          encode ? 0 : geometry.out_height, encode ? 0 : geometry.out_width);
         }
         if (stage.op_tag() == "ltx_encode_video")
             return std::vector<StageResourcePlan>{video_encoder_resource_plan(inputs, card.cuda_index())};

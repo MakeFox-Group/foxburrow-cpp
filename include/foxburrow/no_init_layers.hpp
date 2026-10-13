@@ -31,6 +31,7 @@
 
 #include <array>
 #include <mutex>
+#include <utility>
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/fp8_quant.hpp"
 #include "foxburrow/int8_convrot.hpp"
@@ -292,10 +293,13 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // Expand 4-bit -> int8 (transient), then the standard ConvRot W8A8
             // linear. The file's rotation convention matches int8_tensorwise, so
             // the activation-side Hadamard is identical.
-            auto w8 = foxburrow::int8cr::dequant_w4_grouped_to_int8(
-                weight_w4, weight_w4_srel, weight_w4_codebook, w4a8_group_);
+            // (a W4Hold, below, has both steps done once for several forwards)
+            const bool held = w4_expanded_.defined();
+            auto w8 = held ? w4_expanded_
+                : foxburrow::int8cr::dequant_w4_grouped_to_int8(
+                      weight_w4, weight_w4_srel, weight_w4_codebook, w4a8_group_);
             out = foxburrow::int8cr::int8_convrot_linear(
-                input, w8, weight_w4_schannel, bias, int8_convrot_group_);
+                input, w8, weight_w4_schannel, bias, int8_convrot_group_, /*weight_transposed=*/held);
         } else if (int8_convrot_ && weight_int8.defined() && weight_int8.numel() > 0) {
             // W8A8 with an online group-wise Hadamard on the activation. The
             // rotation is not optional: the stored weight was rotated offline, so
@@ -1554,10 +1558,41 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
 
     bool is_w4a8() const { return w4a8_; }
 
+    // The 4-bit weight expanded to int8, and transposed as the int8 GEMM
+    // multiplies by it, ONCE for several forwards in a row. A forward does
+    // both for itself and lets the copies go; a caller that runs one layer
+    // over its input in slices of rows (the H3 DiT, minimax_h3_dit.cpp) would
+    // pay them per slice (measured 2026-10-13: 8% of a 1280x720 denoise).
+    // While the returned hold lives, every forward of this layer reads the
+    // one prepared weight. A no-op (an empty hold)
+    // on a layer that is not w4a8 or is already held. The caller owns the
+    // module for that time, as it does for the forwards themselves.
+    class W4Hold {
+    public:
+        W4Hold() = default;
+        explicit W4Hold(LinearImpl* layer) : layer_(layer) {}
+        W4Hold(const W4Hold&) = delete;
+        W4Hold& operator=(const W4Hold&) = delete;
+        W4Hold(W4Hold&& other) noexcept : layer_(std::exchange(other.layer_, nullptr)) {}
+        W4Hold& operator=(W4Hold&&) = delete;
+        ~W4Hold() { if (layer_) layer_->w4_expanded_ = torch::Tensor{}; }
+    private:
+        LinearImpl* layer_ = nullptr;
+    };
+    W4Hold hold_w4_expanded() {
+        if (!w4a8_ || !weight_w4.defined() || weight_w4.numel() == 0 || w4_expanded_.defined())
+            return W4Hold{};
+        w4_expanded_ = foxburrow::int8cr::int8_convrot_transposed(
+            foxburrow::int8cr::dequant_w4_grouped_to_int8(
+                weight_w4, weight_w4_srel, weight_w4_codebook, w4a8_group_));
+        return W4Hold{this};
+    }
+
     torch::Tensor weight_w4;               // [N, K/2] int8 storage, packed nibbles
     torch::Tensor weight_w4_srel;          // [N, K/group] fp8 e4m3 group scales
     torch::Tensor weight_w4_schannel;      // [N] fp32 per-output-channel
     torch::Tensor weight_w4_codebook;      // [16] fp32 or undefined
+    torch::Tensor w4_expanded_;            // int8 [K, N] (transposed) while a W4Hold lives; not a buffer
     bool w4a8_registered_ = false;
     bool w4a8_ = false;
     int64_t w4a8_group_ = 16;

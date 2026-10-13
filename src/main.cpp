@@ -1115,6 +1115,9 @@ int main(int argc, char** argv) {
             rt.h3_vdn_min_frames            = ini.minimax_h3.vdn_min_frames;
             rt.h3_veda_models               = ini.minimax_h3.veda_models;
             rt.h3_veda_predictor            = ini.minimax_h3.veda_predictor;
+            rt.h3_upscaler                  = ini.minimax_h3.upscaler;
+            rt.h3_refine_steps              = ini.minimax_h3.refine_steps;
+            rt.h3_refine_sigma              = ini.minimax_h3.refine_sigma;
             rt.ltx_sage                     = ini.ltx.sage;
             rt.ltx_eta                      = ini.ltx.eta;
             rt.ltx_audio                    = ini.ltx.audio;
@@ -1126,6 +1129,7 @@ int main(int argc, char** argv) {
             rt.ltx_sched_base_shift         = ini.ltx.sched_base_shift;
             rt.ltx_sched_max_shift          = ini.ltx.sched_max_shift;
             rt.ltx_sched_terminal           = ini.ltx.sched_terminal;
+            rt.ltx_upsampler                = ini.ltx.upsampler;
             rt.ltx_sched_stretch            = ini.ltx.sched_stretch;
             rt.h3_text_cache_entries        = ini.minimax_h3.text_cache_entries;
             rt.h3_stream_text_encoder       = ini.minimax_h3.stream_text_encoder;

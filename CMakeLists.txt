@@ -503,6 +503,8 @@ add_library(foxburrow_core STATIC
     src/h3_vdn.cpp
     src/h3_vdn_kernels.cu
     src/h3_veda.cpp
+    src/h3_latent_upscaler.cpp
+    src/ltx_latent_upsampler.cpp
     src/minimax_h3_vae.cpp
     src/nvfp4_w4a16.cu
     src/int8_convrot.cu
@@ -663,6 +665,26 @@ target_link_libraries(st_roundtrip PRIVATE
 # target; run it against a checkpoint after touching the read path.
 add_executable(st_read_check EXCLUDE_FROM_ALL tools/st_read_check.cpp)
 target_link_libraries(st_read_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
+# h3_upscaler_check — the H3 clean-latent 2x upscaler compared with the
+# reference PyTorch model's outputs written by
+# tools/testset/h3_upscaler_cases.py, on the CPU and traced on Meta. Host-only.
+add_executable(h3_upscaler_check EXCLUDE_FROM_ALL tools/h3_upscaler_check.cpp)
+target_link_libraries(h3_upscaler_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
+# ltx_upsampler_check — the LTX 2x spatial latent upsampler compared with the
+# reference PyTorch model's outputs written by
+# tools/testset/ltx_upsampler_cases.py. Host-only.
+add_executable(ltx_upsampler_check EXCLUDE_FROM_ALL tools/ltx_upsampler_check.cpp)
+target_link_libraries(ltx_upsampler_check PRIVATE
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads

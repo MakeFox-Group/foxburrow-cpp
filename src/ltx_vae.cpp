@@ -184,6 +184,23 @@ const std::vector<LtxVaeBlockSpec>& ltx_vae_encoder_spec() {
     return spec;
 }
 
+torch::Tensor ltx_crop_frames(const torch::Tensor& frames, int64_t out_height, int64_t out_width) {
+    const auto h = frames.size(2), w = frames.size(3);
+    if (out_height <= 0 || out_width <= 0 || (out_height == h && out_width == w)) return frames;
+    if (out_height > h || out_width > w) throw std::logic_error("ltx: output size exceeds the decoded frames");
+    return frames.narrow(2, (h - out_height) / 2, out_height).narrow(3, (w - out_width) / 2, out_width);
+}
+
+torch::Tensor ltx_encode_guide(LtxVideoVAEImpl& vae, const torch::Tensor& image, bool base_too) {
+    if (!base_too) return vae.encode(image).narrow(1, 0, 1).contiguous().flatten();
+    const auto h = image.size(3), w = image.size(4);
+    const auto half = torch::avg_pool2d(image.view({1, 3, h, w}), std::vector<int64_t>{2, 2})
+                          .view({1, 1, 3, h / 2, w / 2});
+    const auto base = vae.encode(half).narrow(1, 0, 1).contiguous().flatten();
+    const auto full = vae.encode(image).narrow(1, 0, 1).contiguous().flatten();
+    return torch::cat({base, full});
+}
+
 torch::Tensor LtxVideoVAEImpl::encode(const torch::Tensor& px) {
     torch::NoGradGuard ng;
     TORCH_CHECK(px.dim() == 5, "ltx-vae encode: expected [B,T,3,H,W]");

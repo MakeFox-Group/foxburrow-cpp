@@ -112,11 +112,19 @@ void set_convrot_force_grouped(bool on);
 // `weight` is the stored I8 [N, K] (already rotated offline), `weight_scale` its
 // F32 per-output-channel scale, shape [N] or [N, 1]. `input` may be any rank; the
 // leading dims are flattened for the GEMM and restored on the way out.
+//
+// `weight_transposed`: `weight` is already the contiguous [K, N] the GEMM
+// multiplies by, made once by the caller (int8_convrot_transposed) for several
+// calls in a row; otherwise each call makes that copy for itself.
 torch::Tensor int8_convrot_linear(const torch::Tensor& input,
                                   const torch::Tensor& weight,
                                   const torch::Tensor& weight_scale,
                                   const torch::Tensor& bias,
-                                  int64_t group_size = kGroupSize);
+                                  int64_t group_size = kGroupSize,
+                                  bool weight_transposed = false);
+// The [K, N] form of an I8 [N, K] weight that int8_convrot_linear's
+// `weight_transposed` takes (padded as the GEMM needs it).
+torch::Tensor int8_convrot_transposed(const torch::Tensor& weight);
 
 // W4A8 (ComfyUI `asym_w4a8_int8`, symmetric-codebook variant): expand a packed
 // 4-bit weight into the int8 [N, K] form int8_convrot_linear consumes.

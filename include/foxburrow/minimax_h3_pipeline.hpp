@@ -92,7 +92,16 @@ struct PreparedH3Inputs {
     MinimaxH3Pack pack;
     torch::Tensor video_noise, audio_noise, condition_noise;
     std::vector<double> sigmas;
+    // TWO-PASS. When set, everything above describes the FIRST pass, at half
+    // the request's width and height, and this holds the second: the pack,
+    // keyframes and references at the full size, the noise mixed into the
+    // upscaled latent (video_noise; the sound is kept, so it has none), and
+    // the few sigmas that finish it. Its text is the first pass's.
+    std::shared_ptr<const PreparedH3Inputs> refine;
 };
+// The sigmas of the second pass: `steps` steps from `start` to 0, spaced as
+// the model's own schedule is (evenly in its unshifted time).
+std::vector<double> h3_refine_sigmas(int steps, double start, double shift);
 std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     const GenerateParams& req, const Pipeline::Bundle& bundle);
 
@@ -127,6 +136,10 @@ public:
     struct Geometry {
         int width = 0, height = 0, frames = 0;
         int output_frames = 0;
+        // The size of the video handed back: the sampled canvas, or the
+        // requested size centred inside it when the model cannot sample that
+        // size exactly (1280x720 is sampled at 1280x736 and cropped).
+        int out_width = 0, out_height = 0;
         int64_t lat_t = 0, lat_h = 0, lat_w = 0;   // video latent [1,24,lat_t,lat_h,lat_w]
         int64_t audio_t = 0;                       // audio latent [1,32,2,audio_t]
         int fps = 24;
@@ -134,11 +147,23 @@ public:
         int64_t video_tokens() const { return lat_t * (lat_h / 2) * (lat_w / 2); }
         int64_t frame_rows()   const { return (lat_h / 2) * (lat_w / 2); }
     };
+    // The geometry of the video the request gets (what is decoded and encoded).
     static Geometry geometry_for(const GenerateParams& req);
+    // Whether the request is sampled in two passes: it asks for two, or it
+    // leaves the choice open and its size is above what one pass is allowed
+    // (kSinglePassPixels). A request for one pass above that is scaled down.
+    static bool two_pass_for(const GenerateParams& req);
+    // The geometry the first pass samples at: half the width and height for a
+    // two-pass request, geometry_for otherwise.
+    static Geometry base_geometry_for(const GenerateParams& req);
 
-    // Snap a request to the model's canvas rules: 768 short edge, 768*1344 area
-    // cap, both axes to a multiple of 32.
-    static void snap_canvas(int& width, int& height);
+    // The largest canvas one pass samples, and the largest two passes finish.
+    static constexpr double kSinglePassPixels = 768.0 * 1344.0;
+    static constexpr double kTwoPassPixels    = 1088.0 * 1920.0;
+    // Snap a request to the model's canvas rules: the area cap of its mode,
+    // both axes to a multiple of 32 (64 for two passes, so that half of each
+    // is still a multiple of 32).
+    static void snap_canvas(int& width, int& height, bool two_pass = false);
     // Snap up to the 17k+5 frame grid (minimum 5).
     static int  snap_frames(int frames);
     // Latent frame count for a pixel frame count. NOT frames/4 — see the header.
@@ -166,10 +191,22 @@ public:
     // second call inside stage_dit_sample unloads nothing and settles 0.
 
     void release_for_dit_sample();
+    // The request's steps from noise: the whole of a one-pass request, the
+    // first pass (at half the width and height) of a two-pass one. `geo` is
+    // the video the request gets either way; `cond_rows` are the image stage's.
     SampleOut stage_dit_sample(const GenerateParams& req, const Geometry& geo,
                                const torch::Tensor& text_states,
                                const torch::Tensor& text_tags,
                                const torch::Tensor& cond_rows);
+    // The second pass of a two-pass request, its own stage (h3_dit_refine):
+    // the first pass's clean video latent is doubled by the learned upscaler,
+    // noise is mixed back in, and the same DiT finishes it at `geo`. The
+    // first pass's sound is returned as it came.
+    SampleOut stage_dit_refine(const GenerateParams& req, const Geometry& geo,
+                               const torch::Tensor& text_states,
+                               const torch::Tensor& cond_rows,
+                               const torch::Tensor& base_video,
+                               const torch::Tensor& base_audio);
 
     // -> [T, 3, H, W] in [0, 1]
     torch::Tensor stage_vae_decode(const GenerateParams& req, const Geometry& geo,
@@ -221,6 +258,11 @@ public:
     void release_free_vram();
 
 private:
+    SampleOut sample_pass(const GenerateParams& req, const Geometry& geo,
+                          const torch::Tensor& text_states, const torch::Tensor& cond_rows,
+                          bool refining, const torch::Tensor& base_video,
+                          const torch::Tensor& base_audio);
+
     torch::Device   device_;
     c10::ScalarType dtype_;
     Bundle          bundle_;

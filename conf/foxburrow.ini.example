@@ -656,6 +656,12 @@ overprovision_slots = 2
 #       deny_models lists its checkpoint. If the intent is "never run this model
 #       on this card", express it with deny_ops / deny_stages instead.
 #
+# resident_stages  — stage op_tags (as deny_stages) this card runs only with the
+#   model's weights resident. A stage that would have to stream its weights
+#   block by block to fit here is not offered that way, so a request too large
+#   for the card resident goes to a card that holds it. For a card on a slow
+#   bus: resident_stages = ltx_dit_sample. Honoured by ltx_dit_sample.
+#
 # If the op lists are empty, the runtime fit check (per-stage VRAM cost)
 # is the only filter — let the scheduler decide.
 # -----------------------------------------------------------------------------
@@ -815,3 +821,25 @@ max_output_edge = 2048
 #                                 # at 1344x768. Needs fp8 tensor cores; not together with vdn
 # veda_predictor = veda/minimax_h3_t2va_veda_8nfe_600step_preview_fp8.safetensors
 #                                 # the predictor file, relative to the minimax_h3 model directory
+# upscaler       = upscaler/h3_clean_latent_upscaler_film_epoch200.safetensors
+#                                 # the 2x latent upscaler of the two-pass path, relative to the
+#                                 # minimax_h3 model directory. A two-pass request ("passes": 2, or
+#                                 # any size above 1344x768's area, up to 1920x1088's) is sampled
+#                                 # in full at half its width and height, upscaled as a latent, and
+#                                 # finished at full size by the same DiT with the sound kept
+# refine_steps   = 8              # steps of that second pass (a request's "refine_steps" overrides)
+# refine_sigma   = 0.9            # noise mixed back in before it, 0..1 (a request's "refine_sigma"
+#                                 # overrides). High because H3's schedule is: the upscaler's own
+#                                 # recipe starts at 0.90. 0.4 left the picture soft (2026-10-13)
+
+# [ltx]
+# upsampler      = ltx-2.3-spatial-upscaler-x2-1.1.safetensors
+#                                 # the 2x spatial latent upsampler of the two-stage path, relative
+#                                 # to the ltx model directory. A two-stage request ("passes": 2, or
+#                                 # any size with a long edge above 960, up to 1920) is sampled at
+#                                 # half its width and height, upsampled as a latent, and finished
+#                                 # at full size in three steps (0.85, 0.725, 0.4219, 0)
+#
+# Video sizes, both families: a size the model cannot sample exactly (854x480,
+# 1280x720, 1920x1080) is sampled at the next size up that it can and the frames
+# are cropped about their centre to what was asked for.

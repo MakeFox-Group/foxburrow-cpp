@@ -19,6 +19,7 @@
 #include "foxburrow/h3_attn_profile.hpp"  // sparse-attention feasibility probe
 #include "foxburrow/h3_vdn.hpp"           // VDN hybrid attention: load + per-denoise geometry
 #include "foxburrow/h3_veda.hpp"          // Veda sparse attention: per-denoise setup
+#include "foxburrow/h3_latent_upscaler.hpp"   // the two-pass path's 2x latent upscaler
 #include "foxburrow/sage_attention.hpp"   // sage_fp8_supported: the sparse kernel's card requirement
 #include "foxburrow/sampler.hpp"
 #include "foxburrow/stage_bus.hpp"
@@ -343,9 +344,9 @@ void MinimaxH3Pipeline::release_free_vram() {
 }
 
 // ---- geometry -------------------------------------------------------------
-void MinimaxH3Pipeline::snap_canvas(int& width, int& height) {
-    constexpr int    kMul       = 32;
-    constexpr double kMaxPixels = 768.0 * 1344.0;
+void MinimaxH3Pipeline::snap_canvas(int& width, int& height, bool two_pass) {
+    const int    kMul       = two_pass ? 64 : 32;
+    const double kMaxPixels = two_pass ? kTwoPassPixels : kSinglePassPixels;
     // HONOUR THE REQUESTED SIZE. The reference's 768-short-edge rule
     // (adapt_canvas) is for REFERENCE VIDEOS in ref2va, not for the output
     // canvas — that comes straight from the node's width/height in steps of 32.
@@ -360,9 +361,15 @@ void MinimaxH3Pipeline::snap_canvas(int& width, int& height) {
     if (w * h > kMaxPixels) {          // area cap, preserving aspect
         const double s = std::sqrt(kMaxPixels / (w * h));
         w *= s; h *= s;
+        width  = std::max(kMul, static_cast<int>(std::llround(w / kMul)) * kMul);
+        height = std::max(kMul, static_cast<int>(std::llround(h / kMul)) * kMul);
+        return;
     }
-    width  = std::max(kMul, static_cast<int>(std::llround(w / kMul)) * kMul);
-    height = std::max(kMul, static_cast<int>(std::llround(h / kMul)) * kMul);
+    // A size the model cannot sample exactly (854x480, 1280x720, 1920x1080) is
+    // sampled at the next size UP that it can, and the decoded frames are
+    // cropped to what was asked for (Geometry::out_width / out_height).
+    width  = std::max(kMul, (width  + kMul - 1) / kMul * kMul);
+    height = std::max(kMul, (height + kMul - 1) / kMul * kMul);
 }
 
 int MinimaxH3Pipeline::snap_frames(int frames) {
@@ -377,11 +384,30 @@ int64_t MinimaxH3Pipeline::latent_frames(int frames) {
     return frames <= 5 ? 2 : (static_cast<int64_t>(frames - 5) / 17) * 5 + 2;
 }
 
+bool MinimaxH3Pipeline::two_pass_for(const GenerateParams& req) {
+    return req.passes == 2 || (req.passes == 0 &&
+           static_cast<double>(req.width) * static_cast<double>(req.height) > kSinglePassPixels);
+}
+
+MinimaxH3Pipeline::Geometry
+MinimaxH3Pipeline::base_geometry_for(const GenerateParams& req) {
+    auto g = geometry_for(req);
+    if (!two_pass_for(req)) return g;
+    g.width /= 2; g.height /= 2;
+    g.lat_h = g.height / 16;
+    g.lat_w = g.width  / 16;
+    return g;
+}
+
 MinimaxH3Pipeline::Geometry
 MinimaxH3Pipeline::geometry_for(const GenerateParams& req) {
     Geometry g;
     g.width = req.width; g.height = req.height;
-    snap_canvas(g.width, g.height);
+    snap_canvas(g.width, g.height, two_pass_for(req));
+    // The video is cropped to the requested size when that is inside the
+    // sampled canvas (even numbers: the encoder's rule).
+    g.out_width  = req.width  >= 2 && req.width  <= g.width  ? req.width  / 2 * 2 : g.width;
+    g.out_height = req.height >= 2 && req.height <= g.height ? req.height / 2 * 2 : g.height;
     g.output_frames = std::max(1, req.frames);
     g.frames = snap_frames(req.frames);
     g.fps    = static_cast<int>(MinimaxH3Geom::kFps);
@@ -842,67 +868,120 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
     return {x_v, x_a};
 }
 
+std::vector<double> h3_refine_sigmas(int steps, double start, double shift) {
+    // sigma = shift*t / (1 + (shift-1)*t); t0 is the time whose sigma is `start`.
+    const double t0 = start / (shift - (shift - 1.0) * start);
+    std::vector<double> out;
+    out.reserve(static_cast<std::size_t>(steps) + 1);
+    for (int i = 0; i <= steps; ++i) {
+        const double t = t0 * (1.0 - static_cast<double>(i) / static_cast<double>(steps));
+        out.push_back(shift * t / (1.0 + (shift - 1.0) * t));
+    }
+    return out;
+}
+
 std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     const GenerateParams& req, const Pipeline::Bundle& bundle) {
     auto result = std::make_shared<PreparedH3Inputs>();
     const auto source = bundle.text_encoder ? bundle.text_encoder : ModelSource(h3_text_path());
     if (const auto hit = h3_text_embedding_lookup(h3_text_embedding_key(req, source)))
         result->cached_text = H3TextEmbeddingSnapshot{hit->states, hit->tags};
-    std::vector<torch::Tensor> images;
-    const auto geo = MinimaxH3Pipeline::geometry_for(req);
-    auto add_image = [&](const EncodedImageBytes& bytes, bool crop) {
-        if (bytes.empty()) return;
-        auto image = to_rgb_hwc(decode_image_bytes(bytes, false));
-        images.push_back(image.to(torch::kFloat32).div(255.0f));
-        auto sized = crop ? h3_center_crop_resize(image, geo.height, geo.width)
-                          : lanczos_resize_u8(image, geo.height, geo.width);
-        result->keyframes.push_back(sized.permute({2, 0, 1}).to(torch::kFloat32)
-            .div_(255.0f).mul_(2.0f).sub_(1.0f).unsqueeze(0));
-    };
-    add_image(req.init_image, false);
-    add_image(req.end_image, true);
-    // ref2va reference pictures (ComfyUI MiniMaxH3ReferenceToVideo, sizing
-    // "match"): each keeps its aspect and is scaled DOWN, never up, to the
-    // canvas's pixel area, then each side goes to a multiple of 32. The text
-    // encoder is shown that same picture.
     const auto config = MinimaxH3DiTImpl::config_from_file(bundle.primary.header());
-    std::vector<std::array<int64_t, 2>> ref_grids;
-    for (const auto& bytes : req.ref_images) {
-        if (bytes.empty()) continue;
-        auto image = to_rgb_hwc(decode_image_bytes(bytes, false));
-        const double h = static_cast<double>(image.size(0)), w = static_cast<double>(image.size(1));
-        const double scale = std::min(1.0, std::sqrt(static_cast<double>(geo.width) * geo.height / (w * h)));
-        const auto side = [&](double value) {
-            return std::max<int64_t>(32, std::llround(value * scale / 32.0) * 32);
+    // The pictures of the request, decoded once. A two-pass request sizes them
+    // twice, once per pass.
+    std::vector<torch::Tensor> key_images, ref_images;
+    if (!req.init_image.empty()) key_images.push_back(to_rgb_hwc(decode_image_bytes(req.init_image, false)));
+    if (!req.end_image.empty()) key_images.push_back(to_rgb_hwc(decode_image_bytes(req.end_image, false)));
+    for (const auto& bytes : req.ref_images)
+        if (!bytes.empty()) ref_images.push_back(to_rgb_hwc(decode_image_bytes(bytes, false)));
+    // What one pass takes from them at its geometry: the keyframes and
+    // references at that size, their condition noise, and the pack's layout.
+    // `shown`, when given, collects the pictures the text encoder is shown.
+    struct Sized {
+        std::vector<std::array<int64_t, 2>> ref_grids;
+    };
+    const auto size_pictures = [&](PreparedH3Inputs& out, const MinimaxH3Pipeline::Geometry& geo,
+                                   std::vector<torch::Tensor>* shown) {
+        Sized sized_out;
+        const auto normalised = [](const torch::Tensor& hwc) {
+            return hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f).unsqueeze(0);
         };
-        const int64_t th = side(h), tw = side(w);
-        auto sized = lanczos_resize_u8(image, static_cast<int>(th), static_cast<int>(tw));
-        images.push_back(sized.to(torch::kFloat32).div(255.0f));
-        result->references.push_back(sized.permute({2, 0, 1}).to(torch::kFloat32)
-            .div_(255.0f).mul_(2.0f).sub_(1.0f).unsqueeze(0));
-        ref_grids.push_back({th / 16, tw / 16});
-        // Every condition restarts the same random stream (ComfyUI
-        // _cond_video_rows), so each reference draws from the request seed.
-        const int64_t rows = (th / 16 / config.patch_h) * (tw / 16 / config.patch_w);
-        result->reference_noise.push_back(h3_randn({rows, config.video_patch_dim()}, req.seed, torch::kCPU));
+        for (std::size_t i = 0; i < key_images.size(); ++i) {
+            const auto& image = key_images[i];
+            // The first frame is resized whole; the last is centre-cropped to
+            // the canvas (it follows the first only when both are given).
+            const bool crop = i == 1 || req.init_image.empty();
+            if (shown) shown->push_back(image.to(torch::kFloat32).div(255.0f));
+            out.keyframes.push_back(normalised(crop ? h3_center_crop_resize(image, geo.height, geo.width)
+                                                    : lanczos_resize_u8(image, geo.height, geo.width)));
+        }
+        // ref2va reference pictures (ComfyUI MiniMaxH3ReferenceToVideo, sizing
+        // "match"): each keeps its aspect and is scaled DOWN, never up, to the
+        // canvas's pixel area, then each side goes to a multiple of 32. The text
+        // encoder is shown that same picture.
+        for (const auto& image : ref_images) {
+            const double h = static_cast<double>(image.size(0)), w = static_cast<double>(image.size(1));
+            const double scale = std::min(1.0, std::sqrt(static_cast<double>(geo.width) * geo.height / (w * h)));
+            const auto side = [&](double value) {
+                return std::max<int64_t>(32, std::llround(value * scale / 32.0) * 32);
+            };
+            const int64_t th = side(h), tw = side(w);
+            auto sized = lanczos_resize_u8(image, static_cast<int>(th), static_cast<int>(tw));
+            if (shown) shown->push_back(sized.to(torch::kFloat32).div(255.0f));
+            out.references.push_back(normalised(sized));
+            sized_out.ref_grids.push_back({th / 16, tw / 16});
+            // Every condition restarts the same random stream (ComfyUI
+            // _cond_video_rows), so each reference draws from the request seed.
+            const int64_t rows = (th / 16 / config.patch_h) * (tw / 16 / config.patch_w);
+            out.reference_noise.push_back(h3_randn({rows, config.video_patch_dim()}, req.seed, torch::kCPU));
+        }
+        if (!out.keyframes.empty())
+            out.condition_noise = h3_randn({geo.frame_rows(), config.video_patch_dim()}, req.seed, torch::kCPU);
+        return sized_out;
+    };
+    const auto build_pack = [&](PreparedH3Inputs& out, const MinimaxH3Pipeline::Geometry& geo, const Sized& sized) {
+        std::vector<int64_t> keyframes;
+        if (!req.init_image.empty()) keyframes.push_back(0);
+        if (!req.end_image.empty()) keyframes.push_back(geo.frames - 1);
+        out.pack = MinimaxH3Pack::build(config,
+            result->text->tags, result->text->tokens, geo.lat_t, geo.lat_h, geo.lat_w,
+            geo.audio_t, keyframes, geo.frames, torch::kCPU, sized.ref_grids);
+    };
+    const bool two_pass = MinimaxH3Pipeline::two_pass_for(req);
+    const auto full = MinimaxH3Pipeline::geometry_for(req);
+    const auto geo = MinimaxH3Pipeline::base_geometry_for(req);
+    // The text encoder is shown the pictures as the FULL canvas sizes them,
+    // one pass or two: both passes then read the same text.
+    std::vector<torch::Tensor> images;
+    std::shared_ptr<PreparedH3Inputs> refine;
+    Sized sized, refine_sized;
+    if (two_pass) {
+        refine = std::make_shared<PreparedH3Inputs>();
+        refine_sized = size_pictures(*refine, full, &images);
+        sized = size_pictures(*result, geo, nullptr);
+    } else {
+        sized = size_pictures(*result, geo, &images);
     }
     result->text = prepare_h3_text(req.positive_prompt, images,
         MinimaxH3TextEncoderImpl::config_from_file(bundle.text_encoder.header()), *h3_tokenizer());
-    std::vector<int64_t> keyframes;
-    if (!req.init_image.empty()) keyframes.push_back(0);
-    if (!req.end_image.empty()) keyframes.push_back(geo.frames - 1);
-    result->pack = MinimaxH3Pack::build(config,
-        result->text->tags, result->text->tokens, geo.lat_t, geo.lat_h, geo.lat_w,
-        geo.audio_t, keyframes, geo.frames, torch::kCPU, ref_grids);
+    build_pack(*result, geo, sized);
     result->video_noise = h3_randn({1, config.latents_dim, geo.lat_t, geo.lat_h, geo.lat_w}, req.seed, torch::kCPU);
     result->audio_noise = h3_randn({1, config.audio_dim, MinimaxH3Geom::kAudioChannels, geo.audio_t}, req.seed + 1, torch::kCPU);
-    if (!result->keyframes.empty())
-        result->condition_noise = h3_randn({geo.frame_rows(), config.video_patch_dim()}, req.seed, torch::kCPU);
     auto scheduler = req.scheduler;
     std::transform(scheduler.begin(), scheduler.end(), scheduler.begin(), [](unsigned char c) { return std::tolower(c); });
     const double shift = req.flow_shift > 0 ? req.flow_shift : MinimaxH3Geom::kSigmaShiftVideo;
     result->sigmas = scheduler.rfind("beta", 0) == 0 ? h3_sigmas_beta(std::max(1, req.steps), shift)
                                                     : h3_sigmas(std::max(1, req.steps), shift);
+    if (refine) {
+        build_pack(*refine, full, refine_sized);
+        // Fresh noise on the full grid (the upscaler's notes: copying the
+        // first pass's noise up is out of distribution for this model).
+        refine->video_noise = h3_randn({1, config.latents_dim, full.lat_t, full.lat_h, full.lat_w}, req.seed + 2, torch::kCPU);
+        refine->sigmas = h3_refine_sigmas(
+            req.refine_steps > 0 ? req.refine_steps : runtime_tuning().h3_refine_steps,
+            req.refine_sigma > 0.0f ? static_cast<double>(req.refine_sigma) : runtime_tuning().h3_refine_sigma, shift);
+        result->refine = std::move(refine);
+    }
     return result;
 }
 
@@ -960,7 +1039,6 @@ torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
 
     if (!req.prepared_host || !req.prepared_host->h3_inputs)
         throw std::logic_error("H3 image stage requires CPU prepared keyframes");
-    const auto& keyframes = req.prepared_host->h3_inputs->keyframes;
     const SharedModuleGuard _lk(vvae_mu_, device_, SharedModuleGuard::Mode::Exclusive);
     record_module_stream(*vae, device_);
 
@@ -971,29 +1049,32 @@ torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
     // clean gives the model no freedom to reconcile the keyframe with what it
     // generates, which reads as the subject snapping rather than moving.
     const double aug = MinimaxH3Geom::kVisualCondTimestep;
-    auto blend = [&](torch::Tensor r, std::int64_t seed) {
-        if (aug >= 1.0) return r;
-        auto n = transfer_prepared_tensor(req.prepared_host->h3_inputs->condition_noise.to(r.scalar_type()), r.device());
-        (void)seed;
-        return r * aug + n * (1.0 - aug);
-    };
-    for (const auto& frame : keyframes) {
-        auto z = vae->encode(transfer_prepared_tensor(frame, device_));
-        rows.push_back(blend(minimax_h3_patchify_video(z.to(torch::kFloat32), dcfg), req.seed));
-    }
-    // ref2va references follow the keyframes, in the pack's order. Each is one
-    // latent frame at its own size, blended toward its own noise the same way.
-    const auto& references = req.prepared_host->h3_inputs->references;
-    const auto& reference_noise = req.prepared_host->h3_inputs->reference_noise;
-    for (std::size_t i = 0; i < references.size(); ++i) {
-        auto z = vae->encode(transfer_prepared_tensor(references[i], device_));
-        auto r = minimax_h3_patchify_video(z.to(torch::kFloat32), dcfg);
-        if (aug < 1.0) {
-            auto n = transfer_prepared_tensor(reference_noise.at(i).to(r.scalar_type()), r.device());
-            r = r * aug + n * (1.0 - aug);
+    // One pass's rows: its keyframes, then its ref2va references in the
+    // pack's order, each one latent frame at its own size blended toward its
+    // own noise the same way. A two-pass request's second pass follows the
+    // first; the sampler splits them by each pack's row count.
+    const auto encode_pass = [&](const PreparedH3Inputs& pass) {
+        for (const auto& frame : pass.keyframes) {
+            auto z = vae->encode(transfer_prepared_tensor(frame, device_));
+            auto r = minimax_h3_patchify_video(z.to(torch::kFloat32), dcfg);
+            if (aug < 1.0) {
+                auto n = transfer_prepared_tensor(pass.condition_noise.to(r.scalar_type()), r.device());
+                r = r * aug + n * (1.0 - aug);
+            }
+            rows.push_back(r);
         }
-        rows.push_back(r);
-    }
+        for (std::size_t i = 0; i < pass.references.size(); ++i) {
+            auto z = vae->encode(transfer_prepared_tensor(pass.references[i], device_));
+            auto r = minimax_h3_patchify_video(z.to(torch::kFloat32), dcfg);
+            if (aug < 1.0) {
+                auto n = transfer_prepared_tensor(pass.reference_noise.at(i).to(r.scalar_type()), r.device());
+                r = r * aug + n * (1.0 - aug);
+            }
+            rows.push_back(r);
+        }
+    };
+    encode_pass(*req.prepared_host->h3_inputs);
+    if (req.prepared_host->h3_inputs->refine) encode_pass(*req.prepared_host->h3_inputs->refine);
     return rows.size() == 1 ? rows[0] : torch::cat(rows, 0);
 }
 
@@ -1023,6 +1104,31 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
                                     const torch::Tensor& text_states,
                                     const torch::Tensor&,
                                     const torch::Tensor& cond_rows) {
+    return sample_pass(req, geo, text_states, cond_rows, /*refining=*/false, {}, {});
+}
+
+MinimaxH3Pipeline::SampleOut
+MinimaxH3Pipeline::stage_dit_refine(const GenerateParams& req, const Geometry& geo,
+                                    const torch::Tensor& text_states,
+                                    const torch::Tensor& cond_rows,
+                                    const torch::Tensor& base_video,
+                                    const torch::Tensor& base_audio) {
+    return sample_pass(req, geo, text_states, cond_rows, /*refining=*/true, base_video, base_audio);
+}
+
+// One pass of the sampler. `refining` false: the request's steps from noise,
+// at the base geometry (the whole of a one-pass request). True: the second
+// pass of a two-pass request, from the first pass's clean latent and sound.
+// They are two STAGES, not one: a stage's workspace pool keeps every block it
+// grows until the stage ends, so run as one stage the first pass's blocks sat
+// unused under the second's and 1920x1088 planned 25 GiB for a forward that
+// peaks at 16.
+MinimaxH3Pipeline::SampleOut
+MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
+                               const torch::Tensor& text_states,
+                               const torch::Tensor& cond_rows, bool refining,
+                               const torch::Tensor& base_video,
+                               const torch::Tensor& base_audio) {
     torch::NoGradGuard ng;
     const auto release = c10::make_scope_exit([this] { release_dit(); });
     // Name the DiT this job ACTUALLY samples with: the bundle's primary is the
@@ -1052,7 +1158,6 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // it reads the arena's own ceiling.
 
     const auto& cfg = dit->config();
-    const int64_t frame_rows = geo.frame_rows();
 
     // Which pixel frame each keyframe anchors. Only the first and the last are
     // representable — the model's restriction, not ours.
@@ -1062,16 +1167,39 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     const int64_t text_len = text_states.size(1);
     if (!req.prepared_host || !req.prepared_host->h3_inputs)
         throw std::logic_error("H3 sampling requires CPU prepared pack");
-    auto pack = req.prepared_host->h3_inputs->pack;
-    if (pack.cond_rows - pack.ref_rows != static_cast<int64_t>(kf.size()) * frame_rows ||
-        (cond_rows.defined() ? cond_rows.size(0) : 0) != pack.cond_rows) {
+    // ONE PASS OR TWO. `geo` is the video the request gets. A two-pass request
+    // samples all of its steps at half that width and height, then its second
+    // pass (the h3_dit_refine stage) finishes the upscaled latent at `geo`;
+    // the image stage's rows hold the first pass's conditioning, then the
+    // second's.
+    const auto& first_inputs = *req.prepared_host->h3_inputs;
+    const auto refine_inputs = first_inputs.refine;
+    if (refining && (!refine_inputs || !base_video.defined() || !base_audio.defined()))
+        throw std::logic_error("H3 second pass has no prepared inputs or no first-pass latent");
+    const auto base_geo = base_geometry_for(req);
+    const int64_t all_cond_rows = cond_rows.defined() ? cond_rows.size(0) : 0;
+    if (all_cond_rows != first_inputs.pack.cond_rows + (refine_inputs ? refine_inputs->pack.cond_rows : 0))
         throw std::runtime_error("h3_dit_sample: conditioning rows do not match the "
                                  "keyframes and reference pictures of the request");
-    }
-    if (pack.text_len != text_len) throw std::logic_error("H3 prepared text geometry changed");
-    pack.mod_tag = transfer_prepared_tensor(pack.mod_tag, device_);
-    pack.t_class = transfer_prepared_tensor(pack.t_class, device_);
-    auto rope = minimax_h3_rope(pack.position_ids, dit->rope_inv_freq, device_, dtype_);
+    // The pass now sampling: its geometry, pack, conditioning rows and sigmas.
+    Geometry cur = base_geo;
+    MinimaxH3Pack pack;
+    torch::Tensor cond;
+    std::vector<torch::Tensor> rope;
+    const auto enter_pass = [&](const PreparedH3Inputs& inputs, const Geometry& pass_geo, int64_t first_row) {
+        cur = pass_geo;
+        pack = inputs.pack;
+        if (pack.cond_rows - pack.ref_rows != static_cast<int64_t>(kf.size()) * cur.frame_rows())
+            throw std::runtime_error("h3_dit_sample: conditioning rows do not match the "
+                                     "keyframes and reference pictures of the request");
+        if (pack.text_len != text_len) throw std::logic_error("H3 prepared text geometry changed");
+        cond = pack.cond_rows > 0 ? cond_rows.narrow(0, first_row, pack.cond_rows) : torch::Tensor{};
+        pack.mod_tag = transfer_prepared_tensor(pack.mod_tag, device_);
+        pack.t_class = transfer_prepared_tensor(pack.t_class, device_);
+        rope = minimax_h3_rope(pack.position_ids, dit->rope_inv_freq, device_, dtype_);
+    };
+    if (refining) enter_pass(*refine_inputs, geo, first_inputs.pack.cond_rows);
+    else enter_pass(first_inputs, base_geo, 0);
 
     // ONE DENOISE AT A TIME PER CARD. See ltx_pipeline.cpp: two lanes feeding one
     // shared module concurrently corrupted output even with bit-identical weights
@@ -1097,8 +1225,9 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
 
     auto text = dit->refine_text(text_states[0].to(dtype_));
 
-    auto x_v = transfer_prepared_tensor(req.prepared_host->h3_inputs->video_noise, device_);
-    auto x_a = transfer_prepared_tensor(req.prepared_host->h3_inputs->audio_noise, device_);
+    // From noise, or (the second pass) from the first pass's clean latents.
+    auto x_v = refining ? base_video : transfer_prepared_tensor(first_inputs.video_noise, device_);
+    auto x_a = refining ? base_audio : transfer_prepared_tensor(first_inputs.audio_noise, device_);
     // FIXED SHIFT, 12/3, at every step count -- with or without a LoRA.
     //
     // A previous revision scaled the shift with the step count whenever a LoRA
@@ -1129,7 +1258,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         return s.rfind("beta", 0) == 0;
     }();
-    const auto& sig = req.prepared_host->h3_inputs->sigmas;
+    const auto& sig = refining ? refine_inputs->sigmas : first_inputs.sigmas;
 
     // INTEGRATOR. Three are implemented: res_multistep (the default; what
     // ComfyUI's official templates and the NVFP4 release specify), euler (what
@@ -1180,11 +1309,31 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // Only the RESIDENT block loop honours this (see minimax_h3_dit.cpp); a
     // streamed DiT computes every block regardless, so enabling this on a job
     // that streams costs nothing and changes nothing.
+    torch::Tensor kept_audio;   // the first pass's finished sound, during the second
+    if (refining) {
+        // THE SECOND PASS. The first left a clean latent at half size: double
+        // it with the learned upscaler, mix the second pass's noise in at its
+        // first sigma (x = sigma*noise + (1-sigma)*x0, the flow model's own
+        // mix), and sample the few steps that are left at the full size. The
+        // sound is finished: its rows are read clean and are not sampled.
+        const auto upscaler = H3LatentUpscaler::load(h3_dir() / runtime_tuning().h3_upscaler, device_);
+        const auto upscaled = upscaler->forward(x_v.to(torch::kFloat32)).to(x_v.scalar_type());
+        kept_audio = x_a;
+        const auto noise = transfer_prepared_tensor(refine_inputs->video_noise, device_).to(upscaled.scalar_type());
+        x_v = noise * sig.front() + upscaled * (1.0 - sig.front());
+        spdlog::info("[minimax-h3] second pass: {}x{} -> {}x{} with {}, {} steps from sigma {:.4f}",
+                     base_geo.width, base_geo.height, geo.width, geo.height,
+                     std::filesystem::path(runtime_tuning().h3_upscaler).filename().string(),
+                     sig.size() - 1, sig.front());
+    }
+    {
     foxburrow::FBCache fb;
     // Per-request override wins over the INI default: the bot sends fbcache=off
     // for HIGH quality (a 40-step budget should be 40 real steps) and on for
     // FAST. -1 = the bot said nothing -> [minimax_h3] fbcache as before.
-    fb.active           = req.fbcache_override >= 0 ? (req.fbcache_override == 1)
+    // The second pass's few steps all compute.
+    fb.active           = refining ? false
+                        : req.fbcache_override >= 0 ? (req.fbcache_override == 1)
                                                     : runtime_tuning().h3_fbcache;
     fb.threshold        = static_cast<float>(runtime_tuning().h3_fbcache_threshold);
     fb.warmup_steps     = runtime_tuning().h3_fbcache_warmup;
@@ -1202,7 +1351,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     apf.report_block = runtime_tuning().h3_attn_profile_block;
     apf.video_start  = pack.video_start;
     apf.video_rows   = pack.video_rows;
-    apf.frame_rows   = geo.lat_h * geo.lat_w
+    apf.frame_rows   = cur.lat_h * cur.lat_w
                      / (cfg.patch_h * cfg.patch_w);   // tokens per frame (L)
     apf.sim_window   = runtime_tuning().h3_attn_window;
     if (apf.sim_window > 0)
@@ -1216,13 +1365,13 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // cached module built before the switch flipped) runs dense, and says so.
     foxburrow::H3VdnCtx vdn;
     vdn.enabled          = runtime_tuning().h3_vdn && dit && dit->has_vdn()
-                         && geo.lat_t >= runtime_tuning().h3_vdn_min_frames;
+                         && cur.lat_t >= runtime_tuning().h3_vdn_min_frames;
     vdn.text_len         = pack.text_len;
     vdn.video_start      = pack.video_start;
-    vdn.num_frames       = geo.lat_t;
+    vdn.num_frames       = cur.lat_t;
     vdn.tokens_per_frame = apf.frame_rows;
-    vdn.grid_h           = geo.lat_h / cfg.patch_h;
-    vdn.grid_w           = geo.lat_w / cfg.patch_w;
+    vdn.grid_h           = cur.lat_h / cfg.patch_h;
+    vdn.grid_w           = cur.lat_w / cfg.patch_w;
     vdn.profile          = runtime_tuning().h3_attn_profile;   // section attribution
     if (runtime_tuning().h3_vdn && !vdn.enabled)
         spdlog::warn("[minimax-h3] vdn requested but this DiT carries no branch weights — dense attention");
@@ -1245,8 +1394,8 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
             throw std::runtime_error("h3: model '" + req.model + "' runs Veda sparse attention, which this card cannot (no fp8 tensor cores)");
         foxburrow::H3VedaGeometry vg;
         vg.seq_len = pack.total; vg.text_len = pack.text_len; vg.cond_rows = pack.cond_rows - pack.ref_rows;
-        vg.video_start = pack.video_start; vg.lat_t = geo.lat_t;
-        vg.grid_h = geo.lat_h / cfg.patch_h; vg.grid_w = geo.lat_w / cfg.patch_w;
+        vg.video_start = pack.video_start; vg.lat_t = cur.lat_t;
+        vg.grid_h = cur.lat_h / cfg.patch_h; vg.grid_w = cur.lat_w / cfg.patch_w;
         const auto line = foxburrow::h3_veda_prepare(veda, foxburrow::h3_dir() / runtime_tuning().h3_veda_predictor,
             vg, cfg.num_heads, cfg.head_dim, cfg.num_layers, device_);
         veda.profile = runtime_tuning().h3_attn_profile;
@@ -1262,14 +1411,21 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         spdlog::info("[minimax-h3] fbcache OFF [{}] — every step computes",
                      req.fbcache_override >= 0 ? "per-request override" : "INI default");
 
-    auto sampled = h3_integrate_latents(x_v, x_a, sig, req.sampler, shift_v / shift_a,
+    // Progress counts the steps of both passes as one run.
+    const int steps_before = refining ? static_cast<int>(first_inputs.sigmas.size()) - 1 : 0;
+    const int steps_total = static_cast<int>(first_inputs.sigmas.size()) - 1
+                          + (refine_inputs ? static_cast<int>(refine_inputs->sigmas.size()) - 1 : 0);
+    auto sampled = h3_integrate_latents(x_v, refining ? kept_audio : x_a, sig, req.sampler,
+        refining ? 1.0 : shift_v / shift_a,
         [&](const torch::Tensor& video, const torch::Tensor& audio, double sigma, int step) {
             fb.step = step; apf.step = step;
-            auto out = dit->forward(video, audio, cond_rows, text, pack, rope, sigma, shift_v, shift_a);
-            report_step(step + 1, static_cast<int>(sig.size()) - 1);
+            auto out = dit->forward(video, refining ? kept_audio : audio, cond, text, pack, rope,
+                                    sigma, shift_v, shift_a, refining);
+            report_step(steps_before + step + 1, steps_total);
             return out;
         });
-    x_v = std::move(sampled.first); x_a = std::move(sampled.second);
+    x_v = std::move(sampled.first);
+    x_a = refining ? kept_audio : std::move(sampled.second);
     if (fb.active)
         spdlog::info("[minimax-h3] fbcache: skipped {}/{} steps ({:.0f}% of the stack avoided)",
                      fb.skipped, fb.total_steps,
@@ -1295,6 +1451,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         }
         spdlog::info("[minimax-h3] VDN profile (synchronised, all blocks x steps): total {:.0f}ms | {}",
                      total, parts);
+    }
     }
     return {x_v, x_a};
 }
@@ -1326,6 +1483,9 @@ torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
     auto clip = pix.squeeze(0).permute({1, 0, 2, 3}).add_(1.0f).mul_(0.5f).clamp_(0.f, 1.f);
     if (clip.size(0) > geo.output_frames)
         clip = clip.narrow(0, 0, geo.output_frames);
+    if (geo.out_height != geo.height || geo.out_width != geo.width)
+        clip = clip.narrow(2, (geo.height - geo.out_height) / 2, geo.out_height)
+                   .narrow(3, (geo.width - geo.out_width) / 2, geo.out_width);
     auto out = clip.contiguous();
     return out;
 }
@@ -1350,8 +1510,8 @@ MinimaxH3Pipeline::stage_encode_video(const GenerateParams& req, const Geometry&
                                       const torch::Tensor& clip,
                                       const torch::Tensor& waveform) {
     VideoEncodeParams p;
-    p.width   = geo.width;
-    p.height  = geo.height;
+    p.width   = geo.out_width;
+    p.height  = geo.out_height;
     p.fps_num = geo.fps;
     p.fps_den = 1;
     p.cq      = req.video_cq;

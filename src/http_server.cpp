@@ -4152,6 +4152,17 @@ GenerateParams parse_generate_query(
     g.fps      = get_or<int>(q, "fps", 24);
     g.video_cq = get_or<int>(q, "cq", 23);
     g.flow_shift = get_or<float>(q, "shift", 0.0f);   // 0 = family default
+    // One pass or two (pipeline.hpp): 0 = by size, 1, 2. refine_*: MiniMax-H3's
+    // second pass, 0 = [minimax_h3]'s values.
+    g.passes       = get_or<int>(q, "passes", 0);
+    g.refine_steps = get_or<int>(q, "refine_steps", 0);
+    g.refine_sigma = get_or<float>(q, "refine_sigma", 0.0f);
+    if (g.passes < 0 || g.passes > 2)
+        throw BadParamError("passes", "passes must be 0 (by size), 1 or 2", 0);
+    if (g.refine_steps < 0 || g.refine_steps > 100)
+        throw BadParamError("refine_steps", "refine_steps out of range (0..100)", 0);
+    if (g.refine_sigma < 0.0f || g.refine_sigma >= 1.0f)
+        throw BadParamError("refine_sigma", "refine_sigma must be 0 (the default) or below 1", 0);
     if (g.frames <= 0 || g.frames > kMaxVideoFrames)
         throw BadParamError("frames",
             "frames out of range (1.." + std::to_string(kMaxVideoFrames) + ")", 0);

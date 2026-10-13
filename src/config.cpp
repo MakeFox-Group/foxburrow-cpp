@@ -1216,6 +1216,13 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             throw std::runtime_error("minimax_h3.veda_predictor must name a file when veda_models lists a model");
         if (!c.minimax_h3.veda_models.empty() && c.minimax_h3.vdn)
             throw std::runtime_error("minimax_h3.veda_models and minimax_h3.vdn both replace the DiT's attention; use one");
+        c.minimax_h3.upscaler = get_or<std::string>(*s, "upscaler", c.minimax_h3.upscaler);
+        c.minimax_h3.refine_steps = get_or<int>(*s, "refine_steps", c.minimax_h3.refine_steps);
+        c.minimax_h3.refine_sigma = get_or<double>(*s, "refine_sigma", c.minimax_h3.refine_sigma);
+        if (c.minimax_h3.refine_steps < 1)
+            throw std::runtime_error("minimax_h3.refine_steps must be >= 1");
+        if (!(c.minimax_h3.refine_sigma > 0.0 && c.minimax_h3.refine_sigma < 1.0))
+            throw std::runtime_error("minimax_h3.refine_sigma must be above 0 and below 1");
         c.minimax_h3.text_cache_entries =
             get_or<int>(*s, "text_cache_entries", c.minimax_h3.text_cache_entries);
         if (c.minimax_h3.text_cache_entries < 0)
@@ -1263,6 +1270,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.ltx.sched_max_shift  = get_or<double>(*s, "sched_max_shift",  c.ltx.sched_max_shift);
         c.ltx.sched_terminal   = get_or<double>(*s, "sched_terminal",   c.ltx.sched_terminal);
         c.ltx.sched_stretch    = get_or<bool>(*s, "sched_stretch",      c.ltx.sched_stretch);
+        c.ltx.upsampler        = get_or<std::string>(*s, "upsampler",   c.ltx.upsampler);
         c.ltx.fbcache                  = get_or<bool>(*s, "fbcache", c.ltx.fbcache);
         c.ltx.fbcache_threshold        = get_or<double>(*s, "fbcache_threshold", c.ltx.fbcache_threshold);
         c.ltx.fbcache_warmup           = get_or<int>(*s, "fbcache_warmup", c.ltx.fbcache_warmup);
@@ -1344,6 +1352,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         for (const auto& t : split_csv(get_or<std::string>(s, "deny_stages", ""))) {
             g.deny_stages.insert(t);
         }
+        for (const auto& t : split_csv(get_or<std::string>(s, "resident_stages", "")))
+            g.resident_stages.insert(t);
         for (const auto& t : split_csv(get_or<std::string>(s, "prefer_stages", "")))
             g.prefer_stages.insert(t);
         for (const auto& t : split_csv(get_or<std::string>(s, "prefer_engines", "")))

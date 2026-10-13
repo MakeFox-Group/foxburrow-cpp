@@ -148,6 +148,35 @@ torch::Tensor rms_norm_w(const torch::Tensor& x, const torch::Tensor& w, double 
     return n.to(x.scalar_type());
 }
 
+// A ROW-WISE operation on [S, K] run kH3RowChunk rows at a time, its results
+// written into one [S, N] tensor.
+//
+// Every linear of a DiT block treats each token's row on its own (the
+// quantised ones scale and rotate per row too), so slicing the rows changes
+// no arithmetic. What it changes is the working memory: the quantised linear
+// makes an int32 accumulator of the OUTPUT's shape before its bf16 result,
+// and the MLP's first layer is 28672 wide -- at 1920x1088 (75k tokens) that
+// one accumulator is 8.6 GiB and the whole forward planned 38 GiB, more than
+// a 32 GiB card places. In slices it is the slice's.
+//
+// A pack of kH3RowChunk rows or fewer runs whole, as it always did. The slice
+// size sets what the largest accumulators cost (8192 rows of the 28672-wide
+// layer: 0.9 GiB) against one more round of kernel launches per slice.
+constexpr int64_t kH3RowChunk = 8192;
+template <class RowWise>
+torch::Tensor h3_by_rows(const torch::Tensor& x, RowWise&& op) {
+    const int64_t rows = x.size(0);
+    if (x.dim() != 2 || rows <= kH3RowChunk) return op(x);
+    torch::Tensor out;
+    for (int64_t at = 0; at < rows; at += kH3RowChunk) {
+        const int64_t count = std::min(kH3RowChunk, rows - at);
+        const auto part = op(x.narrow(0, at, count));
+        if (!out.defined()) out = torch::empty({rows, part.size(1)}, part.options());
+        out.narrow(0, at, count).copy_(part);
+    }
+    return out;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -168,10 +197,37 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
                                        const std::vector<torch::Tensor>& rope) {
     const int64_t s = x.size(0);
     const int64_t inner = heads_ * head_dim_;
-    auto qkv = qkv_proj->forward(x);
-    auto q = qkv.narrow(-1, 0, inner);
-    auto k = qkv.narrow(-1, inner, inner);
-    auto v = qkv.narrow(-1, 2 * inner, inner);
+    // (the w4a8 weight is expanded once for a layer's slices, not per slice)
+    const auto project_out = [&](const torch::Tensor& rows) {
+        const auto expanded = rows.dim() == 2 && rows.size(0) > kH3RowChunk
+            ? out_proj->hold_w4_expanded() : nn::LinearImpl::W4Hold{};
+        return h3_by_rows(rows, [&](const torch::Tensor& part) { return out_proj->forward(part); });
+    };
+    torch::Tensor q, k, v;
+    if (x.dim() != 2 || s <= kH3RowChunk) {
+        auto qkv = qkv_proj->forward(x);
+        q = qkv.narrow(-1, 0, inner);
+        k = qkv.narrow(-1, inner, inner);
+        v = qkv.narrow(-1, 2 * inner, inner);
+    } else {
+        // In slices of rows (h3_by_rows has the account), and into THREE
+        // tensors: as three views of one [S, 3*inner] projection, v kept the
+        // raw q and k alive through the whole attention, after their normed
+        // copies had replaced them (two thirds of 3.1 GiB at 1920x1088).
+        const auto expanded = qkv_proj->hold_w4_expanded();
+        for (int64_t at = 0; at < s; at += kH3RowChunk) {
+            const int64_t count = std::min(kH3RowChunk, s - at);
+            const auto part = qkv_proj->forward(x.narrow(0, at, count));
+            if (!q.defined()) {
+                q = torch::empty({s, inner}, part.options());
+                k = torch::empty({s, inner}, part.options());
+                v = torch::empty({s, inner}, part.options());
+            }
+            q.narrow(0, at, count).copy_(part.narrow(-1, 0, inner));
+            k.narrow(0, at, count).copy_(part.narrow(-1, inner, inner));
+            v.narrow(0, at, count).copy_(part.narrow(-1, 2 * inner, inner));
+        }
+    }
 
     // VDN hybrid attention (h3_vdn.hpp): armed per forward by the pipeline and
     // only for the DiT blocks (rope present). Its linear branch reads the RAW
@@ -236,7 +292,7 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
     if (auto* veda = foxburrow::current_h3_veda();
         foxburrow::h3_veda_active(veda) && rope.size() == 2 && rope[0].defined()) {
         auto o = foxburrow::h3_veda_attention(q, k, v, *veda);   // [S, H, D]
-        return out_proj->forward(o.reshape({s, inner}));
+        return project_out(o.reshape({s, inner}));
     }
 
     if (use_vdn) {
@@ -302,7 +358,7 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
             });
             o = foxburrow::sage3::attention(q, k, v);
             o = o.squeeze(0).transpose(0, 1).reshape({s, inner});
-            return out_proj->forward(o);
+            return project_out(o);
         }
     }
     static std::once_flag sage_log;
@@ -320,7 +376,7 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
         o = foxburrow::managed_attention(q, k, v);
     }
     o = o.squeeze(0).transpose(0, 1).reshape({s, inner});
-    return out_proj->forward(o);
+    return project_out(o);
 }
 
 // ---------------------------------------------------------------------------
@@ -335,12 +391,19 @@ void H3MLPImpl::reset() {
 }
 
 torch::Tensor H3MLPImpl::forward(const torch::Tensor& x) {
-    auto h = fc1->forward(x);
-    if (h.is_cuda() || h.is_meta()) {
+    if (x.is_cuda() || x.is_meta()) {
         // One fused pass: silu(gate) * val reads h once and writes [S, ffn]
         // once, vs the silu-then-mul_ pair's two launches and three passes.
-        return fc2->forward(foxburrow::fused::swiglu_fused(h, ffn_));
+        // The whole layer per slice of rows (h3_by_rows): fc1's [S, 2*ffn]
+        // output and its accumulator are the largest tensors of the forward.
+        const bool sliced = x.dim() == 2 && x.size(0) > kH3RowChunk;
+        const auto expanded1 = sliced ? fc1->hold_w4_expanded() : nn::LinearImpl::W4Hold{};
+        const auto expanded2 = sliced ? fc2->hold_w4_expanded() : nn::LinearImpl::W4Hold{};
+        return h3_by_rows(x, [&](const torch::Tensor& part) {
+            return fc2->forward(foxburrow::fused::swiglu_fused(fc1->forward(part), ffn_));
+        });
     }
+    auto h = fc1->forward(x);
     auto gate = h.narrow(-1, 0, ffn_);
     auto val  = h.narrow(-1, ffn_, ffn_);
     auto act = torch::silu(gate);
@@ -1187,7 +1250,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                           const torch::Tensor& text_states,
                           const MinimaxH3Pack& pack,
                           const std::vector<torch::Tensor>& rope,
-                          double sigma_v, double shift_v, double shift_a) {
+                          double sigma_v, double shift_v, double shift_a, bool audio_kept) {
     const auto device = video_latent.device();
     const auto dtype  = text_states.scalar_type();
 
@@ -1225,11 +1288,13 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     // ODE under a reparameterisation, and at these step counts the discretisation
     // gap is not what is wrong. Do not spend another cycle flipping this.
     const double a_scale = shift_v / shift_a;
-    auto audio_in = (a_scale != 1.0 && sigma_v > 0.0)
+    // A kept sound is handed over clean, in its own scale, and its rows read
+    // the conditioning timestep.
+    auto audio_in = (!audio_kept && a_scale != 1.0 && sigma_v > 0.0)
         ? audio_latent * (sig_a / sigma_v)
         : audio_latent;
     double t_by_class[4] = {
-        t_v, t_a,
+        t_v, audio_kept ? std::max(t_a, MinimaxH3Geom::kAudioCondTimestep) : t_a,
         std::max(t_v, MinimaxH3Geom::kVisualCondTimestep),
         std::max(t_a, MinimaxH3Geom::kAudioCondTimestep),
     };
@@ -1465,6 +1530,8 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     // Convert back to the CARRIED variable the sampler integrates (bdcb886):
     //   dX_a/dsigma_v = (1 - scale) * x_a + (1 + (scale-1)*sigma_a) * v_a
     // so ONE integration on the video schedule is correct for both streams.
+    if (audio_kept)
+        return { -video_o.to(video_latent.scalar_type()), torch::zeros_like(audio_latent) };
     auto v_audio = -audio_o.to(audio_latent.scalar_type());
     if (a_scale != 1.0) {
         v_audio = (1.0 - a_scale) * audio_in.to(audio_latent.scalar_type())

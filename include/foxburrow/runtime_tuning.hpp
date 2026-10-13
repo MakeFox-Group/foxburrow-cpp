@@ -216,6 +216,11 @@ struct RuntimeTuning {
     // Veda nowhere.
     std::vector<std::string> h3_veda_models;
     std::string h3_veda_predictor = "veda/minimax_h3_t2va_veda_8nfe_600step_preview_fp8.safetensors";
+    // [minimax_h3] upscaler / refine_steps / refine_sigma -- the two-pass path
+    // (config.hpp has the account).
+    std::string h3_upscaler = "upscaler/h3_clean_latent_upscaler_film_epoch200.safetensors";
+    int    h3_refine_steps = 8;
+    double h3_refine_sigma = 0.9;
     // Whether a request for `model` runs Veda. A model is named as the request
     // names it; a trailing ".safetensors" on either side is not part of it.
     bool h3_veda_for(const std::string& model) const {
@@ -241,6 +246,8 @@ struct RuntimeTuning {
     double ltx_sched_max_shift  = 2.05;
     double ltx_sched_terminal   = 0.10;
     bool   ltx_sched_stretch    = true;
+    // [ltx] upsampler -- the two-stage path's 2x latent upsampler (config.hpp).
+    std::string ltx_upsampler = "ltx-2.3-spatial-upscaler-x2-1.1.safetensors";
     // [minimax_h3] fbcache* — First-Block-Cache step skipping. Default OFF; this
     // is the one H3 knob that trades accuracy for speed. See config.hpp.
     // [minimax_h3] stream_text_encoder — stream the 50 decoder layers so the DiT

@@ -61,11 +61,18 @@ std::filesystem::path ltx_proj_path();
 std::filesystem::path ltx_vae_path();
 std::filesystem::path ltx_dit_path();
 
-void ltx_snap_geometry(int& width, int& height, int& frames);
+// The longest edge one stage samples unless the request asks for one stage at
+// more, and the longest any request gets. `passes` is GenerateParams::passes.
+inline constexpr int kLtxOneStageSide = 960;
+inline constexpr int kLtxMaxSide = 1920;
+// Whether a request of this size is sampled in two stages (ltx_pipeline.cpp).
+bool ltx_two_stage(int width, int height, int passes);
+
+void ltx_snap_geometry(int& width, int& height, int& frames, int passes = 0);
 
 // Snap a requested frame size to the nearest LTX-native shape by aspect. LTX
 // is trained at a specific frame size and loses coherence at arbitrary ones.
-void ltx_native_geometry(int& width, int& height);
+void ltx_native_geometry(int& width, int& height, int passes = 0);
 
 // comfy.utils.common_upscale(..., "bilinear", "center"): centre-CROP to the
 // target aspect, then bilinear-resize to exactly (out_h, out_w).
@@ -177,12 +184,18 @@ public:
     // never disagree about size.
     struct Geometry {
         int     width = 0, height = 0, frames = 0;
+        // The size of the video handed back: the sampled frame, or the
+        // requested size centred inside it when that is not on the model's
+        // grid (1280x720 is sampled at 1280x736 and cropped).
+        int     out_width = 0, out_height = 0;
         int64_t lt = 0, lh = 0, lw = 0;    // latent [1,lt,128,lh,lw]
         int     fps = 25;
         int64_t tokens() const { return lt * lh * lw; }
-        // Sampling and image conditioning use the requested latent resolution.
-        int64_t blh = 0, blw = 0;             // base-pass latent dims
+        // The base pass's latent dims: lh, lw for one stage, half of each for
+        // two (ltx_two_stage). The image guide is made at both when they differ.
+        int64_t blh = 0, blw = 0;
         int64_t base_tokens() const { return lt * blh * blw; }
+        bool two_stage() const { return blh != lh || blw != lw; }
     };
     static Geometry geometry_for(const GenerateParams& req);
 
@@ -221,9 +234,18 @@ public:
     torch::Tensor stage_dit_sample(const GenerateParams& req, const Geometry& geo,
                                    const torch::Tensor& ctx,
                                    const torch::Tensor& cond = {});   // -> latent
+    // What the second stage of a two-stage request needs beside the DiT: the
+    // latent upsampler, and the VAE's per-channel statistics its input and
+    // output are taken through ([128] each, fp32), all on the sampling device.
+    struct Refine {
+        std::shared_ptr<const struct LtxLatentUpsampler> upsampler;
+        torch::Tensor mean, std;
+    };
+    static Refine load_refine(const ModelSource& vae, torch::Device device, c10::ScalarType dtype);
+    // `refine`: required for a two-stage geometry, unused otherwise.
     static torch::Tensor sample_dit(const GenerateParams& req, const Geometry& geo,
         const torch::Tensor& ctx, const torch::Tensor& cond, LtxDiT& dit,
-        torch::Device device, c10::ScalarType dtype);
+        torch::Device device, c10::ScalarType dtype, const Refine* refine = nullptr);
     torch::Tensor stage_vae_decode(const GenerateParams& req, const Geometry& geo,
                                    const torch::Tensor& latent);  // -> [t,3,H,W] in [0,1]
     std::vector<std::uint8_t> stage_encode_video(const GenerateParams& req,

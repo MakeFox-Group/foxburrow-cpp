@@ -129,6 +129,16 @@ struct GenerateParams {
     // Flow-match sigma shift. 0 = family default. A turbo LoRA prefers a
     // different value, so this is a knob, not a constant.
     float flow_shift = 0.0f;
+    // Video in one pass or two. Two: sample at half the width and height,
+    // double the clean latent with the family's learned upscaler, finish at
+    // full size in a few steps (minimax_h3_pipeline.hpp, ltx_pipeline.hpp).
+    // 0 = the family decides by size (two above what it samples well in one),
+    // 1 = one pass (a size above the family's one-pass limit is scaled down to
+    // it), 2 = two passes.
+    // refine_steps / refine_sigma (MiniMax-H3's second pass): 0 = [minimax_h3]'s.
+    int   passes = 0;
+    int   refine_steps = 0;
+    float refine_sigma = 0.0f;
     int steps  = 8;             // Z-Image-Turbo default
     float cfg_scale = 3.5f;     // SDXL default; Z-Image-Turbo uses 0.0
     int64_t seed = -1;

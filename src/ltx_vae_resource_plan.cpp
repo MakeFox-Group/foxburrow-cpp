@@ -15,14 +15,16 @@
 namespace foxburrow {
 std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
     const Gpu& card, const std::vector<ContentKey>& components,
-    const torch::Tensor& input, c10::ScalarType dtype, bool encode) {
+    const torch::Tensor& input, c10::ScalarType dtype, bool encode, bool base_guide,
+    int64_t out_height, int64_t out_width) {
     const auto shape = input.sizes();
     if (!source || input.dim() != 5 || shape[0] <= 0 || shape[1] <= 0 || shape[3] <= 0 || shape[4] <= 0 ||
         shape[2] != (encode ? 3 : LtxVideoVAEImpl::kLatentChannels) || input.scalar_type() != dtype)
         throw std::invalid_argument("invalid LTX VAE input declaration");
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     std::ostringstream key;
-    key << source.content_tag() << ':' << static_cast<int>(dtype) << ':' << encode << ':' << workspace << ':' <<
+    key << source.content_tag() << ':' << static_cast<int>(dtype) << ':' << encode << base_guide << ':'
+        << out_height << 'x' << out_width << ':' << workspace << ':' <<
         at::globalContext().deterministicCuDNN() << ':' << at::globalContext().allowTF32CuDNN();
     for (const auto value : shape) key << ':' << value;
     for (const auto value : input.strides()) key << '/' << value;
@@ -75,12 +77,12 @@ std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
         MetaAllocationTraceScope trace(512, true);
         torch::Tensor output;
         if (encode) {
-            output = model->encode(metadata_input).narrow(1, 0, 1).contiguous().flatten();
+            output = ltx_encode_guide(*model, metadata_input, base_guide);
         } else {
             auto pixels = (tile || temporal_tile)
                 ? model->decode_tiled(metadata_input, tile, temporal_tile)
                 : model->decode(metadata_input);
-            output = pixels.squeeze(0).contiguous();
+            output = ltx_crop_frames(pixels.squeeze(0), out_height, out_width).contiguous();
             // The trace already executes every tile, so forward_count remains
             // one; multiplying it again would double-charge tiled compute.
         }

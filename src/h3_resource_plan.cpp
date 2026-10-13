@@ -1,10 +1,12 @@
 #include "foxburrow/h3_attn_profile.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/job.hpp"
+#include "foxburrow/h3_latent_upscaler.hpp"
 #include "foxburrow/h3_resource_plan.hpp"
 #include "foxburrow/h3_vae_load.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/component_id.hpp"
@@ -23,6 +25,7 @@
 #include <future>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
@@ -268,6 +271,22 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     key << ":references:" << cpu.references.size() << ':' << cpu.pack.ref_rows;
     for (const auto& reference : cpu.references) tensor_key(reference);
     tensor_key(cpu.condition_noise); tensor_key(cpu.video_noise); tensor_key(cpu.audio_noise);
+    // A two-pass request's second pass: its own layout, pictures and steps,
+    // and the upscaler between the two.
+    key << ":refine:" << static_cast<bool>(cpu.refine)
+        << (dynamic_cast<const H3RefinePass*>(&stage) != nullptr ? ":second-pass" : ":first-pass");
+    if (cpu.refine) {
+        const auto& refine = *cpu.refine;
+        key << ':' << runtime_tuning().h3_upscaler << ':' << refine.sigmas.size();
+        tensor_key(refine.pack.position_ids); tensor_key(refine.pack.mod_tag); tensor_key(refine.pack.t_class);
+        for (const auto& segment : refine.pack.segments)
+            for (const auto value : segment) key << ':' << value;
+        key << ':' << refine.pack.cond_rows << ':' << refine.pack.ref_rows << ':' << refine.pack.video_rows
+            << ':' << refine.pack.total << ':' << refine.pack.lat_h << ':' << refine.pack.lat_w;
+        for (const auto& frame : refine.keyframes) tensor_key(frame);
+        for (const auto& reference : refine.references) tensor_key(reference);
+        tensor_key(refine.condition_noise); tensor_key(refine.video_noise);
+    }
     // FPS controls the mandatory resident-only <=5s alternatives. Runtime
     // settings change operators, cache storage and streaming representations;
     // a template from the previous policy must never survive those changes.
@@ -312,7 +331,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             << ':' << at::globalContext().deterministicCuDNN()
             << ':' << at::globalContext().allowTF32CuDNN()
             << ':' << at::globalContext().allowTF32CuBLAS();
-        if (video) key << ":output_frames:" << geometry.output_frames;
+        if (video) key << ":output_frames:" << geometry.output_frames
+                       << ':' << geometry.out_width << ':' << geometry.out_height;
     }
     key << ":inputs:" << inputs.size();
     for (const auto& input : inputs) tensor_key(input);
@@ -346,6 +366,9 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                     .add_(1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);
                 if (clip.size(0) > geometry.output_frames)
                     clip = clip.narrow(0, 0, geometry.output_frames);
+                if (geometry.out_height != geometry.height || geometry.out_width != geometry.width)
+                    clip = clip.narrow(2, (geometry.height - geometry.out_height) / 2, geometry.out_height)
+                               .narrow(3, (geometry.width - geometry.out_width) / 2, geometry.out_width);
                 auto output = clip.contiguous();
                 finish_trace(candidate, trace, {output});
                 candidate.initial_h2d_bytes = candidate.resident_weights_bytes;
@@ -454,19 +477,24 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             plan.resident_load_layouts.push_back({"h3-video-vae", layout.hash, layout.bytes});
             std::vector<torch::Tensor> rows;
             const auto config = MinimaxH3DiTImpl::config_from_file(prepared->bundle.primary.header());
-            for (const auto& frame : cpu.keyframes) {
-                auto encoded = model->encode(frame.to(meta));
-                auto row = minimax_h3_patchify_video(encoded.to(torch::kFloat32), config);
-                auto noise = cpu.condition_noise.to(meta, row.scalar_type());
-                rows.push_back(row * MinimaxH3Geom::kVisualCondTimestep + noise * (1.0 - MinimaxH3Geom::kVisualCondTimestep));
-            }
-            // The ref2va references, as stage_image_encode runs them.
-            for (std::size_t i = 0; i < cpu.references.size(); ++i) {
-                auto encoded = model->encode(cpu.references[i].to(meta));
-                auto row = minimax_h3_patchify_video(encoded.to(torch::kFloat32), config);
-                auto noise = cpu.reference_noise.at(i).to(meta, row.scalar_type());
-                rows.push_back(row * MinimaxH3Geom::kVisualCondTimestep + noise * (1.0 - MinimaxH3Geom::kVisualCondTimestep));
-            }
+            // Each pass's keyframes, then its ref2va references, as
+            // stage_image_encode runs them.
+            const auto encode_pass = [&](const PreparedH3Inputs& pass) {
+                for (const auto& frame : pass.keyframes) {
+                    auto encoded = model->encode(frame.to(meta));
+                    auto row = minimax_h3_patchify_video(encoded.to(torch::kFloat32), config);
+                    auto noise = pass.condition_noise.to(meta, row.scalar_type());
+                    rows.push_back(row * MinimaxH3Geom::kVisualCondTimestep + noise * (1.0 - MinimaxH3Geom::kVisualCondTimestep));
+                }
+                for (std::size_t i = 0; i < pass.references.size(); ++i) {
+                    auto encoded = model->encode(pass.references[i].to(meta));
+                    auto row = minimax_h3_patchify_video(encoded.to(torch::kFloat32), config);
+                    auto noise = pass.reference_noise.at(i).to(meta, row.scalar_type());
+                    rows.push_back(row * MinimaxH3Geom::kVisualCondTimestep + noise * (1.0 - MinimaxH3Geom::kVisualCondTimestep));
+                }
+            };
+            encode_pass(cpu);
+            if (cpu.refine) encode_pass(*cpu.refine);
             auto output = rows.size() == 1 ? rows.front() : torch::cat(rows, 0);
             finish_trace(plan, trace, {output});
             plan.initial_h2d_bytes = plan.resident_weights_bytes;
@@ -539,63 +567,121 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 blocks.push_back(std::move(streamed));
             }
             plan.resident_weights_bytes = resident.bytes();
-            plan.forward_count = cpu.sigmas.size() - 1;
-            auto pack = cpu.pack;
-            FBCache cache;
-            cache.active = req.fbcache_override >= 0 ? req.fbcache_override == 1 : runtime_tuning().h3_fbcache;
-            cache.threshold = runtime_tuning().h3_fbcache_threshold;
-            cache.warmup_steps = runtime_tuning().h3_fbcache_warmup;
-            cache.max_consec_skips = runtime_tuning().h3_fbcache_max_consec_skips;
-            cache.taylor_order = runtime_tuning().h3_fbcache_taylor_order;
-            cache.total_steps = static_cast<int>(cpu.sigmas.size()) - 1;
-            FBCacheScope cache_scope(&cache);
-            H3AttnProfileCtx profile;
-            profile.active = runtime_tuning().h3_attn_profile;
-            profile.report_block = runtime_tuning().h3_attn_profile_block;
-            profile.video_start = pack.video_start;
-            profile.video_rows = pack.video_rows;
-            profile.frame_rows = geometry.lat_h * geometry.lat_w / (config.patch_h * config.patch_w);
-            profile.sim_window = runtime_tuning().h3_attn_window;
-            H3AttnProfileScope profile_scope(&profile);
-            H3VdnCtx vdn;
-            vdn.enabled = runtime_tuning().h3_vdn && model->has_vdn() && geometry.lat_t >= runtime_tuning().h3_vdn_min_frames;
-            vdn.text_len = pack.text_len; vdn.video_start = pack.video_start; vdn.num_frames = geometry.lat_t;
-            vdn.tokens_per_frame = geometry.frame_rows(); vdn.grid_h = geometry.lat_h / config.patch_h;
-            vdn.grid_w = geometry.lat_w / config.patch_w;
-            H3VdnScope vdn_scope(&vdn);
+            // One pass of the sampler, as MinimaxH3Pipeline::sample_pass runs
+            // it: the request's steps at the base geometry, or (the second
+            // pass's own stage) the upscaler's copy and forward, the mix, and
+            // the few forwards at the full size.
+            const bool refining = dynamic_cast<const H3RefinePass*>(&stage) != nullptr;
+            if (refining && (!cpu.refine || inputs.size() < 4))
+                throw std::logic_error("H3 second pass has no prepared inputs or no first-pass latent");
+            const auto& stage_inputs = refining ? *cpu.refine : cpu;
+            plan.forward_count = stage_inputs.sigmas.size() - 1;
             const double shift_v = req.flow_shift > 0 ? req.flow_shift : MinimaxH3Geom::kSigmaShiftVideo;
             if (inputs.size() < 2) throw std::logic_error("H3 DiT text inputs missing");
             const auto states = inputs[0].to(meta);
-            const auto condition = inputs.size() > 2 ? inputs[2].to(meta) : torch::Tensor{};
+            const std::size_t condition_input = refining ? 4 : 2;
+            const auto all_condition = inputs.size() > condition_input ? inputs[condition_input].to(meta) : torch::Tensor{};
+            const auto base = MinimaxH3Pipeline::base_geometry_for(req);
             MetaAllocationTraceScope trace(512, true);
-            pack.mod_tag = pack.mod_tag.to(meta); pack.t_class = pack.t_class.to(meta);
-            auto rope = minimax_h3_rope(pack.position_ids, model->rope_inv_freq, meta, dtype);
-            auto text = model->refine_text(states[0].to(dtype));
-            // Veda sparse attention, under the pipeline's own conditions
-            // (minimax_h3_pipeline.cpp): the predictor's device copy and every
-            // tensor of the sparse path are part of this trace.
-            H3VedaCtx veda;
-            if (runtime_tuning().h3_veda_for(req.model)) {
-                H3VedaGeometry vg;
-                vg.seq_len = pack.total; vg.text_len = pack.text_len; vg.cond_rows = pack.cond_rows - pack.ref_rows;
-                vg.video_start = pack.video_start; vg.lat_t = geometry.lat_t;
-                vg.grid_h = geometry.lat_h / config.patch_h; vg.grid_w = geometry.lat_w / config.patch_w;
-                (void)h3_veda_prepare(veda, h3_dir() / runtime_tuning().h3_veda_predictor, vg,
-                                      config.num_heads, config.head_dim, config.num_layers, meta);
+            torch::Tensor text, kept_audio;
+            auto video = refining ? inputs[2].to(meta) : cpu.video_noise.to(meta);
+            auto audio = refining ? inputs[3].to(meta) : cpu.audio_noise.to(meta);
+            bool veda_planned = false;
+            {
+                const auto& grid = refining ? geometry : base;
+                auto pack = stage_inputs.pack;
+                const auto condition = pack.cond_rows > 0
+                    ? all_condition.narrow(0, refining ? cpu.pack.cond_rows : 0, pack.cond_rows) : torch::Tensor{};
+                FBCache cache;
+                cache.active = refining ? false
+                    : req.fbcache_override >= 0 ? req.fbcache_override == 1 : runtime_tuning().h3_fbcache;
+                cache.threshold = runtime_tuning().h3_fbcache_threshold;
+                cache.warmup_steps = runtime_tuning().h3_fbcache_warmup;
+                cache.max_consec_skips = runtime_tuning().h3_fbcache_max_consec_skips;
+                cache.taylor_order = runtime_tuning().h3_fbcache_taylor_order;
+                cache.total_steps = static_cast<int>(stage_inputs.sigmas.size()) - 1;
+                FBCacheScope cache_scope(&cache);
+                H3AttnProfileCtx profile;
+                profile.active = runtime_tuning().h3_attn_profile;
+                profile.report_block = runtime_tuning().h3_attn_profile_block;
+                profile.video_start = pack.video_start;
+                profile.video_rows = pack.video_rows;
+                profile.frame_rows = grid.lat_h * grid.lat_w / (config.patch_h * config.patch_w);
+                profile.sim_window = runtime_tuning().h3_attn_window;
+                H3AttnProfileScope profile_scope(&profile);
+                H3VdnCtx vdn;
+                vdn.enabled = runtime_tuning().h3_vdn && model->has_vdn() && grid.lat_t >= runtime_tuning().h3_vdn_min_frames;
+                vdn.text_len = pack.text_len; vdn.video_start = pack.video_start; vdn.num_frames = grid.lat_t;
+                vdn.tokens_per_frame = grid.frame_rows(); vdn.grid_h = grid.lat_h / config.patch_h;
+                vdn.grid_w = grid.lat_w / config.patch_w;
+                H3VdnScope vdn_scope(&vdn);
+                pack.mod_tag = pack.mod_tag.to(meta); pack.t_class = pack.t_class.to(meta);
+                auto rope = minimax_h3_rope(pack.position_ids, model->rope_inv_freq, meta, dtype);
+                if (!text.defined()) text = model->refine_text(states[0].to(dtype));
+                if (refining) {
+                    const auto upscaler = H3LatentUpscaler::load(h3_dir() / runtime_tuning().h3_upscaler, meta);
+                    const auto upscaled = upscaler->forward(video.to(torch::kFloat32)).to(video.scalar_type());
+                    kept_audio = audio;
+                    const auto noise = stage_inputs.video_noise.to(meta).to(upscaled.scalar_type());
+                    video = noise * stage_inputs.sigmas.front() + upscaled * (1.0 - stage_inputs.sigmas.front());
+                }
+                // Veda sparse attention, under the pipeline's own conditions
+                // (minimax_h3_pipeline.cpp): the predictor's device copy and every
+                // tensor of the sparse path are part of this trace.
+                H3VedaCtx veda;
+                if (runtime_tuning().h3_veda_for(req.model)) {
+                    H3VedaGeometry vg;
+                    vg.seq_len = pack.total; vg.text_len = pack.text_len; vg.cond_rows = pack.cond_rows - pack.ref_rows;
+                    vg.video_start = pack.video_start; vg.lat_t = grid.lat_t;
+                    vg.grid_h = grid.lat_h / config.patch_h; vg.grid_w = grid.lat_w / config.patch_w;
+                    (void)h3_veda_prepare(veda, h3_dir() / runtime_tuning().h3_veda_predictor, vg,
+                                          config.num_heads, config.head_dim, config.num_layers, meta);
+                }
+                H3VedaScope veda_scope(&veda);
+                veda_planned = veda_planned || veda.enabled;
+                auto output = h3_integrate_latents(video, refining ? kept_audio : audio, stage_inputs.sigmas,
+                    req.sampler, refining ? 1.0 : 4.0,
+                    [&](const torch::Tensor& v, const torch::Tensor& a, double sigma, int step) {
+                        cache.step = step;
+                        profile.step = step;
+                        return model->forward(v, refining ? kept_audio : a, condition, text, pack, rope,
+                                              sigma, shift_v, shift_v / 4.0, refining);
+                    });
+                video = output.first;
+                audio = refining ? kept_audio : output.second;
             }
-            H3VedaScope veda_scope(&veda);
-            auto video = cpu.video_noise.to(meta), audio = cpu.audio_noise.to(meta);
-            auto output = h3_integrate_latents(video, audio, cpu.sigmas, req.sampler, 4.0,
-                [&](const torch::Tensor& v, const torch::Tensor& a, double sigma, int step) {
-                    cache.step = step;
-                    profile.step = step;
-                    return model->forward(v, a, condition, text, pack, rope, sigma, shift_v, shift_v / 4.0);
+            finish_trace(plan, trace, {video, audio});
+            // What the forward holds at its fullest against what the reuse pool
+            // grows to holding it (the pool hands a request the smallest free
+            // block that fits and never splits one): the gap is what tensor
+            // sizes that do not recur cost.
+            {
+                // The pool's blocks by size, largest total first.
+                std::map<std::size_t, std::size_t> by_size;
+                for (const auto bytes : current_meta_pool_slot_sizes()) ++by_size[bytes];
+                std::vector<std::pair<std::size_t, std::size_t>> ranked(by_size.begin(), by_size.end());
+                std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+                    return a.first * a.second > b.first * b.second;
                 });
-            finish_trace(plan, trace, {output.first, output.second});
-            if (veda.enabled)
+                std::string blocks;
+                for (std::size_t i = 0; i < ranked.size() && i < 12; ++i)
+                    blocks += fmt::format("{}{}x{:.0f}", i ? " " : "", ranked[i].second, ranked[i].first / 1048576.0);
+                spdlog::info("[minimax-h3] DiT plan on cuda:{}: {}x{} {} frames, live peak {:.1f} MiB, reuse pool {:.1f} MiB "
+                             "in {} blocks (count x MiB: {})",
+                             card.cuda_index(), refining ? geometry.width : base.width,
+                             refining ? geometry.height : base.height, geometry.frames,
+                             trace.peak_bytes() / 1048576.0, trace.graph_pool_bytes() / 1048576.0,
+                             current_meta_pool_slot_sizes().size(), blocks);
+            }
+            if (veda_planned)
                 spdlog::info("[minimax-h3] Veda plan on cuda:{}: workspace {:.1f} MiB, with weights {:.1f} MiB, card places {:.1f} MiB",
                              card.cuda_index(), plan.workspace_bytes() / 1048576.0, plan.total_bytes() / 1048576.0,
                              placeable / 1048576.0);
+            if (cpu.refine)
+                spdlog::info("[minimax-h3] two-pass plan on cuda:{}: {} pass at {}x{}, workspace {:.1f} MiB, with weights {:.1f} MiB, card places {:.1f} MiB",
+                             card.cuda_index(), refining ? "second" : "first",
+                             refining ? geometry.width : base.width, refining ? geometry.height : base.height,
+                             plan.workspace_bytes() / 1048576.0, plan.total_bytes() / 1048576.0, placeable / 1048576.0);
             // As for the text encoder: resident-only for a short video only
             // when a resident DiT fits this card at all.
             const bool short_video = geometry.output_frames <= geometry.fps * 5 + 1;
@@ -630,6 +716,10 @@ void prewarm_h3_dit_resource_plan(const Stage& stage, const Gpu& card) {
     if (!prepared || !prepared->h3_inputs || !prepared->h3_inputs->text)
         return;
     const auto& cpu = *prepared->h3_inputs;
+    // A request whose conditioning rows this cannot forecast (reference
+    // pictures; the two sets of a two-pass request) builds its plan when the
+    // rows exist.
+    if (cpu.refine || !cpu.references.empty()) return;
     const auto text_config = MinimaxH3TextEncoderImpl::config_from_file(
         prepared->bundle.text_encoder.header());
     auto states = torch::empty({1, cpu.text->tokens, text_config.hidden},

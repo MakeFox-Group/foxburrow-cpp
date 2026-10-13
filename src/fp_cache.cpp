@@ -44,6 +44,7 @@ void FpCache::load() {
     if (!f) return;
     std::size_t parsed_lines = 0;   // vs rows_.size() → how much of the log is stale
     bool migrated = false;
+    bool carried_metadata = false;
     std::string line;
     while (std::getline(f, line)) {
         if (line.empty()) continue;
@@ -61,11 +62,23 @@ void FpCache::load() {
                     }
                 }
             }
+            // Rows once carried each file's whole kohya `__metadata__` blob,
+            // some 27 KB a LoRA: 764 MB for one 28,000-file directory, read
+            // and parsed at every start and held in memory twice, for a value
+            // only the detail endpoint ever showed. That endpoint reads the
+            // file's header now, so the blob is dropped here and the file is
+            // rewritten without it below, once.
+            if (r.extras.erase("metadata") > 0) carried_metadata = true;
             if (r.file.empty()) continue;
             bool patch;
             if (j.contains("format")) {
                 if (j.at("format") != 2) continue;
                 const auto op = j.value("op", "");
+                if (op == "delete") {
+                    rows_.erase(r.file);
+                    ++parsed_lines;
+                    continue;
+                }
                 if (op != "patch" && op != "replace") continue;
                 patch = op == "patch";
             } else {
@@ -115,7 +128,7 @@ void FpCache::load() {
             ++it;
         }
     }
-    if (migrated || pruned || parsed_lines > rows_.size() * 2) {
+    if (migrated || pruned || carried_metadata || parsed_lines > rows_.size() * 2) {
         const std::size_t before = parsed_lines;
         rewrite_all_locked();
         spdlog::info("fpcache {}: compacted {} log line(s) -> {} live row(s)",
@@ -185,14 +198,27 @@ void FpCache::rename_entry(const std::string& old_filename,
     FpRow moved = it->second;
     moved.file = new_filename;
     rows_.erase(it);
+    // The new row first: a crash between the two lines leaves a row for a
+    // name that no longer exists, which the next load prunes, and never a
+    // renamed file with no row (that one would be hashed again).
+    append_line_locked(moved);
+    append_delete_locked(old_filename);
     rows_[new_filename] = std::move(moved);
-    rewrite_all_locked();
 }
 
 void FpCache::erase_entry(const std::string& filename) {
     std::lock_guard lock(mu_);
     if (rows_.erase(filename) == 0) return;   // nothing cached under that name
-    rewrite_all_locked();
+    append_delete_locked(filename);
+}
+
+void FpCache::append_delete_locked(const std::string& filename) {
+    std::ofstream f(cache_path_, std::ios::app);
+    if (!f) {
+        spdlog::warn("fp_cache: cannot open {} for append", cache_path_.string());
+        return;
+    }
+    f << safe_dump(nlohmann::json{{"format", 2}, {"op", "delete"}, {"file", filename}}) << "\n";
 }
 
 void FpCache::set_extra(const std::string& filename, const std::string& key,

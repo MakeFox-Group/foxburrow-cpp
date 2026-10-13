@@ -1267,7 +1267,7 @@ int parse_tile_size(const std::unordered_map<std::string, std::string>& q);
 // into ONE `inventory_delta` frame pushed to all `status` subscribers, so the
 // bot ingests hot-dropped models/loras without a reconnect. `added` entries
 // carry the full serialized entry (entry_to_json — name/sha256/sha256_data/
-// kind/arch/metadata); `removed` entries carry just the name. Non-user-visible
+// kind/arch); `removed` entries carry just the name. Non-user-visible
 // kinds (zimage/flux2 VAE+text-encoder components) are naturally skipped: they
 // aren't in the checkpoint/lora maps, so find_checkpoint/find_lora miss them.
 // ===========================================================================
@@ -1619,8 +1619,7 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     head["checkpoints"] = std::move(ckpts);
 
     // Pull the LoRA list up-front; we'll chunk it. Identity-only: the slim
-    // serializer below reads nothing else, and full ModelEntry copies drag
-    // every cached kohya metadata blob through this snapshot.
+    // serializer below reads nothing else.
     const auto all_loras = reg.list_lora_identities_of_arch("");
     head["loras_total"] = all_loras.size();
 
@@ -3773,7 +3772,7 @@ const char* model_kind_wire(ModelKind k) {
 // Identity fields shared by the slim and full serializers: the routing-
 // essential subset makefoxsrv (and the scheduler) actually consume — name,
 // checksum, kind, and the cheap routing flags. The heavy bits (size, full
-// status, sha256_data, the kohya `metadata` blob) are full-only.
+// status, sha256_data) are full-only.
 // Templated over ModelEntry and its identity-only projection ModelIdentity —
 // the two share these field names exactly, and the slim contract must stay
 // byte-identical whichever one the caller snapshotted.
@@ -3807,9 +3806,9 @@ nlohmann::json entry_to_slim_json(const ModelIdentity& e) {
     return j;
 }
 
-// Full serializer — identity plus size, granular hash status, the data-section
-// hash, and the cached kohya `__metadata__` blob. Served by the /…/detail
-// endpoint and the `?full=1` debug escape on the list endpoints.
+// Full serializer — identity plus size, granular hash status and the
+// data-section hash. Served by the `?full=1` debug escape on the list
+// endpoints, and the base of the /…/detail answer.
 nlohmann::json entry_to_json(const ModelEntry& e) {
     nlohmann::json j;
     entry_fill_identity(j, e);
@@ -3822,14 +3821,20 @@ nlohmann::json entry_to_json(const ModelEntry& e) {
         e.status == HashStatus::Hashing ? "hashing" :
         e.status == HashStatus::Ready   ? "ready" :
         e.status == HashStatus::Failed  ? "failed" : "unknown";
-    // Cached kohya `__metadata__` blob — present iff the file had one.
-    // Already JSON-stringified by the registry; embed as a parsed object so
-    // clients don't have to double-decode.
-    if (!e.metadata_json.empty()) {
+    return j;
+}
+
+// The full form plus the file's kohya `__metadata__` object, read from the
+// file's header for this one answer (present iff the file has one). Only the
+// detail endpoint uses it: a listing would read every header on the host.
+nlohmann::json entry_to_detail_json(const ModelEntry& e) {
+    nlohmann::json j = entry_to_json(e);
+    const std::string metadata = ModelRegistry::read_metadata_json(e.path);
+    if (!metadata.empty()) {
         try {
-            j["metadata"] = nlohmann::json::parse(e.metadata_json);
+            j["metadata"] = nlohmann::json::parse(metadata);
         } catch (...) {
-            j["metadata_raw"] = e.metadata_json;
+            j["metadata_raw"] = metadata;
         }
     }
     return j;
@@ -5831,7 +5836,7 @@ void handle_one_request(
             // see entry_to_slim_json), Ready-only at the registry source. Two
             // opt-in debug escapes via query flags:
             //   ?full=1            emit the full per-item form (size, status,
-            //                      sha256_data, kohya `metadata` blob).
+            //                      sha256_data).
             //   ?include_unhashed=1  also include not-yet-hashed entries (implies
             //                      full, since `status` is what you're inspecting).
             // Production clients (makefoxsrv) take the slim default and fetch
@@ -5882,8 +5887,7 @@ void handle_one_request(
                 };
                 // Serialized LoRA list. The default view (slim + Ready-only,
                 // i.e. !want_full — which subsumes !want_unhashed) reads
-                // nothing beyond the identity fields, so snapshot identities
-                // and leave the cached kohya metadata blobs unread. Only the
+                // nothing beyond the identity fields, so snapshot identities. Only the
                 // explicit ?full=1 / ?include_unhashed views pay for entries.
                 auto loras_json = [&](std::string_view arch) -> nlohmann::json {
                     if (want_full) return ser(loras_of(arch));
@@ -5921,7 +5925,7 @@ void handle_one_request(
                             // A private LoRA answers to jobs only: no detail, no download.
                             if (m->kind == ModelKind::LoRA && reg.is_private_lora(m->path)) continue;
                             if (!seen.insert(m->path.string()).second) continue;
-                            arr.push_back(entry_to_json(*m));
+                            arr.push_back(entry_to_detail_json(*m));
                         }
                     }
                     nlohmann::json body;

@@ -218,8 +218,7 @@ FpRow fingerprint_row(const ModelEntry& e) {
     row.sha256 = e.sha256;
     row.extras = {{"v", "3"}, {"cv", kClassifierVersion},
                   {"sha256_data", e.sha256_data}, {"v_pred", e.sdxl_v_pred ? "1" : "0"},
-                  {"ztsnr", e.sdxl_ztsnr ? "1" : "0"}, {"lora_arch", e.lora_arch},
-                  {"metadata", e.metadata_json}};
+                  {"ztsnr", e.sdxl_ztsnr ? "1" : "0"}, {"lora_arch", e.lora_arch}};
     for (const auto& [kind, name] : kKindTokens)
         if (kind == e.kind) { row.extras["kind"] = std::string(name); break; }
     if (e.file_version) row.extras["file_version"] = e.file_version->token();
@@ -1786,7 +1785,6 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 remember_file_content_identity(e->path, *e->file_version, e->sha256);
                 auto sd = row->extras.find("sha256_data");
                 if (sd != row->extras.end()) e->sha256_data = sd->second;
-                auto md = row->extras.find("metadata");    if (md != row->extras.end()) e->metadata_json = md->second;
 
                 // Classification (kind + lora_arch), on the other hand, is only reused if it was
                 // produced by the CURRENT classifier. A stale "cv" means the classify() logic has
@@ -1822,8 +1820,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 // means false/empty for a legacy row, exactly as the old
                 // reader took it.
                 const bool flags_complete = migrate ||
-                    (row->extras.contains("metadata") &&
-                     row->extras.contains("v_pred") && row->extras.contains("ztsnr"));
+                    (row->extras.contains("v_pred") && row->extras.contains("ztsnr"));
                 // An Unknown row must carry the reason its warning prints; one
                 // without it is re-classified from the header, once.
                 const bool reason_complete = !parsed_kind || *parsed_kind != ModelKind::Unknown ||
@@ -2206,7 +2203,6 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         work.sdxl_v_pred = false;
         work.sdxl_ztsnr = false;
         work.lora_arch.clear();
-        work.metadata_json.clear();
         std::string unknown_reason;
         classify(header, work, unknown_reason);
         // An Unknown file is withdrawn from the catalog without an error, so
@@ -2223,9 +2219,6 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                          header.size() - (header.contains("__metadata__") ? 1 : 0),
                          first ? *first : std::string{});
         }
-        if (header.contains("__metadata__") && header["__metadata__"].is_object() &&
-            !header["__metadata__"].empty())
-            work.metadata_json = header["__metadata__"].dump();
         if (work.sha256.empty()) {
             const auto hashes = compute_safetensors_hashes(work.path);
             if (!hashes || hashes->sha256_full.empty() || hashes->file_version != *before)
@@ -2517,6 +2510,17 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
     publish_name_promotions(promoted);
 
     return RenameResult::Ok;
+}
+
+std::string ModelRegistry::read_metadata_json(const std::filesystem::path& path) {
+    const auto version = FileVersion::read(path);
+    if (!version) return {};
+    std::uint64_t header_bytes = 0;
+    const auto header = read_safetensors_header(path, header_bytes, *version);
+    const auto metadata = header.find("__metadata__");
+    if (metadata == header.end() || !metadata->is_object() || metadata->empty()) return {};
+    // Whatever bytes the file's author put there: never throw on bad UTF-8.
+    return metadata->dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::optional<ModelEntry> ModelRegistry::find_by_hash(std::string_view hash) const {

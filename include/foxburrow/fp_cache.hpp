@@ -23,8 +23,10 @@ struct FpRow {
 
 // Loads and writes a per-directory .fpcache file. Format: JSON Lines, one
 // record per line. Complete rows replace all prior fields; explicitly tagged
-// extra patches update only their named extras. Append-on-write preserves
-// complete earlier records after an interrupted final write.
+// extra patches update only their named extras; a delete record removes the
+// row. Every change is one appended line, and the file is rewritten whole
+// only when load() compacts it. Append-on-write preserves complete earlier
+// records after an interrupted final write.
 class FpCache {
 public:
     explicit FpCache(std::filesystem::path dir);
@@ -46,14 +48,15 @@ public:
                    const std::string& value);
 
     // Re-key an existing row from old_filename to new_filename within this
-    // directory (same content → same sha/size/mtime/extras), then rewrite the
-    // whole .fpcache so the stale old name leaves no row. Used by an in-place
-    // LoRA rename so a cold restart-scan hits the cache for the new name and
-    // never re-hashes byte-identical content. No-op if old_filename is absent.
+    // directory (same content → same sha/size/mtime/extras): appends the row
+    // under its new name and a delete record for the old one. Used by an
+    // in-place LoRA rename so a cold restart-scan hits the cache for the new
+    // name and never re-hashes byte-identical content. No-op if old_filename
+    // is absent.
     void rename_entry(const std::string& old_filename,
                       const std::string& new_filename);
 
-    // Drop a row and rewrite the file, for a filename that has LEFT this
+    // Drop a row (appends a delete record), for a filename that has LEFT this
     // directory. rename_entry cannot serve a move BETWEEN directories: the
     // destination row belongs to another cache instance entirely, so the
     // source is left claiming a file it no longer has. That row is inert
@@ -67,6 +70,7 @@ public:
 
 private:
     void append_line_locked(const FpRow& row, bool patch = false);
+    void append_delete_locked(const std::string& filename);
     void rewrite_all_locked();
 
     std::filesystem::path dir_;

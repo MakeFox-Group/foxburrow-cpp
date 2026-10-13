@@ -206,11 +206,6 @@ struct ModelEntry {
     // LoRA architecture string (e.g. "sdxl", "sd15") inferred from key prefixes.
     std::string lora_arch;
 
-    // Kohya `__metadata__` JSON blob serialized as a string (or empty if the
-    // file has none). Cached so 200k+ LoRAs don't re-read headers per request.
-    // String values only — kohya nests JSON-as-strings, which we keep as-is.
-    std::string metadata_json;
-
     // Set on a Failed entry whose own bytes proved it corrupt, at the file
     // version that failed; the sweep skips it until the file changes.
     std::optional<FileVersion> defect_version;
@@ -218,10 +213,8 @@ struct ModelEntry {
 
 // Identity-only projection of a ModelEntry — precisely the fields the SLIM
 // wire contract serializes (see entry_fill_identity). Listing paths that feed
-// the wire copy these instead of whole ModelEntry objects: `metadata_json`
-// alone can dwarf every other field combined, and the slim serializer never
-// reads it, so copying (and sorting) full entries meant moving the entire
-// kohya blob set per inventory push just to emit name+hash.
+// the wire copy these instead of whole ModelEntry objects, so an inventory
+// push moves name+hash and nothing else.
 struct ModelIdentity {
     std::string name;
     std::string sha256;
@@ -363,6 +356,11 @@ public:
     // hashes are empty until then), so a hit is always a hashed model. Used by
     // the on-demand metadata detail endpoint.
     std::optional<ModelEntry> find_by_hash(std::string_view hash) const;
+
+    // The file's kohya `__metadata__` object as JSON text, read from its
+    // header now; empty when it has none or cannot be read. For the detail
+    // endpoint, a few files at a time: nothing keeps these blobs any more.
+    static std::string read_metadata_json(const std::filesystem::path& path);
 
     // Read / write an arbitrary persisted extra for a file in its per-directory
     // .fpcache (the same store sha256 / predict live in). Used to persist the

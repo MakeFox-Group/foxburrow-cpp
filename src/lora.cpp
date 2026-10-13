@@ -2182,15 +2182,39 @@ void report_unapplied_lora_modules(
             // the prompt preparation reads it (sdxl_bundled_embeddings).
             if (key.rfind("bundle_emb.", 0) == 0) continue;
             auto stem = stem_of(key, scalar);
+            // CLIP-L's text projection only makes its pooled output, which SDXL
+            // never reads (the pooled vector is CLIP-G's): a LoRA on it changes
+            // no picture, applied or not. ComfyUI maps the key for the same reason,
+            // "not necessary but omits warning".
+            if (stem == "lora_te1_text_projection") continue;
             if (!scalar) modules.insert(std::move(stem));
         }
         std::vector<std::string> missing;
         for (const auto& stem : modules)
             if (!used.count(stem)) missing.push_back(stem);
         if (missing.empty()) continue;
+        // By kind, the numbers in a name replaced by N: three names out of
+        // hundreds said nothing about what else was missing.
+        std::map<std::string, std::size_t> kinds;
+        for (const auto& stem : missing) {
+            std::string kind;
+            for (std::size_t i = 0; i < stem.size(); ++i) {
+                if (stem[i] < '0' || stem[i] > '9') { kind.push_back(stem[i]); continue; }
+                if (kind.empty() || kind.back() != 'N') kind.push_back('N');
+            }
+            ++kinds[kind];
+        }
+        std::vector<std::pair<std::size_t, std::string>> ranked;
+        for (const auto& [kind, count] : kinds) ranked.emplace_back(count, kind);
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        std::string listed;
+        for (std::size_t i = 0; i < ranked.size() && i < 6; ++i)
+            listed += (i ? ", " : "") + ranked[i].second + " x" + std::to_string(ranked[i].first);
+        if (ranked.size() > 6) listed += ", and " + std::to_string(ranked.size() - 6) + " more kind(s)";
         spdlog::warn("[lora] '{}': {} of {} module(s) matched no weight of '{}' and were "
-                     "not applied (e.g. {}{}{})", bag->label(), missing.size(), modules.size(), checkpoint, missing[0],
-                     missing.size() > 1 ? ", " + missing[1] : "", missing.size() > 2 ? ", ..." : "");
+                     "not applied: {}", bag->label(), missing.size(), modules.size(), checkpoint, listed);
     }
 }
 }  // namespace

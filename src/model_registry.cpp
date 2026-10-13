@@ -1794,12 +1794,21 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 // through to process_entry, which -- seeing e->sha256 already set -- re-reads just
                 // the header and re-classifies WITHOUT re-hashing the file.
                 auto cvit = row->extras.find("cv");
-                const bool classifier_current =
-                    (cvit != row->extras.end() && cvit->second == kClassifierVersion);
-
                 const auto kind = row->extras.find("kind");
                 const auto parsed_kind = kind == row->extras.end()
                     ? std::optional<ModelKind>{} : cached_kind(kind->second);
+                // Version "9" changed one thing: a LoRA that "8" called
+                // arch=anima may be an H3 one. Every other "8" row is what "9"
+                // would make of it, so it stands as it is, its header unread:
+                // on the library host that is some 37,000 files against the
+                // few hundred Anima LoRAs that are looked at again.
+                const auto cached_arch = row->extras.find("lora_arch");
+                const bool untouched_by_9 = cvit != row->extras.end() && cvit->second == "8" &&
+                    !(parsed_kind && *parsed_kind == ModelKind::LoRA &&
+                      cached_arch != row->extras.end() && cached_arch->second == "anima");
+                const bool classifier_current = cvit != row->extras.end() &&
+                    (cvit->second == kClassifierVersion || untouched_by_9);
+
                 // A v3 row is complete by construction: the new writer stores
                 // every flag explicitly, so a missing one means a damaged row.
                 // A MIGRATED v2 row was written by the old writer, which only

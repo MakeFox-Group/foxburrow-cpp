@@ -488,6 +488,7 @@ add_library(foxburrow_core STATIC
     src/gemma4_model.cpp
     src/gemma4_kv.cpp
     src/gemma4_attention.cu
+    src/gemma4_gemv.cu
     src/gemma4_engine.cpp
     src/llm_service.cpp
     src/llm_http.cpp

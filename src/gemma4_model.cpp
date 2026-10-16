@@ -1,5 +1,6 @@
 #include "foxburrow/gemma4_model.hpp"
 
+#include "foxburrow/gemma4_gemv.hpp"
 #include "foxburrow/gemma4_ops.hpp"
 #include "foxburrow/safetensors.hpp"
 
@@ -376,7 +377,9 @@ torch::Tensor rms_norm(const torch::Tensor& x, const torch::Tensor& weight, doub
     return y.to(x.scalar_type());
 }
 
-torch::Tensor linear(const torch::Tensor& x, const Linear& l) {
+torch::Tensor linear(const torch::Tensor& x, const Linear& l, bool fast) {
+    if (fast && l.int4() && x.dim() == 2 && x.size(0) <= kGemvMaxTokens)
+        return int4_gemv(x.contiguous(), l.packed, l.scales);
     return torch::matmul(x, (l.int4() ? dequantize_int4(l.packed, l.scales) : l.dense).t());
 }
 
@@ -415,7 +418,7 @@ torch::Tensor embed(const Weights& w, const torch::Tensor& ids) {
 
 namespace {
 
-torch::Tensor experts(const Weights& w, const Layer& L, const torch::Tensor& residual) {
+torch::Tensor experts(const Weights& w, const Layer& L, const torch::Tensor& residual, bool fast) {
     const auto& c = w.config;
     // Router, in the reference's dtypes: bf16 through the projection, fp32
     // from the softmax on (a flipped top-8 choice is the error that matters).
@@ -427,6 +430,11 @@ torch::Tensor experts(const Weights& w, const Layer& L, const torch::Tensor& res
     top_w = top_w * L.per_expert_scale.index_select(0, top_i.reshape(-1)).reshape(top_i.sizes()).to(torch::kFloat32);
 
     const auto u = rms_norm(residual, L.pre_ffw_norm_2, c.rms_eps);
+    if (fast && residual.size(0) <= kGemvMaxTokens) {
+        // Few tokens: every (token, slot) pair on the card, no host round trip.
+        return int4_experts(u.contiguous(), top_i.contiguous(), top_w.contiguous(), L.experts_gate_up_packed,
+                            L.experts_gate_up_scales, L.experts_down_packed, L.experts_down_scales);
+    }
     auto out = torch::zeros({residual.size(0), residual.size(1)}, residual.options().dtype(torch::kFloat32));
     const auto flat = top_i.reshape(-1).to(torch::kCPU);
     const auto* chosen = flat.data_ptr<std::int64_t>();
@@ -449,13 +457,13 @@ torch::Tensor experts(const Weights& w, const Layer& L, const torch::Tensor& res
 
 }  // namespace
 
-torch::Tensor feed_forward(const Weights& w, const Layer& L, const torch::Tensor& residual) {
+torch::Tensor feed_forward(const Weights& w, const Layer& L, const torch::Tensor& residual, bool fast) {
     const auto& c = w.config;
     const auto m = rms_norm(residual, L.pre_ffw_norm, c.rms_eps);
-    const auto dense = linear(torch::gelu(linear(m, L.gate), "tanh") * linear(m, L.up), L.down);
+    const auto dense = linear(torch::gelu(linear(m, L.gate, fast), "tanh") * linear(m, L.up, fast), L.down, fast);
     // The dense MLP and the experts run side by side on the same residual.
     const auto mixed = rms_norm(dense, L.post_ffw_norm_1, c.rms_eps)
-                     + rms_norm(experts(w, L, residual), L.post_ffw_norm_2, c.rms_eps);
+                     + rms_norm(experts(w, L, residual, fast), L.post_ffw_norm_2, c.rms_eps);
     return rms_norm(mixed, L.post_ffw_norm, c.rms_eps);
 }
 

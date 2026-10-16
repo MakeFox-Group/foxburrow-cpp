@@ -1,0 +1,38 @@
+#pragma once
+
+// W4A16 kernels for few-token steps (decode): weights read as packed int4 and
+// dequantised in registers, never materialised, fp32 accumulation.
+//
+// These are the first, straightforward versions (one warp per output row,
+// coalesced int32 weight loads, activations through the cache), each checked
+// against the dequantise-then-matmul path. The tensor-core and persistent
+// kernels of LLM_DESIGN §7 items 4 and 6 replace them.
+
+#include <torch/torch.h>
+
+#include <cstdint>
+
+namespace foxburrow::gemma4 {
+
+// The largest token count these kernels serve; larger steps use the
+// dequantise-then-matmul path, where the arithmetic dominates.
+inline constexpr std::int64_t kGemvMaxTokens = 16;
+
+// y [M, N] = x [M, K] W^T for an int4 W: packed int32 [N, K/8], scales bf16
+// [N, K/32]. x and y bf16; M <= kGemvMaxTokens.
+torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, const torch::Tensor& scales);
+
+// The routed experts of one layer for few tokens, without leaving the card:
+// for every (token, slot) pair, gate/up from the expert's stacked int4
+// weights, GELU-tanh(gate) * up, down, scaled by the routing weight; the
+// slots of a token summed in fp32.
+//   x       bf16 [M, hidden]       (after pre_feedforward_layernorm_2)
+//   experts int64 [M, top_k]       weights fp32 [M, top_k]
+//   gate_up packed int32 [E, 2I, hidden/8], scales bf16 [E, 2I, hidden/32]
+//   down    packed int32 [E, hidden, I/8],  scales bf16 [E, hidden, I/32]
+// Returns bf16 [M, hidden].
+torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
+                           const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
+                           const torch::Tensor& down_packed, const torch::Tensor& down_scales);
+
+}  // namespace foxburrow::gemma4

@@ -17,8 +17,9 @@ namespace foxburrow::gemma4::ops {
 // the weightless norms (v_norm, the router's norm, the vision projector's).
 torch::Tensor rms_norm(const torch::Tensor& x, const torch::Tensor& weight, double eps);
 
-// y = x W^T, an int4 W dequantised exactly first.
-torch::Tensor linear(const torch::Tensor& x, const Linear& l);
+// y = x W^T, an int4 W dequantised exactly first. With `fast`, a few-token x
+// (decode) reads the int4 weights in registers instead (gemma4_gemv.hpp).
+torch::Tensor linear(const torch::Tensor& x, const Linear& l, bool fast = false);
 
 // x [T, heads, D] rotated by `positions` [T] (int64) with `inv_freq` [D/2],
 // rotate_half pairing; fp32 arithmetic, result in x's dtype.
@@ -35,7 +36,7 @@ torch::Tensor embed(const Weights& w, const torch::Tensor& ids);
 // The dense MLP and the expert block of one layer, on the residual stream
 // entering the feed-forward part; returns that part's output before the
 // residual add and the layer scalar.
-torch::Tensor feed_forward(const Weights& w, const Layer& layer, const torch::Tensor& residual);
+torch::Tensor feed_forward(const Weights& w, const Layer& layer, const torch::Tensor& residual, bool fast = false);
 
 // Soft-capped fp32 logits for hidden states [T, hidden] after the final norm.
 torch::Tensor logits(const Weights& w, const torch::Tensor& hidden);

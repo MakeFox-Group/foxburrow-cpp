@@ -299,7 +299,8 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
     const auto id = random_id("chatcmpl-");
     const auto created = unix_now();
     Gemma4OutputParser parser(tok);
-    StopFilter stops{req.stop};
+    StopFilter stops;
+    stops.stops = req.stop;
     std::string content, reasoning;
     std::vector<Gemma4ToolCall> calls;
     std::vector<gemma4::TokenLogprob> logprobs;

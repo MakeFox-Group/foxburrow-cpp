@@ -289,9 +289,9 @@ torch::Tensor Engine::forward(const StepBatch& b) {
         const std::int64_t kvh = L.global ? c.global_kv_heads : c.sliding_kv_heads;
         const auto& inv = L.global ? global_inv_freq_ : sliding_inv_freq_;
         const auto h = ops::rms_norm(x, L.input_norm, c.rms_eps);
-        const auto q = ops::rope(ops::rms_norm(ops::linear(h, L.q).view({T, c.heads, D}), L.q_norm, c.rms_eps),
+        const auto q = ops::rope(ops::rms_norm(ops::linear(h, L.q, true).view({T, c.heads, D}), L.q_norm, c.rms_eps),
                                  b.positions64, inv).contiguous();
-        const auto t = ops::linear(h, L.k).view({T, kvh, D});
+        const auto t = ops::linear(h, L.k, true).view({T, kvh, D});
         torch::Tensor attn;
         if (L.global) {
             const auto n = ops::rms_norm(t, torch::Tensor(), c.rms_eps).contiguous();
@@ -299,12 +299,12 @@ torch::Tensor Engine::forward(const StepBatch& b) {
             attn = attention_global(q, pool_, slot.slot, L.k_norm, inv, b.attention);
         } else {
             const auto k = ops::rope(ops::rms_norm(t, L.k_norm, c.rms_eps), b.positions64, inv).contiguous();
-            const auto v = ops::rms_norm(ops::linear(h, L.v).view({T, kvh, D}), torch::Tensor(), c.rms_eps).contiguous();
+            const auto v = ops::rms_norm(ops::linear(h, L.v, true).view({T, kvh, D}), torch::Tensor(), c.rms_eps).contiguous();
             kv_write_sliding(pool_, slot.group, slot.slot, k, v, b.attention);
             attn = attention_sliding(q, pool_, slot.group, slot.slot, b.attention, c.window);
         }
-        x = x + ops::rms_norm(ops::linear(attn.reshape({T, c.heads * D}), L.o), L.post_attention_norm, c.rms_eps);
-        x = (x + ops::feed_forward(w_, L, x)) * static_cast<double>(L.layer_scalar);
+        x = x + ops::rms_norm(ops::linear(attn.reshape({T, c.heads * D}), L.o, true), L.post_attention_norm, c.rms_eps);
+        x = (x + ops::feed_forward(w_, L, x, true)) * static_cast<double>(L.layer_scalar);
     }
     const auto hidden = ops::rms_norm(x.index_select(0, b.sample_rows), w_.final_norm, c.rms_eps);
     return ops::logits(w_, hidden);

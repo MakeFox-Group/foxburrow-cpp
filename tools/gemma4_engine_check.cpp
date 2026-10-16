@@ -8,6 +8,7 @@
 // case, how many greedy tokens agree before the first difference, and the
 // engine's throughput.
 
+#include "foxburrow/gemma4_attention.hpp"
 #include "foxburrow/gemma4_engine.hpp"
 #include "foxburrow/gemma4_model.hpp"
 #include "foxburrow/gemma4_tokenizer.hpp"

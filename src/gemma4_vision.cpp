@@ -1,11 +1,15 @@
 #include "foxburrow/gemma4_vision.hpp"
 
 #include "foxburrow/gemma4_ops.hpp"
+#include "foxburrow/image_io.hpp"
 #include "foxburrow/safetensors.hpp"
 
+#include <jpeglib.h>
 #include <spdlog/spdlog.h>
 
 #include <cmath>
+#include <csetjmp>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -16,7 +20,97 @@ namespace {
 
 [[noreturn]] void refuse(const std::string& what) { throw std::runtime_error("gemma4 vision: " + what); }
 
+// libjpeg reports fatal errors through error_exit, which must not return:
+// it jumps back to the decode call with the message.
+struct JpegError {
+    jpeg_error_mgr manager;
+    std::jmp_buf jump;
+    char message[JMSG_LENGTH_MAX];
+};
+
+void jpeg_error_exit(j_common_ptr cinfo) {
+    auto* error = reinterpret_cast<JpegError*>(cinfo->err);
+    (*cinfo->err->format_message)(cinfo, error->message);
+    std::longjmp(error->jump, 1);
+}
+
+void jpeg_quiet(j_common_ptr) {}
+
+// Decodes a JPEG to malloc'ed RGB bytes; only C objects live between setjmp
+// and longjmp here. False with `message` set on failure.
+bool decode_jpeg_rgb(const std::uint8_t* data, std::size_t len, unsigned char** out, int* width, int* height,
+                     char* message, std::size_t message_size) {
+    jpeg_decompress_struct cinfo{};
+    JpegError error{};
+    unsigned char* volatile pixels = nullptr;
+    cinfo.err = jpeg_std_error(&error.manager);
+    error.manager.error_exit = jpeg_error_exit;
+    error.manager.output_message = jpeg_quiet;
+    if (setjmp(error.jump)) {
+        std::snprintf(message, message_size, "%s", error.message);
+        jpeg_destroy_decompress(&cinfo);
+        std::free(pixels);
+        return false;
+    }
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, data, static_cast<unsigned long>(len));
+    jpeg_read_header(&cinfo, TRUE);
+    if (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK) {
+        std::snprintf(message, message_size, "CMYK JPEG");
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    // PIL's decode: RGB out (a grey JPEG replicated, as convert("RGB") does),
+    // the accurate integer DCT, smooth chroma upsampling.
+    cinfo.out_color_space = JCS_RGB;
+    cinfo.dct_method = JDCT_ISLOW;
+    cinfo.do_fancy_upsampling = TRUE;
+    jpeg_start_decompress(&cinfo);
+    const std::size_t row = static_cast<std::size_t>(cinfo.output_width) * 3;
+    pixels = static_cast<unsigned char*>(std::malloc(row * cinfo.output_height));
+    if (!pixels) {
+        std::snprintf(message, message_size, "out of memory");
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    while (cinfo.output_scanline < cinfo.output_height) {
+        JSAMPROW line = pixels + row * cinfo.output_scanline;
+        jpeg_read_scanlines(&cinfo, &line, 1);
+    }
+    jpeg_finish_decompress(&cinfo);
+    *width = static_cast<int>(cinfo.output_width);
+    *height = static_cast<int>(cinfo.output_height);
+    jpeg_destroy_decompress(&cinfo);
+    *out = pixels;
+    return true;
+}
+
 }  // namespace
+
+torch::Tensor decode_image_for_vision(const std::uint8_t* data, std::size_t len) {
+    if (!data || len < 3) throw std::invalid_argument("empty image");
+    const bool jpeg = data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
+    if (!jpeg) {
+        try {
+            return to_rgb(decode_image_bytes(data, len, false)).contiguous();
+        } catch (const std::invalid_argument&) {
+            throw;
+        } catch (const std::exception& e) {
+            throw std::invalid_argument(std::string("cannot decode the image: ") + e.what());
+        }
+    }
+    // The burrow's edge limit applies to JPEG as to every other decode.
+    unsigned char* pixels = nullptr;
+    int width = 0, height = 0;
+    char message[JMSG_LENGTH_MAX] = {};
+    if (!decode_jpeg_rgb(data, len, &pixels, &width, &height, message, sizeof message))
+        throw std::invalid_argument(std::string("cannot decode the JPEG: ") + message);
+    std::shared_ptr<unsigned char> owner(pixels, [](unsigned char* p) { std::free(p); });
+    if (const int limit = max_input_edge_limit(); limit > 0 && (width > limit || height > limit))
+        throw std::invalid_argument("image " + std::to_string(width) + "x" + std::to_string(height)
+                                    + " exceeds max_input_edge " + std::to_string(limit));
+    return torch::from_blob(pixels, {height, width, 3}, [owner](void*) {}, torch::TensorOptions().dtype(torch::kByte));
+}
 
 // ---- Preprocessing (Gemma4ImageProcessor) ------------------------------------
 

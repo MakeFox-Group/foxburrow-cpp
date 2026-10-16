@@ -39,6 +39,13 @@ std::int64_t vision_tokens(std::int64_t height, std::int64_t width, int max_soft
 VisionInput preprocess_image(const torch::Tensor& rgb, int max_soft_tokens = kMaxSoftTokens);
 // Any decoded image (uint8 [H, W, C], C of 1-4) as RGB, as PIL's convert("RGB").
 torch::Tensor to_rgb(const torch::Tensor& hwc);
+// An encoded image decoded to RGB uint8 [H, W, 3] as PIL decodes it, so the
+// encoder sees the pixels the model was used with: JPEG through libjpeg with
+// PIL's settings (the burrow's own decoder differs by up to 3 levels, which
+// triples the encoding error on a q60 JPEG), anything else through the
+// burrow's decoder, which matches PIL for PNG. Throws std::invalid_argument
+// for an image it cannot decode.
+torch::Tensor decode_image_for_vision(const std::uint8_t* data, std::size_t len);
 
 struct VisionLayer {
     torch::Tensor q, k, v, o;                     // bf16 [1152, 1152]

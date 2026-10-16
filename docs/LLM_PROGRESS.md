@@ -217,10 +217,13 @@ thinking (reasoning_content plus the answer). Single stream: first token
     ours 0.057-0.093 relative, HF bf16 0.076-0.131); the large error of the
     last layer is the same bf16 effect in both implementations;
   - 0.53 s an image on the RTX 5070 (first image 9 s: kernel warm-up).
-- **JPEG decoding must be libjpeg's.** foxburrow's stb_image decodes JPEG up
-  to 3 levels away from PIL (libjpeg-turbo); on the bot-style q60 JPEG that
-  triples the encoding error (0.255 against 0.084). The encoder decodes JPEG
-  with libjpeg-turbo, as PIL does (next).
+- **JPEG is decoded with libjpeg, as PIL does** (`decode_image_for_vision`).
+  foxburrow's stb_image decodes JPEG up to 3 levels away from PIL; on the
+  bot-style q60 JPEG that tripled the encoding error (0.255 against 0.084).
+  With libjpeg-turbo at PIL's settings (islow DCT, fancy upsampling) every
+  test image decodes to PIL's pixels exactly, so the whole path from file
+  bytes matches. New build dependency: `libjpeg-turbo-devel` (installed on
+  glucose and the VM; every burrow that builds needs it).
 
   ```
   ~/vllm/.venv/bin/python tools/llm/gemma4_vision_reference.py ~/models/gemma4-26b-qat-heretic-bf16 1 ~/g4vision/ref <images>

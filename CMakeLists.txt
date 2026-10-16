@@ -283,6 +283,9 @@ FetchContent_MakeAvailable(spdlog)
 find_package(nlohmann_json REQUIRED)
 find_package(Threads REQUIRED)
 find_package(PNG REQUIRED)
+# libjpeg (libjpeg-turbo): the vision encoder decodes JPEG exactly as PIL does
+# (gemma4_vision.cpp). Fedora: sudo dnf install libjpeg-turbo-devel
+find_package(JPEG REQUIRED)
 find_package(OpenSSL REQUIRED)
 # ICU: Unicode regex (\p{L}, lookahead) and NFC for the Qwen3 pre-tokenizer.
 find_package(ICU REQUIRED COMPONENTS uc i18n)
@@ -581,6 +584,7 @@ target_link_libraries(foxburrow_core PUBLIC
     nlohmann_json::nlohmann_json
     OpenSSL::Crypto
     foxburrow_xgrammar
+    JPEG::JPEG
     PNG::PNG
     ICU::uc
     ICU::i18n

@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
         const auto from_pil = preprocess_image(pil_rgb);
         std::ifstream file_in(meta["image"].get<std::string>(), std::ios::binary);
         std::vector<std::uint8_t> file((std::istreambuf_iterator<char>(file_in)), std::istreambuf_iterator<char>());
-        const auto ours_rgb = to_rgb(foxburrow::decode_image_bytes(file.data(), file.size(), false));
+        const auto ours_rgb = decode_image_for_vision(file.data(), file.size());
         const auto from_ours = preprocess_image(ours_rgb);
         const bool shape_ok = from_pil.patches.size(0) == P && from_pil.tokens() == T;
         const auto pil_diff = shape_ok ? (from_pil.patches - ref_pixels).abs().max().item<double>() : -1;
@@ -98,7 +98,8 @@ int main(int argc, char** argv) {
         std::cout << "  pixels from PIL's decode: max |diff| " << pil_diff << (pil_diff == 0 ? " (identical)" : "")
                   << "\n  our decode vs PIL: max " << decode_diff.max().item<int>() << " levels, mean "
                   << decode_diff.to(torch::kFloat32).mean().item<double>() << "; after resize max " << own_diff << " levels\n";
-        ok = ok && shape_ok && pil_diff == 0;
+        // Our decode must give PIL's pixels exactly, and so the same patches.
+        ok = ok && shape_ok && pil_diff == 0 && decode_diff.max().item<int>() == 0 && own_diff == 0;
 
         std::vector<torch::Tensor> trace;
         const auto t0 = std::chrono::steady_clock::now();

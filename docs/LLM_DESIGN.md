@@ -960,8 +960,9 @@ The encode stage is placed like an SDXL stage:
 ### 6A.2 The LLM card: a seat, shaped to share later
 
 **Now: an LLM seat, modelled on the tagger's seat** (`gpu.hpp:246-280`).
-- At startup a `role = llm` card takes one standing execution claim in the
-  allocator's own ledger (`VmmSpace::claim_execution`, `vmm_space.hpp:312`).
+- At startup a card that pins an LLM (`pinned = <LLM model>`, §4.1) takes
+  standing execution claims in the allocator's own ledger
+  (`VmmSpace::claim_execution`, `vmm_space.hpp:312`).
   It covers:
   - durable: the weights, the CUDA graphs, the KV pool;
   - workspace: the largest batch's, from the plans.

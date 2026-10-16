@@ -112,10 +112,18 @@ W4A16: symmetric int4, groups of 32, bf16 scales.
   the script recovers per group: the scale is max/k for k = 1..8, refined by
   least squares. 99.5% of groups are exactly on the grid.
 - **Kept full precision:** linears that heretic moved off the grid (`o_proj` in
-  layers 11-23), plus the routers, vision tower, embeddings and norms.
-- **The engine's own conversion also takes the embedding table (= LM head) and
-  the routers to int4.** Both are 100% on the QAT grid (§2C). The vision tower
-  and projector stay bf16.
+  layers 11-22, per the converted model's ignore list), plus the routers, vision
+  tower, embeddings and norms.
+- **The engine's own conversion also takes the embedding table (= LM head) to
+  int4.** It is 100% on the QAT grid (§2C).
+- **The routers stay bf16** even though they are on the grid as well. They
+  choose the experts, so the tiny rounding of a recovered scale could flip a
+  top-8 choice; at 22 MB they cost nothing to keep exact.
+- The vision tower and projector stay bf16.
+- **"Lossless" means within bf16 rounding,** not bit-exact. The recovered
+  scale is refined by least squares and stored in bf16, so each dequantised
+  weight equals the checkpoint's bf16 value to within bf16 rounding. §8's
+  parity checks measure the result end to end.
 - About 16.7 GB on disk.
 
 The engine loads this format and repacks it at load into the kernels' layout
@@ -125,12 +133,14 @@ conversion then becomes a real quantisation and needs its own quality check.
 
 **The engine is built for this exact model as it is today (owner, 2026-10-16).**
 Per tensor:
-- **int4, lossless:** every text linear on the grid, the embedding / LM head,
-  the routers;
-- **bf16:** the 13 heretic-edited `o_proj` matrices (layers 11-23, three of
-  them 8192 × 2816 global-layer ones), served by a bf16 GEMM path beside the
-  int4 kernels;
-- **bf16:** the norms, the per-layer scalars, the vision tower and projector.
+- **int4, lossless within bf16 rounding:** every text linear on the grid, and
+  the embedding / LM head;
+- **bf16:** the 12 heretic-edited `o_proj` matrices (layers 11-22). Ten are
+  4096 → 2816 sliding-layer ones; two are 8192 → 2816 global-layer ones
+  (layers 11 and 17). They are served by a bf16 GEMM path beside the int4
+  kernels.
+- **bf16:** the routers, the norms, the per-layer scalars, the vision tower
+  and projector.
 
 So the engine supports a per-matrix choice between int4 and bf16, not one
 precision for the whole model. Improving the model itself is later work
@@ -224,13 +234,24 @@ checkpoint's `config.json` and tensors. The engine implements exactly this;
       - the other 192 pairs have frequency 0, so they are not rotated;
       - with `rotate_half` pairing, the rotated dimensions are 0-63 and
         256-319.
-- **Masks.** Text is causal.
-  - `use_bidirectional_attention = "vision"`: **inside one image's token span,
-    tokens attend to each other bidirectionally, but only in the sliding
-    layers.** Global layers stay strictly causal (Gemma 4 differs from Gemma 3
-    here).
-  - Consequence for chunked prompt reading: a chunk boundary must never split
-    an image's span, as vLLM's prefix-LM rule also enforces.
+- **Masks**, exactly as the reference composes them
+  (`create_masks_for_vision_model`). For a query at position q and a key at
+  position k:
+  - **global layers:** allowed iff `k ≤ q`, strictly causal, images included
+    (Gemma 4 differs from Gemma 3 here);
+  - **sliding layers:** allowed iff
+    `(k ≤ q OR (q and k are in the same image span)) AND (q − k < 1024)`;
+    - "the same image span" is the run of image soft tokens of one image,
+      found by block ids from the token types; the `<|image>` / `<image|>`
+      markers are ordinary causal tokens;
+    - so inside an image, a token also sees *later* tokens of the same image,
+      still within the window;
+  - padding positions are masked out.
+  - Consequences:
+    - a chunk boundary must never split an image's span (as vLLM's prefix-LM
+      rule also enforces);
+    - the sliding-window kernels must take the bidirectional term from
+      per-token span ids, not from the causal position alone.
 - **Output.** `final norm → logits = h · Eᵀ → 30 · tanh(logits / 30)` (final
   soft-cap 30).
 - **Generation defaults** (`generation_config.json`): temperature 1.0, top-k 64,
@@ -240,9 +261,16 @@ checkpoint's `config.json` and tensors. The engine implements exactly this;
 
 1. **Preprocessing** (`Gemma4ImageProcessor`):
    - RGB, `max_patches = max_soft_tokens × 9 = 10,080`.
-   - Resize with bicubic, preserving aspect ratio, to the largest H×W with
-     H and W multiples of 48 (patch 16 × pool 3) and H·W ≤ 10,080 × 256. The
-     edge cases are in `get_aspect_ratio_preserving_size`.
+   - **Resize rule** (`get_aspect_ratio_preserving_size`):
+     - `f = sqrt(10,080·256 / (H·W))`;
+     - `H' = floor(f·H / 48)·48` and `W' = floor(f·W / 48)·48`;
+     - if one side rounds to 0, it becomes 48 and the other becomes
+       `min(floor(long/short)·48, (10,080/9)·48)`;
+     - an error if both are 0 or the product exceeds the budget.
+   - **The resize itself is torchvision's** `resize(..., BICUBIC,
+     antialias=True)`, the processor's own call. Our C++ path must match it
+     numerically; a different bicubic kernel or no antialiasing changes the
+     encodings. §8's vision parity test checks this.
    - Rescale by 1/255, no mean/std normalisation.
    - Cut into 16×16 patches, row-major, each flattened (py, px, c) to 768
      values, with (x, y) patch coordinates. Padding patches have position
@@ -257,14 +285,28 @@ checkpoint's `config.json` and tensors. The engine implements exactly this;
    - q/k norms with weight, v norm without;
    - scaling 1.0;
    - **non-causal** with a padding mask;
-   - **2D axial RoPE**, theta 100: the 72 dimensions split into two 36-wide
-     halves, x positions rotating one and y the other.
+   - **2D axial RoPE**, theta 100 (`compute_axial_rope_parameters`,
+     `apply_multidimensional_rope`):
+     - the head's 72 dimensions split into two 36-wide parts, dimensions 0-35
+       for the patch's x position and 36-71 for its y position;
+     - each part uses the same 18 inverse frequencies `100^(-2i/36)`, i in
+       0..17;
+     - each part is rotated with `rotate_half` *within its 36*, pairing i with
+       i+18.
+     - Padding patches have position (-1, -1); the RoPE inputs are clamped
+       like the position-embedding lookup.
    - The MLP is gated GELU-tanh with intermediate size 4304.
    - "Clippable" linears are off (`use_clipped_linears = false`).
-4. **Pooler:** zero the padding, then average each 3×3 block of patches by
-   position, giving `H·W / (48²)` soft tokens (at most 1120), then multiply by
-   `sqrt(1152)` in fp32.
-5. **Standardise:** `(h − std_bias) · std_scale`, from checkpoint buffers.
+4. **Pooler, in fp32:**
+   - zero the padding;
+   - average each 3×3 block of patches by position: the block index is
+     `floor(x/3) + (max_x+1)/3 · floor(y/3)`, and the weights are a one-hot
+     matrix divided by 9, applied as an fp32 matmul;
+   - this gives `H·W / 48²` soft tokens (at most 1120);
+   - then multiply by `sqrt(1152)`, still in fp32. The scaled values can exceed
+     the fp16 range, which is why the reference keeps them in fp32.
+5. **Standardise, in fp32:** `(h − std_bias) · std_scale`, from checkpoint
+   buffers. Only then cast to the model dtype (bf16).
 6. **This is the encoder's output at native width 1152** (§6.1). The LLM card
    applies the projector: `Linear(1152 → 2816)` on `rmsnorm_noweight(h)`.
 7. **Prompt layout:** each image becomes `<|image>` (255999), then N ×
@@ -334,6 +376,42 @@ calls and tool responses:
 - `<|image>` 255999, `<|image|>` 258880, `<image|>` 258882;
 - audio and video ids exist but are unused.
 
+**Traps the C++ renderer must reproduce exactly** (each one checked byte for
+byte against the Jinja render, §8):
+- **Trimming:** every message's text is `trim`med. A system message given as a
+  list of parts is joined as `part.trim + ' '` per part, leaving a **trailing
+  space** before the tool declarations.
+- **Only the first system/developer message** goes into the system turn. Later
+  system messages (the bot sends several) render as `<|turn>system\n…<turn|>\n`
+  turns of their own.
+- **The system turn exists only if** thinking is enabled, tools exist, or the
+  first message is system/developer. Otherwise the prompt starts directly with
+  the first turn.
+- **Consecutive assistant messages continue one model turn:** no new
+  `<|turn>model`, and the previous one ends with `\n` instead of `<turn|>`.
+- **Tool responses go inside the model turn.** A turn that made tool calls and
+  has following `role: tool` messages renders them as `<|tool_response>…`
+  blocks, matched to calls by `tool_call_id`. If a call has **no** response
+  yet, the turn ends with a bare `<|tool_response>`, and the generation prompt
+  then adds no `<|turn>model`.
+- **Tool-call arguments** given as a JSON *string* are emitted verbatim, not
+  converted. Given as an object, they are rendered in Gemma syntax with
+  `dictsort`ed keys.
+- **Tool declarations** sort properties (`dictsort`) and upper-case types, emit
+  `required` lists, and render nested `items` / `properties` recursively, with
+  the exact comma rules of the macros.
+- **Thinking:**
+  - `enable_thinking` defaults to false;
+  - `preserve_thinking` defaults to true, so reasoning on *every* earlier
+    tool-call turn is replayed, not only the latest;
+  - the generation prompt's empty thought channel is added only when thinking
+    is off and no tool call is pending.
+- **Images inside tool responses** (content parts) render as `<|image|>`
+  *after* the response block, and are expanded like any image.
+
+**Stop tokens** are 1, 106 and 50. A generation that stops on 50 is a tool
+call awaiting its response, not an end of turn.
+
 ## 2C. Model choice and quantization-aware training (2026-10-16)
 
 ### Using QAT fully
@@ -343,15 +421,15 @@ the fraction of 32-wide groups lying exactly on Google's learned int4 grid.
 
 | Tensor | On grid | Consequence |
 |---|---|---|
-| Attention and MLP linears (control) | 100% | int4, lossless (as built) |
-| **`embed_tokens`, which is also the LM head (tied)** | **100%** | **int4, lossless.** Our build and vLLM both kept it bf16 |
-| Expert routers | 100% | int4, lossless (small) |
+| Attention and MLP linears (control) | 100% | int4, lossless within bf16 rounding (as built) |
+| **`embed_tokens`, which is also the LM head (tied)** | **100%** | **int4, lossless within bf16 rounding.** Our build and vLLM both kept it bf16 |
+| Expert routers | 100% | **kept bf16 anyway:** they pick the experts, and at 22 MB exactness is free (§2) |
 | Vision tower (layers 0 and 26, patch embed) | 0% | not QAT-trained: stays bf16 (EMBED cards) |
 | Vision projector | 0% | stays bf16 |
-| Heretic-edited `o_proj`, layers 11-23 | below 99.9% | abliteration moved them off the grid: they stay bf16 |
+| Heretic-edited `o_proj`, layers 11-22 (12 matrices) | below 99.9% | abliteration moved them off the grid: they stay bf16 |
 
 **The embedding / LM head at int4 is the largest decode win in this design, and
-it is lossless.**
+it is lossless within bf16 rounding.**
 - Every decode step reads the LM head: 1.48 GB in bf16, 0.42 GB in int4
   including its scales.
 - It **replaces §7 item 8's quality-gated INT8 head**: no gate is needed for
@@ -372,44 +450,53 @@ it is lossless.**
 
 The Gemma 4 family (<https://ai.google.dev/gemma/docs/core>) is E2B, E4B, 12B
 (dense, encoder-free vision), 26B-A4B (MoE) and 31B (dense). All have
-`attention_k_eq_v`, a 1024-token sliding window and 512-wide global heads
-(configs read 2026-10-16).
+`attention_k_eq_v`, a 1024-token sliding window and 512-wide global heads.
+Layer counts are from each model's `config.json` (`layer_types`), read
+2026-10-16.
 
 **Per-conversation KV** in *our* layout (§5.2: fp8, global layers storing only
 `n`, sliding layers holding only the window):
 
 | Model | Global bytes / token | Sliding window per conversation | 32K conversation | 64K conversation |
 |---|---|---|---|---|
-| 26B-A4B (5 global of 2×512, 25 sliding of 8×256) | 5,120 | 105 MB | 0.27 GB | 0.44 GB |
-| 12B (6 global of 1×512, 42 sliding of 8×256) | 3,072 | 176 MB | 0.28 GB | 0.38 GB |
-| 31B (12 global of 4×512, 48 sliding of 16×256) | 24,576 | 403 MB | 1.21 GB | 2.01 GB |
+| 26B-A4B (30 layers: 5 global of 2×512, 25 sliding of 8×256) | 5,120 | 105 MB | 0.27 GB | 0.44 GB |
+| 12B (48 layers: 8 global of 1×512, 40 sliding of 8×256) | 4,096 | 168 MB | 0.30 GB | 0.44 GB |
+| 31B (60 layers: 10 global of 4×512, 50 sliding of 16×256) | 20,480 | 419 MB | 1.09 GB | 1.76 GB |
 
-**On one 24 GiB 3090 Ti.** These are estimates; exact numbers come from the
-seat's plans. About 23.4 GB is left for weights + KV after context, graphs and
-workspace. Single-stream ceilings assume about 900 GB/s of effective
-bandwidth.
+**On this VM's 3090 Ti.** It reports 23,028 MiB, and vLLM sees 22.11 GiB
+usable, not 24 GiB.
+- These are estimates; exact numbers come from the seat's plans.
+- After graphs and workspace (about 1.5 GB), about 22.2 GB remains for weights
+  and KV.
+- Weights on card (int4 at 0.5625 bytes/parameter with scales, plus the bf16
+  parts):
+  - 26B-A4B: about 15.0 GB (including the 12 bf16 heretic `o_proj`, 0.32 GB);
+  - 12B: about 6.7 GB (about 10.9B linear parameters + embedding);
+  - 31B: about 17.3 GB (about 29.3B linear parameters + embedding).
+- **Decode ceilings include reading the conversation's own cache**, at about
+  900 GB/s of effective bandwidth.
 
-| Model, int4 on card | KV room | Conversations at 32K | Conversations at 64K | Bytes per decode token | Single-stream ceiling | Batch-16 ceiling |
+| Model | KV room | Conversations at 32K | Conversations at 64K | Bytes per decode token at 32K | Single stream at 32K | 16 streams at 32K |
 |---|---|---|---|---|---|---|
-| **26B-A4B, ~15.0 GB** | ~8.4 GB | **~30** | **~19** | ~2.4 GB (8 of 128 experts ~0.8 + dense ~0.9 + heretic bf16 `o_proj` ~0.3 + int4 head 0.42) | **~375 tok/s** | ~1,500 tok/s (16 tokens touch ~64% of experts) |
-| 12B dense, ~5.6 GB | ~17.8 GB | ~64 | ~47 | ~5.6 GB | ~160 tok/s | ~2,500 tok/s |
-| 31B dense, ~14.6 GB | ~8.8 GB | ~7 | ~4 | ~14.6 GB | ~60 tok/s | ~1,000 tok/s (compute-bound) |
+| **26B-A4B** | ~7.2 GB | **~27** | **~17** | ~2.67 GB (experts 0.80 + dense int4 0.84 + bf16 `o_proj` 0.32 + bf16 routers 0.02 + int4 head 0.42 + KV 0.27) | **~335 tok/s** (~375 at short context) | ~1,000 tok/s (~64% of experts touched + 16 caches) |
+| 12B dense | ~15.5 GB | ~51 | ~35 | ~7.0 GB | ~128 tok/s | ~1,250 tok/s |
+| 31B dense | ~4.9 GB | ~4 | ~2 | ~18.4 GB | ~49 tok/s | (only 4 fit: ~165 tok/s) |
 
 For comparison, today's vLLM fits 4.67 conversations at 32K and measures
 146 tok/s single-stream.
 
 **Decision: keep 26B-A4B.**
-- It is by far the fastest per conversation (about 2.3× the 12B, 6× the 31B),
+- It is by far the fastest per conversation (about 2.6× the 12B, 7× the 31B),
   and per-conversation speed is what users feel.
-- With our KV layout it holds about 30 conversations at 32K or 19 at 64K, far
+- With our KV layout it holds about 27 conversations at 32K or 17 at 64K, far
   beyond the owner's goal of 3-4.
 - It sits close to the 31B in quality at a fraction of the bytes per token, and
   its heretic build and vision were already validated by the owner (§0).
-- **The 12B** would hold about twice as many conversations but at about a third
-  of the per-conversation speed and lower quality. Its encoder-free vision
-  would also make EMBED nearly unnecessary. It is the fallback only if
-  concurrency ever matters more than quality and speed.
-- **The 31B** fits only 4-7 conversations at about 60 tok/s.
+- **The 12B** would hold about twice as many conversations but at about 40% of
+  the per-conversation speed and lower quality. Its encoder-free vision would
+  also make EMBED nearly unnecessary. It is the fallback only if concurrency
+  ever matters more than quality and speed.
+- **The 31B** fits only 2-4 conversations, at about 49 tok/s.
 
 ## 2D. Later: improving the model itself (notes only, not implemented)
 
@@ -418,9 +505,9 @@ weights, never as run-time patches. The engine runs whatever checkpoint it is
 given, in the same format.
 
 **Why improve it:**
-- llmfan46's heretic edit moved `o_proj` in layers 11-23 off the QAT grid:
-  13 bf16 matrices, about 0.3 GB of extra reads per token (about 13% of decode
-  traffic), and the one place the int4 conversion is not lossless.
+- llmfan46's heretic edit moved `o_proj` in layers 11-22 off the QAT grid:
+  12 bf16 matrices, about 0.23 GB of extra reads per token (about 9% of decode
+  traffic at 32K), and the one place the int4 conversion is not lossless.
 - Its refusal rate and KL divergence on our own use are unknown.
 - Vision is Gemma's own weak point on furry anatomy (§3).
 
@@ -434,7 +521,7 @@ given, in the same format.
    refusal rate at the smallest KL divergence from the base.
 3. **Snap the edited matrices back onto each group's int4 grid** (Google's
    learned scales or re-fitted ones). Every text weight is then exactly int4
-   again: no bf16 matrices, the 0.3 GB per token saved, and the conversion
+   again: no bf16 matrices, the 0.23 GB per token saved, and the conversion
    lossless throughout.
 4. **Gates:** the snapped model against the unsnapped one, on the refusal set
    and on §8's quality gates (KL, greedy agreement, tools, vision images).
@@ -549,11 +636,26 @@ OpenAI-shaped, under the existing `/api/v1/` prefix gate. Base URL
 - `GET /api/v1/llm/models`.
 - `POST /api/v1/llm/tokenize`: same shape as vLLM's, for tests.
 
-**Authentication.** `[llm] api_key` is accepted as `Authorization: Bearer`,
-like `api_token`. Today the auth gate checks `api_token` on every request
-before the body is read (`src/http_server.cpp:5442`, `auth_ok` at :3911). It
-must instead choose the key by path: the LLM routes take `[llm] api_key` only;
-everything else takes `api_token` only.
+**Authentication.** Today the gate checks `api_token` on every request before
+the body is read (`src/http_server.cpp:5442`, `auth_ok` at :3911).
+- It accepts **any** request when the token is empty (dev mode).
+- It also takes the token from the URL (`?apikey=`, `extract_api_token`,
+  `:3890-3906`).
+
+The LLM routes are stricter:
+- **`[llm] api_key` is required:** with the key empty, the LLM routes are not
+  served, and the burrow says so at startup.
+- **Header only** (`Authorization: Bearer`), never from the URL, where it would
+  end up in logs and proxies. Constant-time compare.
+- The gate chooses the key by path: the LLM routes take `[llm] api_key` only;
+  everything else keeps `api_token` and today's behaviour.
+- **Every JSON string in a request is capped**, except `image_embeds` data:
+  - a single text field is capped at the byte bound of the card's
+    `llm_context`;
+  - message counts and nesting depth are capped too.
+
+  A hostile body cannot make the burrow allocate without limit before the
+  streaming parse can refuse it.
 
 **Connections (owner, 2026-10-16).**
 - Each HTTP connection is served synchronously by one thread of the handler
@@ -562,10 +664,17 @@ everything else takes `api_token` only.
   (`http_server.cpp:7543-7549`, `7593`, `8400-8415`).
 - A streamed reply holds its thread for the whole generation, so the pool grows
   by the burrow's total LLM sequence slots: `io_threads × 8 + llm_slots`.
-- The bot limits its HTTP client to `llm_slots` connections per LLM burrow
-  (`MaxConnectionsPerServer`; today one unlimited pooled client per provider,
-  `Providers.cs:589-607`). An idle keep-alive connection is released by the
-  30 s per-read deadline (`kSocketIoTimeoutSeconds`, `http_server.cpp:3631`).
+- **The bot never lets its HTTP client queue a request.**
+  - .NET's `MaxConnectionsPerServer` makes extra requests *wait* for a free
+    connection, which would be a hidden queue against the refuse-at-once rule.
+  - So the bot counts its own in-flight requests per LLM burrow. At `llm_slots`
+    it treats that burrow as full and moves down the chain without sending.
+  - `MaxConnectionsPerServer` is set a little above `llm_slots`, only as a
+    backstop that is never reached.
+  - Today it is one unlimited pooled client per provider
+    (`Providers.cs:589-607`).
+- An idle keep-alive connection is released by the 30 s per-read deadline
+  (`kSocketIoTimeoutSeconds`, `http_server.cpp:3631`).
 
 **Body size: no fixed cap on the LLM route** (owner, 2026-10-16: it must carry
 a full 64K context, with room for 256K on better hardware).
@@ -619,29 +728,72 @@ each read and write (`SocketDeadline`).
 - `logprobs` / `top_logprobs` (OpenAI shape). The quality gates (§8) need them,
   and any general-purpose client may use them. They come from the logits after
   the soft-cap.
-- reasoning on/off and effort;
+- **Reasoning on/off, in the shapes clients actually send.**
+  - The bot sends OpenRouter's `reasoning: {enabled, effort}`
+    (`Models.cs:404`).
+  - vLLM-style clients send `chat_template_kwargs.enable_thinking`.
+  - Both map to the template's `enable_thinking`.
+  - Gemma has no effort levels, so `effort` is accepted and ignored. That is
+    documented, so the bot's "low" means thinking on.
+- **Earlier reasoning on input assistant messages:** `reasoning_content`
+  (vLLM), `reasoning` and the bot's `reasoning_details` array
+  (`[{type, text}]`, which it stores and replays, `Models.cs:44, 67`) all map to
+  the template's reasoning. The template replays it only for turns that made
+  tool calls (§2B).
 - `user`.
 
-**Response.** vLLM's shapes, including `reasoning_content` and streamed
-`tool_calls` deltas. Usage reports prompt, cached-prompt and completion tokens.
+**Response.**
+- vLLM's shapes, including `reasoning_content` and streamed `tool_calls`
+  deltas.
+- **Reasoning is also returned as `reasoning_details`**
+  (`[{type: "reasoning.text", text}]`), the field the bot reads
+  (`Models.cs:436`).
+- Usage reports prompt, cached prompt
+  (`prompt_tokens_details.cached_tokens`), completion and
+  `completion_tokens_details.reasoning_tokens` (which the bot reads,
+  `Models.cs:455`).
 
 ### 4.3 Request path
 
 1. Parse the request and validate it against the model's limits.
 2. Images. The LLM burrow keeps no embeddings beyond the request that brought
    them.
-   - **`image_embeds` by reference** (`sha256` and token count only): usable
-     only if the card's prefix cache (§5.2) already holds that image's
-     positions in this conversation. That is the normal case for every turn
-     after an image first appears.
+   - **Our own wire format.** vLLM's Gemma 4 does not support embedding input
+     at all (it asserts so, `gemma4_mm.py:1198`), so there is no shape to copy.
+     The content part is:
+
+     ```
+     {"type": "image_embeds",
+      "image_embeds": {
+        "encoder": "<64-hex encoder identity, §6.2>",
+        "dtype":   "bf16",
+        "shape":   [N, 1152],
+        "sha256":  "<64-hex>",
+        "data":    "<base64>"}}     // omitted when sent by reference
+     ```
+
+     - `data` is the raw tensor: bf16, little-endian, row-major, exactly
+       `N × 1152 × 2` bytes, with no header and no framing (§6.1).
+     - **`sha256` covers exactly those raw bytes**, after base64 decoding.
+     - **The burrow never trusts a client's hash:** it hashes the bytes it
+       received and refuses a mismatch (400). Only the hash it computed
+       itself enters the prefix cache's block hashes (§5.2). So a client
+       cannot place different bytes under another image's hash and poison
+       other requests' cached KV.
+     - `encoder` must equal the identity the card's projector was trained
+       with, or 400 `encoder_mismatch`.
+   - **By reference** (no `data`): usable only if the card's prefix cache
+     already holds that image's positions *under a hash the burrow computed
+     itself* from earlier bytes.
      - If any referenced image is not covered, the burrow answers **409
        `embeddings_needed`** at once, listing the missing hashes, before
        admission reserves anything.
      - The bot resends the same request with those embeddings inline.
-   - **Inline `image_embeds`:** the bytes in the request, base64 as in vLLM's
-     shape: about 3.4 MB per image, 14 MB for four (body size: §4.2). The
-     burrow decodes them as they arrive, checks shape and encoder identity, and
-     frees them once that request's prompt has been read.
+     - Covered images are pinned atomically at admission (§5.3).
+   - **Inline:** about 3.4 MB of base64 per image, 14 MB for four (body size:
+     §4.2). The burrow decodes and hashes them as they arrive, checks shape,
+     dtype and encoder identity, and frees them once that request's prompt has
+     been read.
    - **Raw image** (fallback, when the bot has no encoding yet), owner rule:
      - It is encoded on this burrow's encoder card if one is defined (the 5070
        on maltose-gpuvm), never on the `llm` card.
@@ -660,19 +812,30 @@ each read and write (`SocketDeadline`).
 
 ### 4.4 Context size and routing
 
-- **Context per card.** Each `llm` card's context limit is set in its
+- **Context per card.** Each LLM card's context limit is set in its
   `[GPU-<uuid>]` section: `llm_context = 65536` (owner: 64K). It is the most
   one conversation may hold on that card. The KV pool is still everything left
   over, shared by all its conversations.
-- **What each burrow reports per `llm` card** in its status: the context limit,
-  the free blocks, the free sequence slots, and the block layout (so the bot
-  can compute a request's exact cost the same way the card does).
+- **What each burrow reports per LLM card** in its status: the context limit,
+  the free blocks, the free sequence slots, and the block layout.
+- **The bot cannot compute the card's exact cost,** and does not try.
+  - It counts tokens with gpt-4o's tiktoken (`EffectiveTiktokenModel`,
+    `FoxLLMRequest.cs:694`), not Gemma's tokenizer and template, and image
+    token counts depend on the card's preprocessing.
+  - **The card's own admission (§5.3) is the only authority.** The bot's
+    figure is only a routing estimate:
+    - its tiktoken count plus a safety margin (measured from the corpus, §8A,
+      as the distribution of Gemma tokens / tiktoken tokens), plus about 1,122
+      tokens per image;
+    - or, when a decision is close, an exact count from the burrow's
+      `/api/v1/llm/tokenize`.
 - **How the bot routes:**
-  - It sends a conversation to the burrow whose card can admit it now: its
-    tokens are within that card's limit, and its blocks and a slot are free.
-  - When no card can, the request goes to the cloud chain at once.
-  - The card's own admission (§5.3) stays the final word. A request refused
-    there because another bot request got in first moves on just the same.
+  - It sends a conversation to a burrow whose card looks able to admit it now:
+    its estimated tokens are within that card's limit, and blocks and a slot
+    look free.
+  - When none looks able, the request goes to the cloud chain at once.
+  - A request the card refuses (503), because the estimate was off or another
+    request got in first, moves on just the same.
 
 ## 5. The serving engine
 
@@ -691,6 +854,15 @@ each read and write (`SocketDeadline`).
     while the GPU runs step n.
   - The sampled tokens of step n reach step n+1 as device-side "future"
     references, never through a host sync.
+  - **Except for grammar-constrained sequences** (structured output, an open
+    tool call).
+    - Their next mask depends on the token just sampled, which the CPU must
+      see first.
+    - Such a sequence's mask for step n+1 is computed when step n's token
+      arrives, while the GPU starts step n+1's other sequences, and is applied
+      at its sampling stage.
+    - Constrained sequences therefore lose the one-step lead; unconstrained
+      ones keep it.
   - This matters doubly here: production CPUs are slower than the development
     host (REQUIREMENTS 30).
 - **Decode steps replay CUDA graphs** captured per batch-size bucket, padded to
@@ -700,16 +872,36 @@ each read and write (`SocketDeadline`).
 
 ### 5.2 KV cache
 
-- **Blocks, two groups:**
-  - **Sliding** (25 layers): a request holds at most window + in-flight tokens;
-    blocks that fall out of the window are recycled.
+- **Block and slot sizes:**
+  - **A block is 16 tokens** in both groups. One block in fp8 is:
+    - global: 16 × 2 heads × 512 = 16 KiB per layer, 80 KiB for the 5 layers;
+    - sliding: 16 × 8 × 256 × 2 = 64 KiB per layer, 1.6 MiB for the 25 layers.
+  - **Blocks are allocated in 2 MiB-aligned segments** (A.2), so the KV claim
+    can later be resized.
+  - **Sequence slots:** `llm_slots` per card in INI, default 32, above the
+    roughly 27 conversations that fit at 32K. Decode CUDA graphs are captured
+    for batch buckets 1, 2, 4, 8, 16, 24 and 32.
+  - Admission (§5.3), not the slot count, is what normally limits
+    concurrency.
+- **Two groups:**
+  - **Sliding** (25 layers): a sequence *uses* only the last 1024 tokens' blocks
+    plus its in-flight chunk.
+    - **Blocks behind the window are not freed on the spot**: they stay as
+      evictable prefix cache, unpinned and reclaimable.
+    - Freeing them immediately would destroy shared prefixes. A later turn of
+      the same conversation, or another conversation with the same prefix,
+      needs the sliding blocks at the point where its new text begins.
   - **Global** (5 layers, K = V): one tensor per block, the unit-RMS
     `n = t / rms(t)` (§2A), half of K+V. K is formed from it on load.
 - **Chunked prompt reading never splits an image's token span,** because
   sliding layers attend bidirectionally inside it (§2A).
 - **fp8_e5m2 storage** (Ampere has no native e4m3), read and widened inside
-  the attention kernels; the query stays bf16. Whether e4m3 converted in
-  software reads better than e5m2 at the same size is to be measured.
+  the attention kernels; the query stays bf16.
+  - **fp8 is the baseline, but it has not yet been checked against bf16 KV.**
+    The bf16 cache gets its own quality gate (§8), alongside the e4m3-in-software
+    and INT8 options.
+  - **If fp8 fails that gate, the cache is bf16 and capacity halves:** about 13
+    conversations at 32K and 8 at 64K (§2C), still above the goal of 3-4.
 - **Prefix caching:** a hash chain over full blocks, per group. A new turn of a
   conversation reuses everything up to its first changed block.
   - **Image positions must be part of the hash.** Every image's placeholder
@@ -731,30 +923,50 @@ each read and write (`SocketDeadline`).
   - Requests that begin with the same blocks share them by reference through
     the radix index above.
   - **Bot change (owner, 2026-10-16: yes):** the bot puts everything static
-    first (persona, rules, tool definitions, about 2.6K tokens) and everything
-    per-user after it, so all its conversations share that prefix in the cache
-    and every cold read is shorter.
+    first (rules, then the tool definitions) and everything per-user after it,
+    including the persona. All its conversations then share that prefix in
+    the cache and every cold read is shorter (§6B.2).
+  - **How much of the bot's history is reused between turns is limited by how
+    the bot builds it** (§6B.2a: images spliced in by date, history
+    condensing, reasoning not replayed). The real hit rate is measured on the
+    corpus (§8A), not assumed.
   - Cascade attention over shared prefixes (§7 item 12) is **deferred**
     (owner).
 
 ### 5.3 Admission: refuse at once, never queue
 
-A request's cost is computed exactly, per group:
+**A request's cost is computed exactly by the card itself**, from its own
+tokenizer and template. `tokens` = the prompt (template, tools, image tokens)
++ `max_tokens`.
+- **Global group:** `ceil(tokens / 16)` blocks.
+- **Sliding group:** `ceil(min(tokens, 1024) / 16) + 1` blocks of window
+  residency.
+- **In-flight sliding blocks are bounded once for the whole card, not per
+  conversation.** A step reads at most the per-step token budget (§5.1) of new
+  prompt tokens across all sequences, so the card holds one shared reserve of
+  `ceil(budget / 16)` blocks for it.
+  - Reserving a full prompt chunk per conversation, as vLLM's admission cap
+    does, would cut capacity to about 12-17 conversations at 32K.
 
-`min(ceil(tokens / block_size), per-request cap)`
+**Admission is one atomic step, under the KV manager's lock.** It checks:
+1. a sequence slot is free;
+2. every image the request refers to by hash (§4.3) is still in the prefix
+   cache;
+3. the request's new blocks fit beside the reservations already held.
 
-where `tokens` = the prompt (template, tools, image tokens) + `max_tokens`, and
-the cap is the sliding window plus the in-flight tokens for the sliding group.
+Then, in the same step, it **pins** the prefix blocks it relies on (images
+included), so no eviction can take them, and **reserves** its new blocks.
+- Without this, a request could pass the cached-image check and then lose those
+  blocks to eviction before it runs.
+- Nothing admitted can later run out, and no sequence is ever preempted.
+- Prefix-cache hits reduce the cost only by blocks actually pinned.
 
-- **Admitted** if a sequence slot is free and the blocks fit beside the
-  requests already admitted. The blocks are reserved at that moment, so no
-  later step can run out and no sequence is ever preempted. Prefix-cache hits
-  reduce the cost only by blocks actually shared.
-- **Refused at once with 503** otherwise; the body says which limit was hit.
-  This is the bot's cue to move down its model chain.
+**Refused at once with 503** otherwise; the body says which limit was hit
+(slots, blocks, context). This is the bot's cue to move down its model chain.
 
-The rule is the one prototyped in `~/vllm/conf/epd_proxy.py` on
-maltose-gpuvm, which is not yet deployed there.
+The rule was first prototyped in `~/vllm/conf/epd_proxy.py` on maltose-gpuvm,
+which is not deployed there. That prototype counted with vLLM's tokenizer, and
+the card's own count is the authority here.
 
 ### 5.4 CPU KV tier
 
@@ -805,8 +1017,20 @@ maltose-gpuvm, which is not yet deployed there.
       output under-constrained without any error. So every schema the bot uses
       (its tools and response formats) is compiled and checked when the burrow
       starts, and an unsupported feature fails loudly there.
-    - XGrammar-2's tag-triggered grammar switching (a tool-call tag switches to
-      that tool's argument schema) is the mechanism for strong tool calls.
+    - **xgrammar has no Gemma 4 tool-call format.** Its built-in structural
+      tags dropped Gemma 4's format, whose strings are wrapped in `<|"|>`
+      (`builtin_structural_tag.py:2302`).
+    - So **we write our own converter: a tool's JSON schema → a grammar in
+      Gemma's value syntax** (§2B):
+      - bare keys (any order the schema allows; the template's sorting applies
+        only when rendering past calls), `<|"|>`-wrapped strings, numbers,
+        `true`/`false`/`null`, nested objects and arrays, enums, required keys;
+      - compiled with xgrammar's general grammar engine;
+      - switched on when the model emits `<|tool_call>call:NAME{` (TagDispatch,
+        or the same switch done by the engine).
+    - **It is prototyped against the bot's real tool schemas before "strong"
+      tool calls are relied on.** Until then, tool calls are parsed but not
+      constrained.
     - **Jump-forward decoding** (SGLang's compressed state machine, supported
       by xgrammar): wherever the grammar allows exactly one continuation, such
       as a JSON key, punctuation or a tool name already chosen, those tokens
@@ -1194,16 +1418,21 @@ provider. The parts below are what is new.
     into the failover chain like the cloud models
     (`ChatBot.ModelChain.FailoverAsync`, `FoxLLMRequest.cs:328`).
 - **Per request:** a `BURROW` provider picks a burrow from the `llm[]` status
-  arrays (§4.4):
-  - the conversation's tokens are within that card's `llm_context`;
-  - blocks and a slot are free, using the same exact cost formula as §5.3;
+  arrays (§4.4), using **an estimate, never an exact count**:
+  - the bot's tiktoken count with the measured safety margin, plus about 1,122
+    tokens per image (or the burrow's `/tokenize` when the decision is close);
+  - that estimate is within the card's `llm_context`, and blocks and a slot
+    look free;
   - ties go to the card already holding this conversation's prefix: the bot
     remembers which burrow served each user last.
-  - When no card fits, it throws the same `LLMException` a 503 does, and the
-    chain moves on at once.
-- **Connections:** one pooled `HttpClient` per burrow, with
-  `MaxConnectionsPerServer = llm_slots` (§4.2). Today it is one unlimited
-  client per provider (`Providers.cs:589-607`).
+  - When no card looks able, it throws the same `LLMException` a 503 does, and
+    the chain moves on at once. The card's admission remains the authority.
+- **Connections:**
+  - one pooled `HttpClient` per burrow;
+  - **an in-flight counter per burrow**: at `llm_slots` the burrow counts as
+    full, so the client's connection limit never queues a request (§4.2);
+  - `MaxConnectionsPerServer` a little above `llm_slots`, as a backstop only.
+  - Today it is one unlimited client per provider (`Providers.cs:589-607`).
 - **Timeouts stay as they are:** 60 s to the first chunk, 180 s idle, 5 min cap
   (`Providers.cs:160-168`).
 
@@ -1239,6 +1468,45 @@ Effect: every conversation, whatever its persona, shares one cached prefix
 through the end of the tool declarations. A cold read starts after it.
 The wording does not change; only its position moves, so behaviour on every
 provider is otherwise unchanged.
+
+### 6B.2a What else breaks reuse between turns (measured, then fixed in the bot)
+
+A conversation's next turn reuses its cached prefix only up to the first
+change. The bot's history changes more than §5.2 first assumed:
+
+1. **Images are spliced into the history by date.**
+   - `FetchConversationAsync` takes the user's 4 most recent images
+     (`LIMIT 4`) and sorts them in among the messages by `date_added`
+     (`FoxLLMConversation.cs:200-261`).
+   - When a fifth image arrives, the oldest one disappears from the middle of
+     the history, and everything after it changes. A cold read of almost the
+     whole conversation follows.
+2. **History condensing rewrites it.** When a history exceeds the model's
+   context, `FetchConversationAsync` condenses and retries (`:304-323`), so the
+   condensed text replaces older turns.
+3. **Past thinking is not replayed** except for turns that made tool calls
+   (§2B). A turn's own thinking is not part of the next turn's prefix, which is
+   expected, not a bug.
+
+**Bot change (with the static-first prompt): give images a stable place.**
+- Replacing an image in place would still change the history at that point,
+  and everything after it. So the long history must not contain the image
+  tokens at all.
+- **In the history,** each image is a short fixed text marker at the turn
+  where it was sent (for example `[image #12 from the user]`). It never
+  changes, so the history prefix stays identical turn after turn.
+- **After the history,** just before the per-turn reminders, one image block:
+  the most recent 4 images, each introduced by its marker (`image #12:`).
+- **Cost per turn:**
+  - with no new image, nothing is re-read;
+  - with a new image, only that block (at most about 4.5K tokens) and what
+    follows it.
+  - Today the bot pays a cold read of almost the whole conversation in both
+    cases.
+
+**The real hit rate is measured** on the corpus (§8A) by replaying consecutive
+turns of the same conversations, before and after this change, rather than
+assumed.
 
 ### 6B.3 EMBED dispatch, encoding cache, sending images
 
@@ -1309,14 +1577,15 @@ So:
 **Bytes per decode step under vLLM today** (single stream):
 - 8 of 128 experts: about 0.8 GB at int4 with scales;
 - dense attention and MLP: about 0.9 GB;
-- the heretic bf16 `o_proj` layers: about 0.3 GB;
+- the 12 heretic bf16 `o_proj` matrices: about 0.32 GB;
 - **the LM head: the tied 262,144 × 2,816 embedding read in bf16, 1.48 GB**,
   over 40% of the weight traffic;
-- KV.
+- the conversation's own KV: about 0.27 GB at 32K.
 
-That is about 3.5 GB per token. At our measured 146 tok/s it is about half the
-card's bandwidth. With the LM head at int4 (§2C, lossless), it becomes about
-2.4 GB per token, a ceiling of about 375 tok/s.
+That is about 3.7 GB per token at 32K. At our measured 146 tok/s it is about
+half the card's bandwidth. With the LM head at int4 (§2C, lossless within bf16
+rounding), it becomes about 2.67 GB per token at 32K: a ceiling of about
+335 tok/s, or about 375 tok/s at short context.
 
 **The kernels**, each measured against §3 before and after, on the real
 endpoint (REQUIREMENTS 29), with its roofline stated:
@@ -1341,7 +1610,8 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
    - Replaces vLLM's tile-16 fallback, the likely cause of prompt-read speed
      falling from 5.2K to 4.0K tok/s as prompts grow.
 2. **Sliding-layer attention, hd256, window 1024:** the same two kernels
-   specialised for the window: a bounded KV range and recycled blocks.
+   specialised for the window, with a bounded KV range. Blocks behind the
+   window stay as evictable prefix cache (§5.2).
 3. **INT8 attention for prompt reads** (SageAttention-style):
    - QKᵀ in INT8 MMA, with per-block K smoothing;
    - PV in FP16 with FP16 accumulation;
@@ -1350,7 +1620,7 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
    **Quality gate:** used only if §8's logit and eval parity holds. Foxburrow
    already vendors SageAttention's primitives (`src/sage/`).
 4. **Dense W4A16 GEMM** (QKV fused into one GEMM, O, dense MLP). For the
-   current model's 13 bf16 heretic `o_proj` matrices (§2), a bf16 GEMM through
+   current model's 12 bf16 heretic `o_proj` matrices (§2), a bf16 GEMM through
    cuBLASLt, or our own kernel if profiling shows the launch or shape matters.
    They disappear with the later model (§2D).
    - Marlin-style: int4 dequantised in registers, cp.async multi-stage
@@ -1423,8 +1693,8 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
 
 ## 8. Validation
 
-- **Tokenizer:** token-for-token against the reference tokenizer on 10,000
-  real bot prompts (test DB), including tool and image turns.
+- **Tokenizer:** token-for-token against the reference tokenizer on the
+  10,000-request corpus (§8A), including tool and image turns.
 - **Template:** byte-for-byte against the Jinja render for every message shape
   the bot sends.
 - **Forward pass:** per-layer activations and final logits against the vLLM
@@ -1444,13 +1714,18 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
 - **Bus:** host↔card bandwidth for each card on maltose-gpuvm through its PCIe
   switch, alone and with both cards busy. The CPU KV tier and embedding staging
   are planned from these numbers.
-- **Quality gates** for every precision-lowering option: INT8 attention, W4A8
-  prompt reading, INT8 KV vs fp8_e5m2 (§7 items 3, 5, 7). The int4 LM head
-  needs no gate: it is lossless from QAT (§2C).
-  Each is compared against the full-precision reference path of this engine
-  on:
-  - KL divergence of next-token distributions over 10,000 real bot
-    conversations from the test DB;
+- **Quality gates** for every precision-lowering option:
+  - **the fp8_e5m2 KV cache itself against a bf16 KV cache.** fp8 is the
+    baseline, but it was never checked against full precision. If it fails,
+    the cache is bf16, at about half the capacity (§5.2);
+  - INT8 attention, W4A8 prompt reading, e4m3-in-software and INT8 KV
+    (§7 items 3, 5, 7).
+
+  The int4 LM head needs no gate: it is lossless from QAT within bf16 rounding
+  (§2C). Each option is compared against this engine's full-precision
+  reference path (bf16 KV, bf16 attention, W4A16) on:
+  - KL divergence of next-token distributions over the 10,000-request corpus
+    (§8A);
   - greedy-decode agreement;
   - tool-call and structured-output validity;
   - the owner's furry vision test images.
@@ -1469,11 +1744,22 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
   `(user_id, created_at)`) plus the images the conversations attached.
   - Reads only, through the indexed columns (prod DB rules).
 - **Sampling:** 10,000 request moments (user, time) drawn across the last 30
-  days in proportion to real traffic. Every one is rebuilt **by the bot's own
-  code path**: `FetchConversationAsync` + `BuildMessagesAsync` in a dry-run
-  mode that writes the exact OpenAI request JSON instead of sending it.
-  - So the corpus matches what the bot really sends: static-first order (§6B.2),
-    tools, history trimming, and up to 4 images as files beside the JSON.
+  days in proportion to real traffic.
+- **Each one is rebuilt by a read-only "as of time T" builder.** It mirrors
+  `FetchConversationAsync` + `BuildMessagesAsync` and writes the exact OpenAI
+  request JSON instead of sending it.
+  - It **never condenses.** The normal path condenses an over-long history and
+    *writes* the result to `llm_conversations` (`FoxLLMConversation.cs:304-323`),
+    which on prod would be a production write.
+  - It reads only rows with `created_at ≤ T` (and images with
+    `date_added ≤ T`), so it sees the conversation as it was at that moment.
+  - Where the real path would have condensed, the builder records "would
+    condense" and keeps the request as the trim leaves it; those requests are
+    reported as their own stratum.
+  - It shares the prompt-building code with the bot (static-first order,
+    §6B.2; image placement, §6B.2a; tools; trimming), so the corpus matches
+    what the bot sends.
+  - Up to 4 images are saved as files beside the JSON.
 - **Stored on the development host,** never published; it is real user data.
 - **Strata kept for reporting:** with/without images, with/without tool calls,
   history length buckets (p50 1.8K … p99 49K tokens, measured), thinking
@@ -1490,7 +1776,8 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
   - refusals by reason (they must occur exactly at capacity, §8);
   - EMBED wait.
 - **Quality gates** (§8): each request runs once on the reference path
-  (bf16 attention, W4A16, bf16 LM head) with `logprobs` / `top_logprobs = 20`,
+  (bf16 KV cache, bf16 attention, W4A16, the int4 LM head) with `logprobs` /
+  `top_logprobs = 20`,
   then on the candidate path. The driver reports:
   - mean and p99 KL divergence of next-token distributions;
   - greedy agreement over the first 256 tokens;
@@ -1642,10 +1929,11 @@ general-purpose first.
    reading, INT8 KV): build them and enable each only if §8's
    quality gates show no difference. Recommended: yes. Each is a large speed
    win, and the gate protects "quality first".
-2. **A bot change: the prompt with everything static first** (persona, rules,
-   tool definitions), then everything per user. That makes the about 2.6K-token
-   shared prefix cacheable once for all conversations and enables cascade
-   attention. Recommended: yes. It also shortens every cold read.
+2. **A bot change: the prompt with everything static first** (rules, then
+   tool definitions), then everything per user, the persona included (§6B.2).
+   That makes the shared prefix cacheable once for all conversations; it would
+   also enable cascade attention, now deferred. Recommended: yes. It also
+   shortens every cold read.
 3. **A trained EAGLE-3 head** later, on our own conversation logs (§5.7). It
    needs the logs as training data and a few GPU-hours of training. Recommended
    after the engine runs.

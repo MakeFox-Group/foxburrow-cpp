@@ -359,11 +359,24 @@ each read and write (`SocketDeadline`).
 ### 5.1 Batching
 
 - **Continuous batching:** every step runs the decode of all active sequences
-  plus prompt-read chunks of new ones, up to a per-step token budget.
+  plus prompt-read chunks of new ones, up to a per-step token budget (Orca's
+  iteration-level scheduling, Sarathi-Serve's stall-free chunked prompt
+  reading).
 - **The budget is a measured setting:** prompt-read speed against the decode
   stall it causes for others.
-- **Decode steps replay CUDA graphs** captured per batch size. Graph memory is
-  arena-owned (REQUIREMENTS 9, 14).
+- **The CPU never stalls the GPU** (SGLang's zero-overhead scheduler, NanoFlow,
+  TensorRT-LLM's overlap scheduler).
+  - The engine runs one step ahead on the CPU: scheduling, block allocation,
+    attention metadata, grammar masks and detokenisation for step n+1 happen
+    while the GPU runs step n.
+  - The sampled tokens of step n reach step n+1 as device-side "future"
+    references, never through a host sync.
+  - This matters doubly here: production CPUs are slower than the development
+    host (REQUIREMENTS 30).
+- **Decode steps replay CUDA graphs** captured per batch-size bucket, padded to
+  the bucket. Attention metadata is planned on the CPU and only read inside the
+  graph (FlashInfer's plan/run split). Graph memory is arena-owned
+  (REQUIREMENTS 9, 14).
 
 ### 5.2 KV cache
 
@@ -382,6 +395,20 @@ each read and write (`SocketDeadline`).
     different images in the same place would share cached KV.
   - This is also what lets a later turn refer to an image by hash alone
     (§4.3).
+  - **The index is a radix tree over block hashes** (SGLang's RadixAttention),
+    spanning both the card and the RAM tier:
+    - longest-prefix match in one walk;
+    - least-recently-used eviction of leaves, so a shared trunk such as the
+      bot's system prompt is the last thing to go;
+    - cache-aware ordering of admissions, so requests that share a cached
+      prefix are admitted together.
+- **The shared prefix is stored once.** Every conversation starts with the
+  same static system prompt and tool definitions (about 2.6K tokens).
+  - Its blocks are shared by reference across all sequences.
+  - Decode reads them once per batch through cascade attention (§7 item 12).
+  - **This needs the bot to put everything static first** (persona, rules,
+    tools) and everything per-user after it. The bot builds the prompt today,
+    so this is a bot change (§11.3).
 
 ### 5.3 Admission: refuse at once, never queue
 
@@ -404,15 +431,22 @@ maltose-gpuvm, which is not yet deployed there.
 
 ### 5.4 CPU KV tier
 
-- Evicted prefix blocks go to **pinned host memory owned by the burrow**, sized
-  in INI. A later turn's prefix comes back over PCIe instead of being read
-  again.
+- Evicted prefix blocks go to the **pageable `llm_kv` host pool** in the
+  burrow's host memory domain, moved through the LLM card's staging ring
+  (owner, §6A.3; mechanism A.3). A later turn's prefix comes back over PCIe
+  instead of being read again.
 - **What it costs is computed from the block layout, not estimated:** global
   blocks for every token of the prefix, sliding blocks only for its last
   window. Restore time is measured as part of validation.
-- **Its pages must stay resident.** The owner offered about 200 GB of RAM on
-  this VM.
+- **It yields to accepted work** like every host cache. The owner offered about
+  200 GB of RAM on this VM.
 - **Store and load are asynchronous** and overlap computation (REQUIREMENTS 16).
+- **Policies borrowed from SGLang HiCache (§11.2):**
+  - write-back (a block is copied to RAM when it leaves the card, not on every
+    step);
+  - prefetch at admission (a conversation whose prefix is in RAM starts loading
+    it while its new tokens are tokenized and admitted);
+  - one prefix index spanning both tiers.
 
 ### 5.5 Sampling and stopping
 
@@ -446,8 +480,35 @@ maltose-gpuvm, which is not yet deployed there.
       starts, and an unsupported feature fails loudly there.
     - XGrammar-2's tag-triggered grammar switching (a tool-call tag switches to
       that tool's argument schema) is the mechanism for strong tool calls.
+    - **Jump-forward decoding** (SGLang's compressed state machine, supported
+      by xgrammar): wherever the grammar allows exactly one continuation, such
+      as a JSON key, punctuation or a tool name already chosen, those tokens
+      are appended without a model step.
 - **Reasoning.** The thinking channel is returned as `reasoning_content` (vLLM
   shape), and the bot's effort setting is honoured.
+
+### 5.7 Speculative decoding
+
+Measured 2026-10-16: Google's stock draft model for this checkpoint raised one
+stream from 146 to 168 tok/s, but cut 4 streams from 113 to 64 tok/s each.
+- Its mean acceptance was only 2.26 against our heretic model.
+- Verification also touches more experts per step on an MoE.
+
+So speculation here must be **cheap, well-matched and adaptive**:
+- **Model-free first:** suffix-tree speculation over the prompt and earlier
+  outputs (SuffixDecoding; prompt-lookup as its simplest form).
+  - It costs no model and no VRAM.
+  - It speculates long only where the match is strong: repeated tool-call JSON,
+    re-quoted user text, the model echoing its own phrasing.
+  - Published: up to 5.3× on agentic, repetitive workloads.
+- **A trained EAGLE-3 head, later:** trained on *our* heretic model's hidden
+  states over our own conversation logs (SpecForge / Speculators), so its
+  acceptance is not capped by the stock-model mismatch.
+- **Adaptive per step:** speculation is used only while the batch is small
+  enough that the extra verification work is cheaper than the steps it saves.
+  The crossover is measured per batch size, not assumed.
+- Every speculated token is still verified by the full model, so the output is
+  exactly what the model would have produced.
 
 ## 6. Vision encoding as its own job
 
@@ -791,36 +852,128 @@ is each card's staging ring** (`config.hpp:231-244`). The LLM keeps to that:
   processes (a shared offload mmap between workers, an encoder-to-main
   handoff). The burrow is one process.
 
-## 7. Kernels (sm_86, RTX 3090 Ti)
+## 7. Kernels: hand-written CUDA for sm_86 (RTX 3090 Ti)
 
-Ordered by expected gain. Each is measured against §3's numbers before and
-after, on the real endpoint (REQUIREMENTS 29).
+**Every hot-path kernel is hand-written CUDA for this card and this model**:
+mma.sync tensor-core MMA, cp.async multi-stage pipelines, ldmatrix and swizzled
+shared memory, register-resident accumulators. That is the point of owning the
+engine.
+- Libraries do not cover Gemma 4 on Ampere. FlashAttention-2 stops at 256-wide
+  heads; FlashInfer supports 64/128/256; vLLM's Triton path needed our tile-16
+  patch; a hd512 prompt read runs at a fifth of roofline even on Hopper
+  (§11 sources).
+- Libraries are not the bar either: each kernel targets its roofline on this
+  card, measured.
 
-1. **Prompt-read attention for the 512-wide global heads.** A FlashAttention-2
-   style kernel that splits the head dimension across warps so the tiles fit
-   in 99 KB of shared memory at full width. It reads fp8_e5m2 K/V blocks
-   directly from the paged cache.
-   - Replaces vLLM's tile-16 fallback, which is the likely cause of prompt-read
-     speed falling from 5.2K to 4.0K tok/s as prompts grow.
-   - The sliding layers (256-wide heads, window 1024) get their own instance.
-2. **int4 W4A16 GEMM for dense layers** (q/k/v/o, dense MLP): Marlin-style
-   mma.sync with cp.async pipelining, weights repacked at load.
-   `src/nvfp4_w4a16.cu` and the vendored SageAttention primitives
-   (`src/sage/mma.cuh`, `cp_async.cuh`) are existing starting points in the
-   tree.
-3. **Fused MoE int4.**
-   - Router top-8, token permutation, then a grouped GEMM over the 128
-     experts (gate/up fused with GeGLU, down with the weighted un-permute).
-   - Decode at 1-16 sequences is limited by memory reads: the routed experts
-     plus the dense layers, roughly 4B active parameters at int4 per step.
-4. **Decode attention** over the paged fp8 cache, split along the sequence for
-   long contexts (flash-decoding), one kernel per group type.
-5. **Fusions:** RMSNorm (`1 + w`) with residual add; RoPE (partial,
-   proportional) with the K/V cache write; soft-cap with sampling;
-   embedding × sqrt(hidden).
+**The card's real ceilings decide the designs.** GeForce Ampere tensor-core
+rates differ from the datacenter parts:
 
-Profiling first decides the order between 1-3: a per-kernel timeline of a cold
-27K prompt read and of an 8-stream decode.
+| Path on the 3090 Ti | Dense peak |
+|---|---|
+| FP16 MMA with FP32 accumulate | about 80 TFLOPS (half rate on GeForce) |
+| FP16 MMA with FP16 accumulate | about 160 TFLOPS |
+| INT8 MMA | about 320 TOPS |
+| Memory bandwidth | about 1 TB/s |
+
+So:
+- **Decode** (1-16 sequences) is memory-bound: bytes per step decide it.
+- **Prompt reading** is compute-bound: the INT8 path has 4× the FP32-accumulate
+  peak.
+
+**Bytes per decode step today** (single stream):
+- routed experts + dense layers at int4: about 1.9 GB;
+- **the LM head: the tied 262,144 × 2,816 embedding read in bf16, 1.48 GB**,
+  over 40% of the weight traffic;
+- KV.
+
+At our measured 146 tok/s that is about half the card's bandwidth, so the
+bandwidth ceiling for one stream is roughly 2× today's speed.
+
+**The kernels**, each measured against §3 before and after, on the real
+endpoint (REQUIREMENTS 29), with its roofline stated:
+
+1. **Global-layer attention, hd512.**
+   - **Prompt read:** FlashAttention-2-style online softmax. The 512-wide head
+     dimension is split across warp groups so the Q/K/V tiles fit in 99 KB of
+     shared memory at full width, reading fp8_e5m2 (or INT8, item 7) blocks
+     directly from the paged cache.
+   - **K = V is exploited:** the global layers share one tensor for K and V, so
+     one tile load from the cache serves both QK and PV. That halves the KV
+     traffic and shared memory no general library assumes.
+   - **Decode:** split-KV flash-decoding, with all 8 query heads of a KV head
+     processed on one KV load (16 q / 2 kv heads), as TensorRT-LLM's XQA does.
+   - Replaces vLLM's tile-16 fallback, the likely cause of prompt-read speed
+     falling from 5.2K to 4.0K tok/s as prompts grow.
+2. **Sliding-layer attention, hd256, window 1024:** the same two kernels
+   specialised for the window: a bounded KV range and recycled blocks.
+3. **INT8 attention for prompt reads** (SageAttention-style):
+   - QKᵀ in INT8 MMA, with per-block K smoothing;
+   - PV in FP16 with FP16 accumulation;
+   - 2-3× FlashAttention-2 on consumer cards in the published results.
+
+   **Quality gate:** used only if §8's logit and eval parity holds. Foxburrow
+   already vendors SageAttention's primitives (`src/sage/`).
+4. **Dense W4A16 GEMM** (QKV fused into one GEMM, O, dense MLP):
+   - Marlin-style: int4 dequantised in registers, cp.async multi-stage
+     pipeline, FP32 accumulate. Near the 4× ideal over FP16 up to batch 16-32.
+   - Weights repacked at load into the kernel's interleaved layout.
+   - `src/nvfp4_w4a16.cu` and `src/sage/{mma,cp_async,permuted_smem}.cuh` are
+     the in-tree starting points.
+5. **Prompt-read GEMMs in W4A8** (QServe-style):
+   - per-token INT8 activations, int4 weights widened to int8, INT8 MMA at 4×
+     the FP32-accumulate peak; QServe reports +61-70% prompt-read throughput
+     on Ampere.
+   - **Quality gate as item 3.** Decode stays W4A16, where bytes, not math,
+     decide.
+6. **MoE, two layouts** (one fused kernel does not suit both regimes):
+   - **Decode, weight-major persistent kernel** (as MonoMoE): the step's tokens
+     sit on the MMA N dimension and CTAs are partitioned over expert weight
+     tiles. One launch fuses router top-8, gate/up, GeGLU, down and the weighted
+     reduction.
+   - **Prompt read:** token permutation into expert groups, a grouped GEMM, and
+     a persistent down projection with the un-permute fused.
+7. **KV quantisation and the cache write:** RoPE (partial, proportional),
+   quantisation and the paged write fused into one kernel.
+   - fp8_e5m2 (2 mantissa bits) is compared against **INT8 KV with per-token,
+     per-head scales** at the same size: INT8 is more precise and feeds item 3's
+     INT8 MMA directly.
+   - The more accurate one at equal size wins (§8).
+8. **LM head:**
+   - **INT8 with per-row scales** (quality-gated): 1.48 GB → 0.74 GB per step.
+     **That alone is roughly 25% of decode traffic.** The bf16 table stays for
+     the embedding lookup, which reads only the rows it needs.
+   - Fused with soft-cap, temperature and **sorting-free top-k/top-p
+     rejection sampling** (FlashInfer's method), so the logits never round-trip
+     memory.
+9. **Small-op fusions:**
+   - RMSNorm `(1 + w)` with the residual add, and with the next GEMM's input
+     where the layout allows;
+   - embedding × sqrt(hidden) fused into the lookup;
+   - the vision projector (1152 → 2816, §6.1) fused with its RMSNorm.
+10. **Launch overhead:**
+    - the decode step is CUDA-graph replayed per batch-size bucket;
+    - **per-layer persistent fused kernels next, then a whole-step megakernel**
+      (as MPK and Hazy Research's megakernels) once the parts are proven.
+      Kernel-per-operator dispatch is about 15% of decode time in published
+      measurements, and this model launches roughly 30 layers × 10 kernels per
+      step.
+11. **Hybrid-batch attention** (POD-Attention): prompt-read chunks and decode
+    tokens of different requests in one attention launch, co-scheduled on the
+    same SMs (up to 59% faster attention in hybrid batches).
+12. **Shared-prefix (cascade) attention** (FlashInfer cascade / Hydragen): the
+    bot's static system prompt and tools are read once per batch, not once per
+    sequence (§11.2).
+
+**Order:** profiling decides it, using a per-kernel Nsight timeline of a cold
+27K prompt read and of an 8- and 16-stream decode. Expected first: 1 and 6
+(prompt read and decode), 8 (the LM head), 4, then the quality-gated 3/5/7.
+
+**Every kernel also provides:**
+- a Meta-tensor path for plan replay (A.6);
+- an exact resource-plan type;
+- a `*_supported(device)` gate;
+- a correctness check against a reference implementation on real activations
+  before it is used.
 
 ## 8. Validation
 
@@ -845,11 +998,27 @@ Profiling first decides the order between 1-3: a per-kernel timeline of a cold
 - **Bus:** host↔card bandwidth for each card on maltose-gpuvm through its PCIe
   switch, alone and with both cards busy. The CPU KV tier and embedding staging
   are planned from these numbers.
+- **Quality gates** for every precision-lowering option: INT8 attention, W4A8
+  prompt reading, INT8 KV vs fp8_e5m2, the INT8 LM head (§7 items 3, 5, 7, 8).
+  Each is compared against the full-precision reference path of this engine
+  on:
+  - KL divergence of next-token distributions over 10,000 real bot
+    conversations from the test DB;
+  - greedy-decode agreement;
+  - tool-call and structured-output validity;
+  - the owner's furry vision test images.
+
+  "Quality first" (owner): an option ships only if it is indistinguishable on
+  these, otherwise it stays off.
+- **Rooflines:** each kernel reports achieved bandwidth or FLOPS against §7's
+  card ceilings, so "fast" means a percentage of the hardware, not a
+  comparison with vLLM alone.
 
 ## 9. Open decisions (owner)
 
 Decided on 2026-10-16 (§0):
-- encodings stored as blobs in a new table;
+- encodings stored as blobs in a new table (superseded the same day: RAM only,
+  below);
 - raw images encoded on the burrow's encoder card, or rejected if it has none;
 - 64K context, per card in INI;
 - the captioning/VLM code removed;
@@ -870,7 +1039,12 @@ weights live only on the card, with no host master (§6A).
 Also decided: the RAM KV tier is a pageable `llm_kv` host pool in the existing
 host memory domain, moved through the LLM card's staging ring (§6A.3).
 
-Nothing is open for now.
+Open, from the state-of-the-art audit (§11.3):
+1. Build the quality-gated precision options (INT8 attention, W4A8 prompt
+   reading, INT8 KV, INT8 LM head) and enable each only if it passes §8's
+   gates.
+2. The bot change to put everything static first in the prompt.
+3. A trained EAGLE-3 head after the engine runs.
 
 ## 10. Work order
 
@@ -886,9 +1060,119 @@ Not started: the owner's order is design only for now.
 4. `embed` job; `image_embeds` by reference and inline with the 409
    `embeddings_needed` exchange; the bot's `EMBED` queue type, its RAM
    encoding cache, request assembly and routing by card capacity.
-5. Kernels, in the order profiling gives.
+5. The hand-written kernel program (§7), in the order profiling gives.
+   - Each kernel is checked against the reference path and its roofline.
+   - The quality-gated ones are enabled only after §8's gates.
+   - Model-free speculation (§5.7) and the overlap scheduler (§5.1) belong
+     here too, if not already in step 2.
 6. Side by side with vLLM on maltose-gpuvm, then the bot switches over; vLLM
    is removed only after foxburrow matches it on quality and beats it on speed.
+7. Later: per-layer persistent kernels, then a whole-step megakernel (§7
+   item 10); POD hybrid attention (item 11); a trained EAGLE-3 head (§5.7).
+
+## 11. State-of-the-art audit (2026-10-16)
+
+The whole design was checked against current inference engines and papers
+(sources at the end). This section records what changed and what each engine
+contributes.
+
+### 11.1 What the audit changed
+
+- **§7 rewritten as a hand-written CUDA program** built on the card's real
+  ceilings: FP32-accumulate FP16 MMA is half rate on GeForce Ampere, and INT8
+  MMA has 4× its peak.
+- **The LM head is 40% of decode weight traffic** (1.48 GB bf16 per step).
+  Quantising it to INT8 (quality-gated) is one of the largest single decode
+  wins available (§7 item 8).
+- **Gemma 4's global layers share K and V**, so one tile load serves both QK
+  and PV (§7 item 1). No general library exploits this. Hd512 is supported by
+  neither FlashAttention-2 nor FlashInfer on Ampere, so this kernel is ours
+  regardless.
+- **Overlap scheduling** added (§5.1): the CPU prepares step n+1 during step n.
+- **The prefix index is a radix tree spanning both tiers**, with cache-aware
+  admission ordering and HiCache's write-back and prefetch (§5.2, §5.4).
+- **Shared-prefix storage and cascade attention** for the bot's static prompt
+  (§5.2, §7 item 12). This needs a bot change (§11.3).
+- **Jump-forward decoding** for structured output (§5.6).
+- **Speculative decoding** redesigned around measured MoE behaviour (§5.7):
+  model-free suffix speculation first, a trained EAGLE-3 head later, adaptive
+  by batch size.
+- **Quality gates and rooflines** added to validation (§8).
+- Two stale statements corrected:
+  - §5.4 now matches the owner's pageable `llm_kv` decision;
+  - §9's first decision is marked superseded.
+
+Kept, as already the best available:
+- **Our lossless QAT int4 weights.** They are on Google's learned grid, so no
+  post-training method (AWQ, GPTQ, EXL3/QTIP trellis) can improve quality.
+- **Exact block reservation with immediate refusal** (§5.3). SGLang-style
+  estimated output reservation would admit more conversations, but then needs
+  preemption or pausing when estimates are wrong, which breaks the owner's
+  rules (no waiting after acceptance, refuse instead of queue).
+- **xgrammar** for structured output (owner).
+
+### 11.2 What each engine contributes
+
+| Source | Concept taken | Where |
+|---|---|---|
+| vLLM | paged KV blocks; hybrid KV groups with sliding-window recycling; block-hash prefix caching; CUDA-graph buckets; Marlin integration; xgrammar backend | §5.1-5.3 |
+| SGLang | RadixAttention prefix tree; cache-aware scheduling; zero-overhead overlap scheduler; jump-forward (compressed FSM); HiCache GPU/host tiers with write-back and prefetch | §5.1, 5.2, 5.4, 5.6 |
+| TensorRT-LLM | in-flight batching; overlap scheduler; XQA-style grouped-query decode attention; INT8 KV with per-head scales | §5.1, §7 items 1, 7 |
+| FlashInfer | plan/run split for graph-safe attention metadata; cascade (shared-prefix) attention; sorting-free rejection sampling | §5.1, §7 items 8, 12 |
+| FlashAttention-2 / Flash-Decoding | online-softmax tiling; split-KV decode | §7 items 1, 2 |
+| POD-Attention | prompt-read and decode attention fused in one SM-co-scheduled launch | §7 item 11 |
+| Sarathi-Serve, Orca | stall-free chunked prompt reading; iteration-level batching | §5.1 |
+| NanoFlow | intra-device overlap of compute, memory and CPU work | §5.1 |
+| Marlin (IST-DASLab) | W4A16 GEMM with in-register dequantisation and async pipelines, near 4× up to batch 16-32 | §7 item 4 |
+| QServe | W4A8 on INT8 tensor cores for compute-bound prompt reading | §7 item 5 |
+| SageAttention | INT8 QKᵀ with smoothing, FP16 PV with FP16 accumulation; already vendored | §7 item 3 |
+| MonoMoE; layout study (ICML 2026) | weight-major persistent MoE decode kernel; separate decode and prompt-read MoE layouts | §7 item 6 |
+| MPK; Hazy Research megakernels | persistent per-layer and whole-step kernels to remove launch overhead | §7 item 10 |
+| Hydragen | shared-prefix attention decomposition | §7 item 12 |
+| llama.cpp, ExLlamaV2/V3, LMDeploy TurboMind | consumer-GPU quantised kernels and their measured Gemma 4 numbers as reference points (llama.cpp about 119-128 tok/s single stream on a 3090) | §3 comparisons |
+| SuffixDecoding; EAGLE-3 (SpecForge, Speculators) | model-free adaptive suffix speculation; a draft head trained on our own model | §5.7 |
+| xgrammar / XGrammar-2 | token masks overlapped with the GPU; TagDispatch for per-tool schemas | §5.6 |
+
+### 11.3 Owner decisions this audit raises
+
+1. **The quality-gated precision options** (INT8 attention, W4A8 prompt
+   reading, INT8 KV, INT8 LM head): build them and enable each only if §8's
+   quality gates show no difference. Recommended: yes. Each is a large speed
+   win, and the gate protects "quality first".
+2. **A bot change: the prompt with everything static first** (persona, rules,
+   tool definitions), then everything per user. That makes the about 2.6K-token
+   shared prefix cacheable once for all conversations and enables cascade
+   attention. Recommended: yes. It also shortens every cold read.
+3. **A trained EAGLE-3 head** later, on our own conversation logs (§5.7). It
+   needs the logs as training data and a few GPU-hours of training. Recommended
+   after the engine runs.
+
+### 11.4 Sources
+
+- FlashAttention hd512 for Gemma 4: <https://github.com/Dao-AILab/flash-attention/issues/2427>, <https://github.com/Dao-AILab/flash-attention/issues/2581>
+- vLLM Triton tuning for hd≥512: <https://github.com/vllm-project/vllm/pull/43257>
+- FlashInfer hd512 (SM120 only): <https://github.com/flashinfer-ai/flashinfer/pull/3684>
+- hd512 prompt read at a fifth of Hopper roofline: <https://github.com/pegainfer-project/pegainfer/issues/1051>
+- Marlin: <https://arxiv.org/html/2408.11743v1>
+- SGLang zero-overhead scheduler: <https://www.lmsys.org/blog/2024-12-04-sglang-v0-4>
+- TensorRT-LLM overlap scheduler: <https://nvidia.github.io/TensorRT-LLM/1.2.0/torch/features/overlap_scheduler.html>
+- POD-Attention: <https://arxiv.org/abs/2410.18038>
+- NanoFlow: <https://arxiv.org/abs/2408.12757>
+- SGLang HiCache: <https://lmsys.org/blog/2025-09-10-sglang-hicache>
+- Compressed FSM / jump-forward: <https://www.lmsys.org/blog/2024-02-05-compressed-fsm>
+- XGrammar: <https://arxiv.org/pdf/2411.15100>
+- FlashInfer sampling: <https://docs.flashinfer.ai/api/sampling.html>
+- Hydragen: <https://arxiv.org/abs/2402.05099>
+- SageAttention / SageAttention2: <https://arxiv.org/abs/2410.02367>, <https://arxiv.org/abs/2411.10958>
+- QServe: <https://arxiv.org/abs/2405.04532>
+- FP8 KV state in vLLM: <https://vllm.ai/blog/2026-04-22-fp8-kvcache>
+- MonoMoE: <https://arxiv.org/abs/2609.04244>
+- MoE layout trade-offs: <https://icml.cc/virtual/2026/75111>
+- Mirage Persistent Kernel: <https://arxiv.org/abs/2512.22219>
+- SuffixDecoding: <https://arxiv.org/abs/2411.04975>
+- EAGLE-3 training: <https://arxiv.org/pdf/2603.18567>, <https://vllm.ai/blog/2025-12-13-speculators-v030>
+- GA102 rates (GeForce FP16/FP32-accumulate path): <https://forums.developer.nvidia.com/t/rtx-3090-peak-performance/198049>
+- Gemma 4 26B-A4B on a 3090: <https://markaicode.com/benchmarks/vllm-gemma-benchmark/>
 
 ## Appendix A. Implementation reference
 

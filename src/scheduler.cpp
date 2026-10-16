@@ -407,6 +407,17 @@ PlacementDecision Scheduler::place(const Stage& stage,
     };
     s.output_pixels = stage.footprint_pixels();
     s.output_edge = stage.footprint_edge();
+    if (const auto* generate = dynamic_cast<const GenerateJob*>(job.get())) {
+        s.dit_shape = dit_shape_for(generate->params(), generate->family());
+        if (s.dit_shape && Gpus::initialised()) {
+            auto& gpus = Gpus::instance();
+            for (std::size_t lane = 0; lane < gpus.lane_count(); ++lane) {
+                auto& card = gpus.lane(static_cast<int>(lane)).card();
+                if (dit_never_fits(card.cuda_index(), *s.dit_shape, card.placeable_vram()))
+                    s.never_fit_gpus.insert(static_cast<int>(lane));
+            }
+        }
+    }
     for (std::size_t index = 0; index < inputs.size(); ++index) {
         const auto& tensor = inputs[index];
         if (!tensor.defined()) continue;
@@ -576,6 +587,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         return !any_complete;
     };
     int structural_misses = 0, structural_fits = 0, structural_miss_lane = -1;
+    bool offline_candidate = false;          // an allowed card was offline: a miss elsewhere is not permanent
+    int never_fit_lanes = 0, never_fit_lane = -1;   // skipped: the job's DiT can never fit them
 
     // IDLE-FIRST HARD FILTER. Per direction "Weighting alone should never
     // cause a GPU to not accept a job — the scheduler picks WHICH GPU,
@@ -660,6 +673,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         auto& ln = gpus.lane(static_cast<int>(i));
         auto& g = ln.card();
         if (g.power_status() != Gpu::Power::Online) {
+            // An offline card allowed this work might hold it: while one is,
+            // a structural miss everywhere else is not a permanent refusal.
+            if (gpu_op_allowed(static_cast<int>(i), sch.op_tag) && models_allowed(static_cast<int>(i)))
+                offline_candidate = true;
             last_reason = "all candidates offline";
             continue;
         }
@@ -693,6 +710,14 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " denies op " + sch.op_tag;
             continue;
         }
+        // This job's DiT can never fit the card (dit_fit_record.hpp): no stage
+        // of the job goes there, so neither does its reservation.
+        if (sch.never_fit_gpus.count(static_cast<int>(i)) > 0) {
+            ++never_fit_lanes;
+            if (never_fit_lane < 0) never_fit_lane = static_cast<int>(i);
+            last_reason = lane_tag(gpus, static_cast<int>(i)) + " can never hold this job's DiT";
+            continue;
+        }
         if (!card_accepts_job(g)) {
             deferred_busy = true;
             last_reason = lane_tag(gpus, static_cast<int>(i))
@@ -706,7 +731,19 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             const bool allowed_edge = card_allows_edge(static_cast<int>(i));
             const bool structural = allowed_edge && card_structurally_fits(static_cast<int>(i));
             if (structural) { deferred_busy = true; ++structural_fits; }
-            else if (allowed_edge) { ++structural_misses; structural_miss_lane = static_cast<int>(i); }
+            else if (allowed_edge) {
+                ++structural_misses;
+                structural_miss_lane = static_cast<int>(i);
+                // The DiT itself missing here: remember it for this job's
+                // setup, so its later jobs keep off the card from the start.
+                if (sch.dit_shape && sch.op_tag == sch.dit_shape->op_tag && sch.plans_for) {
+                    std::size_t smallest = 0;
+                    for (const auto& plan : sch.plans_for(g))
+                        if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest))
+                            smallest = plan.total_bytes();
+                    note_dit_never_fits(g.cuda_index(), *sch.dit_shape, smallest);
+                }
+            }
             // A training stage is only ever offered to its job's card. When
             // that card can never hold it, say so, and the driver moves the job.
             if (!structural && allowed_edge && sch.sched_class == SchedulingClass::Train) {
@@ -938,9 +975,18 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     }
 
     if (best.gpu_index < 0) {
-        if (structural_misses > 0 && structural_fits == 0 && !deferred_busy)
+        // Every allowed card structurally too small and none busy: this burrow
+        // can never run it. The "fits any card's arena on this burrow" wording
+        // is the permanent class (WontFitForever, events.hpp) and is said only
+        // when no allowed card was offline; otherwise the bot re-routes.
+        // (A lane skipped because the job's DiT can never fit it is a
+        // structural miss for every stage of the job.)
+        if (structural_miss_lane < 0) structural_miss_lane = never_fit_lane;
+        if (structural_misses + never_fit_lanes > 0 && structural_fits == 0 && !deferred_busy)
             return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(structural_miss_lane).card().cuda_index())
-                                + " (resolution too large for this GPU): no complete execution plan fits any card's arena on this burrow",
+                                + (offline_candidate
+                                       ? " (resolution too large for this GPU); a card that might hold it is offline"
+                                       : " (resolution too large for this GPU): no complete execution plan fits any card's arena on this burrow"),
                                 /*transient=*/false};
         return RejectReason{last_reason, /*transient=*/deferred_busy};
     }

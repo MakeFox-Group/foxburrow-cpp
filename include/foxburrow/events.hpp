@@ -59,6 +59,12 @@ enum class ErrorClass : std::uint8_t {
     GpuFault         = 5,
     Cancelled        = 6,
     Capacity         = 7,
+    // No card of THIS burrow can ever run the job, whatever else it is doing:
+    // every card allowed the work has no execution plan that fits its arena,
+    // none was merely busy, none was offline. A burrow with larger cards may
+    // still run it, so the bot offers it nowhere it was already refused and
+    // ends the job once every capable burrow has refused it.
+    WontFitForever   = 8,
 };
 
 inline const char* to_string(ErrorClass ec) {
@@ -70,6 +76,7 @@ inline const char* to_string(ErrorClass ec) {
         case ErrorClass::GpuFault:         return "gpu_fault";
         case ErrorClass::Cancelled:        return "cancelled";
         case ErrorClass::Capacity:         return "capacity";
+        case ErrorClass::WontFitForever:   return "wont_fit_forever";
         case ErrorClass::Unknown:
         default:                           return "unknown";
     }
@@ -228,6 +235,9 @@ inline ErrorClass classify_error(const std::string& s) {
     // it OutOfMemoryHard (cap-exempt re-queue → the bot re-routes to another burrow), NOT
     // ParamInvalid. MUST precede the "cuda" catch-all below, since the reject text names "cuda:N"
     // and would otherwise be mis-read as a fatal device/param error and terminalized here.
+    // The placement's PERMANENT form (every allowed card structurally too small, none busy, none
+    // offline: Scheduler::place) says so: never re-offered to this burrow (WontFitForever).
+    if (s.find("fits any card's arena on this burrow") != std::string::npos) return ErrorClass::WontFitForever;
     if (s.find("won't fit on cuda") != std::string::npos
      || s.find("resolution too large") != std::string::npos) return ErrorClass::OutOfMemoryHard;
     // Deterministic "the named model can't be resolved" — terminal. Covers

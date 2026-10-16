@@ -504,6 +504,11 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         const auto pin = job.pinned_gpu();
         if (pin && (*pin < 0 || *pin >= static_cast<int>(gpus.lane_count())
             || gpus.lane(*pin).card().cuda_index() != card.cuda_index())) return false;
+        // A card this job's DiT can never fit is no drain target, whatever
+        // stage the job is at (dit_fit_record.hpp): draining it would hold image
+        // and training work off it for a video that cannot run there.
+        const auto shape = dit_shape_for(job.params(), job.family());
+        if (shape && dit_never_fits(card.cuda_index(), *shape, card.placeable_vram())) return false;
         const auto stages = wq.stages_of(job.id());
         for (const auto& stage : stages) {
             if (!stage || stage->role() == StageRole::Prep) continue;
@@ -545,7 +550,16 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                         alternatives, [&](const StageResourcePlan& plan) {
                             return plan.complete && (capacity == 0 || plan.total_bytes() <= capacity);
                         });
-                    if (!structurally_fits) return false;
+                    if (!structurally_fits) {
+                        if (shape && stage->op_tag() == shape->op_tag && capacity != 0) {
+                            std::size_t smallest = 0;
+                            for (const auto& plan : alternatives)
+                                if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest))
+                                    smallest = plan.total_bytes();
+                            note_dit_never_fits(card.cuda_index(), *shape, smallest);
+                        }
+                        return false;
+                    }
                 } catch (const std::exception& error) {
                     // Placement owns terminal resource-plan errors. A drain
                     // probe must not fail a job, but it also must not preserve

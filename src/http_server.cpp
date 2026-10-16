@@ -2869,6 +2869,26 @@ void ws_handle_claim(WSSession& session,
                     }
                 }
             }
+            // A video whose DiT can never fit any online card allowed to run it
+            // (dit_fit_record.hpp: learned from exact plans) is refused for good
+            // here, before any stage runs. An offline card might fit: not then.
+            if (const auto shape = foxburrow::dit_shape_for(gj->params(), gj->family());
+                shape && foxburrow::Gpus::initialised()) {
+                auto& gpus = foxburrow::Gpus::instance();
+                bool allowed = false, possible = false;
+                for (std::size_t lane = 0; lane < gpus.lane_count() && !possible; ++lane) {
+                    if (!foxburrow::gpu_op_allowed(static_cast<int>(lane), shape->op_tag)) continue;
+                    allowed = true;
+                    auto& card = gpus.lane(static_cast<int>(lane)).card();
+                    possible = card.power_status() != foxburrow::Gpu::Power::Online
+                            || !foxburrow::dit_never_fits(card.cuda_index(), *shape, card.placeable_vram());
+                }
+                if (allowed && !possible)
+                    return err("wont_fit_forever",
+                        "won't fit on any card (resolution too large for this GPU): no complete execution plan of "
+                        + shape->op_tag + " at " + std::to_string(shape->tokens)
+                        + " latent tokens fits any card's arena on this burrow");
+            }
 
             // (No byte-level feasibility test here. The per-type cap above is
             // the admission policy; whether a given STAGE fits is decided by
@@ -5726,7 +5746,8 @@ void handle_one_request(
                                         foxburrow::ErrorClass::OutOfMemoryHard,
                                         foxburrow::ErrorClass::GpuFault,
                                         foxburrow::ErrorClass::Cancelled,
-                                        foxburrow::ErrorClass::Capacity}) {
+                                        foxburrow::ErrorClass::Capacity,
+                                        foxburrow::ErrorClass::WontFitForever}) {
                             ec_list.push_back(foxburrow::to_string(ec));
                         }
                         welcome["error_classes"] = std::move(ec_list);

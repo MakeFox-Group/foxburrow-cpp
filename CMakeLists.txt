@@ -403,6 +403,7 @@ add_library(foxburrow_core STATIC
     src/stage_decomposers.cpp
     src/scheduler.cpp
     src/scheduler_driver.cpp
+    src/dit_fit_record.cpp
     src/stage_dag.cpp
     src/work_queue.cpp
     src/fp8_calib_cache.cpp

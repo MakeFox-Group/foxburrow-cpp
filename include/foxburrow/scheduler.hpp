@@ -6,6 +6,7 @@
 #include <functional>
 #include <string>
 
+#include "foxburrow/dit_fit_record.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/model.hpp"
 #include "foxburrow/job.hpp"
@@ -66,6 +67,11 @@ struct Schedulable {
     // the VRAM-derived pixel capacity above. 0 = not edge-bounded.
     std::size_t     output_edge = 0;
     std::optional<int> pinned_gpu;
+    // A video job's DiT shape (dit_fit_record.hpp), on every stage of the job,
+    // and the lanes whose card can never hold that DiT: those are skipped for
+    // all its stages, so prep and the reservation land where the DiT can run.
+    std::optional<DitShape> dit_shape;
+    std::set<int>   never_fit_gpus{};
     // Inputs: one entry per upstream source. For atomic Jobs, this
     // is the external submit (source_gpu = -1, bytes_pcie = image
     // size). For Stages, one per OutputRef (source_gpu = the GPU the

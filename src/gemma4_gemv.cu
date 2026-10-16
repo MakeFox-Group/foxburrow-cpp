@@ -35,9 +35,13 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ void store(__nv_bfloat16* y, long long i, float v) { y[i] = __float2bfloat16(v); }
+__device__ __forceinline__ void store(float* y, long long i, float v) { y[i] = v; }
+
 // y[m, n] = sum_k x[m, k] W[n, k], one warp per n, every m at once.
+template <typename Out>
 __global__ void gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint32_t* __restrict__ packed,
-                            const __nv_bfloat16* __restrict__ scales, __nv_bfloat16* __restrict__ y,
+                            const __nv_bfloat16* __restrict__ scales, Out* __restrict__ y,
                             int M, int N, int K) {
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * kWarps + (threadIdx.x >> 5);
@@ -62,7 +66,7 @@ __global__ void gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint
     for (int m = 0; m < kGemvMaxTokens; ++m) {
         if (m >= M) break;
         const float v = warp_sum(acc[m]);
-        if (lane == 0) y[static_cast<long long>(m) * N + n] = __float2bfloat16(v);
+        if (lane == 0) store(y, static_cast<long long>(m) * N + n, v);
     }
 }
 
@@ -128,7 +132,7 @@ void require(bool ok, const char* what) {
 
 }  // namespace
 
-torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, const torch::Tensor& scales) {
+torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, const torch::Tensor& scales, bool fp32_out) {
     require(x.dim() == 2 && x.scalar_type() == torch::kBFloat16 && x.is_contiguous(), "x must be contiguous bf16 [M, K]");
     const auto M = x.size(0), K = x.size(1), N = packed.size(0);
     require(M >= 1 && M <= kGemvMaxTokens, "M out of range");
@@ -136,10 +140,16 @@ torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, con
             && packed.sizes() == torch::IntArrayRef({N, K / 8}), "packed must be contiguous int32 [N, K/8]");
     require(scales.scalar_type() == torch::kBFloat16 && scales.is_contiguous()
             && scales.sizes() == torch::IntArrayRef({N, K / 32}), "scales must be contiguous bf16 [N, K/32]");
-    auto y = torch::empty({M, N}, x.options());
+    auto y = torch::empty({M, N}, x.options().dtype(fp32_out ? torch::kFloat32 : torch::kBFloat16));
     const c10::cuda::CUDAGuard guard(x.device());
-    gemv_kernel<<<static_cast<unsigned>((N + kWarps - 1) / kWarps), 32 * kWarps, 0, at::cuda::getCurrentCUDAStream()>>>(
-        bf(x), u32(packed), bf(scales), bf_mut(y), static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
+    const dim3 grid(static_cast<unsigned>((N + kWarps - 1) / kWarps));
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    if (fp32_out)
+        gemv_kernel<float><<<grid, 32 * kWarps, 0, stream>>>(bf(x), u32(packed), bf(scales), y.data_ptr<float>(),
+            static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
+    else
+        gemv_kernel<__nv_bfloat16><<<grid, 32 * kWarps, 0, stream>>>(bf(x), u32(packed), bf(scales), bf_mut(y),
+            static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;
 }

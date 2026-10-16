@@ -26,7 +26,8 @@ def main():
     bf16_dir, trace_path = sys.argv[1], sys.argv[2]
     cfg = AutoConfig.from_pretrained(bf16_dir).text_config
     cfg._attn_implementation = "eager"
-    data = torch.load(trace_path)
+    # Our own trace file (a TorchScript tensor list), so the full unpickler is safe.
+    data = torch.load(trace_path, weights_only=False)
     ids, xs = data[0], data[1:]
     T = ids.numel()
     index = json.load(open(f"{bf16_dir}/model.safetensors.index.json"))["weight_map"]
@@ -56,14 +57,29 @@ def main():
             cos_sin = rot(x, pos, layer_type)
             mask = masks[layer_type].to(torch.bfloat16)[None, None]
             y = layer(x, None, shared_kv_states={}, position_embeddings=cos_sin, attention_mask=mask, position_ids=pos)
-        ours = xs[layer_index + 1].to(dev)[None]
-        rel = ((y.float() - ours.float()).norm() / y.float().norm()).item()
-        last = ((y[0, -1].float() - ours[0, -1].float()).norm() / y[0, -1].float().norm()).item()
-        worst = max(worst, rel)
-        print(f"layer {layer_index:2d} {layer_type:17s} relative difference {rel:.2e} (last token {last:.2e})", flush=True)
+            # The same layer in fp32: the ground truth both bf16 paths approximate.
+            layer = layer.float()
+            x32 = x.float()
+            y32 = layer(x32, None, shared_kv_states={}, position_embeddings=rot(x32, pos, layer_type),
+                        attention_mask=masks[layer_type].float()[None, None], position_ids=pos).float()
+        ours = xs[layer_index + 1].to(dev)[None].float()
+
+        def rel(a):
+            return ((a - y32).norm() / y32.norm()).item()
+
+        hf_noise, ours_err = rel(y.float()), rel(ours)
+        per_token = ((ours[0] - y32[0]).norm(dim=-1) / y32[0].norm(dim=-1))
+        worst = max(worst, ours_err / max(hf_noise, 1e-12))
+        # Positions inside the first window and beyond it separately: a defect
+        # in the sliding window or in RoPE at large positions shows as a gap.
+        early = per_token[:min(T, 1024)].mean().item()
+        late = per_token[1024:].mean().item() if T > 1024 else float("nan")
+        print(f"layer {layer_index:2d} {layer_type:17s} vs fp32: HF bf16 {hf_noise:.2e}, ours {ours_err:.2e} "
+              f"(ours per token: max {per_token.max().item():.2e} at {per_token.argmax().item()}, "
+              f"mean <1024 {early:.2e}, mean >=1024 {late:.2e})", flush=True)
         del layer, state
         torch.cuda.empty_cache()
-    print(f"worst {worst:.2e}")
+    print(f"worst ratio of our error to HF bf16's own error: {worst:.2f}")
 
 
 if __name__ == "__main__":

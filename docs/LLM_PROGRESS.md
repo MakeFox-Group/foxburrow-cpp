@@ -59,15 +59,42 @@ RTX 3090 Ti (the LLM card), GPU 1 the RTX 5070.
   embedding table recovered onto its int4 QAT grid at load (**100.000% of
   23,068,672 groups on the grid**, so the int4 LM head is lossless as §2C
   says), W4A16 dequantised exactly, bf16 KV, fp32 norms and attention.
-- **Logit parity with vLLM, first result:** on a 19-token chat, top-1 agrees
-  at every prompt position and all 32 greedy tokens agree; on a 33-token
-  prompt, 32 of 33 positions agree and the greedy text diverges at token 10,
-  where vLLM itself has a near-tie (its logits are bf16-rounded). The mean
-  top-5 log-probability difference is 0.11, larger than rounding should
-  give, so each layer is being checked against Hugging Face's own decoder
-  layer (`tools/llm/gemma4_layer_reference.py`) before this is called done.
+- **Forward pass verified against Hugging Face, layer by layer
+  (2026-10-16).** `tools/llm/gemma4_layer_reference.py` runs HF's own
+  `Gemma4TextDecoderLayer` (bf16 checkpoint) on our input to each layer, in
+  bf16 and in fp32, and compares both with our output against the fp32
+  result. On a 2,124-token prompt every layer's error is the same as HF
+  bf16's own (layer 5: ours 9.2e-3, HF bf16 9.5e-3; layer 23: 1.47e-2 both),
+  and the error before position 1024 equals the error after it (5.0e-3 vs
+  5.2e-3 in layer 0), so the sliding window, the proportional RoPE at long
+  positions and the experts are right. Single tokens at about 1e-1 in both
+  implementations are MoE routing flips at near-tied router scores.
+- **End to end against vLLM:** greedy 32/32 on a short chat and 64/64 on the
+  2,124-token prompt; top-1 at 89-100% of prompt positions with a mean top-5
+  log-probability difference of 0.11-0.23, uniform over position. That is
+  the bf16 noise of this MoE model between two implementations (routing
+  flips compound over 30 layers; vLLM's logits are also bf16-rounded), not a
+  defect: per layer we are as close to fp32 as HF is.
 
-## Step 2 (written, not yet compiled or run)
+  ```
+  build/gemma4_forward_check ~/models/gemma4-26b-qat-heretic-w4g32 0 64 20 ~/g4trace < ~/g4fwd.jsonl > ~/g4fwd_ours.jsonl
+  ~/vllm/.venv/bin/python tools/llm/gemma4_forward_reference.py ~/models/gemma4-26b-qat-heretic-w4g32 64 20 < ~/g4fwd.jsonl | grep '^{' > ~/g4fwd_ref.jsonl
+  python3 tools/llm/gemma4_forward_compare.py ~/g4fwd_ref.jsonl ~/g4fwd_ours.jsonl
+  ~/vllm/.venv/bin/python tools/llm/gemma4_layer_reference.py ~/models/gemma4-26b-qat-heretic-bf16 ~/g4trace/case2.pt
+  ```
+
+## Step 2 (compiled; the KV manager verified; the engine not yet run)
+
+- `gemma4_kv_check`: scripted cases (prefix reuse of 2,944 of 3,000 tokens,
+  concurrent shared prefixes, an image by reference refused until cached and
+  a different image at the same place sharing nothing, slot and context
+  limits), refusal exactly at page capacity with every admitted sequence
+  completing, and 20,000 random operations, every invariant recomputed after
+  each: all pass.
+- Decode speed work begun: `gemma4_gemv.{hpp,cu}` (int4 GEMV in registers
+  for up to 16 tokens, the routed experts on the card with no host round
+  trip, the LM head read once per step as int4) and the fused RMSNorm
+  kernel for every norm.
 
 - **KV page manager** (`gemma4_kv.{hpp,cpp}`): one pool of equal pages for
   all layers (global group: 64-token pages of n only; five sliding groups:

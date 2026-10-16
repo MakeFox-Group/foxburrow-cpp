@@ -1,5 +1,6 @@
 #include "foxburrow/gemma4_model.hpp"
 
+#include "foxburrow/fused_norm.hpp"
 #include "foxburrow/gemma4_gemv.hpp"
 #include "foxburrow/gemma4_ops.hpp"
 #include "foxburrow/safetensors.hpp"
@@ -371,6 +372,9 @@ torch::Tensor ReferenceModel::attention(const Layer& L, std::size_t index, const
 namespace ops {
 
 torch::Tensor rms_norm(const torch::Tensor& x, const torch::Tensor& weight, double eps) {
+    // One fused kernel on the card (fp32 accumulation, the weight multiplied
+    // directly): the same arithmetic as the op chain below, in one launch.
+    if (x.is_cuda()) return fused::rms_norm_w_fused(x.contiguous(), weight, eps);
     auto xf = x.to(torch::kFloat32);
     auto y = xf * torch::pow(xf.pow(2).mean(-1, true) + eps, -0.5);
     if (weight.defined()) y = y * weight.to(torch::kFloat32);
@@ -469,6 +473,11 @@ torch::Tensor feed_forward(const Weights& w, const Layer& L, const torch::Tensor
 
 torch::Tensor logits(const Weights& w, const torch::Tensor& hidden) {
     const auto& c = w.config;
+    // A few rows (decode): the int4 table read once, in registers.
+    if (hidden.is_cuda() && hidden.size(0) <= kGemvMaxTokens) {
+        const auto out = int4_gemv(hidden.to(torch::kBFloat16).contiguous(), w.embed.packed, w.embed.scales, true);
+        return torch::tanh(out / c.final_softcap) * c.final_softcap;
+    }
     auto out = torch::empty({hidden.size(0), c.vocab}, hidden.options().dtype(torch::kFloat32));
     const auto h = hidden.to(torch::kFloat32);
     constexpr std::int64_t kRows = 16384;   // bounds the dequantised slice of the head

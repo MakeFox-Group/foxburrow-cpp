@@ -19,8 +19,9 @@ namespace foxburrow::gemma4 {
 inline constexpr std::int64_t kGemvMaxTokens = 16;
 
 // y [M, N] = x [M, K] W^T for an int4 W: packed int32 [N, K/8], scales bf16
-// [N, K/32]. x and y bf16; M <= kGemvMaxTokens.
-torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, const torch::Tensor& scales);
+// [N, K/32]. x bf16, M <= kGemvMaxTokens; y bf16, or fp32 (the LM head's logits).
+torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, const torch::Tensor& scales,
+                        bool fp32_out = false);
 
 // The routed experts of one layer for few tokens, without leaving the card:
 // for every (token, slot) pair, gate/up from the expert's stacked int4

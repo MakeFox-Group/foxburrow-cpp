@@ -699,8 +699,8 @@ is each card's staging ring** (`config.hpp:231-244`). The LLM keeps to that:
 - **The vision tower's host master stays in a `[cache-N]` pool**, because any
   permitted card may need to load it.
 - **GPU KV pool and prefix cache:** inside the seat's claim (§5.2).
-- **RAM KV tier, proposed:** a new host pool type (`llm_kv`) in the existing
-  host memory domain.
+- **RAM KV tier (owner, 2026-10-16):** a new host pool type (`llm_kv`) in the
+  existing host memory domain.
   - It is pageable, sized as a retention preference, and yields to accepted
     work like every cache (REQUIREMENTS 10).
   - Blocks move both ways through the LLM card's staging ring; that card has no
@@ -709,9 +709,10 @@ is each card's staging ring** (`config.hpp:231-244`). The LLM keeps to that:
     5 global layers, plus the last 1,024-token window of the 25 sliding layers,
     if K = V is stored once. That is about 45 ms over x8 Gen3, plus a pipelined
     copy into the staging buffers, against about 8 s to re-read it.
-  - A dedicated pinned tier is the alternative: no CPU copy, but RAM that
-    cannot yield or be swapped. It is not proposed unless measurement shows the
-    ring is the limit. **Owner decision pending.**
+  - A dedicated pinned tier (no CPU copy, but RAM that cannot yield or be
+    swapped) is reconsidered only if measurement shows the staging ring is the
+    limit. The first remedy then is a deeper ring on that card, which is the same
+    mechanism.
 - **Incoming image embeddings** are staged through the same ring per request
   and freed after the prompt is read.
 - **No `/dev/shm`, no files.** vLLM needed them only because it is several
@@ -794,9 +795,10 @@ Also decided later the same day:
 Also decided: EMBED overlaps other work only on cards with parallel slots; LLM
 weights live only on the card, with no host master (§6A).
 
-Open:
-1. **The RAM KV tier:** a pageable `llm_kv` host pool moved through the
-   staging ring (proposed), or a dedicated pinned allocation (§6A.3).
+Also decided: the RAM KV tier is a pageable `llm_kv` host pool in the existing
+host memory domain, moved through the LLM card's staging ring (§6A.3).
+
+Nothing is open for now.
 
 ## 10. Work order
 

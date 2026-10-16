@@ -241,10 +241,15 @@ std::vector<StageResourcePlan> dit_plans(const Stage& stage, const Gpu& card,
     }
     plans.push_back(plan);
     // A card whose [GPU-…] resident_stages lists this stage is offered no
-    // streamed alternative: what does not fit it resident goes elsewhere.
-    if (const auto* dispatcher = dispatcher_for_generate(); dispatcher && !card.lane_indices().empty() &&
-        dispatcher->gpu_config(card.lane_indices().front()).resident_stages.count(stage.op_tag()))
-        return plans;
+    // streamed alternative: what does not fit it resident goes elsewhere. One
+    // whose stream_when_best lists it is offered them gated: used only when
+    // streaming there is clearly best (stream_clearly_best).
+    bool gated = false;
+    if (const auto* dispatcher = dispatcher_for_generate(); dispatcher && !card.lane_indices().empty()) {
+        const auto& gpu_config = dispatcher->gpu_config(card.lane_indices().front());
+        if (gpu_config.resident_stages.count(stage.op_tag())) return plans;
+        gated = gpu_config.stream_when_best.count(stage.op_tag()) > 0;
+    }
     // Replay each actual block loader once to measure its bump allocation
     // sequence. A ring retains temporary load storage until that block retires.
     std::size_t maximum_entry = 0, block_live = 0, block_h2d = 0;
@@ -261,6 +266,7 @@ std::vector<StageResourcePlan> dit_plans(const Stage& stage, const Gpu& card,
     for (int depth = 1; depth <= std::min(4, config.num_layers); ++depth) {
         auto streamed = plan;
         streamed.streamed = true; streamed.prefetch_depth = depth;
+        streamed.stream_when_best = gated;
         streamed.representation = "ltx-dit-stream-" + std::to_string(depth);
         streamed.resident_weights_bytes -= block_live;
         streamed.streaming_layouts = {{"ltx-block", layout.hash, maximum_entry}};

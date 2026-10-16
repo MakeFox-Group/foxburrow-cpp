@@ -11,6 +11,7 @@
 #include "foxburrow/model.hpp"          // to_string(ModelSubkind) for key_matches_entry
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
+#include "foxburrow/scheduler.hpp"   // gate_streamed_plans: stream_when_best at the claim
 #include "foxburrow/gpus.hpp"      // Gpus::instance() for reserve_stage_run
 #include "foxburrow/stage.hpp"     // dyncast in the vram map (stage progress)
 #include "foxburrow/demand_tracker.hpp"   // heat for the eviction market
@@ -1081,6 +1082,11 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     alternatives.erase(std::remove_if(alternatives.begin(), alternatives.end(),
         [](const auto& plan) { return !plan.complete; }), alternatives.end());
     if (alternatives.empty()) { reason = "stage resource preparation is incomplete"; return false; }
+    // The claim is the authority: a streamed plan this card may use only when
+    // clearly best is not used unless it is now (stream_clearly_best).
+    gate_streamed_plans(*this, stage.job_id(), stage.id(), stage.op_tag(), copy_lane,
+                        transfer_demand.get(), alternatives);
+    if (alternatives.empty()) { reason = "streaming here is not clearly best now"; return false; }
     StageClaim claim;
     claim.stage = stage.id();
     claim.execution = std::make_shared<const std::string>(claim.stage);
@@ -1148,8 +1154,10 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         reason = "card is designated to a training job";
         return false;
     }
-    if (family_is_image(incoming_family) && video_demanded()
-        && !all_reserved) {
+    // Draining for video starts no new job of any kind but video (owner,
+    // 2026-10-16): image generation, upscale, background removal and EMBED
+    // alike. Stages of jobs already reserved here finish.
+    if (video_demanded() && !incoming_video && family != "train" && !all_reserved) {
         reason = "card is draining for queued video work";
         return false;
     }
@@ -2159,6 +2167,12 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     // background removal share the Unknown family; try_claim_stage tells them
     // apart by their stage family).
     if (embed_exclusive() && family != ModelFamily::Unknown
+        && (own.empty() || !job_reservations_.count(own))) return false;
+    // Draining for video starts no new job of any kind but video (owner,
+    // 2026-10-16: switch to video as fast as possible). Upscale, background
+    // removal and EMBED share the Unknown family, so they are held here, before
+    // its exemption; jobs already reserved here finish.
+    if (video_demanded() && !family_is_video(family)
         && (own.empty() || !job_reservations_.count(own))) return false;
     if (family == ModelFamily::Unknown) return true;
     const auto family_name = std::string(family_to_string(family));

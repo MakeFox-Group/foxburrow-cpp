@@ -1399,6 +1399,12 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         }
         for (const auto& t : split_csv(get_or<std::string>(s, "resident_stages", "")))
             g.resident_stages.insert(t);
+        for (const auto& t : split_csv(get_or<std::string>(s, "stream_when_best", ""))) {
+            if (g.resident_stages.count(t))
+                throw std::runtime_error("[" + name + "] names '" + t
+                    + "' in both resident_stages and stream_when_best");
+            g.stream_when_best.insert(t);
+        }
         for (const auto& t : split_csv(get_or<std::string>(s, "prefer_stages", "")))
             g.prefer_stages.insert(t);
         for (const auto& t : split_csv(get_or<std::string>(s, "prefer_engines", "")))

@@ -1256,6 +1256,13 @@ std::size_t WorkQueue::reap_terminal(std::chrono::seconds ttl) {
 // re-create the failure this exists to prevent.
 constexpr std::chrono::seconds kStallRunningStageFloor{1800};
 
+// The gap bound of a video job with no stage running. Such a job is almost
+// always queued behind another video on the only cards that run video, and
+// that wait is the queue's, not a wedge: two long H3 renders and the shortest-
+// video-first handicap (at most ten minutes, owner 2026-10-16) can rightly
+// keep it waiting that long. Still a bound: a wedged video is caught.
+constexpr std::chrono::seconds kStallQueuedVideoGap{1200};
+
 std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
     if (deadline <= std::chrono::seconds::zero()) return 0;
     struct Reaped {
@@ -1394,6 +1401,11 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
                 if (start == std::chrono::steady_clock::time_point{}) start = t.assigned_at;
                 if (start == std::chrono::steady_clock::time_point{}) start = t.submitted_at;
                 if (start == std::chrono::steady_clock::time_point{}) continue;  // unstamped
+            }
+            if (!have_running) {
+                if (const auto* generate = dynamic_cast<const GenerateJob*>(job.get());
+                    generate && family_is_video(generate->family()))
+                    effective = std::max(effective, kStallQueuedVideoGap);
             }
             if ((now - start) < effective) continue;
 

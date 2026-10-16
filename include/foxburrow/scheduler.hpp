@@ -112,6 +112,25 @@ using PlacementDecision = std::variant<Placement, RejectReason>;
 void install_gpu_op_allowed(std::function<bool(int gpu_index, const std::string& op_tag)> fn);
 bool gpu_op_allowed(int gpu_index, const std::string& op_tag);
 
+// STREAM ONLY WHEN CLEARLY BEST (owner, 2026-10-16, for the 5080's LTX DiT:
+// "it has to be really really sure that this is the best decision. There has to
+// be no other work waiting for capabilities that only the 5080 has, like
+// training"). A card whose [GPU-…] stream_when_best names a stage offers that
+// stage's streamed plans, but placement and the claim use one only when this
+// says so: no unfinished work of another job can run only on `card`, and every
+// other online card that runs `op_tag` is busy for longer than `streamed_ms`
+// times kStreamWhenBestMargin. `why` says which way and why.
+inline constexpr double kStreamWhenBestMargin = 1.25;
+bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::string& op_tag,
+                         double streamed_ms, std::string& why);
+// Drops `card`'s gated streamed plans from `plans` unless streaming is clearly
+// best now (priced as the card would select among them), logging
+// [stream-decision] when the verdict for the stage changes. Placement, the
+// claim and the video drain all filter through this.
+void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::string& stage_id,
+                         const std::string& op_tag, int copy_lane, const ComponentDemandSnapshot* demand,
+                         std::vector<StageResourcePlan>& plans);
+
 void install_gpu_model_allowed(std::function<bool(int, const std::string&)> fn);
 bool gpu_model_allowed(int lane, const std::string& model);
 bool gpu_stage_allowed(int lane, const Stage& stage);

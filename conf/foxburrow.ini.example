@@ -658,6 +658,14 @@ overprovision_slots = 2
 #   for the card resident goes to a card that holds it. For a card on a slow
 #   bus: resident_stages = ltx_dit_sample. Honoured by ltx_dit_sample.
 #
+# stream_when_best — stage op_tags this card may STREAM only when that is
+#   clearly the best decision: its streamed plans count for structural fit, but
+#   placement and the claim use one only when no waiting work can run only on
+#   this card (training, say) and every other card that runs the stage is busy
+#   for longer than 1.25x the stream takes ([stream-decision] in the log says
+#   which way and why). A tag in both this and resident_stages is an error.
+#   Example: stream_when_best = ltx_dit_sample. Honoured by ltx_dit_sample.
+#
 # If the op lists are empty, the runtime fit check (per-stage VRAM cost)
 # is the only filter — let the scheduler decide.
 # -----------------------------------------------------------------------------

@@ -1168,6 +1168,15 @@ struct GpuConfig {
     // weights cross it on every step: `resident_stages = ltx_dit_sample`.
     // Honoured by the stages that plan a streamed alternative (ltx_dit_sample).
     std::set<std::string> resident_stages;
+    // Stages this card may STREAM only when that is clearly the best decision
+    // (foxburrow.ini: stream_when_best, raw stage op_tags). Their streamed plans
+    // are offered and make the card structurally able to run them, but
+    // placement and the claim use one only when stream_clearly_best (scheduler
+    // .hpp) says so: no waiting work can run only on this card, and every card
+    // that could run the stage is busy for clearly longer than the stream
+    // takes. For glucose's 5080 (owner, 2026-10-16): `stream_when_best =
+    // ltx_dit_sample`. A tag in both this and resident_stages is an error.
+    std::set<std::string> stream_when_best;
     // Advisory tie preferences; these never grant or revoke eligibility.
     std::set<std::string> prefer_stages;
     std::set<std::string> prefer_engines;

@@ -19,6 +19,7 @@
 #include "foxburrow/traffic_stats.hpp"
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <exception>
 #include <thread>
 #include <limits>
@@ -57,6 +58,110 @@ bool gpu_stage_allowed(int lane, const Stage& stage) {
         if (!key.ref.label.empty() && !gpu_model_allowed(lane, key.ref.label)) return false;
     const auto model = stage.model_ref();
     return model.label.empty() || gpu_model_allowed(lane, model.label);
+}
+
+bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::string& op_tag,
+                         double streamed_ms, std::string& why) {
+    if (!Gpus::initialised()) { why = "no cards"; return false; }
+    auto& gpus = Gpus::instance();
+    auto& wq = WorkQueue::instance();
+    const auto on_card = [](const Gpu& c, const auto& allowed) {
+        for (const int lane : c.lane_indices())
+            if (allowed(lane)) return true;
+        return false;
+    };
+    // Allowed on this card and on no other online one.
+    const auto only_here = [&](const auto& allowed) {
+        if (!on_card(card, allowed)) return false;
+        for (const auto* other : gpus.all())
+            if (other->cuda_index() != card.cuda_index() && other->power_status() == Gpu::Power::Online
+                && on_card(*other, allowed)) return false;
+        return true;
+    };
+
+    // 1. Nothing waits that only this card can do (training, say): streaming
+    //    here would hold it off for the whole stream.
+    for (const auto& job : wq.list_jobs()) {
+        if (!job || job->id() == job_id) continue;
+        const auto state = job->state();
+        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) continue;
+        if (job->kind() == JobKind::Train) {
+            if (const auto* train = dynamic_cast<const GenerateJob*>(job.get())) {
+                const auto op = "train_" + std::string(family_to_string(train->family())) + "_segment";
+                if (only_here([&](int lane) { return gpu_op_allowed(lane, op); })) {
+                    why = "training job " + job->id() + " can run only here";
+                    return false;
+                }
+            }
+        }
+        for (const auto& stage : wq.stages_of(job->id())) {
+            if (!stage || stage->role() == StageRole::Prep) continue;
+            const auto s = stage->state();
+            if (s == StageState::Done || s == StageState::Failed || s == StageState::Cancelled) continue;
+            if (only_here([&](int lane) { return gpu_stage_allowed(lane, *stage); })) {
+                why = "stage " + stage->id() + " (" + stage->op_tag() + ") can run only here";
+                return false;
+            }
+        }
+    }
+
+    // 2. Every other online card that runs this op is busy for clearly longer
+    //    than the stream takes. "Busy" is the longest remaining time of its
+    //    running stages: a lower bound (a card between a job's stages, or idle,
+    //    counts as free now), so a "stream" verdict is never a guess in its
+    //    favour.
+    if (!(streamed_ms > 0.0)) { why = "the streamed run is unpriced"; return false; }
+    double soonest_free_ms = std::numeric_limits<double>::infinity();
+    int soonest = -1;
+    for (const auto* other : gpus.all()) {
+        if (other->cuda_index() == card.cuda_index() || other->power_status() != Gpu::Power::Online) continue;
+        if (!on_card(*other, [&](int lane) { return gpu_op_allowed(lane, op_tag); })) continue;
+        double busy_ms = 0.0;
+        for (const auto& quote : other->stage_completion_quotes()) busy_ms = std::max(busy_ms, quote.remaining_ms);
+        if (busy_ms < soonest_free_ms) { soonest_free_ms = busy_ms; soonest = other->cuda_index(); }
+    }
+    char text[160];
+    if (soonest < 0) {
+        why = "no other card runs " + op_tag;
+        return true;
+    }
+    const bool stream = streamed_ms * kStreamWhenBestMargin < soonest_free_ms;
+    std::snprintf(text, sizeof text, "streamed %.0f ms x %.2f %s cuda:%d free in %.0f ms",
+                  streamed_ms, kStreamWhenBestMargin, stream ? "<" : ">=", soonest, soonest_free_ms);
+    why = text;
+    return stream;
+}
+
+void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::string& stage_id,
+                         const std::string& op_tag, int copy_lane, const ComponentDemandSnapshot* demand,
+                         std::vector<StageResourcePlan>& plans) {
+    const auto gated = [](const StageResourcePlan& plan) { return plan.streamed && plan.stream_when_best; };
+    if (std::none_of(plans.begin(), plans.end(), gated)) return;
+    // The stream's price: the gated plans alone, as the card would select one.
+    std::vector<StageResourcePlan> streamed;
+    for (const auto& plan : plans)
+        if (gated(plan) && plan.complete) streamed.push_back(plan);
+    double streamed_ms = 0.0;
+    if (const auto selection = select_stage_resource_plan(card, streamed, copy_lane, {}, false, demand, stage_id))
+        streamed_ms = selection->plan.compute_ms + selection->transfer_cost_ms + selection->eviction_cost_ms;
+    std::string why;
+    const bool stream = stream_clearly_best(card, job_id, op_tag, streamed_ms, why);
+    if (!stream) std::erase_if(plans, gated);
+    // Said when the verdict for this stage on this card changes, not every tick.
+    static std::mutex said_mutex;
+    static std::unordered_map<std::string, bool> said;
+    const auto key = stage_id + "@cuda:" + std::to_string(card.cuda_index());
+    bool say = false;
+    {
+        std::lock_guard lock(said_mutex);
+        if (said.size() > 4096) said.clear();
+        const auto [it, fresh] = said.try_emplace(key, stream);
+        say = fresh || it->second != stream;
+        it->second = stream;
+    }
+    if (say)
+        spdlog::info("[stream-decision] stage={} job={} op={} cuda={} verdict={} reason={}",
+                     stage_id, job_id, op_tag, card.cuda_index(), stream ? "stream" : "wait", why);
 }
 
 namespace {
@@ -544,10 +649,16 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     auto selection_for = [&](int lane) -> const std::optional<StagePlanSelection>& {
         const auto& card = gpus.lane(lane).card();
         auto [entry, inserted] = selected_plans.try_emplace(lane);
-        if (inserted && sch.plans_for)
-            entry->second = select_stage_resource_plan(card, sch.plans_for(card),
+        if (inserted && sch.plans_for) {
+            // (a streamed plan the card may use only when clearly best is
+            // dropped unless it is; structural fit still counts it)
+            auto plans = sch.plans_for(card);
+            gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op_tag, gpus.lane(lane).split_slot(),
+                                sch.component_demand.get(), plans);
+            entry->second = select_stage_resource_plan(card, plans,
                                                        gpus.lane(lane).split_slot(), {}, false,
                                                        sch.component_demand.get(), sch.stage_id);
+        }
         return entry->second;
     };
     auto card_vram_feasible = [&](int lane) { return selection_for(lane).has_value(); };
@@ -647,8 +758,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             const auto build = [&](std::size_t index) {
                 try {
                     const int lane = candidates[index];
-                    results[index] = select_stage_resource_plan(gpus.lane(lane).card(),
-                        sch.plans_for(gpus.lane(lane).card()), gpus.lane(lane).split_slot(), {}, false,
+                    const auto& card = gpus.lane(lane).card();
+                    auto plans = sch.plans_for(card);
+                    gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op_tag, gpus.lane(lane).split_slot(),
+                                        sch.component_demand.get(), plans);
+                    results[index] = select_stage_resource_plan(card, plans, gpus.lane(lane).split_slot(), {}, false,
                         sch.component_demand.get(), sch.stage_id);
                 } catch (...) { failures[index] = std::current_exception(); }
             };

@@ -124,6 +124,9 @@ struct StageResourcePlan {
     std::size_t external_bytes = 0;
 
     bool streamed = false;
+    // A streamed plan of a stage the card lists in stream_when_best: it counts
+    // for structural fit, but is used only when stream_clearly_best agrees.
+    bool stream_when_best = false;
     int tile_width = 0;
     int tile_height = 0;
     int tile_frames = 0;

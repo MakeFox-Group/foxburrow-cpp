@@ -560,6 +560,16 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                         }
                         return false;
                     }
+                    // Holding only by a stream the card may use when clearly
+                    // best (stream_when_best): no drain target unless it is now,
+                    // or the card's own work (training, say) would be held off
+                    // for a video that will wait for another card anyway.
+                    auto usable = alternatives;
+                    gate_streamed_plans(card, job.id(), stage->id(), stage->op_tag(), 0, nullptr, usable);
+                    const bool usable_fits = std::ranges::any_of(usable, [&](const StageResourcePlan& plan) {
+                        return plan.complete && (capacity == 0 || plan.total_bytes() <= capacity);
+                    });
+                    if (!usable_fits) return false;
                 } catch (const std::exception& error) {
                     // Placement owns terminal resource-plan errors. A drain
                     // probe must not fail a job, but it also must not preserve
@@ -883,9 +893,13 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             if (!training.empty() && card.training_owner() != training) continue;
             // Only where placement would look (Scheduler::score_and_pick's
             // card_accepts_job): a card that takes no new work of this kind
-            // now is replayed when it does again.
-            if (training.empty() && !card.accepts_job_family(stage->model_ref().family, owner->id(),
-                                                             owner->attempt_id())) continue;
+            // now is replayed when it does again. Except a video's drain card:
+            // its plan is ready there by the time the card frees, so the switch
+            // to the video loses no time to the replay (owner, 2026-10-16).
+            const auto drain = video_drain_card_.find(owner->id() + "@" + std::to_string(owner->attempt_id()));
+            const bool drain_card = drain != video_drain_card_.end() && drain->second == card.cuda_index();
+            if (training.empty() && !drain_card
+                && !card.accepts_job_family(stage->model_ref().family, owner->id(), owner->attempt_id())) continue;
             if (asked.count(card.cuda_index())) continue;
             if (!inputs) {
                 try { inputs = stage->retained_inputs(bus_); } catch (...) { break; }

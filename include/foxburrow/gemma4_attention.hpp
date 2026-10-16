@@ -17,24 +17,45 @@
 // image it belongs to: sliding layers attend both ways inside an image, §2A).
 // Per row and group: the page table from the KV manager.
 //
-// These kernels are the simple, correct first versions: one block per
-// (token, query head), fp32 online softmax. The tensor-core versions replace
-// them (§7) and are checked against them.
+// The kernels are tensor-core flash attention (bf16 mma.sync, fp32 online
+// softmax): a block reads each KV tile once for every query row of its KV
+// head, and a decode token's key range is split over several blocks whose
+// parts are merged after. The simple first kernels, one block per (token,
+// query head) in fp32, remain as the reference they are checked against.
 
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace foxburrow::gemma4 {
 
 inline constexpr std::int64_t kRegion = 65536;   // elements per layer slot of a page
+
+// Query tokens per tile in a prompt step: 4 × 8 query heads of a global KV
+// head, or 32 × 2 of a sliding one, make the tile's 32 or 64 rows.
+inline constexpr int kGlobalTileTokens = 4;
+inline constexpr int kSlidingTileTokens = 32;
 
 struct AttentionStep {
     torch::Tensor positions;     // int32 [T]
     torch::Tensor rows;          // int32 [T]: batch row of each token
     torch::Tensor visible_end;   // int32 [T]: last key position a sliding layer lets it see
     torch::Tensor page_tables;   // int32 [6 groups, rows, max pages], -1 where absent
+    // Query tiles, int32 [n, 2] (first token, count), each of one sequence's
+    // consecutive tokens (attention_tiles). Undefined: every token is its own
+    // tile, as in a decode step.
+    torch::Tensor global_tiles, sliding_tiles;
 };
+
+// Each run (first token, count) of one sequence's consecutive tokens cut into
+// tiles of at most `per_tile` tokens, flattened as (first, count) pairs.
+std::vector<std::int32_t> attention_tiles(const std::vector<std::pair<std::int32_t, std::int32_t>>& runs, int per_tile);
+
+// The tensor-core kernels need sm_80 and 99 KB of shared memory per block;
+// elsewhere the reference kernels run.
+bool attention_tensor_cores_supported(const torch::Device& device);
 
 // Write a sliding layer's keys (after norm and RoPE) and values for the step.
 void kv_write_sliding(torch::Tensor& pool, int group, int slot, const torch::Tensor& k, const torch::Tensor& v,
@@ -50,5 +71,12 @@ torch::Tensor attention_sliding(const torch::Tensor& q, const torch::Tensor& poo
 torch::Tensor attention_global(const torch::Tensor& q, const torch::Tensor& pool, int slot,
                                const torch::Tensor& k_norm, const torch::Tensor& inv_freq,
                                const AttentionStep& step);
+
+// The reference kernels, for checks: the same contracts (tiles ignored).
+torch::Tensor attention_sliding_reference(const torch::Tensor& q, const torch::Tensor& pool, int group, int slot,
+                                          const AttentionStep& step, int window);
+torch::Tensor attention_global_reference(const torch::Tensor& q, const torch::Tensor& pool, int slot,
+                                         const torch::Tensor& k_norm, const torch::Tensor& inv_freq,
+                                         const AttentionStep& step);
 
 }  // namespace foxburrow::gemma4

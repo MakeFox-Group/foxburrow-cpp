@@ -1054,3 +1054,8 @@ target_link_libraries(gemma4_vision_check PRIVATE foxburrow_core Threads::Thread
 # forward pass: greedy continuations must agree with every prompt in flight.
 add_executable(gemma4_engine_check EXCLUDE_FROM_ALL tools/gemma4_engine_check.cpp)
 target_link_libraries(gemma4_engine_check PRIVATE foxburrow_core Threads::Threads)
+
+# gemma4_attention_check — the tensor-core attention kernels against the
+# reference kernels on random paged data, and their times at 8K context.
+add_executable(gemma4_attention_check EXCLUDE_FROM_ALL tools/gemma4_attention_check.cpp)
+target_link_libraries(gemma4_attention_check PRIVATE foxburrow_core Threads::Threads)

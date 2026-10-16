@@ -1,7 +1,16 @@
-// Paged attention for the Gemma 4 engine: the simple, correct first kernels
-// (see gemma4_attention.hpp). One block per (query token, query head), four
-// warps sharing the token's key range, fp32 scores and online softmax, the
-// warps merged in shared memory at the end.
+// Paged attention for the Gemma 4 engine (see gemma4_attention.hpp).
+//
+// The tensor-core kernels (§7 items 1-2): FlashAttention-2-style online
+// softmax over KV tiles read straight from the paged pool, bf16 mma.sync with
+// fp32 accumulation. A block owns one KV head and a query tile whose rows are
+// (token, query head of that KV head) pairs, so one tile load of keys and
+// values serves the whole GQA group: all 8 query heads of a global layer's KV
+// head, both of a sliding layer's. The key range of a tile may be split over
+// several blocks (flash-decoding); a combine pass merges the parts.
+//
+// The simple first kernels stay as the reference the new ones are checked
+// against: one block per (query token, query head), four warps sharing the
+// token's key range, fp32 scores and online softmax.
 
 #include "foxburrow/gemma4_attention.hpp"
 
@@ -10,6 +19,8 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
+#include <climits>
 #include <stdexcept>
 
 namespace foxburrow::gemma4 {
@@ -21,6 +32,7 @@ constexpr int kSlidingKv = 8, kSlidingD = 256, kSlidingPage = 16;
 constexpr int kGlobalKv = 2, kGlobalD = 512, kGlobalPage = 64;
 constexpr int kSlots = 5;
 constexpr int kWarps = 4;
+constexpr float kLog2e = 1.4426950408889634f;
 
 __global__ void write_sliding_kernel(__nv_bfloat16* pool, int group, int slot, const __nv_bfloat16* k,
                                      const __nv_bfloat16* v, const int* positions, const int* rows,
@@ -55,7 +67,7 @@ __global__ void write_global_kernel(__nv_bfloat16* pool, int slot, const __nv_bf
 }
 
 template <bool kGlobal>
-__global__ void attention_kernel(__nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* pool,
+__global__ void reference_kernel(__nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* pool,
                                  int group, int slot, const int* positions, const int* rows,
                                  const int* visible_end, const int* tables, int table_rows, int table_pages,
                                  int window, const __nv_bfloat16* k_norm, const float* inv_freq) {
@@ -142,6 +154,354 @@ __global__ void attention_kernel(__nv_bfloat16* out, const __nv_bfloat16* q, con
     }
 }
 
+// ---- Tensor-core kernels -------------------------------------------------
+
+__device__ __forceinline__ unsigned smem_u32(const void* p) {
+    return static_cast<unsigned>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
+}
+
+__device__ __forceinline__ void ldsm_x2(unsigned (&r)[2], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r[0]), "=r"(r[1]) : "r"(smem_u32(p)));
+}
+
+__device__ __forceinline__ void ldsm_x4_t(unsigned (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
+}
+
+// C += A B: A 16x16 bf16 (row), B 16x8 bf16 (col), C 16x8 fp32.
+__device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_u32(smem)), "l"(gmem));
+}
+
+__device__ __forceinline__ void cp_async_wait_all() {
+    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::);
+}
+
+// Element offset in a [rows][D] bf16 tile whose 16-byte chunks are XOR-swizzled
+// by row, so ldmatrix's eight row reads land in eight different bank groups.
+template <int D>
+__device__ __forceinline__ int swz(int row, int col) {
+    return row * D + ((((col >> 3) ^ (row & 7)) << 3) | (col & 7));
+}
+
+// The shape of one kernel instantiation. MT query tokens per tile, N keys per
+// KV tile, eight warps.
+template <bool kGlobal, int MT, int N>
+struct Flash {
+    static constexpr int D = kGlobal ? kGlobalD : kSlidingD;
+    static constexpr int KV = kGlobal ? kGlobalKv : kSlidingKv;
+    static constexpr int G = kHeads / KV;               // query heads per KV head
+    static constexpr int PAGE = kGlobal ? kGlobalPage : kSlidingPage;
+    static constexpr int ROWS = MT * G;
+    static constexpr int M = (ROWS + 15) / 16 * 16;     // query rows, padded to the MMA's 16
+    static constexpr int WARPS = 8, THREADS = 32 * WARPS;
+    static constexpr int MTILES = M / 16, NTILES = N / 8;
+    // QK^T is cut into (m tile, n tile, slice of D) items, at least one per warp.
+    static constexpr int DPARTS = WARPS > MTILES * NTILES ? WARPS / (MTILES * NTILES) : 1;
+    static constexpr int ITEMS = MTILES * NTILES * DPARTS;
+    static constexpr int ITEMS_PER_WARP = ITEMS / WARPS;
+    static constexpr int DSPAN = D / DPARTS;
+    static constexpr int DW = D / WARPS;                // output columns per warp in PV
+    static constexpr int TPR = THREADS / M;             // softmax threads per row
+    static constexpr int KPT = N / TPR;                 // keys per softmax thread
+    static constexpr int SP = N + 4;                    // S row stride, fp32
+    static constexpr int PP = N + 8;                    // P row stride, bf16 (conflict-free ldmatrix)
+    static constexpr int Q_BYTES = M * D * 2;
+    static constexpr int KV_BYTES = N * D * 2;
+    static constexpr int S_BYTES = DPARTS * M * SP * 4;
+    static constexpr int P_BYTES = M * PP * 2;
+    static constexpr int META_BYTES = M * 4 * 4;
+    // Q | K (S and P once QK^T is done) | V (n for a global layer) | row metadata
+    static constexpr int SMEM = Q_BYTES + 2 * KV_BYTES + META_BYTES;
+    static_assert(ITEMS % WARPS == 0, "QK items must divide over the warps");
+    static_assert(DSPAN % 16 == 0 && DW % 16 == 0, "MMA tiles must divide D");
+    static_assert(TPR <= 32 && THREADS % M == 0 && N % TPR == 0, "softmax rows must sit inside a warp");
+    static_assert(S_BYTES + P_BYTES <= KV_BYTES, "S and P must fit in the K tile's place");
+    static_assert(N % 16 == 0 && (PAGE % N == 0 || N % PAGE == 0), "KV tiles must align with pages");
+};
+
+struct FlashArgs {
+    __nv_bfloat16* out;            // [T, 16, D], when splits == 1
+    float* part_o;                 // [splits, T, 16, D], when splits > 1
+    float* part_lse;               // [splits, T, 16]: log2-sum-exp of each part, -inf when empty
+    const __nv_bfloat16* q;
+    const __nv_bfloat16* pool;
+    const int* positions;
+    const int* rows;
+    const int* visible_end;
+    const int* tables;
+    const int* tiles;              // [n, 2] (first token, count); null: one token per tile
+    const __nv_bfloat16* k_norm;   // global layers
+    const float* inv_freq;         // global layers
+    int T, group, slot, table_rows, table_pages, window, splits;
+};
+
+template <bool kGlobal, int MT, int N>
+__global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
+    using F = Flash<kGlobal, MT, N>;
+    constexpr int D = F::D, G = F::G, M = F::M;
+    extern __shared__ __align__(128) unsigned char smem[];
+    auto* sq = reinterpret_cast<__nv_bfloat16*>(smem);
+    auto* sk = reinterpret_cast<__nv_bfloat16*>(smem + F::Q_BYTES);
+    auto* ss = reinterpret_cast<float*>(smem + F::Q_BYTES);
+    auto* sp = reinterpret_cast<__nv_bfloat16*>(smem + F::Q_BYTES + F::S_BYTES);
+    auto* sv = reinterpret_cast<__nv_bfloat16*>(smem + F::Q_BYTES + F::KV_BYTES);
+    auto* row_lo = reinterpret_cast<int*>(smem + F::Q_BYTES + 2 * F::KV_BYTES);
+    auto* row_hi = row_lo + M;
+    auto* row_alpha = reinterpret_cast<float*>(row_hi + M);
+    auto* row_l = row_alpha + M;
+
+    const int tile = blockIdx.x, kvh = blockIdx.y, split = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int t0 = tile, cnt = 1;
+    if (a.tiles) {
+        t0 = a.tiles[2 * tile];
+        cnt = a.tiles[2 * tile + 1];
+    }
+    const int* table = a.tables + (static_cast<long long>(a.group) * a.table_rows + a.rows[t0]) * a.table_pages;
+
+    // The tile's key range: the union of its tokens' ranges.
+    int lo_t = INT_MAX, hi_t = -1;
+    for (int k = 0; k < cnt; ++k) {
+        const int pos = a.positions[t0 + k];
+        lo_t = min(lo_t, kGlobal ? 0 : max(0, pos - (a.window - 1)));
+        hi_t = max(hi_t, kGlobal ? pos : a.visible_end[t0 + k]);
+    }
+    for (int r = tid; r < M; r += F::THREADS) {
+        int lo = INT_MAX, hi = -1;   // padding rows see nothing
+        if (r < F::ROWS && r / G < cnt) {
+            const int i = t0 + r / G;
+            const int pos = a.positions[i];
+            lo = kGlobal ? 0 : max(0, pos - (a.window - 1));
+            hi = kGlobal ? pos : a.visible_end[i];
+        }
+        row_lo[r] = lo;
+        row_hi[r] = hi;
+    }
+    for (int c = tid; c < M * (D / 8); c += F::THREADS) {
+        const int r = c / (D / 8), ch = c % (D / 8);
+        auto* dst = sq + swz<D>(r, ch * 8);
+        if (r < F::ROWS && r / G < cnt) {
+            const int head = kvh * G + r % G;
+            cp_async16(dst, a.q + (static_cast<long long>(t0 + r / G) * kHeads + head) * D + ch * 8);
+        } else {
+            *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+        }
+    }
+    cp_async_wait_all();
+    __syncthreads();
+
+    // This block's share of the KV tiles.
+    const int first = lo_t / N, last = hi_t / N;
+    const int per = (last - first + 1 + a.splits - 1) / a.splits;
+    const int kb = first + split * per, ke = min(last + 1, kb + per);
+
+    float o[F::MTILES][F::DW / 8][4];
+    for (int mt = 0; mt < F::MTILES; ++mt)
+        for (int nt = 0; nt < F::DW / 8; ++nt)
+            for (int e = 0; e < 4; ++e) o[mt][nt][e] = 0.f;
+    const int srow = tid / F::TPR, ssub = tid % F::TPR;   // this thread's softmax row
+    float m = -INFINITY, l = 0.f;                          // log2 domain
+
+    const __nv_bfloat16* region = a.pool + static_cast<long long>(a.slot) * kRegion;
+    for (int kt = kb; kt < ke; ++kt) {
+        const int key0 = kt * N;
+        // Keys outside the tile's range are zero, never read: a page there
+        // may already belong to another sequence.
+        for (int c = tid; c < N * (D / 8); c += F::THREADS) {
+            const int j = c / (D / 8), ch = c % (D / 8);
+            const int key = key0 + j;
+            const int page = key >= lo_t && key <= hi_t ? table[key / F::PAGE] : -1;
+            const long long src = static_cast<long long>(page) * kSlots * kRegion
+                                + (static_cast<long long>(kvh) * F::PAGE + key % F::PAGE) * D + ch * 8;
+            if constexpr (kGlobal) {
+                auto* dst = sv + swz<D>(j, ch * 8);
+                if (page >= 0) cp_async16(dst, region + src);
+                else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+            } else {
+                auto* kd = sk + swz<D>(j, ch * 8);
+                auto* vd = sv + swz<D>(j, ch * 8);
+                if (page >= 0) {
+                    cp_async16(kd, region + src);
+                    cp_async16(vd, region + src + static_cast<long long>(F::KV) * F::PAGE * D);
+                } else {
+                    *reinterpret_cast<uint4*>(kd) = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4*>(vd) = make_uint4(0, 0, 0, 0);
+                }
+            }
+        }
+        cp_async_wait_all();
+        __syncthreads();
+        if constexpr (kGlobal) {
+            // K = RoPE(n * k_norm), rotate_half pairing d with d + 256; V is n itself.
+            for (int e = tid; e < N * (D / 2); e += F::THREADS) {
+                const int j = e / (D / 2), p = e % (D / 2);
+                const float x = __bfloat162float(sv[swz<D>(j, p)]) * __bfloat162float(a.k_norm[p]);
+                const float y = __bfloat162float(sv[swz<D>(j, p + D / 2)]) * __bfloat162float(a.k_norm[p + D / 2]);
+                float kx = x, ky = y;
+                const float f = a.inv_freq[p];
+                if (f != 0.f) {
+                    float s, c;
+                    sincosf(static_cast<float>(key0 + j) * f, &s, &c);
+                    kx = x * c - y * s;
+                    ky = y * c + x * s;
+                }
+                sk[swz<D>(j, p)] = __float2bfloat16(kx);
+                sk[swz<D>(j, p + D / 2)] = __float2bfloat16(ky);
+            }
+            __syncthreads();
+        }
+
+        // S = Q K^T, held in registers until every warp is done with K.
+        float sacc[F::ITEMS_PER_WARP][4];
+        for (int w = 0; w < F::ITEMS_PER_WARP; ++w) {
+            const int it = warp + w * F::WARPS;
+            const int dp = it % F::DPARTS, nt = (it / F::DPARTS) % F::NTILES, mt = it / (F::DPARTS * F::NTILES);
+            for (int e = 0; e < 4; ++e) sacc[w][e] = 0.f;
+            for (int k0 = dp * F::DSPAN; k0 < (dp + 1) * F::DSPAN; k0 += 16) {
+                unsigned af[4], bf[2];
+                ldsm_x4(af, sq + swz<D>(mt * 16 + (lane & 15), k0 + (lane >> 4) * 8));
+                ldsm_x2(bf, sk + swz<D>(nt * 8 + (lane & 7), k0 + ((lane >> 3) & 1) * 8));
+                mma_bf16(sacc[w], af, bf[0], bf[1]);
+            }
+        }
+        __syncthreads();
+        for (int w = 0; w < F::ITEMS_PER_WARP; ++w) {
+            const int it = warp + w * F::WARPS;
+            const int dp = it % F::DPARTS, nt = (it / F::DPARTS) % F::NTILES, mt = it / (F::DPARTS * F::NTILES);
+            const int r = mt * 16 + (lane >> 2), col = nt * 8 + (lane & 3) * 2;
+            float* s0 = ss + (dp * M + r) * F::SP + col;
+            s0[0] = sacc[w][0];
+            s0[1] = sacc[w][1];
+            s0[8 * F::SP] = sacc[w][2];
+            s0[8 * F::SP + 1] = sacc[w][3];
+        }
+        __syncthreads();
+
+        // Online softmax, one row per group of TPR threads.
+        {
+            const int lo = row_lo[srow], hi = row_hi[srow];
+            float sv2[F::KPT];
+            float mx = -INFINITY;
+            for (int k = 0; k < F::KPT; ++k) {
+                const int j = ssub + k * F::TPR;
+                float s = 0.f;
+                for (int dp = 0; dp < F::DPARTS; ++dp) s += ss[(dp * M + srow) * F::SP + j];
+                const int key = key0 + j;
+                s = key >= lo && key <= hi ? s * kLog2e : -INFINITY;
+                sv2[k] = s;
+                mx = fmaxf(mx, s);
+            }
+            for (int off = F::TPR / 2; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+            const float m_new = fmaxf(m, mx);
+            const bool none = m_new == -INFINITY;
+            const float alpha = none ? 1.f : exp2f(m - m_new);
+            float sum = 0.f;
+            for (int k = 0; k < F::KPT; ++k) {
+                const float p = none ? 0.f : exp2f(sv2[k] - m_new);
+                sum += p;
+                sp[srow * F::PP + ssub + k * F::TPR] = __float2bfloat16(p);
+            }
+            for (int off = F::TPR / 2; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            l = l * alpha + sum;
+            m = m_new;
+            if (ssub == 0) row_alpha[srow] = alpha;
+        }
+        __syncthreads();
+
+        // O = O * alpha + P V; this warp owns output columns [c0, c0 + DW).
+        {
+            const int c0 = warp * F::DW;
+            for (int mt = 0; mt < F::MTILES; ++mt) {
+                const float a0 = row_alpha[mt * 16 + (lane >> 2)], a1 = row_alpha[mt * 16 + (lane >> 2) + 8];
+                for (int nt = 0; nt < F::DW / 8; ++nt) {
+                    o[mt][nt][0] *= a0;
+                    o[mt][nt][1] *= a0;
+                    o[mt][nt][2] *= a1;
+                    o[mt][nt][3] *= a1;
+                }
+            }
+            for (int k0 = 0; k0 < N; k0 += 16) {
+                unsigned af[F::MTILES][4];
+                for (int mt = 0; mt < F::MTILES; ++mt)
+                    ldsm_x4(af[mt], sp + (mt * 16 + (lane & 15)) * F::PP + k0 + (lane >> 4) * 8);
+                for (int np = 0; np < F::DW / 16; ++np) {
+                    unsigned bf[4];
+                    ldsm_x4_t(bf, sv + swz<D>(k0 + (lane & 7) + ((lane >> 3) & 1) * 8, c0 + np * 16 + (lane >> 4) * 8));
+                    for (int mt = 0; mt < F::MTILES; ++mt) {
+                        mma_bf16(o[mt][2 * np], af[mt], bf[0], bf[1]);
+                        mma_bf16(o[mt][2 * np + 1], af[mt], bf[2], bf[3]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (ssub == 0) {
+        row_l[srow] = l;
+        if (a.splits > 1 && srow < F::ROWS && srow / G < cnt) {
+            const int i = t0 + srow / G, head = kvh * G + srow % G;
+            a.part_lse[(static_cast<long long>(split) * a.T + i) * kHeads + head] = l > 0.f ? m + log2f(l) : -INFINITY;
+        }
+    }
+    __syncthreads();
+    const int c0 = warp * F::DW;
+    for (int mt = 0; mt < F::MTILES; ++mt) {
+        for (int half = 0; half < 2; ++half) {
+            const int r = mt * 16 + (lane >> 2) + half * 8;
+            if (r >= F::ROWS || r / G >= cnt) continue;
+            const int i = t0 + r / G, head = kvh * G + r % G;
+            const float L = row_l[r];
+            const float inv = L > 0.f ? 1.f / L : 0.f;
+            for (int nt = 0; nt < F::DW / 8; ++nt) {
+                const int col = c0 + nt * 8 + (lane & 3) * 2;
+                const float x = o[mt][nt][2 * half] * inv, y = o[mt][nt][2 * half + 1] * inv;
+                if (a.splits == 1) {
+                    *reinterpret_cast<__nv_bfloat162*>(a.out + (static_cast<long long>(i) * kHeads + head) * D + col) =
+                        __floats2bfloat162_rn(x, y);
+                } else {
+                    *reinterpret_cast<float2*>(a.part_o + ((static_cast<long long>(split) * a.T + i) * kHeads + head) * D + col) =
+                        make_float2(x, y);
+                }
+            }
+        }
+    }
+}
+
+// Merges the split parts of each (token, head) by their log-sum-exp.
+template <int D>
+__global__ void combine_kernel(__nv_bfloat16* out, const float* part_o, const float* part_lse, int splits, int T) {
+    const int i = blockIdx.x, h = blockIdx.y;
+    float mx = -INFINITY;
+    for (int s = 0; s < splits; ++s) mx = fmaxf(mx, part_lse[(static_cast<long long>(s) * T + i) * kHeads + h]);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float num = 0.f, den = 0.f;
+        for (int s = 0; s < splits; ++s) {
+            const float lse = part_lse[(static_cast<long long>(s) * T + i) * kHeads + h];
+            if (lse == -INFINITY) continue;
+            const float w = exp2f(lse - mx);
+            num += w * part_o[((static_cast<long long>(s) * T + i) * kHeads + h) * D + d];
+            den += w;
+        }
+        out[(static_cast<long long>(i) * kHeads + h) * D + d] = __float2bfloat16(den > 0.f ? num / den : 0.f);
+    }
+}
+
 void check_step(const AttentionStep& s, std::int64_t tokens) {
     for (const auto* t : {&s.positions, &s.rows, &s.visible_end})
         if (t->scalar_type() != torch::kInt32 || t->dim() != 1 || t->size(0) != tokens || !t->is_contiguous())
@@ -149,6 +509,9 @@ void check_step(const AttentionStep& s, std::int64_t tokens) {
     if (s.page_tables.scalar_type() != torch::kInt32 || s.page_tables.dim() != 3 || s.page_tables.size(0) != 6
         || !s.page_tables.is_contiguous())
         throw std::invalid_argument("gemma4 attention: page tables must be contiguous int32 [6, rows, pages]");
+    for (const auto* t : {&s.sliding_tiles, &s.global_tiles})
+        if (t->defined() && (t->scalar_type() != torch::kInt32 || t->dim() != 2 || t->size(1) != 2 || !t->is_contiguous()))
+            throw std::invalid_argument("gemma4 attention: query tiles must be contiguous int32 [n, 2]");
 }
 
 void check_pool(const torch::Tensor& pool) {
@@ -160,7 +523,110 @@ void check_pool(const torch::Tensor& pool) {
 const __nv_bfloat16* bf(const torch::Tensor& t) { return reinterpret_cast<const __nv_bfloat16*>(t.data_ptr<at::BFloat16>()); }
 __nv_bfloat16* bf_mut(torch::Tensor& t) { return reinterpret_cast<__nv_bfloat16*>(t.data_ptr<at::BFloat16>()); }
 
+// Splits of each tile's key range so the launch fills the card about twice.
+int splits_for(std::int64_t blocks) {
+    const std::int64_t target = 2 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    if (blocks >= target) return 1;
+    return static_cast<int>(std::min<std::int64_t>(64, (target + blocks - 1) / blocks));
+}
+
+template <bool kGlobal, int MT, int N>
+void launch_flash(FlashArgs a, std::int64_t tiles) {
+    using F = Flash<kGlobal, MT, N>;
+    static const bool configured = [] {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(flash_kernel<kGlobal, MT, N>, cudaFuncAttributeMaxDynamicSharedMemorySize, F::SMEM));
+        return true;
+    }();
+    (void)configured;
+    flash_kernel<kGlobal, MT, N><<<dim3(static_cast<unsigned>(tiles), F::KV, static_cast<unsigned>(a.splits)), F::THREADS,
+                                   F::SMEM, at::cuda::getCurrentCUDAStream()>>>(a);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Decode steps (no tiles: one token each) and prompt steps (tiles of MT tokens).
+template <bool kGlobal, int kDecodeN, int kPromptMT, int kPromptN>
+torch::Tensor flash(const torch::Tensor& q, const torch::Tensor& pool, int group, int slot, const AttentionStep& step,
+                    int window, const torch::Tensor& k_norm, const torch::Tensor& inv_freq) {
+    constexpr int D = kGlobal ? kGlobalD : kSlidingD;
+    constexpr int KV = kGlobal ? kGlobalKv : kSlidingKv;
+    const auto T = q.size(0);
+    auto out = torch::empty_like(q);
+    if (T == 0) return out;
+    const auto& tiles = kGlobal ? step.global_tiles : step.sliding_tiles;
+    const std::int64_t n = tiles.defined() ? tiles.size(0) : T;
+    FlashArgs a{};
+    a.q = bf(q);
+    a.pool = bf(pool);
+    a.positions = step.positions.data_ptr<int>();
+    a.rows = step.rows.data_ptr<int>();
+    a.visible_end = step.visible_end.data_ptr<int>();
+    a.tables = step.page_tables.data_ptr<int>();
+    a.tiles = tiles.defined() ? tiles.data_ptr<int>() : nullptr;
+    a.k_norm = kGlobal ? bf(k_norm) : nullptr;
+    a.inv_freq = kGlobal ? inv_freq.data_ptr<float>() : nullptr;
+    a.T = static_cast<int>(T);
+    a.group = group;
+    a.slot = slot;
+    a.table_rows = static_cast<int>(step.page_tables.size(1));
+    a.table_pages = static_cast<int>(step.page_tables.size(2));
+    a.window = window;
+    a.splits = splits_for(n * KV);
+    torch::Tensor part_o, part_lse;
+    if (a.splits > 1) {
+        part_o = torch::empty({a.splits, T, kHeads, D}, q.options().dtype(torch::kFloat32));
+        part_lse = torch::empty({a.splits, T, kHeads}, q.options().dtype(torch::kFloat32));
+        a.part_o = part_o.data_ptr<float>();
+        a.part_lse = part_lse.data_ptr<float>();
+    } else {
+        a.out = bf_mut(out);
+    }
+    if (tiles.defined()) launch_flash<kGlobal, kPromptMT, kPromptN>(a, n);
+    else launch_flash<kGlobal, 1, kDecodeN>(a, n);
+    if (a.splits > 1) {
+        combine_kernel<D><<<dim3(static_cast<unsigned>(T), kHeads), 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+            bf_mut(out), a.part_o, a.part_lse, a.splits, a.T);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return out;
+}
+
+void check_sliding(const torch::Tensor& q, const torch::Tensor& pool, const AttentionStep& step) {
+    const auto T = q.size(0);
+    check_pool(pool);
+    check_step(step, T);
+    if (q.sizes() != torch::IntArrayRef({T, kHeads, kSlidingD}) || !q.is_contiguous() || q.scalar_type() != torch::kBFloat16)
+        throw std::invalid_argument("gemma4 attention: sliding q must be contiguous bf16 [T, 16, 256]");
+}
+
+void check_global(const torch::Tensor& q, const torch::Tensor& pool, const torch::Tensor& k_norm,
+                  const torch::Tensor& inv_freq, const AttentionStep& step) {
+    const auto T = q.size(0);
+    check_pool(pool);
+    check_step(step, T);
+    if (q.sizes() != torch::IntArrayRef({T, kHeads, kGlobalD}) || !q.is_contiguous() || q.scalar_type() != torch::kBFloat16)
+        throw std::invalid_argument("gemma4 attention: global q must be contiguous bf16 [T, 16, 512]");
+    if (k_norm.scalar_type() != torch::kBFloat16 || k_norm.numel() != kGlobalD || !k_norm.is_contiguous()
+        || inv_freq.scalar_type() != torch::kFloat32 || inv_freq.numel() != kGlobalD / 2 || !inv_freq.is_contiguous())
+        throw std::invalid_argument("gemma4 attention: k_norm must be bf16 [512] and inv_freq fp32 [256]");
+}
+
 }  // namespace
+
+bool attention_tensor_cores_supported(const torch::Device& device) {
+    if (!device.is_cuda()) return false;
+    const auto* props = at::cuda::getDeviceProperties(device.index());
+    return props->major >= 8 && props->sharedMemPerBlockOptin >= static_cast<std::size_t>(Flash<true, kGlobalTileTokens, 32>::SMEM);
+}
+
+std::vector<std::int32_t> attention_tiles(const std::vector<std::pair<std::int32_t, std::int32_t>>& runs, int per_tile) {
+    std::vector<std::int32_t> tiles;
+    for (const auto& [first, count] : runs)
+        for (std::int32_t at = 0; at < count; at += per_tile) {
+            tiles.push_back(first + at);
+            tiles.push_back(std::min(per_tile, count - at));
+        }
+    return tiles;
+}
 
 void kv_write_sliding(torch::Tensor& pool, int group, int slot, const torch::Tensor& k, const torch::Tensor& v,
                       const AttentionStep& step) {
@@ -194,15 +660,29 @@ void kv_write_global(torch::Tensor& pool, int slot, const torch::Tensor& n, cons
 
 torch::Tensor attention_sliding(const torch::Tensor& q, const torch::Tensor& pool, int group, int slot,
                                 const AttentionStep& step, int window) {
+    check_sliding(q, pool, step);
+    if (!attention_tensor_cores_supported(q.device())) return attention_sliding_reference(q, pool, group, slot, step, window);
+    const c10::cuda::CUDAGuard guard(pool.device());
+    return flash<false, 32, kSlidingTileTokens, 32>(q, pool, group, slot, step, window, torch::Tensor(), torch::Tensor());
+}
+
+torch::Tensor attention_global(const torch::Tensor& q, const torch::Tensor& pool, int slot,
+                               const torch::Tensor& k_norm, const torch::Tensor& inv_freq,
+                               const AttentionStep& step) {
+    check_global(q, pool, k_norm, inv_freq, step);
+    if (!attention_tensor_cores_supported(q.device())) return attention_global_reference(q, pool, slot, k_norm, inv_freq, step);
+    const c10::cuda::CUDAGuard guard(pool.device());
+    return flash<true, 16, kGlobalTileTokens, 32>(q, pool, 0, slot, step, 0, k_norm, inv_freq);
+}
+
+torch::Tensor attention_sliding_reference(const torch::Tensor& q, const torch::Tensor& pool, int group, int slot,
+                                          const AttentionStep& step, int window) {
+    check_sliding(q, pool, step);
     const auto T = q.size(0);
-    check_pool(pool);
-    check_step(step, T);
-    if (q.sizes() != torch::IntArrayRef({T, kHeads, kSlidingD}) || !q.is_contiguous() || q.scalar_type() != torch::kBFloat16)
-        throw std::invalid_argument("gemma4 attention: sliding q must be contiguous bf16 [T, 16, 256]");
     auto out = torch::empty_like(q);
     if (T == 0) return out;
     const c10::cuda::CUDAGuard guard(pool.device());
-    attention_kernel<false><<<dim3(static_cast<unsigned>(T), kHeads), 32 * kWarps, 0, at::cuda::getCurrentCUDAStream()>>>(
+    reference_kernel<false><<<dim3(static_cast<unsigned>(T), kHeads), 32 * kWarps, 0, at::cuda::getCurrentCUDAStream()>>>(
         bf_mut(out), bf(q), bf(pool), group, slot, step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
         step.visible_end.data_ptr<int>(), step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
         static_cast<int>(step.page_tables.size(2)), window, nullptr, nullptr);
@@ -210,21 +690,15 @@ torch::Tensor attention_sliding(const torch::Tensor& q, const torch::Tensor& poo
     return out;
 }
 
-torch::Tensor attention_global(const torch::Tensor& q, const torch::Tensor& pool, int slot,
-                               const torch::Tensor& k_norm, const torch::Tensor& inv_freq,
-                               const AttentionStep& step) {
+torch::Tensor attention_global_reference(const torch::Tensor& q, const torch::Tensor& pool, int slot,
+                                         const torch::Tensor& k_norm, const torch::Tensor& inv_freq,
+                                         const AttentionStep& step) {
+    check_global(q, pool, k_norm, inv_freq, step);
     const auto T = q.size(0);
-    check_pool(pool);
-    check_step(step, T);
-    if (q.sizes() != torch::IntArrayRef({T, kHeads, kGlobalD}) || !q.is_contiguous() || q.scalar_type() != torch::kBFloat16)
-        throw std::invalid_argument("gemma4 attention: global q must be contiguous bf16 [T, 16, 512]");
-    if (k_norm.scalar_type() != torch::kBFloat16 || k_norm.numel() != kGlobalD || !k_norm.is_contiguous()
-        || inv_freq.scalar_type() != torch::kFloat32 || inv_freq.numel() != kGlobalD / 2 || !inv_freq.is_contiguous())
-        throw std::invalid_argument("gemma4 attention: k_norm must be bf16 [512] and inv_freq fp32 [256]");
     auto out = torch::empty_like(q);
     if (T == 0) return out;
     const c10::cuda::CUDAGuard guard(pool.device());
-    attention_kernel<true><<<dim3(static_cast<unsigned>(T), kHeads), 32 * kWarps, 0, at::cuda::getCurrentCUDAStream()>>>(
+    reference_kernel<true><<<dim3(static_cast<unsigned>(T), kHeads), 32 * kWarps, 0, at::cuda::getCurrentCUDAStream()>>>(
         bf_mut(out), bf(q), bf(pool), 0, slot, step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
         step.visible_end.data_ptr<int>(), step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
         static_cast<int>(step.page_tables.size(2)), 0, bf(k_norm), inv_freq.data_ptr<float>());

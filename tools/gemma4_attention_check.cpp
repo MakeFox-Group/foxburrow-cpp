@@ -1,0 +1,275 @@
+// gemma4_attention_check — the tensor-core attention kernels against the
+// reference kernels on random paged data: decode steps (split key ranges),
+// a mixed prompt step with an image span, then the time of each on an 8K
+// context.
+//
+//   gemma4_attention_check [cuda index]
+
+#include "foxburrow/gemma4_attention.hpp"
+
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace foxburrow::gemma4;
+
+namespace {
+
+constexpr int kRows = 20;          // batch rows (sequences)
+constexpr int kMaxPages = 160;     // table width: 160 × 64 = 10240 global positions
+constexpr int kPoolPages = 900;
+constexpr int kWindow = 1024;
+constexpr int kSlidingGroup = 3, kSlidingSlot = 2, kGlobalSlot = 4;
+
+int failures = 0;
+
+struct Step {
+    std::vector<std::int32_t> positions, rows, visible;
+    std::vector<std::pair<std::int32_t, std::int32_t>> runs;
+    bool prompt = false;
+    void add_run(int row, int from, int count, int image_from = -1, int image_to = -1) {
+        runs.emplace_back(static_cast<std::int32_t>(positions.size()), count);
+        prompt = prompt || count > 1;
+        for (int p = from; p < from + count; ++p) {
+            positions.push_back(p);
+            rows.push_back(row);
+            visible.push_back(p >= image_from && p < image_to ? image_to - 1 : p);
+        }
+    }
+};
+
+AttentionStep upload(const Step& s, const torch::Tensor& tables) {
+    const auto dev = tables.device();
+    auto put = [&](const std::vector<std::int32_t>& v) {
+        return torch::tensor(std::vector<std::int32_t>(v), torch::kInt32).to(dev);
+    };
+    AttentionStep a;
+    a.positions = put(s.positions);
+    a.rows = put(s.rows);
+    a.visible_end = put(s.visible);
+    a.page_tables = tables;
+    if (s.prompt) {
+        a.global_tiles = put(attention_tiles(s.runs, kGlobalTileTokens)).view({-1, 2});
+        a.sliding_tiles = put(attention_tiles(s.runs, kSlidingTileTokens)).view({-1, 2});
+    }
+    return a;
+}
+
+struct Fixture {
+    torch::Tensor pool, tables, k_norm, inv_freq;
+    std::vector<std::int32_t> host_tables;
+};
+
+// The verified reference forward pass's arithmetic (gemma4_model.cpp,
+// ReferenceModel::attention): keys and values as the bf16 cache holds them --
+// a global key is RoPE(n * k_norm) rounded to bf16 -- then fp32 scores,
+// softmax and value sums. Computed run by run from the pool's pages.
+torch::Tensor emulate(const Fixture& f, const Step& s, const torch::Tensor& q, bool global) {
+    const int D = global ? 512 : 256, KV = global ? 2 : 8, PAGE = global ? 64 : 16;
+    const int group = global ? 0 : kSlidingGroup, slot = global ? kGlobalSlot : kSlidingSlot;
+    const auto dev = q.device();
+    const auto i64 = torch::TensorOptions().dtype(torch::kInt64).device(dev);
+    const auto flat = f.pool.view({-1});
+    auto out = torch::empty({q.size(0), 16, D}, q.options().dtype(torch::kFloat32));
+    for (const auto& [first, count] : s.runs) {
+        const int row = s.rows[static_cast<std::size_t>(first)];
+        int lo = 1 << 30, hi = -1;
+        for (int i = first; i < first + count; ++i) {
+            const int pos = s.positions[static_cast<std::size_t>(i)];
+            lo = std::min(lo, global ? 0 : std::max(0, pos - (kWindow - 1)));
+            hi = std::max(hi, global ? pos : s.visible[static_cast<std::size_t>(i)]);
+        }
+        const int S = hi - lo + 1;
+        std::vector<std::int64_t> base(static_cast<std::size_t>(S));
+        for (int k = lo; k <= hi; ++k) {
+            const auto page = f.host_tables[static_cast<std::size_t>((group * kRows + row) * kMaxPages + k / PAGE)];
+            base[static_cast<std::size_t>(k - lo)] = (static_cast<std::int64_t>(page) * 5 + slot) * kRegion
+                                                   + static_cast<std::int64_t>(k % PAGE) * D;
+        }
+        const auto index = torch::tensor(base, torch::kInt64).to(dev).view({S, 1, 1})
+                         + torch::arange(KV, i64).view({1, KV, 1}) * (PAGE * D) + torch::arange(D, i64).view({1, 1, D});
+        torch::Tensor keys, values;
+        if (global) {
+            const auto n = flat.index({index}).to(torch::kFloat32);
+            const auto x = n * f.k_norm.to(torch::kFloat32);
+            const auto angle = torch::arange(lo, hi + 1, i64).to(torch::kFloat32).unsqueeze(1) * f.inv_freq.unsqueeze(0);
+            const auto c = angle.cos().unsqueeze(1), sn = angle.sin().unsqueeze(1);
+            const auto a = x.narrow(2, 0, 256), b = x.narrow(2, 256, 256);
+            keys = torch::cat({a * c - b * sn, b * c + a * sn}, 2).to(torch::kBFloat16).to(torch::kFloat32);
+            values = n;
+        } else {
+            keys = flat.index({index}).to(torch::kFloat32);
+            values = flat.index({index + KV * PAGE * D}).to(torch::kFloat32);
+        }
+        keys = keys.repeat_interleave(16 / KV, 1);
+        values = values.repeat_interleave(16 / KV, 1);
+        const auto key_pos = torch::arange(lo, hi + 1, i64);
+        for (int t0 = first; t0 < first + count; t0 += 256) {
+            const int n = std::min(256, first + count - t0);
+            std::vector<std::int64_t> qlo(static_cast<std::size_t>(n)), qhi(static_cast<std::size_t>(n));
+            for (int i = 0; i < n; ++i) {
+                const int pos = s.positions[static_cast<std::size_t>(t0 + i)];
+                qlo[static_cast<std::size_t>(i)] = global ? 0 : std::max(0, pos - (kWindow - 1));
+                qhi[static_cast<std::size_t>(i)] = global ? pos : s.visible[static_cast<std::size_t>(t0 + i)];
+            }
+            const auto qa = torch::tensor(qlo, torch::kInt64).to(dev).unsqueeze(1);
+            const auto qb = torch::tensor(qhi, torch::kInt64).to(dev).unsqueeze(1);
+            const auto allowed = key_pos.unsqueeze(0).ge(qa).logical_and(key_pos.unsqueeze(0).le(qb));
+            auto scores = torch::einsum("thd,shd->hts", {q.narrow(0, t0, n).to(torch::kFloat32), keys});
+            scores = scores.masked_fill(allowed.logical_not().unsqueeze(0), -std::numeric_limits<float>::infinity());
+            out.narrow(0, t0, n).copy_(torch::einsum("hts,shd->thd", {torch::softmax(scores, -1), values}));
+        }
+    }
+    return out;
+}
+
+double max_diff(const torch::Tensor& a, const torch::Tensor& b) {
+    return (a.to(torch::kFloat32) - b.to(torch::kFloat32)).abs().max().item<double>();
+}
+
+void compare(const std::string& what, const torch::Tensor& got, const torch::Tensor& old_kernel, const torch::Tensor& want) {
+    const auto diff = (got.to(torch::kFloat32) - want).abs();
+    const double max_abs = diff.max().item<double>();
+    const double mean_abs = diff.mean().item<double>();
+    const double scale = want.abs().mean().item<double>();
+    const bool finite = torch::isfinite(got).all().item<bool>();
+    // The output is bf16: one rounding step is 2^-8 of the value. On average
+    // the kernel must stay within that of the reference, and never 2e-2 off.
+    const bool ok = finite && max_abs < 2e-2 && mean_abs < 0.004 * scale + 2e-4;
+    if (!ok) ++failures;
+    std::printf("%-36s %s  max|d| %.2e  mean|d| %.2e  (simple kernel: max|d| %.2e)  mean|ref| %.3f%s\n", what.c_str(),
+                ok ? "ok  " : "FAIL", max_abs, mean_abs, max_diff(old_kernel, want), scale, finite ? "" : "  NON-FINITE");
+}
+
+void run_case(const Fixture& f, const std::string& name, const Step& s, double q_scale, std::mt19937_64& rng) {
+    const auto step = upload(s, f.tables);
+    const auto T = static_cast<std::int64_t>(s.positions.size());
+    const auto opts = f.pool.options();
+    torch::manual_seed(rng());
+    const auto qs = (torch::randn({T, 16, 256}, opts.dtype(torch::kFloat32)) * q_scale).to(torch::kBFloat16);
+    const auto qg = (torch::randn({T, 16, 512}, opts.dtype(torch::kFloat32)) * q_scale).to(torch::kBFloat16);
+    compare(name + " sliding",
+            attention_sliding(qs, f.pool, kSlidingGroup, kSlidingSlot, step, kWindow),
+            attention_sliding_reference(qs, f.pool, kSlidingGroup, kSlidingSlot, step, kWindow),
+            emulate(f, s, qs, false));
+    compare(name + " global",
+            attention_global(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, step),
+            attention_global_reference(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, step),
+            emulate(f, s, qg, true));
+}
+
+template <typename Fn>
+double time_ms(Fn&& fn, int reps) {
+    fn();
+    auto stream = at::cuda::getCurrentCUDAStream();
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    cudaEventRecord(a, stream);
+    for (int i = 0; i < reps; ++i) fn();
+    cudaEventRecord(b, stream);
+    cudaEventSynchronize(b);
+    float ms = 0.f;
+    cudaEventElapsedTime(&ms, a, b);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    return ms / reps;
+}
+
+void time_case(const Fixture& f, const std::string& name, const Step& s, int reps) {
+    const auto step = upload(s, f.tables);
+    const auto T = static_cast<std::int64_t>(s.positions.size());
+    const auto opts = f.pool.options();
+    const auto qs = (torch::randn({T, 16, 256}, opts.dtype(torch::kFloat32)) * 0.06).to(torch::kBFloat16);
+    const auto qg = (torch::randn({T, 16, 512}, opts.dtype(torch::kFloat32)) * 0.04).to(torch::kBFloat16);
+    const double s_new = time_ms([&] { (void)attention_sliding(qs, f.pool, kSlidingGroup, kSlidingSlot, step, kWindow); }, reps);
+    const double s_ref = time_ms([&] { (void)attention_sliding_reference(qs, f.pool, kSlidingGroup, kSlidingSlot, step, kWindow); }, reps);
+    const double g_new = time_ms([&] { (void)attention_global(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, step); }, reps);
+    const double g_ref = time_ms([&] { (void)attention_global_reference(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, step); }, reps);
+    std::printf("%-30s sliding %8.3f ms (reference %8.3f, %5.1fx)   global %8.3f ms (reference %8.3f, %5.1fx)\n",
+                name.c_str(), s_new, s_ref, s_ref / s_new, g_new, g_ref, g_ref / g_new);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const int index = argc > 1 ? std::stoi(argv[1]) : 0;
+    const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(index));
+    const c10::cuda::CUDAGuard guard(device);
+    torch::NoGradGuard no_grad;
+    if (!attention_tensor_cores_supported(device)) {
+        std::fprintf(stderr, "this card cannot run the tensor-core kernels\n");
+        return 2;
+    }
+    std::mt19937_64 rng(20261016);
+    torch::manual_seed(7);
+    Fixture f;
+    // Unit-scale keys and values, as the cache holds (n has unit RMS).
+    f.pool = torch::randn({kPoolPages, 5, kRegion}, torch::TensorOptions().device(device).dtype(torch::kBFloat16));
+    std::vector<std::int32_t> tables(static_cast<std::size_t>(6 * kRows * kMaxPages));
+    std::uniform_int_distribution<std::int32_t> page(0, kPoolPages - 1);
+    for (auto& t : tables) t = page(rng);
+    f.host_tables = tables;
+    f.tables = torch::tensor(tables, torch::kInt32).view({6, kRows, kMaxPages}).to(device);
+    f.k_norm = (1.0 + 0.2 * torch::randn({512}, torch::TensorOptions().device(device))).to(torch::kBFloat16);
+    // Proportional RoPE: 64 of the 256 pairs rotate.
+    std::vector<float> inv(256, 0.f);
+    for (int p = 0; p < 64; ++p) inv[static_cast<std::size_t>(p)] = static_cast<float>(std::pow(1e6, -2.0 * p / 512.0));
+    f.inv_freq = torch::tensor(inv).to(device);
+
+    // Decodes: one token per sequence at assorted positions (split key ranges).
+    for (const double q_scale : {0.04, 0.3}) {
+        const std::string tag = q_scale < 0.1 ? " (soft)" : " (sharp)";
+        for (const int B : {1, 3, 16}) {
+            Step s;
+            const int positions[] = {0, 5, 63, 64, 1023, 1024, 1500, 4095, 8191, 9000, 17, 2047, 777, 3333, 6000, 10000};
+            for (int b = 0; b < B; ++b) s.add_run(b, positions[(b * 5 + B) % 16], 1);
+            run_case(f, "decode B=" + std::to_string(B) + tag, s, q_scale, rng);
+        }
+        // A prompt step: one sequence's chunk with an image inside, a second
+        // chunk deep in its context, and decodes of other sequences.
+        {
+            Step s;
+            s.add_run(0, 0, 700, 100, 380);
+            s.add_run(1, 5000, 333, 5100, 5300);
+            s.add_run(2, 8000, 1);
+            s.add_run(3, 12, 1);
+            s.add_run(4, 2040, 9);
+            run_case(f, "mixed prompt step" + tag, s, q_scale, rng);
+        }
+        {
+            Step s;
+            s.add_run(5, 6144, 2048);
+            run_case(f, "prompt 2048 at 6144" + tag, s, q_scale, rng);
+        }
+    }
+
+    std::printf("\ntimes (mean of 10):\n");
+    {
+        Step s;
+        s.add_run(0, 8191, 1);
+        time_case(f, "decode B=1 at 8K", s, 10);
+    }
+    {
+        Step s;
+        for (int b = 0; b < 16; ++b) s.add_run(b, 8191 - b * 37, 1);
+        time_case(f, "decode B=16 at 8K", s, 10);
+    }
+    {
+        Step s;
+        s.add_run(0, 0, 2048);
+        time_case(f, "prompt 2048 at 0", s, 10);
+    }
+    {
+        Step s;
+        s.add_run(5, 6144, 2048);
+        time_case(f, "prompt 2048 at 6144", s, 10);
+    }
+    std::printf("\n%s\n", failures ? "FAILED" : "all agree");
+    return failures ? 1 : 0;
+}

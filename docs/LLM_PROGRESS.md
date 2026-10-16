@@ -286,6 +286,35 @@ thinking (reasoning_content plus the answer). Single stream: first token
 - Not yet: CMYK JPEG (refused), the `llm[]` status entry for the bot,
   admission holding its reservation while an encode runs (§4.3 step 4;
   encodes run before admission for now).
+- The VM pins the tower on the 5070 (`pinned = gemma4-vision`): it is
+  prepared at boot (10 s: a whole-file SHA-256 for the pool key, then the
+  encoder identity, both single-threaded on this CPU), so no request pays it.
+
+## Step 5, first kernels: attention (2026-10-16)
+
+- **Tensor-core paged attention** (`gemma4_attention.cu`, §7 items 1-2):
+  bf16 mma.sync with fp32 online softmax, KV tiles read straight from the
+  pool into XOR-swizzled shared memory. A block owns one KV head and a query
+  tile of (token, query head) rows, so one tile load serves the GQA group: 4
+  tokens × 8 heads on a global layer, 32 × 2 on a sliding one; global keys
+  formed once per tile as RoPE(n · k_norm) in bf16, V = n. Decode steps run
+  one token a tile with the key range split over blocks and a log-sum-exp
+  combine (graph-safe: the split count follows the batch bucket). The simple
+  kernels remain as `attention_*_reference`.
+- `tools/gemma4_attention_check.cpp`: against the verified reference
+  forward's arithmetic (keys as the bf16 cache holds them, fp32 softmax),
+  every case within 1.6e-2 max and one bf16 step on average (decodes at
+  0-10,000, a mixed step with an image span, 2,048 tokens at 6,144; soft and
+  sharp attention). The simple kernel was up to 6.8e-2 off on global layers
+  (its keys stay fp32).
+- `gemma4_engine_check` with a 7,689-token prompt added: 64/64 greedy tokens
+  agree on it; the short cases 31/31, 10/64 then the known near-tie, 64/64.
+- Times on the 3090 Ti (one layer): decode at 8K 0.023 ms sliding, 0.092 ms
+  global (5.5× and 17×); 2,048 prompt tokens at 6,144: 0.83 ms sliding,
+  23.4 ms global (12.6× and 6.1×; global about 20 TFLOPS, a quarter of peak).
+- End to end, 7,689-token prompt: **decode 46.5 → 98-101 tok/s**; first token
+  14.2 → 10.2 s. Attention is now about 0.35 s of that prompt read: the
+  rest is the next target.
 
 ## Open items
 

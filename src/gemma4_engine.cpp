@@ -364,9 +364,13 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
     std::vector<std::int32_t> tables(static_cast<std::size_t>(kGroups * config_.slots * max_pages), -1);
     std::vector<std::int64_t> image_rows, sample_rows;
     std::vector<torch::Tensor> image_parts;
+    std::vector<std::pair<std::int32_t, std::int32_t>> runs;   // each part's tokens, for the attention tiles
+    bool prompt_part = false;
     std::int64_t at = 0;
     for (const auto& p : parts) {
         auto& s = *p.s;
+        runs.emplace_back(static_cast<std::int32_t>(at), static_cast<std::int32_t>(p.to - p.from));
+        prompt_part = prompt_part || p.to - p.from > 1;
         for (int g = 0; g < kGroups; ++g) {
             const auto& table = kv_.page_table(s.slot, g);
             std::copy(table.begin(), table.end(),
@@ -412,6 +416,13 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
     batch.attention.rows = to_device(rows, torch::kInt32);
     batch.attention.visible_end = to_device(visible, torch::kInt32);
     batch.attention.page_tables = torch::from_blob(tables.data(), {kGroups, config_.slots, max_pages}, torch::kInt32).to(device, true);
+    // Decodes alone run one token per tile; prompt tokens share tiles.
+    if (prompt_part) {
+        auto global_tiles = attention_tiles(runs, kGlobalTileTokens);
+        auto sliding_tiles = attention_tiles(runs, kSlidingTileTokens);
+        batch.attention.global_tiles = to_device(global_tiles, torch::kInt32).view({-1, 2});
+        batch.attention.sliding_tiles = to_device(sliding_tiles, torch::kInt32).view({-1, 2});
+    }
     batch.sample_rows = to_device(sample_rows, torch::kInt64);
     if (!image_rows.empty()) {
         batch.image_rows = to_device(image_rows, torch::kInt64);

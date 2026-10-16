@@ -1768,8 +1768,11 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             const std::string current_stamp = e->file_version->token();
             const bool stamp_exact = row && fvit != row->extras.end() && fvit->second == current_stamp;
             // The same file on a dataset mounted again (only the device moved): the digest stands, and
-            // the row is stamped with the device it has now (below, on a full hit).
+            // the row is stamped with the device it has now (below, on a full hit). Only where the
+            // filesystem keeps nanosecond times: with whole seconds (FAT, old ext4 inodes) another
+            // filesystem mounted on the same folder can show a different file with every field equal.
             const bool remounted = row && fvit != row->extras.end() && !stamp_exact &&
+                e->file_version->changed.tv_nsec != 0 &&
                 stamp_without_device(fvit->second) == stamp_without_device(current_stamp);
             const bool schema_ok = row && vit != row->extras.end() && vit->second == "3" &&
                 (stamp_exact || remounted);
@@ -1867,7 +1870,20 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     // is not fully cached it goes on to process_entry, which
                     // writes a complete v3 row itself, and writing here too
                     // would append a second line for the same file.
-                    if (migrate || remounted) cache->put(fingerprint_row(*e));
+                    //
+                    // Onto the row as it is, not a fresh one: fingerprint_row
+                    // knows only the registry's own fields, and the row also
+                    // carries what others stored for the same bytes -- the
+                    // dispatcher's SDXL payload digests, an Unknown's "why".
+                    // A fresh row dropped those on every remount, so every
+                    // reboot cost each checkpoint its digests and sent each
+                    // Unknown back through a header read.
+                    if (migrate || remounted) {
+                        FpRow stamped = *row;
+                        for (auto& [key, value] : fingerprint_row(*e).extras)
+                            stamped.extras[key] = std::move(value);
+                        cache->put(stamped);
+                    }
                     // ANNOUNCE IT NOW. A cache hit is Ready the instant it is
                     // scanned, but only process_entry ever published
                     // ModelReady, so a connected bot learned nothing about a
@@ -1951,9 +1967,13 @@ void ModelRegistry::hasher_loop() {
             q_cv_.wait(lock, [&]{ return stopping_ || !queue_.empty(); });
             // Stop with work still queued. Waiting for an empty queue made
             // shutdown hash the whole backlog first — a re-hash of the LoRA
-            // tier is days of work, so systemd killed the daemon at its stop
-            // timeout instead. Whatever is left is found again by the next
-            // start's discovery walk; nothing is lost by dropping it here.
+            // tier is hours of work, so systemd killed the daemon at its stop
+            // timeout instead. Whatever is dropped here (from the walk, the
+            // watcher, a rename or a retry) has no row at its current
+            // version, so the next start's walk queues it again. A file a
+            // hasher is already in is finished first: the full hash has no
+            // cancel point, so the join waits out at most one file per
+            // hasher.
             if (stopping_) return;
             e = std::move(queue_.front());
             queue_.pop_front();
@@ -2242,7 +2262,16 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                          first ? *first : std::string{});
         }
         if (work.sha256.empty()) {
-            const auto hashes = compute_safetensors_hashes(work.path);
+            // Polled once per 8 MiB read, so a shutdown is not held behind a
+            // multi-GB file on slow storage.
+            const auto stopping = [this](std::uintmax_t, std::uintmax_t) {
+                return !stopping_.load(std::memory_order_acquire);
+            };
+            const auto hashes = compute_safetensors_hashes(work.path, 8 * 1024 * 1024, stopping);
+            // Cut off by shutdown: no verdict on the file, so nothing is
+            // marked failed or withdrawn from the bots. The next start finds
+            // no row at this version and hashes it again.
+            if (!hashes && stopping_.load(std::memory_order_acquire)) return;
             if (!hashes || hashes->sha256_full.empty() || hashes->file_version != *before)
                 throw std::runtime_error("full content hashing failed");
             work.sha256 = hashes->sha256_full;

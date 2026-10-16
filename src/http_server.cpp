@@ -7986,10 +7986,33 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // The CPU figure is an ESTIMATE (see cpu_meter.hpp): the stage's
         // registered thread plus the pool work it drove, split per package
         // by on-CPU time. Absent -- NULL -- when nothing was attributed.
+        // One measured share over the row's real exclusive intervals. A batch
+        // and interleaved LoRA work partition the same energy using cumulative
+        // fractions, so rounding cannot manufacture another full-card charge.
+        const auto energy_for = [&](const auto& meter) -> std::optional<std::int64_t> {
+            std::uint64_t total = 0;
+            if (ev.duration_ms < 0) {
+                if (const auto value = meter(ev.started_at_ms, ev.ended_at_ms)) total = *value;
+                else return std::nullopt;
+            } else {
+                if (ev.intervals.empty()) return std::nullopt;
+                for (const auto& [a, b] : ev.intervals) {
+                    const auto value = meter(a, b);
+                    if (!value) return std::nullopt;  // incomplete coverage is not zero consumption
+                    total += *value;
+                }
+            }
+            if (ev.share_total == 0 || ev.share_end > ev.share_total || ev.share_begin > ev.share_end)
+                return std::nullopt;
+            return static_cast<std::int64_t>(
+                static_cast<__uint128_t>(total) * ev.share_end / ev.share_total -
+                static_cast<__uint128_t>(total) * ev.share_begin / ev.share_total);
+        };
+        const auto& cpu_key = ev.cpu_meter_key.empty() ? ev.stage_id : ev.cpu_meter_key;
         const auto& cpu = foxburrow::CpuMeter::instance();
-        if (const auto cpu_uj = cpu.energy_uj_between(ev.stage_id, ev.started_at_ms, ev.ended_at_ms))
+        if (const auto cpu_uj = energy_for([&](auto a, auto b) { return cpu.energy_uj_between(cpu_key, a, b); }))
             f["cpu_energy_uj"] = *cpu_uj;
-        if (const int cpu_cap = cpu.power_cap_w(ev.stage_id); cpu_cap > 0)
+        if (const int cpu_cap = cpu.power_cap_w(cpu_key); cpu_cap > 0)
             f["cpu_power_limit_w"] = cpu_cap;
         if (ev.gpu_index < 0) {
             // CPU-lane prep stages (off-GPU bake/load) used no card — tag the row CPU so
@@ -8013,7 +8036,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             // queue_stages, when the card could not be metered; never
             // zero-filled, so old rows and unmetered rows read as "not
             // measured" rather than "drew nothing".
-            if (const auto uj = g.energy_uj_between(ev.started_at_ms, ev.ended_at_ms))
+            if (const auto uj = energy_for([&](auto a, auto b) { return g.energy_uj_between(a, b); }))
                 f["gpu_energy_uj"] = *uj;
             if (const int cap = g.power_limit_watts(); cap > 0)
                 f["gpu_power_limit_w"] = cap;
@@ -8033,7 +8056,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         }
         f["started_at_ms"] = ev.started_at_ms;
         f["ended_at_ms"]   = ev.ended_at_ms;
-        f["duration_ms"]   = ev.ended_at_ms - ev.started_at_ms;
+        f["duration_ms"]   = ev.duration_ms >= 0 ? ev.duration_ms : ev.ended_at_ms - ev.started_at_ms;
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f);
     });
     bus.subscribe<JobDone>([frame_for](const JobDone& ev) {

@@ -20,6 +20,7 @@
 #include "foxburrow/host_warmer.hpp"       // the bot's cache map + readiness hints
 #include "foxburrow/model_loader_gate.hpp" // was reaching us via cache.hpp, now deleted
 #include "foxburrow/sdxl_components.hpp"
+#include "foxburrow/cpu_meter.hpp"
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_LORA / BAKE_LORA timing)
 #include "foxburrow/lora_bake.hpp"
 #include "foxburrow/gpus.hpp"
@@ -1568,8 +1569,10 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                         try {
                             ModelPool::TransactionAttach attach(transaction);
                             if (load_context.active)
-                                set_stage_load_context(load_context.job_id, load_context.stage_id,
-                                                       load_context.gpu_index, load_context.attempt_id);
+                                set_stage_load_context(load_context.job_id,
+                                    load_context.stage_id + "#lora" + std::to_string(i), -1,
+                                    load_context.attempt_id);
+                            CpuMeter::Scope cpu(stage_load_stage_id());
                             const auto& lora = resolved_loras[i];
                             masters[i] = lora_master_handle(lora.source.path, "sdxl", lora.name, false,
                                 std::optional<FileContentIdentity>{lora.source});
@@ -2059,8 +2062,10 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
                     try {
                         ModelPool::TransactionAttach attach(transaction);
                         if (load_context.active)
-                            set_stage_load_context(load_context.job_id, load_context.stage_id,
-                                                   load_context.gpu_index, load_context.attempt_id);
+                            set_stage_load_context(load_context.job_id,
+                                load_context.stage_id + "#lora" + std::to_string(i), -1,
+                                load_context.attempt_id);
+                        CpuMeter::Scope cpu(stage_load_stage_id());
                         loras_resolved[i] = {lora_master(lora_paths[i], want_arch, loras_kept[i].name), loras_kept[i].scale};
                     } catch (...) { failures[i] = std::current_exception(); }
                     if (load_context.active) clear_stage_load_context();

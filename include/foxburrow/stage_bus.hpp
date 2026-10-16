@@ -79,6 +79,28 @@ void publish_stage_timing(const std::string& stage_id, const std::string& job_id
 // ms + the true wall start) that previously existed only in the [gpu-N] "billed" log line.
 struct StageTimingRecord;
 void publish_stage_timing(const StageTimingRecord& rec);
+std::size_t stage_timing_checkpoint();
+StageTimingRecord exclusive_stage_timing(StageTimingRecord rec, std::size_t checkpoint);
+void set_stage_timing_members(std::vector<std::pair<std::string, std::string>> members);
+
+// Records an actual execution attempt on success AND exception unwinding.
+// Nested load/transfer rows keep their own intervals; this scope owns the rest.
+class StageTimingScope {
+public:
+    StageTimingScope(std::string stage_id, std::string job_id, int gpu_index,
+                     StageKind kind, std::string model);
+    ~StageTimingScope();
+    StageTimingScope(const StageTimingScope&) = delete;
+    StageTimingScope& operator=(const StageTimingScope&) = delete;
+    void finish();
+private:
+    std::string stage_id_, job_id_, model_;
+    int gpu_index_;
+    StageKind kind_;
+    std::int64_t began_, load0_, wait0_, alloc0_, contended0_ = 0;
+    std::size_t checkpoint_;
+    bool finished_ = false;
+};
 // A running training segment's progress; a no-op without an event bus.
 struct TrainProgress;
 void publish_train_progress(const TrainProgress& progress);
@@ -179,6 +201,7 @@ private:
     StageKind    kind_;
     std::string  model_;
     std::int64_t start_ms_;
+    std::size_t timing_checkpoint_ = 0;
     std::int64_t excl_snap_  = 0;   // nested-exclusion counter at ctor
     std::uint64_t h2d_snap_  = 0;   // per-thread H2D byte counter at ctor
     std::int64_t alloc_snap_ = 0;   // stage alloc-overlay ms at ctor
@@ -218,6 +241,7 @@ private:
     bool         active_;
     std::vector<std::pair<std::string, std::size_t>> loras_;
     std::int64_t start_ms_;
+    std::size_t timing_checkpoint_ = 0;
     std::int64_t excl_snap_ = 0;   // nested-exclusion counter at ctor (symmetry with ComponentLoadScope)
     // Overlay-twin snapshots, same roles as ComponentLoadScope's four.
     std::uint64_t h2d_snap_        = 0;   // per-thread H2D byte counter at ctor

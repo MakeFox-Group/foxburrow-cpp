@@ -2,6 +2,7 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/stage.hpp"
+#include "foxburrow/gpus.hpp"
 #include "foxburrow/tensor_transfer.hpp"
 
 #include "foxburrow/event_bus.hpp"
@@ -46,6 +47,8 @@ void set_stage_bus_event_bus(EventBus* bus) {
 // whole stage run; cleared after.
 namespace {
 thread_local std::string  t_load_job_id;
+thread_local std::vector<std::pair<std::int64_t, std::int64_t>> t_timed_intervals;
+thread_local std::vector<std::pair<std::string, std::string>> t_timing_members;
 thread_local std::uint64_t t_load_attempt_id = 0;
 thread_local std::string  t_load_stage_id;
 thread_local int          t_load_gpu_index = -1;
@@ -101,6 +104,8 @@ StageLoadContext current_stage_load_context() {
 }
 
 void set_stage_load_context(const std::string& job_id, const std::string& stage_id, int gpu_index, std::uint64_t attempt_id) {
+    t_timed_intervals.clear();
+    t_timing_members.clear();
     t_load_attempt_id = attempt_id;
     t_load_job_id    = job_id;
     t_load_stage_id  = stage_id;
@@ -131,6 +136,8 @@ std::uint64_t stage_load_attempt_id() {
 }
 
 void clear_stage_load_context() {
+    t_timed_intervals.clear();
+    t_timing_members.clear();
     t_load_attempt_id = 0;
     t_load_active = false;
     t_load_job_id.clear();
@@ -271,17 +278,99 @@ TrainCoverScope::~TrainCoverScope() {
     cover.touched_ms = now;
 }
 
+std::size_t stage_timing_checkpoint() { return t_timed_intervals.size(); }
+
+void set_stage_timing_members(std::vector<std::pair<std::string, std::string>> members) {
+    t_timing_members = std::move(members);
+}
+
+StageTimingRecord exclusive_stage_timing(StageTimingRecord rec, std::size_t checkpoint) {
+    rec.ended_at_ms = std::max(rec.started_at_ms, rec.ended_at_ms);
+    std::vector<std::pair<std::int64_t, std::int64_t>> children;
+    for (auto i = checkpoint; i < t_timed_intervals.size(); ++i) {
+        const auto [a, b] = t_timed_intervals[i];
+        if (b > rec.started_at_ms && a < rec.ended_at_ms)
+            children.emplace_back(std::max(a, rec.started_at_ms), std::min(b, rec.ended_at_ms));
+    }
+    std::sort(children.begin(), children.end());
+    auto cursor = rec.started_at_ms;
+    rec.intervals.clear();
+    for (const auto& [a, b] : children) {
+        if (a > cursor) rec.intervals.emplace_back(cursor, a);
+        cursor = std::max(cursor, b);
+    }
+    if (cursor < rec.ended_at_ms) rec.intervals.emplace_back(cursor, rec.ended_at_ms);
+    rec.duration_ms = 0;
+    for (const auto& [a, b] : rec.intervals) rec.duration_ms += b - a;
+    return rec;
+}
+
 void publish_stage_timing(const std::string& stage_id, const std::string& job_id, int gpu_index,
                           StageKind kind, const std::string& model,
                           std::int64_t started_at_ms, std::int64_t ended_at_ms) {
-    if (EventBus* bus = current_event_bus()) {
-        bus->publish(StageTimingRecord{stage_id, job_id, gpu_index, kind, model,
-                                       started_at_ms, ended_at_ms});
+    publish_stage_timing(StageTimingRecord{stage_id, job_id, gpu_index, kind, model,
+                                         started_at_ms, ended_at_ms});
+}
+
+void publish_stage_timing(const StageTimingRecord& source) {
+    auto rec = source;
+    if (rec.duration_ms < 0) {
+        rec.duration_ms = std::max<std::int64_t>(0, rec.ended_at_ms - rec.started_at_ms);
+        if (rec.duration_ms > 0) rec.intervals.emplace_back(rec.started_at_ms, rec.ended_at_ms);
+    }
+    if (t_load_active && rec.job_id == t_load_job_id)
+        t_timed_intervals.insert(t_timed_intervals.end(), rec.intervals.begin(), rec.intervals.end());
+    if (rec.cpu_meter_key.empty()) rec.cpu_meter_key = rec.stage_id;
+    if (auto* bus = current_event_bus()) {
+        if (t_timing_members.empty() || rec.job_id != t_load_job_id) {
+            bus->publish(rec);
+        } else {
+            // The whole execution, including its loads, belongs to every member.
+            // Divide energy, not latency: each member experienced the full span.
+            const auto begin = rec.share_begin, end = rec.share_end, total = rec.share_total;
+            for (std::size_t i = 0; i < t_timing_members.size(); ++i) {
+                rec.stage_id = t_timing_members[i].first;
+                rec.job_id = t_timing_members[i].second;
+                rec.share_begin = begin * t_timing_members.size() + (end - begin) * i;
+                rec.share_end = rec.share_begin + end - begin;
+                rec.share_total = total * t_timing_members.size();
+                bus->publish(rec);
+            }
+        }
     }
 }
 
-void publish_stage_timing(const StageTimingRecord& rec) {
-    if (EventBus* bus = current_event_bus()) bus->publish(rec);
+StageTimingScope::StageTimingScope(std::string stage_id, std::string job_id, int gpu_index,
+                                  StageKind kind, std::string model)
+    : stage_id_(std::move(stage_id)), job_id_(std::move(job_id)), model_(std::move(model)),
+      gpu_index_(gpu_index), kind_(kind), began_(now_utc_ms()), load0_(stage_load_total_ms()),
+      wait0_(stage_vram_wait_ms()), alloc0_(stage_alloc_ms()), checkpoint_(stage_timing_checkpoint()) {
+    if (gpu_index_ >= 0 && Gpus::initialised())
+        contended0_ = Gpus::instance().lane(gpu_index_).card().contended_ms();
+}
+
+StageTimingScope::~StageTimingScope() {
+    try { finish(); }
+    catch (const std::exception& e) {
+        try { spdlog::error("[accounting] stage {} could not be recorded: {}", stage_id_, e.what()); }
+        catch (...) {}
+    } catch (...) {}
+}
+
+void StageTimingScope::finish() {
+    if (finished_) return;
+    finished_ = true;
+    const auto kind = stage_kind_or(kind_);
+    auto rec = exclusive_stage_timing(StageTimingRecord{stage_id_, job_id_, gpu_index_, kind,
+        stage_compute_model_or(kind, model_), began_, now_utc_ms()}, checkpoint_);
+    rec.load_ms = std::max<std::int64_t>(0, stage_load_total_ms() - load0_);
+    rec.vram_wait_ms = std::max<std::int64_t>(0, stage_vram_wait_ms() - wait0_);
+    rec.alloc_ms = std::max<std::int64_t>(0, stage_alloc_ms() - alloc0_);
+    if (gpu_index_ >= 0 && Gpus::initialised())
+        rec.overlap_ms = std::clamp<std::int64_t>(
+            Gpus::instance().lane(gpu_index_).card().contended_ms() - contended0_,
+            0, rec.ended_at_ms - rec.started_at_ms);
+    publish_stage_timing(rec);
 }
 
 void publish_train_progress(const TrainProgress& progress) {
@@ -339,6 +428,7 @@ LoraBakeScope::LoraBakeScope(std::vector<std::pair<std::string, std::size_t>> lo
     t_lora_read_gate = true;   // an in-bake delta read would accrue here (currently unfed — see header)
     if (!active_) return;
     start_ms_  = now_utc_ms();
+    timing_checkpoint_ = stage_timing_checkpoint();
     excl_snap_ = t_nested_billed_ms;
     // Overlay-twin snapshots, symmetric with ComponentLoadScope's ctor: the
     // dtor claims this bake window's alloc/h2d so the ENCLOSING scope — whose
@@ -395,39 +485,38 @@ LoraBakeScope::~LoraBakeScope() {
         t_nested_h2d      += (t_h2d_bytes - h2d_snap_) - nested_h2d;
     }
     const std::int64_t read_ms  = std::min((read_us + 500) / 1000, total);
-    const std::int64_t merge_ms = (total > read_ms) ? (total - read_ms) : 0;
     EventBus* bus = current_event_bus();
     if (!bus || loras_.empty()) return;
 
-    // ONE LOAD_LORA + BAKE_LORA row PER LoRA (model = a single short name) so the bot's
-    // queue_stages.model varchar(128) can never overflow on a big stack. The bake isn't literally
-    // per-LoRA — the delta READ is the up-front sequential prefetch and the MERGE is a single fused
-    // per-component pass over the whole stack — so we attribute both totals across LoRAs by each one's
-    // delta-byte share: the summed durations are EXACT, the per-LoRA split is proportional (a fair proxy,
-    // since read and merge both scale with delta size). Each LoRA's [read | merge] block is laid out
-    // sequentially across [start, now] so the synthesised rows never overlap.
-    std::size_t total_bytes = 0;
+    // Reads and merges are interleaved: retain their real common window and
+    // divide its energy by the measured read/merge duration and LoRA byte share.
+    // Never manufacture sequential windows over unrelated power measurements.
+    auto base = exclusive_stage_timing(StageTimingRecord{t_load_stage_id, t_load_job_id,
+        t_load_gpu_index, StageKind::BAKE_LORA, {}, start_ms_, end_ms}, timing_checkpoint_);
+    const auto measured = base.duration_ms;
+    std::uint64_t total_bytes = 0;
     for (const auto& l : loras_) total_bytes += l.second;
-    std::int64_t cursor = start_ms_, read_acc = 0, merge_acc = 0;
-    for (std::size_t i = 0; i < loras_.size(); ++i) {
-        const bool last = (i + 1 == loras_.size());
-        const double share = total_bytes ? static_cast<double>(loras_[i].second) / total_bytes
-                                          : 1.0 / static_cast<double>(loras_.size());
-        // The last LoRA absorbs the rounding remainder so the per-LoRA durations sum to the exact totals.
-        const std::int64_t r = last ? (read_ms  - read_acc)
-                                    : static_cast<std::int64_t>(read_ms  * share + 0.5);
-        const std::int64_t m = last ? (merge_ms - merge_acc)
-                                    : static_cast<std::int64_t>(merge_ms * share + 0.5);
-        read_acc += r; merge_acc += m;
-        const std::int64_t ld_start = cursor;
-        const std::int64_t bk_start = ld_start + r;
-        cursor = bk_start + m;
-        if (r > 0)
-            bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
-                         StageKind::LOAD_LORA, loras_[i].first, ld_start, bk_start});
-        if (m > 0)
-            bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
-                         StageKind::BAKE_LORA, loras_[i].first, bk_start, cursor});
+    std::uint64_t offset = 0;
+    const auto weights = total_bytes ? total_bytes : loras_.size();
+    const auto reads = std::min<std::int64_t>(read_ms, measured);
+    for (const auto& lora : loras_) {
+        const auto weight = total_bytes ? lora.second : 1;
+        const auto emit = [&](StageKind kind, std::int64_t from, std::int64_t to) {
+            if (to <= from || measured <= 0) return;
+            auto rec = base;
+            rec.kind = kind;
+            rec.model = lora.first;
+            rec.share_begin = offset * measured + weight * from;
+            rec.share_end = offset * measured + weight * to;
+            rec.share_total = weights * measured;
+            rec.duration_ms = static_cast<std::int64_t>(
+                (static_cast<__uint128_t>(measured) * rec.share_end / rec.share_total) -
+                (static_cast<__uint128_t>(measured) * rec.share_begin / rec.share_total));
+            publish_stage_timing(rec);
+        };
+        emit(StageKind::LOAD_LORA, 0, reads);
+        emit(StageKind::BAKE_LORA, reads, measured);
+        offset += weight;
     }
   } catch (...) {
     // Timing telemetry only — never worth aborting the process for.
@@ -438,6 +527,7 @@ ComponentLoadScope::ComponentLoadScope(StageKind kind, std::string model)
     : active_(t_load_active), kind_(kind), model_(std::move(model)), start_ms_(0) {
     if (!active_) return;
     start_ms_        = now_utc_ms();
+    timing_checkpoint_ = stage_timing_checkpoint();
     excl_snap_       = t_nested_billed_ms;
     h2d_snap_        = t_h2d_bytes;
     alloc_snap_      = t_alloc_ms;
@@ -521,23 +611,12 @@ ComponentLoadScope::~ComponentLoadScope() {
                                                   nested)
                                     : std::string{});
         }
-        if (EventBus* bus = current_event_bus()) {
-            // With nested work excluded, the row's window is SYNTHESISED: real start, end at
-            // start+net, so the row's duration is the billed (load-only) figure — the same
-            // duration-over-placement trade emit_lora_apply_timing and the per-LoRA bake rows
-            // already make, because the wire has no separate duration field to carry net in.
-            // Known cost: the energy join (energy_uj_between over [started, ended]) is then
-            // approximate for a load row with a nested bake — the window can overlap the bake
-            // rows by up to the post-bake tail and misses the same amount at its real end.
-            // Durations, the billed figures, stay exact.
-            StageTimingRecord rec{t_load_stage_id, t_load_job_id, t_load_gpu_index,
-                                  kind_, model_, start_ms_, start_ms_ + net};
-            // wall_started_at_ms deliberately left unset: a load row's started_at_ms IS
-            // its real wall start (nesting only shortens the synthesised end), and the
-            // wire gate omits the field whenever it equals started_at_ms anyway.
-            rec.alloc_ms  = alloc_ms;             // this load's slice of the allocator overlay
-            rec.h2d_bytes = h2d_b;                // bytes this load moved host->device
-            bus->publish(rec);
+        if (current_event_bus()) {
+            auto rec = exclusive_stage_timing(StageTimingRecord{t_load_stage_id, t_load_job_id,
+                t_load_gpu_index, kind_, model_, start_ms_, end_ms}, timing_checkpoint_);
+            rec.alloc_ms = alloc_ms;
+            rec.h2d_bytes = h2d_b;
+            publish_stage_timing(rec);
         }
     } catch (...) {
         // Telemetry only — losing one timing row is strictly better than aborting

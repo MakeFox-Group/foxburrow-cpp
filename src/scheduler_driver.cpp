@@ -353,6 +353,12 @@ void SchedulerDriver::loop() {
         });
         for (auto& job : undecomposed) {
             try {
+                const auto timing_id = job->id() + "#prepare";
+                set_stage_load_context(job->id(), timing_id, -1, job->attempt_id());
+                struct ClearContext { ~ClearContext() { clear_stage_load_context(); } } clear_context;
+                CpuMeter::Scope cpu(timing_id);
+                StageTimingScope accounting(timing_id, job->id(), -1, StageKind::UNKNOWN,
+                                             job->primary_model().label);
                 StageDecomposerCtx ctx{job->id(), job->sched_class()};
                 auto stages = job->decompose(ctx);
                 if (wq.admit_stage_dag(*job, std::move(stages)))
@@ -1878,12 +1884,23 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 throw std::logic_error("scheduler selected an invalid runner");
             auto& card = Gpus::instance().lane(lane).card();
             std::string reason;
-            set_stage_load_context(stage->job_id(), stage->id(), lane, stage->attempt_id());
+            const auto prepare = [&](const std::shared_ptr<Stage>& candidate) {
+                // Placement preparation runs on the host, before the GPU claim.
+                // Its helpers must not bill GPU energy from unrelated running work.
+                set_stage_load_context(candidate->job_id(), candidate->id(), -1, candidate->attempt_id());
+                struct ClearContext { ~ClearContext() { clear_stage_load_context(); } } clear_context;
+                std::vector<std::pair<std::string, std::string>> members;
+                for (const auto& member : candidate->composite_members())
+                    members.emplace_back(member->id(), member->job_id());
+                set_stage_timing_members(std::move(members));
+                CpuMeter::Scope cpu(candidate->id());
+                StageTimingScope accounting(candidate->id(), candidate->job_id(), -1,
+                                             StageKind::UNKNOWN, candidate->model_ref().label);
+                candidate->prepare_for_claim(Gpus::instance().lane(lane));
+            };
             try {
-                stage->prepare_for_claim(Gpus::instance().lane(lane));
-                clear_stage_load_context();
+                prepare(stage);
             } catch (const std::exception& error) {
-                clear_stage_load_context();
                 if (cohort_claims.empty()) throw;
                 spdlog::warn("scheduler: SDXL cohort preparation failed; running width one: {}",
                              error.what());
@@ -1892,7 +1909,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 inputs = original_inputs;
                 cohort_claims.clear();
                 cohort_members.clear();
-                stage->prepare_for_claim(Gpus::instance().lane(lane));
+                prepare(stage);
             }
             // Revalidate and commit on the physical card before the runner can
             // observe this item. Every sibling lane sees this same claim.
@@ -1910,7 +1927,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 inputs = original_inputs;
                 cohort_claims.clear();
                 cohort_members.clear();
-                stage->prepare_for_claim(Gpus::instance().lane(lane));
+                prepare(stage);
                 claimed = card.try_claim_stage(
                     *stage, stage_policy_family(*owner, *stage), inputs,
                     Gpus::instance().lane(lane).split_slot(), reason);
@@ -1933,7 +1950,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 }
                 inputs = stage->retained_inputs(bus_);
                 try {
-                    stage->prepare_for_claim(Gpus::instance().lane(lane));
+                    prepare(stage);
                     claimed = card.try_claim_stage(
                         *stage, stage_policy_family(*owner, *stage), inputs,
                         Gpus::instance().lane(lane).split_slot(), reason);
@@ -1953,14 +1970,14 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 stage = original_stage;
                 inputs = original_inputs;
                 cohort_claims.clear();
-                stage->prepare_for_claim(Gpus::instance().lane(lane));
+                prepare(stage);
                 claimed = card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs,
                                                Gpus::instance().lane(lane).split_slot(), reason);
             }
             if (!claimed && cohort_claims.empty() && stage != original_stage) {
                 stage = original_stage;
                 inputs = original_inputs;
-                stage->prepare_for_claim(Gpus::instance().lane(lane));
+                prepare(stage);
                 claimed = card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs,
                                                Gpus::instance().lane(lane).split_slot(), reason);
             }
@@ -2096,11 +2113,10 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s,
         // and the CPU meter needs to know whose thread this is: its LOAD_LORA /
         // BAKE_LORA child rows carry this stage's id and get its CPU energy.
         CpuMeter::Scope _cpu(s->id());
+        StageTimingScope accounting(s->id(), s->job_id(), -1,
+            stage_kind_from_op_tag(s->op_tag()), s->model_ref().label);
         s->run(g, bus_);
-        // No publish_stage_timing for the prep stage itself: its pure-compute time is ~0 (the whole bake
-        // is billed to its LOAD_LORA + BAKE_LORA child rows by the LoraBakeScope during s->run), and
-        // "sdxl_bake" has no StageKind — a row would be a noise UNKNOWN (and a new kind would need a
-        // queue_stages ENUM migration). The bake fully surfaces via those child rows.
+        accounting.finish();
         clear_stage_load_context();
         wq.on_stage_complete(s->id());
     } catch (const HostCapacityUnavailable& e) {

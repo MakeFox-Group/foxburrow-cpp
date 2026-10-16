@@ -341,6 +341,7 @@ std::int64_t Gpu::contended_ms() const {
 void Gpu::note_run_begin() {
     std::lock_guard<std::mutex> lk(occ_mu_);
     const int prev = inflight_stages_.fetch_add(1, std::memory_order_relaxed);
+    energy_occupancy(prev + 1);
     if (prev + 1 >= 2 && !contended_open_) {
         contended_since_ = std::chrono::steady_clock::now();
         contended_open_  = true;
@@ -350,6 +351,7 @@ void Gpu::note_run_begin() {
 void Gpu::note_run_end() {
     std::lock_guard<std::mutex> lk(occ_mu_);
     const int prev = inflight_stages_.fetch_sub(1, std::memory_order_relaxed);
+    energy_occupancy(prev - 1);
     if (prev - 1 < 2 && contended_open_) {
         contended_ms_.fetch_add(
             std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -363,11 +365,25 @@ void Gpu::note_run_end() {
 // Energy meter
 // ---------------------------------------------------------------------------
 
+void Gpu::energy_occupancy(int runs) {
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lk(energy_mu_);
+    const auto when = energy_occupancy_.empty() ? now : std::max(now, energy_occupancy_.back().wall_ms);
+    if (!energy_occupancy_.empty() && energy_occupancy_.back().wall_ms == when)
+        energy_occupancy_.back().runs = runs;
+    else energy_occupancy_.push_back({when, runs});
+}
+
 void Gpu::energy_reset() {
     std::lock_guard<std::mutex> lk(energy_mu_);
     energy_ring_.assign(kEnergyRing, EnergySample{});
     energy_head_  = 0;
     energy_count_ = 0;
+    energy_occupancy_.clear();
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    energy_occupancy_.push_back({now, inflight_stages_.load(std::memory_order_relaxed)});
 }
 
 void Gpu::energy_sample(std::int64_t wall_ms, std::uint64_t uj) {
@@ -376,6 +392,9 @@ void Gpu::energy_sample(std::int64_t wall_ms, std::uint64_t uj) {
         wall_ms, uj, inflight_stages_.load(std::memory_order_relaxed)};
     energy_head_ = (energy_head_ + 1) % kEnergyRing;
     if (energy_count_ < kEnergyRing) ++energy_count_;
+    const auto oldest = energy_ring_[energy_count_ == kEnergyRing ? energy_head_ : 0].wall_ms;
+    while (energy_occupancy_.size() > 1 && energy_occupancy_[1].wall_ms <= oldest)
+        energy_occupancy_.pop_front();
 }
 
 std::optional<std::int64_t> Gpu::energy_uj_between(std::int64_t start_ms,
@@ -394,15 +413,28 @@ std::optional<std::int64_t> Gpu::energy_uj_between(std::int64_t start_ms,
     // honestly -- refuse rather than under-report.
     if (start_ms < at(0).wall_ms) return std::nullopt;
 
-    // INTEGER ARITHMETIC, deliberately. Over each pair of consecutive
-    // samples: the microjoules that pair spans, times the milliseconds of
-    // the pair's interval that fall inside the window, over the interval's
-    // milliseconds, over the runs live at the start of the interval. Equal
-    // split among concurrent runs: the meter cannot see which kernel drew
-    // what, and equal shares are the one attribution whose per-row sum
-    // equals the card's real draw. uJ x ms fits comfortably in 64 bits (a
-    // 600 W card over a 100 ms sample draws 6e7 uJ; times that interval is
-    // 6e9, and the sample cadence bounds both factors).
+    // Split at actual execution start/end boundaries, not the sampled count.
+    // A short job may begin AND end between two power samples. Sampling only
+    // the count made that job receive a whole-card share beside another job.
+    const auto split = [&](std::int64_t lo, std::int64_t hi,
+                           std::uint64_t duj, std::uint64_t dt) {
+        auto next = std::upper_bound(energy_occupancy_.begin(), energy_occupancy_.end(), lo,
+            [](std::int64_t t, const EnergyOccupancy& e) { return t < e.wall_ms; });
+        int runs = next == energy_occupancy_.begin() ? 0 : std::prev(next)->runs;
+        std::uint64_t total = 0;
+        while (lo < hi) {
+            const auto end = next == energy_occupancy_.end() ? hi : std::min(hi, next->wall_ms);
+            if (runs > 0)
+                total += static_cast<std::uint64_t>(static_cast<__uint128_t>(duj) * (end - lo)
+                                                    / dt / static_cast<unsigned>(runs));
+            lo = end;
+            if (next != energy_occupancy_.end() && next->wall_ms <= lo) {
+                runs = next->runs;
+                ++next;
+            }
+        }
+        return total;
+    };
     std::uint64_t uj = 0;
     std::uint64_t covered_ms = 0;               // window-ms some sample interval spanned
     std::uint64_t last_duj = 0, last_dt = 0;   // newest real interval, for the tail (dt 0 = none)
@@ -417,8 +449,7 @@ std::optional<std::int64_t> Gpu::energy_uj_between(std::int64_t start_ms,
         const std::int64_t hi = std::min(end_ms,   b.wall_ms);
         if (hi <= lo) continue;
         const std::uint64_t inside = static_cast<std::uint64_t>(hi - lo);
-        const std::uint64_t runs   = static_cast<std::uint64_t>(std::max(1, a.runs));
-        uj += duj * inside / dt / runs;
+        uj += split(lo, hi, duj, dt);
         covered_ms += inside;
     }
     // The row is published at stage end, up to one sample period after the
@@ -434,8 +465,7 @@ std::optional<std::int64_t> Gpu::energy_uj_between(std::int64_t start_ms,
         const std::int64_t lo       = std::max(start_ms, newest.wall_ms);
         if (tail_end > lo) {
             const std::uint64_t inside = static_cast<std::uint64_t>(tail_end - lo);
-            const std::uint64_t runs   = static_cast<std::uint64_t>(std::max(1, newest.runs));
-            uj += last_duj * inside / last_dt / runs;
+            uj += split(lo, tail_end, last_duj, last_dt);
             covered_ms += inside;
         }
     }

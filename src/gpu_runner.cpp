@@ -550,6 +550,23 @@ void GpuRunner::loop() {
                 // (a training run's stages are watched for gaps between them:
                 // a no-op for every other job)
                 const foxburrow::TrainCoverScope train_cover(stage.job_id(), stage.op_tag());
+                // Keep the execution registered through CUDA unwind and accounting.
+                // The tagger has its own lane but participates in the card's energy split.
+                struct TaggerRun {
+                    Gpu* card;
+                    explicit TaggerRun(Lane& lane) : card(lane.tagger() ? &lane.card() : nullptr) {
+                        if (card) card->note_tagger_run(true);
+                    }
+                    ~TaggerRun() { if (card) card->note_tagger_run(false); }
+                } _tagger_run(lane_);
+                Gpu::Occupancy _occupancy(lane_.card(), stage.id());
+
+                std::vector<std::pair<std::string, std::string>> accounting_members;
+                for (const auto& member : stage.composite_members())
+                    accounting_members.emplace_back(member->id(), member->job_id());
+                set_stage_timing_members(std::move(accounting_members));
+                StageTimingScope accounting(stage.id(), stage.job_id(), lane_.index(),
+                    stage_kind_or(stage_kind_from_op_tag(stage.op_tag())), stage.model_ref().label);
                 const std::int64_t t0_wall = foxburrow::now_utc_ms();
                 const auto t0 = std::chrono::steady_clock::now();
                 // Load baseline PER INVOCATION: the thread-local load total
@@ -563,37 +580,8 @@ void GpuRunner::loop() {
                 const std::int64_t vram_wait_ms0 = foxburrow::stage_vram_wait_ms();
                 const std::int64_t alloc_ms0 = foxburrow::stage_alloc_ms();
 
-                // ---- one-task-per-GPU audit ----------------------------------
-                // Placement rejects a card that is Busy or has pending_work, but
-                // that is checked ~200ms before occupancy is taken, so two stages
-                // can be placed onto the same "idle" card in the same instant.
-                // The loser is not queued -- it RUNS, and its kernels serialise
-                // behind the winner's on the hardware. Measured on prod: a
-                // TEXT_ENCODE billed 13.0s on a card simultaneously running
-                // another model's UNet load + denoise, of which ~12.5s was purely
-                // waiting for the other job's kernels.
-                //
-                // Counted here because it is the only place that knows a stage is
-                // actually executing. `overlap` is billed out of pure compute
-                // below: contention is real latency but it is not this stage's
-                // work, and charging it here is what makes two identical jobs
-                // report 12.9s and 27.4s.
-                // Occupancy is a property of the CARD, not of this runner.
-                //
-                // This used to count a private GpuRunner member. loop() pops one
-                // Work item at a time and calls run_and_finish synchronously on
-                // the single runner thread, so that counter was always exactly 1
-                // — the CONTENTION warn could never fire and overlap_ms was
-                // always 0, meaning the wait_ms subtraction below never removed
-                // any contention from billed compute. Worse, the two situations
-                // that genuinely overlap on one card are precisely the ones a
-                // per-runner counter cannot see: split lanes each own their own
-                // GpuRunner, and the WS tagger runs off the asio pool entirely
-                // outside GpuRunner. Both register against the card's ledger,
-                // which is what inflight_stages() reads.
-                //
-                // Sampled BEFORE this stage takes its own reservation, so it
-                // counts other holders rather than itself.
+                // Co-residency is an overlay, never a deduction from work time.
+                // This attempt is already registered, so exclude it from others_before.
                 Gpu& occupancy_card = lane_.card();
                 // (The tagger's runs are sampled on both sides of the card's
                 // occupants and the larger taken: a tag job counts itself as
@@ -603,8 +591,8 @@ void GpuRunner::loop() {
                 // never an occupant that is not the tagger. See the warning
                 // below.)
                 const int tagger_first = occupancy_card.tagger_running();
-                const int others_before = occupancy_card.inflight_stages();
-                const int tagger_before = std::max(tagger_first, occupancy_card.tagger_running());
+                const int others_before = std::max(0, occupancy_card.inflight_stages() - 1);
+                const int tagger_before = std::max(0, std::max(tagger_first, occupancy_card.tagger_running()) - (lane_.tagger() ? 1 : 0));
                 // Card-wide contention CLOCK, not a wall-span stamp. The old
                 // code stamped a start time here and, if any other reservation
                 // existed at EITHER sample point, billed the entire stage span
@@ -623,9 +611,8 @@ void GpuRunner::loop() {
                 // fault — and warning per stage buried the real warnings under
                 // noise on every multi-lane box.
                 //
-                // The contention CLOCK below is unaffected: overlap is still
-                // measured and still billed out of this stage's compute, because
-                // sharing the hardware costs latency whether or not it was asked
+                // The contention clock remains an overlay: sharing the hardware
+                // can change latency whether or not it was asked
                 // for. Only the per-stage warn is conditional.
                 //
                 // NOR THE TAGGER. It is not one of the card's scheduler slots:
@@ -817,23 +804,6 @@ void GpuRunner::loop() {
                 fb::AllocOwnerScope _fb_owner{
                     std::weak_ptr<const fb::AllocOwner>(*sp)};
 
-                // Occupancy for the contention clock and the energy meter --
-                // held across run() including its throw paths. Taken AFTER
-                // the others_before / contended_ms0 samples above, so this
-                // stage counts everyone else and not itself.
-                // (The tagger lane's runs are told apart from a second stage
-                // on the card: see the contention warning above. Counted
-                // BEFORE the occupancy below and for longer, so another
-                // runner never sees the tagger among the card's occupants
-                // without also seeing that it is the tagger.)
-                struct TaggerRun {
-                    Gpu* card;
-                    explicit TaggerRun(Lane& lane) : card(lane.tagger() ? &lane.card() : nullptr) {
-                        if (card) card->note_tagger_run(true);
-                    }
-                    ~TaggerRun() { if (card) card->note_tagger_run(false); }
-                } _tagger_run(lane_);
-                Gpu::Occupancy _occupancy(lane_.card(), stage.id());
 
                 try {
                     StageOutputFingerprintScope fingerprint_scope(stage, lane_);
@@ -950,33 +920,9 @@ void GpuRunner::loop() {
                                  std::min<std::int64_t>(overlap_ms, wall_ms),
                                  vram_wait_ms, alloc_ms);
                 }
-                {
-                    const foxburrow::StageKind row_kind = foxburrow::stage_kind_or(
-                        foxburrow::stage_kind_from_op_tag(stage.op_tag()));
-                    // stage_compute_model_or: the VAE-name override applies ONLY to VAE-kind rows
-                    // (get_vae also runs inside non-VAE stages — img2img init encode during a
-                    // denoise — and the old general override mislabeled DENOISE_BASE/LOAD_UNET
-                    // rows with the VAE name; job 31956731).
-                    const auto publish_for = [&](const Stage& timed) {
-                        foxburrow::StageTimingRecord rec{
-                            timed.id(), timed.job_id(), lane_.index(), row_kind,
-                            foxburrow::stage_compute_model_or(row_kind, timed.model_ref().label),
-                            t1_wall - comp_ms, t1_wall};
-                        rec.wall_started_at_ms = t0_wall;
-                        rec.load_ms            = load_ms;
-                        rec.overlap_ms         = std::min<std::int64_t>(overlap_ms, wall_ms);
-                        rec.vram_wait_ms       = vram_wait_ms;
-                        rec.alloc_ms           = alloc_ms;
-                        foxburrow::publish_stage_timing(rec);
-                    };
-                    const auto members = stage.composite_members();
-                    if (members.empty()) publish_for(stage);
-                    else for (const auto& member : members) publish_for(*member);
-                }
-                // Row-local validation failures are terminalized only after
-                // every member's timing row exists. ClaimCompletion then runs
-                // normal success fanout; WorkQueue's terminal-idempotent doors
-                // skip these failed members while completing finite survivors.
+                // The accounting scope closes after stage-local cleanup on both
+                // paths. A member may already be terminal when that work is recorded.
+                // ClaimCompletion skips failed members and completes finite survivors.
                 for (auto& [member_id, error] : stage.take_execution_member_failures()) {
                     try {
                         WorkQueue::instance().on_stage_failed(member_id, std::move(error));

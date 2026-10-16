@@ -19,6 +19,8 @@
 
 #pragma once
 
+#include <deque>
+
 #include "foxburrow/residency.hpp"
 #include "foxburrow/vmm_space.hpp"
 #include "foxburrow/cpu_meter.hpp"
@@ -563,7 +565,7 @@ public:
     // ------- Energy -------
     // MICROJOULES this card drew inside [start_ms, end_ms) (UTC wall ms, the
     // same clock queue_stages rows are stamped with), divided at each sample
-    // by the runs live on the card -- so the rows of two concurrent stages
+    // at actual run start/end boundaries -- so the rows of two concurrent stages
     // sum to the card's draw, not twice it. Idle draw between runs belongs
     // to no row.
     //
@@ -1022,6 +1024,9 @@ private:
     // Size the ring and forget every sample: at probe start, and when the
     // sampler changes source (the two sources' baselines are unrelated).
     void energy_reset();
+    void energy_occupancy(int runs);
+    struct EnergyOccupancy { std::int64_t wall_ms; int runs; };
+    std::deque<EnergyOccupancy> energy_occupancy_;
     mutable std::mutex        energy_mu_;
     std::vector<EnergySample> energy_ring_;
     std::size_t               energy_head_ = 0;   // next write slot

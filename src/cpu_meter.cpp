@@ -523,10 +523,10 @@ CpuMeter::Scope::Scope(std::string key) : key_(std::move(key)) {
     {
         std::lock_guard<std::mutex> lk(m.impl_->data_mu);
         Series& s = m.impl_->series[key_];
-        // A key that already ended (a stage retried under the same id inside
-        // the retention window) starts a fresh series; its earlier rows were
-        // published from the earlier run and must not leak into this one.
-        if (s.live_scopes == 0 && s.ended_at_ms != 0) s = Series{};
+        // A stage can prepare on the CPU and then run on a GPU, or retry,
+        // before the earlier timing event reaches its subscriber. Retain the
+        // cumulative history: the close/open anchors delimit the idle gap and
+        // timestamped queries still recover each earlier execution's share.
         ++s.live_scopes;
         s.ended_at_ms = 0;
         // Anchor the series at registration so a window that begins now

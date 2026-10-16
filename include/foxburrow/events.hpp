@@ -537,10 +537,9 @@ struct ComponentLoadStarted {
     std::uint64_t attempt_id = 0;
 };
 
-// One completed, pure-compute timing record — emitted for every finished stage AND every component
-// load (loads are their own StageKind LOAD_* rows). The bot converts started_at_ms/ended_at_ms (UTC
-// epoch ms) to LOCAL time and INSERTs into queue_stages. Duration is ended-started; for compute
-// stages the daemon has already subtracted any load time that ran inside the stage (pure compute).
+// Work performed by one stage attempt or component load, including unwind on
+// failure/cancellation. Timestamps are actual UTC boundaries; duration and energy
+// exclude nested work. The bot stores these in queue_stages without inferring outcome.
 struct StageTimingRecord {
     std::string  stage_id;
     std::string  job_id;
@@ -561,6 +560,14 @@ struct StageTimingRecord {
                                      // pending-free event waits; never subtracted)
     std::int64_t alloc_ms     = -1;  // overlay: allocator time inside the loads (never subtracted)
     std::uint64_t h2d_bytes   = 0;   // LOAD rows: bytes this load moved host->device (0 = none/unknown)
+    // Real execution intervals belonging to this row, with nested work excluded.
+    // The enclosing timestamps remain real; duration and energy use these intervals.
+    std::vector<std::pair<std::int64_t, std::int64_t>> intervals{};
+    std::int64_t duration_ms = -1;
+    // A fused batch or LoRA stack shares one measured interval. Cumulative
+    // fractions conserve integer microjoules even when the division has a remainder.
+    std::uint64_t share_begin = 0, share_end = 1, share_total = 1;
+    std::string cpu_meter_key{};   // composite members share their execution's CPU key
 };
 
 struct StageDone {

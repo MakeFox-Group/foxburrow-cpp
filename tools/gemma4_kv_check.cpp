@@ -179,9 +179,10 @@ void random_rounds(int rounds) {
             }
             const auto more = prompt(1 + rng() % 2500, static_cast<std::int32_t>(rng() % 1000));
             p.insert(p.end(), more.begin(), more.end());
-            const auto r = kv.admit(p, {}, {}, 1 + rng() % 300);
+            const std::int64_t max_new = 1 + static_cast<std::int64_t>(rng() % 300);
+            const auto r = kv.admit(p, {}, {}, max_new);
             kv.verify();
-            if (r.refusal == Refusal::None) live.push_back({r.sequence, p, r.cached_tokens, 1 + static_cast<std::int64_t>(rng() % 300)});
+            if (r.refusal == Refusal::None) live.push_back({r.sequence, p, r.cached_tokens, max_new});
         } else if (op == 3) {
             const auto i = rng() % live.size();
             kv.release(live[i].seq);

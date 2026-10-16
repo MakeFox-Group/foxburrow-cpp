@@ -791,7 +791,12 @@ Also decided later the same day:
   replaced a forever table, which could not stop duplicate rows once
   partitioned.
 
-Nothing is open for now. New questions are added here as the design goes on.
+Also decided: EMBED overlaps other work only on cards with parallel slots; LLM
+weights live only on the card, with no host master (§6A).
+
+Open:
+1. **The RAM KV tier:** a pageable `llm_kv` host pool moved through the
+   staging ring (proposed), or a dedicated pinned allocation (§6A.3).
 
 ## 10. Work order
 

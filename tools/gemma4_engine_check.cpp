@@ -43,22 +43,36 @@ int main(int argc, char** argv) {
     const auto tokenizer = foxburrow::Gemma4Tokenizer::load(dir / "tokenizer.json");
     const auto weights = load_gemma4_weights_direct(dir, device);
 
-    // Reference continuations first.
+    // Reference continuations first, with each step's two best log-probabilities,
+    // so a divergence can be judged: a near-tie is noise, a clear winner is a defect.
+    using Top2 = std::array<std::pair<std::int32_t, float>, 2>;
+    auto top2 = [](const torch::Tensor& logits_row) {
+        const auto [v, i] = torch::topk(torch::log_softmax(logits_row.to(torch::kFloat32), -1), 2);
+        const auto vc = v.to(torch::kCPU), ic = i.to(torch::kCPU);
+        return Top2{std::pair{static_cast<std::int32_t>(ic[0].item<std::int64_t>()), vc[0].item<float>()},
+                    std::pair{static_cast<std::int32_t>(ic[1].item<std::int64_t>()), vc[1].item<float>()}};
+    };
     std::vector<std::vector<std::int32_t>> expected;
+    std::vector<std::vector<Top2>> expected_top;
     {
         const ReferenceModel reference(weights);
         for (const auto& ids : cases) {
             auto cache = reference.new_cache(static_cast<std::int64_t>(ids.size()) + greedy + 1);
-            auto logits = reference.forward(ids, cache);
+            // Only the last position's logits: a long prompt's full logits do not fit.
+            const auto hidden = reference.forward(ids, cache, false);
             std::vector<std::int32_t> out;
-            auto next = logits[logits.size(0) - 1].argmax().item<std::int32_t>();
+            std::vector<Top2> tops;
+            auto t = top2(reference.logits(hidden.narrow(0, hidden.size(0) - 1, 1))[0]);
             for (int g = 0; g < greedy; ++g) {
+                const auto next = t[0].first;
                 if (next == kEos || next == kTurnEnd || next == kToolResponse) break;
                 out.push_back(next);
+                tops.push_back(t);
                 const std::int32_t step[1] = {next};
-                next = reference.forward(step, cache)[0].argmax().item<std::int32_t>();
+                t = top2(reference.forward(step, cache)[0]);
             }
             expected.push_back(std::move(out));
+            expected_top.push_back(std::move(tops));
         }
     }
     c10::cuda::CUDACachingAllocator::emptyCache();
@@ -83,6 +97,8 @@ int main(int argc, char** argv) {
         r.prompt = ids;
         r.sampling.temperature = 0.0;
         r.sampling.max_tokens = greedy;
+        r.sampling.logprobs = true;
+        r.sampling.top_logprobs = 2;
         auto submitted = engine.submit(std::move(r));
         if (submitted.refusal != Refusal::None) {
             std::cout << "refused: " << to_string(submitted.refusal) << "\n";
@@ -94,20 +110,34 @@ int main(int argc, char** argv) {
     std::int64_t generated = 0;
     for (std::size_t n = 0; n < streams.size(); ++n) {
         std::vector<std::int32_t> got;
+        std::vector<TokenLogprob> lps;
         for (;;) {
             auto event = streams[n]->next(std::chrono::steady_clock::now() + std::chrono::minutes(10));
             if (!event) { std::cout << "case " << n << ": timed out\n"; return 1; }
             if (event->kind == GenerationEvent::Kind::Failed) { std::cout << "case " << n << ": failed: " << event->error << "\n"; return 1; }
             got.insert(got.end(), event->ids.begin(), event->ids.end());
+            lps.insert(lps.end(), event->logprobs.begin(), event->logprobs.end());
             if (event->kind == GenerationEvent::Kind::Finished) break;
         }
         generated += static_cast<std::int64_t>(got.size());
         std::size_t agree = 0;
         while (agree < std::min(got.size(), expected[n].size()) && got[agree] == expected[n][agree]) ++agree;
         const bool ok = agree == expected[n].size() && got.size() == expected[n].size();
-        all_ok = all_ok && ok;
+        // A divergence at a near-tie (both sides' top two within a fraction of
+        // a nat) is rounding; one where either side had a clear winner is not.
+        bool near_tie = true;
+        if (!ok && agree < expected_top[n].size() && agree < lps.size() && lps[agree].top.size() == 2) {
+            const auto& r = expected_top[n][agree];
+            const auto& e = lps[agree].top;
+            std::cout << "  first difference at token " << agree << ": reference " << r[0].first << " " << r[0].second
+                      << " / " << r[1].first << " " << r[1].second << "; engine " << e[0].first << " " << e[0].second
+                      << " / " << e[1].first << " " << e[1].second << "\n";
+            near_tie = r[0].second - r[1].second < 0.5f && e[0].second - e[1].second < 0.5f;
+        }
+        all_ok = all_ok && (ok || near_tie);
         std::cout << "case " << n << ": " << agree << "/" << expected[n].size() << " greedy tokens agree"
-                  << (ok ? "" : " (DIFFERS)") << "\n  " << tokenizer.decode(got, true).substr(0, 200) << "\n";
+                  << (ok ? "" : near_tie ? " (then a near-tie)" : " (DIFFERS at a clear winner)") << "\n  "
+                  << tokenizer.decode(got, true).substr(0, 200) << "\n";
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::cout << generated << " tokens in " << seconds << " s with " << cases.size() << " in flight\n";

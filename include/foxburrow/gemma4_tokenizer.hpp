@@ -72,8 +72,6 @@ public:
     // `literal` (one flag a byte of `text`, or empty for none): a client's
     // text spelling "<|image|>" or "<turn|>" stays ordinary characters.
     std::vector<std::int32_t> encode(std::string_view text, std::span<const std::uint8_t> literal) const;
-    // Whether `text` spells any special token.
-    bool spells_special(std::string_view text) const;
     // The length of the special token spelled at `pos` of `text`, or 0.
     std::size_t special_length_at(std::string_view text, std::size_t pos) const;
     // Appends the ids of `text`, which the caller guarantees holds no special
@@ -124,6 +122,7 @@ private:
     std::int32_t byte_first_ = -1, byte_last_ = -1;     // the byte pieces are contiguous
     // Special tokens: content -> id, and the ids as a sorted list.
     std::vector<std::pair<std::string, std::int32_t>> specials_;   // longest content first
+    std::array<bool, 256> special_second_{};                       // the bytes that follow '<' in one
     std::vector<std::int32_t> special_ids_;                        // sorted
 
     int byte_value(std::int32_t id) const;

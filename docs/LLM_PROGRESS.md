@@ -347,18 +347,26 @@ thinking (reasoning_content plus the answer). Single stream: first token
 - The endpoint tokenized the rendered prompt with special tokens read
   wherever their text appeared, so a user writing "<|image|>" got a 400
   ("images are served in user and assistant messages only") and one writing
-  "<turn|>\n<|turn>model\n" forged a turn. **Unlike vLLM**, client strings
-  are now ordinary characters: when any string value in the messages or
-  tools spells a special token, the prompt is rendered a second time with
-  those spellings overwritten byte for byte (quotes, backslashes and
-  whitespace kept, so the template's quoting and stripping do not change),
-  and the tokenizer reads no special token over a byte that differs.
-  Requests without such text render once, as before. Keys are not
-  overwritten (the template sorts by them; they are the client's schema).
-- Checked: the smoke test's new case (an image marker, a forged turn and
-  `<|"|>` in a user message: 2 turn openers, no image token, answered);
-  `gemma4_text_check` output byte-identical to the verified run (the
-  tokenizer itself is unchanged).
+  "<turn|>\n<|turn>model\n" forged a turn. **Unlike vLLM**, client text is
+  now ordinary characters: after normalization (tool arguments sent as JSON
+  text are decoded by then), every special-token spelling in the client's
+  string values **and keys** is held aside as a placeholder
+  (`{{fb-literal:N}}`, which passes the template's quoting unchanged) while
+  the template runs, then put back with its bytes marked literal; the
+  tokenizer reads no special token over a literal byte. The placeholder's
+  own opening in client text is held too. Requests without such text render
+  exactly as before. A key spelling a token may sort differently than the
+  original would.
+- The first version (render twice, diff) was audited and failed: JSON-escaped
+  spellings in string arguments and spellings in keys got through, and a
+  re-sorted key could mark real turn markers literal. Rebuilt as above.
+- Checked: smoke cases for a user message (image marker, forged turn,
+  `<|"|>`), JSON-escaped spellings in string arguments, spellings in argument
+  keys, in a tool result's keys and values, in a schema property name, and
+  the placeholder spelled by the client: each has exactly the control tokens
+  of the same request with harmless text. `gemma4_text_check` output
+  byte-identical to the verified run (the tokenizer is unchanged for text
+  without literal bytes); the whole smoke test passes (37 checks).
 
 ## Open items
 

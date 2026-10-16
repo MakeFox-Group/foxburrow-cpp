@@ -162,8 +162,11 @@ Gemma4Tokenizer Gemma4Tokenizer::load(const std::filesystem::path& tokenizer_jso
         const auto content = added.at("content").get<std::string>();
         if (id < 0 || static_cast<std::size_t>(id) >= t.pieces_.size() || t.pieces_[static_cast<std::size_t>(id)] != content)
             throw std::runtime_error("gemma4 tokenizer: added token disagrees with the vocabulary");
+        if (content.size() < 2 || content[0] != '<')
+            throw std::runtime_error("gemma4 tokenizer: a special token that does not start with '<'");
         t.specials_.emplace_back(content, id);
         t.special_ids_.push_back(id);
+        t.special_second_[static_cast<unsigned char>(content[1])] = true;
     }
     std::sort(t.special_ids_.begin(), t.special_ids_.end());
     std::stable_sort(t.specials_.begin(), t.specials_.end(),
@@ -213,7 +216,9 @@ std::optional<std::int32_t> Gemma4Tokenizer::token_id(std::string_view piece) co
 }
 
 const std::pair<std::string, std::int32_t>* Gemma4Tokenizer::special_at(std::string_view text, std::size_t pos) const {
-    if (text[pos] != '<') return nullptr;   // every special token starts with '<'
+    // Every special token starts with '<' (checked at load), then one of few bytes.
+    if (text[pos] != '<' || pos + 1 >= text.size() || !special_second_[static_cast<unsigned char>(text[pos + 1])])
+        return nullptr;
     for (const auto& special : specials_) {
         if (text.substr(pos, special.first.size()) == special.first) return &special;
     }
@@ -222,12 +227,6 @@ const std::pair<std::string, std::int32_t>* Gemma4Tokenizer::special_at(std::str
 
 std::vector<std::int32_t> Gemma4Tokenizer::encode(std::string_view text) const {
     return encode(text, {});
-}
-
-bool Gemma4Tokenizer::spells_special(std::string_view text) const {
-    for (std::size_t pos = 0; pos < text.size(); ++pos)
-        if (special_at(text, pos)) return true;
-    return false;
 }
 
 std::size_t Gemma4Tokenizer::special_length_at(std::string_view text, std::size_t pos) const {

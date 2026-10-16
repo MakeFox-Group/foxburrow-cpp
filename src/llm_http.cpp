@@ -16,11 +16,11 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -332,50 +332,59 @@ std::int64_t thinking_budget(const Json& body, std::int64_t max_tokens) {
     return std::clamp<std::int64_t>(static_cast<std::int64_t>(static_cast<double>(max_tokens) * share), 1024, 32000);
 }
 
-// Whether any string value in `v` spells a special token.
-bool spells_special(const Json& v, const Gemma4Tokenizer& tok) {
-    if (v.is_string()) return tok.spells_special(v.get_ref<const std::string&>());
-    if (v.is_array() || v.is_object())
-        for (const auto& item : v)
-            if (spells_special(item, tok)) return true;
-    return false;
+// Client text is never read as control tokens. Every special-token spelling
+// in the client's strings and keys -- after normalization, so tool arguments
+// sent as JSON text are already decoded -- is held aside as a placeholder
+// while the template runs, then put back with its bytes marked literal for
+// the tokenizer. The placeholder's own opening in client text is held too, so
+// every placeholder in the output is one of these. (It survives the
+// template's quoting: no backslash, quote or control character. A key holding
+// one may sort differently than the original would; nothing else changes.)
+constexpr std::string_view kHoldOpen = "{{fb-literal:", kHoldClose = "}}";
+
+struct Held {
+    std::vector<std::string> texts;              // the held spellings, by placeholder number
+    std::map<std::string, std::size_t> numbers;  // one number a spelling: equal strings stay equal
+};
+
+std::string hold_text(const std::string& s, const Gemma4Tokenizer& tok, Held& held) {
+    if (s.find('<') == std::string::npos && s.find(kHoldOpen) == std::string::npos) return s;
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t pos = 0; pos < s.size();) {
+        auto length = tok.special_length_at(s, pos);
+        if (length == 0 && std::string_view(s).substr(pos, kHoldOpen.size()) == kHoldOpen) length = kHoldOpen.size();
+        if (length == 0) {
+            out += s[pos++];
+            continue;
+        }
+        const auto [it, fresh] = held.numbers.emplace(s.substr(pos, length), held.texts.size());
+        if (fresh) held.texts.push_back(it->first);
+        out += kHoldOpen;
+        out += std::to_string(it->second);
+        out += kHoldClose;
+        pos += length;
+    }
+    return out;
 }
 
-// `v` with every special-token spelling in its string values overwritten
-// byte for byte: quotes, backslashes and whitespace kept (the render's
-// quoting and stripping depend on them), everything else 'x'. Keys are kept:
-// the template sorts by them, and they are the client's schema, not its
-// users' text.
-Json neutralised(const Json& v, const Gemma4Tokenizer& tok) {
-    if (v.is_string()) {
-        auto s = v.get<std::string>();
-        for (std::size_t pos = 0; pos < s.size(); ++pos) {
-            const auto length = tok.special_length_at(s, pos);
-            if (length == 0) continue;
-            for (std::size_t i = pos; i < pos + length; ++i)
-                if (s[i] != '"' && s[i] != '\'' && s[i] != '\\' && !std::isspace(static_cast<unsigned char>(s[i]))) s[i] = 'x';
-            pos += length - 1;
-        }
-        return s;
-    }
+Json hold_json(const Json& v, const Gemma4Tokenizer& tok, Held& held) {
+    if (v.is_string()) return hold_text(v.get_ref<const std::string&>(), tok, held);
     if (v.is_array()) {
         Json out = Json::array();
-        for (const auto& item : v) out.push_back(neutralised(item, tok));
+        for (const auto& item : v) out.push_back(hold_json(item, tok, held));
         return out;
     }
     if (v.is_object()) {
         Json out = Json::object();
-        for (const auto& [key, item] : v.items()) out[key] = neutralised(item, tok);
+        for (const auto& [key, item] : v.items()) out[hold_text(key, tok, held)] = hold_json(item, tok, held);
         return out;
     }
     return v;
 }
 
-// The prompt, and which of its bytes are client text when that text spells
-// special tokens: the tokenizer reads those bytes as ordinary characters, so
-// a message can never open a turn, an image or a tool call. Found by
-// rendering again with those spellings overwritten (same length, same
-// quoting): the bytes that differ are the client's.
+// The prompt, and (when client text spells special tokens) which of its bytes
+// are that text, to be read as ordinary characters.
 struct Rendered {
     std::string text;
     std::vector<std::uint8_t> literal;   // empty: no client text spells a special token
@@ -386,17 +395,38 @@ Rendered render(const Json& body, const LlmService& service) {
     Gemma4ChatOptions options;
     options.enable_thinking = thinking_requested(body);
     options.add_generation_prompt = body.value("add_generation_prompt", true);
-    const auto tools = body.contains("tools") ? body["tools"] : Json();
-    Rendered r;
-    r.text = render_chat_prompt(normalize_chat_messages(body["messages"]), tools, options);
     const auto& tok = service.tokenizer();
-    if (!spells_special(body["messages"], tok) && !spells_special(tools, tok)) return r;
-    const auto twin = render_chat_prompt(normalize_chat_messages(neutralised(body["messages"], tok)),
-                                         neutralised(tools, tok), options);
-    if (twin.size() != r.text.size())
-        throw std::logic_error("chat render: overwriting special-token text in client strings changed the prompt's length");
-    r.literal.resize(r.text.size());
-    for (std::size_t i = 0; i < r.text.size(); ++i) r.literal[i] = r.text[i] != twin[i] ? 1 : 0;
+    Held held;
+    const auto messages = hold_json(normalize_chat_messages(body["messages"]), tok, held);
+    const auto tools = body.contains("tools") ? hold_json(body["tools"], tok, held) : Json();
+    Rendered r;
+    const auto text = render_chat_prompt(messages, tools, options);
+    if (held.texts.empty()) {
+        r.text = text;
+        return r;
+    }
+    r.text.reserve(text.size());
+    r.literal.reserve(text.size());
+    for (std::size_t pos = 0; pos < text.size();) {
+        if (std::string_view(text).substr(pos, kHoldOpen.size()) != kHoldOpen) {
+            r.text += text[pos++];
+            r.literal.push_back(0);
+            continue;
+        }
+        const auto digits = pos + kHoldOpen.size();
+        const auto close = text.find(kHoldClose, digits);
+        std::size_t index = held.texts.size();
+        if (close != std::string::npos && close > digits && close - digits <= 9
+            && std::all_of(text.begin() + static_cast<std::ptrdiff_t>(digits), text.begin() + static_cast<std::ptrdiff_t>(close),
+                           [](char c) { return c >= '0' && c <= '9'; }))
+            index = std::stoul(text.substr(digits, close - digits));
+        if (index >= held.texts.size())
+            throw std::logic_error("chat render: a held client spelling came back altered");
+        const auto& original = held.texts[index];
+        r.text += original;
+        r.literal.insert(r.literal.end(), original.size(), 1);
+        pos = close + kHoldClose.size();
+    }
     return r;
 }
 

@@ -554,7 +554,7 @@ void launch_flash(FlashArgs a, std::int64_t tiles) {
     // The shared-memory opt-in is per card: set once on each.
     static std::atomic<std::uint64_t> configured{0};
     const int device = a.device;
-    if (device >= 64) throw std::out_of_range("gemma4 attention: card index past 63");
+    if (device < 0 || device >= 64) throw std::out_of_range("gemma4 attention: card index outside 0-63");
     if (!(configured.load(std::memory_order_acquire) & (1ull << device))) {
         C10_CUDA_CHECK(cudaFuncSetAttribute(flash_kernel<kGlobal, MT, N>, cudaFuncAttributeMaxDynamicSharedMemorySize, F::SMEM));
         configured.fetch_or(1ull << device, std::memory_order_acq_rel);

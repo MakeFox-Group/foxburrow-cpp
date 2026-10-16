@@ -7,6 +7,8 @@
 
 #include <cuda_bf16.h>
 
+#include <climits>
+#include <cmath>
 #include <stdexcept>
 
 namespace foxburrow::gemma4 {
@@ -308,6 +310,116 @@ __global__ void __launch_bounds__(128) grouped_gemm_kernel(
     }
 }
 
+// ---- The router for few tokens: two launches instead of about ten --------
+
+// The fused norm kernels' block sum (fused_norm.cu block_sum), so the norm's
+// scale is bit for bit the separate kernel's.
+__device__ __forceinline__ float norm_block_sum(float value, float* red) {
+    for (int o = 16; o > 0; o >>= 1) value += __shfl_down_sync(0xffffffffu, value, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = value;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = (threadIdx.x < blockDim.x / 32) ? red[threadIdx.x] : 0.f;
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    return red[0];
+}
+
+// One token's router logits, 8 experts a block: x / rms(x), times
+// router_scale, times 1/sqrt(hidden), each step rounded to bf16 as the op
+// chain's bf16 tensors are; then the bf16 projection rows, fp32 sums rounded
+// to bf16 as the bf16 matmul's output is.
+__global__ void __launch_bounds__(256) router_logits_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ scale,
+                                                            float inv_sqrt_hidden, const __nv_bfloat16* __restrict__ proj,
+                                                            __nv_bfloat16* __restrict__ logits, int H, int E, float eps) {
+    extern __shared__ __align__(16) __nv_bfloat16 routed[];   // [H]
+    __shared__ float red[8];
+    const int t = blockIdx.y;
+    const __nv_bfloat16* xr = x + static_cast<long long>(t) * H;
+    float ss = 0.f;
+    for (int c = threadIdx.x; c < H; c += blockDim.x) {
+        const float v = __bfloat162float(xr[c]);
+        ss += v * v;
+    }
+    const float inv = rsqrtf(norm_block_sum(ss, red) / static_cast<float>(H) + eps);
+    for (int c = threadIdx.x; c < H; c += blockDim.x) {
+        const float n = __bfloat162float(__float2bfloat16(__bfloat162float(xr[c]) * inv));
+        const float s = __bfloat162float(__float2bfloat16(n * __bfloat162float(scale[c])));
+        routed[c] = __float2bfloat16(s * inv_sqrt_hidden);
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int e = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (e >= E) return;
+    const __nv_bfloat16* row = proj + static_cast<long long>(e) * H;
+    float acc = 0.f;
+    for (int c = lane * 8; c < H; c += 256) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(row + c);
+        const uint4 rv = *reinterpret_cast<const uint4*>(routed + c);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 a = __bfloat1622float2(w2[j]), b = __bfloat1622float2(r2[j]);
+            acc += a.x * b.x + a.y * b.y;
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) logits[static_cast<long long>(t) * E + e] = __float2bfloat16(acc);
+}
+
+// One token's top-k, one warp a token: softmax in fp32 over the bf16 logits,
+// the k largest probabilities in descending order (ties to the lower expert),
+// renormalised over the k, times each chosen expert's scale.
+constexpr int kRouterMaxExperts = 128;
+
+__global__ void router_topk_kernel(const __nv_bfloat16* __restrict__ logits, const __nv_bfloat16* __restrict__ expert_scale,
+                                   int E, int k, std::int64_t* __restrict__ top_i, float* __restrict__ top_w) {
+    constexpr int J = kRouterMaxExperts / 32;
+    const int t = blockIdx.x, lane = threadIdx.x;
+    float p[J];
+    float m = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const int e = lane + 32 * j;
+        p[j] = e < E ? __bfloat162float(logits[static_cast<long long>(t) * E + e]) : -INFINITY;
+        m = fmaxf(m, p[j]);
+    }
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    float sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        p[j] = lane + 32 * j < E ? expf(p[j] - m) : 0.f;
+        sum += p[j];
+    }
+    sum = warp_sum(sum);
+#pragma unroll
+    for (int j = 0; j < J; ++j) p[j] = lane + 32 * j < E ? p[j] / sum : -1.f;
+    float chosen_p = 0.f, chosen_sum = 0.f;
+    int chosen_e = 0;
+    for (int r = 0; r < k; ++r) {
+        float best = -1.f;
+        int best_e = INT_MAX;
+#pragma unroll
+        for (int j = 0; j < J; ++j)
+            if (p[j] > best) { best = p[j]; best_e = lane + 32 * j; }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oe = __shfl_xor_sync(0xffffffffu, best_e, o);
+            if (ob > best || (ob == best && oe < best_e)) { best = ob; best_e = oe; }
+        }
+        if (best_e % 32 == lane) p[best_e / 32] = -1.f;   // taken
+        if (lane == r) { chosen_p = best; chosen_e = best_e; }
+        chosen_sum += best;
+    }
+    if (lane < k) {
+        top_i[static_cast<long long>(t) * k + lane] = chosen_e;
+        top_w[static_cast<long long>(t) * k + lane] = chosen_p / chosen_sum * __bfloat162float(expert_scale[chosen_e]);
+    }
+}
+
 // Each thread expands one packed int32: its 8 weights, one 16-byte store.
 // (q - 8) * scale in fp32, rounded to bf16, as the op chain did.
 __global__ void dequantize_kernel(const std::uint32_t* __restrict__ packed, const __nv_bfloat16* __restrict__ scales,
@@ -395,6 +507,38 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
         parts.data_ptr<float>(), bf_mut(out), static_cast<int>(M), static_cast<int>(top_k), static_cast<int>(H));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
+}
+
+bool router_few_fits(std::int64_t experts, std::int64_t top_k, std::int64_t hidden) {
+    return experts <= kRouterMaxExperts && top_k >= 1 && top_k <= 32 && top_k <= experts && hidden % 8 == 0;
+}
+
+std::pair<torch::Tensor, torch::Tensor> router_few(const torch::Tensor& x, const torch::Tensor& router_scale,
+                                                   const torch::Tensor& proj, const torch::Tensor& expert_scale,
+                                                   int top_k, double eps) {
+    require(x.dim() == 2 && x.scalar_type() == torch::kBFloat16 && x.is_contiguous(), "x must be contiguous bf16 [T, hidden]");
+    const auto T = x.size(0), H = x.size(1), E = proj.size(0);
+    require(proj.sizes() == torch::IntArrayRef({E, H}) && proj.scalar_type() == torch::kBFloat16 && proj.is_contiguous(),
+            "router projection must be contiguous bf16 [experts, hidden]");
+    require(router_scale.numel() == H && router_scale.scalar_type() == torch::kBFloat16 && router_scale.is_contiguous()
+            && expert_scale.numel() == E && expert_scale.scalar_type() == torch::kBFloat16 && expert_scale.is_contiguous(),
+            "router scales must be contiguous bf16 [hidden] and [experts]");
+    require(router_few_fits(E, top_k, H), "router shape out of range");
+    auto top_i = torch::empty({T, top_k}, x.options().dtype(torch::kInt64));
+    auto top_w = torch::empty({T, top_k}, x.options().dtype(torch::kFloat32));
+    if (T == 0) return {top_i, top_w};
+    const c10::cuda::CUDAGuard guard(x.device());
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    auto logits = torch::empty({T, E}, x.options());
+    router_logits_kernel<<<dim3(static_cast<unsigned>((E + 7) / 8), static_cast<unsigned>(T)), 256,
+                           static_cast<std::size_t>(H) * sizeof(__nv_bfloat16), stream>>>(
+        bf(x), bf(router_scale), static_cast<float>(1.0 / std::sqrt(static_cast<double>(H))), bf(proj), bf_mut(logits),
+        static_cast<int>(H), static_cast<int>(E), static_cast<float>(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    router_topk_kernel<<<static_cast<unsigned>(T), 32, 0, stream>>>(bf(logits), bf(expert_scale), static_cast<int>(E), top_k,
+                                                                    top_i.data_ptr<std::int64_t>(), top_w.data_ptr<float>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {top_i, top_w};
 }
 
 bool int4_experts_grouped_fits(std::int64_t hidden, std::int64_t intermediate) {

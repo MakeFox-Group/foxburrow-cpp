@@ -11,6 +11,7 @@
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <utility>
 
 namespace foxburrow::gemma4 {
 
@@ -49,6 +50,18 @@ torch::Tensor int4_experts_grouped(const torch::Tensor& x, const torch::Tensor& 
                                    const torch::Tensor& down_packed, const torch::Tensor& down_scales);
 // Whether experts of these widths fit int4_experts_grouped's tiles.
 bool int4_experts_grouped_fits(std::int64_t hidden, std::int64_t intermediate);
+
+// The router for few tokens in two launches: rms_norm(x) * router_scale *
+// 1/sqrt(hidden) (bf16 at each step, as the op chain), the bf16 projection
+// to [T, experts] logits (fp32 sums rounded to bf16), then per token the
+// top_k by fp32 softmax (descending, ties to the lower expert), renormalised
+// and times each chosen expert's scale. Returns {experts int64 [T, top_k],
+// weights fp32 [T, top_k]}.
+std::pair<torch::Tensor, torch::Tensor> router_few(const torch::Tensor& x, const torch::Tensor& router_scale,
+                                                   const torch::Tensor& proj, const torch::Tensor& expert_scale,
+                                                   int top_k, double eps);
+// Whether router_few serves this shape.
+bool router_few_fits(std::int64_t experts, std::int64_t top_k, std::int64_t hidden);
 
 // The bf16 weights of packed int32 [..., in/8] with scales bf16 [..., in/32],
 // in one launch: bit for bit what dequantize_int4's op chain gives.

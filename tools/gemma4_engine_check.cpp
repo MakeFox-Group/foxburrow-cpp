@@ -97,6 +97,40 @@ int main(int argc, char** argv) {
         }
         std::cout << "norm + RoPE kernel vs op chain: " << (rope_ok ? "identical" : "DIFFER") << "\n";
         if (!rope_ok) return 1;
+
+        // The few-token router against the op chain, on every layer's router
+        // and 16 residual rows. Its fp32 sums round to bf16 in another order
+        // than cuBLAS's, so a logit may land one bf16 step away (about 0.03 at
+        // a logit of 5): near-ties may swap. A sanity bound, not parity:
+        // nearly every token picks the same set of experts, with weights
+        // close; greedy parity below is the gate.
+        std::int64_t tokens = 0, same = 0;
+        double weight_gap = 0;
+        for (const auto& layer : weights.layers) {
+            const auto& c = weights.config;
+            const auto residual = (torch::randn({16, c.hidden}, opts) * 4.0).to(torch::kBFloat16);
+            const auto routed = ops::rms_norm(residual, torch::Tensor(), c.rms_eps) * layer.router_scale
+                              * (1.0 / std::sqrt(static_cast<double>(c.hidden)));
+            const auto probs = torch::softmax(torch::matmul(routed, layer.router_proj.t()).to(torch::kFloat32), -1);
+            auto [want_w, want_i] = torch::topk(probs, c.top_k, -1);
+            want_w = want_w / want_w.sum(-1, true);
+            want_w = want_w * layer.per_expert_scale.index_select(0, want_i.reshape(-1)).reshape(want_i.sizes()).to(torch::kFloat32);
+            const auto [got_i, got_w] = router_few(residual, layer.router_scale, layer.router_proj, layer.per_expert_scale,
+                                                   static_cast<int>(c.top_k), c.rms_eps);
+            // Each token's experts in index order, weights alongside.
+            const auto [gi, go] = torch::sort(got_i, -1);
+            const auto [wi, wo] = torch::sort(want_i, -1);
+            const auto gw = got_w.gather(-1, go), ww = want_w.gather(-1, wo);
+            const auto rows = gi.eq(wi).all(-1);
+            tokens += rows.numel();
+            same += rows.sum().item<std::int64_t>();
+            if (rows.any().item<bool>())
+                weight_gap = std::max(weight_gap, ((gw - ww).abs() / ww.abs()).index({rows}).max().item<double>());
+        }
+        const bool router_ok = same * 100 >= tokens * 95 && weight_gap < 0.05;
+        std::cout << "few-token router vs op chain: " << same << " of " << tokens << " tokens the same experts, weights within "
+                  << weight_gap * 100 << "% " << (router_ok ? "agree" : "DIFFER") << "\n";
+        if (!router_ok) return 1;
     }
 
     // Reference continuations first, with each step's two best log-probabilities,

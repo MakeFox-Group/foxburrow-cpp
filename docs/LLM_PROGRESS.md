@@ -354,9 +354,17 @@ thinking (reasoning_content plus the answer). Single stream: first token
   ten small ops a call; bit for bit the op chain (checked at the start of
   `gemma4_engine_check` at both head widths, positions to 65,535).
   Decode **108 → 122 tok/s** at short context, **100 → 113 tok/s** at 7.7K.
-- Next: the router (projection, softmax, top-8, renormalise, per-expert
-  scale: about ten launches a layer) as one kernel; the FFN's three output
-  norms, sum and residual as one; the pre-norms folded into the GEMVs.
+- **The router for few tokens in two launches** (`router_few`: norm and
+  scales bit for bit the op chain's bf16 steps, the projection's fp32 sums
+  rounded to bf16, then top-8 by fp32 softmax, renormalised, per-expert
+  scale), instead of about ten. Its bf16 logits round in another order than
+  cuBLAS's, so near-ties may swap: on random rows of every layer 468 of 480
+  tokens pick the same experts, weights within 1.2% (the op chain itself
+  differs from vLLM's the same way). Greedy parity and the chosen-token
+  log-probability gaps are unchanged. Decode **122 → 133 tok/s** at short
+  context, **113 → 125 tok/s** at 7.7K.
+- Next: the FFN's three output norms, sum and residual as one kernel; the
+  pre-norms folded into the GEMVs.
 
 ## Client text that spells special tokens (2026-10-16)
 

@@ -440,12 +440,20 @@ torch::Tensor experts(const Weights& w, const Layer& L, const torch::Tensor& res
     const auto& c = w.config;
     // Router, in the reference's dtypes: bf16 through the projection, fp32
     // from the softmax on (a flipped top-8 choice is the error that matters).
-    const auto routed = rms_norm(residual, torch::Tensor(), c.rms_eps) * L.router_scale
-                      * (1.0 / std::sqrt(static_cast<double>(c.hidden)));
-    const auto probs = torch::softmax(torch::matmul(routed, L.router_proj.t()).to(torch::kFloat32), -1);
-    auto [top_w, top_i] = torch::topk(probs, c.top_k, -1);
-    top_w = top_w / top_w.sum(-1, true);
-    top_w = top_w * L.per_expert_scale.index_select(0, top_i.reshape(-1)).reshape(top_i.sizes()).to(torch::kFloat32);
+    // Few tokens on the card: the same arithmetic in two launches.
+    torch::Tensor top_w, top_i;
+    if (fast && residual.is_cuda() && residual.size(0) <= kGemvChunkTokens
+        && router_few_fits(c.experts, c.top_k, c.hidden)) {
+        std::tie(top_i, top_w) = router_few(residual.contiguous(), L.router_scale, L.router_proj, L.per_expert_scale,
+                                            static_cast<int>(c.top_k), c.rms_eps);
+    } else {
+        const auto routed = rms_norm(residual, torch::Tensor(), c.rms_eps) * L.router_scale
+                          * (1.0 / std::sqrt(static_cast<double>(c.hidden)));
+        const auto probs = torch::softmax(torch::matmul(routed, L.router_proj.t()).to(torch::kFloat32), -1);
+        std::tie(top_w, top_i) = torch::topk(probs, c.top_k, -1);
+        top_w = top_w / top_w.sum(-1, true);
+        top_w = top_w * L.per_expert_scale.index_select(0, top_i.reshape(-1)).reshape(top_i.sizes()).to(torch::kFloat32);
+    }
 
     const auto u = rms_norm(residual, L.pre_ffw_norm_2, c.rms_eps);
     if (fast && residual.size(0) <= kGemvChunkTokens) {

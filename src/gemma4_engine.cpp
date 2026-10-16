@@ -3,8 +3,10 @@
 #include "foxburrow/gemma4_attention.hpp"
 #include "foxburrow/gemma4_ops.hpp"
 
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -114,6 +116,9 @@ Engine::Submitted Engine::submit(GenerationRequest request) {
 
 void Engine::loop() {
     const auto device = w_.final_norm.device();
+    // cudaSetDevice must precede CUDAGuard on a fresh thread: the guard's
+    // device query otherwise probes for a context this thread does not have.
+    C10_CUDA_CHECK(cudaSetDevice(device.index()));
     const c10::cuda::CUDAGuard guard(device);
     const auto stream = c10::cuda::getStreamFromPool(true, device.index());
     const c10::cuda::CUDAStreamGuard stream_guard(stream);

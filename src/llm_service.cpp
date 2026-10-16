@@ -3,6 +3,7 @@
 #include "foxburrow/gemma4_attention.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
@@ -35,6 +36,9 @@ void LlmService::load() {
     const auto t0 = std::chrono::steady_clock::now();
     try {
         const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(settings_.cuda_index));
+        // cudaSetDevice must precede CUDAGuard on a fresh thread: the guard's
+        // device query otherwise probes for a context this thread does not have.
+        C10_CUDA_CHECK(cudaSetDevice(settings_.cuda_index));
         const c10::cuda::CUDAGuard guard(device);
         spdlog::info("llm: loading '{}' from {} onto cuda:{}", settings_.name, settings_.dir.string(), settings_.cuda_index);
         tokenizer_ = std::make_unique<Gemma4Tokenizer>(Gemma4Tokenizer::load(settings_.dir / "tokenizer.json"));

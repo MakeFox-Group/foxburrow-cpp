@@ -23,7 +23,17 @@ its `config.json`, `processor_config.json` and `tokenizer.json`.
   of the original PNG/JPEG when it has one. The bot grows a new
   **`VISION_ENCODER` queue type**, so images are encoded on any burrow. It then
   assembles the conversation and sends it to the normal LLM endpoint.
-- **Encodings** are stored by the bot as blobs in a new table (§6.3).
+- **Encodings** are stored by the bot as blobs in a new table (§6.4). That
+  table:
+  - is kept forever and never pruned;
+  - is partitioned automatically like `log` and `web_access_log`;
+  - is keyed by the image's `sha1hash`, not its id;
+  - has no user ownership. An encoding conceptually lives as long as any image
+    with that hash does, but nothing is ever deleted, so no deletion is
+    implemented.
+- **Structured output uses xgrammar** until we design our own engine.
+- **The queue type is `EMBED`.** The schema changes in §6.4 are agreed.
+- **Images per message stay at 4.**
 - **Raw images at the LLM endpoint:**
   - If that burrow has an encoder card defined, it encodes them there.
   - If it has none, the request is rejected.
@@ -353,7 +363,18 @@ maltose-gpuvm, which is not yet deployed there.
     token mask per step.
   - The mask is computed on the CPU while the GPU runs the step, then applied
     with the soft-cap.
-  - **The engine choice is an owner decision (§9).**
+  - **The engine is xgrammar** (owner, 2026-10-16), until we design our own.
+    - It is Apache-2.0, a C++ core, and vLLM's default backend.
+    - It compiles a schema into a byte-level pushdown automaton, precomputes
+      the allow/deny answer for the roughly 99% of tokens that depend only on
+      the grammar position, and checks the rest against the parser stack each
+      step (about 40 µs per token).
+    - **Its weakness:** a schema feature it does not support can leave the
+      output under-constrained without any error. So every schema the bot uses
+      (its tools and response formats) is compiled and checked when the burrow
+      starts, and an unsupported feature fails loudly there.
+    - XGrammar-2's tag-triggered grammar switching (a tool-call tag switches to
+      that tool's argument schema) is the mechanism for strong tool calls.
 - **Reasoning.** The thinking channel is returned as `reasoning_content` (vLLM
   shape), and the bot's effort setting is honoured.
 
@@ -388,7 +409,8 @@ A new job kind, `embed` (bot queue type `EMBED`, §6.3), in a model of its own.
 An embedding is valid only for the encoder weights and preprocessing that made
 it. **Identity** = digest of the tower and projector weights + `max_soft_tokens`
 and processor version.
-- The bot's cache key is (image sha256, encoder identity).
+- The bot's cache key is (`images.sha1hash`, encoder identity). Every image row
+  with the same bytes shares one encoding.
 - After a fine-tune changes the tower, old encodings stop matching and are
   re-encoded on demand. They are never fed to the wrong encoder's LLM.
 - The LLM burrow checks each embedding's identity against its own model.
@@ -406,7 +428,7 @@ and processor version.
     by a setting.
   - Queue-table access goes through `FoxQueue` only.
 - **The encoding cache:** the table `images_embeddings` below, keyed by
-  (image id, encoder identity). The bot alone knows what is encoded.
+  (`sha1hash`, encoder identity). The bot alone knows what is encoded.
 - **Assembling a request:** each image that has an encoding is sent as
   `image_embeds`, by reference after a one-time `PUT /api/v1/llm/embeds/<sha256>`
   upload. Otherwise the original JPEG is sent.
@@ -433,29 +455,54 @@ prod, on the owner's order only, with every column commented.
   short `lock_wait_timeout` (a few seconds) and retry rather than stall prod.
 - Inserting the value anywhere but last forces a full table rebuild. Never.
 
-**2. A new table `images_embeddings`**, one row per (image, encoder):
+**2. A new table `images_embeddings`**, one row per (image bytes, encoder),
+kept forever:
 
 | Column | Type | Meaning |
 |---|---|---|
-| `image_id` | bigint unsigned, FK `images.id` ON DELETE CASCADE | the image encoded |
+| `sha1hash` | char(40), defined exactly like `images.sha1hash` | the image bytes encoded; joins to every `images` row with that hash |
 | `encoder` | binary(32) | encoder identity (§6.2): sha256 of tower + projector weights and the preprocessing settings |
+| `date_added` | datetime | when it was encoded, UTC (FoxClock); **the partition key** |
 | `tokens` | int unsigned | rows of the embedding (soft tokens) |
 | `dims` | smallint unsigned | width of each row (2816) |
 | `dtype` | enum('BF16') | element type |
 | `data` | longblob | the embedding, `tokens × dims` elements, row-major |
 | `sha256` | binary(32) | of `data`: integrity check and the key for the LLM burrow's by-reference upload |
-| `date_added` | datetime | UTC (FoxClock) |
-| `date_last_used` | datetime | last time it was sent to an LLM; for pruning |
 
-- Primary key `(image_id, encoder)`; an index on `date_last_used` for pruning.
+**Partitioning** works like `log`, `queue_stages` and `web_access_log`:
+- `PARTITION BY RANGE (TO_DAYS(date_added))`, listed in
+  `FoxDB.PartitionConfig` (`FoxDB.cs:52-59`) with no retention drop.
+- Partitions are added ahead by the startup check and the hourly cron
+  (`FoxDB.cs:102-179`).
+- **Granularity: monthly, not daily.** A lookup by hash cannot be narrowed to
+  one partition (the partition key is the date, not the hash), so it probes
+  every partition's index. Monthly keeps that to 12 probes a year; daily would
+  be 365.
+
+**What partitioning rules out (MariaDB):**
+- **No foreign keys.** MariaDB does not allow foreign keys on partitioned
+  InnoDB tables. So `sha1hash` is a plain column with no FK to `images`, as the
+  owner allowed. (`images.sha1hash` is indexed but not unique; an FK to it
+  would have been possible on an unpartitioned table.)
+- **No unique key on (`sha1hash`, `encoder`) alone.** Every unique key must
+  include the partition column, so the primary key is
+  `(sha1hash, encoder, date_added)`. That is also the lookup index: its first
+  two columns are the cache key.
+  - The database therefore cannot stop two rows for the same image and encoder
+    in different months. The bot does: it encodes each (`sha1hash`, encoder)
+    at most once at a time, and checks for an existing row before queueing an
+    `EMBED` job.
+  - A duplicate that still gets in is harmless: both rows hold the same
+    encoding, and a lookup takes either.
+
+Other notes:
 - `longblob` rather than `mediumblob`: an encoding at 1120 soft tokens is
   6.3 MB, and `mediumblob` stops at 16 MB.
 - `max_allowed_packet` is 1 GB, so rows of this size pass.
-- **Size: about 6.3 MB per encoded image, so 1,000 encodings are about
-  6.3 GB** in the database, binary logs and snapshots. Retention is an open
-  decision (§9).
-- The same picture uploaded twice has two image ids and so is encoded twice.
-  Keying by `images.sha1hash` instead would share the encoding (§9).
+- **Size: about 6.3 MB per encoded image; 1,000 distinct images are about
+  6.3 GB** in the database, binary logs and snapshots, kept forever.
+- **No user column:** an encoding belongs to the bytes, not to whoever sent
+  them. Rows are never deleted.
 
 **3. `llm_providers`: say how a provider is reached.**
 - Today a provider is one fixed `api_url` with one `access_token`. The
@@ -528,24 +575,14 @@ Decided on 2026-10-16 (§0):
 - the captioning/VLM code removed;
 - schema changes allowed.
 
-Still open:
+Also decided later the same day:
+- xgrammar, until we design our own engine;
+- the name `EMBED` and the §6.4 schema changes;
+- 4 images per message;
+- encodings kept forever in a monthly auto-partitioned table, keyed by
+  `sha1hash`.
 
-1. **Structured-output engine.**
-   - **xgrammar** (Apache-2.0, C++ core, vLLM's default) or **llguidance**
-     (MIT, Rust with a C API; better schema coverage, fails loudly on schema
-     features it doesn't support). Either one is a vendored library and needs
-     the owner's approval.
-   - Recommendation: xgrammar, which is native C++. Every schema the bot uses
-     (its tools and response formats) is compiled and checked at startup, so
-     an unsupported feature fails loudly there instead of silently
-     under-constraining.
-2. **The queue type's name:** `EMBED` proposed (§6.3).
-3. **Images per message:** 4 → 8. That means both the bot's `LIMIT 4` in
-   `FetchConversationAsync` and the server limit.
-4. **Retention of encodings:** about 6.3 MB each. Keep them all, or prune rows
-   not used for N days (`date_last_used`).
-5. **The encoding cache key:** image id (as decided), or the image's content
-   hash so re-uploads of the same picture share one encoding.
+Nothing is open for now. New questions are added here as the design goes on.
 
 ## 10. Work order
 

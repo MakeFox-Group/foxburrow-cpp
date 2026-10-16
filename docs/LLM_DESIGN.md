@@ -506,7 +506,7 @@ kept forever:
   `data`. Reading `data` pulls the 6.3 MB off-page chain, and happens only when
   an encoding is actually sent.
 - The bot also keeps the (`sha1hash`, encoder) pairs it knows exist in memory,
-  so the turns of one conversation don't query the table at all.
+  so the turns of one conversation don't query the table at all (§6.5).
 - If probing every partition ever shows up in measurements, the remedy is a
   small unpartitioned table mapping (`sha1hash`, `encoder`) to `date_added`.
   It gives a lookup that touches exactly one partition and a real unique key.
@@ -530,6 +530,37 @@ Other notes:
 - It is a small table, so the ALTER takes no meaningful lock.
 - `llm_models` / `chatbot_llm_models` need no change: the local model is one
   more row, sorted into the chain like the others.
+
+### 6.5 What the bot remembers in memory
+
+One in-process map, filled and read through FoxDB (the one DB path):
+
+`(sha1hash, encoder) → { tokens, sha256 }`
+
+- **Positive only.** An entry means "this row exists". It is added when an
+  `EMBED` job's result is written, or when a table lookup finds a row.
+- **It can never go stale.**
+  - Rows are never deleted.
+  - The encoder identity is part of the key, so a fine-tuned encoder simply
+    misses and gets new encodings.
+  - A miss always falls back to the table.
+- **Never the 6.3 MB `data`:** about 150 bytes an entry, so it can hold every
+  encoding there is (a million entries is about 150 MB) without eviction.
+  It starts empty at each restart and refills as images come up.
+- **Encodes in progress:** a second map, (`sha1hash`, encoder) → the pending
+  `EMBED` job. A conversation needing an image that is already being encoded
+  waits on that job instead of queueing another, which is how duplicate rows
+  are prevented (§6.4).
+- **Uploads to LLM burrows:** a third map, (burrow, `sha256`) → uploaded. That
+  burrow's embedding store is RAM only, so after a burrow restart its 409
+  `embedding_unknown` clears the entries for that burrow; the bot reads `data`
+  from the table, uploads it again and resends.
+- **Assembling one turn:**
+  1. Look up the conversation's images (at most 4) in the first map; ask the
+     table only for misses.
+  2. Queue `EMBED` jobs for images still not encoded, or join ones already
+     pending, or send those images raw (§4.3).
+  3. Read `data` only for encodings this burrow doesn't have yet.
 
 ## 7. Kernels (sm_86, RTX 3090 Ti)
 

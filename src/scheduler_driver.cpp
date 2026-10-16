@@ -212,7 +212,7 @@ void SchedulerDriver::stop() {
 bool SchedulerDriver::try_begin_warm(bool job_origin) {
     std::lock_guard lk(mu_);
     // The global loader gate is the disk cap EVERY family's cold read shares
-    // (VLM shards, ComponentModel materialise, taggers, the SDXL pool). The lane
+    // (ComponentModel materialise, taggers, the SDXL pool). The lane
     // counters alone cannot see those, so both are consulted — see the header.
     auto& gate = model_loader_gate();
     for (;;) {
@@ -684,7 +684,6 @@ std::string stage_policy_family(const Job& job, const Stage& stage) {
         case JobKind::Tag: return "tag";
         case JobKind::Upscale: return "upscale";
         case JobKind::Bgremove: return "bgremove";
-        case JobKind::Caption: return "vlm";
         default: return std::string(family_to_string(stage.model_ref().family));
     }
 }

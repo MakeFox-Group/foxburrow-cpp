@@ -12,10 +12,6 @@
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/tokenization.hpp"
-#include "foxburrow/vlm_model.hpp"
-                                       // HOLDS a shared_ptr to it, which does not
-                                       // need the complete type (the deleter is
-                                       // type-erased at construction in the .cpp)
 
 #include <optional>
 #include <unordered_map>
@@ -48,15 +44,6 @@ struct LtxTextPreparationPlan;
 struct HostPreparationStep {
     ModelSource::PreparationOutput output;
     std::function<void(PreparedHostStorage&)> publish;
-};
-
-struct VlmWeightLayout {
-    std::size_t resident_bytes = 0;
-    std::size_t largest_upload_conversion_bytes = 0;
-    // Qwen's per-row FP8 conversion shapes, in actual loader order. The
-    // quantizer operator planner supplies their temporary-workspace peak.
-    std::vector<std::pair<std::int64_t, std::int64_t>> quantized_linears;
-    std::vector<std::pair<std::int64_t, std::int64_t>> nf4_linears;
 };
 
 // One-job-per-GPU dispatcher.
@@ -94,9 +81,6 @@ public:
         // BiRefNet-style background-remover dirs. Each subdir is one model
         // (model.safetensors).
         std::vector<std::filesystem::path> bgremover_dirs;
-        // JoyCaption VLM model directory (single model). Looks for
-        // model-*-of-*.safetensors + tokenizer.json + config.json inside.
-        std::filesystem::path vlm_dir;
 
         // Optional: a single explicit checkpoint to also include (e.g. for
         // backward-compat with the old single-model daemon). May be empty.
@@ -313,7 +297,7 @@ public:
     std::set<int> devices_allowing_op(const std::string& op_tag) const;
 
     // The model groups the ModelRegistry does not index — upscalers, taggers,
-    // bgremovers, vlms, standalone_vaes. Each is discovered from its own global
+    // bgremovers, standalone_vaes. Each is discovered from its own global
     // cache or from a configured directory, so model_groups_for() (which takes
     // only a registry) cannot build them. Public because /status's capability
     // advertisement wants the same roster the gates were expanded against.
@@ -406,18 +390,6 @@ public:
     // baked, and Anima's baked DiT bags) are masters in the [cache-N] pools,
     // reached through load_sdxl_checkpoint_master(). There is no accessor because
     // there is no second store to reach.
-
-    const std::filesystem::path& vlm_dir() const { return config_.vlm_dir; }
-
-    // Resolve and prepare one shared immutable host master on a CPU stage.
-    std::shared_ptr<ModelBase> prepare_vlm_host(const std::string& model_name);
-    VlmWeightLayout vlm_weight_layout(const std::shared_ptr<ModelBase>& prepared) const;
-    CaptionSequencePlan vlm_sequence_plan(const std::shared_ptr<ModelBase>& prepared,
-        std::int64_t image_height, std::int64_t image_width, const std::string& system_prompt,
-        const std::string& user_prompt, int max_new_tokens) const;
-    // GPU binding consumes the prepared master; no source I/O occurs here.
-    std::shared_ptr<const VLMModel> load_vlm_pooled(
-        torch::Device device, const std::shared_ptr<ModelBase>& prepared);
 
     // vram_registry(int) is GONE. It handed callers a raw GpuLedger* out of
     // the Dispatcher, which is how /vram, /gpus, /taggers, /upscalers,
@@ -565,17 +537,17 @@ public:
     // primitive.
 
     // Per-kind concurrency ceiling given the current worker pool. Tag
-    // counts lanes permitting an available tagger; upscale/bgremove/
-    // caption count cards advertising the corresponding capability;
+    // counts lanes permitting an available tagger; upscale/bgremove
+    // count cards advertising the corresponding capability;
     // generate/img2img count cards able to host an SDXL or Z-Image
     // pipeline (sdxl or zimage capability). Workers currently `!enabled`
     // are excluded.
-    // Kind: "generate" / "upscale" / "tag" / "bgremove" / "caption".
+    // Kind: "generate" / "upscale" / "tag" / "bgremove".
     // Unknown kinds return 0.
     std::size_t max_concurrent(std::string_view kind) const;
 
     // Total main-lane parallelism for this burrow. A worker's main async
-    // thread serializes Generate / Upscale / Bgremove / Caption — only
+    // thread serializes Generate / Upscale / Bgremove — only
     // Tag runs on its own lane (separate thread + CUDA stream). So the
     // honest live value is projected from slot_openings(), including durable
     // reservations, policy caps, drain demand and accepted-unplaced work.
@@ -738,11 +710,6 @@ private:
     // Set in the ctor, consumed by wire_pool_eviction() once the pools exist.
     std::function<void(const std::filesystem::path&)> pipeline_drop_;
 
-    // The VLM has no member here any more. It was a Cache<VLMModel> keyed by
-    // `<dir>/<name>@<device>` plus a (key -> token+device) side map and its own
-    // mutex, because a Cache value has nowhere to keep a registry Token. A
-    // DeviceCopy keeps its own, so both are gone rather than relocated.
-
     std::vector<std::unique_ptr<Worker>> workers_;
     // registries_by_cuda_index_ is GONE. The Dispatcher does not own ledgers any
     // more; each Gpu owns its own and a Worker borrows a handle to its card's.
@@ -787,7 +754,7 @@ public:
         // Models that AT LEAST ONE GPU has discovered locally AND
         // permits via its allow_models/deny_models gates. Keyed by
         // group name ("sdxl_checkpoints", "upscalers", "taggers",
-        // "bgremovers", "vlms", "standalone_vaes", "loras",
+        // "bgremovers", "standalone_vaes", "loras",
         // "sd15_checkpoints", "zimage_components", "flux2_components",
         // "anima_components", "wan_components"). Each value is a
         // sorted set of model labels available on this burrow.
@@ -802,7 +769,6 @@ public:
             bool tag             = false;
             bool upscale         = false;
             bool bgremove        = false;
-            bool caption         = false;
             // Wan 2.2 text/image-to-video. Its own kind: the ops (NVENC) and the
             // result (MP4) both differ from `generate`.
             bool video           = false;
@@ -870,7 +836,6 @@ public:
     //   "RealESRGAN_x2plus"          → upscaler
     //   "JTP-3"                      → tagger
     //   "RMBG-2.0"                   → bgremover
-    //   "joycaption-beta-one-nf4"    → vlm
     //   "sdxl-vae-fp16-fix"          → standalone VAE override
     //   "yiffymix_v61XL"             → ANY sub-component of this SDXL
     //                                  checkpoint (bytes summed)

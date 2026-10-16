@@ -1,5 +1,5 @@
 #!/bin/bash
-# 13.4 — Wire capability strings preserved (sdxl, sd15, zimage, flux2, upscale, tag, bgremove, vlm).
+# 13.4 — Wire capability strings preserved (sdxl, sd15, zimage, flux2, upscale, tag, bgremove).
 source "$(dirname "$0")/../lib_common.sh"
 ensure_daemon
 caps=$(curl -s "${BASE}/status" | python3 -c "

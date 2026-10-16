@@ -635,7 +635,6 @@ const char* to_string(StageKind k) {
         case StageKind::LOAD_ESRGAN:      return "LOAD_ESRGAN";
         case StageKind::LOAD_DIT:         return "LOAD_DIT";
         case StageKind::LOAD_TEXT_ENCODER:return "LOAD_TEXT_ENCODER";
-        case StageKind::LOAD_VLM:         return "LOAD_VLM";
         case StageKind::LOAD_BGREMOVE:    return "LOAD_BGREMOVE";
         case StageKind::LOAD_CONNECTOR:   return "LOAD_CONNECTOR";
         case StageKind::BAKE_LORA:        return "BAKE_LORA";
@@ -657,9 +656,7 @@ const char* to_string(StageKind k) {
         case StageKind::XFER_IN:          return "XFER_IN";
         case StageKind::UPSCALE:          return "UPSCALE";
         case StageKind::TAG:              return "TAG";
-        case StageKind::CAPTION:          return "CAPTION";
         case StageKind::BGREMOVE:         return "BGREMOVE";
-        case StageKind::VLM:              return "VLM";
         case StageKind::TRAIN_PREP:       return "TRAIN_PREP";
         case StageKind::TRAIN:            return "TRAIN";
         case StageKind::TRAIN_DECODE:     return "TRAIN_DECODE";
@@ -760,9 +757,7 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
     if (op == "hires_latent")            return StageKind::UPSCALE;
     if (op == "upscale")                 return StageKind::UPSCALE;
     if (op == "tag")                     return StageKind::TAG;
-    if (op == "caption")                 return StageKind::CAPTION;
     if (op == "bgremove")                return StageKind::BGREMOVE;
-    if (op == "vlm")                     return StageKind::VLM;
     return StageKind::UNKNOWN;
 }
 

@@ -786,7 +786,6 @@ int main(int argc, char** argv) {
     std::vector<std::string> upscalers_dirs;
     std::vector<std::string> taggers_dirs;
     std::vector<std::string> bgremovers_dirs;
-    std::string vlm_dir;
     int port = 15888;
     int io_threads = 4;
     int hasher_threads = 4;
@@ -1162,7 +1161,6 @@ int main(int argc, char** argv) {
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());
         if (!ini.dirs.taggers.empty())     taggers_dirs.push_back(ini.dirs.taggers.string());
         if (!ini.dirs.bgremovers.empty())  bgremovers_dirs.push_back(ini.dirs.bgremovers.string());
-        if (!ini.dirs.vlm.empty())         vlm_dir = ini.dirs.vlm.string();
         if (!ini.dirs.vaes.empty())        vaes_dir = ini.dirs.vaes.string();
         if (!ini.tokenizers.clip.empty())  assets_dir = ini.tokenizers.clip.string();
         if (!ini.tokenizers.qwen3.empty()) qwen3_tokenizer_dir = ini.tokenizers.qwen3.string();
@@ -1269,12 +1267,6 @@ int main(int argc, char** argv) {
             bgremovers_dirs.push_back(def.string());
         }
     }
-    if (vlm_dir.empty()) {
-        const std::filesystem::path def = "/home/makefoxbot/foxburrow-cpp/models/vlm";
-        if (std::filesystem::is_directory(def)) {
-            vlm_dir = def.string();
-        }
-    }
 
     std::vector<torch::Device> devices;
     std::vector<foxburrow::GpuConfig> per_gpu;
@@ -1352,7 +1344,6 @@ int main(int argc, char** argv) {
     for (const auto& d : upscalers_dirs) cfg.upscaler_dirs.emplace_back(d);
     for (const auto& d : taggers_dirs)   cfg.tagger_dirs.emplace_back(d);
     for (const auto& d : bgremovers_dirs) cfg.bgremover_dirs.emplace_back(d);
-    if (!vlm_dir.empty()) cfg.vlm_dir = vlm_dir;
     cfg.sdxl_baked_evict_priority = ini.caches.sdxl_baked_evict_priority;
     cfg.type_policy = ini.caches.type_policy;
     if (!vaes_dir.empty()) cfg.vaes_dir = vaes_dir;
@@ -2361,7 +2352,7 @@ int main(int argc, char** argv) {
     // their op tag (stage op_tags pass through), then consult per-card gpu_allows_op.
     foxburrow::install_gpu_op_allowed([&dispatcher](int idx, const std::string& op) -> bool {
         static const std::unordered_map<std::string, std::string> kindop = {
-            {"tag", "tag"}, {"caption", "vlm_caption"}, {"upscale", "esrgan"},
+            {"tag", "tag"}, {"upscale", "esrgan"},
             {"bgremove", "bgremove"}, {"generate", "unet_sample"}, {"img2img", "unet_sample"},
             {"train", "train_step"}};
         auto it = kindop.find(op);
@@ -2520,7 +2511,7 @@ int main(int argc, char** argv) {
     // on_cancelled have no callers), so those fields read a permanent 0 on
     // /capacity, /status and every status_update.
     foxburrow::install_live_occupancy_provider([] {
-        std::array<std::pair<std::size_t, std::size_t>, 5> out{};
+        std::array<std::pair<std::size_t, std::size_t>, foxburrow::kTrafficKindCount> out{};
         const auto live = foxburrow::WorkQueue::instance().live_kind_counts();
         auto put = [&](foxburrow::JobKind k, std::size_t idx) {
             if (auto it = live.find(k); it != live.end())
@@ -2531,7 +2522,6 @@ int main(int argc, char** argv) {
         put(foxburrow::JobKind::Upscale,  1);
         put(foxburrow::JobKind::Tag,      2);
         put(foxburrow::JobKind::Bgremove, 3);
-        put(foxburrow::JobKind::Caption,  4);
         return out;
     });
     // Request-validation ceiling = the LARGEST max_output_edge any enabled card

@@ -61,11 +61,8 @@ void remember_file_content_identity(const std::filesystem::path& path,
                                     const FileVersion& version,
                                     const std::string& sha256);
 
-enum class DirectoryFileSet { AllRegular, CaptionShards };
-
 struct DirectoryContentIdentity {
     std::filesystem::path root;
-    DirectoryFileSet file_set = DirectoryFileSet::AllRegular;
     std::vector<FileContentIdentity> files;
     std::string sha256;
     void require_current() const;
@@ -75,8 +72,6 @@ struct DirectoryContentIdentity {
 
 // Sorted relative names plus full digests cover multi-file model sources.
 // Fingerprint-cache bookkeeping is excluded; unchanged files reuse digests.
-DirectoryContentIdentity directory_content_identity(
-    const std::filesystem::path& root,
-    DirectoryFileSet file_set = DirectoryFileSet::AllRegular);
+DirectoryContentIdentity directory_content_identity(const std::filesystem::path& root);
 
 }  // namespace foxburrow

@@ -59,16 +59,8 @@ enum class ModelSubkind : std::uint8_t {
     // The numbers are NOT reused: a subkind is persisted in cache extras, so
     // handing 46 to a different component would make a stale entry name the
     // wrong thing rather than name nothing.
-    // VLM (JoyCaption)
-    // The whole captioner as ONE cacheable unit. The three JoyCap* subkinds
-    // below name the sub-modules of the JoyCaption bundle, but what the pool
-    // holds -- and what the ledger charges -- is the entire VLM, either bundle
-    // (JoyCaption) or Qwen2.5-VL. Without its own subkind a VLM master cannot
-    // reach ModelRole::Vlm and would type as a plain checkpoint.
-    Vlm            = 49,
-    JoyCapLlama3   = 50,
-    JoyCapProjector= 51,
-    JoyCapSiglip   = 52,
+    // 49-52 were the VLM captioner (JoyCaption / Qwen2.5-VL), removed with it
+    // (2026-10-16). Not reused, for the same reason as 46-48.
     // LTX-2.3 22B (video). Four independently-evictable components — on a
     // 16 GiB card the text encoder and the DiT cannot be resident together.
     LtxGemma       = 53,

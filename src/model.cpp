@@ -28,10 +28,6 @@ std::string_view to_string(ModelSubkind k) {
         case ModelSubkind::H3Dit:           return "h3_dit";
         case ModelSubkind::H3VideoVae:      return "h3_video_vae";
         case ModelSubkind::H3AudioVae:      return "h3_audio_vae";
-        case ModelSubkind::Vlm:             return "vlm";
-        case ModelSubkind::JoyCapLlama3:    return "joycap_llama3";
-        case ModelSubkind::JoyCapProjector: return "joycap_projector";
-        case ModelSubkind::JoyCapSiglip:    return "joycap_siglip";
         case ModelSubkind::Upscaler:        return "upscaler";
         case ModelSubkind::Tagger:          return "tagger";
         case ModelSubkind::Bgremover:       return "bgremover";

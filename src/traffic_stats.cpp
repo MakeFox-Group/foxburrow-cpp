@@ -15,7 +15,6 @@ inline const char* job_kind_str(TrafficKind k) {
         case TrafficKind::Upscale:  return "upscale";
         case TrafficKind::Tag:      return "tag";
         case TrafficKind::Bgremove: return "bgremove";
-        case TrafficKind::Caption:  return "caption";
     }
     return "?";
 }
@@ -25,12 +24,11 @@ namespace {
 // Conservative fallback predictions used when we have no history yet.
 // Sized so a cold worker doesn't look infinitely cheap to the Router —
 // pessimism here is fine, the moment a real sample arrives it takes over.
-constexpr double kDefaultMs[5] = {
+constexpr double kDefaultMs[kTrafficKindCount] = {
     /*Generate*/ 12000.0,
     /*Upscale*/   1500.0,
     /*Tag*/        200.0,
     /*Bgremove*/   600.0,
-    /*Caption*/  60000.0,
 };
 
 }  // namespace
@@ -144,16 +142,16 @@ namespace {
 // Live occupancy provider, installed at startup (see
 // install_live_occupancy_provider). Empty until then, which keeps the counters
 // at their previous behaviour rather than reporting garbage during boot.
-std::function<std::array<std::pair<std::size_t, std::size_t>, 5>()> g_live_occupancy;
+std::function<std::array<std::pair<std::size_t, std::size_t>, kTrafficKindCount>()> g_live_occupancy;
 }  // namespace
 
 void install_live_occupancy_provider(
-    std::function<std::array<std::pair<std::size_t, std::size_t>, 5>()> fn) {
+    std::function<std::array<std::pair<std::size_t, std::size_t>, kTrafficKindCount>()> fn) {
     g_live_occupancy = std::move(fn);
 }
 
-std::array<TrafficStats::EndpointStats, 5> TrafficStats::snapshot() const {
-    std::array<EndpointStats, 5> out{};
+std::array<TrafficStats::EndpointStats, kTrafficKindCount> TrafficStats::snapshot() const {
+    std::array<EndpointStats, kTrafficKindCount> out{};
     const auto now = std::chrono::steady_clock::now();
     const auto cutoff = now - std::chrono::hours(1);
 
@@ -163,7 +161,7 @@ std::array<TrafficStats::EndpointStats, 5> TrafficStats::snapshot() const {
     // /capacity, /status and every status_update. Counting authoritative state
     // cannot drift; wiring the hooks across three separate Running transitions
     // could leak a counter upward forever, which reads as a wedged burrow.
-    std::array<std::pair<std::size_t, std::size_t>, 5> live{};
+    std::array<std::pair<std::size_t, std::size_t>, kTrafficKindCount> live{};
     const bool have_live = static_cast<bool>(g_live_occupancy);
     if (have_live) live = g_live_occupancy();
 

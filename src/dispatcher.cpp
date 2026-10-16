@@ -18,7 +18,6 @@
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/model_cache.hpp"       // ModelPool: SDXL checkpoints live here now
 #include "foxburrow/host_warmer.hpp"       // the bot's cache map + readiness hints
-#include "foxburrow/model_loader_gate.hpp" // was reaching us via cache.hpp, now deleted
 #include "foxburrow/sdxl_components.hpp"
 #include "foxburrow/cpu_meter.hpp"
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_LORA / BAKE_LORA timing)
@@ -43,8 +42,6 @@
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope/WeightTenantScope for warm_pinned_models
 #include "foxburrow/tagger_cache.hpp"
-#include "foxburrow/joycaption.hpp"
-#include "foxburrow/vlm_model.hpp"
 #include "foxburrow/upscaler_cache.hpp"
 #include "foxburrow/vae.hpp"
 #include "foxburrow/vae_cache.hpp"
@@ -111,20 +108,6 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // and charged file sizes against a second set of budgets -- the
     // checkpoint_gib double-apply. Their knobs are gone with them.
 
-    // The VLM has no cache of its own any more: it is a Model<VLMModel> master
-    // in the [cache-3] forever pool with one DeviceCopy per card, exactly like
-    // the upscaler and bgremover. What that deletes is worth naming, because it
-    // was the whole reason this store looked like a host cache:
-    //
-    //   - the key was `<dir>/<name>@<device>`, so the DEVICE was part of the
-    //     identity and one model on two cards was two unrelated entries;
-    //   - the registry Token could not live in the cache value, so a side map
-    //     (vlm_reg_ + its mutex) held (key -> token+device) and an on_evict hook
-    //     kept the two halves in step in both directions.
-    //
-    // A DeviceCopy holds its own token and is keyed by cuda_index, so both the
-    // synthetic key and the side map are structurally gone rather than tidied.
-
     // Eviction → drop the now-stale per-worker SDXLPipeline. Same mechanism
     // as the file-cache callback below — the eviction fires on the loader
     // thread, but the runner thread owns the pipeline map, so we just queue
@@ -190,12 +173,6 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                      names.size(),
                      [&]{ std::string s; for (auto& n : names) { if (!s.empty()) s += ", "; s += n; } return s; }());
     }
-    // VLM (JoyCaption) — single hardcoded model under `vlm_dir`. Resolved lazily
-    // through vlm_cache_ on first caption; the dir lives on config_.vlm_dir.
-    if (!config_.vlm_dir.empty()) {
-        spdlog::info("dispatcher: VLM dir set to {}", config_.vlm_dir.string());
-    }
-
     // Apply per-card pinning: foxburrow.ini may list model stems that must
     // stay resident on a specific GPU forever. We pin them in the cache
     // ahead of time so they get protected from LRU/whole-slot evictions.
@@ -1028,360 +1005,10 @@ SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
     };
 }
 
-namespace {
-
-std::optional<c10::ScalarType> caption_host_dtype(const SafetensorsFile& file, const std::string& key) {
-    if (key.ends_with(".nested_absmax") || key.ends_with(".quant_map") || key.ends_with(".nested_quant_map"))
-        return at::kFloat;
-    const bool vision_plain = key.starts_with("vision_tower.vision_model.") &&
-        (key.find("embeddings.") != std::string::npos || key.find("layer_norm1.") != std::string::npos || key.find("layer_norm2.") != std::string::npos);
-    if (vision_plain) return at::kBFloat16;
-    if (key.ends_with(".bias") && file.get(key.substr(0, key.size() - 5) + ".weight.quant_state.bitsandbytes__nf4"))
-        return at::kBFloat16;
-    return {};
-}
-
-// One VLM master per verified directory contents and caption backend. Source
-// locations/versions can change without discarding its reusable device copies.
-// The master lives in the same [cache-3] forever pool as the other auxiliaries.
-class VlmModel final : public Model<VLMModel> {
-public:
-    VlmModel(ContentKey key, std::string name,
-             std::shared_ptr<const JoyCaption::ShardSet> joy,
-             std::shared_ptr<const Qwen25VLCaptioner::ShardSet> qwen)
-        : Model<VLMModel>(std::move(key)), name_(std::move(name)),
-          joy_(std::move(joy)), qwen_(std::move(qwen)) {
-        if (static_cast<bool>(joy_) == static_cast<bool>(qwen_))
-            throw std::logic_error("vlm: exactly one prepared backend is required");
-        weight_layout_ = build_weight_layout();
-    }
-
-    [[nodiscard]] std::size_t host_bytes() const noexcept override {
-        std::size_t bytes = 0;
-        const auto& shards = qwen_ ? qwen_->shards : joy_->shards;
-        for (const auto& shard : shards) bytes += shard->host_bytes();
-        return bytes;
-    }
-    void for_each_host_alloc(const HostAllocationVisitor& visit) const override {
-        const auto& shards = qwen_ ? qwen_->shards : joy_->shards;
-        for (const auto& shard : shards) shard->for_each_host_alloc(visit);
-    }
-
-    VlmWeightLayout weight_layout() const { return weight_layout_; }
-
-    VlmWeightLayout build_weight_layout() const {
-        VlmWeightLayout layout;
-        const auto& shards = qwen_ ? qwen_->shards : joy_->shards;
-        const auto entry = [&](const std::string& key) -> std::optional<TensorEntry> {
-            std::optional<TensorEntry> found;
-            for (const auto& file : shards) if (auto value = file->get(key)) {
-                if (found) throw std::runtime_error("vlm: duplicate tensor across shards: " + key);
-                found = std::move(value);
-            }
-            return found;
-        };
-        const auto add_bytes = [&](std::size_t bytes) {
-            if (bytes > SIZE_MAX - layout.resident_bytes) throw std::overflow_error("vlm: resident size overflow");
-            layout.resident_bytes += bytes;
-        };
-        const auto tensor = [&](const std::string& key, std::optional<c10::ScalarType> dtype = {}, bool required = true) {
-            const auto value = entry(key);
-            if (!value) {
-                if (required) throw std::runtime_error("vlm: missing planned tensor: " + key);
-                return;
-            }
-            const auto original_dtype = safetensors_dtype_to_torch(value->dtype);
-            const auto target_dtype = dtype.value_or(original_dtype);
-            const auto elements = value->bytes / c10::elementSize(original_dtype);
-            if (elements > SIZE_MAX / c10::elementSize(target_dtype)) throw std::overflow_error("vlm: tensor size overflow");
-            add_bytes(elements * c10::elementSize(target_dtype));
-            if (target_dtype != original_dtype)
-                layout.largest_upload_conversion_bytes = std::max(layout.largest_upload_conversion_bytes, value->bytes);
-        };
-        const auto nf4 = [&](const std::string& base) {
-            const auto state_key = base + ".weight.quant_state.bitsandbytes__nf4";
-            bool state_found = false;
-            for (const auto& file : shards) if (file->get(state_key)) {
-                const auto state = parse_nf4_quant_state(file->materialize(state_key));
-                if (state.shape.size() != 2 || state.shape[0] <= 0 || state.shape[1] <= 0)
-                    throw std::runtime_error("vlm: invalid NF4 matrix metadata: " + base);
-                layout.nf4_linears.emplace_back(state.shape[0], state.shape[1]);
-                state_found = true;
-                break;
-            }
-            if (!state_found) throw std::runtime_error("vlm: missing NF4 state: " + base);
-            for (const auto* suffix : {"", ".absmax", ".nested_absmax", ".quant_map", ".nested_quant_map"})
-                tensor(base + ".weight" + suffix, std::string_view(suffix) == "" || std::string_view(suffix) == ".absmax"
-                    ? std::optional<c10::ScalarType>{} : std::optional<c10::ScalarType>{at::kFloat});
-            tensor(base + ".bias", at::kBFloat16, false);
-        };
-        if (joy_) {
-            const SigLIP2Config vision;
-            const Llama3Config llm;
-            const std::string vp = "vision_tower.vision_model.";
-            for (const auto* suffix : {"embeddings.patch_embedding.weight", "embeddings.patch_embedding.bias", "embeddings.position_embedding.weight"})
-                tensor(vp + suffix, at::kBFloat16);
-            for (int layer = 0; layer < vision.num_layers; ++layer) {
-                const auto prefix = vp + "encoder.layers." + std::to_string(layer) + ".";
-                for (const auto* suffix : {"layer_norm1.weight", "layer_norm1.bias", "layer_norm2.weight", "layer_norm2.bias"})
-                    tensor(prefix + suffix, at::kBFloat16);
-                for (const auto* suffix : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.out_proj", "mlp.fc1", "mlp.fc2"})
-                    nf4(prefix + suffix);
-            }
-            nf4("multi_modal_projector.linear_1"); nf4("multi_modal_projector.linear_2");
-            tensor("language_model.model.embed_tokens.weight");
-            for (int layer = 0; layer < llm.num_layers; ++layer) {
-                const auto prefix = "language_model.model.layers." + std::to_string(layer) + ".";
-                for (const auto* suffix : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"})
-                    nf4(prefix + suffix);
-                tensor(prefix + "input_layernorm.weight"); tensor(prefix + "post_attention_layernorm.weight");
-            }
-            tensor("language_model.model.norm.weight"); tensor("language_model.lm_head.weight");
-        } else {
-            const Qwen25Config llm;
-            const Qwen25VLVisionConfig vision;
-            const auto linear = [&](const std::string& base, bool bias) {
-                const auto weight = entry(base + ".weight");
-                if (!weight || weight->shape.size() != 2) throw std::runtime_error("vlm: invalid Qwen linear: " + base);
-                const auto rows = weight->shape[0], columns = weight->shape[1];
-                const auto elements = weight->bytes / safetensors_dtype_size(weight->dtype);
-                add_bytes(elements); // FP8 matrix
-                add_bytes(4); // common FP32 scale
-                if (rows > 1) add_bytes(static_cast<std::size_t>(rows) * 2); // BF16 per-row residual
-                layout.quantized_linears.emplace_back(rows, columns);
-                if (bias) tensor(base + ".bias", at::kBFloat16);
-            };
-            tensor("model.embed_tokens.weight", at::kBFloat16);
-            for (int layer = 0; layer < llm.num_layers; ++layer) {
-                const auto prefix = "model.layers." + std::to_string(layer) + ".";
-                for (const auto* suffix : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"}) linear(prefix + suffix, true);
-                for (const auto* suffix : {"self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"}) linear(prefix + suffix, false);
-                tensor(prefix + "input_layernorm.weight", at::kBFloat16);
-                tensor(prefix + "post_attention_layernorm.weight", at::kBFloat16);
-            }
-            tensor("model.norm.weight", at::kBFloat16);
-            tensor("lm_head.weight", at::kBFloat16, false); // absent means tied embedding, no new storage
-            tensor("visual.patch_embed.proj.weight", at::kBFloat16);
-            for (int layer = 0; layer < vision.depth; ++layer) {
-                const auto prefix = "visual.blocks." + std::to_string(layer) + ".";
-                for (const auto* suffix : {"norm1.weight", "norm2.weight", "attn.qkv.weight", "attn.qkv.bias", "attn.proj.weight", "attn.proj.bias", "mlp.gate_proj.weight", "mlp.gate_proj.bias", "mlp.up_proj.weight", "mlp.up_proj.bias", "mlp.down_proj.weight", "mlp.down_proj.bias"})
-                    tensor(prefix + suffix, at::kBFloat16);
-            }
-            for (const auto* suffix : {"ln_q.weight", "mlp.0.weight", "mlp.0.bias", "mlp.2.weight", "mlp.2.bias"}) tensor("visual.merger." + std::string(suffix), at::kBFloat16);
-        }
-        return layout;
-    }
-
-    CaptionSequencePlan sequence_plan(std::int64_t image_height, std::int64_t image_width,
-        const std::string& system_prompt, const std::string& user_prompt, int max_new_tokens) const {
-        if (!qwen_) return JoyCaption::sequence_plan(joy_->tok, system_prompt, user_prompt, max_new_tokens);
-        const auto grid = Qwen25VLCaptioner::image_grid(image_height, image_width);
-        auto plan = Qwen25VLCaptioner::sequence_plan(qwen_->tok, (grid[0] / 2) * (grid[1] / 2),
-            system_prompt, user_prompt, max_new_tokens);
-        plan.vision_grid_h = grid[0]; plan.vision_grid_w = grid[1];
-        const auto height = grid[0] / 2, width = grid[1] / 2;
-        const auto tokens = static_cast<std::size_t>(plan.kv_tokens);
-        if (tokens > SIZE_MAX / 3) throw std::overflow_error("vlm: rotary position size overflow");
-        plan.position_ids.resize(tokens * 3);
-        const auto put = [&](std::int64_t token, std::int64_t t, std::int64_t h, std::int64_t w) {
-            plan.position_ids[static_cast<std::size_t>(token)] = t;
-            plan.position_ids[tokens + static_cast<std::size_t>(token)] = h;
-            plan.position_ids[tokens * 2 + static_cast<std::size_t>(token)] = w;
-        };
-        for (std::int64_t i = 0; i < plan.image_position; ++i) put(i, i, i, i);
-        for (std::int64_t row = 0; row < height; ++row)
-            for (std::int64_t column = 0; column < width; ++column)
-                put(plan.image_position + row * width + column, plan.image_position,
-                    plan.image_position + row, plan.image_position + column);
-        auto next = plan.image_position + std::max(height, width);
-        for (auto i = plan.image_position + plan.image_tokens; i < plan.kv_tokens; ++i, ++next)
-            put(i, next, next, next);
-        return plan;
-    }
-
-protected:
-    DeviceCopy materialise(Gpu& g) override {
-        fb::AllocOwnerScope _own(alloc_owner_ref());
-        const torch::Device device = g.device();
-        ComponentLoadScope load_scope(StageKind::LOAD_VLM, stage_model_or(name_));
-        spdlog::info("vlm: loading {} on {}", name_, device.str());
-
-        std::shared_ptr<JoyCaption> jc;
-        std::shared_ptr<Qwen25VLCaptioner> qc;
-        std::size_t total_bytes;
-        std::string subkind;
-        c10::cuda::CUDAGuard cg(device);
-        if (qwen_) {
-            qc = Qwen25VLCaptioner::build_from_shards(*qwen_, device);
-            total_bytes = qc->resident_bytes();
-            subkind = "qwen25vl";
-        } else {
-            jc = JoyCaption::build_from_shards(*joy_, device);
-            total_bytes = jc->resident_bytes();
-            subkind = "joycaption";
-        }
-
-        auto vlm = std::make_shared<VLMModel>(
-            VLMModel{std::move(jc), std::move(qc), name_, device, total_bytes});
-
-        DeviceCopy copy(vlm, total_bytes);
-        if (g.has_residency()) {
-            ComponentTenancy re;
-            re.family  = "vlm";
-            re.subkind = subkind;
-            re.label   = name_;
-            re.bytes   = total_bytes;
-            re.payload = key().hash;
-            // HONEST unload, and it must actually RELEASE. The old hook erased
-            // the cache entry and returned true unconditionally, so the ledger
-            // booked the whole 6-20 GiB as freed while an in-flight caption
-            // still held the weights -- an admission could then pass on memory
-            // that was not there.
-            //
-            // Reporting droppability is not enough either: the registry drops
-            // its Entry when the hook returns true, so a hook that does not
-            // drop_copy() leaves the DeviceCopy (and the weights) resident with
-            // nothing accounting for them. drop_copy() is what turns "yes, this
-            // is free" into free. load_vlm_pooled() holds the master's handle
-            // for the whole caption, so >1 strong ref means it is in use.
-            // weak_from_this(), not `this` — the pool can now reap a master, so a
-            // raw capture would leave this hook calling into freed memory.
-            std::weak_ptr<ModelBase> wself = this->weak_from_this();
-            re.unload = [wself, idx = g.cuda_index()]() -> bool {
-                const auto self = wself.lock();
-                return !self || self->drop_copy_idx(idx);
-            };
-            copy.set_token(g.register_model(std::move(re)));
-        }
-
-        spdlog::info("vlm: {} on {} resident ({} MiB)",
-                     name_, device.str(), total_bytes / (1024 * 1024));
-        return copy;
-    }
-
-private:
-    std::string name_;
-    std::shared_ptr<const JoyCaption::ShardSet> joy_;
-    std::shared_ptr<const Qwen25VLCaptioner::ShardSet> qwen_;
-    VlmWeightLayout weight_layout_;
-};
-
-}  // namespace
-
-// Resolve the VLM for `device` through the [cache-3] forever pool.
-//
-// The RETURN TYPE is deliberately unchanged from the get_or_load it replaces:
-// callers still receive a shared_ptr<const VLMModel> and still hold it across
-// caption(), which is what keeps the weights alive if an eviction lands
-// mid-caption -- and what the unload hook above reads to answer honestly.
 SDXLCheckpointPayloads Dispatcher::sdxl_payloads_for(std::string_view label) const {
     auto e = registry_->find_checkpoint(label);
     if (!e) return SDXLCheckpointPayloads{};
     return payloads_for_path(*registry_, e->path, config_.inference_dtype);
-}
-
-std::shared_ptr<ModelBase> Dispatcher::prepare_vlm_host(const std::string& model_name) {
-    const std::filesystem::path root = config_.vlm_dir;
-    if (root.empty()) throw std::runtime_error("vlm: vlm_dir not configured");
-    const std::string name = model_name.empty() ? std::string(kVlmModelName) : model_name;
-    std::string lower = name;
-    for (auto& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    const bool is_qwen = lower.find("qwen") != std::string::npos;
-    const auto load_root = is_qwen ? root / name : root;
-    const auto source = directory_content_identity(load_root, DirectoryFileSet::CaptionShards);
-    ContentKey key{ModelRef{ModelFamily::Unknown, ModelSubkind::Vlm, name},
-                   payload_hash_of(source.sha256 + (is_qwen ? ":qwen25vl" : ":joycaption"))};
-    auto& pool = ModelCache::system().pool_for(key.type());
-    return pool.get_or_prepare(key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
-        source.require_current();
-        std::vector<std::shared_ptr<SafetensorsFile>> headers;
-        std::size_t bytes = 0;
-        for (const auto& member : source.files) {
-            const auto filename = member.path.filename().string();
-            if (!filename.starts_with("model-") || !filename.ends_with(".safetensors")) continue;
-            auto header = SafetensorsFile::open_header_selected(member.path, {""}, member.version);
-            if (header->planned_storage_bytes() > SIZE_MAX - bytes)
-                throw std::overflow_error("vlm: prepared shard storage size overflow");
-            bytes += header->planned_storage_bytes();
-            if (!is_qwen) {
-                for (const auto& tensor_key : header->keys()) {
-                    const auto target = caption_host_dtype(*header, tensor_key);
-                    const auto entry = header->get(tensor_key);
-                    if (!target || !entry || safetensors_dtype_to_torch(entry->dtype) == *target) continue;
-                    const auto elements = entry->bytes / safetensors_dtype_size(entry->dtype);
-                    if (elements > SIZE_MAX / c10::elementSize(*target)) throw std::overflow_error("vlm: conversion size overflow");
-                    const auto converted = HostWeightSlab::aligned_bytes(elements * c10::elementSize(*target));
-                    if (converted > SIZE_MAX - bytes) throw std::overflow_error("vlm: preparation size overflow");
-                    bytes += converted;
-                }
-            }
-            headers.push_back(std::move(header));
-        }
-        if (headers.empty()) throw std::runtime_error("vlm: no model shards in " + load_root.string());
-        // Claim the complete concurrent source layout before allocating the first
-        // shard. A partial load cannot pin half the budget while waiting for itself.
-        preparation.reserve(bytes);
-        auto gate = model_loader_gate().acquire();
-        std::vector<std::shared_ptr<SafetensorsFile>> shards;
-        for (const auto& header : headers) {
-            auto shard = SafetensorsFile::open_selected(header->path(), {""}, header->source_version(),
-                [&](const SafetensorsFile&, std::size_t storage_bytes) {
-                    if (storage_bytes != header->planned_storage_bytes())
-                        throw std::logic_error("vlm: source layout changed during preparation");
-                    return preparation.storage(storage_bytes);
-                });
-            shard->set_storage_allocator([&preparation](std::size_t n) { return preparation.storage(n); });
-            shards.push_back(std::move(shard));
-        }
-        const auto tokenizer = load_root / "tokenizer.json";
-        std::shared_ptr<JoyCaption::ShardSet> joy;
-        std::shared_ptr<Qwen25VLCaptioner::ShardSet> qwen;
-        if (is_qwen) {
-            qwen = std::make_shared<Qwen25VLCaptioner::ShardSet>();
-            qwen->shards = std::move(shards);
-            qwen->tok = Qwen3Tokenizer::load(tokenizer, source.member_version(tokenizer));
-        } else {
-            joy = std::make_shared<JoyCaption::ShardSet>();
-            joy->shards = std::move(shards);
-            joy->tok = Llama3Tokenizer::load(tokenizer, source.member_version(tokenizer));
-        }
-        gate.release();
-        if (joy) {
-            for (const auto& file : joy->shards) {
-                std::vector<std::pair<std::string, c10::ScalarType>> conversions;
-                for (const auto& tensor_key : file->keys()) {
-                    if (const auto target = caption_host_dtype(*file, tensor_key))
-                        conversions.emplace_back(tensor_key, *target);
-                }
-                file->prepare_tensors(conversions);
-            }
-        }
-        for (const auto& file : (joy ? joy->shards : qwen->shards))
-            file->set_storage_allocator(pool.storage_allocator(key));
-        source.require_current();
-        return std::make_shared<VlmModel>(key, name, std::move(joy), std::move(qwen));
-    });
-}
-
-VlmWeightLayout Dispatcher::vlm_weight_layout(const std::shared_ptr<ModelBase>& prepared) const {
-    const auto master = std::dynamic_pointer_cast<VlmModel>(prepared);
-    if (!master) throw std::logic_error("vlm: weight planning requires its prepared host master");
-    return master->weight_layout();
-}
-
-CaptionSequencePlan Dispatcher::vlm_sequence_plan(const std::shared_ptr<ModelBase>& prepared,
-    std::int64_t image_height, std::int64_t image_width, const std::string& system_prompt,
-    const std::string& user_prompt, int max_new_tokens) const {
-    const auto master = std::dynamic_pointer_cast<VlmModel>(prepared);
-    if (!master) throw std::logic_error("vlm: sequence planning requires its prepared host master");
-    return master->sequence_plan(image_height, image_width, system_prompt, user_prompt, max_new_tokens);
-}
-
-std::shared_ptr<const VLMModel> Dispatcher::load_vlm_pooled(
-    torch::Device device, const std::shared_ptr<ModelBase>& prepared) {
-    const auto master = std::dynamic_pointer_cast<VlmModel>(prepared);
-    if (!master) throw std::logic_error("vlm: GPU execution requires its prepared host master");
-    return master->copy_on(Gpus::instance().card(device.index())).ptr_as<const VLMModel>();
 }
 
 namespace {
@@ -2470,7 +2097,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     return pipe;
 }
 
-// The five model groups the ModelRegistry does not index. Each is discovered
+// The four model groups the ModelRegistry does not index. Each is discovered
 // from its own cache or directory, which is why model_groups_for() cannot
 // build them and why they expanded to nothing until this existed.
 std::map<std::string, std::set<std::string>> Dispatcher::non_registry_model_groups() const {
@@ -2482,15 +2109,7 @@ std::map<std::string, std::set<std::string>> Dispatcher::non_registry_model_grou
     fill("taggers",    global_tagger_cache().available_names());
     fill("bgremovers", global_bgremover_cache().available_names());
 
-    // VLMs: one subdirectory per model under [dirs] vlm (the same
-    // vlm_dir/<name> routing load_vlm_pooled uses).
     std::error_code ec;
-    if (!config_.vlm_dir.empty()
-        && std::filesystem::is_directory(config_.vlm_dir, ec)) {
-        for (const auto& de : std::filesystem::directory_iterator(config_.vlm_dir, ec)) {
-            if (de.is_directory(ec)) out["vlms"].insert(de.path().filename().string());
-        }
-    }
     // Standalone override VAEs: .safetensors stems under [dirs] vaes, which is
     // exactly the namespace `?vae=<stem>` and the [vae] family defaults resolve in.
     if (!config_.vaes_dir.empty()
@@ -2738,8 +2357,6 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
             if (caps.count("upscale")) ++n;
         } else if (kind == "bgremove") {
             if (caps.count("bgremove")) ++n;
-        } else if (kind == "caption") {
-            if (caps.count("vlm")) ++n;
         }
     }
     return n;
@@ -2757,7 +2374,7 @@ namespace {
 //
 // So a FAMILY lane counts a card only if it can run that family's DEFINING
 // stage -- the one that occupies the card for the bulk of the job. Non-family
-// capabilities (tag/upscale/bgremove/vlm) have no such stage; for those the
+// capabilities (tag/upscale/bgremove) have no such stage; for those the
 // capability itself is the honest answer and the count is unchanged.
 //
 // EVERY capability-counting path must apply this. There are three
@@ -2956,8 +2573,6 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
             if (caps.count("upscale")) ++n;
         } else if (kind == "bgremove") {
             if (caps.count("bgremove")) ++n;
-        } else if (kind == "caption") {
-            if (caps.count("vlm")) ++n;
         }
     }
     return n;
@@ -3029,7 +2644,7 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap,
     if (const auto* ft = FamilyRegistry::instance().find_by_capability(cap))
         fam_key = std::string(family_to_string(ft->family));
     else
-        fam_key = cap;   // standalone kinds (upscale/bgremove/vlm/tag) ARE the key
+        fam_key = cap;   // standalone kinds (upscale/bgremove/tag) ARE the key
 
     std::size_t n = 0;
     for (const auto& [dev, lanes] : per_card) {
@@ -3318,7 +2933,6 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
                 break;
             case JobKind::Upscale:  job_caps = {"upscale"}; break;
             case JobKind::Bgremove: job_caps = {"bgremove"}; break;
-            case JobKind::Caption:  job_caps = {"vlm"}; break;
             default: break;
         }
         if (job_caps.empty()) continue;
@@ -3822,8 +3436,6 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
     ad.job_kinds.bgremove =
         have_op("bgremove")
         && !ad.models_available["bgremovers"].empty();
-    ad.job_kinds.caption =
-        have_op("vlm_caption");
     // Video (Wan) is its OWN job kind, not a flavour of generate: it needs the
     // NVENC leaf on top of the diffusion ops, and it produces an MP4. Deriving it
     // from job_kinds.generate would advertise video on cards that can denoise but

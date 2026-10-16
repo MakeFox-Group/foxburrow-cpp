@@ -12,8 +12,8 @@ namespace foxburrow {
 enum class StageKind {
     // model loads (cold checkpoint disk read / component H2D / LoRA file open) — own timed rows
     LOAD_CHECKPOINT, LOAD_UNET, LOAD_VAE, LOAD_CLIP_L, LOAD_CLIP_G, LOAD_LORA, LOAD_ESRGAN,
-    // Z-Image / Flux2 / atomic component loads (DiT, Qwen3 text encoder, VLM, bgremover)
-    LOAD_DIT, LOAD_TEXT_ENCODER, LOAD_VLM, LOAD_BGREMOVE,
+    // Z-Image / Flux2 / atomic component loads (DiT, Qwen3 text encoder, bgremover)
+    LOAD_DIT, LOAD_TEXT_ENCODER, LOAD_BGREMOVE,
     // LTX video/audio embeddings connector (cold disk read + H2D of the ~3 GiB connector).
     LOAD_CONNECTOR,
     // LoRA application onto resident weights (SDXL bake-into-variant; at-output apply)
@@ -33,7 +33,7 @@ enum class StageKind {
     // two rows rather than double-counted.
     XFER_OUT, XFER_IN,
     // atomic jobs (whole job is one operation)
-    UPSCALE, TAG, CAPTION, BGREMOVE, VLM,
+    UPSCALE, TAG, BGREMOVE,
     // LoRA training: dataset preparation, and a segment of optimizer steps.
     // Only training jobs emit these. The bot's queue_stages ENUM needs both
     // before the bot submits a training job (its cache, preview and export

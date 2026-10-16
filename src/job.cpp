@@ -11,8 +11,7 @@
 #include "foxburrow/image_ops.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/pipeline.hpp"
-#include "foxburrow/vlm_model.hpp"
-#include "foxburrow/job.hpp"         // legacy TagParams etc.
+#include "foxburrow/job.hpp"        // legacy TagParams etc.
 #include "foxburrow/stage_decomposer.hpp"    // legacy GenerateParams + GeneratedImage
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/upscale_op.hpp"
@@ -41,7 +40,6 @@ std::string_view to_string(JobKind k) {
         case JobKind::Upscale:  return "upscale";
         case JobKind::Tag:      return "tag";
         case JobKind::Bgremove: return "bgremove";
-        case JobKind::Caption:  return "caption";
         case JobKind::Train:    return "train";
         default:                return "unknown";
     }
@@ -396,109 +394,6 @@ private:
     EncodedImageBytes image_;
 };
 
-class VlmStage : public Stage {
-public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return {prepared_model()->key()};
-    }
-    VlmStage(JobId jid, ModelRef model,
-             std::string system_prompt, std::string user_prompt,
-             int max_new_tokens, double temperature, double top_p, std::uint64_t seed)
-        : Stage(jid, "caption", SchedulingClass::Caption, std::move(model)),
-          system_prompt_(std::move(system_prompt)),
-          user_prompt_(std::move(user_prompt)), max_new_tokens_(max_new_tokens),
-          temperature_(temperature), top_p_(top_p), seed_(seed) {
-        declare_input(OutputRef{0, 0});
-    }
-    std::shared_ptr<ModelBase> prepared_model() const {
-        const auto storage = retain_host_preparation();
-        if (!storage || storage->owners.size() != 1)
-            throw std::logic_error("caption stage has no prepared host master");
-        return storage->owners.front();
-    }
-    void prepare(Dispatcher& dispatcher, const std::shared_ptr<ModelBase>& model,
-                 std::int64_t height, std::int64_t width) {
-        auto sequence = std::make_shared<const CaptionSequencePlan>(dispatcher.vlm_sequence_plan(
-            model, height, width, system_prompt_, user_prompt_, max_new_tokens_));
-        auto storage = std::make_shared<PreparedHostStorage>();
-        storage->owners.push_back(model);
-        sequence_.store(std::move(sequence), std::memory_order_release);
-        set_host_preparation(std::move(storage));
-    }
-    std::shared_ptr<const CaptionSequencePlan> sequence() const {
-        auto result = sequence_.load(std::memory_order_acquire);
-        if (!result) throw std::logic_error("caption sequence was not prepared");
-        return result;
-    }
-    std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>&) const override {
-        StageResourcePlan plan;
-        const auto prepared = sequence();
-        plan.representation = prepared->qwen ? "qwen25vl-caption" : "joycaption-nf4";
-        plan.retained_components = {prepared_model()->key()};
-        plan.activation_bytes = prepared->kv_bytes;
-        // KV layout is known; native layer/vision/quantized-weight declarations
-        // must also be supplied before this stage can enter GPU execution.
-        return {std::move(plan)};
-    }
-    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        foxburrow::CaptionParams params;
-        params.model          = model_ref().label;
-        params.system_prompt  = system_prompt_;
-        params.user_prompt    = user_prompt_;
-        params.max_new_tokens = max_new_tokens_;
-        params.temperature    = static_cast<float>(temperature_);
-        params.top_p          = static_cast<float>(top_p_);
-        params.seed           = static_cast<int64_t>(seed_);
-        auto* disp = dispatcher_for_generate();
-        if (!disp) {
-            throw std::runtime_error(
-                "VlmStage::run: no Dispatcher set "
-                "(set_dispatcher_for_generate not called from main)");
-        }
-        const auto pixels = take_or_cached(bus, 0, g.device());
-        auto json = foxburrow::run_caption(params, g.device(), *disp,
-            prepared_model(), pixels, *sequence());
-        auto body = json.dump();
-        JobResult r;
-        r.content_type = "application/json";
-        r.bytes.assign(body.begin(), body.end());
-        set_job_result(std::move(r));
-    }
-private:
-    std::atomic<std::shared_ptr<const CaptionSequencePlan>> sequence_;
-    std::string system_prompt_, user_prompt_;
-    int max_new_tokens_;
-    double temperature_, top_p_;
-    std::uint64_t seed_;
-};
-
-class CaptionHostPrepStage final : public Stage {
-public:
-    CaptionHostPrepStage(const std::shared_ptr<VlmStage>& target, EncodedImageBytes image)
-        : Stage(target->job_id(), "caption_load", SchedulingClass::Caption, target->model_ref()),
-          target_(target), image_(std::move(image)) {
-        declare_output({0, 1});
-    }
-    StageRole role() const override { return StageRole::Prep; }
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    void run(Lane&, StageBus& bus) override {
-        const auto target = target_.lock();
-        auto* dispatcher = dispatcher_for_generate();
-        if (!target || !dispatcher) throw std::logic_error("caption preparation lost its stage or dispatcher");
-        const auto model = dispatcher->prepare_vlm_host(model_ref().label);
-        const auto image = decode_image_bytes(image_);
-        target->prepare(*dispatcher, model, image.size(0), image.size(1));
-        const auto sequence = target->sequence();
-        auto pixels = sequence->qwen ? Qwen25VLCaptioner::prepare_image(image)
-                                     : JoyCaption::prepare_image(image);
-        image_.reset();
-        bus.publish(id(), 0, std::move(pixels), torch::Device(torch::kCPU));
-    }
-private:
-    std::weak_ptr<VlmStage> target_;
-    EncodedImageBytes image_;
-};
-
 class BgremoveStage final : public Stage {
 public:
     BgremoveStage(JobId jid, ModelRef model)
@@ -660,35 +555,10 @@ private:
 
 }  // namespace
 
-CaptionJob::CaptionJob(JobId id, ModelRef vlm,
-                       EncodedImageBytes image_bytes,
-                       std::string system_prompt, std::string user_prompt,
-                       int max_new_tokens, double temperature,
-                       double top_p, std::uint64_t seed)
-    : Job(std::move(id), JobKind::Caption, SchedulingClass::Caption),
-      vlm_(std::move(vlm)),
-      image_(std::move(image_bytes)),
-      system_prompt_(std::move(system_prompt)),
-      user_prompt_(std::move(user_prompt)),
-      max_new_tokens_(max_new_tokens),
-      temperature_(temperature), top_p_(top_p), seed_(seed) {}
-
-void CaptionJob::fund_request_storage() {
-    fund_encoded_image(image_, ModelType::of(vlm_));
-}
-
-
 std::vector<std::shared_ptr<Stage>> TagJob::decompose(const StageDecomposerCtx&) {
     auto tag = std::make_shared<TagStage>(id(), tagger_, threshold_, top_k_);
     auto prepare = std::make_shared<TagHostPrepStage>(tag, std::move(image_));
     return {std::move(prepare), std::move(tag)};
-}
-
-std::vector<std::shared_ptr<Stage>> CaptionJob::decompose(const StageDecomposerCtx& /*ctx*/) {
-    auto caption = std::make_shared<VlmStage>(id(), vlm_, std::move(system_prompt_),
-        std::move(user_prompt_), max_new_tokens_, temperature_, top_p_, seed_);
-    auto preparation = std::make_shared<CaptionHostPrepStage>(caption, std::move(image_));
-    return {std::move(preparation), std::move(caption)};
 }
 
 BgremoveJob::BgremoveJob(JobId id, ModelRef bgrem,

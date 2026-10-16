@@ -277,7 +277,6 @@ protected:
                 if (subkind_.find("text") != std::string::npos)     k = StageKind::LOAD_TEXT_ENCODER;
                 else if (subkind_.find("dit") != std::string::npos) k = StageKind::LOAD_DIT;
                 else if (subkind_.find("vae") != std::string::npos) k = StageKind::LOAD_VAE;
-                else if (subkind_.find("vlm") != std::string::npos) k = StageKind::LOAD_VLM;
                 _host_build_ls.emplace(k, label_);
             }
             const auto installed = this->install_master_once([&] {

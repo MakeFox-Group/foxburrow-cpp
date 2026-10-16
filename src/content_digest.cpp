@@ -83,21 +83,8 @@ private:
 };
 FileDigests& file_digests() { static FileDigests cache; return cache; }
 
-std::vector<std::filesystem::path> directory_files(const std::filesystem::path& root,
-                                                 DirectoryFileSet file_set) {
+std::vector<std::filesystem::path> directory_files(const std::filesystem::path& root) {
     std::vector<std::filesystem::path> files;
-    if (file_set == DirectoryFileSet::CaptionShards) {
-        // These caption loaders consume only tokenizer.json and these shards.
-        // A README edit or another model under this directory changes no weights.
-        for (const auto& entry : std::filesystem::directory_iterator(root)) {
-            const auto name = entry.path().filename().string();
-            if (entry.is_regular_file() && (name == "tokenizer.json" ||
-                (name.rfind("model-", 0) == 0 && name.find(".safetensors") != std::string::npos)))
-                files.push_back(entry.path());
-        }
-        std::sort(files.begin(), files.end());
-        return files;
-    }
     for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
         const auto filename = entry.path().filename();
         if (filename == ".fpcache" || filename == ".fpcache.tmp") continue;
@@ -181,14 +168,12 @@ void remember_file_content_identity(const std::filesystem::path& path,
         cell->identity = FileContentIdentity{canonical, version, sha256};
 }
 
-DirectoryContentIdentity directory_content_identity(const std::filesystem::path& root,
-                                                     DirectoryFileSet file_set) {
+DirectoryContentIdentity directory_content_identity(const std::filesystem::path& root) {
     DirectoryContentIdentity identity;
     identity.root = std::filesystem::canonical(root);
-    identity.file_set = file_set;
     ContentDigest digest;
     digest.field("foxburrow-directory-v1");
-    const auto files = directory_files(identity.root, file_set);
+    const auto files = directory_files(identity.root);
     if (files.empty()) throw std::runtime_error("model directory contains no files: " + root.string());
     digest.integer(files.size());
     for (const auto& path : files) {
@@ -205,7 +190,7 @@ DirectoryContentIdentity directory_content_identity(const std::filesystem::path&
 }
 
 void DirectoryContentIdentity::require_current() const {
-    const auto paths = directory_files(root, file_set);
+    const auto paths = directory_files(root);
     if (paths.size() != files.size())
         throw std::runtime_error("model directory changed after content resolution: " + root.string());
     for (std::size_t i = 0; i < paths.size(); ++i) {

@@ -76,14 +76,14 @@ enum class ModelRole : std::uint8_t {
     // Standalone roles — family is always ModelFamily::Unknown.
     Upscaler   = 10,
     BgRemover  = 11,
-    Vlm        = 12,
+    // 12 was the VLM captioner, removed 2026-10-16.
     Tagger     = 13,
 };
 
 // True for roles that stand alone rather than qualifying a family.
 constexpr bool role_is_standalone(ModelRole r) noexcept {
     return r == ModelRole::Upscaler || r == ModelRole::BgRemover ||
-           r == ModelRole::Vlm      || r == ModelRole::Tagger;
+           r == ModelRole::Tagger;
 }
 
 struct ModelType {
@@ -107,7 +107,6 @@ struct ModelType {
         switch (role) {
             case ModelRole::Upscaler:  return "upscale";
             case ModelRole::BgRemover: return "bgremove";
-            case ModelRole::Vlm:       return "vlm";
             case ModelRole::Tagger:    return "tag";
             default: break;
         }
@@ -127,8 +126,7 @@ struct ModelType {
     [[nodiscard]] static std::optional<ModelType> parse(std::string_view s) {
         if (s == "upscale")  return ModelType{ModelFamily::Unknown, ModelRole::Upscaler};
         if (s == "bgremove") return ModelType{ModelFamily::Unknown, ModelRole::BgRemover};
-        if (s == "vlm")      return ModelType{ModelFamily::Unknown, ModelRole::Vlm};
-        if (s == "tag")      return ModelType{ModelFamily::Unknown, ModelRole::Tagger};
+        if (s == "tag")     return ModelType{ModelFamily::Unknown, ModelRole::Tagger};
 
         ModelRole role = ModelRole::Checkpoint;
         std::string_view base = s;
@@ -157,13 +155,12 @@ struct ModelType {
             ModelRole::Checkpoint, ModelRole::Lora, ModelRole::Bake, ModelRole::Vae,
         };
         std::vector<ModelType> out;
-        out.reserve(std::size(kFamilies) * std::size(kRoles) + 4);
+        out.reserve(std::size(kFamilies) * std::size(kRoles) + 3);
         for (ModelFamily f : kFamilies)
             for (ModelRole r : kRoles)
                 out.push_back(ModelType{f, r});
         out.push_back({ModelFamily::Unknown, ModelRole::Upscaler});
         out.push_back({ModelFamily::Unknown, ModelRole::BgRemover});
-        out.push_back({ModelFamily::Unknown, ModelRole::Vlm});
         out.push_back({ModelFamily::Unknown, ModelRole::Tagger});
         return out;
     }

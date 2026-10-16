@@ -84,11 +84,12 @@ implements it.
 | MiniMax-H3 | Text-to-video and image-conditioned video with audio; per-request text-encoder and FBCache overrides. |
 | Upscaling | Native RealESRGAN/RRDBNet with tiled execution. |
 | Background removal | RMBG/BiRefNet implementations. |
-| Tagging and captioning | JTP/Hydra tagging; JoyCaption and Qwen2.5-VL captioning. |
+| Tagging | JTP/Hydra tagging. |
 
 Z-Image and FLUX.2 currently reject input-image requests. SD 1.5 names remain
 in registry and capability code, but there is no runnable SD 1.5 pipeline in
-the dispatcher. Wan has been removed. TensorRT is not part of the current
+the dispatcher. Wan and the VLM captioner (JoyCaption, Qwen2.5-VL) have been
+removed. TensorRT is not part of the current
 build or upscaling path.
 
 Use the live inventory and `samplers_available` advertisement to discover

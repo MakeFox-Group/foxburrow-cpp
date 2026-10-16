@@ -53,8 +53,8 @@ enum class TrafficKind : int {
     Upscale  = 1,
     Tag      = 2,
     Bgremove = 3,
-    Caption  = 4,
 };
+inline constexpr std::size_t kTrafficKindCount = 4;
 
 // Install the LIVE occupancy source for snapshot()'s in_flight/queued columns:
 // returns {queued, in_flight} per TrafficKind index. main() wires this to
@@ -68,7 +68,7 @@ enum class TrafficKind : int {
 // Running transitions risks leaking a counter upward forever, which reads as a
 // wedged burrow — strictly worse than an honest zero.
 void install_live_occupancy_provider(
-    std::function<std::array<std::pair<std::size_t, std::size_t>, 5>()> fn);
+    std::function<std::array<std::pair<std::size_t, std::size_t>, kTrafficKindCount>()> fn);
 
 class TrafficStats {
 public:
@@ -115,7 +115,7 @@ public:
         std::size_t completed_last_hour = 0;
         std::size_t completed_lifetime  = 0;
     };
-    std::array<EndpointStats, 5> snapshot() const;
+    std::array<EndpointStats, kTrafficKindCount> snapshot() const;
 
     // Per-stage (op-level) percentiles. Each Stage subclass's op_tag
     // becomes a series key independent of the per-kind aggregate. The
@@ -177,7 +177,7 @@ public:
                                const std::vector<std::size_t>& totals);
 
 private:
-    static constexpr std::size_t kKindCount = 5;
+    static constexpr std::size_t kKindCount = kTrafficKindCount;
     static std::size_t kind_index(TrafficKind k) { return static_cast<std::size_t>(k); }
 
     static std::string make_key(TrafficKind k, const std::string& model, int gpu);

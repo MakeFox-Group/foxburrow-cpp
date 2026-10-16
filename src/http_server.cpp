@@ -120,7 +120,7 @@ bool terminal_job_state(JobState state) noexcept {
 //   - ["tag"]                         for tag jobs (own lane, tagger thread)
 //   - ["main_lane", "<cap>"]          for everything else, where <cap> is the
 //     family/kind capability ("sdxl", "zimage", "flux2", "sd15", "upscale",
-//     "bgremove", "vlm") plus its "_hires" variant when the job is hires.
+//     "bgremove") plus its "_hires" variant when the job is hires.
 //
 // busy = lane_occupancy(key); the WS slot snapshot reports total − busy.
 // Tag (WS) runs off the EventBus entirely, so it admits/releases inline; every
@@ -721,7 +721,7 @@ public:
         std::string  kind_str;
         nlohmann::json params;
         std::size_t  expected_bytes = 0;
-        // pull/credit redesign: a binary-bearing CLAIM (upscale/bgremove/caption/
+        // pull/credit redesign: a binary-bearing CLAIM (upscale/bgremove/
         // img2img) stashes here too; is_claim routes the binary frame to
         // ws_handle_claim instead of ws_handle_submit.
         bool             is_claim = false;
@@ -1567,13 +1567,13 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
         head["limits"] = std::move(lim);
     }
     nlohmann::json mc;
-    for (const char* kind : {"generate", "upscale", "tag", "bgremove", "caption"})
+    for (const char* kind : {"generate", "upscale", "tag", "bgremove"})
     {
         mc[kind] = dispatcher.max_concurrent(kind);
     }
     // Aggregate main-lane ceiling: how many non-tag jobs can ACTUALLY
     // run in parallel on this burrow. The async_thread serializes
-    // generate/upscale/bgremove/caption per worker, so the honest cap
+    // generate/upscale/bgremove per worker, so the honest cap
     // is the number of main-lane-capable workers, not the sum of
     // per-kind values. Clients gate non-tag dispatch on this single
     // number; per-kind values stay for telemetry.
@@ -1730,7 +1730,7 @@ void release_training_files(const std::shared_ptr<foxburrow::Job>& job) {
 // Push the result of a finished job back to its submitting session.
 // Image-result kinds get a {type:"result_ready", ...} text frame
 // describing the binary payload, immediately followed by the binary
-// frame itself. Tag / caption kinds embed the JSON result inline (no
+// frame itself. Tag kinds embed the JSON result inline (no
 // binary frame). Failed jobs deliver `{type:"result_ready",ok:false,
 // error:"..."}` with no binary frame.
 void ws_push_result_ready(WSSession& session,
@@ -1867,9 +1867,6 @@ std::string refused_for_training(const Dispatcher& dispatcher, const foxburrow::
     } else if (job.kind() == foxburrow::JobKind::Bgremove) {
         capability = "bgremove";
         model = job.primary_model().label;
-    } else if (job.kind() == foxburrow::JobKind::Caption) {
-        capability = "vlm";
-        model = job.primary_model().label;
     }
     if (!dispatcher.held_by_training(capability, model, job.pinned_gpu())) return {};
     return "every card of this burrow that can run '" + capability + "' is training a LoRA";
@@ -1950,24 +1947,6 @@ void ws_handle_submit(WSSession& session,
                     get_or<std::string>(q, "model", "RMBG-2.0")},
                 std::move(image_bytes),
                 get_or<std::string>(q, "format", "rgba"));
-        } else if (kind_str == "caption") {
-            if (image_bytes.empty())
-                return err("missing_payload", "caption: expected binary attachment");
-            std::string sys_p, usr_p;
-            if (auto it = q.find("system_prompt"); it != q.end()) sys_p = it->second;
-            if (auto it = q.find("user_prompt");   it != q.end()) usr_p = it->second;
-            job = std::make_shared<foxburrow::CaptionJob>(
-                id_stem + "-caption",
-                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
-                    foxburrow::ModelSubkind::JoyCapLlama3,
-                    get_or<std::string>(q, "model", "JoyCaption")},
-                std::move(image_bytes),
-                std::move(sys_p), std::move(usr_p),
-                std::max(1, get_or<int>(q, "max_new_tokens", 256)),
-                get_or<double>(q, "temperature", 0.6),
-                get_or<double>(q, "top_p", 0.9),
-                static_cast<std::uint64_t>(
-                    get_or<std::int64_t>(q, "seed", -1)));
         } else if (kind_str == "generate" || kind_str == "img2img") {
             // parse_generate_query fills the full canonical GenerateParams;
             // submit it directly (no lossy field-by-field copy).
@@ -2397,23 +2376,6 @@ void ws_handle_claim(WSSession& session,
                     get_or<std::string>(q, "model", "RMBG-2.0")},
                 std::move(image_bytes),
                 get_or<std::string>(q, "format", "rgba"));
-        } else if (kind_str == "caption") {
-            if (image_bytes.empty())
-                return err("missing_payload", "caption: expected binary attachment");
-            std::string sys_p, usr_p;
-            if (auto it = q.find("system_prompt"); it != q.end()) sys_p = it->second;
-            if (auto it = q.find("user_prompt");   it != q.end()) usr_p = it->second;
-            job = std::make_shared<foxburrow::CaptionJob>(
-                job_id,
-                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
-                    foxburrow::ModelSubkind::JoyCapLlama3,
-                    get_or<std::string>(q, "model", "JoyCaption")},
-                std::move(image_bytes),
-                std::move(sys_p), std::move(usr_p),
-                std::max(1, get_or<int>(q, "max_new_tokens", 256)),
-                get_or<double>(q, "temperature", 0.6),
-                get_or<double>(q, "top_p", 0.9),
-                static_cast<std::uint64_t>(get_or<std::int64_t>(q, "seed", -1)));
         } else if (kind_str == "generate" || kind_str == "img2img") {
             auto p = parse_generate_query(q);
             if (kind_str == "img2img") {
@@ -3056,7 +3018,7 @@ nlohmann::json build_gpus_json(Dispatcher& dispatcher,
         }
         g["loaded_models"] = std::move(loaded);
         g["resident"]      = std::move(resident_components);
-        // Per-card capability set (model families + upscale/tag/bgremove/vlm)
+        // Per-card capability set (model families + upscale/tag/bgremove)
         // and the honest per-card SDXL generate pixel ceiling — routing hints
         // (the aggregate slots[] table stays the hard admission gate). caps
         // come from this worker's derived capability set; max_pixels from the
@@ -3160,8 +3122,8 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     nlohmann::json out;
     auto& stats = global_traffic_stats();
     auto snap = stats.snapshot();
-    static const std::array<const char*, 5> kKinds = {
-        "generate", "upscale", "tag", "bgremove", "caption",
+    static const std::array<const char*, kTrafficKindCount> kKinds = {
+        "generate", "upscale", "tag", "bgremove",
     };
     nlohmann::json endpoints;
     for (std::size_t i = 0; i < kKinds.size(); ++i) {
@@ -3307,7 +3269,6 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         jk["tag"]             = ad.job_kinds.tag;
         jk["upscale"]         = ad.job_kinds.upscale;
         jk["bgremove"]        = ad.job_kinds.bgremove;
-        jk["caption"]         = ad.job_kinds.caption;
         jk["video"]           = ad.job_kinds.video;
         out["job_kinds"] = std::move(jk);
 
@@ -5280,7 +5241,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         const std::size_t cbytes =
             static_cast<std::size_t>(std::max(0LL, jnum(j, "payload_bytes", 0)));
         if (cbytes > 0) {
-            // Binary-bearing claim (upscale/bgremove/caption/
+            // Binary-bearing claim (upscale/bgremove/
             // img2img): stash and wait for the binary frame.
             if (session->has_pending_submit()) {
                 nlohmann::json e;
@@ -5306,8 +5267,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         }
     } else if (type.rfind("submit_", 0) == 0) {
         // submit_generate / submit_img2img /
-        // submit_upscale / submit_tag / submit_bgremove
-        // / submit_caption.
+        // submit_upscale / submit_tag / submit_bgremove.
         const std::string kind_str = type.substr(7);
         const std::string req_id   = jstr(j, "req_id");
         {
@@ -5587,7 +5547,7 @@ void handle_one_request(
                         nlohmann::json mc;
                         nlohmann::json tot;
                         for (const char* kind : {"generate", "upscale", "tag",
-                                                  "bgremove", "caption"}) {
+                                                  "bgremove"}) {
                             mc[kind]  = dispatcher.max_concurrent(kind);
                             tot[kind] = dispatcher.total_for_kind(kind);
                         }
@@ -5777,7 +5737,6 @@ void handle_one_request(
                             jk["tag"]            = ad.job_kinds.tag;
                             jk["upscale"]        = ad.job_kinds.upscale;
                             jk["bgremove"]       = ad.job_kinds.bgremove;
-                            jk["caption"]        = ad.job_kinds.caption;
                             jk["video"]          = ad.job_kinds.video;
                             welcome["job_kinds"] = std::move(jk);
 
@@ -6200,8 +6159,8 @@ void handle_one_request(
             //     pressure (metadata is retained the full TTL).
             //   - Polling /result after eviction returns 410 Gone with a header
             //     X-Result-Evicted: 1.
-            // Bare sync endpoints (/generate, /img2img, /upscale, /bgremove,
-            // /caption) are first-class aliases for /jobs/<kind>: they build the
+            // Bare sync endpoints (/generate, /img2img, /upscale, /bgremove)
+            // are first-class aliases for /jobs/<kind>: they build the
             // SAME typed Job and block on it through the WorkQueue + GpuRunner,
             // exactly like POST /jobs/<kind> — NO separate inline execution path.
             // The tagger is the ONLY op that runs off-queue (its pinned pool). The
@@ -6216,8 +6175,7 @@ void handle_one_request(
             const std::string job_kind = kind_of(path_only);
             const bool is_sync_kind =
                 (job_kind == "generate" || job_kind == "img2img"
-                 || job_kind == "upscale" || job_kind == "bgremove"
-                 || job_kind == "caption");
+                 || job_kind == "upscale" || job_kind == "bgremove");
             // A bare "/<kind>" path (NOT under /jobs/): POST for all; GET for
             // generate (mirrors GET /jobs/generate — the no-body sync case).
             const bool is_bare_sync = is_sync_kind && (path_only == "/" + job_kind)
@@ -6512,27 +6470,6 @@ void handle_one_request(
                                     get_or<std::string>(q, "model", "RMBG-2.0")},
                                 std::move(body_bytes),
                                 get_or<std::string>(q, "format", "rgba"));
-                        } else if (kind_str == "caption") {
-                            // VLM caption (JoyCaption). Image = POST body; the
-                            // prompts/decoding knobs come from the query. Mirrors
-                            // the WS caption submit so REST and WS are at parity.
-                            std::string sys_p, usr_p;
-                            if (auto it = q.find("system_prompt"); it != q.end()) sys_p = it->second;
-                            if (auto it = q.find("user_prompt");   it != q.end()) usr_p = it->second;
-                            rest_job = std::make_shared<foxburrow::CaptionJob>(
-                                "rest-caption-" + std::to_string(::getpid()) + "-"
-                                + std::to_string(std::chrono::steady_clock::now()
-                                    .time_since_epoch().count()),
-                                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
-                                    foxburrow::ModelSubkind::JoyCapLlama3,
-                                    get_or<std::string>(q, "model", "JoyCaption")},
-                                std::move(body_bytes),
-                                std::move(sys_p), std::move(usr_p),
-                                std::max(1, get_or<int>(q, "max_new_tokens", 256)),
-                                get_or<double>(q, "temperature", 0.6),
-                                get_or<double>(q, "top_p", 0.9),
-                                static_cast<std::uint64_t>(
-                                    get_or<std::int64_t>(q, "seed", -1)));
                         }
                         if (rest_job) {
                             // ?gpu=N hard-pins the job to a specific GPU
@@ -6568,7 +6505,7 @@ void handle_one_request(
                                 // deny_ops=tag must REJECT (and never load JTP-3
                                 // there), not silently run the denied op.
                                 static const std::unordered_map<std::string, std::string> kKindOp = {
-                                    {"tag", "tag"}, {"caption", "vlm_caption"},
+                                    {"tag", "tag"},
                                     {"upscale", "esrgan"}, {"bgremove", "bgremove"},
                                     {"generate", "unet_sample"}, {"img2img", "unet_sample"}};
                                 bool op_denied = false;
@@ -6671,7 +6608,6 @@ void handle_one_request(
                     else if (s == "upscale")  kf = foxburrow::JobKind::Upscale;
                     else if (s == "tag")      kf = foxburrow::JobKind::Tag;
                     else if (s == "bgremove") kf = foxburrow::JobKind::Bgremove;
-                    else if (s == "caption")  kf = foxburrow::JobKind::Caption;
                 }
                 nlohmann::json arr = nlohmann::json::array();
                 for (const auto& j :
@@ -6697,8 +6633,8 @@ void handle_one_request(
 
                 // /jobs/<kind> with the wrong method (e.g. GET in a browser).
                 // Catch this BEFORE the id-shape check.
-                static const std::array<const char*, 6> kKinds =
-                    {"generate", "img2img", "upscale", "tag", "bgremove", "caption"};
+                static const std::array<const char*, 5> kKinds =
+                    {"generate", "img2img", "upscale", "tag", "bgremove"};
                 bool is_kind = false;
                 for (auto* k : kKinds) {
                     if (id == k) { is_kind = true; break; }
@@ -6916,10 +6852,10 @@ void handle_one_request(
             // front of multiple Foxburrow instances reads this to decide
             // where to route the next request.
             if (path_only == "/capacity") {
-                static const std::array<const char*, 5> ekeys =
-                    {"generate", "upscale", "tag", "bgremove", "caption"};
-                static const std::array<const char*, 5> caps  =
-                    {"sdxl",     "upscale", "tags", "bgremove", "vlm"};
+                static const std::array<const char*, foxburrow::kTrafficKindCount> ekeys =
+                    {"generate", "upscale", "tag", "bgremove"};
+                static const std::array<const char*, foxburrow::kTrafficKindCount> caps  =
+                    {"sdxl",     "upscale", "tags", "bgremove"};
                 auto snap = global_traffic_stats().snapshot();
                 auto wstats = dispatcher.worker_statuses();
 

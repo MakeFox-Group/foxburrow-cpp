@@ -47,8 +47,7 @@ enum class JobKind : std::uint8_t {
     Upscale        = 20,    // atomic
     Tag            = 21,    // atomic
     Bgremove       = 22,    // atomic
-    Caption        = 23,    // atomic
-    Train          = 30,    // composite (LoRA training; see train_job.hpp)
+    Train         = 30,    // composite (LoRA training; see train_job.hpp)
 };
 
 std::string_view to_string(JobKind k);
@@ -60,7 +59,6 @@ enum class SchedulingClass : std::uint8_t {
     GenerateHires = 1,
     Upscale       = 2,
     Tag           = 3,
-    Caption       = 4,
     Bgremove      = 5,
     Train         = 6,
 };
@@ -302,31 +300,6 @@ private:
     int    top_k_;
 };
 
-class CaptionJob : public Job {
-public:
-    CaptionJob(JobId id, ModelRef vlm,
-               EncodedImageBytes image_bytes,
-               std::string system_prompt = {},
-               std::string user_prompt   = {},
-               int max_new_tokens = 256,
-               double temperature = 0.6,
-               double top_p       = 0.9,
-               std::uint64_t seed = 0);
-
-    ModelRef primary_model() const override { return vlm_; }
-    void fund_request_storage() override;
-    void release_request_storage() noexcept override { image_.release_storage(); }
-
-    std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
-
-private:
-    ModelRef vlm_;
-    EncodedImageBytes image_;
-    std::string system_prompt_, user_prompt_;
-    int    max_new_tokens_;
-    double temperature_, top_p_;
-    std::uint64_t seed_;
-};
 
 class BgremoveJob : public Job {
 public:

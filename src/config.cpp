@@ -14,6 +14,19 @@
 
 namespace foxburrow {
 
+// The VLM captioner was removed (2026-10-16). Its INI names are RETIRED, not
+// unknown: every fleet INI written before the removal names `vlm` somewhere
+// (deny_capabilities, a [cache-N] types list, [dirs] vlm), and none of those
+// lines may stop a burrow booting. Each is ignored with a warning naming the
+// line to delete.
+bool retired_config_name(const std::string& token, const std::string& where) {
+    if (token != "vlm" && token != "vlms" && token != "vlm_caption" && token != "caption")
+        return false;
+    spdlog::warn("config: {} names '{}', which belonged to the removed VLM captioner; "
+                 "ignored -- delete it from the INI", where, token);
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Canonical operator tags + group expansions.
 // ---------------------------------------------------------------------------
@@ -32,7 +45,7 @@ const std::set<std::string>& known_op_tags() {
         "video_encode",
         // standalone job kinds (these are also leaves — each one IS its
         // whole pipeline today; the operator tag and the job kind match)
-        "tag", "bgremove", "vlm_caption",
+        "tag", "bgremove",
         // LoRA training: every GPU stage of a training job gates as this one
         // leaf, whatever it encodes or samples on the way.
         "train_step",
@@ -54,12 +67,10 @@ const std::map<std::string, std::set<std::string>>& op_groups() {
         {"upscale",    {"esrgan", "bicubic"}},
         // VAE-only convenience
         {"vae",        {"vae_encode", "vae_decode"}},
-        // Single-op groups so users can write "tag" / "bgremove" / "caption"
-        // in their ops list and have it Just Work (the canonical op tag
-        // for caption is vlm_caption).
+        // Single-op groups so users can write "tag" / "bgremove" in their
+        // ops list and have it Just Work.
         {"tag",        {"tag"}},
         {"bgremove",   {"bgremove"}},
-        {"caption",    {"vlm_caption"}},
         {"train",      {"train_step"}},
     };
     return groups;
@@ -83,7 +94,7 @@ const char* training_capability_of(const std::string& op_tag) {
 // per-GPU op gating did nothing at all for the entire stage path:
 //   • deny_ops = unet_sample silently did NOT stop sdxl_denoise_base, and
 //   • any non-empty allow_ops denied EVERY stage, bricking the card.
-// Only atomic job kinds (tag/caption/upscale/bgremove) worked, via main.cpp's kindop
+// Only atomic job kinds (tag/upscale/bgremove) worked, via main.cpp's kindop
 // table. Normalising here fixes both directions for every caller, so no call site can
 // bypass it. Returns "" for structural stages (load/bake/init_latent/finalize) that
 // execute no gated operator — those stay ungated so a restricted card can still finish
@@ -171,7 +182,6 @@ bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
         static constexpr AuxCap kAux[] = {
             {"esrgan",      "upscale"},
             {"bgremove",    "bgremove"},
-            {"vlm_caption", "vlm"},
             {"tag",         "tag"},
         };
         for (const auto& a : kAux) {
@@ -230,7 +240,10 @@ void expand_op_gates(GpuConfig& g) {
     const auto& known  = known_op_tags();
     auto expand_into = [&](std::set<std::string>& s, const char* which) {
         std::set<std::string> expanded;
+        bool retired_only = !s.empty();
         for (const auto& tok : s) {
+            if (retired_config_name(tok, "[GPU-" + g.uuid + "] " + which)) continue;
+            retired_only = false;
             auto git = groups.find(tok);
             if (git != groups.end()) {
                 for (const auto& m : git->second) expanded.insert(m);
@@ -243,6 +256,15 @@ void expand_op_gates(GpuConfig& g) {
                     "group from op_groups()");
             }
             expanded.insert(tok);
+        }
+        // An allow list that named only the captioner would come out empty,
+        // and an empty allow list means "allow everything". That card was
+        // captioner-only; what it runs now is the operator's decision.
+        if (retired_only && std::string_view(which) == "allow_ops") {
+            throw std::runtime_error(
+                "[GPU-" + g.uuid + "]: allow_ops named only the removed VLM captioner, "
+                "so this card has nothing left to run -- give it a new allow_ops or "
+                "disable it");
         }
         s = std::move(expanded);
     };
@@ -314,7 +336,6 @@ void compute_derived_caps(GpuConfig& g) {
     if (gpu_allows_op(g, "tag"))         g.capabilities_derived.insert("tag");
     if (gpu_allows_op(g, "tag"))         g.capabilities_derived.insert("tags"); // legacy plural
     if (gpu_allows_op(g, "bgremove"))    g.capabilities_derived.insert("bgremove");
-    if (gpu_allows_op(g, "vlm_caption")) g.capabilities_derived.insert("vlm");
     // Opt-in capabilities exist only where the operator listed them.
     for (const char* capability : {"sdxl_train", "anima_train"})
         if (g.allow_capabilities.count(capability) && gpu_allows_op(g, "train_step"))
@@ -360,7 +381,7 @@ const std::set<std::string>& known_capabilities() {
         "flux2", "flux2_hires",
         "anima", "anima_hires",
         "ltx", "h3",
-        "upscale", "tag", "tags", "bgremove", "vlm",
+        "upscale", "tag", "tags", "bgremove",
         "sdxl_train", "anima_train",
         // (derived from those two, never allowed by name; listed so that a
         // card can be denied masked training alone)
@@ -402,7 +423,7 @@ const std::set<std::string>& slot_capabilities() {
         "flux2", "flux2_hires",
         "anima", "anima_hires",
         "ltx", "h3",
-        "upscale", "bgremove", "vlm",
+        "upscale", "bgremove",
     };
     return caps;
 }
@@ -416,7 +437,7 @@ const std::set<std::string>& main_lane_generate_families() {
 }
 
 const std::set<std::string>& main_lane_other_capabilities() {
-    static const std::set<std::string> caps = { "upscale", "bgremove", "vlm" };
+    static const std::set<std::string> caps = { "upscale", "bgremove" };
     return caps;
 }
 
@@ -781,7 +802,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->values.find("upscalers");   it != s->values.end()) c.dirs.upscalers   = it->second;
         if (auto it = s->values.find("taggers");     it != s->values.end()) c.dirs.taggers     = it->second;
         if (auto it = s->values.find("bgremovers");  it != s->values.end()) c.dirs.bgremovers  = it->second;
-        if (auto it = s->values.find("vlm");         it != s->values.end()) c.dirs.vlm         = it->second;
+        if (s->values.count("vlm")) retired_config_name("vlm", "[dirs]");
         if (auto it = s->values.find("vaes");        it != s->values.end()) c.dirs.vaes        = it->second;
         c.dirs.reconcile_minutes = get_or<int>(*s, "reconcile_minutes", c.dirs.reconcile_minutes);
     }
@@ -837,6 +858,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
                                      "budget");
         }
         for (const auto& t : split_csv(types)) {
+            if (retired_config_name(t, "[" + name + "] types")) continue;
             auto mt = ModelType::parse(t);
             if (!mt) {
                 throw std::runtime_error("config: [" + name + "] types: unknown type '" +
@@ -848,6 +870,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     }
     for (auto [name, sptr] : find_sections_with_prefix(ini, "type-")) {
         const std::string tname = name.substr(std::string("type-").size());
+        if (retired_config_name(tname, "[" + name + "]")) continue;
         if (!ModelType::parse(tname)) {
             throw std::runtime_error("config: [" + name + "] names an unknown type '" +
                                      tname + "'");
@@ -1376,6 +1399,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
                     "[dirs] wan, [tokenizers] umt5, and 'wan' in a [cache-N] "
                     "types list.");
             }
+            if (retired_config_name(cap, "[" + name + "] deny_capabilities")) continue;
             if (!known_capabilities().count(cap)) {
                 // Built FROM known_capabilities() rather than restated. The
                 // hardcoded list had drifted: it omitted five capabilities the

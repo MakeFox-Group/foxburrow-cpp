@@ -372,9 +372,6 @@ add_library(foxburrow_core STATIC
     src/fp8_calib_cache.cpp
     src/fp_cache.cpp
     src/http_server.cpp
-    src/llama3.cpp
-    src/llama3_tokenizer.cpp
-    src/llava_projector.cpp
     src/lora.cpp
     src/lora_master.cpp
     src/model_registry.cpp
@@ -389,17 +386,11 @@ add_library(foxburrow_core STATIC
     src/bgremover_cache.cpp
     src/image_ops.cpp
     src/inpaint_common.cpp
-    src/joycaption.cpp
-    src/qwen25_vl.cpp
-    src/qwen25_vl_vision.cpp
-    src/qwen25_vl_caption.cpp
-    src/nf4.cpp
     src/fbcache.cpp
     src/runtime_tuning.cpp
     src/fused_norm.cu
     src/anima_fused.cu
     src/group_norm_nhwc.cu
-    src/nf4_kernel.cu
     src/fp8_quant.cu
     src/nvfp4_quant.cu
     src/rgb_to_nv12.cu
@@ -466,7 +457,6 @@ add_library(foxburrow_core STATIC
     src/meta_operator_plan.cpp
     src/sampler.cpp
     src/brownian_tree.cpp
-    src/siglip2.cpp
     src/image_io.cpp
     src/image_preparation.cpp
     src/anima_image.cpp
@@ -493,6 +483,9 @@ add_library(foxburrow_core STATIC
     src/vae.cpp
     src/gemma3_tokenizer.cpp
     src/gemma3_encoder.cpp
+    src/gemma4_tokenizer.cpp
+    src/gemma4_chat.cpp
+    src/gemma4_model.cpp
     src/ltx_text.cpp
     src/ltx_tae.cpp
     src/ltx_vae.cpp
@@ -983,3 +976,13 @@ target_link_libraries(ltx_temporal_check PRIVATE foxburrow_core Threads::Threads
 
 add_executable(anima_tok_check EXCLUDE_FROM_ALL tools/anima_tok_check.cpp)
 target_link_libraries(anima_tok_check PRIVATE foxburrow_core Threads::Threads)
+
+# gemma4_text_check — the Gemma 4 tokenizer and chat template against the
+# reference (tools/llm/gemma4_text_reference.py): JSON lines in, JSON lines out.
+add_executable(gemma4_text_check EXCLUDE_FROM_ALL tools/gemma4_text_check.cpp)
+target_link_libraries(gemma4_text_check PRIVATE foxburrow_core Threads::Threads)
+
+# gemma4_forward_check — the reference forward pass, for logit parity with
+# vLLM (tools/llm/gemma4_forward_reference.py) on the same token ids.
+add_executable(gemma4_forward_check EXCLUDE_FROM_ALL tools/gemma4_forward_check.cpp)
+target_link_libraries(gemma4_forward_check PRIVATE foxburrow_core Threads::Threads)

@@ -103,12 +103,12 @@ model_groups_for(const ModelRegistry& registry) {
     for (auto& name : registry.private_loras().names) {
         out["loras"].insert(std::move(name));
     }
-    // Cache-discovered models (upscalers/taggers/bgremovers/vlms/
+    // Cache-discovered models (upscalers/taggers/bgremovers/
     // standalone_vaes) live in their own caches and directories, not in the
     // ModelRegistry, so this function cannot see them. They arrive through
     // finalize_gpu_model_gates()'s `extra_groups` argument, which
     // Dispatcher::finalize_model_gates() fills from the global caches and the
-    // configured vlm/vaes dirs. Do NOT reach for the global caches here: this
+    // configured vaes dir. Do NOT reach for the global caches here: this
     // function takes only a registry precisely so it stays testable and
     // side-effect-free.
     return out;
@@ -120,7 +120,7 @@ std::map<std::string, std::set<std::string>> model_gate_groups(
     const std::map<std::string, std::set<std::string>>& extra_groups)
 {
     auto groups = model_groups_for(registry);
-    // Fold in the non-registry rosters (upscalers/taggers/bgremovers/vlms/
+    // Fold in the non-registry rosters (upscalers/taggers/bgremovers/
     // standalone_vaes). Merge rather than assign: a name discovered by both
     // sources should not drop half its members.
     for (const auto& [name, members] : extra_groups) {
@@ -210,7 +210,7 @@ void apply_gpu_model_gates(
                 continue;
             }
             // Bare label — accept verbatim. Validation against the
-            // upscaler/tagger/bgremover/vlm caches happens at startup
+            // upscaler/tagger/bgremover caches happens at startup
             // when those entries are walked; spurious labels just don't
             // match anything (warned, not errored — the operator might
             // not have been discovered yet but could appear at runtime
@@ -230,10 +230,13 @@ void apply_gpu_model_gates(
         // The literal TOKENS, not the expansion: a group's members came from
         // the catalog and need no check. Walking the expansion looked up each
         // of 37k LoRA names (a full entry copy apiece) on every settle, and
-        // flagged every upscaler/tagger/vlm member as unknown to the registry.
+        // flagged every upscaler/tagger member as unknown to the registry.
         if (!warn) return;
         for (const auto& m : raw) {
             if (groups.count(m) > 0) continue;
+            // Kept in the expansion as a literal that matches nothing: an
+            // allow list of only `vlms` must still allow nothing.
+            if (retired_config_name(m, "[GPU-" + g.uuid + "] " + which)) continue;
             const auto dot = m.find('.');
             const std::string base = (dot != std::string::npos)
                 ? m.substr(0, dot) : m;

@@ -51,6 +51,11 @@ extern const std::set<std::string>& known_op_tags();
 // returned is the in-memory expansion (flat — no nested groups).
 extern const std::map<std::string, std::set<std::string>>& op_groups();
 
+// True (after a warning naming `where`) when `token` is one of the removed VLM
+// captioner's INI names. Callers skip it rather than reject it, so an INI
+// written before the removal still boots.
+bool retired_config_name(const std::string& token, const std::string& where);
+
 // Canonical model-group aliases for allow_models/deny_models. Expansion
 // is dynamic (depends on what the registry has discovered), so this
 // function takes a populated registry. Empty registry → empty
@@ -101,8 +106,6 @@ struct DirsConfig {
     std::filesystem::path upscalers;
     std::filesystem::path taggers;
     std::filesystem::path bgremovers;
-    // JoyCaption (or other LLaVA-based) VLM model directory.
-    std::filesystem::path vlm;
     // Directory of standalone VAE .safetensors files (e.g. sdxl-vae-fp16-fix).
     // Bare-name overrides in the [vae] section resolve against this dir.
     std::filesystem::path vaes;
@@ -141,7 +144,7 @@ struct PoolConfig {
     //
     // But requiring every type to be SPELLED OUT is busywork that scales with
     // the build, not with the box. A dedicated LTX burrow had to declare
-    // budgets for sd15/zimage/flux2/wan/vlm/tag/upscale/bgremove — models it
+    // budgets for sd15/zimage/flux2/wan/tag/upscale/bgremove — models it
     // will never load — purely to satisfy the parser, and adding a family to
     // ModelType::all() broke every operator's config at once.
     //
@@ -279,7 +282,7 @@ struct DefaultsConfig {
     // restrict one engine, but may not make two video jobs share a card.
     //
     // Keys are family names as they appear in a job: sdxl, anima, ltx, wan,
-    // zimage, flux2 — plus the standalone kinds upscale, bgremove, vlm, tag.
+    // zimage, flux2 — plus the standalone kinds upscale, bgremove, tag.
     std::map<std::string, int> max_parallel;
     // Tile-batched RealESRGAN upscaler (rrdbnet_tiled_forward). Same idea
     // as vae_tile_batch — pack N tiles into one net->forward(). Cards with
@@ -1193,7 +1196,7 @@ struct GpuConfig {
     // not every card trains, and not every card trains every model family.
     std::set<std::string> allow_capabilities;
     // Derived from allow_ops/deny_ops after parsing — a legacy capability
-    // set ("sdxl", "sdxl_hires", "upscale", "tag", "bgremove", "vlm",
+    // set ("sdxl", "sdxl_hires", "upscale", "tag", "bgremove",
     // ...) for back-compat with code that hasn't migrated to the
     // operator-level gates yet. Computed in compute_derived_caps()
     // immediately after expand_op_gates(). Will go away when every
@@ -1328,7 +1331,6 @@ void expand_op_gates(GpuConfig& g);
 //   upscale      → {esrgan}
 //   tag          → {tag}
 //   bgremove     → {bgremove}
-//   vlm          → {vlm_caption}
 // This is a back-compat shim and will be removed once every
 // gpu_has_capability(...) caller migrates to gpu_allows_op(...).
 void compute_derived_caps(GpuConfig& g);
@@ -1376,7 +1378,7 @@ bool has_main_lane_generate_family(const std::set<std::string>& caps);
 
 // True iff `caps` lets a card contribute to the SYNTHETIC "main_lane" — there is no
 // literal "main_lane" capability, so a card counts iff it has any main-lane generate
-// family OR any main-lane op (upscale/bgremove/vlm).
+// family OR any main-lane op (upscale/bgremove).
 bool has_main_lane_capability(const std::set<std::string>& caps);
 
 // Resolve model groups against the discovered registry. Call AFTER
@@ -1385,11 +1387,11 @@ bool has_main_lane_capability(const std::set<std::string>& caps);
 // discovered yet — diagnostic warning, not an error).
 //
 // `extra_groups` carries the groups the ModelRegistry does not know about —
-// upscalers / taggers / bgremovers / vlms / standalone_vaes live in their own
+// upscalers / taggers / bgremovers / standalone_vaes live in their own
 // caches and directories, not in the registry. model_groups_for()'s comment
-// promised this function would "top them up" and it never did, so those five
+// promised this function would "top them up" and it never did, so those
 // documented group names always expanded to the literal token: the shipped
-// small-card example `allow_models = upscalers, taggers, bgremovers, vlms`
+// small-card example `allow_models = upscalers, taggers, bgremovers`
 // matched no real model and therefore denied EVERY model on that card.
 // Dispatcher::finalize_model_gates() is what supplies them.
 //

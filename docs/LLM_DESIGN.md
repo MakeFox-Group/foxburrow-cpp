@@ -23,6 +23,19 @@ its `config.json`, `processor_config.json` and `tokenizer.json`.
   of the original PNG/JPEG when it has one. The bot grows a new
   **`VISION_ENCODER` queue type**, so images are encoded on any burrow. It then
   assembles the conversation and sends it to the normal LLM endpoint.
+- **Encodings** are stored by the bot as blobs in a new table (§6.3).
+- **Raw images at the LLM endpoint:**
+  - If that burrow has an encoder card defined, it encodes them there.
+  - If it has none, the request is rejected.
+  - The encode waits behind whatever that card is already processing, unless
+    it fits and finishes in parallel without interrupting the current job.
+- **Context: 64K**, adjustable in INI per card. The bot routes each
+  conversation to whichever LLM card can handle it (§4.4).
+- **The old captioning/VLM code is removed** ("never worked right"). The
+  removal happens when implementation starts.
+- **Schema changes are acceptable.** The queue type's name is too long; a
+  shorter one is proposed in §6.3, along with every schema change.
+- **Design only for now:** no implementation until the owner says so.
 - Earlier requirements for this work, same day:
   - Quality first, speed second; then "ULTIMATE SPEED": 3-4 conversations in
     parallel at 24-32K context, custom kernels "no matter the cost".
@@ -53,10 +66,13 @@ VM's cards sit on PCIe 3.0 x8 behind a switch, no NVLink); audio (the
 checkpoint has an audio tower; the bot sends no audio); training (separate
 work; it must produce weights this engine loads unchanged).
 
-The existing captioning/VLM code (`joycaption.cpp`, `qwen25_vl*.cpp`,
-`llama3.cpp`, `llava_projector.cpp`, `siglip2.cpp`, `vlm_model.hpp`) is unused
-in production (REQUIREMENTS 31). This engine is new code. Whether the caption
-path is removed or rebuilt on it is an open decision (§9).
+The existing captioning/VLM code is unused in production (REQUIREMENTS 31) and
+is removed completely (owner, 2026-10-16), together with everything that
+serves only it. That covers `joycaption.cpp`, `qwen25_vl*.cpp`, `llama3.cpp`,
+`llama3_tokenizer.cpp`, `llava_projector.cpp`, `siglip2.cpp`, `vlm_model.hpp`,
+the `submit_caption` path, `[dirs] vlm` and the bot's `vlm` lane. Exactly what
+is caption-only is established from the source at removal time. This engine is
+new code and does not build on that code.
 
 ## 2. The model
 
@@ -231,13 +247,37 @@ sequence and frees its blocks at once.
      the bot uploads it and resends.
    - **Inline `image_embeds`:** decode and check the shape and encoder
      identity.
-   - **Raw image** (fallback, when the bot has no encoding yet): encode it on
-     an encoder-capable card of this burrow (the 5070 on maltose-gpuvm). Never
-     on the `llm` card.
+   - **Raw image** (fallback, when the bot has no encoding yet), owner rule:
+     - It is encoded on this burrow's encoder card if one is defined (the 5070
+       on maltose-gpuvm), never on the `llm` card.
+     - With no encoder card the request is rejected (400 `no_encoder`).
+     - The encode is an ordinary `embed` job on that card. It waits behind
+       whatever the card is running, unless its plan fits and runs in
+       parallel without interrupting that work.
+     - Its token count is known before encoding (from the image size and
+       `max_soft_tokens`), so admission does not wait for it.
 3. Render the chat template and tokenize; image placeholders are expanded to
    each embedding's exact token count.
-4. Admission (§5.3): admitted, or refused at once.
+4. Admission (§5.3): admitted (its blocks reserved) or refused at once. A
+   request waiting on a raw-image encode holds its reservation, so nothing
+   admitted after it can take its space.
 5. The engine runs it; output is parsed (reasoning, tool calls) and streamed.
+
+### 4.4 Context size and routing
+
+- **Context per card.** Each `llm` card's context limit is set in its
+  `[GPU-<uuid>]` section: `llm_context = 65536` (owner: 64K). It is the most
+  one conversation may hold on that card. The KV pool is still everything left
+  over, shared by all its conversations.
+- **What each burrow reports per `llm` card** in its status: the context limit,
+  the free blocks, the free sequence slots, and the block layout (so the bot
+  can compute a request's exact cost the same way the card does).
+- **How the bot routes:**
+  - It sends a conversation to the burrow whose card can admit it now: its
+    tokens are within that card's limit, and its blocks and a slot are free.
+  - When no card can, the request goes to the cloud chain at once.
+  - The card's own admission (§5.3) stays the final word. A request refused
+    there because another bot request got in first moves on just the same.
 
 ## 5. The serving engine
 
@@ -321,7 +361,7 @@ maltose-gpuvm, which is not yet deployed there.
 
 ### 6.1 The job
 
-A new job kind, `vision_encode`, in a model of its own.
+A new job kind, `embed` (bot queue type `EMBED`, §6.3), in a model of its own.
 
 **On the burrow:**
 - Its stages are **preprocess** (CPU: resize, patchify, exactly as
@@ -355,15 +395,18 @@ and processor version.
 
 ### 6.3 The bot (`makefoxsrv`)
 
-- **A new `QueueType.VISION_ENCODER`** (`FoxQueue.cs:45-59`), dispatched like
-  `TAG`: to the least-loaded burrow card permitted to encode. Optional fan-out:
-  one conversation's images go to several burrows at once, by a setting.
-  Queue-table access goes through `FoxQueue` only. If `queue.type` is a MySQL
-  ENUM, adding the value is a schema change, made on test and prod by order
-  only (§9).
-- **The encoding cache:** a table keyed by (image id, encoder identity) with
-  shape, dtype and sha256. The bytes are stored as a file beside the image or
-  as a row blob (§9). The bot alone knows what is encoded.
+- **A new queue type, proposed name `EMBED`.**
+  - Why that name: it is one word like `TAG`, `UPSCALE` and `VIDEO`, it names
+    what the job produces (an image embedding, sent to the LLM as
+    `image_embeds`), and it can't be confused with video encoding (NVENC),
+    which "ENCODE" would be.
+  - It goes in `QueueType` (`FoxQueue.cs:45-59`) and is dispatched like `TAG`:
+    to the least-loaded burrow card permitted to embed.
+  - Optional fan-out: one conversation's images go to several burrows at once,
+    by a setting.
+  - Queue-table access goes through `FoxQueue` only.
+- **The encoding cache:** the table `images_embeddings` below, keyed by
+  (image id, encoder identity). The bot alone knows what is encoded.
 - **Assembling a request:** each image that has an encoding is sent as
   `image_embeds`, by reference after a one-time `PUT /api/v1/llm/embeds/<sha256>`
   upload. Otherwise the original JPEG is sent.
@@ -374,6 +417,55 @@ and processor version.
 - **A new provider entry** for the foxburrow endpoint in the bot's model chain.
   A 503 from admission advances the chain at once, as it does for vLLM's router
   today.
+
+### 6.4 Schema changes (bot database, MariaDB 12.3.3)
+
+Read from the test database on 2026-10-16. Each change is applied to test and
+prod, on the owner's order only, with every column commented.
+
+**1. `queue.type`: append `'EMBED'`.**
+- Today it is `enum('UNKNOWN','TXT2IMG','IMG2IMG','UPSCALE','BGREMOVE','TAG','VIDEO','TRAIN')`.
+- Appending at the end of an ENUM is a metadata-only change in MariaDB. Run it
+  with `ALGORITHM=INSTANT, LOCK=NONE` so it fails instead of silently rebuilding
+  prod's very large `queue` table.
+- The one risk is the metadata lock: the ALTER waits for running transactions
+  on `queue`, and new queries queue behind it while it waits. Run it with a
+  short `lock_wait_timeout` (a few seconds) and retry rather than stall prod.
+- Inserting the value anywhere but last forces a full table rebuild. Never.
+
+**2. A new table `images_embeddings`**, one row per (image, encoder):
+
+| Column | Type | Meaning |
+|---|---|---|
+| `image_id` | bigint unsigned, FK `images.id` ON DELETE CASCADE | the image encoded |
+| `encoder` | binary(32) | encoder identity (§6.2): sha256 of tower + projector weights and the preprocessing settings |
+| `tokens` | int unsigned | rows of the embedding (soft tokens) |
+| `dims` | smallint unsigned | width of each row (2816) |
+| `dtype` | enum('BF16') | element type |
+| `data` | longblob | the embedding, `tokens × dims` elements, row-major |
+| `sha256` | binary(32) | of `data`: integrity check and the key for the LLM burrow's by-reference upload |
+| `date_added` | datetime | UTC (FoxClock) |
+| `date_last_used` | datetime | last time it was sent to an LLM; for pruning |
+
+- Primary key `(image_id, encoder)`; an index on `date_last_used` for pruning.
+- `longblob` rather than `mediumblob`: an encoding at 1120 soft tokens is
+  6.3 MB, and `mediumblob` stops at 16 MB.
+- `max_allowed_packet` is 1 GB, so rows of this size pass.
+- **Size: about 6.3 MB per encoded image, so 1,000 encodings are about
+  6.3 GB** in the database, binary logs and snapshots. Retention is an open
+  decision (§9).
+- The same picture uploaded twice has two image ids and so is encoded twice.
+  Keying by `images.sha1hash` instead would share the encoding (§9).
+
+**3. `llm_providers`: say how a provider is reached.**
+- Today a provider is one fixed `api_url` with one `access_token`. The
+  foxburrow endpoint has no fixed URL: the bot picks the burrow per request
+  (§4.4).
+- Add `kind enum('OPENAI','BURROW') NOT NULL DEFAULT 'OPENAI'`. For `BURROW`,
+  `api_url` is unused and `access_token` is the shared `[llm] api_key`.
+- It is a small table, so the ALTER takes no meaningful lock.
+- `llm_models` / `chatbot_llm_models` need no change: the local model is one
+  more row, sorted into the chain like the others.
 
 ## 7. Kernels (sm_86, RTX 3090 Ti)
 
@@ -429,33 +521,45 @@ Profiling first decides the order between 1-3: a per-kernel timeline of a cold
 
 ## 9. Open decisions (owner)
 
-1. **Structured-output engine:** use xgrammar (C++, what vLLM uses; vendoring
-   needs the owner's approval) or write our own JSON-schema → token-mask
-   engine.
-2. **Encoding storage in the bot:** a file beside the image with a DB row
-   pointing to it (recommended; images already live on disk), or the bytes as
-   a DB blob (about 6 MB per image).
-3. **Raw images at the LLM endpoint:** encode them on the burrow's own encoder
-   card (recommended, so nothing breaks while the bot's cache fills), or refuse
-   them and require `image_embeds`.
-4. **Context window and images:** 32K vs 48-64K per conversation; images per
-   message, 4 → 8 (both the bot's `LIMIT 4` in `FetchConversationAsync` and
-   the server limit).
-5. **The unused captioning/VLM code** (§1): remove it (REQUIREMENTS 26) or
-   rebuild captioning on this engine.
-6. **`queue.type` schema change** for `VISION_ENCODER`, if the column is an
-   ENUM: test and prod, on order.
+Decided on 2026-10-16 (§0):
+- encodings stored as blobs in a new table;
+- raw images encoded on the burrow's encoder card, or rejected if it has none;
+- 64K context, per card in INI;
+- the captioning/VLM code removed;
+- schema changes allowed.
+
+Still open:
+
+1. **Structured-output engine.**
+   - **xgrammar** (Apache-2.0, C++ core, vLLM's default) or **llguidance**
+     (MIT, Rust with a C API; better schema coverage, fails loudly on schema
+     features it doesn't support). Either one is a vendored library and needs
+     the owner's approval.
+   - Recommendation: xgrammar, which is native C++. Every schema the bot uses
+     (its tools and response formats) is compiled and checked at startup, so
+     an unsupported feature fails loudly there instead of silently
+     under-constraining.
+2. **The queue type's name:** `EMBED` proposed (§6.3).
+3. **Images per message:** 4 → 8. That means both the bot's `LIMIT 4` in
+   `FetchConversationAsync` and the server limit.
+4. **Retention of encodings:** about 6.3 MB each. Keep them all, or prune rows
+   not used for N days (`date_last_used`).
+5. **The encoding cache key:** image id (as decided), or the image's content
+   hash so re-uploads of the same picture share one encoding.
 
 ## 10. Work order
 
+Not started: the owner's order is design only for now.
+
+0. Remove the captioning/VLM code (§1).
 1. Weights loader + repack; tokenizer and template with parity; text-only
    forward pass with simple correct kernels; logit parity with vLLM.
 2. Engine: paged KV (two groups), prefix cache, continuous batching, chunked
    prompt read, CUDA graphs, admission, CPU tier; the OpenAI endpoint with
    streaming and the `[llm]` key.
 3. Tool calls, reasoning, structured output.
-4. `vision_encode` job, embedding store and upload route; the bot's
-   `VISION_ENCODER` queue type, encoding cache and request assembly.
+4. `embed` job, embedding store and upload route; the bot's `EMBED` queue
+   type, `images_embeddings`, request assembly and routing by card capacity.
 5. Kernels, in the order profiling gives.
 6. Side by side with vLLM on maltose-gpuvm, then the bot switches over; vLLM
    is removed only after foxburrow matches it on quality and beats it on speed.

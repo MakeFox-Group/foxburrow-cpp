@@ -495,6 +495,23 @@ kept forever:
   - A duplicate that still gets in is harmless: both rows hold the same
     encoding, and a lookup takes either.
 
+**Lookup cost.**
+- The primary-key B-trees stay tiny. In the DYNAMIC row format each 6.3 MB
+  `data` value lives off-page, so a leaf entry holds only the key, the small
+  columns and a 20-byte pointer: roughly 100-150 bytes a row, about 150 MB of
+  index for a million encodings. That stays in the buffer pool.
+- A point lookup on (`sha1hash`, `encoder`) is then one in-memory B-tree
+  descent per partition: about 12 a year, still under a millisecond in total.
+- **Existence checks select only the small columns** (`tokens`, `sha256`), never
+  `data`. Reading `data` pulls the 6.3 MB off-page chain, and happens only when
+  an encoding is actually sent.
+- The bot also keeps the (`sha1hash`, encoder) pairs it knows exist in memory,
+  so the turns of one conversation don't query the table at all.
+- If probing every partition ever shows up in measurements, the remedy is a
+  small unpartitioned table mapping (`sha1hash`, `encoder`) to `date_added`.
+  It gives a lookup that touches exactly one partition and a real unique key.
+  It isn't needed at this size.
+
 Other notes:
 - `longblob` rather than `mediumblob`: an encoding at 1120 soft tokens is
   6.3 MB, and `mediumblob` stops at 16 MB.

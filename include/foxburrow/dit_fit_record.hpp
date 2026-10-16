@@ -20,7 +20,9 @@
 // Learned only from exact plans (the drain's probe and placement's structural
 // test): nothing is estimated, and a setup never planned on a card rules
 // nothing out. A config reload forgets it all (forget_dit_fits): a card's
-// stages may be planned differently after one.
+// stages may be planned differently after one. The [ltx]/[minimax_h3] tunables
+// that shape a DiT plan (attention kernels, FBCache, model files) are read once
+// at start and never reloaded, so they need no place in the setup.
 
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/pipeline.hpp"

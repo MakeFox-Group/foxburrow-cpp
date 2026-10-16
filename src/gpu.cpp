@@ -2154,7 +2154,7 @@ bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) co
 }
 
 bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
-                             std::uint64_t attempt) const {
+                             std::uint64_t attempt, std::optional<bool> embed) const {
     const auto own = job.empty() ? std::string{} : job + "@" + std::to_string(attempt);
     std::lock_guard lk(stage_claim_mu_);
     // A card designated to a training job starts nothing new for anyone else:
@@ -2166,18 +2166,19 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
         && (own.empty() || !job_reservations_.count(own))) return false;
     // (the tagger first: see try_claim_stage)
     if (tagger_seat_due_locked_()) return false;
-    // Held for EMBED: no new job of a model family starts (EMBED, upscale and
-    // background removal share the Unknown family; try_claim_stage tells them
-    // apart by their stage family).
-    if (embed_exclusive() && family != ModelFamily::Unknown
+    // EMBED, upscale and background removal share the Unknown family: `embed`
+    // says which, when the caller knows (placement does). try_claim_stage tells
+    // them apart by their stage family in any case.
+    const bool not_embed = family != ModelFamily::Unknown || embed == false;
+    // Held for EMBED: nothing new starts but EMBED.
+    if (embed_exclusive() && not_embed
         && (own.empty() || !job_reservations_.count(own))) return false;
     // Draining for video starts no new job of any kind but video (owner,
-    // 2026-10-16: switch to video as fast as possible). Upscale, background
-    // removal and EMBED share the Unknown family, so they are held here, before
-    // its exemption; jobs already reserved here finish. On a card also held for
-    // EMBED that family passes, and try_claim_stage lets only EMBED through.
+    // 2026-10-16: switch to video as fast as possible), the Unknown family
+    // included; jobs already reserved here finish. On a card also held for
+    // EMBED, EMBED passes: the hold waits on it.
     if (video_demanded() && !family_is_video(family)
-        && !(embed_exclusive() && family == ModelFamily::Unknown)
+        && !(embed_exclusive() && !not_embed)
         && (own.empty() || !job_reservations_.count(own))) return false;
     if (family == ModelFamily::Unknown) return true;
     const auto family_name = std::string(family_to_string(family));

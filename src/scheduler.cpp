@@ -762,7 +762,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     const auto card_accepts_job = [&](const Gpu& card) {
         return sch.sched_class == SchedulingClass::Train
             ? card.accepts_training_job(sch.job_id, sch.attempt_id)
-            : card.accepts_job_family(sch.model_ref.family, sch.job_id, sch.attempt_id);
+            : card.accepts_job_family(sch.model_ref.family, sch.job_id, sch.attempt_id,
+                                      sch.sched_class == SchedulingClass::Embed);
     };
     if (sch.plans_for) {
         std::vector<int> candidates;

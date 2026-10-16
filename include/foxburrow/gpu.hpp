@@ -241,9 +241,12 @@ public:
                                            std::uint64_t attempt) const;
     [[nodiscard]] bool video_stages_active() const;
     [[nodiscard]] std::size_t family_active_jobs(const std::string& family) const;
+    // `embed`: for the Unknown family, whether the job is an EMBED (rather than
+    // an upscale or background removal), when the caller knows.
     [[nodiscard]] bool accepts_job_family(ModelFamily family,
                                           const std::string& job = {},
-                                          std::uint64_t attempt = 0) const;
+                                          std::uint64_t attempt = 0,
+                                          std::optional<bool> embed = std::nullopt) const;
 
     // ------- THE CARD'S TAGGER -------
     //

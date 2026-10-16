@@ -905,7 +905,8 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             const auto drain = video_drain_card_.find(owner->id() + "@" + std::to_string(owner->attempt_id()));
             const bool drain_card = drain != video_drain_card_.end() && drain->second == card.cuda_index();
             if (training.empty() && !drain_card
-                && !card.accepts_job_family(stage->model_ref().family, owner->id(), owner->attempt_id())) continue;
+                && !card.accepts_job_family(stage->model_ref().family, owner->id(), owner->attempt_id(),
+                                            owner->kind() == JobKind::Embed)) continue;
             if (asked.count(card.cuda_index())) continue;
             if (!inputs) {
                 try { inputs = stage->retained_inputs(bus_); } catch (...) { break; }

@@ -231,21 +231,22 @@ a full 64K context, with room for 256K on better hardware).
   (`src/http_server.cpp:5479`). The LLM route gets its own body path, as LoRA
   upload already does (`src/http_server.cpp:5451-5477`).
 - **Where the bytes are.** Text is small: 64K tokens is about 0.25 MB of JSON,
-  256K about 1 MB. Inline image embeddings are what is big: 2816 bf16 values
-  per image token, 5.6 KB raw, 7.5 KB in base64.
+  256K about 1 MB. Inline image embeddings are what is big: the encoder's
+  native 1152 bf16 values per image token (§6.1), 2.3 KB raw, 3.1 KB in
+  base64.
 - **The limit is computed, not fixed.** It is the body of a request whose
   every token, up to the largest `llm_context` of this burrow's cards, is an
   inline image token, plus the text and JSON around it:
-  - at 64K, about 370 MB raw, about 490 MB as base64;
-  - at 256K, about 1.5 GB raw, about 2.0 GB as base64.
+  - at 64K, about 150 MB raw, about 200 MB as base64;
+  - at 256K, about 600 MB raw, about 800 MB as base64.
 
-  The bot itself sends at most 4 images (about 34 MB), so it never comes near
+  The bot itself sends at most 4 images (about 14 MB), so it never comes near
   this limit; it bounds a broken or hostile client, nothing more.
 - **The burrow never holds the whole body.**
   - The JSON is parsed as it arrives: nlohmann's SAX interface over the socket
     stream.
   - Each `image_embeds` string is base64-decoded into its pinned staging buffer
-    as soon as it is complete, then dropped. At most one image's string (8.4 MB)
+    as soon as it is complete, then dropped. At most one image's string (3.4 MB)
     is held at a time, plus the text.
   - Staging comes from the arena-owned pinned pool (REQUIREMENTS 9, 16).
   - Admission (§5.3) runs once the body is parsed, since text after the last
@@ -286,7 +287,7 @@ sequence and frees its blocks at once.
        admission reserves anything.
      - The bot resends the same request with those embeddings inline.
    - **Inline `image_embeds`:** the bytes in the request, base64 as in vLLM's
-     shape: about 8.4 MB per image, 34 MB for four (body size: §4.2). The
+     shape: about 3.4 MB per image, 14 MB for four (body size: §4.2). The
      burrow decodes them as they arrive, checks shape and encoder identity, and
      frees them once that request's prompt has been read.
    - **Raw image** (fallback, when the bot has no encoding yet), owner rule:
@@ -424,34 +425,71 @@ A new job kind, `embed` (bot queue type `EMBED`, §6.3), in a model of its own.
 
 **On the burrow:**
 - Its stages are **preprocess** (CPU: resize, patchify, exactly as
-  `Gemma4ImageProcessor`) and **encode** (GPU: tower + projector).
+  `Gemma4ImageProcessor`) and **encode** (GPU: the vision tower and its 3×3
+  pooler, plus the tower's standardisation when the config enables it).
+- **The encoder stops at the tower's native width, 1152** (owner,
+  2026-10-16). It does not run the projector.
+  - Gemma 4's projector (`Gemma4MultimodalEmbedder` in vLLM's `gemma4_mm.py`)
+    is an RMSNorm without weights followed by one linear 1152 → 2816.
+  - A linear map adds no information, so its 2816-wide output carries nothing
+    the 1152-wide input lacks. It is 3.2M parameters.
+  - **The projector belongs to the LLM card**, which applies it to every
+    embedding it receives.
+  - This cuts what is sent and cached from 6.3 MB to 2.6 MB per image.
+- **What widening on the LLM card costs:**
+  - **Compute:** about 7.3 GFLOP per image (1,120 × 1152 × 2816 × 2), roughly
+    0.1-0.3 ms on the 3090 Ti, about 1 ms for four images including the norm
+    and launch. Against the roughly 0.2 s per image the model then spends
+    reading those 1,120 tokens, that is about 0.1%.
+  - **VRAM:** 6.5 MB of resident projector weights, about 170 tokens of KV
+    cache out of 152,867. Per image in flight there is a 2.6 MB narrow input
+    beside the 6.3 MB wide output the LLM needs anyway, freed once that image's
+    prompt is read.
+  - **It runs only when the card first sees an image.** Later turns hit the
+    prefix cache by hash (§5.2) and project nothing.
+- **It is also what the slow bus wants.**
+  - maltose-gpuvm's cards share PCIe 3.0 x8 through a congested switch, which
+    tops out around 6-6.5 GB/s and is less in practice. Only the narrow 2.6 MB
+    crosses it; the 6.3 MB wide form is made on the card and never travels.
+  - Even at a pessimistic 2-3 GB/s that is about 1 ms an image, against 2-3 ms
+    wide.
+  - The heavy user of that bus is the CPU KV tier (§5.4), restoring tens to
+    hundreds of MB per conversation, not images.
+  - The real bandwidth through the switch has not been measured. It is
+    measured during validation (§8), and the KV tier's transfers are planned
+    from that measurement, not from these figures.
+- **And what the network wants:** the bot sends 3.4 MB of base64 per image
+  instead of 8.4 MB. On 1 GbE that is about 27 ms against 67 ms per image.
 - **Placement** is on any card the INI permits for it, with exact resource
   plans like every stage (REQUIREMENTS 1, 2, 8).
-- **The tower and projector are 573M parameters** (summed from the checkpoint's
-  `vision` tensors), about 1.15 GB in bf16. It is a small resident model that
-  shares cards with image generation.
-- **No `llm` card ever runs it.**
+- **The vision tensors total 573M parameters** (summed from the checkpoint),
+  about 1.15 GB in bf16; all but the projector's 3.2M is the tower. It is a
+  small resident model that shares cards with image generation.
+- **No `llm` card ever runs the tower.**
 
 **Over the wire:**
 - It goes over the existing WebSocket submit path: `submit_<kind>` with params
   and one binary payload (`src/http_server.cpp:5307-5311`); the bot side today
   is `FoxBurrowWorker.SubmitTagAsync`, `FoxBurrowWorker.cs:1658`.
 - The request carries the image bytes and `max_soft_tokens`.
-- **The result** is one binary frame: the embedding, bf16
-  `[tokens, 2816]`, about 6 MB for an image at 1120 soft tokens. A JSON
-  envelope gives its shape, dtype, the preprocessing used and the encoder
+- **The result** is one binary frame: the embedding at the tower's native
+  width, bf16 `[tokens, 1152]`, 2.6 MB for an image at 1120 soft tokens. A
+  JSON envelope gives its shape, dtype, the preprocessing used and the encoder
   identity.
 
 ### 6.2 Encoder identity
 
 An embedding is valid only for the encoder weights and preprocessing that made
-it. **Identity** = digest of the tower and projector weights + `max_soft_tokens`
-and processor version.
+it. **Identity** = digest of the tower weights (with its pooler and
+standardisation parameters) + `max_soft_tokens` and processor version.
 - The bot's cache key is (`images.sha1hash`, encoder identity). Every image row
   with the same bytes shares one encoding.
+- The projector was trained against one tower. So the LLM model declares the
+  encoder identity its projector accepts, and the LLM burrow refuses an
+  embedding with any other identity.
 - After a fine-tune changes the tower, old encodings stop matching and are
-  re-encoded on demand. They are never fed to the wrong encoder's LLM.
-- The LLM burrow checks each embedding's identity against its own model.
+  re-encoded on demand. A fine-tune that changes only the projector changes the
+  LLM model, not the encoder, and the cached encodings stay valid.
 
 ### 6.3 The bot (`makefoxsrv`)
 
@@ -485,7 +523,7 @@ and processor version.
 
 **What it holds:**
 
-`(sha1hash, encoder) → { data (bf16 [tokens, 2816]), tokens, sha256, last used }`
+`(sha1hash, encoder) → { data (bf16 [tokens, 1152]), tokens, sha256, last used }`
 
 - `sha1hash` is `images.sha1hash`: every image row with the same bytes shares
   one entry. There is no user ownership.
@@ -495,7 +533,7 @@ and processor version.
     last use. An active conversation's images never expire.
   - **`LLMEmbedCacheMB`, default 8192 (8 GiB):** a hard cap on the cached
     bytes. When it is reached, the least recently used entry goes first. At
-    about 6.3 MB per image, 8 GiB holds about 1,300 images. The default will
+    about 2.6 MB per image, 8 GiB holds about 3,300 images. The default will
     be adjusted from measurements of the prod bot host's RAM; the prod bot has
     had memory-growth trouble before, so the cap is never exceeded.
   - The cap is in MiB so the value fits the int settings the table already
@@ -599,6 +637,9 @@ Profiling first decides the order between 1-3: a per-kernel timeline of a cold
   blocks or slots are exhausted; no preemption under a 16-stream burst.
 - **Performance:** §3's table, on the endpoint, through the bot (the real
   workload).
+- **Bus:** host↔card bandwidth for each card on maltose-gpuvm through its PCIe
+  switch, alone and with both cards busy. The CPU KV tier and embedding staging
+  are planned from these numbers.
 
 ## 9. Open decisions (owner)
 

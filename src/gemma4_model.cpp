@@ -459,6 +459,11 @@ torch::Tensor experts(const Weights& w, const Layer& L, const torch::Tensor& res
         }
         return parts.size() == 1 ? parts[0] : torch::cat(parts, 0);
     }
+    // A prompt chunk: one grouped GEMM per projection, routed on the card.
+    if (fast && residual.is_cuda())
+        return int4_experts_grouped(u.contiguous(), top_i.contiguous(), top_w.contiguous(),
+                                    L.experts_gate_up_packed, L.experts_gate_up_scales,
+                                    L.experts_down_packed, L.experts_down_scales);
     auto out = torch::zeros({residual.size(0), residual.size(1)}, residual.options().dtype(torch::kFloat32));
     const auto flat = top_i.reshape(-1).to(torch::kCPU);
     const auto* chosen = flat.data_ptr<std::int64_t>();

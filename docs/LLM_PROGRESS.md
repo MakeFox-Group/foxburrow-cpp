@@ -322,10 +322,20 @@ thinking (reasoning_content plus the answer). Single stream: first token
   expert per layer per 2,048-token chunk. Now one kernel
   (`dequantize_int4_cuda`), bit-identical to the op chain (checked at the
   start of `gemma4_engine_check`): 0.31 s. **First token 10.2 → 6.3 s.**
-- What remains is host-bound: 170,000 kernel launches at about 11 µs each on
-  this VM and 15,000 small uploads, from the per-expert loop of the prompt
-  read. Next: the prompt-read MoE of §7 item 6 (routing on the card, one
-  grouped int4 GEMM per projection).
+- What remained was host-bound: 170,000 kernel launches at about 11 µs each
+  on this VM and 15,000 small uploads, from the per-expert loop of the
+  prompt read.
+- **Prompt-read MoE** (§7 item 6, `int4_experts_grouped` in
+  `gemma4_gemv.cu`): pairs sorted by expert on the card (stable sort,
+  counts, tile offsets; nothing back to the host), one grouped W4A16
+  tensor-core GEMM for gate/up (B rows interleaved gate/up so GeGLU runs in
+  the epilogue) and one for down (scaled by the routing weight, written at
+  the pair's own index), then the slot sum. Checked at the start of
+  `gemma4_engine_check` against the per-pair kernels on real weights (max
+  0.031 at outputs up to 12.7, half a bf16 step; mean 0.08%); greedy parity
+  unchanged (31/31, 10/64 then the near-tie, 64/64, 64/64 on 7,689 tokens).
+- **End to end, 7,689-token prompt: first token 1.70 s** (14.2 s this
+  morning; about 4,500 prompt tokens a second), decode 98-101 tok/s.
 
 ## Open items
 

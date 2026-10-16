@@ -122,6 +122,192 @@ __global__ void slot_sum_kernel(const float* __restrict__ parts, __nv_bfloat16* 
     out[idx] = __float2bfloat16(s);
 }
 
+// ---- Prompt-read experts: one grouped W4A16 GEMM per projection ----------
+//
+// The (token, slot) pairs are sorted by expert, so each expert's rows are
+// contiguous. A block computes a 64-row tile of one expert's rows against a
+// 128-row tile of that expert's int4 weights (dequantised into shared memory
+// per 32-wide K step, one scale a row), bf16 mma.sync with fp32 accumulation,
+// cp.async double-buffered. Blocks find their (expert, row tile) from the
+// tile offsets; the grid is the bound sum(ceil(n_e / 64)) <= P / 64 + E.
+
+constexpr int kBM = 64, kBN = 128, kBK = 32, kAStride = kBK + 8;   // padded rows: conflict-free ldmatrix
+
+__device__ __forceinline__ unsigned smem_u32(const void* p) { return static_cast<unsigned>(__cvta_generic_to_shared(p)); }
+
+__device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool valid) {
+    // src-size 0 fills the 16 bytes with zeros (rows past the expert's end).
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(smem)), "l"(gmem), "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+
+__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
+}
+
+__device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ float geglu(float gate, float up) {
+    // As geglu_kernel: gate and up rounded to bf16 first, the activation too.
+    const float g = __bfloat162float(__float2bfloat16(gate));
+    const float u = __bfloat162float(__float2bfloat16(up));
+    const float c = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+    const float act = __bfloat162float(__float2bfloat16(0.5f * g * (1.f + tanhf(c))));
+    return act * u;
+}
+
+// Expert offsets and row-tile offsets from the per-expert pair counts.
+__global__ void route_offsets_kernel(const std::int64_t* __restrict__ counts, int E, int* __restrict__ offsets,
+                                     int* __restrict__ tiles) {
+    if (threadIdx.x != 0) return;
+    int rows = 0, t = 0;
+    for (int e = 0; e < E; ++e) {
+        offsets[e] = rows;
+        tiles[e] = t;
+        const int n = static_cast<int>(counts[e]);
+        rows += n;
+        t += (n + kBM - 1) / kBM;
+    }
+    offsets[E] = rows;
+    tiles[E] = t;
+}
+
+// kGeglu: A = the sorted gate/up inputs [P, K]; B rows interleaved gate j, up
+// j, so each thread holds both halves of its outputs; out = GeGLU, bf16
+// [P, N/2] in sorted order. Otherwise: A = the sorted GeGLU outputs, out =
+// fp32 [P, N] scaled by each pair's routing weight, at the pair's own index.
+template <bool kGeglu>
+__global__ void __launch_bounds__(128) grouped_gemm_kernel(
+    const __nv_bfloat16* __restrict__ a, const std::uint32_t* __restrict__ packed, const __nv_bfloat16* __restrict__ scales,
+    const int* __restrict__ offsets, const int* __restrict__ tiles, int E, int N, int K,
+    __nv_bfloat16* __restrict__ out_bf16, float* __restrict__ out_f32, const std::int64_t* __restrict__ order,
+    const float* __restrict__ route_weights) {
+    __shared__ __align__(128) __nv_bfloat16 as[2][kBM * kAStride];
+    __shared__ __align__(128) std::uint32_t braw[2][kBN * 4];
+    __shared__ __align__(128) __nv_bfloat16 bs[kBN * kAStride];
+
+    // This block's expert and row tile.
+    const int tile = blockIdx.x;
+    if (tile >= tiles[E]) return;
+    int lo = 0, hi = E - 1;
+    while (lo < hi) {   // the last e with tiles[e] <= tile
+        const int mid = (lo + hi + 1) / 2;
+        if (tiles[mid] <= tile) lo = mid;
+        else hi = mid - 1;
+    }
+    const int e = lo;
+    const int row0 = offsets[e] + (tile - tiles[e]) * kBM, row_end = offsets[e + 1];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp >> 1, wn = warp & 1;   // 2 x 2 warps of 32 rows x 64 columns
+
+    // B rows of this tile.
+    const int n_tile = blockIdx.y;
+    const int brow = kGeglu ? (tid & 1 ? N / 2 : 0) + n_tile * (kBN / 2) + tid / 2 : n_tile * kBN + tid;
+    const std::uint32_t* bsrc = packed + (static_cast<long long>(e) * N + brow) * (K / 8);
+    const __nv_bfloat16* ssrc = scales + (static_cast<long long>(e) * N + brow) * (K / 32);
+
+    auto load = [&](int stage, int kt) {
+        // A: 64 rows x 32 bf16 = 256 chunks of 16 bytes, two a thread.
+        for (int c = tid; c < kBM * 4; c += 128) {
+            const int r = c >> 2, ch = c & 3;
+            const bool valid = row0 + r < row_end;
+            const auto* src = a + static_cast<long long>(valid ? row0 + r : row0) * K + kt * kBK + ch * 8;
+            cp_async16(&as[stage][r * kAStride + ch * 8], src, valid);
+        }
+        // B: this thread's row, 4 packed words.
+        cp_async16(&braw[stage][tid * 4], bsrc + kt * 4, true);
+    };
+
+    float acc[2][8][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc[i][j][k] = 0.f;
+
+    const int KT = K / kBK;
+    load(0, 0);
+    cp_async_commit();
+    for (int kt = 0; kt < KT; ++kt) {
+        const int stage = kt & 1;
+        if (kt + 1 < KT) {
+            load(stage ^ 1, kt + 1);
+            cp_async_commit();
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+        {
+            // Dequantise this thread's B row: 32 weights, one scale.
+            const float s = __bfloat162float(ssrc[kt]);
+            __nv_bfloat162 v[16];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const std::uint32_t q = braw[stage][tid * 4 + w];
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    v[w * 4 + j] = __floats2bfloat162_rn(static_cast<float>(static_cast<int>((q >> (8 * j)) & 0xF) - 8) * s,
+                                                         static_cast<float>(static_cast<int>((q >> (8 * j + 4)) & 0xF) - 8) * s);
+            }
+            auto* dst = reinterpret_cast<uint4*>(&bs[tid * kAStride]);
+            const auto* srcv = reinterpret_cast<const uint4*>(v);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) dst[i] = srcv[i];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < kBK; kk += 16) {
+            unsigned af[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+                ldsm_x4(af[mt], &as[stage][(wm * 32 + mt * 16 + (lane & 15)) * kAStride + kk + (lane >> 4) * 8]);
+#pragma unroll
+            for (int np = 0; np < 4; ++np) {
+                unsigned bf[4];
+                ldsm_x4(bf, &bs[(wn * 64 + np * 16 + (lane & 7) + ((lane >> 4) << 3)) * kAStride + kk + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    mma_bf16(acc[mt][2 * np], af[mt], bf[0], bf[1]);
+                    mma_bf16(acc[mt][2 * np + 1], af[mt], bf[2], bf[3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int row = row0 + wm * 32 + mt * 16 + (lane >> 2) + half * 8;
+            if (row >= row_end) continue;
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const float x = acc[mt][nt][2 * half], y = acc[mt][nt][2 * half + 1];
+                const int n = wn * 64 + nt * 8 + (lane & 3) * 2;   // even: (gate, up) of one output when kGeglu
+                if constexpr (kGeglu) {
+                    const int col = n_tile * (kBN / 2) + n / 2;
+                    out_bf16[static_cast<long long>(row) * (N / 2) + col] = __float2bfloat16(geglu(x, y));
+                } else {
+                    const long long pair = order[row];
+                    const float w = route_weights[pair];
+                    *reinterpret_cast<float2*>(out_f32 + pair * N + n_tile * kBN + n) = make_float2(x * w, y * w);
+                }
+            }
+        }
+    }
+}
+
 // Each thread expands one packed int32: its 8 weights, one 16-byte store.
 // (q - 8) * scale in fp32, rounded to bf16, as the op chain did.
 __global__ void dequantize_kernel(const std::uint32_t* __restrict__ packed, const __nv_bfloat16* __restrict__ scales,
@@ -204,6 +390,60 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
         static_cast<int>(H), static_cast<int>(I), nullptr, parts.data_ptr<float>(), weights.data_ptr<float>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     auto out = torch::empty({M, H}, x.options());
+    const auto n_out = M * H;
+    slot_sum_kernel<<<static_cast<unsigned>((n_out + 255) / 256), 256, 0, stream>>>(
+        parts.data_ptr<float>(), bf_mut(out), static_cast<int>(M), static_cast<int>(top_k), static_cast<int>(H));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+torch::Tensor int4_experts_grouped(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
+                                   const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
+                                   const torch::Tensor& down_packed, const torch::Tensor& down_scales) {
+    require(x.dim() == 2 && x.scalar_type() == torch::kBFloat16 && x.is_contiguous(), "x must be contiguous bf16 [M, hidden]");
+    const auto M = x.size(0), H = x.size(1);
+    require(experts.dim() == 2 && experts.size(0) == M && experts.scalar_type() == torch::kInt64 && experts.is_contiguous(),
+            "experts must be contiguous int64 [M, top_k]");
+    const auto top_k = experts.size(1);
+    require(weights.sizes() == experts.sizes() && weights.scalar_type() == torch::kFloat32 && weights.is_contiguous(),
+            "weights must be contiguous fp32 [M, top_k]");
+    const auto E = gate_up_packed.size(0), I2 = gate_up_packed.size(1), I = I2 / 2;
+    require(gate_up_packed.sizes() == torch::IntArrayRef({E, I2, H / 8}) && gate_up_packed.is_contiguous()
+            && gate_up_scales.sizes() == torch::IntArrayRef({E, I2, H / 32}) && gate_up_scales.is_contiguous()
+            && down_packed.sizes() == torch::IntArrayRef({E, H, I / 8}) && down_packed.is_contiguous()
+            && down_scales.sizes() == torch::IntArrayRef({E, H, I / 32}) && down_scales.is_contiguous(),
+            "expert stacks have unexpected shapes");
+    require(I % (kBN / 2) == 0 && H % kBN == 0 && H % kBK == 0 && I % kBK == 0, "expert widths do not fit the tiles");
+    const auto P = M * top_k;
+    auto out = torch::empty({M, H}, x.options());
+    if (M == 0) return out;
+    const c10::cuda::CUDAGuard guard(x.device());
+    const auto stream = at::cuda::getCurrentCUDAStream();
+
+    // Routing on the card: pairs in expert order (stable), each expert's
+    // offsets and row tiles. No value comes back to the host.
+    const auto flat = experts.reshape({-1});
+    const auto order = std::get<1>(torch::sort(flat, /*stable=*/true, /*dim=*/0, /*descending=*/false)).contiguous();
+    const auto counts = torch::zeros({E}, flat.options()).scatter_add_(0, flat, torch::ones_like(flat));
+    auto offsets = torch::empty({E + 1}, flat.options().dtype(torch::kInt32));
+    auto tiles = torch::empty({E + 1}, flat.options().dtype(torch::kInt32));
+    route_offsets_kernel<<<1, 32, 0, stream>>>(counts.data_ptr<std::int64_t>(), static_cast<int>(E),
+                                                offsets.data_ptr<int>(), tiles.data_ptr<int>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    const auto xs = x.index_select(0, order.floor_divide(top_k)).contiguous();   // [P, H], expert order
+
+    const auto max_tiles = static_cast<unsigned>((P + kBM - 1) / kBM + E);
+    auto h = torch::empty({P, I}, x.options());
+    grouped_gemm_kernel<true><<<dim3(max_tiles, static_cast<unsigned>(I / (kBN / 2))), 128, 0, stream>>>(
+        bf(xs), u32(gate_up_packed), bf(gate_up_scales), offsets.data_ptr<int>(), tiles.data_ptr<int>(),
+        static_cast<int>(E), static_cast<int>(I2), static_cast<int>(H), bf_mut(h), nullptr, nullptr, nullptr);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    auto parts = torch::empty({P, H}, x.options().dtype(torch::kFloat32));
+    grouped_gemm_kernel<false><<<dim3(max_tiles, static_cast<unsigned>(H / kBN)), 128, 0, stream>>>(
+        bf(h), u32(down_packed), bf(down_scales), offsets.data_ptr<int>(), tiles.data_ptr<int>(),
+        static_cast<int>(E), static_cast<int>(H), static_cast<int>(I), nullptr, parts.data_ptr<float>(),
+        order.data_ptr<std::int64_t>(), weights.data_ptr<float>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     const auto n_out = M * H;
     slot_sum_kernel<<<static_cast<unsigned>((n_out + 255) / 256), 256, 0, stream>>>(
         parts.data_ptr<float>(), bf_mut(out), static_cast<int>(M), static_cast<int>(top_k), static_cast<int>(H));

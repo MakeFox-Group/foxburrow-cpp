@@ -10,6 +10,7 @@
 
 #include "foxburrow/gemma4_attention.hpp"
 #include "foxburrow/gemma4_engine.hpp"
+#include "foxburrow/gemma4_gemv.hpp"
 #include "foxburrow/gemma4_model.hpp"
 #include "foxburrow/gemma4_tokenizer.hpp"
 
@@ -60,6 +61,23 @@ int main(int argc, char** argv) {
         std::cout << "dequantise kernel vs op chain: experts " << (stack_ok ? "identical" : "DIFFER")
                   << ", embedding " << (embed_ok ? "identical" : "DIFFER") << "\n";
         if (!stack_ok || !embed_ok) return 1;
+
+        // The grouped prompt-read experts against the per-pair kernels, on a
+        // 300-token chunk routed at random (some experts get no token).
+        torch::manual_seed(11);
+        const auto opts = torch::TensorOptions().device(device);
+        const auto u = torch::randn({300, weights.config.hidden}, opts).to(torch::kBFloat16);
+        const auto [top_w, top_i] = torch::topk(torch::randn({300, weights.config.experts}, opts).softmax(-1), weights.config.top_k, -1);
+        const auto w = (top_w / top_w.sum(-1, true)).contiguous();
+        const auto i = top_i.contiguous();
+        const auto want = int4_experts(u, i, w, gp, gs, L.experts_down_packed, L.experts_down_scales).to(torch::kFloat32);
+        const auto got = int4_experts_grouped(u, i, w, gp, gs, L.experts_down_packed, L.experts_down_scales).to(torch::kFloat32);
+        const double max_d = (got - want).abs().max().item<double>(), max_ref = want.abs().max().item<double>();
+        const double mean_d = (got - want).abs().mean().item<double>(), mean_ref = want.abs().mean().item<double>();
+        const bool grouped_ok = torch::isfinite(got).all().item<bool>() && max_d <= 0.01 * max_ref && mean_d <= 0.004 * mean_ref;
+        std::cout << "grouped experts vs per-pair: max|d| " << max_d << " (max|ref| " << max_ref << "), mean|d| " << mean_d
+                  << " (mean|ref| " << mean_ref << ") " << (grouped_ok ? "agree" : "DIFFER") << "\n";
+        if (!grouped_ok) return 1;
     }
 
     // Reference continuations first, with each step's two best log-probabilities,

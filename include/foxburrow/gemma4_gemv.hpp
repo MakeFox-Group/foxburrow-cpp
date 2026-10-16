@@ -39,6 +39,15 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
                            const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
                            const torch::Tensor& down_packed, const torch::Tensor& down_scales);
 
+// The same for a prompt chunk (§7 item 6, prompt read): the pairs sorted by
+// expert on the card, one grouped tensor-core GEMM for gate/up with GeGLU in
+// its epilogue, one for down scaled by the routing weight; a few launches a
+// layer and nothing back to the host. Any M; same contract and arithmetic
+// (fp32 accumulation, gate/up rounded to bf16 before GeGLU) as int4_experts.
+torch::Tensor int4_experts_grouped(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
+                                   const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
+                                   const torch::Tensor& down_packed, const torch::Tensor& down_scales);
+
 // The bf16 weights of packed int32 [..., in/8] with scales bf16 [..., in/32],
 // in one launch: bit for bit what dequantize_int4's op chain gives.
 torch::Tensor dequantize_int4_cuda(const torch::Tensor& packed, const torch::Tensor& scales);

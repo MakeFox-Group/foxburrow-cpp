@@ -225,8 +225,33 @@ before the body is read (`src/http_server.cpp:5442`, `auth_ok` at :3911). It
 must instead choose the key by path: the LLM routes take `[llm] api_key` only;
 everything else takes `api_token` only.
 
-**Body size.** The ordinary 64 MiB body cap (`src/http_server.cpp:5479`)
-applies.
+**Body size: no fixed cap on the LLM route** (owner, 2026-10-16: it must carry
+a full 64K context, with room for 256K on better hardware).
+- Every other route keeps the ordinary 64 MiB cap
+  (`src/http_server.cpp:5479`). The LLM route gets its own body path, as LoRA
+  upload already does (`src/http_server.cpp:5451-5477`).
+- **Where the bytes are.** Text is small: 64K tokens is about 0.25 MB of JSON,
+  256K about 1 MB. Inline image embeddings are what is big: 2816 bf16 values
+  per image token, 5.6 KB raw, 7.5 KB in base64.
+- **The limit is computed, not fixed.** It is the body of a request whose
+  every token, up to the largest `llm_context` of this burrow's cards, is an
+  inline image token, plus the text and JSON around it:
+  - at 64K, about 370 MB raw, about 490 MB as base64;
+  - at 256K, about 1.5 GB raw, about 2.0 GB as base64.
+
+  The bot itself sends at most 4 images (about 34 MB), so it never comes near
+  this limit; it bounds a broken or hostile client, nothing more.
+- **The burrow never holds the whole body.**
+  - The JSON is parsed as it arrives: nlohmann's SAX interface over the socket
+    stream.
+  - Each `image_embeds` string is base64-decoded into its pinned staging buffer
+    as soon as it is complete, then dropped. At most one image's string (8.4 MB)
+    is held at a time, plus the text.
+  - Staging comes from the arena-owned pinned pool (REQUIREMENTS 9, 16).
+  - Admission (§5.3) runs once the body is parsed, since text after the last
+    image counts too. A refused request releases its staged embeddings at once.
+    That is why the bot sends images by reference first (§6.4): a request that
+    is going to be refused has not carried their bytes.
 
 **Streaming.** Each connection is served by a blocking per-connection loop
 (`handle_one_request`, `src/http_server.cpp:5389`) with a deadline on each
@@ -261,9 +286,9 @@ sequence and frees its blocks at once.
        admission reserves anything.
      - The bot resends the same request with those embeddings inline.
    - **Inline `image_embeds`:** the bytes in the request, base64 as in vLLM's
-     shape: about 8.4 MB per image, 34 MB for four, inside the 64 MiB body cap.
-     The burrow decodes them, checks shape and encoder identity, and frees them
-     once that request's prompt has been read.
+     shape: about 8.4 MB per image, 34 MB for four (body size: §4.2). The
+     burrow decodes them as they arrive, checks shape and encoder identity, and
+     frees them once that request's prompt has been read.
    - **Raw image** (fallback, when the bot has no encoding yet), owner rule:
      - It is encoded on this burrow's encoder card if one is defined (the 5070
        on maltose-gpuvm), never on the `llm` card.
@@ -464,13 +489,17 @@ and processor version.
 
 - `sha1hash` is `images.sha1hash`: every image row with the same bytes shares
   one entry. There is no user ownership.
-- **Lifetime: a sliding window** (a few hours from the last use, as a setting).
-  An active conversation's images never expire; idle ones fall out.
-- **Bounded by a byte cap** (a setting), evicting least recently used first.
-  It is about 6.3 MB per image, so 2 GB holds about 320 images. The cap is
-  sized from the prod bot host's free RAM: the prod bot has had memory-growth
-  trouble before, so the cap is hard.
-- Settings are bot settings, reloadable live.
+- **Two settings in the `FoxSettings` table**, reloadable live, named in its
+  PascalCase style:
+  - **`LLMEmbedCacheHours`, default 12:** an entry expires 12 hours after its
+    last use. An active conversation's images never expire.
+  - **`LLMEmbedCacheMB`, default 8192 (8 GiB):** a hard cap on the cached
+    bytes. When it is reached, the least recently used entry goes first. At
+    about 6.3 MB per image, 8 GiB holds about 1,300 images. The default will
+    be adjusted from measurements of the prod bot host's RAM; the prod bot has
+    had memory-growth trouble before, so the cap is never exceeded.
+  - The cap is in MiB so the value fits the int settings the table already
+    carries (`FoxSettings.Get<int>`).
 - **Nothing is persisted.** A restart starts empty, and images are re-encoded
   as they come up.
 

@@ -40,6 +40,9 @@ struct SamplingParams {
     std::int64_t max_tokens = 1024;
     bool logprobs = false;
     int top_logprobs = 0;              // 0..20
+    // Tokens the thought channel may take; when they are spent the engine
+    // closes the channel, so the answer is always reached. -1: no budget.
+    std::int64_t thinking_budget = -1;
 };
 
 struct GenerationRequest {

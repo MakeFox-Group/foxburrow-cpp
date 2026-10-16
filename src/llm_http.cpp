@@ -14,6 +14,7 @@
 #include <spdlog/spdlog.h>
 #include <sys/socket.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -310,6 +311,23 @@ bool thinking_requested(const Json& body) {
     return false;
 }
 
+// The thought channel's token budget (LLM_DESIGN §5.6: the bot's effort is
+// honoured). Gemma has no effort levels of its own, so OpenRouter's mapping
+// is used, the shape the bot sends: reasoning.max_tokens as given, or the
+// effort's share of max_tokens (low 20%, medium 50%, high 80%; enabled
+// without an effort is medium), held between 1,024 and 32,000 tokens. When
+// the budget is spent the engine closes the channel and the answer follows.
+// -1 (no budget) for the vLLM-style chat_template_kwargs switch.
+std::int64_t thinking_budget(const Json& body, std::int64_t max_tokens) {
+    if (!body.contains("reasoning") || !body["reasoning"].is_object()) return -1;
+    const auto& r = body["reasoning"];
+    if (r.contains("max_tokens") && r["max_tokens"].is_number_integer())
+        return std::max<std::int64_t>(1, r["max_tokens"].get<std::int64_t>());
+    const auto effort = r.contains("effort") && r["effort"].is_string() ? r["effort"].get<std::string>() : "medium";
+    const double share = effort == "low" || effort == "minimal" ? 0.2 : effort == "high" ? 0.8 : 0.5;
+    return std::clamp<std::int64_t>(static_cast<std::int64_t>(static_cast<double>(max_tokens) * share), 1024, 32000);
+}
+
 std::string render(const Json& body, const LlmService& service) {
     if (!body.contains("messages")) bad_request("messages is required");
     Gemma4ChatOptions options;
@@ -399,6 +417,7 @@ ChatRequest parse_chat(const Json& body, LlmService& service) {
         }
     }
     if (s.max_tokens < 1) bad_request("max_tokens must be at least 1");
+    s.thinking_budget = thinking ? thinking_budget(body, s.max_tokens) : -1;
     if (body.contains("logprobs") && body["logprobs"].is_boolean()) s.logprobs = body["logprobs"].get<bool>();
     if (body.contains("top_logprobs") && body["top_logprobs"].is_number_integer()) {
         s.top_logprobs = body["top_logprobs"].get<int>();
@@ -534,10 +553,10 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
     const auto admitted = Clock::now();
     std::optional<Clock::time_point> first_token;
     std::int64_t generated = 0;
-    spdlog::info("llm[{}] start: prompt {} tokens, {} image(s) ({} encoded in {:.2f} s), thinking {}, {} tool(s), "
-                 "format {}, max_tokens {}, temperature {}, {}", id, req.prompt.size(), req.images.size(), req.encoded,
-                 req.encode_seconds, req.thinking ? "on" : "off", req.tools, req.format, req.sampling.max_tokens,
-                 req.sampling.temperature, req.stream ? "streamed" : "whole");
+    spdlog::info("llm[{}] start: prompt {} tokens, {} image(s) ({} encoded in {:.2f} s), thinking {} (budget {}), "
+                 "{} tool(s), format {}, max_tokens {}, temperature {}, {}", id, req.prompt.size(), req.images.size(),
+                 req.encoded, req.encode_seconds, req.thinking ? "on" : "off", req.sampling.thinking_budget, req.tools,
+                 req.format, req.sampling.max_tokens, req.sampling.temperature, req.stream ? "streamed" : "whole");
     auto log_end = [&](std::string_view outcome, std::int64_t cached, std::int64_t completion) {
         const auto now = Clock::now();
         const double total = std::chrono::duration<double>(now - req.received).count();

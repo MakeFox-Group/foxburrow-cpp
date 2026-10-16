@@ -66,6 +66,8 @@ struct Engine::Sequence {
     bool masked = false;                // `mask` applies to this step's sample
     std::int64_t mask_row = -1;         // its row in the step's mask upload
     std::string grammar_error;          // the grammar failed: the request fails
+    bool in_thought = false;            // inside <|channel> ... <channel|>
+    std::int64_t thought_tokens = 0;    // tokens of the thought so far (sampling.thinking_budget)
 
     Sequence(const Gemma4Tokenizer& tok) : decoder(tok, false) {}
 };
@@ -559,6 +561,13 @@ torch::Tensor Engine::forward(const StepBatch& b) {
 
 void Engine::fill_mask(Sequence& s) {
     s.masked = false;
+    // A spent thinking budget: the only next token is the channel's end.
+    if (s.in_thought && s.sampling.thinking_budget >= 0 && s.thought_tokens >= s.sampling.thinking_budget) {
+        s.mask.assign(static_cast<std::size_t>(GrammarCompiler::bitmask_words()), 0);
+        s.mask[static_cast<std::size_t>(kChannelEnd / 32)] = static_cast<std::int32_t>(1u << (kChannelEnd % 32));
+        s.masked = true;
+        return;
+    }
     if (s.grammar == Sequence::Grammar::Off) return;
     if (s.grammar == Sequence::Grammar::Thinking) {
         // Inside the thought channel anything goes except ending the turn:
@@ -653,6 +662,16 @@ bool Engine::emit(Sequence& s, const torch::Tensor& unmasked_row, const torch::T
             for (std::int64_t j = 0; j < v.size(0); ++j)
                 lp.top.emplace_back(static_cast<std::int32_t>(i[j].item<std::int64_t>()), v[j].item<float>());
         }
+    }
+
+    // The thought channel's length, for the thinking budget (fill_mask).
+    if (token == kChannel) {
+        s.in_thought = true;
+        s.thought_tokens = 0;
+    } else if (token == kChannelEnd) {
+        s.in_thought = false;
+    } else if (s.in_thought) {
+        ++s.thought_tokens;
     }
 
     switch (s.grammar) {

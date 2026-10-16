@@ -1,11 +1,20 @@
 #include "foxburrow/gemma4_vision.hpp"
 
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/gemma4_ops.hpp"
 #include "foxburrow/image_io.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/shape_module_construction.hpp"
+#include "foxburrow/size_class.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 
 #include <jpeglib.h>
+#include <openssl/evp.h>
 #include <spdlog/spdlog.h>
+
+#include <algorithm>
 
 #include <cmath>
 #include <csetjmp>
@@ -184,6 +193,15 @@ VisionInput preprocess_image(const torch::Tensor& rgb, int max_soft_tokens) {
     const auto ys = torch::arange(in.patches_high, torch::kInt64).unsqueeze(1).expand({in.patches_high, in.patches_wide});
     const auto xs = torch::arange(in.patches_wide, torch::kInt64).unsqueeze(0).expand({in.patches_high, in.patches_wide});
     in.positions = torch::stack({xs.reshape(-1), ys.reshape(-1)}, 1).contiguous();
+    // Gemma4VisionRotaryEmbedding: inv_freq = 1 / 100^(2i/36), i in 0..17,
+    // angles in fp32, laid out [x, x, y, y] by 18s.
+    const auto half = kVisionHeadDim / 2;
+    const auto inv_freq = 1.0f / torch::pow(static_cast<float>(kVisionRopeTheta),
+                                            torch::arange(0, half, 2, torch::kFloat32) / static_cast<float>(half));
+    const auto angles = in.positions.to(torch::kFloat32).unsqueeze(2) * inv_freq.view({1, 1, -1});   // [P, 2, 18]
+    const auto ax = angles.select(1, 0), ay = angles.select(1, 1);
+    in.rope_cos = torch::cat({ax.cos(), ax.cos(), ay.cos(), ay.cos()}, 1).unsqueeze(1).contiguous();
+    in.rope_sin = torch::cat({ax.sin(), ax.sin(), ay.sin(), ay.sin()}, 1).unsqueeze(1).contiguous();
     return in;
 }
 
@@ -199,6 +217,82 @@ std::size_t VisionWeights::device_bytes() const {
     return total;
 }
 
+const std::vector<std::pair<std::string, std::vector<std::int64_t>>>& vision_tensor_shapes() {
+    static const auto table = [] {
+        const std::int64_t C = kVisionWidth, I = kVisionIntermediate, D = kVisionHeadDim;
+        std::vector<std::pair<std::string, std::vector<std::int64_t>>> t = {
+            {"patch_embedder.input_proj.weight", {C, 3 * kVisionPatch * kVisionPatch}},
+            {"patch_embedder.position_embedding_table", {2, kVisionPositions, C}},
+            {"std_bias", {C}},
+            {"std_scale", {C}},
+        };
+        for (int l = 0; l < kVisionLayers; ++l) {
+            const std::string p = "encoder.layers." + std::to_string(l) + ".";
+            for (const char* n : {"q", "k", "v", "o"}) t.push_back({p + "self_attn." + n + "_proj.linear.weight", {C, C}});
+            t.push_back({p + "self_attn.q_norm.weight", {D}});
+            t.push_back({p + "self_attn.k_norm.weight", {D}});
+            for (const char* n : {"input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"})
+                t.push_back({p + n + ".weight", {C}});
+            t.push_back({p + "mlp.gate_proj.linear.weight", {I, C}});
+            t.push_back({p + "mlp.up_proj.linear.weight", {I, C}});
+            t.push_back({p + "mlp.down_proj.linear.weight", {C, I}});
+        }
+        return t;
+    }();
+    return table;
+}
+
+VisionWeights vision_weights(const std::function<torch::Tensor(const std::string&)>& get) {
+    VisionWeights w;
+    w.patch_proj = get("patch_embedder.input_proj.weight");
+    w.position_table = get("patch_embedder.position_embedding_table");
+    w.std_bias = get("std_bias");
+    w.std_scale = get("std_scale");
+    for (int l = 0; l < kVisionLayers; ++l) {
+        const std::string p = "encoder.layers." + std::to_string(l) + ".";
+        VisionLayer L;
+        L.q = get(p + "self_attn.q_proj.linear.weight");
+        L.k = get(p + "self_attn.k_proj.linear.weight");
+        L.v = get(p + "self_attn.v_proj.linear.weight");
+        L.o = get(p + "self_attn.o_proj.linear.weight");
+        L.q_norm = get(p + "self_attn.q_norm.weight");
+        L.k_norm = get(p + "self_attn.k_norm.weight");
+        L.input_norm = get(p + "input_layernorm.weight");
+        L.post_attention_norm = get(p + "post_attention_layernorm.weight");
+        L.pre_ffw_norm = get(p + "pre_feedforward_layernorm.weight");
+        L.post_ffw_norm = get(p + "post_feedforward_layernorm.weight");
+        L.gate = get(p + "mlp.gate_proj.linear.weight");
+        L.up = get(p + "mlp.up_proj.linear.weight");
+        L.down = get(p + "mlp.down_proj.linear.weight");
+        w.layers.push_back(std::move(L));
+    }
+    return w;
+}
+
+Gemma4VisionTowerImpl::Gemma4VisionTowerImpl() {
+    // The checkpoint's dotted names as a module tree, so the burrow's host
+    // master and device restore bind every tensor by name.
+    std::map<std::string, std::shared_ptr<torch::nn::Module>> nodes;
+    for (const auto& [name, shape] : vision_tensor_shapes()) {
+        torch::nn::Module* parent = this;
+        std::string path;
+        std::size_t at = 0;
+        for (auto dot = name.find('.'); dot != std::string::npos; at = dot + 1, dot = name.find('.', at)) {
+            const auto part = name.substr(at, dot - at);
+            path += (path.empty() ? "" : ".") + part;
+            auto& node = nodes[path];
+            if (!node) node = parent->register_module(part, std::make_shared<torch::nn::Module>());
+            parent = node.get();
+        }
+        parent->register_parameter(name.substr(at), nn::construction_empty(shape, torch::kBFloat16), false);
+    }
+}
+
+VisionWeights Gemma4VisionTowerImpl::weights() const {
+    const auto params = named_parameters(true);
+    return vision_weights([&](const std::string& name) { return params[name]; });
+}
+
 VisionWeights load_gemma4_vision(const std::vector<std::filesystem::path>& files, torch::Device device) {
     static const std::string kPrefix = "model.vision_tower.";
     std::map<std::string, torch::Tensor> t;
@@ -210,47 +304,60 @@ VisionWeights load_gemma4_vision(const std::vector<std::filesystem::path>& files
         }
     }
     if (t.empty()) refuse("no vision tower tensors in the given files");
-    auto take = [&](const std::string& name, torch::IntArrayRef shape) {
+    for (const auto& [name, shape] : vision_tensor_shapes()) {
         const auto it = t.find(name);
         if (it == t.end()) refuse("missing tensor " + name);
-        if (it->second.sizes() != shape) refuse("unexpected shape of " + name);
-        auto value = std::move(it->second);
-        t.erase(it);
-        return value;
-    };
-    VisionWeights w;
-    const std::int64_t C = kVisionWidth, I = 4304, D = w.head_dim;
-    w.patch_proj = take("patch_embedder.input_proj.weight", {C, 3 * kVisionPatch * kVisionPatch});
-    w.position_table = take("patch_embedder.position_embedding_table", {2, 10240, C});
-    w.std_bias = take("std_bias", {C});
-    w.std_scale = take("std_scale", {C});
-    for (int l = 0;; ++l) {
-        const std::string p = "encoder.layers." + std::to_string(l) + ".";
-        if (!t.contains(p + "input_layernorm.weight")) break;
-        VisionLayer L;
-        L.q = take(p + "self_attn.q_proj.linear.weight", {C, C});
-        L.k = take(p + "self_attn.k_proj.linear.weight", {C, C});
-        L.v = take(p + "self_attn.v_proj.linear.weight", {C, C});
-        L.o = take(p + "self_attn.o_proj.linear.weight", {C, C});
-        L.q_norm = take(p + "self_attn.q_norm.weight", {D});
-        L.k_norm = take(p + "self_attn.k_norm.weight", {D});
-        L.input_norm = take(p + "input_layernorm.weight", {C});
-        L.post_attention_norm = take(p + "post_attention_layernorm.weight", {C});
-        L.pre_ffw_norm = take(p + "pre_feedforward_layernorm.weight", {C});
-        L.post_ffw_norm = take(p + "post_feedforward_layernorm.weight", {C});
-        L.gate = take(p + "mlp.gate_proj.linear.weight", {I, C});
-        L.up = take(p + "mlp.up_proj.linear.weight", {I, C});
-        L.down = take(p + "mlp.down_proj.linear.weight", {C, I});
-        w.layers.push_back(std::move(L));
+        if (it->second.sizes() != torch::IntArrayRef(shape)) refuse("unexpected shape of " + name);
     }
-    if (w.layers.size() != 27) refuse("expected 27 encoder layers, found " + std::to_string(w.layers.size()));
-    if (!t.empty()) refuse("unused tensor " + t.begin()->first);
-    return w;
+    if (t.size() != vision_tensor_shapes().size()) refuse("unexpected extra vision tower tensors");
+    return vision_weights([&](const std::string& name) { return t.at(name); });
+}
+
+std::string vision_encoder_identity(const std::function<torch::Tensor(const std::string&)>& get) {
+    // Every tensor in name order: name, shape, bf16 bytes; then the
+    // preprocessing the encodings depend on.
+    auto names = vision_tensor_shapes();
+    std::sort(names.begin(), names.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+        EVP_MD_CTX_free(ctx);
+        refuse("sha256 is unavailable");
+    }
+    auto feed = [&](const void* data, std::size_t n) {
+        if (EVP_DigestUpdate(ctx, data, n) != 1) {
+            EVP_MD_CTX_free(ctx);
+            refuse("sha256 update failed");
+        }
+    };
+    for (const auto& [name, shape] : names) {
+        const auto t = get(name).to(torch::kCPU, torch::kBFloat16).contiguous();
+        if (t.sizes() != torch::IntArrayRef(shape)) {
+            EVP_MD_CTX_free(ctx);
+            refuse("unexpected shape of " + name);
+        }
+        feed(name.data(), name.size() + 1);
+        feed(shape.data(), shape.size() * sizeof(std::int64_t));
+        feed(t.data_ptr(), t.nbytes());
+    }
+    const std::string preprocessing = std::string(kVisionPreprocessing) + ";max_soft_tokens=" + std::to_string(kMaxSoftTokens);
+    feed(preprocessing.data(), preprocessing.size());
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    EVP_DigestFinal_ex(ctx, digest, &length);
+    EVP_MD_CTX_free(ctx);
+    std::string hex;
+    char b[3];
+    for (unsigned int i = 0; i < length; ++i) {
+        std::snprintf(b, sizeof b, "%02x", digest[i]);
+        hex += b;
+    }
+    return hex;
 }
 
 // ---- Encoder -------------------------------------------------------------------
 
-torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std::vector<torch::Tensor>* trace) {
+torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std::vector<torch::Tensor>* trace,
+                           bool planned) {
     torch::NoGradGuard no_grad;
     const auto device = w.patch_proj.device();
     const auto P = input.patches.size(0);
@@ -262,17 +369,12 @@ torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std
     const auto pixels = (input.patches.to(device) - 0.5f) * 2.0f;
     auto x = torch::matmul(pixels.to(torch::kBFloat16), w.patch_proj.t());
     const auto pos = input.positions.to(device);
-    x = x + (w.position_table[0].index_select(0, pos.select(1, 0)) + w.position_table[1].index_select(0, pos.select(1, 1)));
+    // (Indexing, not index_select: the planning replay needs its meta kernel.)
+    x = x + (w.position_table[0].index({pos.select(1, 0)}) + w.position_table[1].index({pos.select(1, 1)}));
 
-    // 2D axial RoPE: the head's first 36 dimensions turn with x, the last 36
-    // with y, each by the same 18 frequencies, rotate_half within its 36.
+    // 2D axial RoPE, its tables made in preprocessing.
     const auto half = D / 2;
-    const auto inv_freq = 1.0f / torch::pow(static_cast<float>(w.rope_theta),
-                                            torch::arange(0, half, 2, torch::TensorOptions().dtype(torch::kFloat32)) / static_cast<float>(half));
-    const auto angles = pos.to(torch::kFloat32).cpu().unsqueeze(2) * inv_freq.view({1, 1, -1});   // [P, 2, 18]
-    const auto ax = angles.select(1, 0), ay = angles.select(1, 1);
-    const auto rope_cos = torch::cat({ax.cos(), ax.cos(), ay.cos(), ay.cos()}, 1).to(device).unsqueeze(1);   // [P, 1, 72]
-    const auto rope_sin = torch::cat({ax.sin(), ax.sin(), ay.sin(), ay.sin()}, 1).to(device).unsqueeze(1);
+    const auto rope_cos = input.rope_cos.to(device), rope_sin = input.rope_sin.to(device);
     auto rope = [&](const torch::Tensor& t) {
         const auto f = t.to(torch::kFloat32);
         const auto parts = f.split(half, -1);
@@ -290,9 +392,11 @@ torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std
         auto q = rope(ops::rms_norm(torch::matmul(h, L.q.t()).view({P, NH, D}), L.q_norm, eps));
         auto k = rope(ops::rms_norm(torch::matmul(h, L.k.t()).view({P, NH, D}), L.k_norm, eps));
         auto v = ops::rms_norm(torch::matmul(h, L.v.t()).view({P, NH, D}), torch::Tensor(), eps);
-        // Bidirectional over the image's patches, scale 1 (q and k are normed).
-        auto attn = at::scaled_dot_product_attention(q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0),
-                                                     v.transpose(0, 1).unsqueeze(0), std::nullopt, 0.0, false, 1.0);
+        // Bidirectional over the image's patches, scale 1 (q and k are normed),
+        // through the attention the stage's plan committed to.
+        const auto qh = q.transpose(0, 1).unsqueeze(0), kh = k.transpose(0, 1).unsqueeze(0), vh = v.transpose(0, 1).unsqueeze(0);
+        auto attn = planned ? managed_attention(qh, kh, vh, {}, 0.0, false, 1.0)
+                            : at::scaled_dot_product_attention(qh, kh, vh, std::nullopt, 0.0, false, 1.0);
         attn = attn.squeeze(0).transpose(0, 1).reshape({P, NH * D});
         x = x + ops::rms_norm(torch::matmul(attn, L.o.t()), L.post_attention_norm, eps);
         h = ops::rms_norm(x, L.pre_ffw_norm, eps);
@@ -310,6 +414,28 @@ torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std
     pooled = pooled.reshape({-1, C}).to(x.scalar_type()).to(torch::kFloat32) * static_cast<float>(std::sqrt(static_cast<double>(C)));
     pooled = (pooled - w.std_bias.to(torch::kFloat32)) * w.std_scale.to(torch::kFloat32);
     return pooled.to(torch::kBFloat16).contiguous();
+}
+
+void plan_vision_encode(StageResourcePlan& plan, const VisionWeights& meta, int cuda_index,
+                        std::int64_t patches_high, std::int64_t patches_wide, std::size_t workspace_limit) {
+    torch::NoGradGuard no_grad;
+    const auto P = patches_high * patches_wide;
+    const auto f32 = torch::TensorOptions().device(torch::kMeta).dtype(torch::kFloat32);
+    MetaOperatorPlanningScope operators(cuda_index, plan, workspace_limit);
+    MetaAllocationTraceScope trace(512, true);
+    // The stage's inputs are on the card for the whole encode.
+    VisionInput input;
+    input.patches_high = patches_high;
+    input.patches_wide = patches_wide;
+    input.patches = torch::empty({P, 3 * kVisionPatch * kVisionPatch}, f32);
+    input.positions = torch::empty({P, 2}, f32.dtype(torch::kInt64));
+    input.rope_cos = torch::empty({P, 1, kVisionHeadDim}, f32);
+    input.rope_sin = torch::empty({P, 1, kVisionHeadDim}, f32);
+    const auto output = encode_image(meta, input);
+    plan.output_bytes = aligned_device_tensor_bytes(output.storage().nbytes());
+    plan.workspace_reuse_bytes = trace.graph_pool_bytes();
+    const auto named = checked_resource_add(plan.output_bytes, plan.library_workspace_bytes);
+    plan.activation_bytes = trace.peak_bytes() > named ? trace.peak_bytes() - named : 0;
 }
 
 }  // namespace foxburrow::gemma4

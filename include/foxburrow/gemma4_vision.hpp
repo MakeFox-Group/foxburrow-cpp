@@ -9,20 +9,38 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <string>
 #include <utility>
 #include <vector>
+
+namespace foxburrow {
+struct StageResourcePlan;
+}
 
 namespace foxburrow::gemma4 {
 
 inline constexpr std::int64_t kVisionWidth = 1152;
+inline constexpr std::int64_t kVisionIntermediate = 4304;
+inline constexpr std::int64_t kVisionHeads = 16;
+inline constexpr std::int64_t kVisionHeadDim = 72;
+inline constexpr std::int64_t kVisionPositions = 10240;
+inline constexpr int kVisionLayers = 27;
+inline constexpr double kVisionRopeTheta = 100.0;
 inline constexpr std::int64_t kVisionPatch = 16;
 inline constexpr std::int64_t kVisionPool = 3;
 inline constexpr int kMaxSoftTokens = 1120;   // owner: 280 and 560 misread fine detail
+// The preprocessing an encoding depends on, part of the encoder identity.
+inline constexpr const char* kVisionPreprocessing = "gemma4-image-processor;libjpeg-islow-fancy;bicubic-aa-uint8";
 
 // One image, preprocessed: its patches in row-major patch order.
 struct VisionInput {
     torch::Tensor patches;      // float32 [P, 768] in [0, 1]; each patch (row, column, channel)
     torch::Tensor positions;    // int64 [P, 2]: each patch's (x, y)
+    // 2D axial RoPE per patch, float32 [P, 1, 72]: dimensions 0-35 turn with
+    // x, 36-71 with y, by the same 18 frequencies (made on the host, so the
+    // encode needs no host round trip).
+    torch::Tensor rope_cos, rope_sin;
     std::int64_t patches_high = 0, patches_wide = 0;
     std::int64_t tokens() const { return patches_high * patches_wide / (kVisionPool * kVisionPool); }
 };
@@ -60,19 +78,50 @@ struct VisionWeights {
     torch::Tensor position_table;   // bf16 [2, 10240, 1152]: x and y
     std::vector<VisionLayer> layers;
     torch::Tensor std_bias, std_scale;   // bf16 [1152]
-    std::int64_t heads = 16, head_dim = 72;
-    double rope_theta = 100.0;
+    std::int64_t heads = kVisionHeads, head_dim = kVisionHeadDim;
     double rms_eps = 1e-6;
     std::size_t device_bytes() const;
 };
 
-// The tower's tensors (`model.vision_tower.*`) from these safetensors files:
-// a Gemma 4 checkpoint's shards, or one file holding the tower alone.
+// Every tensor of the tower, by its name under `model.vision_tower.` in a
+// Gemma 4 checkpoint (and in a file holding the tower alone), with its shape.
+const std::vector<std::pair<std::string, std::vector<std::int64_t>>>& vision_tensor_shapes();
+// The weights view over tensors looked up by those names.
+VisionWeights vision_weights(const std::function<torch::Tensor(const std::string&)>& get);
+
+// The tower as a module whose parameters carry the checkpoint's names: what
+// the burrow's host master and device restore bind. Built under
+// ShapeModuleConstructionScope its tensors are shape placeholders.
+class Gemma4VisionTowerImpl : public torch::nn::Module {
+public:
+    Gemma4VisionTowerImpl();
+    VisionWeights weights() const;
+};
+TORCH_MODULE(Gemma4VisionTower);
+
+// The tower's tensors (`model.vision_tower.*`) from these safetensors files
+// straight onto a device (tools; the daemon restores from its host master).
 VisionWeights load_gemma4_vision(const std::vector<std::filesystem::path>& files, torch::Device device);
 
-// Encodes one image on the weights' card: bf16 [tokens, 1152]. With `trace`,
-// each layer's output (bf16 [P, 1152]) is appended to it.
+// The encoder identity (LLM_DESIGN §6.2): sha256, hex, over every tower
+// tensor (name, shape, bf16 bytes, in name order) and the preprocessing. An
+// encoding is valid only for the identity that made it; the LLM card accepts
+// only the identity its projector was trained with.
+std::string vision_encoder_identity(const std::function<torch::Tensor(const std::string&)>& get);
+
+// Encodes one image on the weights' card: bf16 [tokens, 1152]. `planned`:
+// attention runs as the stage's committed resource plan says (the burrow);
+// false only for tools, which have no burrow arena to plan against. With
+// `trace`, each layer's output (bf16 [P, 1152]) is appended to it.
 torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input,
-                           std::vector<torch::Tensor>* trace = nullptr);
+                           std::vector<torch::Tensor>* trace = nullptr, bool planned = true);
+
+// Fills `plan`'s activation, workspace, output and attention plans for
+// encoding a grid of patches on `cuda_index`, by replaying the encode over
+// shape-only weights (`meta`, from a tower built under
+// ShapeModuleConstructionScope) on the meta device. Weight bytes are the
+// caller's: they come from the host master.
+void plan_vision_encode(StageResourcePlan& plan, const VisionWeights& meta, int cuda_index,
+                        std::int64_t patches_high, std::int64_t patches_wide, std::size_t workspace_limit);
 
 }  // namespace foxburrow::gemma4

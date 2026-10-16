@@ -374,7 +374,8 @@ namespace ops {
 torch::Tensor rms_norm(const torch::Tensor& x, const torch::Tensor& weight, double eps) {
     // One fused kernel on the card (fp32 accumulation, the weight multiplied
     // directly): the same arithmetic as the op chain below, in one launch.
-    if (x.is_cuda()) return fused::rms_norm_w_fused(x.contiguous(), weight, eps);
+    // On the meta device too, so a planning replay allocates what the card does.
+    if (x.is_cuda() || x.is_meta()) return fused::rms_norm_w_fused(x.contiguous(), weight, eps);
     auto xf = x.to(torch::kFloat32);
     auto y = xf * torch::pow(xf.pow(2).mean(-1, true) + eps, -0.5);
     if (weight.defined()) y = y * weight.to(torch::kFloat32);

@@ -101,9 +101,11 @@ int main(int argc, char** argv) {
         // Our decode must give PIL's pixels exactly, and so the same patches.
         ok = ok && shape_ok && pil_diff == 0 && decode_diff.max().item<int>() == 0 && own_diff == 0;
 
+        // Unplanned attention: a tool has no burrow arena to plan against. The
+        // planned path (the burrow's embed job) is checked through the burrow.
         std::vector<torch::Tensor> trace;
         const auto t0 = std::chrono::steady_clock::now();
-        const auto ours = encode_image(w, from_pil, &trace);
+        const auto ours = encode_image(w, from_pil, &trace, false);
         torch::cuda::synchronize(device.index());
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         for (const int L : {0, 13, 26}) {
@@ -118,7 +120,7 @@ int main(int argc, char** argv) {
         const auto r16 = read_f32(prefix.string() + ".ref16.f32", {T, 1152});
         const auto [ours_rel, ours_cos] = error(ours, r32);
         const auto [ref_rel, ref_cos] = error(r16, r32);
-        const auto [own_rel, own_cos] = error(encode_image(w, from_ours), r32);
+        const auto [own_rel, own_cos] = error(encode_image(w, from_ours, nullptr, false), r32);
         std::cout << "  encodings: ours " << ours_rel << " (min cos " << ours_cos << "), HF bf16 " << ref_rel << " (min cos "
                   << ref_cos << "); from our own decode " << own_rel << " (min cos " << own_cos << "); " << ms << " ms\n";
         // Within twice HF's own bf16 error of the fp32 result.

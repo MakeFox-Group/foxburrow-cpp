@@ -144,6 +144,11 @@ std::size_t Weights::device_bytes() const {
 }
 
 torch::Tensor dequantize_int4(const torch::Tensor& packed, const torch::Tensor& scales) {
+    if (packed.is_cuda()) return dequantize_int4_cuda(packed.contiguous(), scales.contiguous());
+    return dequantize_int4_reference(packed, scales);
+}
+
+torch::Tensor dequantize_int4_reference(const torch::Tensor& packed, const torch::Tensor& scales) {
     const auto shifts = torch::arange(0, 32, 4, packed.options());
     const auto nibbles = packed.unsqueeze(-1).bitwise_right_shift(shifts).bitwise_and(0xF);   // [..., in/8, 8]
     auto sizes = packed.sizes().vec();

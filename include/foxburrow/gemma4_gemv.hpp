@@ -39,4 +39,8 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
                            const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
                            const torch::Tensor& down_packed, const torch::Tensor& down_scales);
 
+// The bf16 weights of packed int32 [..., in/8] with scales bf16 [..., in/32],
+// in one launch: bit for bit what dequantize_int4's op chain gives.
+torch::Tensor dequantize_int4_cuda(const torch::Tensor& packed, const torch::Tensor& scales);
+
 }  // namespace foxburrow::gemma4

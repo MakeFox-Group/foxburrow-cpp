@@ -102,8 +102,11 @@ Weights load_gemma4_weights_direct(const std::filesystem::path& dir, torch::Devi
 struct Q4Result { torch::Tensor packed, scales; std::int64_t groups = 0, on_grid = 0; };
 Q4Result quantize_q4_0_grid(const torch::Tensor& weight);
 
-// Dequantise an int4 matrix (or a stack of them: leading dims are kept).
+// Dequantise an int4 matrix (or a stack of them: leading dims are kept). On
+// the card one kernel (dequantize_int4_cuda); elsewhere the op chain of
+// dequantize_int4_reference, which the kernel matches bit for bit.
 torch::Tensor dequantize_int4(const torch::Tensor& packed, const torch::Tensor& scales);
+torch::Tensor dequantize_int4_reference(const torch::Tensor& packed, const torch::Tensor& scales);
 
 // One sequence's bf16 KV cache for the reference path: keys after their norm
 // and RoPE, values after v_norm, for every position (sliding layers mask the

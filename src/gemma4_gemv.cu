@@ -122,6 +122,22 @@ __global__ void slot_sum_kernel(const float* __restrict__ parts, __nv_bfloat16* 
     out[idx] = __float2bfloat16(s);
 }
 
+// Each thread expands one packed int32: its 8 weights, one 16-byte store.
+// (q - 8) * scale in fp32, rounded to bf16, as the op chain did.
+__global__ void dequantize_kernel(const std::uint32_t* __restrict__ packed, const __nv_bfloat16* __restrict__ scales,
+                                  __nv_bfloat16* __restrict__ out, long long words) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= words) return;
+    const std::uint32_t w = packed[i];
+    const float s = __bfloat162float(scales[i / 4]);   // 4 words (32 weights) a scale
+    __nv_bfloat162 v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        v[j] = __floats2bfloat162_rn(static_cast<float>(static_cast<int>((w >> (8 * j)) & 0xF) - 8) * s,
+                                     static_cast<float>(static_cast<int>((w >> (8 * j + 4)) & 0xF) - 8) * s);
+    *reinterpret_cast<uint4*>(out + i * 8) = *reinterpret_cast<const uint4*>(v);
+}
+
 const __nv_bfloat16* bf(const torch::Tensor& t) { return reinterpret_cast<const __nv_bfloat16*>(t.data_ptr<at::BFloat16>()); }
 __nv_bfloat16* bf_mut(torch::Tensor& t) { return reinterpret_cast<__nv_bfloat16*>(t.data_ptr<at::BFloat16>()); }
 const std::uint32_t* u32(const torch::Tensor& t) { return reinterpret_cast<const std::uint32_t*>(t.data_ptr<std::int32_t>()); }
@@ -191,6 +207,25 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
     const auto n_out = M * H;
     slot_sum_kernel<<<static_cast<unsigned>((n_out + 255) / 256), 256, 0, stream>>>(
         parts.data_ptr<float>(), bf_mut(out), static_cast<int>(M), static_cast<int>(top_k), static_cast<int>(H));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+torch::Tensor dequantize_int4_cuda(const torch::Tensor& packed, const torch::Tensor& scales) {
+    require(packed.is_cuda() && packed.scalar_type() == torch::kInt32 && packed.is_contiguous() && packed.dim() >= 1,
+            "packed must be contiguous int32 on the card");
+    auto sizes = packed.sizes().vec();
+    auto scale_sizes = sizes;
+    scale_sizes.back() = sizes.back() / 4;
+    require(sizes.back() % 4 == 0 && scales.scalar_type() == torch::kBFloat16 && scales.is_contiguous()
+            && scales.sizes() == torch::IntArrayRef(scale_sizes), "scales must be contiguous bf16 [..., in/32]");
+    sizes.back() *= 8;
+    auto out = torch::empty(sizes, scales.options());
+    const auto words = packed.numel();
+    if (words == 0) return out;
+    const c10::cuda::CUDAGuard guard(packed.device());
+    dequantize_kernel<<<static_cast<unsigned>((words + 255) / 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        u32(packed), bf(scales), bf_mut(out), words);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
 }

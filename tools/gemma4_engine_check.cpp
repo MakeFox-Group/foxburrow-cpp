@@ -15,6 +15,7 @@
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -45,6 +46,21 @@ int main(int argc, char** argv) {
 
     const auto tokenizer = foxburrow::Gemma4Tokenizer::load(dir / "tokenizer.json");
     const auto weights = load_gemma4_weights_direct(dir, device);
+
+    // The dequantise kernel against the op chain it replaced: bit for bit, on
+    // a stack of experts and on a slice of the embedding table.
+    {
+        const auto& L = weights.layers[0];
+        const auto& gp = L.experts_gate_up_packed;
+        const auto& gs = L.experts_gate_up_scales;
+        const auto stack_ok = torch::equal(dequantize_int4(gp.narrow(0, 0, 4), gs.narrow(0, 0, 4)),
+                                           dequantize_int4_reference(gp.narrow(0, 0, 4), gs.narrow(0, 0, 4)));
+        const auto ep = weights.embed.packed.narrow(0, 1000, 4096), es = weights.embed.scales.narrow(0, 1000, 4096);
+        const auto embed_ok = torch::equal(dequantize_int4(ep, es), dequantize_int4_reference(ep, es));
+        std::cout << "dequantise kernel vs op chain: experts " << (stack_ok ? "identical" : "DIFFER")
+                  << ", embedding " << (embed_ok ? "identical" : "DIFFER") << "\n";
+        if (!stack_ok || !embed_ok) return 1;
+    }
 
     // Reference continuations first, with each step's two best log-probabilities,
     // so a divergence can be judged: a near-tie is noise, a clear winner is a defect.
@@ -93,6 +109,8 @@ int main(int argc, char** argv) {
                  static_cast<double>(config.pages * page_bytes) / (1u << 30));
     Engine engine(weights, tokenizer, config);
 
+    // Only the engine's run is profiled (nsys --capture-range=cudaProfilerApi).
+    cudaProfilerStart();
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<std::shared_ptr<GenerationStream>> streams;
     for (const auto& ids : cases) {
@@ -153,6 +171,7 @@ int main(int argc, char** argv) {
                   << tokenizer.decode(got, true).substr(0, 200) << "\n";
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    cudaProfilerStop();
     std::cout << generated << " tokens in " << seconds << " s with " << cases.size() << " in flight\n";
     return all_ok ? 0 : 1;
 }

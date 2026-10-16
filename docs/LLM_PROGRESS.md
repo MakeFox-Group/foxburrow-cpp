@@ -315,6 +315,17 @@ thinking (reasoning_content plus the answer). Single stream: first token
 - End to end, 7,689-token prompt: **decode 46.5 → 98-101 tok/s**; first token
   14.2 → 10.2 s. Attention is now about 0.35 s of that prompt read: the
   rest is the next target.
+- Profile of that prompt read (`gemma4_engine_check` under
+  `nsys --capture-range=cudaProfilerApi`; the daemon cannot be traced, it
+  holds the CUPTI subscription for its kernel inventory): about 5.5 s of GPU
+  time was `dequantize_int4` as a chain of generic elementwise ops, once per
+  expert per layer per 2,048-token chunk. Now one kernel
+  (`dequantize_int4_cuda`), bit-identical to the op chain (checked at the
+  start of `gemma4_engine_check`): 0.31 s. **First token 10.2 → 6.3 s.**
+- What remains is host-bound: 170,000 kernel launches at about 11 µs each on
+  this VM and 15,000 small uploads, from the per-expert loop of the prompt
+  read. Next: the prompt-read MoE of §7 item 6 (routing on the card, one
+  grouped int4 GEMM per projection).
 
 ## Open items
 

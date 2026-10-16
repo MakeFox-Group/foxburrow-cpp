@@ -3,6 +3,7 @@
 #include "foxburrow/gemma4_attention.hpp"
 #include "foxburrow/gemma4_gemv.hpp"
 #include "foxburrow/gemma4_ops.hpp"
+#include "foxburrow/vmm_space.hpp"
 
 #include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDAException.h>
@@ -413,10 +414,37 @@ void Engine::capture_graphs() {
         at::cuda::getCurrentCUDAStream().synchronize();
         auto graph = std::make_unique<DecodeGraph>();
         graph->batch = B;
-        // Thread-local capture: the burrow's other cards keep working meanwhile.
-        graph->graph.capture_begin(pool, cudaStreamCaptureModeThreadLocal);
-        graph->logits = forward(b);
-        graph->graph.capture_end();
+        // The burrow's allocator admits a capture only under the process-wide
+        // capture gate (as CudaGraphSession takes it; this card has no managed
+        // arena, so the session itself does not apply). The gate refuses at
+        // once under contention: try again shortly, for a bounded while.
+        bool captured = false;
+        for (int attempt = 0; attempt < 500 && !captured; ++attempt) {
+            fb::VmmSpace::CaptureBarrier gate;
+            if (!gate) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            try {
+                // Thread-local capture: the burrow's other cards keep working meanwhile.
+                graph->graph.capture_begin(pool, cudaStreamCaptureModeThreadLocal);
+                graph->logits = forward(b);
+                graph->graph.capture_end();
+                captured = true;
+            } catch (...) {
+                // Never leave the stream capturing: every later step on it would fail.
+                const auto stream = at::cuda::getCurrentCUDAStream().stream();
+                cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(stream, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
+                    cudaGraph_t partial = nullptr;
+                    (void)cudaStreamEndCapture(stream, &partial);
+                    if (partial) (void)cudaGraphDestroy(partial);
+                }
+                (void)cudaGetLastError();
+                throw;
+            }
+        }
+        if (!captured) throw std::runtime_error("the capture gate stayed busy for 5 s");
         graphs_.push_back(std::move(graph));
     }
     spdlog::info("gemma4 engine: {} decode graphs captured in {:.1f} s", graphs_.size(),

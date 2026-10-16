@@ -109,10 +109,12 @@ def main():
           f"tool call: {calls and calls[0]['function']}  finish {status == 200 and body['choices'][0]['finish_reason']}")
 
     status, body = call(base, key, "chat/completions",
-                        {"model": model, "max_tokens": 400, "temperature": 0, "reasoning": {"enabled": True},
-                         "messages": [{"role": "user", "content": "Is 391 a prime number?"}]})
+                        {"model": model, "max_tokens": 3000, "temperature": 0, "reasoning": {"enabled": True},
+                         "messages": [{"role": "user", "content": "Is 391 a prime number? Answer briefly."}]})
     msg = body["choices"][0]["message"] if status == 200 else {}
-    check(status == 200 and msg.get("reasoning_content"), f"thinking: reasoning {len(msg.get('reasoning_content') or '')} chars, "
+    check(status == 200 and msg.get("reasoning_content") and msg.get("content"),
+          f"thinking: reasoning {len(msg.get('reasoning_content') or '')} chars "
+          f"({body.get('usage', {}).get('completion_tokens_details', {}).get('reasoning_tokens')} tokens), "
           f"answer {str(msg.get('content'))[:100]!r}")
     sys.exit(0 if ok else 1)
 

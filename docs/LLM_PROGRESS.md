@@ -83,7 +83,28 @@ RTX 3090 Ti (the LLM card), GPU 1 the RTX 5070.
   ~/vllm/.venv/bin/python tools/llm/gemma4_layer_reference.py ~/models/gemma4-26b-qat-heretic-bf16 ~/g4trace/case2.pt
   ```
 
-## Step 2 (compiled; the KV manager verified; the engine not yet run)
+## Running on maltose-gpuvm (2026-10-16)
+
+`build/foxburrowd --config conf/foxburrow.ini` (local INI, not tracked: the
+3090 Ti pins `gemma-4-26b-heretic`, the id and key the bot used for the vLLM
+stopgap; the 5070 is enabled with no models yet), port 15888, log
+`logs/foxburrowd.log`. Started by hand; a systemd unit is still to do.
+The LLM loads in about 12 s (13.46 GiB of weights, a 5.20 GiB KV pool of
+8,523 pages, 32 slots, 64K context) and captures five decode graphs in
+0.7 s.
+
+`tools/llm/gemma4_endpoint_smoke.py` through the real HTTP API: key refused
+(401), models, tokenize, unknown model (404), chat, streaming, a tool call
+parsed into OpenAI `tool_calls` with finish reason `tool_calls`, and
+thinking (reasoning_content plus the answer). Single stream: first token
+0.05 s, **107 tok/s** with the decode graphs and the first, simple kernels
+(37 tok/s without graphs; vLLM measured 146 tok/s on this card).
+
+## Step 2 (compiled; verified)
+
+- `gemma4_engine_check`: the paged, batched engine (eager and graphed) gives
+  the reference forward's greedy tokens until a near-tie (margins of 0.003
+  and 0.0006 nats at the first differences), three prompts in flight.
 
 - `gemma4_kv_check`: scripted cases (prefix reuse of 2,944 of 3,000 tokens,
   concurrent shared prefixes, an image by reference refused until cached and

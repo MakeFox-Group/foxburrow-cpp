@@ -30,9 +30,15 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace foxburrow {
+
+class Gemma4Tokenizer;
 
 struct Gemma4ChatOptions {
     bool add_generation_prompt = true;
@@ -55,5 +61,41 @@ std::string render_chat_prompt(const nlohmann::ordered_json& normalized_messages
 std::string python_str(const nlohmann::ordered_json& value);
 // Python's str.strip(): Unicode whitespace from both ends.
 std::string python_strip(const std::string& s);
+
+// Gemma's value syntax (§2B: strings between <|"|> markers, bare or quoted
+// keys, true/false/null, nested {} and []) parsed into JSON, starting at
+// `pos`, which is left after the value. Throws std::invalid_argument.
+nlohmann::ordered_json parse_gemma_value(std::string_view text, std::size_t& pos);
+
+struct Gemma4ToolCall {
+    std::string name;
+    nlohmann::ordered_json arguments;   // an object
+};
+
+// The model's output, split as it streams: reasoning (the thinking channel),
+// content, and tool calls. It reads token ids, not text, because a literal
+// "<|channel>" in the text and the special token decode to the same
+// characters; only the id tells them apart. Each segment has its own decoder,
+// so a character split across byte pieces never straddles a segment edge.
+class Gemma4OutputParser {
+public:
+    explicit Gemma4OutputParser(const Gemma4Tokenizer& tokenizer);
+    ~Gemma4OutputParser();
+
+    struct Delta {
+        std::string reasoning;
+        std::string content;
+        std::vector<Gemma4ToolCall> calls;
+        bool empty() const { return reasoning.empty() && content.empty() && calls.empty(); }
+    };
+    Delta push(std::int32_t id);
+    // End of output: flushes held bytes. A tool call left open is malformed;
+    // its raw text is returned as content rather than dropped.
+    Delta finish();
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
 
 }  // namespace foxburrow

@@ -486,6 +486,11 @@ add_library(foxburrow_core STATIC
     src/gemma4_tokenizer.cpp
     src/gemma4_chat.cpp
     src/gemma4_model.cpp
+    src/gemma4_kv.cpp
+    src/gemma4_attention.cu
+    src/gemma4_engine.cpp
+    src/llm_service.cpp
+    src/llm_http.cpp
     src/ltx_text.cpp
     src/ltx_tae.cpp
     src/ltx_vae.cpp
@@ -986,3 +991,13 @@ target_link_libraries(gemma4_text_check PRIVATE foxburrow_core Threads::Threads)
 # vLLM (tools/llm/gemma4_forward_reference.py) on the same token ids.
 add_executable(gemma4_forward_check EXCLUDE_FROM_ALL tools/gemma4_forward_check.cpp)
 target_link_libraries(gemma4_forward_check PRIVATE foxburrow_core Threads::Threads)
+
+# gemma4_kv_check — the KV page manager's invariants under scripted and random
+# workloads (host only).
+add_executable(gemma4_kv_check EXCLUDE_FROM_ALL tools/gemma4_kv_check.cpp)
+target_link_libraries(gemma4_kv_check PRIVATE foxburrow_core Threads::Threads)
+
+# gemma4_engine_check — the batched, paged engine against the reference
+# forward pass: greedy continuations must agree with every prompt in flight.
+add_executable(gemma4_engine_check EXCLUDE_FROM_ALL tools/gemma4_engine_check.cpp)
+target_link_libraries(gemma4_engine_check PRIVATE foxburrow_core Threads::Threads)

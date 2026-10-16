@@ -1,0 +1,440 @@
+#include "foxburrow/gemma4_kv.hpp"
+
+#include <openssl/evp.h>
+
+#include <algorithm>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+
+namespace foxburrow::gemma4 {
+
+namespace {
+
+[[noreturn]] void broken(const std::string& what) {
+    throw std::logic_error("gemma4 kv: " + what);
+}
+
+std::int64_t ceil_div(std::int64_t a, std::int64_t b) { return (a + b - 1) / b; }
+
+}  // namespace
+
+std::array<LayerSlot, 30> layer_slots(const std::vector<bool>& global_layer) {
+    if (global_layer.size() != 30) broken("expected 30 layers");
+    std::array<LayerSlot, 30> out{};
+    int globals = 0, sliding = 0;
+    for (std::size_t l = 0; l < global_layer.size(); ++l) {
+        if (global_layer[l]) {
+            out[l] = {0, globals++};
+        } else {
+            out[l] = {1 + sliding / kLayersPerGroup, sliding % kLayersPerGroup};
+            ++sliding;
+        }
+    }
+    if (globals != kLayersPerGroup || sliding != kLayersPerGroup * (kGroups - 1)) broken("unexpected layer types");
+    return out;
+}
+
+std::size_t DigestHash::operator()(const Digest& d) const noexcept {
+    std::size_t h;
+    std::memcpy(&h, d.bytes.data(), sizeof h);
+    return h;
+}
+
+std::vector<Digest> chain_hashes(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images) {
+    std::vector<Digest> out;
+    extend_chain_hashes(out, tokens, images);
+    return out;
+}
+
+void extend_chain_hashes(std::vector<Digest>& out, std::span<const std::int32_t> tokens,
+                         std::span<const ImageSpan> images) {
+    const std::size_t blocks = tokens.size() / kHashBlock;
+    if (blocks <= out.size()) return;
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!ctx) throw std::bad_alloc();
+    Digest previous = out.empty() ? Digest{} : out.back();
+    const std::size_t first = out.size();
+    out.resize(blocks);
+    for (std::size_t k = first; k < blocks; ++k) {
+        const auto b0 = static_cast<std::int64_t>(k * kHashBlock), b1 = b0 + kHashBlock;
+        if (EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1
+            || EVP_DigestUpdate(ctx.get(), previous.bytes.data(), previous.bytes.size()) != 1
+            || EVP_DigestUpdate(ctx.get(), tokens.data() + b0, kHashBlock * sizeof(std::int32_t)) != 1)
+            throw std::runtime_error("gemma4 kv: SHA-256 failed");
+        // An image's tokens are all the same id: the block is told apart by
+        // which image it holds and where inside that image it starts.
+        for (const auto& image : images) {
+            if (image.start + image.length <= b0 || image.start >= b1) continue;
+            const std::int64_t offset = b0 - image.start;
+            if (EVP_DigestUpdate(ctx.get(), image.sha256.data(), image.sha256.size()) != 1
+                || EVP_DigestUpdate(ctx.get(), &offset, sizeof offset) != 1)
+                throw std::runtime_error("gemma4 kv: SHA-256 failed");
+        }
+        unsigned char full[EVP_MAX_MD_SIZE];
+        unsigned int n = 0;
+        if (EVP_DigestFinal_ex(ctx.get(), full, &n) != 1 || n < 16) throw std::runtime_error("gemma4 kv: SHA-256 failed");
+        std::memcpy(previous.bytes.data(), full, previous.bytes.size());
+        out[k] = previous;
+    }
+}
+
+const char* to_string(Refusal r) {
+    switch (r) {
+        case Refusal::None:         return "none";
+        case Refusal::Slots:        return "slots";
+        case Refusal::Pages:        return "blocks";
+        case Refusal::Context:      return "context";
+        case Refusal::ImageMissing: return "embeddings_needed";
+    }
+    return "unknown";
+}
+
+KvManager::KvManager(KvLimits limits) : limits_(limits) {
+    if (limits_.pages <= 0 || limits_.slots <= 0 || limits_.context <= 0 || limits_.step_tokens <= 0
+        || limits_.window != 1024)
+        broken("invalid limits");
+    pages_.resize(static_cast<std::size_t>(limits_.pages));
+    free_.reserve(pages_.size());
+    for (auto p = static_cast<std::int32_t>(pages_.size()); p-- > 0;) free_.push_back(p);
+    sequences_.resize(static_cast<std::size_t>(limits_.slots));
+    // A prompt chunk of C tokens holds up to ceil(C/16) + 1 sliding pages per
+    // group beyond its window until the next step releases them; one step
+    // reads at most step_tokens. prepare() refuses a chunk this cannot fund.
+    reserve_ = (kGroups - 1) * (ceil_div(limits_.step_tokens, kSlidingPageTokens) + 4);
+    if (reserve_ >= limits_.pages) broken("the pool cannot hold even the chunk reserve");
+}
+
+std::int64_t KvManager::sliding_limit(std::int64_t total_tokens) const {
+    return (kGroups - 1) * (ceil_div(std::min<std::int64_t>(total_tokens, limits_.window), kSlidingPageTokens) + 1);
+}
+
+void KvManager::touch(std::int32_t page) {
+    pages_[static_cast<std::size_t>(page)].used = ++clock_;
+}
+
+void KvManager::hold(std::int32_t page) {
+    auto& p = pages_[static_cast<std::size_t>(page)];
+    if (p.refs == 0) {
+        if (!p.cached || evictable_.erase({p.used, -p.position}) != 1) broken("holding a page that is not evictable");
+    }
+    ++p.refs;
+    touch(page);
+}
+
+void KvManager::drop(std::int32_t page) {
+    auto& p = pages_[static_cast<std::size_t>(page)];
+    if (p.refs <= 0) broken("dropping a page nobody holds");
+    if (--p.refs > 0) return;
+    touch(page);
+    if (p.cached) {
+        evictable_.emplace(std::make_pair(p.used, -p.position), page);
+    } else {
+        p.group = -1;
+        free_.push_back(page);
+    }
+    // The page is room again: its allocator's charge ends now, not when it let go.
+    if (p.charged_to >= 0) {
+        auto& s = sequences_[static_cast<std::size_t>(p.charged_to)];
+        if (s.live && s.epoch == p.charged_epoch) {
+            const auto before_out = std::max<std::int64_t>(0, s.limit - s.charged);
+            const auto before_over = std::max<std::int64_t>(0, s.charged - s.limit);
+            --s.charged;
+            outstanding_ += std::max<std::int64_t>(0, s.limit - s.charged) - before_out;
+            overflow_ += std::max<std::int64_t>(0, s.charged - s.limit) - before_over;
+        }
+        p.charged_to = -1;
+    }
+}
+
+std::int32_t KvManager::take_page(int sequence, int group, std::int64_t position) {
+    std::int32_t page;
+    if (!free_.empty()) {
+        page = free_.back();
+        free_.pop_back();
+    } else if (!evictable_.empty()) {
+        page = evictable_.begin()->second;
+        evictable_.erase(evictable_.begin());
+        auto& victim = pages_[static_cast<std::size_t>(page)];
+        cache_[static_cast<std::size_t>(victim.group)].erase(victim.key);
+        victim.cached = false;
+    } else {
+        broken("no page left for an admitted sequence");
+    }
+    auto& s = sequences_[static_cast<std::size_t>(sequence)];
+    auto& p = pages_[static_cast<std::size_t>(page)];
+    p.refs = 1;
+    p.group = group;
+    p.cached = false;
+    p.position = position;
+    p.charged_to = sequence;
+    p.charged_epoch = s.epoch;
+    touch(page);
+    const auto before_out = std::max<std::int64_t>(0, s.limit - s.charged);
+    const auto before_over = std::max<std::int64_t>(0, s.charged - s.limit);
+    ++s.charged;
+    outstanding_ += std::max<std::int64_t>(0, s.limit - s.charged) - before_out;
+    overflow_ += std::max<std::int64_t>(0, s.charged - s.limit) - before_over;
+    return page;
+}
+
+KvManager::Admission KvManager::admit(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
+                                      std::span<const std::size_t> by_reference, std::int64_t max_new) {
+    Admission result;
+    const auto n = static_cast<std::int64_t>(tokens.size());
+    const std::int64_t total = n + std::max<std::int64_t>(0, max_new);
+    if (n == 0 || total > limits_.context) {
+        result.refusal = Refusal::Context;
+        return result;
+    }
+    // Hashing is the expensive part and needs no lock.
+    const auto hashes = chain_hashes(tokens, images);
+
+    std::lock_guard lock(mu_);
+    int slot = -1;
+    for (std::size_t i = 0; i < sequences_.size(); ++i) {
+        if (!sequences_[i].live) { slot = static_cast<int>(i); break; }
+    }
+    if (slot < 0) {
+        result.refusal = Refusal::Slots;
+        return result;
+    }
+
+    // Longest cached prefix L: a multiple of the global page, short of the
+    // whole prompt (the last token must be read to produce logits), with
+    // every global page below L and every sliding page of the window ending
+    // at L cached in all five sliding groups.
+    const std::int64_t cap = ((n - 1) / kGlobalPageTokens) * kGlobalPageTokens;
+    std::int64_t global_run = 0;   // tokens covered by consecutive cached global pages
+    while (global_run + kGlobalPageTokens <= cap) {
+        const auto k = static_cast<std::size_t>((global_run + kGlobalPageTokens) / kHashBlock - 1);
+        if (!cache_[0].contains(hashes[k])) break;
+        global_run += kGlobalPageTokens;
+    }
+    std::int64_t L = 0;
+    if (global_run > 0) {
+        const auto sliding_pages = static_cast<std::size_t>(global_run / kSlidingPageTokens);
+        // missing[i]: how many of sliding pages [0, i) are absent in some group.
+        std::vector<std::int64_t> missing(sliding_pages + 1, 0);
+        for (std::size_t i = 0; i < sliding_pages; ++i) {
+            bool all = true;
+            for (int g = 1; g < kGroups && all; ++g) all = cache_[static_cast<std::size_t>(g)].contains(hashes[i]);
+            missing[i + 1] = missing[i] + (all ? 0 : 1);
+        }
+        const std::int64_t window_pages = limits_.window / kSlidingPageTokens;
+        for (std::int64_t cand = global_run; cand > 0; cand -= kGlobalPageTokens) {
+            const auto end = static_cast<std::size_t>(cand / kSlidingPageTokens);
+            const auto begin = static_cast<std::size_t>(std::max<std::int64_t>(0, cand / kSlidingPageTokens - window_pages));
+            if (missing[end] == missing[begin]) { L = cand; break; }
+        }
+    }
+
+    for (std::size_t i : by_reference) {
+        if (i >= images.size()) broken("image reference out of range");
+        const auto& image = images[i];
+        if (image.start + image.length > L) {
+            Digest d{};
+            std::memcpy(d.bytes.data(), image.sha256.data(), d.bytes.size());
+            result.missing_images.push_back(d);
+        }
+    }
+    if (!result.missing_images.empty()) {
+        result.refusal = Refusal::ImageMissing;
+        return result;
+    }
+
+    // The pages the prefix relies on, and how many of them are counted as
+    // room today (cached with no holder).
+    std::vector<std::int32_t> pinned;
+    std::int64_t pinned_evictable = 0;
+    auto note = [&](std::int32_t page) {
+        pinned.push_back(page);
+        if (pages_[static_cast<std::size_t>(page)].refs == 0) ++pinned_evictable;
+    };
+    const std::int64_t global_matched = L / kGlobalPageTokens;
+    for (std::int64_t j = 0; j < global_matched; ++j)
+        note(cache_[0].at(hashes[static_cast<std::size_t>((j + 1) * (kGlobalPageTokens / kHashBlock) - 1)]));
+    const std::int64_t first_window = std::max<std::int64_t>(0, L / kSlidingPageTokens - limits_.window / kSlidingPageTokens);
+    for (int g = 1; g < kGroups; ++g)
+        for (std::int64_t i = first_window; i < L / kSlidingPageTokens; ++i)
+            note(cache_[static_cast<std::size_t>(g)].at(hashes[static_cast<std::size_t>(i)]));
+
+    const std::int64_t limit = ceil_div(total, kGlobalPageTokens) - global_matched + sliding_limit(total);
+    if (funded_room() - pinned_evictable < outstanding_ + (reserve_ - overflow_) + limit) {
+        result.refusal = Refusal::Pages;
+        return result;
+    }
+
+    auto& s = sequences_[static_cast<std::size_t>(slot)];
+    s = Sequence{};
+    s.live = true;
+    s.epoch = ++epochs_;
+    s.limit = limit;
+    s.total_tokens = total;
+    s.held_until = L;
+    s.hashes.assign(hashes.begin(), hashes.begin() + static_cast<std::ptrdiff_t>(L / kHashBlock));
+    s.images.assign(images.begin(), images.end());
+    outstanding_ += limit;
+    std::size_t next = 0;
+    s.pages[0].assign(pinned.begin(), pinned.begin() + global_matched);
+    next = static_cast<std::size_t>(global_matched);
+    for (int g = 1; g < kGroups; ++g) {
+        auto& table = s.pages[static_cast<std::size_t>(g)];
+        table.assign(static_cast<std::size_t>(L / kSlidingPageTokens), -1);
+        for (std::int64_t i = first_window; i < L / kSlidingPageTokens; ++i) table[static_cast<std::size_t>(i)] = pinned[next++];
+    }
+    for (const auto page : pinned) hold(page);
+
+    result.sequence = slot;
+    result.cached_tokens = L;
+    return result;
+}
+
+bool KvManager::prepare(int sequence, std::int64_t from, std::int64_t to) {
+    std::lock_guard lock(mu_);
+    auto& s = sequences_.at(static_cast<std::size_t>(sequence));
+    if (!s.live || from < 0 || to < from || to > s.total_tokens || from > s.held_until) broken("bad prepare range");
+    // Sliding pages no query at or after `from` can see: a key k is visible
+    // to query q iff q - k < window, so page i is dead once 16i + 16 <= from - 1023.
+    const std::int64_t dead = (from - (limits_.window - 1)) / kSlidingPageTokens;
+    for (int g = 1; g < kGroups; ++g) {
+        auto& table = s.pages[static_cast<std::size_t>(g)];
+        for (std::int64_t i = 0; i < std::min<std::int64_t>(dead, static_cast<std::int64_t>(table.size())); ++i) {
+            auto& page = table[static_cast<std::size_t>(i)];
+            if (page >= 0) {
+                drop(page);
+                page = -1;
+            }
+        }
+    }
+    std::int64_t needed = 0;
+    for (int g = 0; g < kGroups; ++g) {
+        const auto have = static_cast<std::int64_t>(s.pages[static_cast<std::size_t>(g)].size());
+        needed += std::max<std::int64_t>(0, ceil_div(to, page_tokens(g)) - have);
+    }
+    const auto over_after = std::max<std::int64_t>(0, s.charged + needed - s.limit);
+    const auto over_now = std::max<std::int64_t>(0, s.charged - s.limit);
+    if (overflow_ + (over_after - over_now) > reserve_) return false;
+    for (int g = 0; g < kGroups; ++g) {
+        auto& table = s.pages[static_cast<std::size_t>(g)];
+        while (static_cast<std::int64_t>(table.size()) * page_tokens(g) < to) {
+            const auto position = static_cast<std::int64_t>(table.size()) * page_tokens(g);
+            table.push_back(take_page(sequence, g, position));
+        }
+    }
+    s.held_until = std::max(s.held_until, to);
+    return true;
+}
+
+void KvManager::commit(int sequence, std::span<const std::int32_t> tokens) {
+    std::lock_guard lock(mu_);
+    auto& s = sequences_.at(static_cast<std::size_t>(sequence));
+    if (!s.live || static_cast<std::int64_t>(tokens.size()) > s.held_until) broken("bad commit");
+    extend_chain_hashes(s.hashes, tokens, s.images);
+    for (int g = 0; g < kGroups; ++g) {
+        auto& table = s.pages[static_cast<std::size_t>(g)];
+        const std::int64_t per = page_tokens(g);
+        for (std::size_t i = 0; i < table.size(); ++i) {
+            const std::int64_t end = static_cast<std::int64_t>(i + 1) * per;
+            if (end > static_cast<std::int64_t>(tokens.size())) break;
+            if (table[i] < 0) continue;
+            auto& p = pages_[static_cast<std::size_t>(table[i])];
+            if (p.cached) continue;
+            const auto& key = s.hashes[static_cast<std::size_t>(end / kHashBlock - 1)];
+            auto& map = cache_[static_cast<std::size_t>(g)];
+            if (map.contains(key)) continue;   // the same content is already cached elsewhere
+            p.cached = true;
+            p.key = key;
+            map.emplace(key, table[i]);
+        }
+    }
+}
+
+void KvManager::release(int sequence) {
+    std::lock_guard lock(mu_);
+    auto& s = sequences_.at(static_cast<std::size_t>(sequence));
+    if (!s.live) return;
+    for (auto& table : s.pages) {
+        for (auto page : table)
+            if (page >= 0) drop(page);
+        table.clear();
+    }
+    outstanding_ -= std::max<std::int64_t>(0, s.limit - s.charged);
+    overflow_ -= std::max<std::int64_t>(0, s.charged - s.limit);
+    s.live = false;
+}
+
+const std::vector<std::int32_t>& KvManager::page_table(int sequence, int group) const {
+    return sequences_.at(static_cast<std::size_t>(sequence)).pages.at(static_cast<std::size_t>(group));
+}
+
+KvManager::Stats KvManager::stats() const {
+    std::lock_guard lock(mu_);
+    Stats st;
+    st.pages = limits_.pages;
+    st.free = static_cast<std::int64_t>(free_.size());
+    st.evictable = static_cast<std::int64_t>(evictable_.size());
+    st.held = st.pages - st.free - st.evictable;
+    st.outstanding = outstanding_;
+    st.reserve = reserve_ - overflow_;
+    st.slots = limits_.slots;
+    for (const auto& s : sequences_) st.live += s.live ? 1 : 0;
+    return st;
+}
+
+void KvManager::verify() const {
+    std::lock_guard lock(mu_);
+    std::vector<std::int32_t> refs(pages_.size(), 0);
+    std::vector<std::int64_t> charged(sequences_.size(), 0);
+    std::int64_t outstanding = 0, overflow = 0;
+    for (std::size_t si = 0; si < sequences_.size(); ++si) {
+        const auto& s = sequences_[si];
+        if (!s.live) {
+            for (const auto& table : s.pages) if (!table.empty()) broken("dead sequence holds pages");
+            continue;
+        }
+        for (const auto& table : s.pages)
+            for (const auto page : table)
+                if (page >= 0) ++refs[static_cast<std::size_t>(page)];
+        outstanding += std::max<std::int64_t>(0, s.limit - s.charged);
+        overflow += std::max<std::int64_t>(0, s.charged - s.limit);
+    }
+    std::vector<char> state(pages_.size(), 0);
+    for (const auto p : free_) {
+        if (state[static_cast<std::size_t>(p)]++) broken("page free twice");
+        if (pages_[static_cast<std::size_t>(p)].refs != 0 || pages_[static_cast<std::size_t>(p)].cached) broken("free page in use");
+    }
+    for (const auto& [key, p] : evictable_) {
+        if (state[static_cast<std::size_t>(p)]++) broken("evictable page listed twice");
+        const auto& page = pages_[static_cast<std::size_t>(p)];
+        if (page.refs != 0 || !page.cached || key != std::make_pair(page.used, -page.position)) broken("evictable page inconsistent");
+    }
+    for (std::size_t p = 0; p < pages_.size(); ++p) {
+        const auto& page = pages_[p];
+        if (page.refs != refs[p]) broken("reference count disagrees with the page tables");
+        if (page.refs > 0 && state[p]) broken("held page also free or evictable");
+        if (page.refs == 0 && !state[p]) broken("page lost");
+        if (page.charged_to >= 0) {
+            const auto& s = sequences_[static_cast<std::size_t>(page.charged_to)];
+            if (page.refs == 0) broken("charge on a page that is room");
+            if (s.live && s.epoch == page.charged_epoch) ++charged[static_cast<std::size_t>(page.charged_to)];
+        }
+        if (page.cached) {
+            const auto found = cache_[static_cast<std::size_t>(page.group)].find(page.key);
+            if (found == cache_[static_cast<std::size_t>(page.group)].end() || found->second != static_cast<std::int32_t>(p))
+                broken("cached page missing from its map");
+        }
+    }
+    for (int g = 0; g < kGroups; ++g)
+        for (const auto& [key, p] : cache_[static_cast<std::size_t>(g)]) {
+            const auto& page = pages_[static_cast<std::size_t>(p)];
+            if (!page.cached || page.group != g || !(page.key == key)) broken("cache map points at a stale page");
+        }
+    for (std::size_t si = 0; si < sequences_.size(); ++si)
+        if (sequences_[si].live && sequences_[si].charged != charged[si]) broken("charge count disagrees");
+    if (outstanding != outstanding_ || overflow != overflow_) broken("outstanding totals disagree");
+    if (overflow_ > reserve_) broken("chunk overflow beyond the reserve");
+    if (funded_room() < outstanding_ + (reserve_ - overflow_)) broken("admitted work is not funded");
+}
+
+}  // namespace foxburrow::gemma4

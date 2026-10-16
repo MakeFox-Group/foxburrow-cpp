@@ -139,7 +139,6 @@ private:
     torch::Tensor embed(std::span<const std::int32_t> ids) const;
     torch::Tensor attention(const Layer& layer, std::size_t index, const torch::Tensor& x,
                             ReferenceCache& cache, std::int64_t start) const;
-    torch::Tensor moe(const Layer& layer, const torch::Tensor& residual) const;
 };
 
 }  // namespace foxburrow::gemma4

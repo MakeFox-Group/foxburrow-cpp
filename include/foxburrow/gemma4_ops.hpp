@@ -1,0 +1,43 @@
+#pragma once
+
+// The Gemma 4 per-token operations shared by the reference forward
+// (gemma4_model.hpp) and the engine's batched step (gemma4_engine.hpp), so both
+// compute every non-attention value the same way. Dtypes follow the reference
+// implementation (LLM_DESIGN §2A): bf16 activations, fp32 norms and softmax.
+
+#include "foxburrow/gemma4_model.hpp"
+
+#include <torch/torch.h>
+
+#include <span>
+
+namespace foxburrow::gemma4::ops {
+
+// RMSNorm in fp32, the weight multiplied directly (not 1 + w); no weight for
+// the weightless norms (v_norm, the router's norm, the vision projector's).
+torch::Tensor rms_norm(const torch::Tensor& x, const torch::Tensor& weight, double eps);
+
+// y = x W^T, an int4 W dequantised exactly first.
+torch::Tensor linear(const torch::Tensor& x, const Linear& l);
+
+// x [T, heads, D] rotated by `positions` [T] (int64) with `inv_freq` [D/2],
+// rotate_half pairing; fp32 arithmetic, result in x's dtype.
+torch::Tensor rope(const torch::Tensor& x, const torch::Tensor& positions, const torch::Tensor& inv_freq);
+
+// RoPE inverse frequencies: sliding layers rotate all 128 pairs; global
+// layers ("proportional") only the first quarter, the rest have frequency 0.
+torch::Tensor sliding_inv_freq(const TextConfig& c, torch::Device device);
+torch::Tensor global_inv_freq(const TextConfig& c, torch::Device device);
+
+// Embedding rows x sqrt(hidden), the scale rounded to bf16 first.
+torch::Tensor embed(const Weights& w, const torch::Tensor& ids);
+
+// The dense MLP and the expert block of one layer, on the residual stream
+// entering the feed-forward part; returns that part's output before the
+// residual add and the layer scalar.
+torch::Tensor feed_forward(const Weights& w, const Layer& layer, const torch::Tensor& residual);
+
+// Soft-capped fp32 logits for hidden states [T, hidden] after the final norm.
+torch::Tensor logits(const Weights& w, const torch::Tensor& hidden);
+
+}  // namespace foxburrow::gemma4::ops

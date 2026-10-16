@@ -25,10 +25,13 @@ public:
     // `address = 127.0.0.1` to keep an unauthenticated API off a shared host got
     // 0.0.0.0 anyway, and the startup line even printed "listening on 0.0.0.0"
     // as if that were the configuration. Empty = bind all interfaces.
+    // `stream_handlers` adds handler threads for long-lived streamed replies
+    // (the LLM's sequence slots).
     HttpServer(Dispatcher& dispatcher, EventBus& bus,
                uint16_t port, int io_threads = 4,
                std::string api_token = "",
-               std::string address = "");
+               std::string address = "",
+               int stream_handlers = 0);
     ~HttpServer();
 
     HttpServer(const HttpServer&) = delete;

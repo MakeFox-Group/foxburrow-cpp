@@ -1,5 +1,6 @@
 #include "foxburrow/http_server.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // /vram map_shadow (Tracer→Ledger A/B)
+#include "foxburrow/llm_http.hpp"
 #include "foxburrow/pinned_staging.hpp"
 
 #include "foxburrow/bgremover_cache.hpp"
@@ -5392,8 +5393,15 @@ void handle_one_request(
                 break;
             }
 
-            // Reject unauthenticated requests before allocating or reading a body.
             const std::string header_target(hparser.get().target());
+            // The LLM routes have their own key ([llm] api_key, header only)
+            // and their own computed body limit; see llm_http.hpp.
+            if (is_llm_target(header_target)) {
+                if (!handle_llm_request(socket, buf, std::move(hparser), conn_id)) break;
+                continue;
+            }
+
+            // Reject unauthenticated requests before allocating or reading a body.
             // Parsed ONCE and kept: the LoRA handlers below read it as
             // `query_for_auth` for their own flags, and it was only ever built
             // inline for the auth call, so those handlers referenced a name
@@ -7520,13 +7528,16 @@ struct HttpServer::Impl {
 
 HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                        uint16_t port, int io_threads,
-                       std::string api_token, std::string address)
+                       std::string api_token, std::string address,
+                       int stream_handlers)
     : dispatcher_(dispatcher), events_(bus), port_(port),
       io_threads_(io_threads), api_token_(std::move(api_token)),
       // Size the HTTP pool generously relative to io threads: these threads
       // spend their lives BLOCKED on keep-alive reads, so the pool is sized for
-      // concurrent idle connections, not for CPU parallelism.
-      impl_(std::make_unique<Impl>(port, io_threads > 0 ? io_threads * 8 : 32,
+      // concurrent idle connections, not for CPU parallelism. A streamed LLM
+      // reply holds its thread for the whole generation, so the pool also
+      // grows by the burrow's LLM sequence slots.
+      impl_(std::make_unique<Impl>(port, (io_threads > 0 ? io_threads * 8 : 32) + std::max(0, stream_handlers),
                                    address))
 {
     // Start the live-status broadcaster — pushes per-kind capacity over

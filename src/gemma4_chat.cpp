@@ -1,5 +1,7 @@
 #include "foxburrow/gemma4_chat.hpp"
 
+#include "foxburrow/gemma4_tokenizer.hpp"
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -684,6 +686,212 @@ std::string render_chat_prompt(const nlohmann::ordered_json& messages,
         if (!options.enable_thinking && prev_message_type != "tool_call") out += "<|channel>thought\n<channel|>";
     }
     return out;
+}
+
+// ---- Gemma value syntax ------------------------------------------------------
+
+namespace {
+
+void skip_space(std::string_view t, std::size_t& p) {
+    while (p < t.size() && (t[p] == ' ' || t[p] == '\n' || t[p] == '\t' || t[p] == '\r')) ++p;
+}
+
+[[noreturn]] void bad_value(std::string_view why, std::size_t p) {
+    throw std::invalid_argument("malformed tool-call value at " + std::to_string(p) + ": " + std::string(why));
+}
+
+std::string gemma_string(std::string_view t, std::size_t& p) {
+    if (t.substr(p, kQ.size()) != kQ) bad_value("expected a string", p);
+    const auto start = p + kQ.size();
+    const auto end = t.find(kQ, start);
+    if (end == std::string_view::npos) bad_value("unterminated string", p);
+    p = end + kQ.size();
+    return std::string(t.substr(start, end - start));
+}
+
+}  // namespace
+
+nlohmann::ordered_json parse_gemma_value(std::string_view t, std::size_t& p) {
+    skip_space(t, p);
+    if (p >= t.size()) bad_value("missing value", p);
+    if (t.substr(p, kQ.size()) == kQ) return gemma_string(t, p);
+    if (t[p] == '{') {
+        ++p;
+        Json object = Json::object();
+        skip_space(t, p);
+        if (p < t.size() && t[p] == '}') { ++p; return object; }
+        for (;;) {
+            skip_space(t, p);
+            std::string key;
+            if (t.substr(p, kQ.size()) == kQ) {
+                key = gemma_string(t, p);
+            } else {
+                const auto colon = t.find(':', p);
+                if (colon == std::string_view::npos) bad_value("key without ':'", p);
+                key = python_strip(std::string(t.substr(p, colon - p)));
+                p = colon;
+            }
+            skip_space(t, p);
+            if (p >= t.size() || t[p] != ':') bad_value("expected ':'", p);
+            ++p;
+            object[key] = parse_gemma_value(t, p);
+            skip_space(t, p);
+            if (p < t.size() && t[p] == ',') { ++p; continue; }
+            if (p < t.size() && t[p] == '}') { ++p; return object; }
+            bad_value("expected ',' or '}'", p);
+        }
+    }
+    if (t[p] == '[') {
+        ++p;
+        Json array = Json::array();
+        skip_space(t, p);
+        if (p < t.size() && t[p] == ']') { ++p; return array; }
+        for (;;) {
+            array.push_back(parse_gemma_value(t, p));
+            skip_space(t, p);
+            if (p < t.size() && t[p] == ',') { ++p; continue; }
+            if (p < t.size() && t[p] == ']') { ++p; return array; }
+            bad_value("expected ',' or ']'", p);
+        }
+    }
+    for (const auto& [word, value] : {std::pair<std::string_view, Json>{"true", true}, {"false", false}, {"null", nullptr}}) {
+        if (t.substr(p, word.size()) == word) { p += word.size(); return value; }
+    }
+    // A number, as Python prints it (also 1e+16, inf, nan).
+    std::size_t end = p;
+    while (end < t.size() && std::string_view("+-0123456789.eEinfa").find(t[end]) != std::string_view::npos) ++end;
+    if (end == p) bad_value("unexpected character", p);
+    const std::string number(t.substr(p, end - p));
+    const auto parsed = Json::parse(number, nullptr, false);
+    p = end;
+    if (parsed.is_number()) return parsed;
+    if (number == "inf" || number == "-inf" || number == "nan") return number;   // JSON has no such numbers
+    bad_value("not a number: " + number, p);
+}
+
+// ---- Output parser -----------------------------------------------------------
+
+struct Gemma4OutputParser::State {
+    enum class Mode { Content, Reasoning, ToolCall };
+    const Gemma4Tokenizer& tok;
+    Mode mode = Mode::Content;
+    Gemma4Tokenizer::StreamDecoder decoder;
+    std::string call;                  // the open tool call's text
+    bool in_head = false;              // the channel's opening "thought\n" not yet passed
+    std::string head;
+
+    explicit State(const Gemma4Tokenizer& t) : tok(t), decoder(t, false) {}
+
+    void route(const std::string& text, Delta& d) {
+        if (text.empty()) return;
+        switch (mode) {
+            case Mode::Content: d.content += text; break;
+            case Mode::ToolCall: call += text; break;
+            case Mode::Reasoning: {
+                if (!in_head) {
+                    d.reasoning += text;
+                    break;
+                }
+                // The channel opens with its name and a newline, "thought\n",
+                // which is the channel's header, not reasoning.
+                static constexpr std::string_view kHead = "thought\n";
+                head += text;
+                const auto n = std::min(head.size(), kHead.size());
+                if (std::string_view(head).substr(0, n) != kHead.substr(0, n)) {
+                    d.reasoning += head;   // no header after all
+                } else if (head.size() >= kHead.size()) {
+                    d.reasoning += head.substr(kHead.size());
+                } else {
+                    break;                 // still a prefix of the header
+                }
+                head.clear();
+                in_head = false;
+                break;
+            }
+        }
+    }
+    void flush(Delta& d) {
+        route(decoder.finish(), d);
+        // A channel that closed inside its header ("thought" alone) had no reasoning.
+        head.clear();
+        in_head = false;
+    }
+    void close_call(Delta& d) {
+        // "call:NAME{...}"
+        const auto brace = call.find('{');
+        if (call.rfind("call:", 0) == 0 && brace != std::string::npos) {
+            try {
+                std::size_t p = brace;
+                Gemma4ToolCall c;
+                c.name = python_strip(call.substr(5, brace - 5));
+                c.arguments = parse_gemma_value(call, p);
+                if (c.arguments.is_object() && !c.name.empty()) {
+                    d.calls.push_back(std::move(c));
+                    call.clear();
+                    return;
+                }
+            } catch (const std::invalid_argument&) {
+            }
+        }
+        // Malformed: keep the text rather than lose it.
+        d.content += "<|tool_call>" + call + "<tool_call|>";
+        call.clear();
+    }
+};
+
+Gemma4OutputParser::Gemma4OutputParser(const Gemma4Tokenizer& tokenizer)
+    : state_(std::make_unique<State>(tokenizer)) {}
+
+Gemma4OutputParser::~Gemma4OutputParser() = default;
+
+Gemma4OutputParser::Delta Gemma4OutputParser::push(std::int32_t id) {
+    auto& s = *state_;
+    Delta d;
+    using Mode = State::Mode;
+    switch (id) {
+        case gemma4::kChannel:
+            s.flush(d);
+            s.mode = Mode::Reasoning;
+            s.in_head = true;
+            return d;
+        case gemma4::kChannelEnd:
+            s.flush(d);
+            s.mode = Mode::Content;
+            return d;
+        case gemma4::kToolCall:
+            s.flush(d);
+            s.mode = Mode::ToolCall;
+            s.call.clear();
+            return d;
+        case gemma4::kToolCallEnd:
+            s.flush(d);
+            s.close_call(d);
+            s.mode = Mode::Content;
+            return d;
+        case gemma4::kQuote:
+            if (s.mode == Mode::ToolCall) {
+                s.flush(d);
+                s.call += kQ;
+                return d;
+            }
+            break;
+        default:
+            break;
+    }
+    s.route(s.decoder.push(id), d);
+    return d;
+}
+
+Gemma4OutputParser::Delta Gemma4OutputParser::finish() {
+    auto& s = *state_;
+    Delta d;
+    s.flush(d);
+    if (s.mode == State::Mode::ToolCall) {
+        d.content += "<|tool_call>" + s.call;
+        s.call.clear();
+    }
+    s.mode = State::Mode::Content;
+    return d;
 }
 
 }  // namespace foxburrow

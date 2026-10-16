@@ -1,0 +1,139 @@
+#pragma once
+
+// The Gemma 4 serving engine for one LLM card (LLM_DESIGN §5): continuous
+// batching over a paged KV cache, admission that refuses at once, sampling,
+// detokenisation and stop handling. Requests come in as token ids (the API
+// layer renders the chat template and tokenises); results go out as events on
+// the request's own queue, which an HTTP thread drains as it streams.
+//
+// One engine thread runs the card. Each step it reads every running
+// sequence's next token (decode) and, within the step's token budget, the
+// next prompt chunk of sequences still reading their prompt; a chunk never
+// splits an image's tokens. Logits are taken only where a token is sampled.
+
+#include "foxburrow/gemma4_kv.hpp"
+#include "foxburrow/gemma4_model.hpp"
+#include "foxburrow/gemma4_tokenizer.hpp"
+
+#include <torch/torch.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace foxburrow::gemma4 {
+
+struct SamplingParams {
+    double temperature = 1.0;          // 0: greedy
+    double top_p = 0.95;
+    int top_k = 64;                    // 0: no top-k
+    std::optional<std::uint64_t> seed;
+    std::int64_t max_tokens = 1024;
+    bool logprobs = false;
+    int top_logprobs = 0;              // 0..20
+};
+
+struct GenerationRequest {
+    std::vector<std::int32_t> prompt;
+    std::vector<ImageSpan> images;
+    torch::Tensor image_embeddings;    // bf16 [image tokens, hidden], projected, in prompt order
+    std::vector<std::size_t> images_by_reference;
+    SamplingParams sampling;
+};
+
+struct TokenLogprob {
+    std::int32_t id = 0;
+    float logprob = 0.f;
+    std::vector<std::pair<std::int32_t, float>> top;
+};
+
+// Stop strings are the API layer's: they apply to the content, after the
+// reasoning and tool calls are separated, so the engine stops only on stop
+// tokens, max_tokens, or a cancelled stream.
+struct GenerationEvent {
+    enum class Kind { Delta, Finished, Failed } kind = Kind::Delta;
+    std::string text;                  // Delta: newly released text (special tokens included)
+    std::vector<std::int32_t> ids;     // Delta: the tokens behind it
+    std::vector<TokenLogprob> logprobs;
+    std::string finish_reason;         // Finished: "stop", "length", "tool_calls"
+    std::string error;                 // Failed
+    std::int64_t prompt_tokens = 0, cached_tokens = 0, completion_tokens = 0;
+};
+
+// The consumer's end of one request.
+class GenerationStream {
+public:
+    // Next event, or nullopt when `deadline` passes first.
+    std::optional<GenerationEvent> next(std::chrono::steady_clock::time_point deadline);
+    // The client left: the engine frees the sequence at its next step.
+    void cancel() { cancelled_.store(true, std::memory_order_release); }
+    bool cancelled() const { return cancelled_.load(std::memory_order_acquire); }
+    void push(GenerationEvent event);
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<GenerationEvent> events_;
+    std::atomic<bool> cancelled_{false};
+};
+
+struct EngineConfig {
+    int slots = 32;
+    std::int64_t context = 65536;
+    std::int64_t step_tokens = 2048;   // most new tokens one step reads
+    std::int64_t pages = 0;            // KV pool pages (set from the card's room)
+};
+
+class Engine {
+public:
+    Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineConfig config);
+    ~Engine();
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+
+    struct Submitted {
+        Refusal refusal = Refusal::None;
+        std::vector<Digest> missing_images;
+        std::shared_ptr<GenerationStream> stream;
+    };
+    // Admission happens here, at once; an admitted request is running from
+    // the next step on.
+    Submitted submit(GenerationRequest request);
+
+    KvManager::Stats kv_stats() const { return kv_.stats(); }
+    const EngineConfig& config() const { return config_; }
+
+private:
+    struct Sequence;
+    struct StepBatch;
+    const Weights& w_;
+    const Gemma4Tokenizer& tok_;
+    EngineConfig config_;
+    KvManager kv_;
+    torch::Tensor pool_;
+    torch::Tensor sliding_inv_freq_, global_inv_freq_;
+    std::array<LayerSlot, 30> slots_;
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<std::unique_ptr<Sequence>> incoming_;
+    std::vector<std::unique_ptr<Sequence>> running_;
+    bool stopping_ = false;
+    std::thread thread_;
+
+    void loop();
+    bool step();
+    torch::Tensor forward(const StepBatch& batch);
+    // Sample the sequence's next token from its logits row and deliver it;
+    // true when the sequence is finished.
+    bool emit(Sequence& s, const torch::Tensor& logits_row);
+};
+
+}  // namespace foxburrow::gemma4

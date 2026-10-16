@@ -1,5 +1,6 @@
 #include "foxburrow/gemma4_model.hpp"
 
+#include "foxburrow/gemma4_ops.hpp"
 #include "foxburrow/safetensors.hpp"
 
 #include <nlohmann/json.hpp>
@@ -30,33 +31,9 @@ void expect(const nlohmann::json& c, const char* key, const T& want) {
         refuse(std::string("config ") + key + " is not the value this engine implements");
 }
 
-torch::Tensor rms_norm(const torch::Tensor& x, const torch::Tensor& weight, double eps) {
-    auto xf = x.to(torch::kFloat32);
-    auto y = xf * torch::pow(xf.pow(2).mean(-1, true) + eps, -0.5);
-    if (weight.defined()) y = y * weight.to(torch::kFloat32);
-    return y.to(x.scalar_type());
-}
-
-torch::Tensor matrix(const Linear& l) {
-    return l.int4() ? dequantize_int4(l.packed, l.scales) : l.dense;
-}
-
-torch::Tensor linear(const torch::Tensor& x, const Linear& l) {
-    return torch::matmul(x, matrix(l).t());
-}
-
-torch::Tensor rotate_half(const torch::Tensor& x) {
-    const auto half = x.size(-1) / 2;
-    return torch::cat({-x.narrow(-1, half, half), x.narrow(-1, 0, half)}, -1);
-}
-
-// x [T, heads, D]; positions [T]; inv_freq [D/2]. fp32 arithmetic, bf16 result.
-torch::Tensor rope(const torch::Tensor& x, const torch::Tensor& positions, const torch::Tensor& inv_freq) {
-    const auto freqs = positions.to(torch::kFloat32).unsqueeze(1) * inv_freq.unsqueeze(0);   // [T, D/2]
-    const auto emb = torch::cat({freqs, freqs}, -1).unsqueeze(1);                            // [T, 1, D]
-    const auto xf = x.to(torch::kFloat32);
-    return (xf * emb.cos() + rotate_half(xf) * emb.sin()).to(x.scalar_type());
-}
+using ops::linear;
+using ops::rms_norm;
+using ops::rope;
 
 Linear take_linear(std::map<std::string, torch::Tensor>& t, const std::string& base, std::int64_t out, std::int64_t in) {
     Linear l;
@@ -330,15 +307,8 @@ Weights load_gemma4_weights_direct(const std::filesystem::path& dir, torch::Devi
 }
 
 ReferenceModel::ReferenceModel(const Weights& weights) : w_(weights) {
-    const auto& c = w_.config;
-    const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(w_.final_norm.device());
-    const double sd = c.sliding_head_dim, gd = c.global_head_dim;
-    sliding_inv_freq_ = 1.0 / torch::pow(c.sliding_theta, torch::arange(0, c.sliding_head_dim, 2, f32) / sd);
-    // "Proportional": only the first fraction of the frequency pairs rotate,
-    // with exponents over the full head width; the rest have frequency 0.
-    const auto rotated = static_cast<std::int64_t>(c.global_rotary_fraction * gd / 2);
-    global_inv_freq_ = torch::zeros({c.global_head_dim / 2}, f32);
-    global_inv_freq_.narrow(0, 0, rotated).copy_(1.0 / torch::pow(c.global_theta, torch::arange(0, 2 * rotated, 2, f32) / gd));
+    sliding_inv_freq_ = ops::sliding_inv_freq(w_.config, w_.final_norm.device());
+    global_inv_freq_ = ops::global_inv_freq(w_.config, w_.final_norm.device());
 }
 
 ReferenceCache ReferenceModel::new_cache(std::int64_t capacity) const {
@@ -356,13 +326,8 @@ ReferenceCache ReferenceModel::new_cache(std::int64_t capacity) const {
 }
 
 torch::Tensor ReferenceModel::embed(std::span<const std::int32_t> ids) const {
-    const auto device = w_.final_norm.device();
-    const auto index = torch::tensor(std::vector<std::int64_t>(ids.begin(), ids.end()), torch::kInt64).to(device);
-    const auto rows = dequantize_int4(w_.embed.packed.index_select(0, index), w_.embed.scales.index_select(0, index));
-    // sqrt(hidden), rounded to the weight dtype first, as the reference does.
-    const auto scale = torch::tensor(std::sqrt(static_cast<double>(w_.config.hidden)),
-                                     torch::TensorOptions().dtype(torch::kBFloat16).device(device));
-    return rows * scale;
+    const auto index = torch::tensor(std::vector<std::int64_t>(ids.begin(), ids.end()), torch::kInt64);
+    return ops::embed(w_, index.to(w_.final_norm.device()));
 }
 
 torch::Tensor ReferenceModel::attention(const Layer& L, std::size_t index, const torch::Tensor& x,
@@ -402,8 +367,56 @@ torch::Tensor ReferenceModel::attention(const Layer& L, std::size_t index, const
     return linear(out.reshape({T, c.heads * D}), L.o);
 }
 
-torch::Tensor ReferenceModel::moe(const Layer& L, const torch::Tensor& residual) const {
-    const auto& c = w_.config;
+namespace ops {
+
+torch::Tensor rms_norm(const torch::Tensor& x, const torch::Tensor& weight, double eps) {
+    auto xf = x.to(torch::kFloat32);
+    auto y = xf * torch::pow(xf.pow(2).mean(-1, true) + eps, -0.5);
+    if (weight.defined()) y = y * weight.to(torch::kFloat32);
+    return y.to(x.scalar_type());
+}
+
+torch::Tensor linear(const torch::Tensor& x, const Linear& l) {
+    return torch::matmul(x, (l.int4() ? dequantize_int4(l.packed, l.scales) : l.dense).t());
+}
+
+torch::Tensor rope(const torch::Tensor& x, const torch::Tensor& positions, const torch::Tensor& inv_freq) {
+    const auto freqs = positions.to(torch::kFloat32).unsqueeze(1) * inv_freq.unsqueeze(0);   // [T, D/2]
+    const auto emb = torch::cat({freqs, freqs}, -1).unsqueeze(1);                            // [T, 1, D]
+    const auto xf = x.to(torch::kFloat32);
+    const auto half = xf.size(-1) / 2;
+    const auto rotated = torch::cat({-xf.narrow(-1, half, half), xf.narrow(-1, 0, half)}, -1);
+    return (xf * emb.cos() + rotated * emb.sin()).to(x.scalar_type());
+}
+
+torch::Tensor sliding_inv_freq(const TextConfig& c, torch::Device device) {
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+    return 1.0 / torch::pow(c.sliding_theta, torch::arange(0, c.sliding_head_dim, 2, f32) / static_cast<double>(c.sliding_head_dim));
+}
+
+torch::Tensor global_inv_freq(const TextConfig& c, torch::Device device) {
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+    const double gd = c.global_head_dim;
+    // "Proportional": only the first fraction of the frequency pairs rotate,
+    // with exponents over the full head width; the rest have frequency 0.
+    const auto rotated = static_cast<std::int64_t>(c.global_rotary_fraction * gd / 2);
+    auto inv = torch::zeros({c.global_head_dim / 2}, f32);
+    inv.narrow(0, 0, rotated).copy_(1.0 / torch::pow(c.global_theta, torch::arange(0, 2 * rotated, 2, f32) / gd));
+    return inv;
+}
+
+torch::Tensor embed(const Weights& w, const torch::Tensor& ids) {
+    const auto rows = dequantize_int4(w.embed.packed.index_select(0, ids), w.embed.scales.index_select(0, ids));
+    // sqrt(hidden), rounded to the weight dtype first, as the reference does.
+    const auto scale = torch::tensor(std::sqrt(static_cast<double>(w.config.hidden)),
+                                     torch::TensorOptions().dtype(torch::kBFloat16).device(rows.device()));
+    return rows * scale;
+}
+
+namespace {
+
+torch::Tensor experts(const Weights& w, const Layer& L, const torch::Tensor& residual) {
+    const auto& c = w.config;
     // Router, in the reference's dtypes: bf16 through the projection, fp32
     // from the softmax on (a flipped top-8 choice is the error that matters).
     const auto routed = rms_norm(residual, torch::Tensor(), c.rms_eps) * L.router_scale
@@ -416,9 +429,9 @@ torch::Tensor ReferenceModel::moe(const Layer& L, const torch::Tensor& residual)
     const auto u = rms_norm(residual, L.pre_ffw_norm_2, c.rms_eps);
     auto out = torch::zeros({residual.size(0), residual.size(1)}, residual.options().dtype(torch::kFloat32));
     const auto flat = top_i.reshape(-1).to(torch::kCPU);
-    const auto* experts = flat.data_ptr<std::int64_t>();
+    const auto* chosen = flat.data_ptr<std::int64_t>();
     std::vector<std::vector<std::int64_t>> slots(static_cast<std::size_t>(c.experts));
-    for (std::int64_t i = 0; i < flat.numel(); ++i) slots[static_cast<std::size_t>(experts[i])].push_back(i);
+    for (std::int64_t i = 0; i < flat.numel(); ++i) slots[static_cast<std::size_t>(chosen[i])].push_back(i);
     const std::int64_t I = c.expert_intermediate;
     for (std::int64_t e = 0; e < c.experts; ++e) {
         const auto& s = slots[static_cast<std::size_t>(e)];
@@ -434,6 +447,33 @@ torch::Tensor ReferenceModel::moe(const Layer& L, const torch::Tensor& residual)
     return out.to(residual.scalar_type());
 }
 
+}  // namespace
+
+torch::Tensor feed_forward(const Weights& w, const Layer& L, const torch::Tensor& residual) {
+    const auto& c = w.config;
+    const auto m = rms_norm(residual, L.pre_ffw_norm, c.rms_eps);
+    const auto dense = linear(torch::gelu(linear(m, L.gate), "tanh") * linear(m, L.up), L.down);
+    // The dense MLP and the experts run side by side on the same residual.
+    const auto mixed = rms_norm(dense, L.post_ffw_norm_1, c.rms_eps)
+                     + rms_norm(experts(w, L, residual), L.post_ffw_norm_2, c.rms_eps);
+    return rms_norm(mixed, L.post_ffw_norm, c.rms_eps);
+}
+
+torch::Tensor logits(const Weights& w, const torch::Tensor& hidden) {
+    const auto& c = w.config;
+    auto out = torch::empty({hidden.size(0), c.vocab}, hidden.options().dtype(torch::kFloat32));
+    const auto h = hidden.to(torch::kFloat32);
+    constexpr std::int64_t kRows = 16384;   // bounds the dequantised slice of the head
+    for (std::int64_t r0 = 0; r0 < c.vocab; r0 += kRows) {
+        const auto rows = std::min(kRows, static_cast<std::int64_t>(c.vocab) - r0);
+        const auto weight = dequantize_int4(w.embed.packed.narrow(0, r0, rows), w.embed.scales.narrow(0, r0, rows));
+        out.narrow(1, r0, rows).copy_(torch::matmul(h, weight.to(torch::kFloat32).t()));
+    }
+    return torch::tanh(out / c.final_softcap) * c.final_softcap;
+}
+
+}  // namespace ops
+
 torch::Tensor ReferenceModel::forward(std::span<const std::int32_t> ids, ReferenceCache& cache, bool want_logits) const {
     torch::NoGradGuard no_grad;
     const auto& c = w_.config;
@@ -446,11 +486,7 @@ torch::Tensor ReferenceModel::forward(std::span<const std::int32_t> ids, Referen
         x = residual + rms_norm(h, L.post_attention_norm, c.rms_eps);
 
         residual = x;
-        const auto m = rms_norm(x, L.pre_ffw_norm, c.rms_eps);
-        const auto dense = linear(torch::gelu(linear(m, L.gate), "tanh") * linear(m, L.up), L.down);
-        const auto mixed = rms_norm(dense, L.post_ffw_norm_1, c.rms_eps)
-                         + rms_norm(moe(L, residual), L.post_ffw_norm_2, c.rms_eps);
-        x = (residual + rms_norm(mixed, L.post_ffw_norm, c.rms_eps)) * static_cast<double>(L.layer_scalar);
+        x = (residual + ops::feed_forward(w_, L, residual)) * static_cast<double>(L.layer_scalar);
         if (trace_) trace_->push_back(x);
     }
     cache.length = start + static_cast<std::int64_t>(ids.size());
@@ -460,16 +496,7 @@ torch::Tensor ReferenceModel::forward(std::span<const std::int32_t> ids, Referen
 
 torch::Tensor ReferenceModel::logits(const torch::Tensor& hidden) const {
     torch::NoGradGuard no_grad;
-    const auto& c = w_.config;
-    auto out = torch::empty({hidden.size(0), c.vocab}, hidden.options().dtype(torch::kFloat32));
-    const auto h = hidden.to(torch::kFloat32);
-    constexpr std::int64_t kRows = 16384;   // bounds the dequantised slice of the head
-    for (std::int64_t r0 = 0; r0 < c.vocab; r0 += kRows) {
-        const auto rows = std::min(kRows, static_cast<std::int64_t>(c.vocab) - r0);
-        const auto weight = dequantize_int4(w_.embed.packed.narrow(0, r0, rows), w_.embed.scales.narrow(0, r0, rows));
-        out.narrow(1, r0, rows).copy_(torch::matmul(h, weight.to(torch::kFloat32).t()));
-    }
-    return torch::tanh(out / c.final_softcap) * c.final_softcap;
+    return ops::logits(w_, hidden);
 }
 
 }  // namespace foxburrow::gemma4

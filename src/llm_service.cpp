@@ -1,0 +1,71 @@
+#include "foxburrow/llm_service.hpp"
+
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+#include <spdlog/spdlog.h>
+
+#include <chrono>
+
+namespace foxburrow {
+
+namespace {
+std::unique_ptr<LlmService> g_service;
+}
+
+void LlmService::start(Settings settings) {
+    if (g_service) throw std::logic_error("llm: started twice");
+    g_service.reset(new LlmService(std::move(settings)));
+    g_service->loader_ = std::thread([] { g_service->load(); });
+}
+
+LlmService* LlmService::instance() { return g_service.get(); }
+
+void LlmService::stop() {
+    if (!g_service) return;
+    if (g_service->loader_.joinable()) g_service->loader_.join();
+    g_service->engine_.reset();
+    g_service->weights_.reset();
+    g_service.reset();
+}
+
+void LlmService::load() {
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+        const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(settings_.cuda_index));
+        const c10::cuda::CUDAGuard guard(device);
+        spdlog::info("llm: loading '{}' from {} onto cuda:{}", settings_.name, settings_.dir.string(), settings_.cuda_index);
+        tokenizer_ = std::make_unique<Gemma4Tokenizer>(Gemma4Tokenizer::load(settings_.dir / "tokenizer.json"));
+        weights_ = std::make_unique<gemma4::Weights>(gemma4::load_gemma4_weights_direct(settings_.dir, device));
+        c10::cuda::CUDACachingAllocator::emptyCache();
+
+        // The KV pool is what the card has left once the weights are on it,
+        // less the working set of one full step (activations, dequantised
+        // matrices, the logits of every sampled row), measured as the
+        // reference step's peak would need: kept at a fixed fraction until
+        // the step's plan is computed from its geometry (§5, A.2).
+        std::size_t free = 0, total = 0;
+        if (cudaMemGetInfo(&free, &total) != cudaSuccess) throw std::runtime_error("cudaMemGetInfo failed");
+        const std::int64_t page_bytes = gemma4::kLayersPerGroup * gemma4::kRegion * 2;
+        const std::size_t working = std::max<std::size_t>(std::size_t{3} << 30, free / 6);
+        if (free <= working + static_cast<std::size_t>(page_bytes) * 256)
+            throw std::runtime_error("not enough memory left for a KV pool");
+        gemma4::EngineConfig config;
+        config.slots = settings_.slots;
+        config.context = settings_.context;
+        config.step_tokens = settings_.step_tokens;
+        config.pages = static_cast<std::int64_t>((free - working) / static_cast<std::size_t>(page_bytes));
+        engine_ = std::make_unique<gemma4::Engine>(*weights_, *tokenizer_, config);
+        spdlog::info("llm: '{}' ready on cuda:{} in {:.0f} s: weights {:.2f} GiB, KV pool {} pages ({:.2f} GiB), "
+                     "{} slots, context {}", settings_.name, settings_.cuda_index,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                     static_cast<double>(weights_->device_bytes()) / (1u << 30), config.pages,
+                     static_cast<double>(config.pages * page_bytes) / (1u << 30), config.slots, config.context);
+        state_.store(State::Ready, std::memory_order_release);
+    } catch (const std::exception& e) {
+        spdlog::error("llm: '{}' failed to load: {}", settings_.name, e.what());
+        state_.store(State::Failed, std::memory_order_release);
+    }
+}
+
+}  // namespace foxburrow

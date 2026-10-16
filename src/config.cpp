@@ -807,6 +807,17 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.dirs.reconcile_minutes = get_or<int>(*s, "reconcile_minutes", c.dirs.reconcile_minutes);
     }
 
+    if (auto* s = find_section(ini, "llm")) {
+        c.llm.name        = get_or<std::string>(*s, "name", "");
+        c.llm.dir         = get_or<std::string>(*s, "dir", "");
+        c.llm.api_key     = get_or<std::string>(*s, "api_key", "");
+        c.llm.step_tokens = get_or<int>(*s, "step_tokens", static_cast<int>(c.llm.step_tokens));
+        if (c.llm.name.empty() || c.llm.dir.empty())
+            throw std::runtime_error("[llm]: name and dir are required");
+        if (c.llm.step_tokens < 256)
+            throw std::runtime_error("[llm]: step_tokens must be at least 256");
+    }
+
     if (auto* s = find_section(ini, "vae")) {
         c.vae.sdxl   = get_or<std::string>(*s, "sdxl",   "");
         c.vae.sd15   = get_or<std::string>(*s, "sd15",   "");
@@ -1457,6 +1468,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         g.overprovision_resident = get_opt_int(s, "overprovision_resident");
         g.overprovision_cold    = get_opt_int(s, "overprovision_cold");
         g.parallel_stages       = std::max(1, get_or<int>(s, "parallel_stages", 1));
+        g.llm_context           = get_or<int>(s, "llm_context", static_cast<int>(g.llm_context));
+        g.llm_slots             = get_or<int>(s, "llm_slots", g.llm_slots);
+        if (g.llm_context < 1024 || g.llm_slots < 1 || g.llm_slots > 256)
+            throw std::runtime_error("[" + name + "]: llm_context must be at least 1024 and llm_slots 1..256");
         c.gpus.push_back(std::move(g));
     }
 

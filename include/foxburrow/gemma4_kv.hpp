@@ -1,0 +1,171 @@
+#pragma once
+
+// KV page manager for the Gemma 4 engine (LLM_DESIGN §5.2, §5.3): paged
+// storage for both layer groups, the prefix cache, and admission that refuses
+// at once and never preempts.
+//
+// Pages. All layers share one pool of equal-size pages, so neither layer type
+// owns a fixed share of the card (REQUIREMENTS 10). The 30 layers form six
+// groups of five: group 0 is the five global layers, groups 1-5 the sliding
+// layers in order. A page holds five layers' worth of one group:
+//   - sliding groups: 16 tokens (K and V, 8 heads x 256);
+//   - the global group: 64 tokens (only n = t / rms(t), 2 heads x 512, a
+//     quarter of a sliding token's bytes),
+// so every page is the same size whatever the KV dtype. Prefix reuse is
+// therefore on 64-token boundaries.
+//
+// Prefix cache. Each 16-token block of a prompt has a chain hash over every
+// token before its end (SHA-256, image tokens hashed together with their
+// image's embedding digest, so two images never share cached KV). A full page
+// is registered under (group, hash at its end). Pages whose last holder
+// leaves stay cached and evictable; the least recently used goes first, the
+// deepest first among equals, so a shared trunk outlives its branches.
+//
+// Admission. One atomic step under the manager's lock: a free sequence slot,
+// every referenced image still cached, and the request's pages funded beside
+// everything already admitted. Funded means: free + evictable pages cover
+// every live sequence's outstanding charge, the new request's, and one shared
+// reserve for the prompt chunk in flight (sliding pages a chunk holds beyond
+// its window until the next step releases them). A sequence is charged for
+// each page it allocates until that page is free or evictable again -- also
+// when it released the page while another sequence still holds it -- so a
+// shared page can never be counted as room twice. Nothing admitted can later
+// run out of pages; no sequence is preempted.
+
+#include <array>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace foxburrow::gemma4 {
+
+inline constexpr int kGroups = 6;                 // 0 global, 1-5 sliding
+inline constexpr int kLayersPerGroup = 5;
+inline constexpr int kSlidingPageTokens = 16;
+inline constexpr int kGlobalPageTokens = 64;
+inline constexpr int kHashBlock = 16;             // chain-hash granularity
+
+inline int page_tokens(int group) { return group == 0 ? kGlobalPageTokens : kSlidingPageTokens; }
+
+// Which group and which slot within it a model layer uses.
+struct LayerSlot { int group; int slot; };
+std::array<LayerSlot, 30> layer_slots(const std::vector<bool>& global_layer);
+
+struct Digest { std::array<std::uint8_t, 16> bytes{}; bool operator==(const Digest&) const = default; };
+struct DigestHash { std::size_t operator()(const Digest& d) const noexcept; };
+
+// An image's soft-token run inside a prompt.
+struct ImageSpan {
+    std::int64_t start = 0;            // index of its first <|image|> token
+    std::int64_t length = 0;           // soft tokens
+    std::array<std::uint8_t, 32> sha256{};   // of the embedding bytes, computed by the burrow
+};
+
+// Chain hashes at every 16-token boundary: result[k] covers tokens [0, 16(k+1)).
+std::vector<Digest> chain_hashes(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images);
+// Appends the hashes of the full blocks of `tokens` that `chain` lacks.
+void extend_chain_hashes(std::vector<Digest>& chain, std::span<const std::int32_t> tokens,
+                         std::span<const ImageSpan> images);
+
+struct KvLimits {
+    std::int64_t pages = 0;          // physical pages in the pool
+    int slots = 32;                  // sequence slots (llm_slots)
+    std::int64_t context = 65536;    // tokens one sequence may hold (llm_context)
+    std::int64_t step_tokens = 2048; // most new tokens one step reads (chunk budget)
+    int window = 1024;
+};
+
+enum class Refusal { None, Slots, Pages, Context, ImageMissing };
+const char* to_string(Refusal r);
+
+class KvManager {
+public:
+    explicit KvManager(KvLimits limits);
+
+    struct Admission {
+        Refusal refusal = Refusal::None;
+        int sequence = -1;              // slot index when admitted
+        std::int64_t cached_tokens = 0; // prefix already in the cache; reading starts here
+        std::vector<Digest> missing_images;   // ImageMissing: the images not covered
+    };
+    // `tokens` is the whole prompt; `max_new` the generation limit. Images
+    // listed in `by_reference` were sent without data and must be cached.
+    Admission admit(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
+                    std::span<const std::size_t> by_reference, std::int64_t max_new);
+
+    // Before a step reads tokens [from, to) of `sequence`: drop the sliding
+    // pages no query at or after `from` can see, then hold pages up to `to`.
+    // False (holding nothing new) when the chunk's pages beyond the
+    // sequence's own limit do not fit the shared chunk reserve this step;
+    // the scheduler then reads a shorter chunk.
+    bool prepare(int sequence, std::int64_t from, std::int64_t to);
+    // After the step: register the pages that became full, so later requests
+    // can reuse them. `tokens` is every token of the sequence so far.
+    void commit(int sequence, std::span<const std::int32_t> tokens);
+    // The sequence ended (finished, failed, or its client left).
+    void release(int sequence);
+
+    // Page tables for the attention kernels: per group, the page holding each
+    // page-sized run of positions, -1 where it was released behind the window.
+    const std::vector<std::int32_t>& page_table(int sequence, int group) const;
+
+    struct Stats {
+        std::int64_t pages = 0, free = 0, evictable = 0, held = 0, outstanding = 0, reserve = 0;
+        int live = 0, slots = 0;
+    };
+    Stats stats() const;
+
+    // Testing: every invariant the class keeps, checked from scratch. Throws.
+    void verify() const;
+
+private:
+    struct Page {
+        std::int32_t refs = 0;
+        int group = -1;
+        bool cached = false;
+        Digest key{};
+        std::int64_t position = 0;     // first token it holds, for eviction order
+        std::uint64_t used = 0;        // LRU stamp
+        int charged_to = -1;           // sequence slot charged for it, -1 none
+        std::uint64_t charged_epoch = 0;
+    };
+    struct Sequence {
+        bool live = false;
+        std::uint64_t epoch = 0;       // distinguishes slot reuse for charges
+        std::int64_t limit = 0;        // pages it may be charged for at once
+        std::int64_t charged = 0;
+        std::int64_t total_tokens = 0; // prompt + max_new
+        std::int64_t held_until = 0;   // positions [0, held_until) have pages
+        std::array<std::vector<std::int32_t>, kGroups> pages;
+        std::vector<Digest> hashes;    // chain hashes of its full blocks so far
+        std::vector<ImageSpan> images;
+    };
+
+    KvLimits limits_;
+    mutable std::mutex mu_;
+    std::vector<Page> pages_;
+    std::vector<std::int32_t> free_;
+    // Evictable cached pages ordered by (used, -position): begin() goes first.
+    std::map<std::pair<std::uint64_t, std::int64_t>, std::int32_t> evictable_;
+    std::array<std::unordered_map<Digest, std::int32_t, DigestHash>, kGroups> cache_;
+    std::vector<Sequence> sequences_;
+    std::uint64_t clock_ = 0;
+    std::uint64_t epochs_ = 0;
+    std::int64_t outstanding_ = 0;     // sum over live sequences of max(0, limit - charged)
+    std::int64_t overflow_ = 0;        // sum over live sequences of max(0, charged - limit)
+    std::int64_t reserve_ = 0;         // shared chunk reserve, in pages
+
+    std::int64_t sliding_limit(std::int64_t total_tokens) const;
+    std::int64_t funded_room() const { return static_cast<std::int64_t>(free_.size() + evictable_.size()); }
+    std::int32_t take_page(int sequence, int group, std::int64_t position);
+    void hold(std::int32_t page);
+    void drop(std::int32_t page);
+    void touch(std::int32_t page);
+};
+
+}  // namespace foxburrow::gemma4

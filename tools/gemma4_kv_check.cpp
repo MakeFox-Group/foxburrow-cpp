@@ -1,0 +1,230 @@
+// gemma4_kv_check — the KV page manager's invariants under scripted and random
+// workloads. Host only; every operation is followed by verify(), which
+// recomputes every count from scratch.
+//
+//   gemma4_kv_check [random rounds]
+
+#include "foxburrow/gemma4_kv.hpp"
+
+#include <cstdio>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace foxburrow::gemma4;
+
+namespace {
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        ++failures;
+        std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+    }
+}
+
+std::vector<std::int32_t> prompt(std::size_t n, std::int32_t seed) {
+    std::vector<std::int32_t> t(n);
+    for (std::size_t i = 0; i < n; ++i) t[i] = static_cast<std::int32_t>((seed * 7919 + i * 31) % 250000);
+    return t;
+}
+
+// Read a whole sequence the way the engine does: chunks of `chunk`, then
+// `generate` single tokens, committing after every step.
+bool run(KvManager& kv, int seq, std::vector<std::int32_t> tokens, std::int64_t from,
+         std::int64_t chunk, std::int64_t generate) {
+    const auto n = static_cast<std::int64_t>(tokens.size());
+    for (std::int64_t a = from; a < n;) {
+        auto c = std::min(chunk, n - a);
+        while (!kv.prepare(seq, a, a + c)) {
+            if (c == 1) return false;
+            c = (c + 1) / 2;
+        }
+        kv.verify();
+        kv.commit(seq, std::span<const std::int32_t>(tokens).first(static_cast<std::size_t>(a + c)));
+        kv.verify();
+        a += c;
+    }
+    for (std::int64_t g = 0; g < generate; ++g) {
+        const auto pos = static_cast<std::int64_t>(tokens.size());
+        if (!kv.prepare(seq, pos, pos + 1)) return false;
+        tokens.push_back(static_cast<std::int32_t>(1000 + g));
+        kv.commit(seq, tokens);
+        kv.verify();
+    }
+    return true;
+}
+
+void scripted() {
+    KvLimits limits;
+    limits.pages = 4000;
+    limits.slots = 4;
+    limits.context = 65536;
+    limits.step_tokens = 512;
+    KvManager kv(limits);
+    kv.verify();
+
+    // A first conversation, read cold.
+    const auto a = prompt(3000, 1);
+    auto r = kv.admit(a, {}, {}, 100);
+    check(r.refusal == Refusal::None && r.cached_tokens == 0, "cold admission");
+    check(run(kv, r.sequence, a, 0, 512, 100), "cold run");
+    kv.release(r.sequence);
+    kv.verify();
+
+    // The same prompt again reuses the cached prefix: a multiple of 64, short of the whole.
+    r = kv.admit(a, {}, {}, 10);
+    check(r.refusal == Refusal::None && r.cached_tokens == 2944, "warm admission reuses 2944 of 3000 tokens, got "
+          + std::to_string(r.cached_tokens));
+    check(run(kv, r.sequence, a, r.cached_tokens, 512, 10), "warm run");
+    const int first = r.sequence;
+
+    // A longer conversation sharing that prefix, concurrently.
+    auto b = a;
+    const auto extra = prompt(700, 2);
+    b.insert(b.end(), extra.begin(), extra.end());
+    auto rb = kv.admit(b, {}, {}, 10);
+    check(rb.refusal == Refusal::None && rb.cached_tokens >= 2944, "shared-prefix admission");
+    check(run(kv, rb.sequence, b, rb.cached_tokens, 256, 10), "shared-prefix run");
+    kv.release(first);
+    kv.verify();
+    kv.release(rb.sequence);
+    kv.verify();
+
+    // An image referenced by hash alone is refused until it is cached.
+    std::vector<std::int32_t> with_image = prompt(200, 3);
+    for (int i = 0; i < 280; ++i) with_image.push_back(258880);
+    const auto tail = prompt(100, 4);
+    with_image.insert(with_image.end(), tail.begin(), tail.end());
+    ImageSpan image;
+    image.start = 200;
+    image.length = 280;
+    image.sha256[0] = 0xAB;
+    const std::size_t ref[] = {0};
+    auto ri = kv.admit(with_image, std::span<const ImageSpan>(&image, 1), ref, 10);
+    check(ri.refusal == Refusal::ImageMissing && ri.missing_images.size() == 1, "uncached image is refused");
+    ri = kv.admit(with_image, std::span<const ImageSpan>(&image, 1), {}, 10);
+    check(ri.refusal == Refusal::None, "inline image admitted");
+    check(run(kv, ri.sequence, with_image, 0, 512, 10), "image run");
+    kv.release(ri.sequence);
+    kv.verify();
+    ri = kv.admit(with_image, std::span<const ImageSpan>(&image, 1), ref, 10);
+    check(ri.refusal == Refusal::None && ri.cached_tokens >= 480, "cached image admitted by reference");
+    // A different image at the same place shares nothing past it.
+    ImageSpan other = image;
+    other.sha256[0] = 0xCD;
+    auto ro = kv.admit(with_image, std::span<const ImageSpan>(&other, 1), {}, 10);
+    check(ro.refusal == Refusal::None && ro.cached_tokens <= 192, "a different image does not reuse KV");
+    kv.release(ri.sequence);
+    kv.release(ro.sequence);
+    kv.verify();
+
+    // Slots and context.
+    check(kv.admit(prompt(70000, 5), {}, {}, 10).refusal == Refusal::Context, "context limit");
+    std::vector<int> held;
+    for (int i = 0; i < 4; ++i) {
+        const auto p = prompt(100, 10 + i);
+        auto rs = kv.admit(p, {}, {}, 10);
+        check(rs.refusal == Refusal::None, "slot admission");
+        held.push_back(rs.sequence);
+    }
+    check(kv.admit(prompt(100, 20), {}, {}, 10).refusal == Refusal::Slots, "slot limit");
+    for (int s : held) kv.release(s);
+    kv.verify();
+}
+
+// Refusals happen exactly when the pages are spoken for, and never later.
+void capacity() {
+    KvLimits limits;
+    limits.pages = 1500;
+    limits.slots = 64;
+    limits.step_tokens = 256;
+    KvManager kv(limits);
+    std::vector<int> live;
+    for (int i = 0;; ++i) {
+        const auto p = prompt(4000, 100 + i);
+        auto r = kv.admit(p, {}, {}, 200);
+        kv.verify();
+        if (r.refusal != Refusal::None) {
+            check(r.refusal == Refusal::Pages, "capacity refusal is for pages");
+            break;
+        }
+        live.push_back(r.sequence);
+        check(run(kv, r.sequence, p, 0, 256, 200), "every admitted sequence completes");
+    }
+    check(!live.empty(), "something fits");
+    for (int s : live) kv.release(s);
+    kv.verify();
+}
+
+void random_rounds(int rounds) {
+    std::mt19937 rng(12345);
+    KvLimits limits;
+    limits.pages = 3000;
+    limits.slots = 8;
+    limits.step_tokens = 512;
+    KvManager kv(limits);
+    std::vector<std::vector<std::int32_t>> history;
+    struct Live { int seq; std::vector<std::int32_t> tokens; std::int64_t at; std::int64_t left; };
+    std::vector<Live> live;
+    for (int round = 0; round < rounds; ++round) {
+        const int op = static_cast<int>(rng() % 4);
+        if (op == 0 || live.empty()) {
+            std::vector<std::int32_t> p;
+            if (!history.empty() && rng() % 2) {
+                p = history[rng() % history.size()];
+                p.resize(std::min<std::size_t>(p.size(), 64 + rng() % (p.size() + 1)));
+            }
+            const auto more = prompt(1 + rng() % 2500, static_cast<std::int32_t>(rng() % 1000));
+            p.insert(p.end(), more.begin(), more.end());
+            const auto r = kv.admit(p, {}, {}, 1 + rng() % 300);
+            kv.verify();
+            if (r.refusal == Refusal::None) live.push_back({r.sequence, p, r.cached_tokens, 1 + static_cast<std::int64_t>(rng() % 300)});
+        } else if (op == 3) {
+            const auto i = rng() % live.size();
+            kv.release(live[i].seq);
+            kv.verify();
+            history.push_back(live[i].tokens);
+            live.erase(live.begin() + static_cast<std::ptrdiff_t>(i));
+        } else {
+            auto& l = live[rng() % live.size()];
+            const auto n = static_cast<std::int64_t>(l.tokens.size());
+            if (l.at < n) {
+                const auto c = std::min<std::int64_t>(n - l.at, 1 + rng() % 512);
+                if (kv.prepare(l.seq, l.at, l.at + c)) {
+                    kv.commit(l.seq, std::span<const std::int32_t>(l.tokens).first(static_cast<std::size_t>(l.at + c)));
+                    l.at += c;
+                }
+            } else if (l.left > 0) {
+                check(kv.prepare(l.seq, n, n + 1), "a decode step of an admitted sequence is always funded");
+                l.tokens.push_back(static_cast<std::int32_t>(rng() % 250000));
+                kv.commit(l.seq, l.tokens);
+                l.at = n + 1;
+                --l.left;
+            }
+            kv.verify();
+        }
+    }
+    for (const auto& l : live) kv.release(l.seq);
+    kv.verify();
+    const auto st = kv.stats();
+    check(st.held == 0 && st.live == 0, "everything released");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const int rounds = argc > 1 ? std::stoi(argv[1]) : 20000;
+    try {
+        scripted();
+        capacity();
+        random_rounds(rounds);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "FAIL: %s\n", e.what());
+        return 1;
+    }
+    std::printf("%s (%d failures)\n", failures ? "FAILED" : "ok", failures);
+    return failures ? 1 : 0;
+}

@@ -1,4 +1,5 @@
 #include "foxburrow/gpu_recovery.hpp"
+#include "foxburrow/llm_service.hpp"
 #include "foxburrow/stage_output_fingerprint.hpp"
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/host_tensor_allocation.hpp"
@@ -1276,6 +1277,7 @@ int main(int argc, char** argv) {
     // runners_ index by logical Gpu, dispatcher by per_gpu[i]).
     std::unordered_map<std::string, int> split_by_uuid;
     std::unordered_map<int, std::uint32_t> lanes_by_dev;   // cuda index -> parallel_stages (per-card carve)
+    std::optional<foxburrow::LlmService::Settings> llm_card;
 
     // Discover native CUDA indices, then match enabled cards by UUID below.
     // Never construct or accept an environment-based visibility mask.
@@ -1304,6 +1306,20 @@ int main(int argc, char** argv) {
             }
             if (!it->second->enabled) {
                 spdlog::info("device {} ({}): [GPU-...] enabled=false, skipping", i, uuid);
+                continue;
+            }
+            // An LLM card runs nothing else (LLM_DESIGN §4.1): it is held out
+            // of the image scheduler and owned by the LLM service.
+            if (!ini.llm.name.empty() && it->second->pinned_models.count(ini.llm.name)) {
+                if (llm_card) {
+                    spdlog::error("device {} ({}): a second card pins '{}'; one LLM card per burrow for now",
+                                  i, uuid, ini.llm.name);
+                    return 1;
+                }
+                llm_card = foxburrow::LlmService::Settings{ini.llm.name, ini.llm.dir, ini.llm.api_key, i,
+                                                           it->second->llm_slots, it->second->llm_context,
+                                                           ini.llm.step_tokens};
+                spdlog::info("device {} ({}): LLM card for '{}'", i, uuid, ini.llm.name);
                 continue;
             }
             // Expand into parallel_stages logical lanes (default 1). N torch::Device
@@ -2641,6 +2657,7 @@ int main(int argc, char** argv) {
             } catch (...) {}
         };
         foxburrow::register_reload_handler({});
+        foxburrow::LlmService::stop();
         driver.stop();
         // Background fp8 weight-cache writes outlive the stage that started
         // them -- 3.2 GB takes a second or two -- and driver.stop() only
@@ -2696,12 +2713,23 @@ int main(int argc, char** argv) {
     // A bad [server] address or a port held by a LIVE process throws out of
     // the constructor (std::runtime_error / boost::system_error); uncaught
     // that was a FATAL terminate report and exit 134 for a config problem.
+    // The LLM card loads in the background; its routes answer "loading" until then.
+    if (llm_card) {
+        if (llm_card->api_key.empty()) {
+            spdlog::warn("llm: [llm] api_key is empty, so '{}' is NOT served (the /api/v1/llm routes need a key)",
+                         llm_card->name);
+            llm_card.reset();
+        } else {
+            foxburrow::LlmService::start(*llm_card);
+        }
+    }
     std::optional<foxburrow::HttpServer> server_opt;
     try {
         server_opt.emplace(dispatcher, bus,
                            static_cast<uint16_t>(port), io_threads,
                            ini.server.api_token,
-                           ini.server.address);
+                           ini.server.address,
+                           llm_card ? llm_card->slots : 0);
     } catch (const std::exception& e) {
         spdlog::error("HTTP server failed to start on {}:{}: {}",
                       ini.server.address, port, e.what());

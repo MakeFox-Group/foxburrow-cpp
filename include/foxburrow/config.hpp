@@ -1243,6 +1243,10 @@ struct GpuConfig {
     // running small SDXL checkpoints) and whose single-stream utilisation is
     // low. Clamped to >= 1 at load.
     int parallel_stages = 1;
+    // An LLM card (one that pins the [llm] model): the most tokens one
+    // conversation may hold on it, and its sequence slots (LLM_DESIGN §4.4, §5.2).
+    std::int64_t llm_context = 65536;
+    int llm_slots = 32;
 };
 
 // Per-family default VAE overrides. Each entry is either a bare stem
@@ -1267,8 +1271,19 @@ struct VAEConfig {
     std::string embedded_dtype   = "bf16";
 };
 
+// [llm] — the language model this burrow serves on cards whose GPU section
+// pins it (`pinned = <name>`, LLM_DESIGN §4.1). Without an api_key the
+// /api/v1/llm routes are not served, and the burrow says so at startup.
+struct LlmConfig {
+    std::string name;                  // the model id clients send and the card pins
+    std::filesystem::path dir;         // checkpoint directory
+    std::string api_key;               // required; header only (Authorization: Bearer)
+    std::int64_t step_tokens = 2048;   // most new tokens one engine step reads
+};
+
 struct Config {
     ServerConfig     server;
+    LlmConfig        llm;
     DirsConfig       dirs;
     TokenizersConfig tokenizers;
     CachesConfig     caches;

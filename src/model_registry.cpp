@@ -210,6 +210,16 @@ std::optional<ModelKind> cached_kind(std::string_view token) {
     return std::nullopt;
 }
 
+// A file version's stamp (FileVersion::token: device, inode, size, mtime, ctime) without its device. A
+// dataset mounted again is given another st_dev (every ZFS dataset after a reboot: maltose's LoRA library
+// went from 77 to 78 on 2026-10-16), and nothing about its files changed with it. Inode, size, mtime and
+// ctime still tell the same file, unwritten since (ctime moves on any write or replacement); a different
+// file at the same path in the same folder cannot keep all four.
+std::string_view stamp_without_device(std::string_view token) {
+    const auto colon = token.find(':');
+    return colon == std::string_view::npos ? token : token.substr(colon + 1);
+}
+
 FpRow fingerprint_row(const ModelEntry& e) {
     FpRow row;
     row.file = e.path.filename().string();
@@ -1754,9 +1764,15 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             const bool size_mtime_match =
                 row && row->size == e->size_bytes && row->mtime_ns == e->mtime_ns;
             auto vit = row ? row->extras.find("v") : decltype(row->extras.find("v")){};
+            const auto fvit = row ? row->extras.find("file_version") : decltype(row->extras.find("file_version")){};
+            const std::string current_stamp = e->file_version->token();
+            const bool stamp_exact = row && fvit != row->extras.end() && fvit->second == current_stamp;
+            // The same file on a dataset mounted again (only the device moved): the digest stands, and
+            // the row is stamped with the device it has now (below, on a full hit).
+            const bool remounted = row && fvit != row->extras.end() && !stamp_exact &&
+                stamp_without_device(fvit->second) == stamp_without_device(current_stamp);
             const bool schema_ok = row && vit != row->extras.end() && vit->second == "3" &&
-                row->extras.contains("file_version") &&
-                row->extras.at("file_version") == e->file_version->token();
+                (stamp_exact || remounted);
 
             // MIGRATE v2 ROWS, DO NOT DISCARD THEM.
             //
@@ -1846,11 +1862,12 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                                      de.path().string(), why != row->extras.end() ? why->second
                                          : std::string("reason not recorded"));
                     }
-                    // Stamp the upgrade. ONLY on this branch: when the entry
+                    // Stamp the upgrade (a v2 row, or a row of a dataset since
+                    // mounted again). ONLY on this branch: when the entry
                     // is not fully cached it goes on to process_entry, which
                     // writes a complete v3 row itself, and writing here too
                     // would append a second line for the same file.
-                    if (migrate) cache->put(fingerprint_row(*e));
+                    if (migrate || remounted) cache->put(fingerprint_row(*e));
                     // ANNOUNCE IT NOW. A cache hit is Ready the instant it is
                     // scanned, but only process_entry ever published
                     // ModelReady, so a connected bot learned nothing about a

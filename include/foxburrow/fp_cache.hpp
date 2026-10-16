@@ -6,6 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace foxburrow {
@@ -42,6 +43,14 @@ public:
 
     // Add or update a row. Writes one line to disk immediately (append).
     void put(const FpRow& row);
+
+    // put(), carrying over from the row already held for the same bytes (an
+    // equal, non-empty sha256) every extra whose name starts with keep_prefix
+    // and that `row` does not set itself. For a writer that owns only some of
+    // a row's fields: rewriting its own must not drop what another writer
+    // stored against the same content. Done under the one lock, so a
+    // set_extra racing the rewrite is either carried over or lands after it.
+    void put_keeping(const FpRow& row, std::string_view keep_prefix);
 
     // Update a single extra value on an existing entry (or create it if needed).
     void set_extra(const std::string& filename, const std::string& key,

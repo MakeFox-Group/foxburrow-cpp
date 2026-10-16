@@ -1871,18 +1871,18 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     // writes a complete v3 row itself, and writing here too
                     // would append a second line for the same file.
                     //
-                    // Onto the row as it is, not a fresh one: fingerprint_row
-                    // knows only the registry's own fields, and the row also
-                    // carries what others stored for the same bytes -- the
-                    // dispatcher's SDXL payload digests, an Unknown's "why".
-                    // A fresh row dropped those on every remount, so every
-                    // reboot cost each checkpoint its digests and sent each
-                    // Unknown back through a header read.
+                    // fingerprint_row knows only the registry's fields, so the
+                    // row as written lacked an Unknown's "why" and the
+                    // dispatcher's SDXL payload digests: every reboot cost each
+                    // checkpoint its digests and sent each Unknown back through
+                    // a header read. The reason is carried over here, the
+                    // digests by put_keeping.
                     if (migrate || remounted) {
-                        FpRow stamped = *row;
-                        for (auto& [key, value] : fingerprint_row(*e).extras)
-                            stamped.extras[key] = std::move(value);
-                        cache->put(stamped);
+                        FpRow stamped = fingerprint_row(*e);
+                        if (e->kind == ModelKind::Unknown)
+                            if (const auto why = row->extras.find("why"); why != row->extras.end())
+                                stamped.extras["why"] = why->second;
+                        cache->put_keeping(stamped, kContentExtraPrefix);
                     }
                     // ANNOUNCE IT NOW. A cache hit is Ready the instant it is
                     // scanned, but only process_entry ever published
@@ -1971,9 +1971,9 @@ void ModelRegistry::hasher_loop() {
             // timeout instead. Whatever is dropped here (from the walk, the
             // watcher, a rename or a retry) has no row at its current
             // version, so the next start's walk queues it again. A file a
-            // hasher is already in is finished first: the full hash has no
-            // cancel point, so the join waits out at most one file per
-            // hasher.
+            // hasher is already in is abandoned within one 8 MiB read of
+            // its full hash (process_entry) and left Hashing, unwritten, to
+            // the same next walk.
             if (stopping_) return;
             e = std::move(queue_.front());
             queue_.pop_front();
@@ -2264,14 +2264,17 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         if (work.sha256.empty()) {
             // Polled once per 8 MiB read, so a shutdown is not held behind a
             // multi-GB file on slow storage.
-            const auto stopping = [this](std::uintmax_t, std::uintmax_t) {
-                return !stopping_.load(std::memory_order_acquire);
+            bool cut_off = false;
+            const auto stopping = [this, &cut_off](std::uintmax_t, std::uintmax_t) {
+                cut_off = stopping_.load(std::memory_order_acquire);
+                return !cut_off;
             };
             const auto hashes = compute_safetensors_hashes(work.path, 8 * 1024 * 1024, stopping);
             // Cut off by shutdown: no verdict on the file, so nothing is
             // marked failed or withdrawn from the bots. The next start finds
-            // no row at this version and hashes it again.
-            if (!hashes && stopping_.load(std::memory_order_acquire)) return;
+            // no row at this version and hashes it again. A read that failed
+            // on its own is still a failure, whenever it happened.
+            if (cut_off) return;
             if (!hashes || hashes->sha256_full.empty() || hashes->file_version != *before)
                 throw std::runtime_error("full content hashing failed");
             work.sha256 = hashes->sha256_full;
@@ -2308,7 +2311,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         // Disk persistence and notifications use the committed snapshot, never
         // mutable ModelEntry fields. A later move/replacement makes this row's
         // version stale, so it cannot authorize a different file after restart.
-        if (cache) cache->put(row);
+        // Kept: the payload digests, when the bytes hashed the same (a header
+        // re-read for a classifier bump, or a re-hash of an unchanged file).
+        if (cache) cache->put_keeping(row, kContentExtraPrefix);
         if (EventBus* bus = bus_.load(std::memory_order_acquire))
             bus->publish(ModelReady{work.name, work.path.string()});
         publish_name_promotions(promoted);

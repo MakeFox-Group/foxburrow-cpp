@@ -169,6 +169,18 @@ void FpCache::put(const FpRow& row) {
     append_line_locked(row);
 }
 
+void FpCache::put_keeping(const FpRow& row, std::string_view keep_prefix) {
+    std::lock_guard lock(mu_);
+    FpRow merged = row;
+    const auto old = rows_.find(row.file);
+    if (old != rows_.end() && !row.sha256.empty() && old->second.sha256 == row.sha256) {
+        for (const auto& [key, value] : old->second.extras)
+            if (key.starts_with(keep_prefix)) merged.extras.emplace(key, value);
+    }
+    rows_[merged.file] = merged;
+    append_line_locked(merged);
+}
+
 void FpCache::rewrite_all_locked() {
     std::error_code ec;
     std::filesystem::create_directories(dir_, ec);

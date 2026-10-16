@@ -366,6 +366,13 @@ public:
     // .fpcache (the same store sha256 / predict live in). Used to persist the
     // §7.6.2 per-component payload hashes so a cold reload / restart reads them
     // instead of recomputing. Keyed by basename within the file's directory.
+    //
+    // Their names start with kContentExtraPrefix and carry the file's content
+    // digest, so they hold for as long as its bytes do. The registry rewrites
+    // a row's own fields on a re-stamp, a re-read or a re-hash; extras under
+    // this prefix are kept across that while the sha256 is unchanged, and any
+    // other old extra is dropped.
+    static constexpr std::string_view kContentExtraPrefix = "fox_pl_full_v2_";
     std::optional<std::string> file_extra(const std::filesystem::path& file,
                                           const std::string& key);
     void set_file_extra(const std::filesystem::path& file,

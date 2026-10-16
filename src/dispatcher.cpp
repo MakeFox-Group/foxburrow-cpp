@@ -848,7 +848,7 @@ namespace {
 // sampled payloads. Distinct load dtypes have separate entries; names and
 // timestamps do not authorize reuse of component bytes.
 std::string payload_key(const char* comp, c10::ScalarType dt, const std::string& ctag) {
-    return std::string("fox_pl_full_v2_") + comp + "_" + std::to_string(static_cast<int>(dt))
+    return std::string(ModelRegistry::kContentExtraPrefix) + comp + "_" + std::to_string(static_cast<int>(dt))
          + "_" + ctag;
 }
 SDXLCheckpointPayloads read_cached_payloads(ModelRegistry& reg,

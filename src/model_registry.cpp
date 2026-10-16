@@ -1949,7 +1949,12 @@ void ModelRegistry::hasher_loop() {
         {
             std::unique_lock lock(q_mu_);
             q_cv_.wait(lock, [&]{ return stopping_ || !queue_.empty(); });
-            if (stopping_ && queue_.empty()) return;
+            // Stop with work still queued. Waiting for an empty queue made
+            // shutdown hash the whole backlog first — a re-hash of the LoRA
+            // tier is days of work, so systemd killed the daemon at its stop
+            // timeout instead. Whatever is left is found again by the next
+            // start's discovery walk; nothing is lost by dropping it here.
+            if (stopping_) return;
             e = std::move(queue_.front());
             queue_.pop_front();
         }

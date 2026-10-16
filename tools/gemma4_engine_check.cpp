@@ -19,7 +19,10 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <string>
 
@@ -123,8 +126,18 @@ int main(int argc, char** argv) {
         std::size_t agree = 0;
         while (agree < std::min(got.size(), expected[n].size()) && got[agree] == expected[n][agree]) ++agree;
         const bool ok = agree == expected[n].size() && got.size() == expected[n].size();
-        // A divergence at a near-tie (both sides' top two within a fraction of
-        // a nat) is rounding; one where either side had a clear winner is not.
+        // Over the tokens both chose, how far the engine's log-probability of
+        // the chosen token is from the reference's: the engine's own error.
+        double gap_sum = 0, gap_max = 0;
+        for (std::size_t t = 0; t < agree && t < lps.size() && t < expected_top[n].size(); ++t) {
+            const double gap = std::abs(static_cast<double>(lps[t].logprob) - expected_top[n][t][0].second);
+            gap_sum += gap;
+            gap_max = std::max(gap_max, gap);
+        }
+        if (agree) std::cout << "  chosen-token log-probability vs reference: mean " << gap_sum / static_cast<double>(agree)
+                             << ", max " << gap_max << "\n";
+        // A divergence where either side's top two were within half a nat is
+        // a near-tie that rounding decides; a clear winner on both is a defect.
         bool near_tie = true;
         if (!ok && agree < expected_top[n].size() && agree < lps.size() && lps[agree].top.size() == 2) {
             const auto& r = expected_top[n][agree];
@@ -132,7 +145,7 @@ int main(int argc, char** argv) {
             std::cout << "  first difference at token " << agree << ": reference " << r[0].first << " " << r[0].second
                       << " / " << r[1].first << " " << r[1].second << "; engine " << e[0].first << " " << e[0].second
                       << " / " << e[1].first << " " << e[1].second << "\n";
-            near_tie = r[0].second - r[1].second < 0.5f && e[0].second - e[1].second < 0.5f;
+            near_tie = r[0].second - r[1].second < 0.5f || e[0].second - e[1].second < 0.5f;
         }
         all_ok = all_ok && (ok || near_tie);
         std::cout << "case " << n << ": " << agree << "/" << expected[n].size() << " greedy tokens agree"

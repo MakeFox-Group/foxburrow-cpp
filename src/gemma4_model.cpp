@@ -382,8 +382,14 @@ torch::Tensor rms_norm(const torch::Tensor& x, const torch::Tensor& weight, doub
 }
 
 torch::Tensor linear(const torch::Tensor& x, const Linear& l, bool fast) {
-    if (fast && l.int4() && x.dim() == 2 && x.size(0) <= kGemvMaxTokens)
-        return int4_gemv(x.contiguous(), l.packed, l.scales);
+    if (fast && l.int4() && x.dim() == 2 && x.size(0) <= kGemvChunkTokens) {
+        const auto xc = x.contiguous();
+        if (xc.size(0) <= kGemvMaxTokens) return int4_gemv(xc, l.packed, l.scales);
+        std::vector<torch::Tensor> parts;
+        for (std::int64_t r = 0; r < xc.size(0); r += kGemvMaxTokens)
+            parts.push_back(int4_gemv(xc.narrow(0, r, std::min(kGemvMaxTokens, xc.size(0) - r)), l.packed, l.scales));
+        return torch::cat(parts, 0);
+    }
     return torch::matmul(x, (l.int4() ? dequantize_int4(l.packed, l.scales) : l.dense).t());
 }
 
@@ -414,9 +420,10 @@ torch::Tensor global_inv_freq(const TextConfig& c, torch::Device device) {
 
 torch::Tensor embed(const Weights& w, const torch::Tensor& ids) {
     const auto rows = dequantize_int4(w.embed.packed.index_select(0, ids), w.embed.scales.index_select(0, ids));
-    // sqrt(hidden), rounded to the weight dtype first, as the reference does.
-    const auto scale = torch::tensor(std::sqrt(static_cast<double>(w.config.hidden)),
-                                     torch::TensorOptions().dtype(torch::kBFloat16).device(rows.device()));
+    // sqrt(hidden), rounded to the weight dtype first, as the reference does
+    // (53.0 for 2816). A scalar, not a tensor: no host-to-card copy, so the
+    // step can be captured in a CUDA graph.
+    const double scale = static_cast<float>(c10::BFloat16(static_cast<float>(std::sqrt(static_cast<double>(w.config.hidden)))));
     return rows * scale;
 }
 
@@ -434,10 +441,17 @@ torch::Tensor experts(const Weights& w, const Layer& L, const torch::Tensor& res
     top_w = top_w * L.per_expert_scale.index_select(0, top_i.reshape(-1)).reshape(top_i.sizes()).to(torch::kFloat32);
 
     const auto u = rms_norm(residual, L.pre_ffw_norm_2, c.rms_eps);
-    if (fast && residual.size(0) <= kGemvMaxTokens) {
+    if (fast && residual.size(0) <= kGemvChunkTokens) {
         // Few tokens: every (token, slot) pair on the card, no host round trip.
-        return int4_experts(u.contiguous(), top_i.contiguous(), top_w.contiguous(), L.experts_gate_up_packed,
-                            L.experts_gate_up_scales, L.experts_down_packed, L.experts_down_scales);
+        const auto uc = u.contiguous(), ic = top_i.contiguous(), wc = top_w.contiguous();
+        std::vector<torch::Tensor> parts;
+        for (std::int64_t r = 0; r < uc.size(0); r += kGemvMaxTokens) {
+            const auto n = std::min(kGemvMaxTokens, uc.size(0) - r);
+            parts.push_back(int4_experts(uc.narrow(0, r, n), ic.narrow(0, r, n), wc.narrow(0, r, n),
+                                         L.experts_gate_up_packed, L.experts_gate_up_scales,
+                                         L.experts_down_packed, L.experts_down_scales));
+        }
+        return parts.size() == 1 ? parts[0] : torch::cat(parts, 0);
     }
     auto out = torch::zeros({residual.size(0), residual.size(1)}, residual.options().dtype(torch::kFloat32));
     const auto flat = top_i.reshape(-1).to(torch::kCPU);
@@ -473,6 +487,8 @@ torch::Tensor feed_forward(const Weights& w, const Layer& L, const torch::Tensor
 
 torch::Tensor logits(const Weights& w, const torch::Tensor& hidden) {
     const auto& c = w.config;
+    // A step whose prompt chunks all end mid-prompt samples nothing.
+    if (hidden.size(0) == 0) return torch::empty({0, c.vocab}, hidden.options().dtype(torch::kFloat32));
     // A few rows (decode): the int4 table read once, in registers.
     if (hidden.is_cuda() && hidden.size(0) <= kGemvMaxTokens) {
         const auto out = int4_gemv(hidden.to(torch::kBFloat16).contiguous(), w.embed.packed, w.embed.scales, true);

@@ -113,23 +113,41 @@ public:
 private:
     struct Sequence;
     struct StepBatch;
+    struct DecodeGraph;
     const Weights& w_;
     const Gemma4Tokenizer& tok_;
     EngineConfig config_;
     KvManager kv_;
+    // config.pages pages for the manager, then one scratch page the padding
+    // rows of a captured decode step write into.
     torch::Tensor pool_;
     torch::Tensor sliding_inv_freq_, global_inv_freq_;
     std::array<LayerSlot, 30> slots_;
+
+    // Decode steps of up to kGemvMaxTokens sequences replay a CUDA graph
+    // captured per batch bucket at startup, over these static inputs. Row
+    // `config.slots` of the page tables is the padding rows' scratch row.
+    std::vector<std::unique_ptr<DecodeGraph>> graphs_;
+    torch::Tensor g_tokens_, g_positions64_, g_positions_, g_rows_, g_visible_, g_sample_, g_tables_;
+    std::int64_t table_pages_ = 0;
+    std::vector<std::int32_t> host_tables_;
+    void capture_graphs();
 
     std::mutex mu_;
     std::condition_variable cv_;
     std::vector<std::unique_ptr<Sequence>> incoming_;
     std::vector<std::unique_ptr<Sequence>> running_;
     bool stopping_ = false;
+    bool captured_ = false;
     std::thread thread_;
+
+    // One sequence's share of a step: tokens [from, to), sampled after if `sample`.
+    struct Part { Sequence* s; std::int64_t from, to; bool sample; };
 
     void loop();
     bool step();
+    StepBatch build_batch(const std::vector<Part>& parts);
+    torch::Tensor replay(const std::vector<Part>& decodes);
     torch::Tensor forward(const StepBatch& batch);
     // Sample the sequence's next token from its logits row and deliver it;
     // true when the sequence is finished.

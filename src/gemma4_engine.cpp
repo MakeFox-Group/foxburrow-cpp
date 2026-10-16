@@ -1,8 +1,10 @@
 #include "foxburrow/gemma4_engine.hpp"
 
 #include "foxburrow/gemma4_attention.hpp"
+#include "foxburrow/gemma4_gemv.hpp"
 #include "foxburrow/gemma4_ops.hpp"
 
+#include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
@@ -64,16 +66,50 @@ struct Engine::StepBatch {
     torch::Tensor sample_rows;          // int64 [S]
 };
 
+// One captured decode step for a batch bucket: replaying it runs the whole
+// forward of `batch` tokens in one launch.
+struct Engine::DecodeGraph {
+    std::int64_t batch = 0;
+    at::cuda::CUDAGraph graph;
+    torch::Tensor logits;   // [batch, vocab], written by every replay
+};
+
+namespace {
+constexpr std::int64_t kGraphBuckets[] = {1, 2, 4, 8, 16};
+}
+
 Engine::Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineConfig config)
     : w_(weights), tok_(tokenizer), config_(config),
       kv_(KvLimits{config.pages, config.slots, config.context, config.step_tokens, weights.config.window}),
       slots_(layer_slots(weights.config.global_layer)) {
     const auto device = w_.final_norm.device();
-    pool_ = torch::empty({config_.pages, kLayersPerGroup, kRegion},
+    pool_ = torch::empty({config_.pages + 1, kLayersPerGroup, kRegion},
                          torch::TensorOptions().dtype(torch::kBFloat16).device(device));
     sliding_inv_freq_ = ops::sliding_inv_freq(w_.config, device);
     global_inv_freq_ = ops::global_inv_freq(w_.config, device);
+
+    // The captured steps' static inputs. Padding rows sit in row `slots` of
+    // the page tables, every entry of which is the scratch page.
+    table_pages_ = (config_.context + kSlidingPageTokens - 1) / kSlidingPageTokens;
+    const auto i64 = torch::TensorOptions().dtype(torch::kInt64).device(device);
+    const auto i32 = torch::TensorOptions().dtype(torch::kInt32).device(device);
+    g_tokens_ = torch::zeros({kGemvMaxTokens}, i64);
+    g_positions64_ = torch::zeros({kGemvMaxTokens}, i64);
+    g_positions_ = torch::zeros({kGemvMaxTokens}, i32);
+    g_rows_ = torch::full({kGemvMaxTokens}, config_.slots, i32);
+    g_visible_ = torch::zeros({kGemvMaxTokens}, i32);
+    g_sample_ = torch::arange(kGemvMaxTokens, i64);
+    const auto rows = static_cast<std::int64_t>(config_.slots) + 1;
+    host_tables_.assign(static_cast<std::size_t>(kGroups * rows * table_pages_), -1);
+    for (int g = 0; g < kGroups; ++g)
+        std::fill_n(host_tables_.begin() + static_cast<std::ptrdiff_t>((g * rows + config_.slots) * table_pages_),
+                    table_pages_, static_cast<std::int32_t>(config_.pages));
+    g_tables_ = torch::from_blob(host_tables_.data(), {kGroups, rows, table_pages_}, torch::kInt32).to(device);
+
     thread_ = std::thread([this] { loop(); });
+    // Serve only once the decode graphs exist (or failed and are skipped).
+    std::unique_lock lock(mu_);
+    cv_.wait(lock, [&] { return captured_; });
 }
 
 Engine::~Engine() {
@@ -123,6 +159,17 @@ void Engine::loop() {
     const auto stream = c10::cuda::getStreamFromPool(true, device.index());
     const c10::cuda::CUDAStreamGuard stream_guard(stream);
     torch::NoGradGuard no_grad;
+    try {
+        capture_graphs();
+    } catch (const std::exception& e) {
+        graphs_.clear();
+        spdlog::error("gemma4 engine: decode graphs not captured, decoding without them: {}", e.what());
+    }
+    {
+        std::lock_guard lock(mu_);
+        captured_ = true;
+    }
+    cv_.notify_all();
     for (;;) {
         {
             std::unique_lock lock(mu_);
@@ -165,7 +212,6 @@ bool Engine::step() {
     });
     if (running_.empty()) return false;
 
-    struct Part { Sequence* s; std::int64_t from, to; bool sample; };
     std::vector<Part> parts;
     std::int64_t budget = config_.step_tokens;
     // Every decode first: one token each, so prompt reads never stall them.
@@ -199,7 +245,38 @@ bool Engine::step() {
     }
     if (parts.empty()) return false;
 
-    // Host-side batch.
+    // Decodes replay a captured graph; prompt chunks (and decodes beyond the
+    // largest bucket) run eagerly beside them in the same step.
+    std::vector<Part> decodes, chunks;
+    for (const auto& p : parts) (p.from >= p.s->prompt_len ? decodes : chunks).push_back(p);
+    if (graphs_.empty() || static_cast<std::int64_t>(decodes.size()) > kGemvMaxTokens) {
+        chunks.insert(chunks.begin(), decodes.begin(), decodes.end());
+        decodes.clear();
+    }
+    torch::Tensor decode_logits, chunk_logits;
+    if (!decodes.empty()) decode_logits = replay(decodes);
+    if (!chunks.empty()) chunk_logits = forward(build_batch(chunks));
+
+    std::vector<Sequence*> finished;
+    auto finish_parts = [&](const std::vector<Part>& done, const torch::Tensor& logits) {
+        std::int64_t sampled = 0;
+        for (const auto& p : done) {
+            auto& s = *p.s;
+            s.computed = p.to;
+            kv_.commit(s.slot, std::span<const std::int32_t>(s.tokens).first(static_cast<std::size_t>(s.computed)));
+            if (p.sample && emit(s, logits[sampled++])) finished.push_back(&s);
+        }
+    };
+    finish_parts(decodes, decode_logits);
+    finish_parts(chunks, chunk_logits);
+    for (auto* s : finished) kv_.release(s->slot);
+    std::erase_if(running_, [&](const std::unique_ptr<Sequence>& s) {
+        return std::find(finished.begin(), finished.end(), s.get()) != finished.end();
+    });
+    return true;
+}
+
+Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
     std::int64_t T = 0, max_pages = 1;
     for (const auto& p : parts) {
         T += p.to - p.from;
@@ -264,22 +341,86 @@ bool Engine::step() {
         batch.image_rows = to_device(image_rows, torch::kInt64);
         batch.image_embeds = torch::stack(image_parts);
     }
+    return batch;
+}
 
-    const auto logits = forward(batch);
-
-    std::int64_t sampled = 0;
-    std::vector<Sequence*> finished;
-    for (const auto& p : parts) {
-        auto& s = *p.s;
-        s.computed = p.to;
-        kv_.commit(s.slot, std::span<const std::int32_t>(s.tokens).first(static_cast<std::size_t>(s.computed)));
-        if (p.sample && emit(s, logits[sampled++])) finished.push_back(&s);
+// The captured step for the smallest bucket that holds these decodes, fed
+// through its static inputs. Padding rows read and write the scratch page.
+torch::Tensor Engine::replay(const std::vector<Part>& decodes) {
+    const auto n = static_cast<std::int64_t>(decodes.size());
+    DecodeGraph* graph = nullptr;
+    for (auto& g : graphs_) {
+        if (g->batch >= n) { graph = g.get(); break; }
     }
-    for (auto* s : finished) kv_.release(s->slot);
-    std::erase_if(running_, [&](const std::unique_ptr<Sequence>& s) {
-        return std::find(finished.begin(), finished.end(), s.get()) != finished.end();
-    });
-    return true;
+    if (!graph) throw std::logic_error("gemma4 engine: no decode graph for this batch");
+    const auto B = graph->batch;
+    std::vector<std::int64_t> tokens(static_cast<std::size_t>(B), 0), positions64(static_cast<std::size_t>(B), 0);
+    std::vector<std::int32_t> positions(static_cast<std::size_t>(B), 0), rows(static_cast<std::size_t>(B), config_.slots),
+        visible(static_cast<std::size_t>(B), 0);
+    const auto table_rows = static_cast<std::int64_t>(config_.slots) + 1;
+    for (std::int64_t i = 0; i < n; ++i) {
+        const auto& p = decodes[static_cast<std::size_t>(i)];
+        const auto& s = *p.s;
+        const auto u = static_cast<std::size_t>(i);
+        tokens[u] = s.tokens[static_cast<std::size_t>(p.from)];
+        positions64[u] = p.from;
+        positions[u] = static_cast<std::int32_t>(p.from);
+        rows[u] = s.slot;
+        visible[u] = static_cast<std::int32_t>(p.from);
+        // Copy a page-table row to the card only when it changed: a decode
+        // adds or releases a page once every 16 or 64 tokens.
+        for (int g = 0; g < kGroups; ++g) {
+            const auto& table = kv_.page_table(s.slot, g);
+            const auto base = static_cast<std::size_t>((g * table_rows + s.slot) * table_pages_);
+            auto* mirror = host_tables_.data() + base;
+            const auto used = std::min<std::size_t>(table.size(), static_cast<std::size_t>(table_pages_));
+            if (std::equal(table.begin(), table.begin() + static_cast<std::ptrdiff_t>(used), mirror)
+                && (used == static_cast<std::size_t>(table_pages_) || mirror[used] == -1))
+                continue;
+            std::copy_n(table.begin(), used, mirror);
+            std::fill(mirror + used, mirror + table_pages_, -1);
+            g_tables_[g][s.slot].copy_(torch::from_blob(mirror, {table_pages_}, torch::kInt32));
+        }
+    }
+    auto put = [&](torch::Tensor& dst, auto& v, torch::ScalarType type) {
+        dst.narrow(0, 0, B).copy_(torch::from_blob(v.data(), {B}, type));
+    };
+    put(g_tokens_, tokens, torch::kInt64);
+    put(g_positions64_, positions64, torch::kInt64);
+    put(g_positions_, positions, torch::kInt32);
+    put(g_rows_, rows, torch::kInt32);
+    put(g_visible_, visible, torch::kInt32);
+    graph->graph.replay();
+    return graph->logits.narrow(0, 0, n);
+}
+
+void Engine::capture_graphs() {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto pool = at::cuda::graph_pool_handle();
+    for (const auto B : kGraphBuckets) {
+        if (B > kGemvMaxTokens) break;
+        StepBatch b;
+        b.tokens = g_tokens_.narrow(0, 0, B);
+        b.positions64 = g_positions64_.narrow(0, 0, B);
+        b.attention.positions = g_positions_.narrow(0, 0, B);
+        b.attention.rows = g_rows_.narrow(0, 0, B);
+        b.attention.visible_end = g_visible_.narrow(0, 0, B);
+        b.attention.page_tables = g_tables_;
+        b.sample_rows = g_sample_.narrow(0, 0, B);
+        // Run once first: lazily created library handles must not be made
+        // inside the capture.
+        forward(b);
+        at::cuda::getCurrentCUDAStream().synchronize();
+        auto graph = std::make_unique<DecodeGraph>();
+        graph->batch = B;
+        // Thread-local capture: the burrow's other cards keep working meanwhile.
+        graph->graph.capture_begin(pool, cudaStreamCaptureModeThreadLocal);
+        graph->logits = forward(b);
+        graph->graph.capture_end();
+        graphs_.push_back(std::move(graph));
+    }
+    spdlog::info("gemma4 engine: {} decode graphs captured in {:.1f} s", graphs_.size(),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
 torch::Tensor Engine::forward(const StepBatch& b) {

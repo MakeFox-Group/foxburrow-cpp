@@ -219,7 +219,11 @@ def image_checks(base, key, model, encoder, check, jpeg_path):
         return call(base, key, "chat/completions", body)
 
     red = data_url(red_png(448), "image/png")
-    question = {"type": "text", "text": "What colour fills this image? Answer with one word."}
+    # Text after the image, as in a conversation: the prefix cache keeps whole
+    # 64-token pages, so an image is reusable once the page it ends in is full.
+    question = {"type": "text", "text": "Look carefully at the whole picture, every corner of it, before you answer. " * 6
+                + "What colour fills this image? Answer with one word."}
+    image_end = 4 + 1089   # <bos><|turn>user\n<|image>, then the image's 1089 soft tokens
     t0 = time.time()
     status, body = ask([{"type": "image_url", "image_url": {"url": red}}, question])
     answer = body["choices"][0]["message"]["content"] if status == 200 else body
@@ -230,7 +234,7 @@ def image_checks(base, key, model, encoder, check, jpeg_path):
     t0 = time.time()
     status, body = ask([{"type": "image_url", "image_url": {"url": red}}, question])
     cached = body["usage"]["prompt_tokens_details"]["cached_tokens"] if status == 200 else 0
-    check(status == 200 and cached >= 1089, f"same image again: {cached} tokens cached ({time.time() - t0:.2f} s)")
+    check(status == 200 and cached >= image_end, f"same image again: {cached} tokens cached ({time.time() - t0:.2f} s)")
 
     status, without = call(base, key, "tokenize", {"model": model, "messages": [{"role": "user", "content": [question]}]})
     status2, with_image = call(base, key, "tokenize", {"model": model, "messages": [
@@ -270,7 +274,7 @@ def image_checks(base, key, model, encoder, check, jpeg_path):
     check(status == 200, f"image_embeds inline -> 200 (got {status})")
     status, body = ask([part(False), question])
     cached = body["usage"]["prompt_tokens_details"]["cached_tokens"] if status == 200 else 0
-    check(status == 200 and cached >= rows, f"then by reference -> 200, {cached} tokens cached (got {status})")
+    check(status == 200 and cached >= image_end, f"then by reference -> 200, {cached} tokens cached (got {status})")
     status, body = ask([part(True, enc="0" * 64), question])
     check(status == 400 and body.get("error", {}).get("code") == "encoder_mismatch", f"another encoder -> 400 (got {status})")
     status, body = ask([part(True, digest="0" * 64), question])

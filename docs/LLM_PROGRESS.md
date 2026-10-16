@@ -269,6 +269,20 @@ thinking (reasoning_content plus the answer). Single stream: first token
   with PIL's integer blend. The vision reference (`gemma4_vision_reference.py`)
   now loads images through vLLM's own `normalize_image`/`convert_image_mode`,
   with an EXIF-rotated JPEG and a transparent PNG among the test images.
+- **Verified on the VM (2026-10-16, `dfdb8852`, daemon under systemd):**
+  - EMBED jobs claimed over the websocket (`tools/llm/gemma4_embed_check.py`):
+    all eight test images match transformers within its own bf16 error,
+    0.7 s an image end to end once the tower is warm (10.5 s the first:
+    tower load and planning); the encoder file's identity equals the one the
+    LLM card computes from its checkpoint;
+  - the endpoint (`gemma4_endpoint_smoke.py`): a red PNG answered "Red"; real
+    e621 JPEGs described correctly, the EXIF-rotated one upright; the same
+    image resent is served from the prefix cache (1,152 tokens cached, 0.14 s,
+    nothing encoded); image_embeds 409 then inline then by reference; WebP,
+    http URLs, 5 images, another encoder and a wrong sha256 refused;
+  - the hold: `[embed-hold] cuda=1 held` and `released` about 0.6 s later.
+- The test bot's local model has vision on again: it sends images as data
+  URLs, encoded on the VM's 5070.
 - Not yet: CMYK JPEG (refused), the `llm[]` status entry for the bot,
   admission holding its reservation while an encode runs (§4.3 step 4;
   encodes run before admission for now).

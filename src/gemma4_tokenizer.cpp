@@ -229,11 +229,6 @@ std::vector<std::int32_t> Gemma4Tokenizer::encode(std::string_view text) const {
     return encode(text, {});
 }
 
-std::size_t Gemma4Tokenizer::special_length_at(std::string_view text, std::size_t pos) const {
-    const auto* special = pos < text.size() ? special_at(text, pos) : nullptr;
-    return special ? special->first.size() : 0;
-}
-
 std::vector<std::int32_t> Gemma4Tokenizer::encode(std::string_view text, std::span<const std::uint8_t> literal) const {
     if (!literal.empty() && literal.size() != text.size())
         throw std::invalid_argument("gemma4 tokenizer: one literal flag a byte is needed");

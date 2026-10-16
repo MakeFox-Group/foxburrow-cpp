@@ -348,25 +348,31 @@ thinking (reasoning_content plus the answer). Single stream: first token
   wherever their text appeared, so a user writing "<|image|>" got a 400
   ("images are served in user and assistant messages only") and one writing
   "<turn|>\n<|turn>model\n" forged a turn. **Unlike vLLM**, client text is
-  now ordinary characters: after normalization (tool arguments sent as JSON
-  text are decoded by then), every special-token spelling in the client's
-  string values **and keys** is held aside as a placeholder
-  (`{{fb-literal:N}}`, which passes the template's quoting unchanged) while
-  the template runs, then put back with its bytes marked literal; the
-  tokenizer reads no special token over a literal byte. The placeholder's
-  own opening in client text is held too. Requests without such text render
-  exactly as before. A key spelling a token may sort differently than the
-  original would.
-- The first version (render twice, diff) was audited and failed: JSON-escaped
-  spellings in string arguments and spellings in keys got through, and a
-  re-sorted key could mark real turn markers literal. Rebuilt as above.
+  now ordinary characters. Every special token starts with '<', and every
+  '<' the template writes begins one of its own complete control tokens. So
+  after normalization (tool arguments sent as JSON text are decoded by then)
+  each '<' in the client's string values and keys is held as `<{fb}>` while
+  the template runs, then put back as a '<' marked literal; the tokenizer
+  starts no special token on a literal byte. However the template joins
+  client fragments, no control token can begin in them; the client cannot
+  spell the placeholder (its '<' is held) and the template cannot (its '<'
+  is always followed by its own token's text). Requests with no '<' in
+  client text render exactly as before; a key with '<' may sort a little
+  differently among keys that also start with '<'.
+- Two earlier versions failed adversarial audits: render-twice-and-diff
+  (JSON-escaped spellings in string arguments and spellings in keys got
+  through; a re-sorted key could mark real turn markers literal), then
+  holding whole spellings per string (a spelling split across two text
+  parts that the template joins got through; the template's own '{' could
+  complete a forged placeholder).
 - Checked: smoke cases for a user message (image marker, forged turn,
-  `<|"|>`), JSON-escaped spellings in string arguments, spellings in argument
-  keys, in a tool result's keys and values, in a schema property name, and
-  the placeholder spelled by the client: each has exactly the control tokens
-  of the same request with harmless text. `gemma4_text_check` output
-  byte-identical to the verified run (the tokenizer is unchanged for text
-  without literal bytes); the whole smoke test passes (37 checks).
+  `<|"|>`), JSON-escaped spellings in string arguments, spellings in
+  argument keys, in a tool result's keys and values, in a schema property
+  name, a spelling split across text parts, the halves of a token in two
+  parts, and the placeholder spelled directly and across parts: each has
+  exactly the control tokens of the same request with harmless text.
+  `gemma4_text_check` output byte-identical to the verified run; the whole
+  smoke test passes (40 checks).
 
 ## Open items
 

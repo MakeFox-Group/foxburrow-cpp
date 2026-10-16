@@ -47,6 +47,8 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
 torch::Tensor int4_experts_grouped(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
                                    const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
                                    const torch::Tensor& down_packed, const torch::Tensor& down_scales);
+// Whether experts of these widths fit int4_experts_grouped's tiles.
+bool int4_experts_grouped_fits(std::int64_t hidden, std::int64_t intermediate);
 
 // The bf16 weights of packed int32 [..., in/8] with scales bf16 [..., in/32],
 // in one launch: bit for bit what dequantize_int4's op chain gives.

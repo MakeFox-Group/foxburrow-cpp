@@ -144,7 +144,8 @@ std::size_t Weights::device_bytes() const {
 }
 
 torch::Tensor dequantize_int4(const torch::Tensor& packed, const torch::Tensor& scales) {
-    if (packed.is_cuda()) return dequantize_int4_cuda(packed.contiguous(), scales.contiguous());
+    if (packed.is_cuda() && scales.scalar_type() == torch::kBFloat16 && scales.device() == packed.device())
+        return dequantize_int4_cuda(packed.contiguous(), scales.contiguous());
     return dequantize_int4_reference(packed, scales);
 }
 
@@ -460,7 +461,7 @@ torch::Tensor experts(const Weights& w, const Layer& L, const torch::Tensor& res
         return parts.size() == 1 ? parts[0] : torch::cat(parts, 0);
     }
     // A prompt chunk: one grouped GEMM per projection, routed on the card.
-    if (fast && residual.is_cuda())
+    if (fast && residual.is_cuda() && int4_experts_grouped_fits(c.hidden, c.expert_intermediate))
         return int4_experts_grouped(u.contiguous(), top_i.contiguous(), top_w.contiguous(),
                                     L.experts_gate_up_packed, L.experts_gate_up_scales,
                                     L.experts_down_packed, L.experts_down_scales);

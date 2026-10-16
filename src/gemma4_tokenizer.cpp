@@ -221,12 +221,34 @@ const std::pair<std::string, std::int32_t>* Gemma4Tokenizer::special_at(std::str
 }
 
 std::vector<std::int32_t> Gemma4Tokenizer::encode(std::string_view text) const {
+    return encode(text, {});
+}
+
+bool Gemma4Tokenizer::spells_special(std::string_view text) const {
+    for (std::size_t pos = 0; pos < text.size(); ++pos)
+        if (special_at(text, pos)) return true;
+    return false;
+}
+
+std::size_t Gemma4Tokenizer::special_length_at(std::string_view text, std::size_t pos) const {
+    const auto* special = pos < text.size() ? special_at(text, pos) : nullptr;
+    return special ? special->first.size() : 0;
+}
+
+std::vector<std::int32_t> Gemma4Tokenizer::encode(std::string_view text, std::span<const std::uint8_t> literal) const {
+    if (!literal.empty() && literal.size() != text.size())
+        throw std::invalid_argument("gemma4 tokenizer: one literal flag a byte is needed");
     std::vector<std::int32_t> out;
     out.reserve(text.size() / 3 + 8);
     std::size_t start = 0;
     for (std::size_t pos = 0; pos < text.size(); ++pos) {
         const auto* special = special_at(text, pos);
         if (!special) continue;
+        if (!literal.empty()
+            && std::any_of(literal.begin() + static_cast<std::ptrdiff_t>(pos),
+                           literal.begin() + static_cast<std::ptrdiff_t>(pos + special->first.size()),
+                           [](std::uint8_t flag) { return flag != 0; }))
+            continue;
         encode_plain(text.substr(start, pos - start), out);
         out.push_back(special->second);
         pos += special->first.size() - 1;

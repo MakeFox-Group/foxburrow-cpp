@@ -68,6 +68,14 @@ public:
     // The whole HF pipeline: special tokens wherever their text appears, BPE
     // for everything between them.
     std::vector<std::int32_t> encode(std::string_view text) const;
+    // The same, except that no special token is read over a byte marked in
+    // `literal` (one flag a byte of `text`, or empty for none): a client's
+    // text spelling "<|image|>" or "<turn|>" stays ordinary characters.
+    std::vector<std::int32_t> encode(std::string_view text, std::span<const std::uint8_t> literal) const;
+    // Whether `text` spells any special token.
+    bool spells_special(std::string_view text) const;
+    // The length of the special token spelled at `pos` of `text`, or 0.
+    std::size_t special_length_at(std::string_view text, std::size_t pos) const;
     // Appends the ids of `text`, which the caller guarantees holds no special
     // token text (or wants any such text read as ordinary characters).
     void encode_plain(std::string_view text, std::vector<std::int32_t>& out) const;

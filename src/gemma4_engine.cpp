@@ -406,6 +406,8 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
     }
 
     const auto device = w_.final_norm.device();
+    // From pageable memory a non-blocking copy is staged before it returns, so
+    // the host vectors may go away at once (not so from pinned memory).
     auto to_device = [&](auto& v, torch::ScalarType type) {
         return torch::from_blob(v.data(), {static_cast<std::int64_t>(v.size())}, type).to(device, true);
     };

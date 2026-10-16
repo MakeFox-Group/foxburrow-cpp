@@ -397,6 +397,10 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
     return out;
 }
 
+bool int4_experts_grouped_fits(std::int64_t hidden, std::int64_t intermediate) {
+    return intermediate % (kBN / 2) == 0 && hidden % kBN == 0 && hidden % kBK == 0 && intermediate % kBK == 0;
+}
+
 torch::Tensor int4_experts_grouped(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
                                    const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
                                    const torch::Tensor& down_packed, const torch::Tensor& down_scales) {
@@ -413,7 +417,7 @@ torch::Tensor int4_experts_grouped(const torch::Tensor& x, const torch::Tensor& 
             && down_packed.sizes() == torch::IntArrayRef({E, H, I / 8}) && down_packed.is_contiguous()
             && down_scales.sizes() == torch::IntArrayRef({E, H, I / 32}) && down_scales.is_contiguous(),
             "expert stacks have unexpected shapes");
-    require(I % (kBN / 2) == 0 && H % kBN == 0 && H % kBK == 0 && I % kBK == 0, "expert widths do not fit the tiles");
+    require(int4_experts_grouped_fits(H, I), "expert widths do not fit the tiles");
     const auto P = M * top_k;
     auto out = torch::empty({M, H}, x.options());
     if (M == 0) return out;
@@ -458,7 +462,8 @@ torch::Tensor dequantize_int4_cuda(const torch::Tensor& packed, const torch::Ten
     auto scale_sizes = sizes;
     scale_sizes.back() = sizes.back() / 4;
     require(sizes.back() % 4 == 0 && scales.scalar_type() == torch::kBFloat16 && scales.is_contiguous()
-            && scales.sizes() == torch::IntArrayRef(scale_sizes), "scales must be contiguous bf16 [..., in/32]");
+            && scales.device() == packed.device() && scales.sizes() == torch::IntArrayRef(scale_sizes),
+            "scales must be contiguous bf16 [..., in/32] on the same card");
     sizes.back() *= 8;
     auto out = torch::empty(sizes, scales.options());
     const auto words = packed.numel();

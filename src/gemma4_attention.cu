@@ -20,7 +20,9 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
+#include <cstdint>
 #include <stdexcept>
 
 namespace foxburrow::gemma4 {
@@ -224,7 +226,7 @@ struct Flash {
     static constexpr int KV_BYTES = N * D * 2;
     static constexpr int S_BYTES = DPARTS * M * SP * 4;
     static constexpr int P_BYTES = M * PP * 2;
-    static constexpr int META_BYTES = M * 4 * 4;
+    static constexpr int META_BYTES = M * 4 * 4 + N * 4;   // per row lo, hi, alpha, l; per key: present
     // Q | K (S and P once QK^T is done) | V (n for a global layer) | row metadata
     static constexpr int SMEM = Q_BYTES + 2 * KV_BYTES + META_BYTES;
     static_assert(ITEMS % WARPS == 0, "QK items must divide over the warps");
@@ -248,6 +250,7 @@ struct FlashArgs {
     const __nv_bfloat16* k_norm;   // global layers
     const float* inv_freq;         // global layers
     int T, group, slot, table_rows, table_pages, window, splits;
+    int device;                    // host side: the card the launch runs on
 };
 
 template <bool kGlobal, int MT, int N>
@@ -264,6 +267,7 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
     auto* row_hi = row_lo + M;
     auto* row_alpha = reinterpret_cast<float*>(row_hi + M);
     auto* row_l = row_alpha + M;
+    auto* key_present = reinterpret_cast<int*>(row_l + M);   // the KV tile's keys that were read
 
     const int tile = blockIdx.x, kvh = blockIdx.y, split = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -321,7 +325,13 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
     for (int kt = kb; kt < ke; ++kt) {
         const int key0 = kt * N;
         // Keys outside the tile's range are zero, never read: a page there
-        // may already belong to another sequence.
+        // may already belong to another sequence. A key without a page is
+        // masked as well as zeroed (never expected: the KV manager holds every
+        // page of a step's range).
+        for (int j = tid; j < N; j += F::THREADS) {
+            const int key = key0 + j;
+            key_present[j] = key >= lo_t && key <= hi_t && table[key / F::PAGE] >= 0;
+        }
         for (int c = tid; c < N * (D / 8); c += F::THREADS) {
             const int j = c / (D / 8), ch = c % (D / 8);
             const int key = key0 + j;
@@ -402,7 +412,7 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
                 float s = 0.f;
                 for (int dp = 0; dp < F::DPARTS; ++dp) s += ss[(dp * M + srow) * F::SP + j];
                 const int key = key0 + j;
-                s = key >= lo && key <= hi ? s * kLog2e : -INFINITY;
+                s = key >= lo && key <= hi && key_present[j] ? s * kLog2e : -INFINITY;
                 sv2[k] = s;
                 mx = fmaxf(mx, s);
             }
@@ -523,6 +533,14 @@ void check_pool(const torch::Tensor& pool) {
 const __nv_bfloat16* bf(const torch::Tensor& t) { return reinterpret_cast<const __nv_bfloat16*>(t.data_ptr<at::BFloat16>()); }
 __nv_bfloat16* bf_mut(torch::Tensor& t) { return reinterpret_cast<__nv_bfloat16*>(t.data_ptr<at::BFloat16>()); }
 
+// Keys a KV tile, by kernel: decode and prompt, sliding and global.
+constexpr int kSlidingDecodeN = 32, kSlidingPromptN = 32, kGlobalDecodeN = 16, kGlobalPromptN = 32;
+// The most shared memory any of the four kernels takes.
+constexpr int kMaxSmem = std::max({Flash<false, 1, kSlidingDecodeN>::SMEM,
+                                   Flash<false, kSlidingTileTokens, kSlidingPromptN>::SMEM,
+                                   Flash<true, 1, kGlobalDecodeN>::SMEM,
+                                   Flash<true, kGlobalTileTokens, kGlobalPromptN>::SMEM});
+
 // Splits of each tile's key range so the launch fills the card about twice.
 int splits_for(std::int64_t blocks) {
     const std::int64_t target = 2 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
@@ -533,11 +551,14 @@ int splits_for(std::int64_t blocks) {
 template <bool kGlobal, int MT, int N>
 void launch_flash(FlashArgs a, std::int64_t tiles) {
     using F = Flash<kGlobal, MT, N>;
-    static const bool configured = [] {
+    // The shared-memory opt-in is per card: set once on each.
+    static std::atomic<std::uint64_t> configured{0};
+    const int device = a.device;
+    if (device >= 64) throw std::out_of_range("gemma4 attention: card index past 63");
+    if (!(configured.load(std::memory_order_acquire) & (1ull << device))) {
         C10_CUDA_CHECK(cudaFuncSetAttribute(flash_kernel<kGlobal, MT, N>, cudaFuncAttributeMaxDynamicSharedMemorySize, F::SMEM));
-        return true;
-    }();
-    (void)configured;
+        configured.fetch_or(1ull << device, std::memory_order_acq_rel);
+    }
     flash_kernel<kGlobal, MT, N><<<dim3(static_cast<unsigned>(tiles), F::KV, static_cast<unsigned>(a.splits)), F::THREADS,
                                    F::SMEM, at::cuda::getCurrentCUDAStream()>>>(a);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -570,6 +591,7 @@ torch::Tensor flash(const torch::Tensor& q, const torch::Tensor& pool, int group
     a.table_rows = static_cast<int>(step.page_tables.size(1));
     a.table_pages = static_cast<int>(step.page_tables.size(2));
     a.window = window;
+    a.device = q.device().index();
     a.splits = splits_for(n * KV);
     torch::Tensor part_o, part_lse;
     if (a.splits > 1) {
@@ -615,7 +637,7 @@ void check_global(const torch::Tensor& q, const torch::Tensor& pool, const torch
 bool attention_tensor_cores_supported(const torch::Device& device) {
     if (!device.is_cuda()) return false;
     const auto* props = at::cuda::getDeviceProperties(device.index());
-    return props->major >= 8 && props->sharedMemPerBlockOptin >= static_cast<std::size_t>(Flash<true, kGlobalTileTokens, 32>::SMEM);
+    return props->major >= 8 && props->sharedMemPerBlockOptin >= static_cast<std::size_t>(kMaxSmem);
 }
 
 std::vector<std::int32_t> attention_tiles(const std::vector<std::pair<std::int32_t, std::int32_t>>& runs, int per_tile) {
@@ -663,7 +685,8 @@ torch::Tensor attention_sliding(const torch::Tensor& q, const torch::Tensor& poo
     check_sliding(q, pool, step);
     if (!attention_tensor_cores_supported(q.device())) return attention_sliding_reference(q, pool, group, slot, step, window);
     const c10::cuda::CUDAGuard guard(pool.device());
-    return flash<false, 32, kSlidingTileTokens, 32>(q, pool, group, slot, step, window, torch::Tensor(), torch::Tensor());
+    return flash<false, kSlidingDecodeN, kSlidingTileTokens, kSlidingPromptN>(q, pool, group, slot, step, window,
+                                                                               torch::Tensor(), torch::Tensor());
 }
 
 torch::Tensor attention_global(const torch::Tensor& q, const torch::Tensor& pool, int slot,
@@ -672,7 +695,7 @@ torch::Tensor attention_global(const torch::Tensor& q, const torch::Tensor& pool
     check_global(q, pool, k_norm, inv_freq, step);
     if (!attention_tensor_cores_supported(q.device())) return attention_global_reference(q, pool, slot, k_norm, inv_freq, step);
     const c10::cuda::CUDAGuard guard(pool.device());
-    return flash<true, 16, kGlobalTileTokens, 32>(q, pool, 0, slot, step, 0, k_norm, inv_freq);
+    return flash<true, kGlobalDecodeN, kGlobalTileTokens, kGlobalPromptN>(q, pool, 0, slot, step, 0, k_norm, inv_freq);
 }
 
 torch::Tensor attention_sliding_reference(const torch::Tensor& q, const torch::Tensor& pool, int group, int slot,

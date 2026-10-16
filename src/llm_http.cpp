@@ -16,12 +16,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace foxburrow {
 
@@ -328,15 +332,76 @@ std::int64_t thinking_budget(const Json& body, std::int64_t max_tokens) {
     return std::clamp<std::int64_t>(static_cast<std::int64_t>(static_cast<double>(max_tokens) * share), 1024, 32000);
 }
 
-std::string render(const Json& body, const LlmService& service) {
+// Whether any string value in `v` spells a special token.
+bool spells_special(const Json& v, const Gemma4Tokenizer& tok) {
+    if (v.is_string()) return tok.spells_special(v.get_ref<const std::string&>());
+    if (v.is_array() || v.is_object())
+        for (const auto& item : v)
+            if (spells_special(item, tok)) return true;
+    return false;
+}
+
+// `v` with every special-token spelling in its string values overwritten
+// byte for byte: quotes, backslashes and whitespace kept (the render's
+// quoting and stripping depend on them), everything else 'x'. Keys are kept:
+// the template sorts by them, and they are the client's schema, not its
+// users' text.
+Json neutralised(const Json& v, const Gemma4Tokenizer& tok) {
+    if (v.is_string()) {
+        auto s = v.get<std::string>();
+        for (std::size_t pos = 0; pos < s.size(); ++pos) {
+            const auto length = tok.special_length_at(s, pos);
+            if (length == 0) continue;
+            for (std::size_t i = pos; i < pos + length; ++i)
+                if (s[i] != '"' && s[i] != '\'' && s[i] != '\\' && !std::isspace(static_cast<unsigned char>(s[i]))) s[i] = 'x';
+            pos += length - 1;
+        }
+        return s;
+    }
+    if (v.is_array()) {
+        Json out = Json::array();
+        for (const auto& item : v) out.push_back(neutralised(item, tok));
+        return out;
+    }
+    if (v.is_object()) {
+        Json out = Json::object();
+        for (const auto& [key, item] : v.items()) out[key] = neutralised(item, tok);
+        return out;
+    }
+    return v;
+}
+
+// The prompt, and which of its bytes are client text when that text spells
+// special tokens: the tokenizer reads those bytes as ordinary characters, so
+// a message can never open a turn, an image or a tool call. Found by
+// rendering again with those spellings overwritten (same length, same
+// quoting): the bytes that differ are the client's.
+struct Rendered {
+    std::string text;
+    std::vector<std::uint8_t> literal;   // empty: no client text spells a special token
+};
+
+Rendered render(const Json& body, const LlmService& service) {
     if (!body.contains("messages")) bad_request("messages is required");
     Gemma4ChatOptions options;
     options.enable_thinking = thinking_requested(body);
     options.add_generation_prompt = body.value("add_generation_prompt", true);
-    const auto messages = normalize_chat_messages(body["messages"]);
     const auto tools = body.contains("tools") ? body["tools"] : Json();
-    (void)service;
-    return render_chat_prompt(messages, tools, options);
+    Rendered r;
+    r.text = render_chat_prompt(normalize_chat_messages(body["messages"]), tools, options);
+    const auto& tok = service.tokenizer();
+    if (!spells_special(body["messages"], tok) && !spells_special(tools, tok)) return r;
+    const auto twin = render_chat_prompt(normalize_chat_messages(neutralised(body["messages"], tok)),
+                                         neutralised(tools, tok), options);
+    if (twin.size() != r.text.size())
+        throw std::logic_error("chat render: overwriting special-token text in client strings changed the prompt's length");
+    r.literal.resize(r.text.size());
+    for (std::size_t i = 0; i < r.text.size(); ++i) r.literal[i] = r.text[i] != twin[i] ? 1 : 0;
+    return r;
+}
+
+std::vector<std::int32_t> tokenize(const Rendered& r, const LlmService& service) {
+    return service.tokenizer().encode(r.text, r.literal);
 }
 
 ChatRequest parse_chat(const Json& body, LlmService& service) {
@@ -396,7 +461,7 @@ ChatRequest parse_chat(const Json& body, LlmService& service) {
         r.constraint = service.grammar().tool_calls(body["tools"], choice, only);
     }
     r.images = collect_images(body, service);
-    r.prompt = service.tokenizer().encode(render(body, service));
+    r.prompt = tokenize(render(body, service), service);
     expand_images(r);
 
     auto& s = r.sampling;
@@ -784,7 +849,7 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
                 // Images counted exactly as a chat request expands them.
                 ChatRequest r;
                 r.images = collect_images(body, *service);
-                r.prompt = service->tokenizer().encode(render(body, *service));
+                r.prompt = tokenize(render(body, *service), *service);
                 expand_images(r);
                 ids = std::move(r.prompt);
             }

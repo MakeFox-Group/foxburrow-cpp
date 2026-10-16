@@ -342,6 +342,22 @@ thinking (reasoning_content plus the answer). Single stream: first token
   scales that are not bf16 on the same card, the grouped experts fall back
   for widths that do not fit the tiles).
 
+## Decode: fewer kernels (2026-10-16)
+
+- Profile of single-stream decode (`gemma4_engine_check` under nsys with
+  `--cuda-graph-trace=node`): 9.4 ms a step in **2,001 kernels**, 1,239 of
+  them under 3 µs. The dense GEMVs (2.1 ms, about 200 launches of 3-6 MB
+  each) are bound by their per-launch floor, not by load width: 16-byte
+  weight loads were tried and measured no faster (reverted).
+- Fusing launches is the lever. First: **per-head RMSNorm + RoPE in one
+  kernel** (`norm_rope`, for q and the sliding layers' k), replacing about
+  ten small ops a call; bit for bit the op chain (checked at the start of
+  `gemma4_engine_check` at both head widths, positions to 65,535).
+  Decode **108 → 122 tok/s** at short context, **100 → 113 tok/s** at 7.7K.
+- Next: the router (projection, softmax, top-8, renormalise, per-expert
+  scale: about ten launches a layer) as one kernel; the FFN's three output
+  norms, sum and residual as one; the pre-norms folded into the GEMVs.
+
 ## Client text that spells special tokens (2026-10-16)
 
 - The endpoint tokenized the rendered prompt with special tokens read

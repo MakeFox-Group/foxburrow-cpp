@@ -551,8 +551,7 @@ torch::Tensor Engine::forward(const StepBatch& b) {
         const std::int64_t kvh = L.global ? c.global_kv_heads : c.sliding_kv_heads;
         const auto& inv = L.global ? global_inv_freq_ : sliding_inv_freq_;
         const auto h = ops::rms_norm(x, L.input_norm, c.rms_eps);
-        const auto q = ops::rope(ops::rms_norm(ops::linear(h, L.q, true).view({T, c.heads, D}), L.q_norm, c.rms_eps),
-                                 b.positions64, inv).contiguous();
+        const auto q = norm_rope(ops::linear(h, L.q, true).view({T, c.heads, D}), L.q_norm, b.positions64, inv, c.rms_eps);
         const auto t = ops::linear(h, L.k, true).view({T, kvh, D});
         torch::Tensor attn;
         if (L.global) {
@@ -560,7 +559,7 @@ torch::Tensor Engine::forward(const StepBatch& b) {
             kv_write_global(pool_, slot.slot, n, b.attention);
             attn = attention_global(q, pool_, slot.slot, L.k_norm, inv, b.attention);
         } else {
-            const auto k = ops::rope(ops::rms_norm(t, L.k_norm, c.rms_eps), b.positions64, inv).contiguous();
+            const auto k = norm_rope(t, L.k_norm, b.positions64, inv, c.rms_eps);
             const auto v = ops::rms_norm(ops::linear(h, L.v, true).view({T, kvh, D}), torch::Tensor(), c.rms_eps).contiguous();
             kv_write_sliding(pool_, slot.group, slot.slot, k, v, b.attention);
             attn = attention_sliding(q, pool_, slot.group, slot.slot, b.attention, c.window);

@@ -493,6 +493,66 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
     }
 }
 
+// ---- Per-head RMSNorm then RoPE, one block a (token, head) row -----------
+
+// The fused norm kernels' block sum: each warp's lanes by a shuffle tree,
+// then the warp sums the same way (fused_norm.cu block_sum), so the row's
+// scale is bit for bit the separate norm's.
+__device__ __forceinline__ float norm_block_sum(float value, float* red) {
+    for (int o = 16; o > 0; o >>= 1) value += __shfl_down_sync(0xffffffffu, value, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = value;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = (threadIdx.x < blockDim.x / 32) ? red[threadIdx.x] : 0.f;
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    return red[0];
+}
+
+// out = RoPE(bf16(x / rms(x) * w)) as ops::rope computes it: fp32 angle
+// pos * inv_freq, x * cos + rotate_half(x) * sin with each product rounded,
+// one bf16 rounding at the end. 256 threads, D / 256 elements each.
+template <int D>
+__global__ void __launch_bounds__(256) norm_rope_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+                                                        const std::int64_t* __restrict__ positions, const float* __restrict__ inv_freq,
+                                                        __nv_bfloat16* __restrict__ out, int heads, float eps) {
+    constexpr int E = D / 256;
+    __shared__ float red[8];
+    __shared__ __nv_bfloat16 normed[D];
+    const long long row = blockIdx.x;
+    const __nv_bfloat16* xr = x + row * D;
+    float v[E];
+    float ss = 0.f;
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+        v[e] = __bfloat162float(xr[threadIdx.x + 256 * e]);
+        ss += v[e] * v[e];
+    }
+    const float inv = rsqrtf(norm_block_sum(ss, red) / static_cast<float>(D) + eps);
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+        const int d = threadIdx.x + 256 * e;
+        float n = v[e] * inv;
+        if (w) n *= __bfloat162float(w[d]);
+        normed[d] = __float2bfloat16(n);
+    }
+    __syncthreads();
+    const float pos = static_cast<float>(positions[row / heads]);
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+        const int d = threadIdx.x + 256 * e;
+        const int pair = d % (D / 2);
+        const float angle = __fmul_rn(pos, inv_freq[pair]);
+        const float c = cosf(angle), s = sinf(angle);
+        const float own = __bfloat162float(normed[d]);
+        const float other = __bfloat162float(normed[d < D / 2 ? d + D / 2 : d - D / 2]);
+        const float rotated = d < D / 2 ? -other : other;
+        out[row * D + d] = __float2bfloat16(__fadd_rn(__fmul_rn(own, c), __fmul_rn(rotated, s)));
+    }
+}
+
 // Merges the split parts of each (token, head) by their log-sum-exp.
 template <int D>
 __global__ void combine_kernel(__nv_bfloat16* out, const float* part_o, const float* part_lse, int splits, int T) {
@@ -633,6 +693,34 @@ void check_global(const torch::Tensor& q, const torch::Tensor& pool, const torch
 }
 
 }  // namespace
+
+torch::Tensor norm_rope(const torch::Tensor& x, const torch::Tensor& weight, const torch::Tensor& positions,
+                        const torch::Tensor& inv_freq, double eps) {
+    if (x.dim() != 3 || x.scalar_type() != torch::kBFloat16 || !x.is_cuda())
+        throw std::invalid_argument("gemma4 norm_rope: x must be bf16 [T, heads, D] on the card");
+    const auto T = x.size(0), H = x.size(1), D = x.size(2);
+    if (D != 256 && D != 512) throw std::invalid_argument("gemma4 norm_rope: head width must be 256 or 512");
+    if (positions.scalar_type() != torch::kInt64 || positions.numel() != T || inv_freq.scalar_type() != torch::kFloat32
+        || inv_freq.numel() != D / 2)
+        throw std::invalid_argument("gemma4 norm_rope: positions int64 [T] and inv_freq fp32 [D/2] expected");
+    if (weight.defined() && (weight.scalar_type() != torch::kBFloat16 || weight.numel() != D))
+        throw std::invalid_argument("gemma4 norm_rope: weight must be bf16 [D]");
+    const auto xc = x.contiguous(), pc = positions.contiguous(), fc = inv_freq.contiguous();
+    const auto wc = weight.defined() ? weight.contiguous() : weight;
+    auto out = torch::empty_like(xc);
+    if (T * H == 0) return out;
+    const c10::cuda::CUDAGuard guard(x.device());
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    const auto* wp = wc.defined() ? bf(wc) : nullptr;
+    if (D == 256)
+        norm_rope_kernel<256><<<static_cast<unsigned>(T * H), 256, 0, stream>>>(bf(xc), wp, pc.data_ptr<std::int64_t>(),
+            fc.data_ptr<float>(), bf_mut(out), static_cast<int>(H), static_cast<float>(eps));
+    else
+        norm_rope_kernel<512><<<static_cast<unsigned>(T * H), 256, 0, stream>>>(bf(xc), wp, pc.data_ptr<std::int64_t>(),
+            fc.data_ptr<float>(), bf_mut(out), static_cast<int>(H), static_cast<float>(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
 
 bool attention_tensor_cores_supported(const torch::Device& device) {
     if (!device.is_cuda()) return false;

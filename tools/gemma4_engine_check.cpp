@@ -12,6 +12,7 @@
 #include "foxburrow/gemma4_engine.hpp"
 #include "foxburrow/gemma4_gemv.hpp"
 #include "foxburrow/gemma4_model.hpp"
+#include "foxburrow/gemma4_ops.hpp"
 #include "foxburrow/gemma4_tokenizer.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -78,6 +79,24 @@ int main(int argc, char** argv) {
         std::cout << "grouped experts vs per-pair: max|d| " << max_d << " (max|ref| " << max_ref << "), mean|d| " << mean_d
                   << " (mean|ref| " << mean_ref << ") " << (grouped_ok ? "agree" : "DIFFER") << "\n";
         if (!grouped_ok) return 1;
+
+        // The per-head norm + RoPE kernel against the op chain: bit for bit,
+        // at both head widths, with and without a norm weight, far positions.
+        bool rope_ok = true;
+        const auto positions = torch::tensor(std::vector<std::int64_t>{0, 1, 63, 1024, 8191, 40000, 65535}, torch::kInt64).to(device);
+        for (const bool global : {false, true}) {
+            const std::int64_t D = global ? weights.config.global_head_dim : weights.config.sliding_head_dim;
+            const auto inv = global ? ops::global_inv_freq(weights.config, device) : ops::sliding_inv_freq(weights.config, device);
+            const auto x = (torch::randn({7, 16, D}, opts) * 3.0).to(torch::kBFloat16);
+            for (const auto& w : {torch::Tensor(), L.q_norm.defined() && L.q_norm.numel() == D ? L.q_norm
+                                                   : (1.0 + 0.1 * torch::randn({D}, opts)).to(torch::kBFloat16)}) {
+                const auto want = ops::rope(ops::rms_norm(x, w, weights.config.rms_eps), positions, inv);
+                const auto got = norm_rope(x, w, positions, inv, weights.config.rms_eps);
+                rope_ok = rope_ok && torch::equal(got, want);
+            }
+        }
+        std::cout << "norm + RoPE kernel vs op chain: " << (rope_ok ? "identical" : "DIFFER") << "\n";
+        if (!rope_ok) return 1;
     }
 
     // Reference continuations first, with each step's two best log-probabilities,

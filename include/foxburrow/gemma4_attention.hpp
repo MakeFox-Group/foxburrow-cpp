@@ -72,6 +72,12 @@ torch::Tensor attention_global(const torch::Tensor& q, const torch::Tensor& pool
                                const torch::Tensor& k_norm, const torch::Tensor& inv_freq,
                                const AttentionStep& step);
 
+// RoPE(rms_norm(x, weight)) per head in one launch: x bf16 [T, heads, D]
+// (D 256 or 512), weight bf16 [D] or undefined, positions int64 [T],
+// inv_freq fp32 [D/2]. Bit for bit ops::rope(ops::rms_norm(...)).
+torch::Tensor norm_rope(const torch::Tensor& x, const torch::Tensor& weight, const torch::Tensor& positions,
+                        const torch::Tensor& inv_freq, double eps);
+
 // The reference kernels, for checks: the same contracts (tiles ignored).
 torch::Tensor attention_sliding_reference(const torch::Tensor& q, const torch::Tensor& pool, int group, int slot,
                                           const AttentionStep& step, int window);

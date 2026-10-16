@@ -123,6 +123,13 @@ struct ChatRequest {
     bool include_usage = false;
     std::string model;
     std::optional<gemma4::Constraint> constraint;   // response_format, or the tool-call grammar
+    // For the request's log lines.
+    bool thinking = false;
+    std::size_t tools = 0;
+    std::string format = "text";
+    int encoded = 0;              // raw images encoded for this request (the rest came from the cache)
+    double encode_seconds = 0;
+    Clock::time_point received = Clock::now();
 };
 
 [[noreturn]] void bad_request(const std::string& what) { throw std::invalid_argument(what); }
@@ -321,11 +328,14 @@ ChatRequest parse_chat(const Json& body, LlmService& service) {
     if (r.model != service.settings().name) throw std::out_of_range("model '" + r.model + "' is not served here");
     if (body.contains("n") && body["n"] != 1) bad_request("only n = 1 is supported");
     const bool thinking = thinking_requested(body);
+    r.thinking = thinking;
+    if (body.contains("tools") && body["tools"].is_array()) r.tools = body["tools"].size();
     if (body.contains("response_format") && !body["response_format"].is_null()) {
         const auto& rf = body["response_format"];
         if (!rf.is_object() || !rf.contains("type") || !rf["type"].is_string())
             bad_request("response_format must be an object with a type");
         const auto type = rf["type"].get<std::string>();
+        r.format = type;
         if (type == "json_object") {
             r.constraint = service.grammar().json_object(thinking);
         } else if (type == "json_schema") {
@@ -520,6 +530,30 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
     std::int64_t reasoning_tokens = 0;
     bool in_reasoning = false;
 
+    // One line when the request starts, one when it ends, every request.
+    const auto admitted = Clock::now();
+    std::optional<Clock::time_point> first_token;
+    std::int64_t generated = 0;
+    spdlog::info("llm[{}] start: prompt {} tokens, {} image(s) ({} encoded in {:.2f} s), thinking {}, {} tool(s), "
+                 "format {}, max_tokens {}, temperature {}, {}", id, req.prompt.size(), req.images.size(), req.encoded,
+                 req.encode_seconds, req.thinking ? "on" : "off", req.tools, req.format, req.sampling.max_tokens,
+                 req.sampling.temperature, req.stream ? "streamed" : "whole");
+    auto log_end = [&](std::string_view outcome, std::int64_t cached, std::int64_t completion) {
+        const auto now = Clock::now();
+        const double total = std::chrono::duration<double>(now - req.received).count();
+        const double ttft = first_token ? std::chrono::duration<double>(*first_token - admitted).count() : -1.0;
+        const double decode = first_token ? std::chrono::duration<double>(now - *first_token).count() : 0.0;
+        spdlog::info("llm[{}] end: {}; prompt {} ({} cached), completion {} ({} reasoning), content {} chars, "
+                     "reasoning {} chars, {} tool call(s); first token {:.2f} s, {:.1f} tok/s, total {:.1f} s",
+                     id, outcome, req.prompt.size(), cached, completion, reasoning_tokens, content.size(),
+                     reasoning.size(), calls.size(), ttft, decode > 0 ? static_cast<double>(completion) / decode : 0.0, total);
+        // A reply that ran out of budget with nothing to show: what it was doing.
+        if (outcome == "length" && content.empty() && calls.empty()) {
+            const auto tail = [](const std::string& s) { return s.size() > 600 ? s.substr(s.size() - 600) : s; };
+            spdlog::warn("llm[{}] used its whole budget without an answer; the reasoning ends: {}", id, tail(reasoning));
+        }
+    };
+
     std::optional<SseWriter> sse;
     if (req.stream) {
         sse.emplace(socket, version);
@@ -561,20 +595,28 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         if (!event) {
             if (Clock::now() - last_event > kStall) {
                 stream->cancel();
+                log_end("stalled", 0, generated);
                 if (sse) { chunk(Json::object(), "error", nullptr); return false; }
                 return write_response(socket, version, false, http::status::gateway_timeout,
                                       error_body("the engine stopped producing output", "server_error", "stalled"));
             }
-            if (sse && !sse->comment()) { stream->cancel(); return false; }
+            if (sse && !sse->comment()) {
+                stream->cancel();
+                log_end("client left", 0, generated);
+                return false;
+            }
             continue;
         }
         last_event = Clock::now();
         if (event->kind == gemma4::GenerationEvent::Kind::Failed) {
+            log_end("failed: " + event->error, 0, generated);
             if (sse) { chunk(Json::object(), "error", nullptr); return false; }
             return write_response(socket, version, keep_alive, http::status::internal_server_error,
                                   error_body(event->error, "server_error", "engine_failed"));
         }
         if (event->kind == gemma4::GenerationEvent::Kind::Delta) {
+            if (!event->ids.empty() && !first_token) first_token = Clock::now();
+            generated += static_cast<std::int64_t>(event->ids.size());
             for (const auto token : event->ids) {
                 if (in_reasoning) ++reasoning_tokens;
                 if (token == gemma4::kChannel) in_reasoning = true;
@@ -588,7 +630,11 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
                 d.calls.insert(d.calls.end(), part.calls.begin(), part.calls.end());
             }
             logprobs.insert(logprobs.end(), event->logprobs.begin(), event->logprobs.end());
-            if (!deliver(d, &event->logprobs)) { stream->cancel(); return false; }
+            if (!deliver(d, &event->logprobs)) {
+                stream->cancel();
+                log_end("client left", 0, generated);
+                return false;
+            }
             if (stops.hit) {
                 // A stop string ends the reply here; the engine frees the sequence.
                 stream->cancel();
@@ -611,6 +657,7 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         std::string finish = event->finish_reason;
         if (!calls.empty()) finish = "tool_calls";
         else if (finish == "tool_calls") finish = "stop";
+        log_end(finish, event->cached_tokens, event->completion_tokens);
         const auto usage = usage_json(*event, reasoning_tokens);
         if (sse) {
             if (!chunk(Json::object(), finish, nullptr)) return false;
@@ -769,8 +816,10 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
                             for (auto& [i, job] : jobs) discard_local_embed(job);
                         }
                     } encodes;
+                    const auto encode_started = Clock::now();
                     for (const auto i : to_encode)
                         encodes.jobs.emplace_back(i, submit_local_embed(EncodedImageBytes(std::move(chat.images[i].file))));
+                    chat.encoded = static_cast<int>(to_encode.size());
                     const auto deadline = Clock::now() + kStall;
                     for (auto& [i, job] : encodes.jobs) {
                         // In short waits, so a client that has gone is noticed
@@ -790,6 +839,7 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
                             throw std::runtime_error("an image encoded to another token count than its size gives");
                         chat.images[i].native = std::move(encoded.tokens);
                     }
+                    chat.encode_seconds = std::chrono::duration<double>(Clock::now() - encode_started).count();
                     continue;
                 }
                 if (submitted.refusal != gemma4::Refusal::None)

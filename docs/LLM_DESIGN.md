@@ -23,16 +23,16 @@ its `config.json`, `processor_config.json` and `tokenizer.json`.
   of the original PNG/JPEG when it has one. The bot grows a new
   **`VISION_ENCODER` queue type**, so images are encoded on any burrow. It then
   assembles the conversation and sends it to the normal LLM endpoint.
-- **Encodings** are stored by the bot as blobs in a new table (§6.4). That
-  table:
-  - is kept forever and never pruned;
-  - is partitioned automatically like `log` and `web_access_log`;
-  - is keyed by the image's `sha1hash`, not its id;
-  - has no user ownership. An encoding conceptually lives as long as any image
-    with that hash does, but nothing is ever deleted, so no deletion is
-    implemented.
+- **Encodings live only in the bot's RAM, for a few hours (§6.4).** This
+  replaces the earlier decision for a database table.
+  - Re-encoding is cheap, and a table could not stop duplicate rows once it was
+    partitioned.
+  - Burrows don't hold them: burrow RAM is needed for model weights, and any
+    burrow may encode while any other runs the conversation.
+  - The key is the image's `sha1hash` (plus the encoder identity), with no user
+    ownership.
 - **Structured output uses xgrammar** until we design our own engine.
-- **The queue type is `EMBED`.** The schema changes in §6.4 are agreed.
+- **The queue type is `EMBED`.** The schema changes in §6.5 are agreed.
 - **Images per message stay at 4.**
 - **Raw images at the LLM endpoint:**
   - If that burrow has an encoder card defined, it encodes them there.
@@ -218,7 +218,6 @@ OpenAI-shaped, under the existing `/api/v1/` prefix gate. Base URL
 - `POST /api/v1/llm/chat/completions`: streaming (SSE) and non-streaming.
 - `GET /api/v1/llm/models`.
 - `POST /api/v1/llm/tokenize`: same shape as vLLM's, for tests.
-- `PUT /api/v1/llm/embeds/<sha256>`: uploads a pre-encoded image (§6.3).
 
 **Authentication.** `[llm] api_key` is accepted as `Authorization: Bearer`,
 like `api_token`. Today the auth gate checks `api_token` on every request
@@ -251,12 +250,20 @@ sequence and frees its blocks at once.
 ### 4.3 Request path
 
 1. Parse the request and validate it against the model's limits.
-2. Images:
-   - **`image_embeds` by reference:** look up the embedding by content hash in
-     the LLM burrow's embedding store. A miss answers 409 `embedding_unknown`;
-     the bot uploads it and resends.
-   - **Inline `image_embeds`:** decode and check the shape and encoder
-     identity.
+2. Images. The LLM burrow keeps no embeddings beyond the request that brought
+   them.
+   - **`image_embeds` by reference** (`sha256` and token count only): usable
+     only if the card's prefix cache (§5.2) already holds that image's
+     positions in this conversation. That is the normal case for every turn
+     after an image first appears.
+     - If any referenced image is not covered, the burrow answers **409
+       `embeddings_needed`** at once, listing the missing hashes, before
+       admission reserves anything.
+     - The bot resends the same request with those embeddings inline.
+   - **Inline `image_embeds`:** the bytes in the request, base64 as in vLLM's
+     shape: about 8.4 MB per image, 34 MB for four, inside the 64 MiB body cap.
+     The burrow decodes them, checks shape and encoder identity, and frees them
+     once that request's prompt has been read.
    - **Raw image** (fallback, when the bot has no encoding yet), owner rule:
      - It is encoded on this burrow's encoder card if one is defined (the 5070
        on maltose-gpuvm), never on the `llm` card.
@@ -311,6 +318,12 @@ sequence and frees its blocks at once.
   software reads better than e5m2 at the same size is to be measured.
 - **Prefix caching:** a hash chain over full blocks, per group. A new turn of a
   conversation reuses everything up to its first changed block.
+  - **Image positions must be part of the hash.** Every image's placeholder
+    tokens are the same token id, so a block holding image tokens hashes that
+    image's embedding `sha256` along with the token ids. Without that, two
+    different images in the same place would share cached KV.
+  - This is also what lets a later turn refer to an image by hash alone
+    (§4.3).
 
 ### 5.3 Admission: refuse at once, never queue
 
@@ -427,20 +440,61 @@ and processor version.
   - Optional fan-out: one conversation's images go to several burrows at once,
     by a setting.
   - Queue-table access goes through `FoxQueue` only.
-- **The encoding cache:** the table `images_embeddings` below, keyed by
-  (`sha1hash`, encoder identity). The bot alone knows what is encoded.
-- **Assembling a request:** each image that has an encoding is sent as
-  `image_embeds`, by reference after a one-time `PUT /api/v1/llm/embeds/<sha256>`
-  upload. Otherwise the original JPEG is sent.
-  - Sending by reference avoids resending about 6 MB (8 MB as base64) per image
-    on every turn.
-  - The LLM burrow keeps uploaded embeddings in a bounded, content-addressed
-    host-RAM store.
+- **The encoding cache** is in the bot's RAM (§6.4). The bot alone knows what
+  is encoded.
 - **A new provider entry** for the foxburrow endpoint in the bot's model chain.
   A 503 from admission advances the chain at once, as it does for vLLM's router
   today.
 
-### 6.4 Schema changes (bot database, MariaDB 12.3.3)
+### 6.4 The bot's encoding cache (RAM only)
+
+**Why RAM only:**
+- Re-encoding is cheap. Measured on the 5070 through vLLM: about 1.4 s per
+  full-size image, 5.8 s for four on one card, about 1.5 s with the four fanned
+  out to four cards. A few dozen images an hour is under a minute of encoder
+  time.
+- A stored table brought duplicate rows it could not prevent, once partitioned.
+- Burrow RAM is for model weights.
+- The encoding burrow and the LLM burrow are usually different machines, so
+  the bot is the one place both sides meet.
+
+**What it holds:**
+
+`(sha1hash, encoder) → { data (bf16 [tokens, 2816]), tokens, sha256, last used }`
+
+- `sha1hash` is `images.sha1hash`: every image row with the same bytes shares
+  one entry. There is no user ownership.
+- **Lifetime: a sliding window** (a few hours from the last use, as a setting).
+  An active conversation's images never expire; idle ones fall out.
+- **Bounded by a byte cap** (a setting), evicting least recently used first.
+  It is about 6.3 MB per image, so 2 GB holds about 320 images. The cap is
+  sized from the prod bot host's free RAM: the prod bot has had memory-growth
+  trouble before, so the cap is hard.
+- Settings are bot settings, reloadable live.
+- **Nothing is persisted.** A restart starts empty, and images are re-encoded
+  as they come up.
+
+**Encodes in progress:** a second map, (`sha1hash`, encoder) → the pending
+`EMBED` job. A conversation needing an image already being encoded waits on
+that job instead of queueing another.
+
+**Assembling one turn:**
+1. For each of the conversation's images (at most 4), look up the cache.
+   For a miss, queue an `EMBED` job, or join one already pending; with fan-out
+   on, the misses go to different burrows at once.
+2. Send the request with every image **by reference** (`sha256` and token
+   count). On a later turn of the same conversation the LLM card's prefix cache
+   already covers them, so no image bytes cross the network.
+3. On **409 `embeddings_needed`**, resend at once with the listed images inline
+   from the cache.
+   - That happens for an image the LLM card has not seen yet, or after its
+     cached KV was evicted or the burrow restarted.
+   - If one has meanwhile left the bot's cache, it is re-encoded first.
+4. The bot also remembers which images it has sent to which LLM burrow (a
+   small map, cleared for a burrow on its restart). An image's first turn on a
+   burrow goes inline straight away, with no bounce.
+
+### 6.5 Schema changes (bot database, MariaDB 12.3.3)
 
 Read from the test database on 2026-10-16. Each change is applied to test and
 prod, on the owner's order only, with every column commented.
@@ -455,73 +509,7 @@ prod, on the owner's order only, with every column commented.
   short `lock_wait_timeout` (a few seconds) and retry rather than stall prod.
 - Inserting the value anywhere but last forces a full table rebuild. Never.
 
-**2. A new table `images_embeddings`**, one row per (image bytes, encoder),
-kept forever:
-
-| Column | Type | Meaning |
-|---|---|---|
-| `sha1hash` | char(40), defined exactly like `images.sha1hash` | the image bytes encoded; joins to every `images` row with that hash |
-| `encoder` | binary(32) | encoder identity (§6.2): sha256 of tower + projector weights and the preprocessing settings |
-| `date_added` | datetime | when it was encoded, UTC (FoxClock); **the partition key** |
-| `tokens` | int unsigned | rows of the embedding (soft tokens) |
-| `dims` | smallint unsigned | width of each row (2816) |
-| `dtype` | enum('BF16') | element type |
-| `data` | longblob | the embedding, `tokens × dims` elements, row-major |
-| `sha256` | binary(32) | of `data`: integrity check and the key for the LLM burrow's by-reference upload |
-
-**Partitioning** works like `log`, `queue_stages` and `web_access_log`:
-- `PARTITION BY RANGE (TO_DAYS(date_added))`, listed in
-  `FoxDB.PartitionConfig` (`FoxDB.cs:52-59`) with no retention drop.
-- Partitions are added ahead by the startup check and the hourly cron
-  (`FoxDB.cs:102-179`).
-- **Granularity: monthly, not daily.** A lookup by hash cannot be narrowed to
-  one partition (the partition key is the date, not the hash), so it probes
-  every partition's index. Monthly keeps that to 12 probes a year; daily would
-  be 365.
-
-**What partitioning rules out (MariaDB):**
-- **No foreign keys.** MariaDB does not allow foreign keys on partitioned
-  InnoDB tables. So `sha1hash` is a plain column with no FK to `images`, as the
-  owner allowed. (`images.sha1hash` is indexed but not unique; an FK to it
-  would have been possible on an unpartitioned table.)
-- **No unique key on (`sha1hash`, `encoder`) alone.** Every unique key must
-  include the partition column, so the primary key is
-  `(sha1hash, encoder, date_added)`. That is also the lookup index: its first
-  two columns are the cache key.
-  - The database therefore cannot stop two rows for the same image and encoder
-    in different months. The bot does: it encodes each (`sha1hash`, encoder)
-    at most once at a time, and checks for an existing row before queueing an
-    `EMBED` job.
-  - A duplicate that still gets in is harmless: both rows hold the same
-    encoding, and a lookup takes either.
-
-**Lookup cost.**
-- The primary-key B-trees stay tiny. In the DYNAMIC row format each 6.3 MB
-  `data` value lives off-page, so a leaf entry holds only the key, the small
-  columns and a 20-byte pointer: roughly 100-150 bytes a row, about 150 MB of
-  index for a million encodings. That stays in the buffer pool.
-- A point lookup on (`sha1hash`, `encoder`) is then one in-memory B-tree
-  descent per partition: about 12 a year, still under a millisecond in total.
-- **Existence checks select only the small columns** (`tokens`, `sha256`), never
-  `data`. Reading `data` pulls the 6.3 MB off-page chain, and happens only when
-  an encoding is actually sent.
-- The bot also keeps the (`sha1hash`, encoder) pairs it knows exist in memory,
-  so the turns of one conversation don't query the table at all (§6.5).
-- If probing every partition ever shows up in measurements, the remedy is a
-  small unpartitioned table mapping (`sha1hash`, `encoder`) to `date_added`.
-  It gives a lookup that touches exactly one partition and a real unique key.
-  It isn't needed at this size.
-
-Other notes:
-- `longblob` rather than `mediumblob`: an encoding at 1120 soft tokens is
-  6.3 MB, and `mediumblob` stops at 16 MB.
-- `max_allowed_packet` is 1 GB, so rows of this size pass.
-- **Size: about 6.3 MB per encoded image; 1,000 distinct images are about
-  6.3 GB** in the database, binary logs and snapshots, kept forever.
-- **No user column:** an encoding belongs to the bytes, not to whoever sent
-  them. Rows are never deleted.
-
-**3. `llm_providers`: say how a provider is reached.**
+**2. `llm_providers`: say how a provider is reached.**
 - Today a provider is one fixed `api_url` with one `access_token`. The
   foxburrow endpoint has no fixed URL: the bot picks the burrow per request
   (§4.4).
@@ -530,37 +518,6 @@ Other notes:
 - It is a small table, so the ALTER takes no meaningful lock.
 - `llm_models` / `chatbot_llm_models` need no change: the local model is one
   more row, sorted into the chain like the others.
-
-### 6.5 What the bot remembers in memory
-
-One in-process map, filled and read through FoxDB (the one DB path):
-
-`(sha1hash, encoder) → { tokens, sha256 }`
-
-- **Positive only.** An entry means "this row exists". It is added when an
-  `EMBED` job's result is written, or when a table lookup finds a row.
-- **It can never go stale.**
-  - Rows are never deleted.
-  - The encoder identity is part of the key, so a fine-tuned encoder simply
-    misses and gets new encodings.
-  - A miss always falls back to the table.
-- **Never the 6.3 MB `data`:** about 150 bytes an entry, so it can hold every
-  encoding there is (a million entries is about 150 MB) without eviction.
-  It starts empty at each restart and refills as images come up.
-- **Encodes in progress:** a second map, (`sha1hash`, encoder) → the pending
-  `EMBED` job. A conversation needing an image that is already being encoded
-  waits on that job instead of queueing another, which is how duplicate rows
-  are prevented (§6.4).
-- **Uploads to LLM burrows:** a third map, (burrow, `sha256`) → uploaded. That
-  burrow's embedding store is RAM only, so after a burrow restart its 409
-  `embedding_unknown` clears the entries for that burrow; the bot reads `data`
-  from the table, uploads it again and resends.
-- **Assembling one turn:**
-  1. Look up the conversation's images (at most 4) in the first map; ask the
-     table only for misses.
-  2. Queue `EMBED` jobs for images still not encoded, or join ones already
-     pending, or send those images raw (§4.3).
-  3. Read `data` only for encodings this burrow doesn't have yet.
 
 ## 7. Kernels (sm_86, RTX 3090 Ti)
 
@@ -625,10 +582,12 @@ Decided on 2026-10-16 (§0):
 
 Also decided later the same day:
 - xgrammar, until we design our own engine;
-- the name `EMBED` and the §6.4 schema changes;
+- the name `EMBED` and the §6.5 schema changes;
 - 4 images per message;
-- encodings kept forever in a monthly auto-partitioned table, keyed by
-  `sha1hash`.
+- encodings cached only in the bot's RAM for a few hours, keyed by `sha1hash`
+  and encoder identity, never on burrows and never in the database. This
+  replaced a forever table, which could not stop duplicate rows once
+  partitioned.
 
 Nothing is open for now. New questions are added here as the design goes on.
 
@@ -643,8 +602,9 @@ Not started: the owner's order is design only for now.
    prompt read, CUDA graphs, admission, CPU tier; the OpenAI endpoint with
    streaming and the `[llm]` key.
 3. Tool calls, reasoning, structured output.
-4. `embed` job, embedding store and upload route; the bot's `EMBED` queue
-   type, `images_embeddings`, request assembly and routing by card capacity.
+4. `embed` job; `image_embeds` by reference and inline with the 409
+   `embeddings_needed` exchange; the bot's `EMBED` queue type, its RAM
+   encoding cache, request assembly and routing by card capacity.
 5. Kernels, in the order profiling gives.
 6. Side by side with vLLM on maltose-gpuvm, then the bot switches over; vLLM
    is removed only after foxburrow matches it on quality and beats it on speed.

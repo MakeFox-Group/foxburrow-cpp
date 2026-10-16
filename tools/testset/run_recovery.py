@@ -69,7 +69,7 @@ async def exercise(cfg, out, evidence, summary):
                 if primary.get('status') != 'error' or primary.get('error_class') != expected or '[TEST]' not in primary.get('error', ''):
                     raise ValueError('injected request returned wrong classification: ' + str(primary))
                 async with connect() as replay:
-                    session = Session(replay, evidence, timeout)
+                    session = Session(replay, evidence, timeout, 'replay')
                     event = await session.until(lambda e: any(t.get('id') == jid for t in e.get('terminal_jobs', [])))
                     terminal = next(t for t in event['terminal_jobs'] if t['id'] == jid)
                     if terminal.get('state') != 'failed' or terminal.get('epoch_gen') != 1 or terminal.get('epoch_seq') != 1:

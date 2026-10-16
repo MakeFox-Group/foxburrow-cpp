@@ -17,11 +17,15 @@ import run_testset as workload
 
 
 class Session:
-    def __init__(self, ws, evidence, timeout):
-        self.ws, self.evidence, self.timeout = ws, evidence, timeout
+    # Every evidence row names its connection. Frames are appended when they
+    # are READ, and a connection is read only while something awaits it, so
+    # rows of different connections are not in arrival order relative to each
+    # other: only one connection's own rows are.
+    def __init__(self, ws, evidence, timeout, name):
+        self.ws, self.evidence, self.timeout, self.name = ws, evidence, timeout, name
 
     async def send(self, data):
-        self.evidence.append({'sent_ns': time.monotonic_ns(), 'frame': data})
+        self.evidence.append({'conn': self.name, 'sent_ns': time.monotonic_ns(), 'frame': data})
         await self.ws.send(json.dumps(data))
 
     async def until(self, predicate):
@@ -29,10 +33,10 @@ class Session:
         while True:
             frame = await asyncio.wait_for(self.ws.recv(), max(.001, deadline - time.monotonic()))
             if isinstance(frame, bytes):
-                self.evidence.append({'received_ns': time.monotonic_ns(), 'binary_bytes': len(frame)})
+                self.evidence.append({'conn': self.name, 'received_ns': time.monotonic_ns(), 'binary_bytes': len(frame)})
                 continue
             event = json.loads(frame)
-            self.evidence.append({'received_ns': time.monotonic_ns(), 'frame': event})
+            self.evidence.append({'conn': self.name, 'received_ns': time.monotonic_ns(), 'frame': event})
             if predicate(event):
                 return event
 
@@ -110,8 +114,8 @@ async def exercise(cfg, out, evidence, results):
                  'kind': job['kind'], 'params': params,
                  'attempt_epoch': {'gen': 1, 'seq': 1}, 'payload_bytes': 0}
         async with connect() as ws, connect() as cancel_ws:
-            s = Session(ws, evidence, timeout)
-            cancel_session = Session(cancel_ws, evidence, timeout)
+            s = Session(ws, evidence, timeout, 'claim')
+            cancel_session = Session(cancel_ws, evidence, timeout, 'cancel')
             try:
                 # Readiness refusals can precede acceptance; an accepted failure
                 # is never resubmitted into a passing result.
@@ -146,6 +150,11 @@ async def exercise(cfg, out, evidence, results):
                 if terminal_event.get('new_state') != 'cancelled':
                     raise ValueError('target finished before cancellation: ' + str(terminal_event))
                 for row in evidence[boundary_end:]:
+                    # Only the claiming connection's rows are in arrival order
+                    # after the boundary; the cancel connection's job events
+                    # were received earlier and read only while awaiting its ack.
+                    if row.get('conn') != 'claim':
+                        continue
                     frame = row.get('frame', {})
                     if frame.get('job_id') != jid or target == 'accepted':
                         continue
@@ -159,7 +168,7 @@ async def exercise(cfg, out, evidence, results):
                 boundary['proof'] = 'observed-stage trigger and cancellation acknowledgement; not individual kernel interruption'
                 # Verify retained terminal state through a new production connection.
                 async with connect() as recovered:
-                    r = Session(recovered, evidence, timeout)
+                    r = Session(recovered, evidence, timeout, 'recovered')
                     snapshot = await r.until(lambda e: any(t.get('id') == jid for t in e.get('terminal_jobs', [])))
                     terminal = next(t for t in snapshot['terminal_jobs'] if t['id'] == jid)
                     if terminal.get('state') != 'cancelled' or terminal.get('epoch_gen') != 1 or terminal.get('epoch_seq') != 1:

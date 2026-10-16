@@ -214,6 +214,9 @@ std::optional<ModelKind> cached_kind(std::string_view token) {
 // is what a cached row is compared by. The device says nothing about the file: a dataset mounted again is
 // given another st_dev (every ZFS dataset after a reboot -- maltose's LoRA library went from 77 to 78 on
 // 2026-10-16 and re-hashed all of it). Rows still store the whole token, so the file format is unchanged.
+// Accepted with it (owner, 2026-10-16: same size and date is the same file): on a filesystem with whole-
+// second times, another one mounted on the same folder could show a different file at the same name with
+// every remaining field equal, and its cached digest would be reused.
 std::string_view stamp_without_device(std::string_view token) {
     const auto colon = token.find(':');
     return colon == std::string_view::npos ? token : token.substr(colon + 1);
@@ -234,8 +237,8 @@ FpRow fingerprint_row(const ModelEntry& e) {
     return row;
 }
 
-// The row that takes over from `previous` for the same bytes: at a new version stamp (a remount, a v2
-// migration), under a new name or in a new folder. fingerprint_row holds only the registry's fields;
+// The row that takes over from `previous` for the same bytes: on a v2 migration, under a new name or in a
+// new folder. fingerprint_row holds only the registry's fields;
 // this also carries an Unknown's reason and what others stored against the content (the dispatcher's
 // payload digests), both only while the sha256 is the one `previous` was written for.
 FpRow superseding_row(const ModelEntry& e, const std::optional<FpRow>& previous) {

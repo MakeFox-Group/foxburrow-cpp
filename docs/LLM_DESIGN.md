@@ -402,13 +402,17 @@ each read and write (`SocketDeadline`).
       bot's system prompt is the last thing to go;
     - cache-aware ordering of admissions, so requests that share a cached
       prefix are admitted together.
-- **The shared prefix is stored once.** Every conversation starts with the
-  same static system prompt and tool definitions (about 2.6K tokens).
-  - Its blocks are shared by reference across all sequences.
-  - Decode reads them once per batch through cascade attention (§7 item 12).
-  - **This needs the bot to put everything static first** (persona, rules,
-    tools) and everything per-user after it. The bot builds the prompt today,
-    so this is a bot change (§11.3).
+- **Any shared prefix is stored once**, for any client. The endpoint is a
+  general-purpose OpenAI endpoint for many tasks (owner), so nothing here is
+  bot-specific.
+  - Requests that begin with the same blocks share them by reference through
+    the radix index above.
+  - **Bot change (owner, 2026-10-16: yes):** the bot puts everything static
+    first (persona, rules, tool definitions, about 2.6K tokens) and everything
+    per-user after it, so all its conversations share that prefix in the cache
+    and every cold read is shorter.
+  - Cascade attention over shared prefixes (§7 item 12) is **deferred**
+    (owner).
 
 ### 5.3 Admission: refuse at once, never queue
 
@@ -960,9 +964,10 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
 11. **Hybrid-batch attention** (POD-Attention): prompt-read chunks and decode
     tokens of different requests in one attention launch, co-scheduled on the
     same SMs (up to 59% faster attention in hybrid batches).
-12. **Shared-prefix (cascade) attention** (FlashInfer cascade / Hydragen): the
-    bot's static system prompt and tools are read once per batch, not once per
-    sequence (§11.2).
+12. **Shared-prefix (cascade) attention** (FlashInfer cascade / Hydragen):
+    **deferred (owner, 2026-10-16)**. The endpoint is general-purpose first.
+    Prefix *storage* is still shared through the radix cache (§5.2); only the
+    specialised attention kernel waits.
 
 **Order:** profiling decides it, using a per-kernel Nsight timeline of a cold
 27K prompt read and of an 8- and 16-stream decode. Expected first: 1 and 6
@@ -1039,12 +1044,16 @@ weights live only on the card, with no host master (§6A).
 Also decided: the RAM KV tier is a pageable `llm_kv` host pool in the existing
 host memory domain, moved through the LLM card's staging ring (§6A.3).
 
-Open, from the state-of-the-art audit (§11.3):
-1. Build the quality-gated precision options (INT8 attention, W4A8 prompt
-   reading, INT8 KV, INT8 LM head) and enable each only if it passes §8's
+Decided from the state-of-the-art audit (§11.3, owner 2026-10-16):
+1. **Yes:** build the quality-gated precision options (INT8 attention, W4A8
+   prompt reading, INT8 KV, INT8 LM head), each enabled only if it passes §8's
    gates.
-2. The bot change to put everything static first in the prompt.
-3. A trained EAGLE-3 head after the engine runs.
+2. **Yes:** the bot puts everything static first in the prompt.
+3. **Later:** a trained EAGLE-3 head.
+4. **Deferred:** cascade attention for shared prefixes. The endpoint stays a
+   general-purpose OpenAI endpoint first.
+
+Nothing is open for now.
 
 ## 10. Work order
 
@@ -1134,6 +1143,14 @@ Kept, as already the best available:
 | xgrammar / XGrammar-2 | token masks overlapped with the GPU; TagDispatch for per-tool schemas | §5.6 |
 
 ### 11.3 Owner decisions this audit raises
+
+Answered 2026-10-16:
+1. yes;
+2. yes;
+3. later.
+
+Cascade attention (§7 item 12) is deferred, so the endpoint stays
+general-purpose first.
 
 1. **The quality-gated precision options** (INT8 attention, W4A8 prompt
    reading, INT8 KV, INT8 LM head): build them and enable each only if §8's

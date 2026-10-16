@@ -193,16 +193,29 @@ Lessons:
 
 ### 4.1 The LLM card
 
-- **Configuration.** A `[llm]` INI section names the model directory, the card
-  (GPU uuid) and the limits. The card's `[GPU-<uuid>]` section gets a new role:
-  `role = llm`, extending `GpuRole { Primary, Aux, Mixed }` at
-  `include/foxburrow/config.hpp:1114`.
-- **An `llm` card runs nothing else.** Like the tagger (REQUIREMENTS 40) it is
-  its own entity, not a lane stage.
-- **Memory is one standing reservation in the arena's own ledger**
+- **Configuration (owner, 2026-10-16).**
+  - The card's `[GPU-<uuid>]` section names the LLM model in `pinned`, exactly
+    as a tagging card names its tagger (`pinned = JTP-3`). That makes it an
+    **LLM card**.
+  - `role` is NOT used: it is a descriptive label that routes nothing
+    (`conf/foxburrow.ini.example:678-681`; unknown values become `mixed`,
+    `config.cpp:1315-1321`).
+  - A `[llm]` section carries the model directory, the shared API key and the
+    engine settings. `llm_context` is per card (§4.4).
+- **An LLM card runs nothing else.** Like the tagger (REQUIREMENTS 40) it is its
+  own entity, not a lane stage. Today every enabled card gets at least one
+  scheduler lane, a dispatcher worker and a runner (`main.cpp:1320`,
+  `gpus.cpp:47-117`). So an LLM card must also:
+  - refuse every ordinary stage in `try_claim_stage` / `accepts_*`;
+  - advertise no lanes or capabilities (`slot_openings`, `slot_capabilities`,
+    `total_main_lane`).
+
+  That refusal is the one switch a later video-sharing policy relaxes
+  (Appendix A.5).
+- **Memory is held as standing reservations in the arena's own ledger**
   (REQUIREMENTS 9): weights, the KV block pool, the CUDA-graph pool, and
   workspaces sized from the exact batch geometry. Nothing is allocated behind
-  the arena's back.
+  the arena's back. The claims and the APIs they need are in Appendix A.2.
 - **The KV pool is whatever is left** after weights, graphs and workspace, with
   no fixed fraction. Its size in blocks is reported, as vLLM's
   `kv_cache_size_tokens` is today.
@@ -224,6 +237,18 @@ like `api_token`. Today the auth gate checks `api_token` on every request
 before the body is read (`src/http_server.cpp:5442`, `auth_ok` at :3911). It
 must instead choose the key by path: the LLM routes take `[llm] api_key` only;
 everything else takes `api_token` only.
+
+**Connections (owner, 2026-10-16).**
+- Each HTTP connection is served synchronously by one thread of the handler
+  pool for the whole life of a keep-alive connection. The pool is
+  `io_threads × 8` threads, 32 by default, with up to 4× that many queued
+  (`http_server.cpp:7543-7549`, `7593`, `8400-8415`).
+- A streamed reply holds its thread for the whole generation, so the pool grows
+  by the burrow's total LLM sequence slots: `io_threads × 8 + llm_slots`.
+- The bot limits its HTTP client to `llm_slots` connections per LLM burrow
+  (`MaxConnectionsPerServer`; today one unlimited pooled client per provider,
+  `Providers.cs:589-607`). An idle keep-alive connection is released by the
+  30 s per-read deadline (`kSocketIoTimeoutSeconds`, `http_server.cpp:3631`).
 
 **Body size: no fixed cap on the LLM route** (owner, 2026-10-16: it must carry
 a full 64K context, with room for 256K on better hardware).
@@ -255,10 +280,17 @@ a full 64K context, with room for 256K on better hardware).
     is going to be refused has not carried their bytes.
 
 **Streaming.** Each connection is served by a blocking per-connection loop
-(`handle_one_request`, `src/http_server.cpp:5389`) with a deadline on each
-read and write (`SocketDeadline`). SSE is a sequence of bounded writes on that
-loop, one per batch of tokens. A client that disconnects or stalls aborts its
-sequence and frees its blocks at once.
+(`handle_one_request`, `src/http_server.cpp:5389`) with a 30 s deadline on
+each read and write (`SocketDeadline`).
+- The only streamed response today is the LoRA download, which writes a header
+  with a known `Content-Length` and then raw chunks (`:6144-6175`). SSE has no
+  length, so it needs a new writer using Beast's chunked transfer encoding
+  (`response_serializer` with `chunked(true)` + `make_chunk`). Each write is
+  bounded by the same deadline, one per batch of tokens.
+- A client that disconnects or stalls past the deadline aborts its sequence and
+  frees its blocks at once.
+- The bot's limits on its side are 60 s to the first chunk, 180 s idle and a
+  5 min cap (`Providers.cs:160-168`).
 
 **Request fields** (the ones the bot uses, and what vLLM accepts):
 - messages (text, `image_url` data URLs, `image_embeds`);
@@ -498,8 +530,10 @@ standardisation parameters) + `max_soft_tokens` and processor version.
     what the job produces (an image embedding, sent to the LLM as
     `image_embeds`), and it can't be confused with video encoding (NVENC),
     which "ENCODE" would be.
-  - It goes in `QueueType` (`FoxQueue.cs:45-59`) and is dispatched like `TAG`:
-    to the least-loaded burrow card permitted to embed.
+  - It goes in `QueueType` (`FoxQueue.cs:45-59`) and is dispatched to the
+    least-loaded burrow card permitted to embed.
+  - TAG itself never makes queue rows (it uses a direct path), so whether
+    EMBED is a direct submit or a pull-dispatched queue row is decision A.9 A.
   - Optional fan-out: one conversation's images go to several burrows at once,
     by a setting.
   - Queue-table access goes through `FoxQueue` only.
@@ -631,6 +665,8 @@ The encode stage is placed like an SDXL stage:
   - On a single-slot card it waits its turn like any job: the smaller 12 GB
     cards struggle to do useful work with one task, and EMBED must not make
     that worse.
+  - Today's lane gate does not fully give this: an EMBED stage could still run
+    in another job's gap between stages (Appendix A.4, decision A.9 B).
   - This is the owner's raw-image rule of §4.3 as well.
 - **Output.** Copied off the card through the pinned staging ring's
   device-to-host path (`PinnedStagingRing::copy_d2h`, `pinned_staging.cpp:487`)
@@ -694,8 +730,11 @@ is each card's staging ring** (`config.hpp:231-244`). The LLM keeps to that:
     retained.
   - They are read from disk through the staging ring at load, and the host
     copy is released as each tensor reaches the card.
-  - A GPU recovery (REQUIREMENTS 39) reloads them from disk. That is slower,
-    and accepted in exchange for about 15.5 GB of host RAM.
+  - It costs nothing on recovery either. A GPU recovery restarts the whole
+    process through systemd (`GpuRecovery`, `main.cpp:131-153`, `_Exit(75)`),
+    which loses every host pool anyway, so a reload is from disk in either
+    case. It saves about 15.5 GB of host RAM.
+  - The load path is in Appendix A.3.
 - **The vision tower's host master stays in a `[cache-N]` pool**, because any
   permitted card may need to load it.
 - **GPU KV pool and prefix cache:** inside the seat's claim (§5.2).
@@ -817,3 +856,479 @@ Not started: the owner's order is design only for now.
 5. Kernels, in the order profiling gives.
 6. Side by side with vLLM on maltose-gpuvm, then the bot switches over; vLLM
    is removed only after foxburrow matches it on quality and beats it on speed.
+
+## Appendix A. Implementation reference
+
+Read from the source on 2026-10-16: foxburrow at `a9c550ec`, bot at
+`939837b9`. Paths are relative to the foxburrow root; `bot:` means
+`dev/bot/src/makefoxsrv/cs/`. Every item lists what exists, the rules it
+enforces, and the **new API** this design needs. Statements marked
+(inference) were reasoned from the code, not traced end to end.
+
+### A.1 Jobs, stages and a new kind
+
+**What exists**
+- **`Job`** (`job.hpp:106-280`): `Job(JobId, JobKind, SchedulingClass)`.
+  - Implements `primary_model()` and
+    `decompose(const StageDecomposerCtx&) → vector<shared_ptr<Stage>>`.
+  - Request storage: `fund_request_storage` / `release_request_storage`.
+  - `JobKind` (`:44-52`); `SchedulingClass` (`:58-66`).
+  - The wire name comes from `to_string(JobKind)`, `job.cpp:38-48`.
+- **`Stage`** (`stage.hpp:71-432`): `Stage(JobId, OpTag, SchedulingClass, ModelRef)`.
+  - Implements `keep_set(const Gpu&)` and `run(Lane&, StageBus&)`.
+  - Usually overrides `resource_plans(card, inputs)`.
+  - Optional overrides: `role()`, `prep_is_warm()`, `input_device()`,
+    `retriable()`, `prepare_for_claim()`.
+  - Declares edges with `declare_input`, `declare_after` and `declare_output`.
+  - The final stage calls `set_job_result(JobResult)`.
+- **DAG admission** (`work_queue.cpp:255-334`):
+  - `SchedulerDriver::loop` calls `decompose`, then
+    `WorkQueue::admit_stage_dag` (`scheduler_driver.cpp:346-363`).
+  - Admission mints the stage ids `<job>~<attempt>.<gen>#<i>`.
+  - A producer must precede its consumer.
+  - Root stages become Ready.
+- **Outputs:** `StageBus::publish(id, slot, tensor, device)` /
+  `take(...)`, ref-counted and event-fenced (`stage_bus.hpp:229-300`).
+  - Consumers must use `take_or_cached` (`stage_dag.cpp:77-123`), so an
+    in-place OOM retry can reuse its inputs.
+  - A build tripwire forbids `bus.take` inside `run`.
+- **Roles:** `classify_stage(op_tag)` by substring (`stage_role.hpp:12-25`):
+  - `_load` / `bake` → Prep;
+  - `sample` / `denoise` → Denoise;
+  - `text_encode` / `clip` / `encode_prompt` → Head;
+  - `decode` / `vae_encode` / `finalize` → TailDrain;
+  - anything else → Atomic.
+  - A Prep stage whose tag contains `_load` runs on the `cpu_load` lane;
+    other Prep stages run on `cpu_bake`. A warm prep takes no lane
+    (`scheduler_driver.cpp:1491-1497`).
+- **Templates:** Tag (prep `tag_load` + GPU `tag`, `job.cpp:298-397`);
+  Bgremove (prep + GPU + CPU finalize, `:502-579`); Upscale (`:581-659`).
+
+**Rules**
+- A plan with `complete = false` is dropped before admission
+  (`gpu.cpp:1050-1053`).
+- Compute cost is learned per `(card, plan.representation)` by least squares
+  over operations and kernel launches (`stage_resource_plan.cpp:40-42`,
+  `198-223`), so `representation` must be stable.
+
+**Checklist for `embed`**
+- **Enums:** `JobKind::Embed`, `SchedulingClass::Embed` (and `Caption` removed
+  with the VLM code), plus `to_string`.
+- **The placement family:** `stage_policy_family` must return `"embed"`
+  (`scheduler_driver.cpp:670-684`). Today unknown kinds fall through to
+  `"unknown"`. This string is the `max_parallel` key and the job-reservation
+  family; `parse_max_parallel` already accepts `embed:N`
+  (`config.cpp:631-674`).
+- **Op-tag registry** in `config.cpp`: `known_op_tags` (21-41), `op_groups`
+  (43-66), the capability lists (170-176, 313-317, 355-370, 397-421).
+  - **The op tags must avoid the substrings `encode`, `decode`, `sample` and
+    `clip`.** `canonical_gate_op` maps any tag containing `encode` to
+    `vae_encode` (line 122), and returns "" (ungated, beyond allow/deny) for a
+    tag not in `known_op_tags` (lines 123, 191).
+  - So: prep `embed_load`, GPU `embed`.
+- **Also update:**
+  - the op gate map (`main.cpp:2363-2366`);
+  - dispatcher `slot_openings` (3313-3317) and `job_kinds` (3800-3830;
+    `http_server.cpp:3305-3310`);
+  - `WorkQueue` `rtt_family_name` / `TrafficKind` / `live_lane_counts`
+    (`work_queue.cpp:943-950`, `1014-1020`, `1572-1574`);
+  - `StageKind::EMBED` (`stage_kind.hpp:12-49`) together with the bot's
+    `queue_stages.stage` ENUM;
+  - a `ModelRole` / `ModelSubkind` for the tower (`model_type.hpp:69-169`,
+    `model.hpp:35-98`) and its `[cache-N]` coverage.
+
+**New API**
+- **`JobResult` metadata.** Today it is `{bytes, content_type, revision,
+  secret}` (`job.hpp:77-92`), and `result_ready` builds `meta` only from
+  `content_type` / `bytes` / `result_token`. An embedding must carry its shape,
+  dtype, preprocessing and encoder identity. Add a `nlohmann::json meta` field,
+  copied into `result_ready`.
+
+### A.2 Arena, claims and the LLM seat
+
+**What exists**
+- **`VmmSpace`** (`vmm_space.hpp:135`) is one per card.
+  - It reserves virtual addresses at 4× the physical budget and maps 2 MiB
+    granules on demand.
+  - Two bands, `Band { durable, workspace }` (`:197`), never share a granule.
+  - **Spans inside a band are byte-packed, not granule-aligned**
+    (`:188-196`, `vmm_space.cpp:486-523`).
+  - The budget is sealed once at boot (`seal_boot_budget`, `:254`;
+    `main.cpp:2445-2510`).
+- **The execution ledger is the single admission authority**
+  (`vmm_space.hpp:279-331`):
+  - `claim_execution(owner, ExecutionBudget{durable, workspace, external},
+    shared)`, `project_execution`, `release_execution`, `execution_usage`,
+    `claim_external`.
+  - "Held" = funded spans + external + every live claim's unspent remainder.
+  - A claim is admitted only if held ≤ budget, after one reclaim pass that
+    evicts unpinned residents (`vmm_space.cpp:2496-2717`).
+  - Allocations fund the current `ExecutionScope` owner. An overdraft is
+    allowed only if every other commitment still holds, and is logged
+    `[execution-overdraft]`.
+  - Owners compare by pointer, so a seat mints a fresh owner name
+    (`tagger@cuda:N#k`) every time it is seated.
+- **`Arena`** (`cuda_arena.hpp:537`) adds the rest.
+  - **Lifetimes:** Weights, Ring and Pool go to the durable band; everything
+    else to workspace (`:948-953`).
+  - **Weight slots:** `plan_fill`, then evict through
+    `residency_of(dev).forget_label`, then `commit_fill` / `end_fill`
+    (`:1068-1086`). The loader recipe is `allocate_storage_on`
+    (`module_load.hpp:58-235`).
+  - **Per-owner execution workspace pools,** used when a
+    `StageResourcePlanScope` carries `workspace_reuse_bytes`
+    (`cuda_arena.cpp:3034-3064`). Sized by replaying the forward on Meta
+    tensors (`sdxl_resource_plan.cpp:185-204`).
+  - **Stream-ordered deferred frees,** with `settle_wait` /
+    `settle_wait_all` (`:1210-1219`).
+- **cuBLAS/cuDNN workspaces** are arena Workspace spans through `raw_alloc`
+  (`cuda_allocator.cpp:901-955`). Their handles are created per lane stream
+  before the seal (`gpu_runner.cpp:259-288`).
+- **`CudaGraphSession`** (`cuda_graph_session.hpp:14-68`) owns a private
+  durable pool and a capture stream.
+  - **The capture gate is process-wide** (`vmm_space.hpp:447-469`): while any
+    capture is open, an allocation needing a fresh driver granule fails on
+    every card.
+  - The instantiated graph's driver memory is measured by `cudaMemGetInfo`
+    delta. Only training charges it, through `claim_external`
+    (`train_stages.cpp:1325-1330`).
+- **Template: the tagger seat.**
+  - `tagger_seat_budget` takes the per-kind maximum over all plans
+    (`tagger_cache.cpp:792-836`).
+  - `Gpu::claim_tagger_seat` rounds the budget to granules, claims, settles,
+    retries once, then calls `set_standing_reservation(workspace + external)`
+    (`gpu.cpp:1747-1849`).
+  - `load_seated_tagger` runs on the tagger lane's thread under
+    `ExecutionScope(seat)`: `copy_on`, one largest forward, sync
+    (`tagger_cache.cpp:838-889`).
+  - Resizing is a full cycle: leave, release, claim again (`gpu.cpp:1735`,
+    `1888-1903`).
+  - The state machine is `TaggerSeat` (`gpu.hpp:274-280`), with "tagger first"
+    gates in `try_claim_stage` / `accepts_*` (`gpu.cpp:1077-1080`, 2104,
+    2122).
+  - `placeable_vram` subtracts only the tagger (`gpu.cpp:1957-1996`).
+
+**New API**
+1. **`VmmSpace::resize_execution(owner, ExecutionBudget)`** with an `Arena`
+   passthrough, under `mu_`.
+   - **Shrink:** `budget = max(new, usage)`, granule-aligned.
+   - **Grow:** held + Δ ≤ budget, with the same one-shot reclaim as a claim.
+   - **Why it is needed:** no partial shrink or regrow exists
+     (`ExecutionClaim::budget` has one writer). Release-then-reclaim would open
+     a window where another stage takes the memory, and a failed reclaim would
+     leave the KV pool unfunded.
+2. **Granule-aligned durable segments:** for example
+   `Arena::allocate_segment(bytes, owner)` plus a stream-fenced release, so a
+   freed KV segment returns whole granules. Byte packing would leave shared
+   edge granules.
+3. **Two owners per LLM seat:** `llm@cuda:N#k` for weights, graphs and
+   workspace, and `llm-kv@cuda:N#k` for the KV pool, so the KV claim can be
+   resized alone.
+4. **An additive standing reservation.** `set_standing_reservation` is one
+   scalar per arena, overwritten (`cuda_arena.hpp:1039`; only the tagger sets
+   it). A tagger and an LLM seat on one card would overwrite each other. Make it
+   per seat (additive), or make "never on the same card" a hard rule. The
+   ceiling also counts only slot policy pins (`cuda_arena.cpp:4115-4135`).
+5. **The LLM seat on `Gpu`,** mirroring the tagger: a state enum,
+   `mark_llm(model)`, `claim_llm_seat`, `llm_seated`, `release_llm_seat`,
+   `llm_execution()`, `llm_reserved_bytes()`, and `llm_seat_due_locked_()` in
+   the claim gates.
+   - `placeable_vram` / `whole_vram` subtract the seat.
+   - `Gpus::add_llm_lane` (like `add_tagger_lane`, `gpus.cpp:196-212`, which
+     throws on a card with no scheduler slot) and `SchedulerDriver`
+     `llm_runners_`.
+   - Seating after the seal, as `seat_taggers` does (`main.cpp:2567`).
+   - **Every place that enumerates tagger lanes must also enumerate the LLM
+     lane:** `torch.cpp:79`, `main.cpp:221`, `main.cpp:2169`,
+     `gpu_runner.cpp:517, 605-635, 831`, `dispatcher.cpp:2664`,
+     `scheduler_driver.cpp:321`.
+6. **Graphs:**
+   - capture every decode graph at seat load, so the process-wide capture gate
+     is only up at startup;
+   - charge `CudaGraphSession::driver_bytes()` through `claim_external` against
+     the seat, generalising the training helper.
+7. **Streams:**
+   - the seat's streams, including a **high-priority** decode stream (lane
+     streams are `getStreamFromPool(false)` today, `lane.cpp:24-25`), get their
+     cuBLAS/cuBLASLt/cuDNN handles before the seal;
+   - `fb::set_lane` indices stay below `kMaxLanes = 8`.
+8. **Exempt the seat from `torch_card`.** The final "torch the card" step
+   strips all residency, policy pins included (`torch.cpp:242`). Seat-owned
+   weights with no host master must not be stripped as evictable rows.
+9. **Fault routing:** CUDA errors on the seat's thread go to
+   `record_execution_failure` / `go_offline` / `poison_device`, as `GpuRunner`
+   does, so that a sticky fault triggers recovery.
+
+### A.3 Loading, host memory and the staging ring
+
+**What exists**
+- **Host masters.** `ModelBase` (`model_base.hpp:266`): `host_bytes()`,
+  `copy_on(Gpu&) → DeviceCopy`.
+  - `Model<T>` installs one master per `ContentKey` and builds per-card copies
+    through `materialise` under a per-(model, card) latch (`:629-853`).
+  - The tagger's load recipe is in `tagger_cache.cpp:282-330`.
+  - Masters live in a `[cache-N]` `ModelPool`. `get_or_produce` is
+    single-flight per key; it must not run under an `ExecutionScope`.
+- **Disk reads:**
+  - `SafetensorsFile` (`open`, `open_selected`, `open_header`), and
+    `SafetensorsReadSession::read_into(key, dst, window)` for bounded `pread`
+    (`safetensors.hpp:45-242`).
+  - `HostBlockSource::bounded(manifest, slots, window, ...)` streams blocks
+    through CPU workers under `model_loader_gate()`, with leases that must be
+    kept through their H2D fence (`host_block_source.hpp:41-136`). It is used
+    live for SDXL UNet streaming.
+  - Every disk read takes `model_loader_gate()`.
+- **The host memory domain** (`model_cache.hpp`):
+  - its hard limit is the sum of the `[cache-N]` sizes;
+  - eviction runs across pools over `ModelBase` masters only, skipping masters
+    in use;
+  - `reserve_host` / `adopt_existing_host` storage is never a victim;
+  - `HostCapacityUnavailable` means defer, not fail;
+  - pool memory is pageable (`posix_memalign`, NUMA-placed, no `mlock`).
+- **`PinnedStagingRing`** (`pinned_staging.hpp:21-144`):
+  - one global geometry (8 × 128 MiB per card, 4 NUMA-bound copy threads);
+  - `copy_h2d` is asynchronous on the caller's stream and pipelined;
+  - **`copy_d2h` is synchronous and serial**: per buffer it does an async D2H,
+    then `cudaEventSynchronize`, which waits for everything queued on that
+    stream, then a memcpy. No overlap (`pinned_staging.cpp:487-556`);
+  - a CUDA failure quarantines the card's ring for the life of the process.
+- **Model types:**
+  - `ModelType = (ModelFamily, ModelRole)` (`model_type.hpp:89`);
+  - every type must belong to exactly one pool or to the default pool, or
+    loading throws;
+  - new directories go under `[dirs]` (`DirsConfig`, `config.hpp:80`).
+
+**New API**
+1. **LLM weights with no host master.**
+   - `Model<T>`/`ModelPool` assume a master; one with zero bytes is reaped
+     (`model_cache.hpp:348`).
+   - The LLM weights are therefore a seat-owned module outside `ModelPool`:
+     a per-layer / per-expert `HostBlockManifest` from `open_header`, streamed
+     with `HostBlockSource::bounded`, a few slots funded by a pool's
+     `storage_allocator`.
+   - The int4 repack happens in `HostBlockTransform::apply` on the CPU workers
+     (or on the GPU inside the seat's workspace).
+   - Each block is `copy_h2d`'d into durable storage under
+     `ExecutionScope(seat)` + `LifetimeScope(Weights)`, and its lease is
+     dropped after the fence.
+   - Optional: a staging API that lends a pinned buffer for `pread` directly,
+     removing the pageable copy.
+2. **The vision tower:** an ordinary master + resident component, like the
+   tagger (new `ModelRole` / `ModelSubkind`, `[dirs] embed`, its own cache
+   class).
+3. **The `llm_kv` pool type:**
+   - a role with `name`/`parse`/`all` and pool coverage;
+   - evictable units are `ModelPool` entries: a `HostOnlyModel` subclass per
+     coarse prefix segment, keyed by the prefix-chain hash (image hashes
+     included), created with `get_or_produce` using `storage_allocator` slabs;
+   - per-pool `set_on_evict` tells the engine's prefix index what left;
+   - an offload refused with `HostCapacityUnavailable` drops the block;
+   - **segments stay coarse**, because the victim scan walks every pool's LRU
+     on slow production CPUs (REQUIREMENTS 30);
+   - slabs are placed on the LLM card's NUMA node (`AllocSteer`, or a node
+     argument to `HostWeightSlab::make`).
+4. **Staging-ring work for two-way KV traffic:**
+   - per-card geometry (a deeper ring on the LLM card);
+   - an **asynchronous, pipelined, batched `copy_d2h`** on the KV copy stream
+     that completes through an event, never a host sync of the decode stream;
+   - a batched scatter/gather `copy_h2d` for many blocks per call.
+5. **Metering (REQUIREMENTS 19):** a distinct `IoPhase` (or a flag on
+   `H2DTransferScope`) for KV traffic. Today every `copy_h2d` counts as weight
+   upload and every `copy_d2h` as module capture.
+
+### A.4 Scheduler, lanes, capacity and the protocol
+
+**What exists**
+- **Lanes.** Each enabled card has `max(1, parallel_stages)` lanes
+  (`main.cpp:1320`), each run by a `GpuRunner` thread
+  (`gpu_runner.hpp:26-88`).
+- **Each scheduler pass** (`scheduler_driver.cpp:306-396`, tick at
+  `1444-2063`):
+  - ready Prep stages go to the CPU;
+  - Tag stages go to the tagger lanes (`place_tag_stage`, 1347-1433);
+  - everything else is sorted by urgency + wait, then
+    `place → try_claim_stage → ready_pool.try_claim → try_push`.
+- **`score_and_pick`** (`scheduler.cpp:422-946`):
+  - **gates:** online, op/model allowed, family accepted, output edge, a
+    plan that fits;
+  - **the lane gate** is busy or queued work → transient reject (726-730);
+  - **job reservations are not consulted at placement;**
+  - **score:** eviction + compute + demand H2D + producer wait + transfer +
+    heat;
+  - forcing picks the least time-to-progress among candidates that already
+    pass every gate.
+- **`Gpu::try_claim_stage`** (`gpu.cpp:1039-1386`):
+  - policy gates, tagger first, training owner, video / image-family
+    exclusivity;
+  - `max_parallel` counted per **job reservation** of the family;
+  - then each plan alternative: select with a bounded peer-completion wait →
+    pin residents → `claim_execution` (one settle-and-retry) → commit.
+  - A job reservation lasts across the gaps between stages until the job is
+    terminal.
+- **Advertising.** The burrow reports `slots` / `slots_v2` /
+  `total_main_lane` / `total_caps` / `taggers` / `job_kinds` in welcome and
+  `status_update` (`http_server.cpp:3159-3220`, `405-585`), every 5 s and on
+  change.
+  - `slot_openings` is lanes free minus accepted-but-unplaced jobs, per
+    capability, clamped by `max_parallel` (`dispatcher.cpp:3175+`).
+  - The bot parses these with `ParseSlotsTable` / `ParseTaggers` /
+    `ApplyTaggers` (`bot:FoxBurrowWorker.cs:2735-2962`).
+- **The WebSocket protocol:**
+  - `submit_<kind>` (`http_server.cpp:5307-5355`, `ws_handle_submit`
+    1882-2107): a text frame with `payload_bytes`, then exactly one binary
+    frame, then `submitted` or `submit_error{code}`. It takes `params.tier`,
+    `queued_ms_ago` and `urgency_budget_ms`. It has **no main-lane cap**.
+  - `claim` (pull dispatch with the bot's job id and an `attempt_epoch`,
+    5215-5306) has a main-lane cap.
+  - `result_ready` carries a text frame, then the binary frame as an atomic
+    pair for byte results up to 64 MiB (1736-1821). `result_ack` frees it;
+    unacknowledged results are reaped after 120 s.
+- **The bot.**
+  - **TAG never makes queue rows.** It runs on a direct path:
+    `RequestTagsDirectAsync` → `submit_tag`, least-loaded tagger, 1 s / 5 s
+    windows (`bot:FoxBurrowWorker.cs:1483-1729`).
+  - The claim builder refuses TAG as "not a pull-dispatched kind" (6014-6017).
+  - The direct-result path (4817-4826) handles only inline JSON. A binary
+    result fails it, and the binary frame is logged as unexpected
+    (2546-2550).
+
+**What this means for EMBED**
+- **"Overlap only on cards with parallel slots" is already how the lane gate
+  works.** One stage per lane; sibling lanes overlap under their combined
+  claims.
+- **On a one-lane card, an EMBED stage can run in another job's gap between
+  two stages,** because placement checks only whether the lane is busy, not
+  job reservations. That delays the other job's next stage by the length of
+  the encode (owner decision B).
+- **`embed` is neither an image family nor video, so nothing stops it running
+  beside video** (H3/LTX on a 5090) when lanes are free. Only
+  `max_parallel embed`, training ownership and tagger-first constrain it
+  (owner decision C).
+
+**New API**
+- **Burrow:**
+  - the `embed` capability in `slot_capabilities`; `job_kinds.embed`;
+    `slot_openings` and `live_lane_counts` cases; the encoder model group in
+    `models_available`;
+  - a `submit_embed` branch: refuse with `wont_fit` when no permitted encoder
+    card exists, as `tagging_available` does (and a `claim` branch, if pull
+    dispatch is chosen);
+  - an `llm[]` status array built like `build_taggers_json` (§4.4: the context
+    limit, free blocks, free slots, block layout);
+  - LLM cards excluded from every lane and capability advert (§4.1).
+- **Bot:**
+  - `JobKindEmbed` and `CanRunJobKind("embed")`;
+  - a parser for `llm[]`;
+  - **a req_id-keyed binary result waiter** that sends `result_ack` with the
+    `result_token`;
+  - the dispatch path chosen in decision A.
+
+### A.5 Sharing an LLM card with video later
+
+What the seat must already be shaped for (§6A.2), now pinned to code:
+- **The KV pool is the separately resizable `llm-kv` claim**, built from
+  granule-aligned segments (A.2 items 1-3).
+- **The seat's refusal of ordinary stages is a single gate** in
+  `try_claim_stage` / `accepts_*` and the adverts (§4.1). A sharing policy
+  replaces it with "the card minus the seat's current claims".
+- **Video holds the card per job, not per stage** (`JobReservation`,
+  `gpu.hpp:910-925`). The seat's admission reads that reservation to size its
+  KV capacity.
+- **The decode stream is high priority** (A.2 item 7).
+
+### A.6 Kernels
+
+**What exists**
+- **Build:** every `.cu` is compiled into `foxburrow_core` (`CMakeLists.txt:329-522`).
+  - The arch list is `86-real 89-real 120-real 120-virtual`, reasserted after
+    `find_package(Torch)` strips its own `-gencode` flags (`:21-35`,
+    `163-188`). Torch once silently built for the build box's GPU only, and
+    Ampere/Ada cards had no kernel image.
+  - Our sources build under `-Werror`; vendored CUTLASS and sage3 are exempt.
+- **Kernel code memory** is loaded by `preload_registered_cuda_kernels` before
+  the seal, so it falls into the boot-measured context
+  (`native_kernel_residency.hpp:24-27`, `main.cpp:2467`). New `.cu` files are
+  covered automatically; JIT/NVRTC code would need explicit preloading.
+- **Conventions,** with `nvfp4_w4a16.cu:301-391` as the model:
+  - `TORCH_CHECK` on shapes;
+  - **a Meta-tensor path that returns correctly shaped Meta outputs**, so
+    planning replays the exact allocation sequence and sizes
+    `workspace_reuse_bytes`;
+  - `CUDAGuard` + `getCurrentCUDAStream`;
+  - temporaries kept alive past the launch;
+  - `C10_CUDA_KERNEL_LAUNCH_CHECK()`.
+- **Existing pieces:**
+  - plan objects carry exact workspace and output bytes into
+    `StageResourcePlan` (`attention_plan.hpp`, `sage_resource_plan.hpp`);
+  - vendored `src/sage/{mma.cuh,cp_async.cuh,permuted_smem.cuh}` are usable
+    building blocks;
+  - `sage_fp8_supported` gates FP8 tensor-core code to sm_89+. Dispatching it
+    on Ampere caused a sticky context fault.
+
+**New API:** the §7 kernels for sm_86 (int4 W4A16 with mma.sync, fused MoE,
+paged fp8_e5m2 attention for prompt reads and decode), each with:
+- a Meta path;
+- an exact plan type that feeds the seat budget;
+- a `*_supported(device)` gate in the style of `sage_fp8_supported`.
+
+### A.7 Configuration and settings
+
+- **INI parsing:**
+  - one struct per section in `config.hpp`;
+  - `get_or<T>(section, key, default)` (`config.cpp:599-614`);
+  - `find_sections_with_prefix(ini, "GPU-")` for cards;
+  - ranges in `validate_numeric_ranges` (`:678+`);
+  - retired keys are hard errors;
+  - every key is documented in `conf/foxburrow.ini.example`.
+- **Capabilities:**
+  - opt-in ones (`allow_capabilities`, `opt_in_capabilities`, `:372`);
+  - conditional ones are published only where a card has them, as H3 is
+    (`:378-`). **`llm` is conditional:** only burrows with an LLM card publish
+    it.
+- **Deep-module settings:** a struct in `runtime_tuning.hpp`, populated once
+  from the INI, and registered in `tuning_manifest.hpp` with its lints. The
+  LLM engine's settings go in an `LlmTuning`.
+- **No environment variables, ever** (REQUIREMENTS 25).
+- **Bot settings** live in `FoxSettings`, reloadable live:
+  `LLMEmbedCacheMB`, `LLMEmbedCacheHours`.
+
+### A.8 Recovery, telemetry, tests
+
+- **Recovery:** `GpuRecovery::request` → close admission → `_Exit(75)` →
+  systemd restart (`gpu_recovery.hpp:14-63`, `main.cpp:131-153`). Seats are
+  rebuilt by the normal boot path (mark, lane, seal, seat).
+- **Telemetry:**
+  - `StageProfiler` writes one JSONL row per stage;
+  - `StageTimingRecord` events;
+  - `io_meter` counters;
+  - `/api/v1/vram` already lists every execution reservation
+    (`http_server.cpp:7134-7216`), so the seat's claims appear there
+    automatically.
+  - **New:** per-engine-step and per-request profiler rows (LLM steps are not
+    stages); a `/vram` seat block (KV claim size, blocks in use, RAM-tier
+    bytes); the KV `IoPhase` (A.3).
+- **Workload drivers** (REQUIREMENTS 28-29):
+  - `scripts/soak/wall_time_benchmark.py` (a production mix through
+    `/api/v1/jobs`), `scripts/regression.sh` (determinism) and
+    `scripts/soak/*`.
+  - **The LLM needs its own driver:** real bot conversations from the test
+    database replayed through `/api/v1/llm/chat/completions` at production
+    concurrency, measuring §3's numbers and the refusals.
+
+### A.9 Decisions this reference raised
+
+- **A. How the bot dispatches EMBED.** TAG uses no queue rows (direct
+  `submit_tag`), so "dispatched like TAG" and a `queue.type` value pull in
+  different directions.
+  - **Direct `submit_embed`:** the burrow still queues it as an ordinary job
+    with tier, urgency and eviction pricing; no DB row per image, no claim
+    round trip.
+  - **Pull `claim` with a queue row,** like BGREMOVE: durable, retried, and
+    timed in `queue_stages`.
+  - Recommended: direct. Encodings are disposable (re-encode on a miss), and
+    a conversation is waiting.
+- **B. One-lane cards.** Let EMBED use another job's gap between stages (as
+  every kind can today), or gate EMBED behind other jobs' reservations on
+  one-lane cards (owner rule: "wait behind any other work").
+- **C. EMBED beside video.** Allowed today by omission. Recommended: not
+  beside video, to protect video's acceptance timings (REQUIREMENTS 35).

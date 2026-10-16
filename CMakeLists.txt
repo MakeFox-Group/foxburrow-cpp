@@ -348,11 +348,16 @@ target_include_directories(foxburrow_xgrammar SYSTEM PUBLIC
     "${xgrammar_SOURCE_DIR}/3rdparty/dlpack/include")
 target_compile_definitions(foxburrow_xgrammar PUBLIC
     XGRAMMAR_ENABLE_CPPTRACE=0 XGRAMMAR_ENABLE_INTERNAL_CHECK=0)
+# The directory's options are cmake/Warnings.cmake's warning set and the
+# Release debug flags above; the warnings go, the debug flags stay so crash
+# backtraces through xgrammar keep their frames and lines.
 set_target_properties(foxburrow_xgrammar PROPERTIES
     COMPILE_OPTIONS ""
     COMPILE_WARNING_AS_ERROR OFF
     CXX_STANDARD 17
     POSITION_INDEPENDENT_CODE ON)
+target_compile_options(foxburrow_xgrammar PRIVATE
+    $<$<CONFIG:Release>:-g1> $<$<CONFIG:Release>:-fno-omit-frame-pointer>)
 
 add_library(foxburrow_core STATIC
     src/checksum.cpp
@@ -518,6 +523,7 @@ add_library(foxburrow_core STATIC
     src/gemma4_attention.cu
     src/gemma4_gemv.cu
     src/gemma4_grammar.cpp
+    src/gemma4_vision.cpp
     src/gemma4_engine.cpp
     src/llm_service.cpp
     src/llm_http.cpp
@@ -1032,6 +1038,11 @@ target_link_libraries(gemma4_kv_check PRIVATE foxburrow_core Threads::Threads)
 # token sequences (tools/llm/bot_tools.json: the bot's tool list), no card.
 add_executable(gemma4_grammar_check EXCLUDE_FROM_ALL tools/gemma4_grammar_check.cpp)
 target_link_libraries(gemma4_grammar_check PRIVATE foxburrow_core Threads::Threads)
+
+# gemma4_vision_check — the vision tower against transformers' own
+# (tools/llm/gemma4_vision_reference.py): preprocessing, layers, encodings.
+add_executable(gemma4_vision_check EXCLUDE_FROM_ALL tools/gemma4_vision_check.cpp)
+target_link_libraries(gemma4_vision_check PRIVATE foxburrow_core Threads::Threads)
 
 # gemma4_engine_check — the batched, paged engine against the reference
 # forward pass: greedy continuations must agree with every prompt in flight.

@@ -198,6 +198,35 @@ thinking (reasoning_content plus the answer). Single stream: first token
 - Not yet: jump-forward decoding (§5.6), and the mask fill overlapped on a
   worker thread for many constrained sequences in one step.
 
+## Step 4a: the vision tower (2026-10-16)
+
+- **`gemma4_vision.{hpp,cpp}`**: preprocessing exactly as transformers'
+  `Gemma4ImageProcessor` at `max_soft_tokens` 1120 (the resize is libtorch's
+  uint8 bicubic with antialiasing, the very kernel torchvision calls), the
+  patch embedding with the x/y position tables, 27 encoder layers with 2D
+  axial RoPE (x on dimensions 0-35, y on 36-71), the 3x3 pooler (averages in
+  fp32, rounded to bf16 as HF does, then x sqrt(1152) and the
+  standardisation in fp32), output bf16 [tokens, 1152]. 1,086 MiB of weights.
+- **Verified against transformers' own tower** (`gemma4_vision_check`,
+  `tools/llm/gemma4_vision_reference.py`; six e621 images: JPEG and PNG,
+  wide, tall, small, and a bot-style q60 JPEG at 1280):
+  - from PIL's decoded pixels our patches are **bit-identical** to the
+    processor's;
+  - at layers 0, 13 and 26 and in the final encodings our error against HF's
+    fp32 tower is **below HF's own bf16 error** on every image (encodings:
+    ours 0.057-0.093 relative, HF bf16 0.076-0.131); the large error of the
+    last layer is the same bf16 effect in both implementations;
+  - 0.53 s an image on the RTX 5070 (first image 9 s: kernel warm-up).
+- **JPEG decoding must be libjpeg's.** foxburrow's stb_image decodes JPEG up
+  to 3 levels away from PIL (libjpeg-turbo); on the bot-style q60 JPEG that
+  triples the encoding error (0.255 against 0.084). The encoder decodes JPEG
+  with libjpeg-turbo, as PIL does (next).
+
+  ```
+  ~/vllm/.venv/bin/python tools/llm/gemma4_vision_reference.py ~/models/gemma4-26b-qat-heretic-bf16 1 ~/g4vision/ref <images>
+  build/gemma4_vision_check ~/models/gemma4-26b-qat-heretic-w4g32 1 ~/g4vision/ref
+  ```
+
 ## Open items
 
 - The KV pool's working-set margin in `llm_service.cpp` is a provisional

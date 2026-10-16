@@ -340,9 +340,8 @@ std::int64_t thinking_budget(const Json& body, std::int64_t max_tokens) {
 // however the template joins client fragments, no control token can begin in
 // them. The client cannot spell kHold itself (its '<' is held), and the
 // template cannot (its '<' is always followed by its own token's text). kHold
-// passes the template's quoting unchanged: no backslash, quote or control
-// character. A key with '<' in it may sort a little differently among keys
-// that also start with '<'.
+// passes the template's quoting unchanged (no backslash, quote or control
+// character), and keys sort as before: it starts with the '<' it stands for.
 constexpr std::string_view kHold = "<{fb}>";
 
 bool hold_text(const std::string& s, std::string& out) {

@@ -171,6 +171,12 @@ Gemma4Tokenizer Gemma4Tokenizer::load(const std::filesystem::path& tokenizer_jso
     std::sort(t.special_ids_.begin(), t.special_ids_.end());
     std::stable_sort(t.specials_.begin(), t.specials_.end(),
                      [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    // At most one special can start at a byte, so refusing it (a literal
+    // byte under it, encode) never leaves a shorter one to try instead.
+    for (const auto& a : t.specials_)
+        for (const auto& b : t.specials_)
+            if (a.first.size() < b.first.size() && b.first.compare(0, a.first.size(), a.first) == 0)
+                throw std::runtime_error("gemma4 tokenizer: special token " + a.first + " is a prefix of " + b.first);
 
     struct Expected { std::int32_t id; const char* content; };
     static constexpr Expected kExpected[] = {

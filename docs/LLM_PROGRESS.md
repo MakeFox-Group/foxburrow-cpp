@@ -356,9 +356,12 @@ thinking (reasoning_content plus the answer). Single stream: first token
   starts no special token on a literal byte. However the template joins
   client fragments, no control token can begin in them; the client cannot
   spell the placeholder (its '<' is held) and the template cannot (its '<'
-  is always followed by its own token's text). Requests with no '<' in
-  client text render exactly as before; a key with '<' may sort a little
-  differently among keys that also start with '<'.
+  is always followed by its own token's text). The prompt text is always
+  exactly the reference render (keys sort as before: the placeholder starts
+  with the '<' it stands for); only the tokenization of client '<' differs.
+  The tokenizer refuses at load a special token that is a prefix of another,
+  so refusing one never leaves a shorter one to try.
+- Third audit: no critical, high or medium findings.
 - Two earlier versions failed adversarial audits: render-twice-and-diff
   (JSON-escaped spellings in string arguments and spellings in keys got
   through; a re-sorted key could mark real turn markers literal), then

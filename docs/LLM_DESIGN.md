@@ -100,10 +100,9 @@ From `config.json` (text_config / vision_config):
 | Image tokens | `boi` 255999, image 258880, `eoi` 258882 |
 
 Gemma-family details that silently produce plausible garbage when missed are
-already documented for Gemma 3 in `include/foxburrow/gemma3_encoder.hpp:12-31`:
-`(1 + weight)` RMSNorm gains, embedding × sqrt(hidden), norms on the way into
-and out of each branch, and alternating attention schemes. Each must be
-re-verified for Gemma 4, not assumed.
+documented for Gemma 3 in `include/foxburrow/gemma3_encoder.hpp:12-31`. They
+were re-verified for Gemma 4 in §2A, and **Gemma 4 differs**: its RMSNorm
+multiplies by the weight directly, not `(1 + weight)`.
 
 **Weights.** These are our conversion of
 `llmfan46/gemma-4-26B-A4B-it-qat-q4_0-unquantized-uncensored-heretic`, made by
@@ -136,6 +135,188 @@ this one model: system turn, tool declarations, tool calls and tool results,
 images, and the thinking channel. Byte-for-byte parity with the Jinja render
 on every message shape the bot sends is a hard requirement. A template that is
 "close" degrades tool calling without any error.
+
+## 2A. Model specification (verified 2026-10-16)
+
+Read from the reference implementation: Hugging Face transformers
+`models/gemma4/modeling_gemma4.py` and `modeling_rope_utils.py` (the version in
+the maltose-gpuvm vLLM venv, generation config `transformers_version 5.10.2`),
+cross-checked against vLLM 0.31's `gemma4.py` / `gemma4_mm.py` and this
+checkpoint's `config.json` and tensors. The engine implements exactly this;
+§8's parity checks prove it.
+
+### Text model
+
+- **Embedding.** `x = E[token] × sqrt(2816)`, with the scale computed in the
+  weight dtype. E is tied to the LM head.
+  - No per-layer embeddings: `hidden_size_per_layer_input = 0`.
+  - No KV-shared layers: `num_kv_shared_layers = 0`.
+  - `use_double_wide_mlp = false`.
+- **RMSNorm** (every norm): `y = x · (mean(x²) + 1e-6)^-0.5 · w`, computed in
+  fp32 and cast back.
+  - **The weight multiplies directly. This is not Gemma 3's `(1 + w)`.**
+  - Some norms have no weight at all (`with_scale = false`): `v_norm`, the
+    router's norm, and the vision projector's pre-norm.
+- **One decoder layer** (`Gemma4TextDecoderLayer`), with `r` the residual:
+  1. `h = attn(input_layernorm(x))`; `x = x + post_attention_layernorm(h)`.
+  2. `r = x`.
+  3. Dense MLP:
+     `d = post_feedforward_layernorm_1(mlp(pre_feedforward_layernorm(r)))`,
+     where `mlp(u) = down(gelu_tanh(gate(u)) · up(u))` and the intermediate
+     size is 2112.
+  4. **Experts, in parallel with the dense MLP, on the same `r`:**
+     - router on `r`:
+       `s = proj(rmsnorm_noweight(r) · scale · 2816^-0.5)`;
+       `p = softmax_fp32(s)`;
+       take the top 8;
+       renormalise them to sum 1;
+       multiply by `per_expert_scale[expert]`.
+     - experts on `pre_feedforward_layernorm_2(r)`: each expert is
+       `down(gelu_tanh(gate(u)) · up(u))` with intermediate size 704; outputs
+       are summed with the routing weights.
+     - then `post_feedforward_layernorm_2`.
+  5. `x = r + post_feedforward_layernorm(d + experts)`.
+  6. **`x = x · layer_scalar`**: a learned per-layer scalar read from the
+     checkpoint, for example 0.0986 (layer 0), 0.660 (layer 5), 0.193
+     (layer 29). It applies to the whole residual stream after the layer and
+     cannot be folded into the weights; it is fused into the residual add.
+- **Attention.**
+  - Common to both layer types:
+    - `q = q_norm(Wq·x)` (RMSNorm with weight, per head), then RoPE;
+    - **scaling is 1.0**: the q/k norms replace `1/sqrt(d)`;
+    - **no attention-logit soft-cap**;
+    - no bias anywhere.
+  - **Sliding layers** (25):
+    - 16 query heads / 8 KV heads × 256 (GQA 2:1), window 1024;
+    - `k = RoPE(k_norm(Wk·x))`, `v = v_norm(Wv·x)` (v_norm has no weight);
+    - RoPE theta 10,000 over all 256 dimensions, in the `rotate_half` layout
+      (dimension i pairs with i+128).
+  - **Global layers** (5: indices 5, 11, 17, 23, 29):
+    - 16 query heads / 2 KV heads × 512 (GQA 8:1), full causal;
+    - **`attention_k_eq_v`: there is no Wv.** With `t = Wk·x`:
+      `k = RoPE(k_norm(t))`, `v = v_norm(t)`.
+    - So K and V are *different* tensors derived from one projection. Let
+      `n = t / rms(t)`, unit RMS. Then `v = n` and `k = RoPE(n ⊙ w_k)`.
+      **The cache stores only `n`**, half of K+V, and the attention kernel
+      forms K on load (§7 item 1).
+    - vLLM instead loads Wk into both the K and V slots, computes the
+      projection twice and caches both tensors.
+    - **"Proportional" RoPE,** theta 1,000,000, partial factor 0.25:
+      - only 64 of the 256 frequency pairs rotate;
+      - their inverse frequencies are `θ^(-2i/512)` for i in 0..63, with
+        exponents over the full head width;
+      - the other 192 pairs have frequency 0, so they are not rotated;
+      - with `rotate_half` pairing, the rotated dimensions are 0-63 and
+        256-319.
+- **Masks.** Text is causal.
+  - `use_bidirectional_attention = "vision"`: **inside one image's token span,
+    tokens attend to each other bidirectionally, but only in the sliding
+    layers.** Global layers stay strictly causal (Gemma 4 differs from Gemma 3
+    here).
+  - Consequence for chunked prompt reading: a chunk boundary must never split
+    an image's span, as vLLM's prefix-LM rule also enforces.
+- **Output.** `final norm → logits = h · Eᵀ → 30 · tanh(logits / 30)` (final
+  soft-cap 30).
+- **Generation defaults** (`generation_config.json`): temperature 1.0, top-k 64,
+  top-p 0.95; stop ids 1 `<eos>`, 106 `<turn|>`, 50 `<|tool_response>`.
+
+### Vision tower (runs on EMBED cards, §6.1)
+
+1. **Preprocessing** (`Gemma4ImageProcessor`):
+   - RGB, `max_patches = max_soft_tokens × 9 = 10,080`.
+   - Resize with bicubic, preserving aspect ratio, to the largest H×W with
+     H and W multiples of 48 (patch 16 × pool 3) and H·W ≤ 10,080 × 256. The
+     edge cases are in `get_aspect_ratio_preserving_size`.
+   - Rescale by 1/255, no mean/std normalisation.
+   - Cut into 16×16 patches, row-major, each flattened (py, px, c) to 768
+     values, with (x, y) patch coordinates. Padding patches have position
+     (-1, -1).
+   - `max_soft_tokens` must be one of 70/140/280/560/1120; we use 1120.
+2. **Patch embed:** `Linear(768 → 1152, no bias)` applied to `2·(pixel − 0.5)`,
+   plus learned 2D position embeddings (separate x and y tables, 10,240 entries
+   each, summed). Padding patches get zero position embedding.
+3. **27 encoder layers,** Gemma-style:
+   - pre/post norms around attention and around the MLP;
+   - 16 heads × 72;
+   - q/k norms with weight, v norm without;
+   - scaling 1.0;
+   - **non-causal** with a padding mask;
+   - **2D axial RoPE**, theta 100: the 72 dimensions split into two 36-wide
+     halves, x positions rotating one and y the other.
+   - The MLP is gated GELU-tanh with intermediate size 4304.
+   - "Clippable" linears are off (`use_clipped_linears = false`).
+4. **Pooler:** zero the padding, then average each 3×3 block of patches by
+   position, giving `H·W / (48²)` soft tokens (at most 1120), then multiply by
+   `sqrt(1152)` in fp32.
+5. **Standardise:** `(h − std_bias) · std_scale`, from checkpoint buffers.
+6. **This is the encoder's output at native width 1152** (§6.1). The LLM card
+   applies the projector: `Linear(1152 → 2816)` on `rmsnorm_noweight(h)`.
+7. **Prompt layout:** each image becomes `<|image>` (255999), then N ×
+   `<|image|>` (258880) whose embeddings are the projected soft tokens, then
+   `<image|>` (258882). N = (H/16 · W/16) / 9.
+
+## 2B. Chat template and token protocol (verified 2026-10-16)
+
+From this checkpoint's `chat_template.jinja`. The C++ renderer reproduces it
+byte for byte (§8).
+
+**Prompt format**
+- **Start:** `<bos>`.
+- **The system turn** is emitted if `enable_thinking`, tools, or a leading
+  system/developer message exist:
+  - `<|turn>system\n`;
+  - `<|think|>\n` if thinking is enabled;
+  - the first system message, trimmed (a list of content parts is joined with
+    spaces);
+  - each tool as `<|tool>declaration:NAME{...}<tool|>`;
+  - `<turn|>\n`.
+- **Other turns:** `<|turn>ROLE\n … <turn|>\n`, where `assistant` is rendered
+  as `model`.
+  - Message text is trimmed.
+  - An image part becomes `<|image|>`, expanded as in §2A step 7.
+  - Later `system` messages render as ordinary turns with role `system`.
+
+**Gemma's own value syntax** (not JSON) is used in tool declarations, tool
+calls and tool responses:
+- **strings** are wrapped in the special token `<|"|>` (id 52), never `"`;
+- **object keys are bare** in calls and responses, and `<|"|>`-wrapped in
+  declarations;
+- **keys are emitted sorted** (`dictsort`);
+- **types are upper-cased**: `type:<|"|>STRING<|"|>`;
+- `true` / `false` / `null`;
+- arrays `[a,b]`.
+
+**Tool calls, responses and thinking**
+- **A tool call (the model's output):**
+  `<|tool_call>call:NAME{key:value,...}<tool_call|>`.
+  - Several may follow each other.
+  - After its tool calls the model emits `<|tool_response>` (id 50, a stop
+    token) and generation stops there.
+  - The engine's parser turns each call into an OpenAI `tool_calls` entry with
+    JSON `arguments`, converting Gemma's value syntax to JSON. The structured
+    decoding grammar (§5.6) is written in Gemma's syntax, not JSON.
+- **A tool response,** rendered inside the same model turn and not as a new
+  turn: `<|tool_response>response:NAME{key:value}<tool_response|>`. A
+  non-object body becomes `{value:...}`.
+  - OpenAI `role: tool` messages are matched to their call by
+    `tool_call_id`.
+- **Thinking:**
+  - The model's reasoning appears as `<|channel>thought\n…\n<channel|>` and is
+    returned as `reasoning_content`.
+  - When thinking is disabled, the generation prompt ends with an empty
+    `<|channel>thought\n<channel|>`, so the model skips it.
+  - Earlier reasoning is replayed only for turns that made tool calls.
+- **The generation prompt** is `<|turn>model\n` (unless a tool call or response
+  is pending), followed by the empty thought channel when thinking is off.
+
+**Special tokens**
+- `<pad>` 0, `<eos>` 1, `<bos>` 2;
+- `<|tool>` 46, `<tool|>` 47, `<|tool_call>` 48, `<tool_call|>` 49,
+  `<|tool_response>` 50, `<tool_response|>` 51, `<|"|>` 52;
+- `<|think|>` 98, `<|channel>` 100, `<channel|>` 101;
+- `<|turn>` 105, `<turn|>` 106;
+- `<|image>` 255999, `<|image|>` 258880, `<image|>` 258882;
+- audio and video ids exist but are unused.
 
 ## 3. Today's stopgap (vLLM on maltose-gpuvm) and what it taught
 
@@ -299,6 +480,9 @@ each read and write (`SocketDeadline`).
 - `max_tokens` / `max_completion_tokens`;
 - `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream`,
   `stream_options.include_usage`;
+- `logprobs` / `top_logprobs` (OpenAI shape). The quality gates (§8) need them,
+  and any general-purpose client may use them. They come from the logits after
+  the soft-cap.
 - reasoning on/off and effort;
 - `user`.
 
@@ -383,7 +567,10 @@ each read and write (`SocketDeadline`).
 - **Blocks, two groups:**
   - **Sliding** (25 layers): a request holds at most window + in-flight tokens;
     blocks that fall out of the window are recycled.
-  - **Global** (5 layers, K = V): one tensor per block, half of K+V.
+  - **Global** (5 layers, K = V): one tensor per block, the unit-RMS
+    `n = t / rms(t)` (§2A), half of K+V. K is formed from it on load.
+- **Chunked prompt reading never splits an image's token span,** because
+  sliding layers attend bidirectionally inside it (§2A).
 - **fp8_e5m2 storage** (Ampere has no native e4m3), read and widened inside
   the attention kernels; the query stays bf16. Whether e4m3 converted in
   software reads better than e5m2 at the same size is to be measured.
@@ -856,6 +1043,104 @@ is each card's staging ring** (`config.hpp:231-244`). The LLM keeps to that:
   processes (a shared offload mmap between workers, an encoder-to-main
   handoff). The burrow is one process.
 
+## 6B. Bot-side specification (`makefoxsrv`)
+
+Read from the bot at `939837b9`. The bot uses the endpoint like any OpenAI
+provider. The parts below are what is new.
+
+### 6B.1 Provider and routing
+
+- **Database.** `llm_providers.kind = 'BURROW'` (§6.5) marks the local engine.
+  - Its `access_token` is the shared `[llm] api_key`.
+  - Its `api_url` is unused.
+  - Its model is one ordinary `llm_models` row in `chatbot_llm_models`, sorted
+    into the failover chain like the cloud models
+    (`ChatBot.ModelChain.FailoverAsync`, `FoxLLMRequest.cs:328`).
+- **Per request:** a `BURROW` provider picks a burrow from the `llm[]` status
+  arrays (§4.4):
+  - the conversation's tokens are within that card's `llm_context`;
+  - blocks and a slot are free, using the same exact cost formula as §5.3;
+  - ties go to the card already holding this conversation's prefix: the bot
+    remembers which burrow served each user last.
+  - When no card fits, it throws the same `LLMException` a 503 does, and the
+    chain moves on at once.
+- **Connections:** one pooled `HttpClient` per burrow, with
+  `MaxConnectionsPerServer = llm_slots` (§4.2). Today it is one unlimited
+  client per provider (`Providers.cs:589-607`).
+- **Timeouts stay as they are:** 60 s to the first chunk, 180 s idle, 5 min cap
+  (`Providers.cs:160-168`).
+
+### 6B.2 Static-first prompt (owner, 2026-10-16: yes)
+
+**Today** `BuildMessagesAsync` (`FoxLLMRequest.cs:690-767`) sends, in order:
+1. a system message from `BuildSystemPromptAsync` (`:956-1077`): core
+   definition, **the user's selected persona**, then the static behaviour,
+   tool, image, tagging, anatomy and ethics text;
+2. user details;
+3. language;
+4. the history;
+5. the trial notice (free users only);
+6. the reminders.
+
+Gemma's template puts the tool declarations right after the first system
+message's text (§2B). So the persona, which differs by user setting, ends the
+shared prefix before the static text and before every tool declaration.
+
+**New order:**
+1. **First system message: only the text that never varies.** The core
+   definition, behaviour, tools guidance, image generation, tag weighting,
+   model selection, tagging rules, anatomy, ethics. Then the tool declarations
+   follow in the template.
+   - **`BuildToolSchema()` must emit tools in a fixed order** (sorted by name).
+     Today it iterates `_registry` (`FoxLLMFunctionHandler.cs:82-`), whose
+     order is not guaranteed.
+2. A second system message: `Personality:` + the persona.
+3. User details, then language, then the history, the trial notice and the
+   reminders, as today.
+
+Effect: every conversation, whatever its persona, shares one cached prefix
+through the end of the tool declarations. A cold read starts after it.
+The wording does not change; only its position moves, so behaviour on every
+provider is otherwise unchanged.
+
+### 6B.3 EMBED dispatch, encoding cache, sending images
+
+- **`QueueType.EMBED`** rows are made by the request path, one per image not
+  in the RAM cache (§6.4).
+  - `FoxQueue` is the only access path.
+  - They are dispatched first, with a near-zero `urgency_budget_ms`, only to
+    burrows advertising an idle lane or overprovision room for `embed`
+    (§6A.1, A.4).
+  - The claim builder adds an EMBED case: `needsBinary`, the image bytes, and
+    `max_soft_tokens = 1120`.
+- **The RAM cache** (§6.4):
+  - keyed by (`images.sha1hash`, encoder identity) → bf16 `[tokens, 1152]` +
+    sha256;
+  - `LLMEmbedCacheMB` (8192, least recently used out first) and
+    `LLMEmbedCacheHours` (12 from last use) in `FoxSettings`;
+  - a second map of encodes in progress, so concurrent requests join one job;
+  - a third map of (burrow, sha256) already sent, cleared for a burrow when it
+    reconnects.
+- **Assembling a request** for a `BURROW` provider:
+  - images as `image_embeds`, by reference when that burrow has them and inline
+    (base64) on first send;
+  - a 409 `embeddings_needed` is answered by resending inline at once;
+  - if an image is still encoding when the request is ready, the request waits
+    for that EMBED result, which is the < 3 s target.
+  - **Cloud providers** keep receiving the JPEG exactly as today
+    (`GetImageAsJpeg(60, 1280)`).
+- **Cloud fallback inside one conversation:** if the chain moves to a cloud
+  model, that request carries JPEGs. The encodings stay cached for the next
+  local turn.
+
+### 6B.4 Settings and telemetry
+
+- New `FoxSettings`: `LLMEmbedCacheMB`, `LLMEmbedCacheHours`.
+- Per request, the existing LLM timing log line gains the burrow, the admission
+  outcome (admitted, or refused: blocks, slots or context), the prefix-cache
+  hit tokens (from `usage.prompt_tokens_details.cached_tokens`), and the EMBED
+  wait.
+
 ## 7. Kernels: hand-written CUDA for sm_86 (RTX 3090 Ti)
 
 **Every hot-path kernel is hand-written CUDA for this card and this model**:
@@ -901,9 +1186,16 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      dimension is split across warp groups so the Q/K/V tiles fit in 99 KB of
      shared memory at full width, reading fp8_e5m2 (or INT8, item 7) blocks
      directly from the paged cache.
-   - **K = V is exploited:** the global layers share one tensor for K and V, so
-     one tile load from the cache serves both QK and PV. That halves the KV
-     traffic and shared memory no general library assumes.
+   - **K = V is exploited.** The global layers have one projection `t` for
+     both (§2A), and the cache holds only `n = t / rms(t)`. One tile load of
+     `n` serves both products:
+     - PV uses `n` directly;
+     - QK uses `RoPE(n ⊙ w_k)`, formed in registers. Only 128 of the 512
+       dimensions rotate.
+
+     That halves the KV traffic, shared memory and cache size against vLLM,
+     which caches K and V separately. Because `n` has unit RMS, it also
+     quantises well to fp8/INT8 with a fixed scale.
    - **Decode:** split-KV flash-decoding, with all 8 query heads of a KV head
      processed on one KV load (16 q / 2 kv heads), as TensorRT-LLM's XQA does.
    - Replaces vLLM's tile-16 fallback, the likely cause of prompt-read speed
@@ -950,8 +1242,11 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      rejection sampling** (FlashInfer's method), so the logits never round-trip
      memory.
 9. **Small-op fusions:**
-   - RMSNorm `(1 + w)` with the residual add, and with the next GEMM's input
-     where the layout allows;
+   - RMSNorm (weight applied directly, §2A) with the residual add, the
+     `layer_scalar` multiply, and the next GEMM's input where the layout
+     allows;
+   - the router (weightless norm, scale, projection, fp32 softmax, top-8,
+     renormalise, per-expert scale) as one kernel feeding item 6;
    - embedding × sqrt(hidden) fused into the lookup;
    - the vision projector (1152 → 2816, §6.1) fused with its RMSNorm.
 10. **Launch overhead:**
@@ -1019,6 +1314,44 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
   card ceilings, so "fast" means a percentage of the hardware, not a
   comparison with vLLM alone.
 
+## 8A. Test corpus and workload driver
+
+**The corpus (read-only, built once and refreshed when the bot changes).**
+- **Source:** prod's `llm_conversations` (`user_id`, `role`, `content`,
+  `tool_calls`, `reasoning_details`, `created_at`, indexed by
+  `(user_id, created_at)`) plus the images the conversations attached.
+  - Reads only, through the indexed columns (prod DB rules).
+- **Sampling:** 10,000 request moments (user, time) drawn across the last 30
+  days in proportion to real traffic. Every one is rebuilt **by the bot's own
+  code path**: `FetchConversationAsync` + `BuildMessagesAsync` in a dry-run
+  mode that writes the exact OpenAI request JSON instead of sending it.
+  - So the corpus matches what the bot really sends: static-first order (§6B.2),
+    tools, history trimming, and up to 4 images as files beside the JSON.
+- **Stored on the development host,** never published; it is real user data.
+- **Strata kept for reporting:** with/without images, with/without tool calls,
+  history length buckets (p50 1.8K … p99 49K tokens, measured), thinking
+  on/off.
+
+**The driver** (a client of the real endpoint, REQUIREMENTS 29):
+- **Replays the corpus** at measured production arrival patterns (Poisson
+  arrivals at the observed 5-9 calls/min, plus bursts scaled up to saturate 16
+  slots) through the bot's real `BURROW` provider path, or directly with the
+  same JSON.
+- **Measures:**
+  - time to first token, tok/s per stream and in total, prompt-read tok/s;
+  - prefix-cache hit tokens, RAM-tier restores;
+  - refusals by reason (they must occur exactly at capacity, §8);
+  - EMBED wait.
+- **Quality gates** (§8): each request runs once on the reference path
+  (bf16 attention, W4A16, bf16 LM head) with `logprobs` / `top_logprobs = 20`,
+  then on the candidate path. The driver reports:
+  - mean and p99 KL divergence of next-token distributions;
+  - greedy agreement over the first 256 tokens;
+  - tool-call parse and schema validity;
+  - JSON validity of `response_format` outputs.
+- **Comparisons:** the same driver runs against today's vLLM stack, so every
+  number in §3 is re-measured under identical load, never quoted.
+
 ## 9. Open decisions (owner)
 
 Decided on 2026-10-16 (§0):
@@ -1059,16 +1392,20 @@ Nothing is open for now.
 
 Not started: the owner's order is design only for now.
 
-0. Remove the captioning/VLM code (§1).
-1. Weights loader + repack; tokenizer and template with parity; text-only
-   forward pass with simple correct kernels; logit parity with vLLM.
+0. Remove the captioning/VLM code (§1). Build the test corpus and the driver
+   (§8A) first, since every later step is measured with them. Install the burrow
+   on maltose-gpuvm (§12).
+1. Weights loader + repack; tokenizer and template with parity (§2B);
+   text-only forward pass exactly as §2A, with simple correct kernels; logit
+   parity with vLLM.
 2. Engine: paged KV (two groups), prefix cache, continuous batching, chunked
    prompt read, CUDA graphs, admission, CPU tier; the OpenAI endpoint with
    streaming and the `[llm]` key.
 3. Tool calls, reasoning, structured output.
 4. `embed` job; `image_embeds` by reference and inline with the 409
-   `embeddings_needed` exchange; the bot's `EMBED` queue type, its RAM
-   encoding cache, request assembly and routing by card capacity.
+   `embeddings_needed` exchange; the bot side of §6B: the `BURROW` provider and
+   routing, the static-first prompt with a fixed tool order, the `EMBED` queue
+   type, the RAM encoding cache, request assembly.
 5. The hand-written kernel program (§7), in the order profiling gives.
    - Each kernel is checked against the reference path and its roofline.
    - The quality-gated ones are enabled only after §8's gates.
@@ -1190,6 +1527,54 @@ general-purpose first.
 - EAGLE-3 training: <https://arxiv.org/pdf/2603.18567>, <https://vllm.ai/blog/2025-12-13-speculators-v030>
 - GA102 rates (GeForce FP16/FP32-accumulate path): <https://forums.developer.nvidia.com/t/rtx-3090-peak-performance/198049>
 - Gemma 4 26B-A4B on a 3090: <https://markaicode.com/benchmarks/vllm-gemma-benchmark/>
+
+## 12. Deployment on maltose-gpuvm
+
+**The host** (read 2026-10-16):
+- Fedora 44, glibc 2.43: the same as glucose, the build host.
+- NVIDIA driver 615.71.09; CUDA toolkit 13.4 installed (runtime use is through
+  libtorch's own CUDA libraries).
+- 8 vCPUs, 62 GB RAM (the owner offered up to about 200 GB).
+- 58 GB free on `/` (199 GB).
+- RTX 3090 Ti at 41:00.0, RTX 5070 at 42:00.0, on PCIe 3.0 x8 behind a switch.
+
+**Install,** following the fleet's existing recipe (binary built on glucose,
+copied to the burrow):
+1. **libtorch:** glucose's `~/libtorch` (2.13.0+cu132, the reviewed build hash,
+   `CMakeLists.txt:317-321`) copied to the VM. The driver supports the CUDA 13.2
+   runtime it bundles.
+2. **foxburrowd:** built on glucose. The arch list already includes sm_86
+   (3090 Ti) and sm_120 (5070) (A.6). A systemd unit from
+   `conf/foxburrow.service.in`.
+3. **INI:**
+   - `[server]` with `io_threads` sized for the HTTP pool rule (§4.2).
+   - `[llm]`: the model directory (`~/models/gemma4-26b-qat-heretic-w4g32`, our
+     int4 build), `api_key`, engine settings.
+   - `[dirs] embed` for the vision tower, read from the same checkpoint's
+     `vision` tensors. Its encoder identity is their digest (§6.2).
+   - `[GPU-<3090 Ti uuid>]`: `pinned = <LLM model>`, `llm_context = 65536`.
+   - `[GPU-<5070 uuid>]`: `allow_ops = embed` at first, so it is the burrow's
+     own encoder card for raw images (§4.3). Whether it also takes ordinary
+     image work is a later owner call.
+   - `[cache-N]`: the vision tower's master pool and the `llm_kv` pool, sized
+     to the VM's RAM.
+4. **The bot:**
+   - a `workers` row for the burrow, in the test DB first; prod only on the
+     owner's order;
+   - the `BURROW` provider and model rows (§6B.1).
+
+**Living beside vLLM until the switch** (§10 step 6):
+- **The 5070 can join first.** foxburrow's EMBED on it can be tested while
+  vLLM's main instance keeps the 3090 Ti; vLLM's encoder on the 5070 is stopped
+  for that window.
+- **The 3090 Ti is used by one engine at a time.** foxburrow's LLM seat is
+  tested in windows with `vllm@gemma26b-main*` stopped (owner's go each time,
+  since the test bot uses it).
+- **The bot's chain during side-by-side running:** foxburrow (`BURROW`), then
+  the vLLM router, then the cloud models. So either local engine being down
+  costs nothing but speed.
+- **vLLM leaves only after** foxburrow passes §8's gates and beats §3's numbers
+  on the §8A driver.
 
 ## Appendix A. Implementation reference
 

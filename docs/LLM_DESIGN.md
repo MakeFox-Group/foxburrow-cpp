@@ -123,6 +123,19 @@ The engine loads this format and repacks it at load into the kernels' layout
 touches the language model breaks the "on the grid" property, so the
 conversion then becomes a real quantisation and needs its own quality check.
 
+**The engine is built for this exact model as it is today (owner, 2026-10-16).**
+Per tensor:
+- **int4, lossless:** every text linear on the grid, the embedding / LM head,
+  the routers;
+- **bf16:** the 13 heretic-edited `o_proj` matrices (layers 11-23, three of
+  them 8192 × 2816 global-layer ones), served by a bf16 GEMM path beside the
+  int4 kernels;
+- **bf16:** the norms, the per-layer scalars, the vision tower and projector.
+
+So the engine supports a per-matrix choice between int4 and bf16, not one
+precision for the whole model. Improving the model itself is later work
+(§2D), and the engine loads its output unchanged.
+
 **Tokenizer.** `tokenizer.json` is a BPE model with 262,144 pieces, 514,906
 merges and byte fallback; there is no SentencePiece `.model`. foxburrow already
 has a Gemma 3 SentencePiece-BPE tokenizer (`include/foxburrow/gemma3_tokenizer.hpp`,
@@ -397,6 +410,49 @@ For comparison, today's vLLM fits 4.67 conversations at 32K and measures
   would also make EMBED nearly unnecessary. It is the fallback only if
   concurrency ever matters more than quality and speed.
 - **The 31B** fits only 4-7 conversations at about 60 tok/s.
+
+## 2D. Later: improving the model itself (notes only, not implemented)
+
+**Owner rule (2026-10-16):** behaviour changes are made offline in the
+weights, never as run-time patches. The engine runs whatever checkpoint it is
+given, in the same format.
+
+**Why improve it:**
+- llmfan46's heretic edit moved `o_proj` in layers 11-23 off the QAT grid:
+  13 bf16 matrices, about 0.3 GB of extra reads per token (about 13% of decode
+  traffic), and the one place the int4 conversion is not lossless.
+- Its refusal rate and KL divergence on our own use are unknown.
+- Vision is Gemma's own weak point on furry anatomy (§3).
+
+**The pipeline, when it is built:**
+1. **Start from Google's base QAT checkpoint**
+   (`google/gemma-4-26B-A4B-it-qat-q4_0-unquantized`, about 49 GB in bf16).
+   It is not on maltose-gpuvm yet, and the VM has 58 GB free, so the download
+   needs planning.
+2. **Our own abliteration,** using the same directional-ablation recipe
+   heretic applies. Its strength is tuned on our own refusal set for the lowest
+   refusal rate at the smallest KL divergence from the base.
+3. **Snap the edited matrices back onto each group's int4 grid** (Google's
+   learned scales or re-fitted ones). Every text weight is then exactly int4
+   again: no bf16 matrices, the 0.3 GB per token saved, and the conversion
+   lossless throughout.
+4. **Gates:** the snapped model against the unsnapped one, on the refusal set
+   and on §8's quality gates (KL, greedy agreement, tools, vision images).
+5. **If snapping costs anything measurable:** a short QAT-style fine-tune
+   (fake int4 quantisation in the forward, straight-through gradients), so the
+   change is trained onto the grid instead of rounded onto it.
+6. **The same QAT-style training carries the owner's planned fine-tunes:**
+   - furry vocabulary and roleplay quality from hand-picked data;
+   - **the vision encoder (option A):** tower + projector on curated furry
+     image/description pairs, the language model frozen or trained QAT-style.
+     A new tower changes the encoder identity (§6.2), so the bot's cached
+     encodings re-key themselves.
+7. **Optional, after the engine runs:** an EAGLE-3 draft head trained on the
+   final model's hidden states (§5.7).
+
+**What the engine needs from this:** nothing new. The output is the same
+checkpoint layout, int4 groups of 32 plus bf16 where needed, so it loads
+through the same path and passes the same §8 gates before it serves.
 
 ## 3. Today's stopgap (vLLM on maltose-gpuvm) and what it taught
 
@@ -1293,7 +1349,10 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
 
    **Quality gate:** used only if §8's logit and eval parity holds. Foxburrow
    already vendors SageAttention's primitives (`src/sage/`).
-4. **Dense W4A16 GEMM** (QKV fused into one GEMM, O, dense MLP):
+4. **Dense W4A16 GEMM** (QKV fused into one GEMM, O, dense MLP). For the
+   current model's 13 bf16 heretic `o_proj` matrices (§2), a bf16 GEMM through
+   cuBLASLt, or our own kernel if profiling shows the launch or shape matters.
+   They disappear with the later model (§2D).
    - Marlin-style: int4 dequantised in registers, cp.async multi-stage
      pipeline, FP32 accumulate. Near the 4× ideal over FP16 up to batch 16-32.
    - Weights repacked at load into the kernel's interleaved layout.

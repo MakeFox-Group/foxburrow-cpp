@@ -31,7 +31,8 @@ inline constexpr std::int64_t kVisionPatch = 16;
 inline constexpr std::int64_t kVisionPool = 3;
 inline constexpr int kMaxSoftTokens = 1120;   // owner: 280 and 560 misread fine detail
 // The preprocessing an encoding depends on, part of the encoder identity.
-inline constexpr const char* kVisionPreprocessing = "gemma4-image-processor;libjpeg-islow-fancy;bicubic-aa-uint8";
+inline constexpr const char* kVisionPreprocessing =
+    "gemma4-image-processor;libjpeg-islow-fancy;exif-upright;alpha-on-white;bicubic-aa-uint8";
 
 // One image, preprocessed: its patches in row-major patch order.
 struct VisionInput {
@@ -64,6 +65,9 @@ torch::Tensor to_rgb(const torch::Tensor& hwc);
 // burrow's decoder, which matches PIL for PNG. Throws std::invalid_argument
 // for an image it cannot decode.
 torch::Tensor decode_image_for_vision(const std::uint8_t* data, std::size_t len);
+// The (height, width) decode_image_for_vision will give, from the header
+// alone. Throws std::invalid_argument for an unreadable or oversized image.
+std::pair<std::int64_t, std::int64_t> image_size_for_vision(const std::uint8_t* data, std::size_t len);
 
 struct VisionLayer {
     torch::Tensor q, k, v, o;                     // bf16 [1152, 1152]
@@ -104,10 +108,14 @@ TORCH_MODULE(Gemma4VisionTower);
 VisionWeights load_gemma4_vision(const std::vector<std::filesystem::path>& files, torch::Device device);
 
 // The encoder identity (LLM_DESIGN §6.2): sha256, hex, over every tower
-// tensor (name, shape, bf16 bytes, in name order) and the preprocessing. An
-// encoding is valid only for the identity that made it; the LLM card accepts
-// only the identity its projector was trained with.
+// tensor (name, shape, bf16 bytes, in name order) and the preprocessing
+// method. An encoding is valid only for the identity that made it; the LLM
+// card accepts only the identity its projector was trained with. The token
+// budget is not part of it: each encoding states its own (result meta).
 std::string vision_encoder_identity(const std::function<torch::Tensor(const std::string&)>& get);
+// The identity of the tower inside a Gemma 4 checkpoint directory: what the
+// LLM card's projector accepts (reads the tower's tensors on the host).
+std::string vision_encoder_identity_of_checkpoint(const std::filesystem::path& dir);
 
 // Encodes one image on the weights' card: bf16 [tokens, 1152]. `planned`:
 // attention runs as the stage's committed resource plan says (the burrow);

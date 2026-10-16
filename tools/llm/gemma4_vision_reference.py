@@ -6,7 +6,8 @@ gemma4_vision_check (run with the vLLM venv's Python, which has transformers):
 
 For each image n, writes to <out dir>:
   n.json          {"image", "height", "width", "patches_high", "patches_wide", "tokens"}
-  n.rgb.u8        PIL's decoded RGB, uint8 [H, W, 3]
+  n.rgb.u8        the decoded RGB as vLLM makes it (PIL decode, EXIF upright,
+                  transparency on white), uint8 [H, W, 3]
   n.pixels.f32    the processor's pixel values, real patches only, [P, 768]
   n.ref32.f32     the tower's output in fp32, [tokens, 1152]
   n.ref16.f32     the tower's output in bf16, as float32
@@ -25,6 +26,7 @@ from safetensors import safe_open
 from transformers import AutoConfig
 from transformers.models.gemma4.image_processing_gemma4 import Gemma4ImageProcessor
 from transformers.models.gemma4.modeling_gemma4 import Gemma4VisionModel
+from vllm.multimodal.image import convert_image_mode, normalize_image
 
 LAYERS = (0, 13, 26)
 
@@ -60,8 +62,11 @@ def main():
     processor = Gemma4ImageProcessor(max_soft_tokens=1120)
     towers = {"ref32": load_tower(model_dir, torch.float32, device), "ref16": load_tower(model_dir, torch.bfloat16, device)}
     for n, path in enumerate(images):
-        image = Image.open(path)
-        rgb = image.convert("RGB")
+        # As vLLM loads a request's image: upright by its EXIF orientation,
+        # transparency composited onto white.
+        image = normalize_image(Image.open(path))
+        rgb = convert_image_mode(image, "RGB")
+        image = rgb
         numpy.asarray(rgb).tofile(f"{out}/{n}.rgb.u8")
         batch = processor(images=[image], return_tensors="pt")
         pixels, positions = batch["pixel_values"], batch["image_position_ids"]

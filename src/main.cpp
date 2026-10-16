@@ -787,6 +787,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> upscalers_dirs;
     std::vector<std::string> taggers_dirs;
     std::vector<std::string> bgremovers_dirs;
+    std::vector<std::string> embedders_dirs;
     int port = 15888;
     int io_threads = 4;
     int hasher_threads = 4;
@@ -1162,6 +1163,7 @@ int main(int argc, char** argv) {
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());
         if (!ini.dirs.taggers.empty())     taggers_dirs.push_back(ini.dirs.taggers.string());
         if (!ini.dirs.bgremovers.empty())  bgremovers_dirs.push_back(ini.dirs.bgremovers.string());
+        if (!ini.dirs.embedders.empty())   embedders_dirs.push_back(ini.dirs.embedders.string());
         if (!ini.dirs.vaes.empty())        vaes_dir = ini.dirs.vaes.string();
         if (!ini.tokenizers.clip.empty())  assets_dir = ini.tokenizers.clip.string();
         if (!ini.tokenizers.qwen3.empty()) qwen3_tokenizer_dir = ini.tokenizers.qwen3.string();
@@ -1360,6 +1362,7 @@ int main(int argc, char** argv) {
     for (const auto& d : upscalers_dirs) cfg.upscaler_dirs.emplace_back(d);
     for (const auto& d : taggers_dirs)   cfg.tagger_dirs.emplace_back(d);
     for (const auto& d : bgremovers_dirs) cfg.bgremover_dirs.emplace_back(d);
+    for (const auto& d : embedders_dirs) cfg.embedder_dirs.emplace_back(d);
     cfg.sdxl_baked_evict_priority = ini.caches.sdxl_baked_evict_priority;
     cfg.type_policy = ini.caches.type_policy;
     if (!vaes_dir.empty()) cfg.vaes_dir = vaes_dir;
@@ -2538,6 +2541,7 @@ int main(int argc, char** argv) {
         put(foxburrow::JobKind::Upscale,  1);
         put(foxburrow::JobKind::Tag,      2);
         put(foxburrow::JobKind::Bgremove, 3);
+        put(foxburrow::JobKind::Embed,    4);
         return out;
     });
     // Request-validation ceiling = the LARGEST max_output_edge any enabled card

@@ -45,8 +45,10 @@ struct SamplingParams {
 struct GenerationRequest {
     std::vector<std::int32_t> prompt;
     std::vector<ImageSpan> images;
-    torch::Tensor image_embeddings;    // bf16 [image tokens, hidden], projected, in prompt order
-    std::vector<std::size_t> images_by_reference;
+    // bf16 [tokens, 1152], the encoder's native width (the card projects):
+    // the images sent with data, in prompt order.
+    torch::Tensor image_embeddings;
+    std::vector<std::size_t> images_by_reference;   // indices of images sent without data
     SamplingParams sampling;
     // Structured output or tool calls: every token of the answer must keep it
     // inside this grammar.
@@ -104,7 +106,7 @@ public:
 
     struct Submitted {
         Refusal refusal = Refusal::None;
-        std::vector<Digest> missing_images;
+        std::vector<std::size_t> missing_images;   // ImageMissing: indices into the request's images
         std::shared_ptr<GenerationStream> stream;
     };
     // Admission happens here, at once; an admitted request is running from

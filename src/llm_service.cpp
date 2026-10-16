@@ -1,6 +1,7 @@
 #include "foxburrow/llm_service.hpp"
 
 #include "foxburrow/gemma4_attention.hpp"
+#include "foxburrow/gemma4_vision.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAException.h>
@@ -47,9 +48,14 @@ void LlmService::load() {
         // The grammar compiler's vocabulary is prepared on the host while the
         // weights are read onto the card.
         auto grammar = std::async(std::launch::async, [&] { return std::make_unique<gemma4::GrammarCompiler>(*tokenizer_); });
+        // The encoder identity this card's projector accepts (§6.2), digested
+        // from the checkpoint's own tower on the host meanwhile too.
+        auto identity = std::async(std::launch::async, [&] { return gemma4::vision_encoder_identity_of_checkpoint(settings_.dir); });
         weights_ = std::make_unique<gemma4::Weights>(gemma4::load_gemma4_weights_direct(settings_.dir, device));
         c10::cuda::CUDACachingAllocator::emptyCache();
         grammar_ = grammar.get();
+        encoder_identity_ = identity.get();
+        spdlog::info("llm: '{}' accepts image encodings of encoder {}", settings_.name, encoder_identity_);
 
         // The KV pool is what the card has left once the weights are on it,
         // less the working set of one full step (activations, dequantised

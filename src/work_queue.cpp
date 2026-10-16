@@ -944,6 +944,7 @@ const char* rtt_family_name(const Job& j) {
     switch (j.kind()) {
         case JobKind::Upscale:  return "upscale";
         case JobKind::Bgremove: return "bgremove";
+        case JobKind::Embed:    return "embed";
         case JobKind::Tag:      return "tag";
         default:                return "job";
     }
@@ -1015,6 +1016,7 @@ void WorkQueue::on_job_complete(const Job& expected_attempt, JobResult result) {
                 case JobKind::Upscale:  tk = TrafficKind::Upscale;  break;
                 case JobKind::Tag:      tk = TrafficKind::Tag;      break;
                 case JobKind::Bgremove: tk = TrafficKind::Bgremove; break;
+                case JobKind::Embed:    tk = TrafficKind::Embed;    break;
                 default:               kind_ok = false;            break;
             }
             if (kind_ok) {
@@ -1569,6 +1571,7 @@ WorkQueue::live_lane_counts() const {
         switch (job->kind()) {
             case JobKind::Upscale:  bump("upscale");  break;
             case JobKind::Bgremove: bump("bgremove"); break;
+            case JobKind::Embed:    bump("embed");    break;
             case JobKind::Generate: {
                 const auto* gj = dynamic_cast<const GenerateJob*>(job.get());
                 if (!gj) break;

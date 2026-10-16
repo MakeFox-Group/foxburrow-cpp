@@ -155,6 +155,10 @@ private:
     // queues there, or fails at once when the burrow has no tagger for it.
     void place_tag_stage(const std::shared_ptr<Stage>& stage, const std::shared_ptr<Job>& owner);
     void reconcile_video_demand(WorkQueue& wq);
+    // Raw images at the LLM endpoint (owner, 2026-10-16): each exclusive EMBED
+    // job is given a card, which finishes the jobs reserved on it and starts
+    // nothing else until no EMBED is pending for it.
+    void reconcile_embed_exclusive(WorkQueue& wq);
     void reconcile_train_demand(WorkQueue& wq);
     void run_stage_pool_tick(WorkQueue& wq);   // all ready GPU stages use this dispatch path
     void run_prep_on_cpu(const std::shared_ptr<Stage>& s,
@@ -271,6 +275,7 @@ private:
     // this map prevents image admission from reopening during decomposition,
     // CPU preparation, or a transient placement refusal before that claim.
     std::unordered_map<std::string, int> video_drain_card_;
+    std::unordered_map<std::string, int> embed_hold_card_;   // exclusive EMBED attempt -> card held for it
 
     // Event subscriptions held so we can unsubscribe at shutdown.
     SubscriberId sub_job_submitted_ = 0;

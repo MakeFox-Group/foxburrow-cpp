@@ -81,6 +81,8 @@ public:
         // BiRefNet-style background-remover dirs. Each subdir is one model
         // (model.safetensors).
         std::vector<std::filesystem::path> bgremover_dirs;
+        // Vision encoders for EMBED jobs. Each subdir is one tower.
+        std::vector<std::filesystem::path> embedder_dirs;
 
         // Optional: a single explicit checkpoint to also include (e.g. for
         // backward-compat with the old single-model daemon). May be empty.
@@ -769,6 +771,7 @@ public:
             bool tag             = false;
             bool upscale         = false;
             bool bgremove        = false;
+            bool embed           = false;   // image encodings for the LLM (EMBED)
             // Wan 2.2 text/image-to-video. Its own kind: the ops (NVENC) and the
             // result (MP4) both differ from `generate`.
             bool video           = false;

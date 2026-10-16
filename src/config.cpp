@@ -46,6 +46,8 @@ const std::set<std::string>& known_op_tags() {
         // standalone job kinds (these are also leaves — each one IS its
         // whole pipeline today; the operator tag and the job kind match)
         "tag", "bgremove",
+        // EMBED: an image's vision encoding for the LLM (LLM_DESIGN §6.1)
+        "embed",
         // LoRA training: every GPU stage of a training job gates as this one
         // leaf, whatever it encodes or samples on the way.
         "train_step",
@@ -71,6 +73,7 @@ const std::map<std::string, std::set<std::string>>& op_groups() {
         // ops list and have it Just Work.
         {"tag",        {"tag"}},
         {"bgremove",   {"bgremove"}},
+        {"embed",      {"embed"}},
         {"train",      {"train_step"}},
     };
     return groups;
@@ -183,6 +186,7 @@ bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
             {"esrgan",      "upscale"},
             {"bgremove",    "bgremove"},
             {"tag",         "tag"},
+            {"embed",       "embed"},
         };
         for (const auto& a : kAux) {
             if (op_tag != a.leaf) continue;
@@ -336,6 +340,7 @@ void compute_derived_caps(GpuConfig& g) {
     if (gpu_allows_op(g, "tag"))         g.capabilities_derived.insert("tag");
     if (gpu_allows_op(g, "tag"))         g.capabilities_derived.insert("tags"); // legacy plural
     if (gpu_allows_op(g, "bgremove"))    g.capabilities_derived.insert("bgremove");
+    if (gpu_allows_op(g, "embed"))       g.capabilities_derived.insert("embed");
     // Opt-in capabilities exist only where the operator listed them.
     for (const char* capability : {"sdxl_train", "anima_train"})
         if (g.allow_capabilities.count(capability) && gpu_allows_op(g, "train_step"))
@@ -381,7 +386,7 @@ const std::set<std::string>& known_capabilities() {
         "flux2", "flux2_hires",
         "anima", "anima_hires",
         "ltx", "h3",
-        "upscale", "tag", "tags", "bgremove",
+        "upscale", "tag", "tags", "bgremove", "embed",
         "sdxl_train", "anima_train",
         // (derived from those two, never allowed by name; listed so that a
         // card can be denied masked training alone)
@@ -411,7 +416,8 @@ static const std::set<std::string>& opt_in_capabilities() {
 const std::set<std::string>& conditional_capabilities() {
     // Training is opt-in per card, so a burrow with no training card must not
     // advertise a zero-lane training entry either.
-    static const std::set<std::string> caps = { "h3", "sdxl_train", "anima_train" };
+    // EMBED likewise: only a burrow holding a vision tower file encodes.
+    static const std::set<std::string> caps = { "h3", "sdxl_train", "anima_train", "embed" };
     return caps;
 }
 
@@ -423,7 +429,7 @@ const std::set<std::string>& slot_capabilities() {
         "flux2", "flux2_hires",
         "anima", "anima_hires",
         "ltx", "h3",
-        "upscale", "bgremove",
+        "upscale", "bgremove", "embed",
     };
     return caps;
 }
@@ -437,7 +443,7 @@ const std::set<std::string>& main_lane_generate_families() {
 }
 
 const std::set<std::string>& main_lane_other_capabilities() {
-    static const std::set<std::string> caps = { "upscale", "bgremove" };
+    static const std::set<std::string> caps = { "upscale", "bgremove", "embed" };
     return caps;
 }
 
@@ -802,6 +808,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->values.find("upscalers");   it != s->values.end()) c.dirs.upscalers   = it->second;
         if (auto it = s->values.find("taggers");     it != s->values.end()) c.dirs.taggers     = it->second;
         if (auto it = s->values.find("bgremovers");  it != s->values.end()) c.dirs.bgremovers  = it->second;
+        if (auto it = s->values.find("embedders");   it != s->values.end()) c.dirs.embedders   = it->second;
         if (s->values.count("vlm")) retired_config_name("vlm", "[dirs]");
         if (auto it = s->values.find("vaes");        it != s->values.end()) c.dirs.vaes        = it->second;
         c.dirs.reconcile_minutes = get_or<int>(*s, "reconcile_minutes", c.dirs.reconcile_minutes);

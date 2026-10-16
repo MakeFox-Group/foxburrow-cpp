@@ -78,6 +78,7 @@ enum class ModelSubkind : std::uint8_t {
     Upscaler       = 60,    // RealESRGAN-family
     Tagger         = 61,    // PILOT2 / JTP-3
     Bgremover      = 62,    // BiRefNet
+    Gemma4Vision   = 64,    // the Gemma 4 vision tower (EMBED: image encodings for the LLM)
     Lora           = 70,
     // A checkpoint with a LoRA stack merged into its weights. It needs its own
     // subkind so ModelType::of can reach ModelRole::Bake: without one a baked

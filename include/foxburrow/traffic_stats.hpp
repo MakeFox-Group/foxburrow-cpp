@@ -53,8 +53,9 @@ enum class TrafficKind : int {
     Upscale  = 1,
     Tag      = 2,
     Bgremove = 3,
+    Embed    = 4,
 };
-inline constexpr std::size_t kTrafficKindCount = 4;
+inline constexpr std::size_t kTrafficKindCount = 5;
 
 // Install the LIVE occupancy source for snapshot()'s in_flight/queued columns:
 // returns {queued, in_flight} per TrafficKind index. main() wires this to

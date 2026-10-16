@@ -182,7 +182,99 @@ def main():
     tool_case("required", "tool_choice required", True)
     tool_case({"type": "function", "function": {"name": "SendAdminMessage"}}, "tool_choice named", True, "SendAdminMessage")
     tool_case("none", "tool_choice none", False)
+
+    # Images (§4.3), when this card serves vision.
+    status, body = call(base, key, "models")
+    encoder = body["data"][0].get("encoder") if status == 200 else None
+    check(isinstance(encoder, str) and len(encoder) == 64, f"models reports the encoder identity ({encoder})")
+    if encoder:
+        image_checks(base, key, model, encoder, check, sys.argv[3] if len(sys.argv) > 3 else None)
     sys.exit(0 if ok else 1)
+
+
+def red_png(size):
+    """A solid red RGB PNG, made with zlib alone."""
+    import struct
+    import zlib
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * size for _ in range(size))
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def data_url(data, mime):
+    import base64
+    return f"data:{mime};base64," + base64.b64encode(data).decode()
+
+
+def image_checks(base, key, model, encoder, check, jpeg_path):
+    import base64
+    import hashlib
+    import random
+    import struct
+
+    def ask(parts, extra=None):
+        body = {"model": model, "max_tokens": 60, "temperature": 0,
+                "messages": [{"role": "user", "content": parts}], **(extra or {})}
+        return call(base, key, "chat/completions", body)
+
+    red = data_url(red_png(448), "image/png")
+    question = {"type": "text", "text": "What colour fills this image? Answer with one word."}
+    t0 = time.time()
+    status, body = ask([{"type": "image_url", "image_url": {"url": red}}, question])
+    answer = body["choices"][0]["message"]["content"] if status == 200 else body
+    check(status == 200 and "red" in str(answer).lower(), f"raw PNG ({time.time() - t0:.1f} s): {str(answer)[:80]!r}")
+    if status == 200:
+        print(f"     prompt {body['usage']['prompt_tokens']} tokens")
+    # The same data URL again: its encoding is in the prefix cache, nothing is encoded.
+    t0 = time.time()
+    status, body = ask([{"type": "image_url", "image_url": {"url": red}}, question])
+    cached = body["usage"]["prompt_tokens_details"]["cached_tokens"] if status == 200 else 0
+    check(status == 200 and cached >= 1089, f"same image again: {cached} tokens cached ({time.time() - t0:.2f} s)")
+
+    status, without = call(base, key, "tokenize", {"model": model, "messages": [{"role": "user", "content": [question]}]})
+    status2, with_image = call(base, key, "tokenize", {"model": model, "messages": [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": red}}, question]}]})
+    if status == 200 and status2 == 200:
+        check(with_image["count"] - without["count"] == 1089 + 2,
+              f"tokenize counts the image: {with_image['count'] - without['count']} tokens (1089 + <|image> and <image|>)")
+
+    if jpeg_path:
+        with open(jpeg_path, "rb") as f:
+            jpeg = data_url(f.read(), "image/jpeg")
+        status, body = ask([{"type": "image_url", "image_url": {"url": jpeg}},
+                            {"type": "text", "text": "Describe this picture in one sentence."}], {"max_tokens": 120})
+        answer = body["choices"][0]["message"]["content"] if status == 200 else body
+        check(status == 200 and isinstance(answer, str) and len(answer) > 20, f"raw JPEG: {str(answer)[:140]!r}")
+
+    for what, url, code in [("http URL", "https://example.com/a.png", "remote_image"),
+                            ("WebP", data_url(b"RIFF\x00\x00\x00\x00WEBPVP8 ", "image/webp"), "unsupported_image")]:
+        status, body = ask([{"type": "image_url", "image_url": {"url": url}}, question])
+        check(status == 400 and body.get("error", {}).get("code") == code, f"{what} -> 400 {code} (got {status})")
+    status, body = ask([{"type": "image_url", "image_url": {"url": red}}] * 5 + [question])
+    check(status == 400, f"5 images in one message -> 400 (got {status})")
+
+    # image_embeds: an unknown reference is a 409 naming it; sent inline it is
+    # read; then by reference it comes from the cache.
+    rows = 1089
+    rng = random.Random(7)
+    values = [rng.gauss(0.0, 1.0) for _ in range(rows * 1152)]
+    data = b"".join(struct.pack("<f", v)[2:] for v in values)   # bf16: the high half of each float32
+    sha = hashlib.sha256(data).hexdigest()
+    part = lambda with_data, enc=encoder, digest=sha: {"type": "image_embeds", "image_embeds": {
+        "encoder": enc, "dtype": "bf16", "shape": [rows, 1152], "sha256": digest,
+        **({"data": base64.b64encode(data).decode()} if with_data else {})}}
+    status, body = ask([part(False), question])
+    check(status == 409 and body.get("error", {}).get("missing") == [sha], f"unknown reference -> 409 naming it (got {status})")
+    status, body = ask([part(True), question])
+    check(status == 200, f"image_embeds inline -> 200 (got {status})")
+    status, body = ask([part(False), question])
+    cached = body["usage"]["prompt_tokens_details"]["cached_tokens"] if status == 200 else 0
+    check(status == 200 and cached >= rows, f"then by reference -> 200, {cached} tokens cached (got {status})")
+    status, body = ask([part(True, enc="0" * 64), question])
+    check(status == 400 and body.get("error", {}).get("code") == "encoder_mismatch", f"another encoder -> 400 (got {status})")
+    status, body = ask([part(True, digest="0" * 64), question])
+    check(status == 400 and body.get("error", {}).get("code") == "sha256_mismatch", f"wrong sha256 -> 400 (got {status})")
 
 
 if __name__ == "__main__":

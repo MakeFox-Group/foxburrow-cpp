@@ -191,6 +191,18 @@ void apply_gpu_model_gates(
                          "no MiniMax-H3 DiT is installed ([dirs] h3)", g.name);
         }
     }
+    // EMBED likewise: no vision tower file ([dirs] embedders), no encoding.
+    // The roster is a directory listing, complete when this runs.
+    if (g.capabilities_derived.count("embed")) {
+        const auto towers = groups.find("embedders");
+        if (towers == groups.end() || towers->second.empty()) {
+            g.capabilities_derived.erase("embed");
+            if (warn) {
+                spdlog::info("gpu '{}': not advertising 'embed' — no vision tower is installed "
+                             "([dirs] embedders)", g.name);
+            }
+        }
+    }
     // Expansion is destructive, so it must always run against the ORIGINAL
     // tokens. Capture them once; every later refresh re-expands from the
     // capture rather than from the previous expansion's output.

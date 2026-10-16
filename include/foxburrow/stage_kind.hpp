@@ -45,6 +45,9 @@ enum class StageKind {
     // written or put among the private LoRAs, the run's state written, the
     // result exported, a preview picture written.
     TRAIN_DECODE, TRAIN_SAVE, TRAIN_STATE, TRAIN_EXPORT, TRAIN_PREVIEW,
+    // EMBED (LLM_DESIGN §6.1): the vision tower's load and one image's
+    // encoding. The bot's queue_stages ENUM needs both before it submits one.
+    LOAD_EMBED, EMBED,
     UNKNOWN
 };
 

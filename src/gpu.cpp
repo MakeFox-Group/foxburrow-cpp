@@ -1153,6 +1153,11 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         reason = "card is draining for queued video work";
         return false;
     }
+    // Held for EMBED: the work already reserved here finishes, nothing else starts.
+    if (embed_exclusive() && family != "embed" && !all_reserved) {
+        reason = "card is held for image embedding";
+        return false;
+    }
     if (family_is_image(incoming_family)) {
         const auto limit = max_parallel_.find("image_families");
         if (limit != max_parallel_.end()) {
@@ -2150,6 +2155,11 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
         && (own.empty() || !job_reservations_.count(own))) return false;
     // (the tagger first: see try_claim_stage)
     if (tagger_seat_due_locked_()) return false;
+    // Held for EMBED: no new job of a model family starts (EMBED, upscale and
+    // background removal share the Unknown family; try_claim_stage tells them
+    // apart by their stage family).
+    if (embed_exclusive() && family != ModelFamily::Unknown
+        && (own.empty() || !job_reservations_.count(own))) return false;
     if (family == ModelFamily::Unknown) return true;
     const auto family_name = std::string(family_to_string(family));
     // Draining stops new jobs. Existing image owners must finish their DAGs

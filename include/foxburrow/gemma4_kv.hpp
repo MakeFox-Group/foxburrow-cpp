@@ -91,7 +91,7 @@ public:
         Refusal refusal = Refusal::None;
         int sequence = -1;              // slot index when admitted
         std::int64_t cached_tokens = 0; // prefix already in the cache; reading starts here
-        std::vector<Digest> missing_images;   // ImageMissing: the images not covered
+        std::vector<std::size_t> missing_images;   // ImageMissing: indices of the images not covered
     };
     // `tokens` is the whole prompt; `max_new` the generation limit. Images
     // listed in `by_reference` were sent without data and must be cached.

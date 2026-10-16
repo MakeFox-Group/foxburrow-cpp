@@ -458,6 +458,13 @@ public:
     [[nodiscard]] bool video_demanded() const {
         return video_demanded_.load(std::memory_order_acquire);
     }
+    // Held for EMBED (owner, 2026-10-16; LLM_DESIGN §4.3): a raw image at the
+    // LLM endpoint needs an encoding. Jobs already reserved here finish; no
+    // other job starts until no EMBED is pending for the card.
+    void set_embed_exclusive(bool value) { embed_exclusive_.store(value, std::memory_order_release); }
+    [[nodiscard]] bool embed_exclusive() const {
+        return embed_exclusive_.load(std::memory_order_acquire);
+    }
     void mark_job_reservation_terminal(const std::string& job, std::uint64_t attempt);
     void release_job_reservation(const std::string& job, std::uint64_t attempt);
 
@@ -859,6 +866,7 @@ private:
     int                 cuda_index_;                // physical CUDA device ordinal
     std::vector<int>    lane_indices_;              // scheduler slots on this card
     std::atomic<bool> video_demanded_{false};
+    std::atomic<bool> embed_exclusive_{false};
     mutable std::mutex stage_claim_mu_;
     std::string training_owner_;                    // guarded by stage_claim_mu_
     // The training job whose plans were decided against the tagger's room,

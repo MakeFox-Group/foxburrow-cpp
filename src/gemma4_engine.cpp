@@ -47,6 +47,7 @@ struct Engine::Sequence {
     std::int64_t cached = 0;            // prompt tokens the prefix cache already held
     std::int64_t computed = 0;          // tokens whose KV is written
     std::vector<ImageSpan> images;
+    std::vector<std::int64_t> image_row;   // each image's first row in image_embeddings; -1: by reference
     torch::Tensor image_embeddings;     // native [image tokens, 1152], then projected [.., hidden]
     bool projected = false;
     SamplingParams sampling;
@@ -137,11 +138,36 @@ Engine::~Engine() {
 
 Engine::Submitted Engine::submit(GenerationRequest request) {
     Submitted result;
+    // Embedding rows exist only for the images that came with data, in prompt
+    // order; checked before admission reserves anything.
+    std::vector<bool> by_reference(request.images.size(), false);
+    for (const auto k : request.images_by_reference) {
+        if (k >= request.images.size()) throw std::invalid_argument("gemma4 engine: image reference out of range");
+        by_reference[k] = true;
+    }
+    std::vector<std::int64_t> image_row;
+    std::int64_t rows = 0;
+    for (std::size_t k = 0; k < request.images.size(); ++k) {
+        image_row.push_back(by_reference[k] ? -1 : rows);
+        if (!by_reference[k]) rows += request.images[k].length;
+    }
+    if (rows > 0 ? (!request.image_embeddings.defined() || request.image_embeddings.size(0) != rows)
+                 : request.image_embeddings.defined() && request.image_embeddings.numel() > 0)
+        throw std::invalid_argument("gemma4 engine: image embeddings do not match the images sent with data");
     const auto max_new = std::max<std::int64_t>(1, request.sampling.max_tokens);
     auto admission = kv_.admit(request.prompt, request.images, request.images_by_reference, max_new);
     result.refusal = admission.refusal;
     result.missing_images = std::move(admission.missing_images);
     if (result.refusal != Refusal::None) return result;
+    // Admission promises the cache covers every image sent by reference, so
+    // the engine never reads one; held here, where breaking it fails this
+    // request alone rather than a step of every sequence.
+    for (const auto k : request.images_by_reference) {
+        if (request.images[k].start + request.images[k].length > admission.cached_tokens) {
+            kv_.release(admission.sequence);
+            throw std::logic_error("gemma4 engine: an image by reference is not covered by the cache");
+        }
+    }
 
     auto s = std::make_unique<Sequence>(tok_);
     s->slot = admission.sequence;
@@ -151,6 +177,7 @@ Engine::Submitted Engine::submit(GenerationRequest request) {
     s->cached = admission.cached_tokens;
     s->computed = admission.cached_tokens;
     s->images = std::move(request.images);
+    s->image_row = std::move(image_row);
     s->image_embeddings = std::move(request.image_embeddings);
     s->sampling = std::move(request.sampling);
     s->sampling.max_tokens = max_new;
@@ -350,22 +377,23 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
             positions[i] = static_cast<std::int32_t>(pos);
             rows[i] = s.slot;
             visible[i] = static_cast<std::int32_t>(pos);
-            std::int64_t embed_row = 0;
-            for (const auto& image : s.images) {
-                if (pos >= image.start && pos < image.start + image.length) {
-                    visible[i] = static_cast<std::int32_t>(image.start + image.length - 1);
-                    image_rows.push_back(at);
-                    if (!s.projected) {
-                        // The card applies the projector (§6.1): Linear(1152 -> hidden) on rmsnorm_noweight.
-                        s.image_embeddings = torch::matmul(
-                            ops::rms_norm(s.image_embeddings.to(w_.final_norm.device()), torch::Tensor(), w_.config.rms_eps),
-                            w_.vision_projection.t());
-                        s.projected = true;
-                    }
-                    image_parts.push_back(s.image_embeddings[embed_row + (pos - image.start)]);
-                    break;
+            for (std::size_t k = 0; k < s.images.size(); ++k) {
+                const auto& image = s.images[k];
+                if (pos < image.start || pos >= image.start + image.length) continue;
+                visible[i] = static_cast<std::int32_t>(image.start + image.length - 1);
+                // An image sent by reference was admitted only because the
+                // cache covers it, so its positions are never read.
+                if (s.image_row[k] < 0) throw std::logic_error("gemma4 engine: an image by reference is being read");
+                image_rows.push_back(at);
+                if (!s.projected) {
+                    // The card applies the projector (§6.1): Linear(1152 -> hidden) on rmsnorm_noweight.
+                    s.image_embeddings = torch::matmul(
+                        ops::rms_norm(s.image_embeddings.to(w_.final_norm.device()), torch::Tensor(), w_.config.rms_eps),
+                        w_.vision_projection.t());
+                    s.projected = true;
                 }
-                embed_row += image.length;
+                image_parts.push_back(s.image_embeddings[s.image_row[k] + (pos - image.start)]);
+                break;
             }
         }
         if (p.sample) sample_rows.push_back(at - 1);

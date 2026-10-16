@@ -4,6 +4,8 @@
 #include "foxburrow/pinned_staging.hpp"
 
 #include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/embedder_cache.hpp"
+#include "foxburrow/gemma4_vision.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/cpu_meter.hpp"
 #include "foxburrow/gpu_class.hpp"   // /vram: per-card capability class
@@ -1262,6 +1264,38 @@ template <> bool        get_or(const std::unordered_map<std::string, std::string
 // defined beside that type, with the reasoning.
 int parse_tile_size(const std::unordered_map<std::string, std::string>& q);
 
+// An EMBED job (LLM_DESIGN §6.1) from a submit's or claim's params: the image
+// bytes, `model` (a vision tower of this burrow; absent: the first) and
+// `max_soft_tokens` (70/140/280/560/1120; absent: 1120). On a bad request,
+// `code` and `message` say why and the result is null.
+std::shared_ptr<foxburrow::Job> make_embed_job(const std::string& id,
+                                               const std::unordered_map<std::string, std::string>& q,
+                                               foxburrow::EncodedImageBytes image, std::string& code,
+                                               std::string& message) {
+    if (image.empty()) {
+        code = "missing_payload";
+        message = "embed: expected binary attachment";
+        return nullptr;
+    }
+    const int tokens = get_or<int>(q, "max_soft_tokens", foxburrow::gemma4::kMaxSoftTokens);
+    if (tokens != 70 && tokens != 140 && tokens != 280 && tokens != 560 && tokens != 1120) {
+        code = "bad_params";
+        message = "embed: max_soft_tokens must be one of 70, 140, 280, 560, 1120";
+        return nullptr;
+    }
+    const auto towers = foxburrow::global_embedder_cache().available_names();
+    auto model = get_or<std::string>(q, "model", "");
+    if (model.empty() && !towers.empty()) model = towers.front();
+    if (model.empty() || std::find(towers.begin(), towers.end(), model) == towers.end()) {
+        code = "wont_fit_forever";
+        message = "embed: this burrow has no vision encoder" + (model.empty() ? std::string() : " '" + model + "'");
+        return nullptr;
+    }
+    return std::make_shared<foxburrow::EmbedJob>(
+        id, foxburrow::ModelRef{foxburrow::ModelFamily::Unknown, foxburrow::ModelSubkind::Gemma4Vision, model},
+        std::move(image), tokens, false);
+}
+
 // ===========================================================================
 // InventoryDeltaBroadcaster — when the on-disk catalog changes at runtime
 // (inotify discovery → hash → Ready, or a file removed) coalesce the churn
@@ -1568,7 +1602,7 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
         head["limits"] = std::move(lim);
     }
     nlohmann::json mc;
-    for (const char* kind : {"generate", "upscale", "tag", "bgremove"})
+    for (const char* kind : {"generate", "upscale", "tag", "bgremove", "embed"})
     {
         mc[kind] = dispatcher.max_concurrent(kind);
     }
@@ -1777,6 +1811,12 @@ void ws_push_result_ready(WSSession& session,
     meta["ok"] = true;
 
     const auto description = j->result_meta();
+    // What the content type cannot say about binary bytes (EMBED: shape,
+    // dtype, encoder identity), on every transport.
+    if (!description.meta.empty()) {
+        const auto described = nlohmann::json::parse(description.meta, nullptr, false);
+        if (!described.is_discarded()) meta["meta"] = described;
+    }
     // A negotiated handoff describes retained bytes without duplicating them
     // into the WS outbox. The client verifies this exact token/epoch before
     // delivery and acknowledges only the fetched revision.
@@ -1868,6 +1908,9 @@ std::string refused_for_training(const Dispatcher& dispatcher, const foxburrow::
     } else if (job.kind() == foxburrow::JobKind::Bgremove) {
         capability = "bgremove";
         model = job.primary_model().label;
+    } else if (job.kind() == foxburrow::JobKind::Embed) {
+        capability = "embed";
+        model = job.primary_model().label;
     }
     if (!dispatcher.held_by_training(capability, model, job.pinned_gpu())) return {};
     return "every card of this burrow that can run '" + capability + "' is training a LoRA";
@@ -1948,6 +1991,10 @@ void ws_handle_submit(WSSession& session,
                     get_or<std::string>(q, "model", "RMBG-2.0")},
                 std::move(image_bytes),
                 get_or<std::string>(q, "format", "rgba"));
+        } else if (kind_str == "embed") {
+            std::string code, message;
+            job = make_embed_job(id_stem + "-embed", q, std::move(image_bytes), code, message);
+            if (!job) return err(code, message);
         } else if (kind_str == "generate" || kind_str == "img2img") {
             // parse_generate_query fills the full canonical GenerateParams;
             // submit it directly (no lossy field-by-field copy).
@@ -2377,6 +2424,10 @@ void ws_handle_claim(WSSession& session,
                     get_or<std::string>(q, "model", "RMBG-2.0")},
                 std::move(image_bytes),
                 get_or<std::string>(q, "format", "rgba"));
+        } else if (kind_str == "embed") {
+            std::string code, message;
+            job = make_embed_job(job_id, q, std::move(image_bytes), code, message);
+            if (!job) return err(code, message);
         } else if (kind_str == "generate" || kind_str == "img2img") {
             auto p = parse_generate_query(q);
             if (kind_str == "img2img") {
@@ -3124,7 +3175,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     auto& stats = global_traffic_stats();
     auto snap = stats.snapshot();
     static const std::array<const char*, kTrafficKindCount> kKinds = {
-        "generate", "upscale", "tag", "bgremove",
+        "generate", "upscale", "tag", "bgremove", "embed",
     };
     nlohmann::json endpoints;
     for (std::size_t i = 0; i < kKinds.size(); ++i) {
@@ -3270,6 +3321,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         jk["tag"]             = ad.job_kinds.tag;
         jk["upscale"]         = ad.job_kinds.upscale;
         jk["bgremove"]        = ad.job_kinds.bgremove;
+        jk["embed"]           = ad.job_kinds.embed;
         jk["video"]           = ad.job_kinds.video;
         out["job_kinds"] = std::move(jk);
 
@@ -5555,7 +5607,7 @@ void handle_one_request(
                         nlohmann::json mc;
                         nlohmann::json tot;
                         for (const char* kind : {"generate", "upscale", "tag",
-                                                  "bgremove"}) {
+                                                  "bgremove", "embed"}) {
                             mc[kind]  = dispatcher.max_concurrent(kind);
                             tot[kind] = dispatcher.total_for_kind(kind);
                         }
@@ -5745,6 +5797,7 @@ void handle_one_request(
                             jk["tag"]            = ad.job_kinds.tag;
                             jk["upscale"]        = ad.job_kinds.upscale;
                             jk["bgremove"]       = ad.job_kinds.bgremove;
+                            jk["embed"]          = ad.job_kinds.embed;
                             jk["video"]          = ad.job_kinds.video;
                             welcome["job_kinds"] = std::move(jk);
 

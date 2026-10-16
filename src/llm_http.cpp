@@ -1,18 +1,25 @@
 #include "foxburrow/llm_http.hpp"
 
+#include "foxburrow/embed_local.hpp"
 #include "foxburrow/gemma4_chat.hpp"
+#include "foxburrow/gemma4_vision.hpp"
 #include "foxburrow/llm_service.hpp"
 #include "foxburrow/socket_deadline.hpp"
 
 #include <boost/asio/write.hpp>
 #include <nlohmann/json.hpp>
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <spdlog/spdlog.h>
+#include <sys/socket.h>
 
+#include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <optional>
+#include <span>
 #include <string>
 
 namespace foxburrow {
@@ -82,9 +89,34 @@ bool key_ok(const http::request<http::empty_body>& req, const std::string& key) 
     return supplied.size() == key.size() && CRYPTO_memcmp(supplied.data(), key.data(), key.size()) == 0;
 }
 
+// A refusal with its own status and code (the other refusals map from the
+// standard exception types in handle_llm_request).
+struct ApiError : std::runtime_error {
+    ApiError(http::status s, std::string c, const std::string& message)
+        : std::runtime_error(message), status(s), code(std::move(c)) {}
+    http::status status;
+    std::string code;
+};
+
+// One image of a request, in the order the template renders them (§4.3).
+struct ChatImage {
+    enum class Kind {
+        Raw,        // an image file (an OpenAI data: URL), encoded on this burrow's EMBED cards
+        Inline,     // an image_embeds part with its data
+        Reference,  // an image_embeds part without data: the card must have it cached
+    } kind = Kind::Raw;
+    std::vector<std::uint8_t> file;          // Raw: the image file
+    torch::Tensor native;                    // Inline, or Raw once encoded: bf16 [tokens, 1152] on the host
+    std::int64_t tokens = 0;
+    std::array<std::uint8_t, 32> digest{};   // its key in the prefix cache, computed by the burrow
+    std::string sha_hex;                     // Reference: the client's sha256, for the 409
+};
+
 // The request as the engine needs it.
 struct ChatRequest {
     std::vector<std::int32_t> prompt;
+    std::vector<ChatImage> images;
+    std::vector<gemma4::ImageSpan> spans;    // one per image, in prompt order
     gemma4::SamplingParams sampling;
     std::vector<std::string> stop;
     bool stream = false;
@@ -94,6 +126,153 @@ struct ChatRequest {
 };
 
 [[noreturn]] void bad_request(const std::string& what) { throw std::invalid_argument(what); }
+
+std::array<std::uint8_t, 32> sha256_of(std::initializer_list<std::pair<const void*, std::size_t>> parts) {
+    std::array<std::uint8_t, 32> out{};
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    unsigned int length = 0;
+    bool ok = ctx && EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) == 1;
+    for (const auto& [data, size] : parts) ok = ok && EVP_DigestUpdate(ctx.get(), data, size) == 1;
+    ok = ok && EVP_DigestFinal_ex(ctx.get(), out.data(), &length) == 1 && length == out.size();
+    if (!ok) throw std::runtime_error("sha256 failed");
+    return out;
+}
+
+std::string hex_of(std::span<const std::uint8_t> bytes) {
+    std::string out;
+    char b[3];
+    for (const auto x : bytes) {
+        std::snprintf(b, sizeof b, "%02x", x);
+        out += b;
+    }
+    return out;
+}
+
+std::vector<std::uint8_t> base64_bytes(std::string_view text, const char* what) {
+    if (text.empty() || text.size() % 4 != 0)
+        throw ApiError(http::status::bad_request, "invalid_image", std::string(what) + " is not valid base64");
+    std::vector<std::uint8_t> out(text.size() / 4 * 3);
+    const int n = EVP_DecodeBlock(out.data(), reinterpret_cast<const unsigned char*>(text.data()), static_cast<int>(text.size()));
+    if (n < 0) throw ApiError(http::status::bad_request, "invalid_image", std::string(what) + " is not valid base64");
+    std::size_t padding = 0;
+    for (auto it = text.rbegin(); it != text.rend() && *it == '=' && padding < 2; ++it) ++padding;
+    out.resize(static_cast<std::size_t>(n) - padding);
+    return out;
+}
+
+// An OpenAI image URL's bytes: data: URLs only (the burrow fetches nothing).
+std::vector<std::uint8_t> image_url_bytes(const std::string& url) {
+    if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0)
+        throw ApiError(http::status::bad_request, "remote_image", "image URLs are not fetched: send the image as a data: URL");
+    const auto comma = url.find(',');
+    if (url.rfind("data:", 0) != 0 || comma == std::string::npos || url.substr(0, comma).find(";base64") == std::string::npos)
+        throw ApiError(http::status::bad_request, "invalid_image", "an image must be a base64 data: URL");
+    auto bytes = base64_bytes(std::string_view(url).substr(comma + 1), "the image data");
+    if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 && std::memcmp(bytes.data() + 8, "WEBP", 4) == 0)
+        throw ApiError(http::status::bad_request, "unsupported_image", "WebP images are not supported yet: send JPEG or PNG");
+    return bytes;
+}
+
+// Every image part of the messages, in order: what the template renders as
+// one <|image|> each.
+std::vector<ChatImage> collect_images(const Json& body, const LlmService& service) {
+    std::vector<ChatImage> images;
+    if (!body.contains("messages") || !body["messages"].is_array()) return images;
+    for (const auto& m : body["messages"]) {
+        if (!m.is_object() || !m.contains("content") || !m["content"].is_array()) continue;
+        int in_message = 0;
+        for (const auto& part : m["content"]) {
+            if (!part.is_object() || !part.contains("type") || !part["type"].is_string()) continue;
+            const auto type = part["type"].get<std::string>();
+            if (type != "image_url" && type != "input_image" && type != "image_embeds") continue;
+            // Only a user turn renders its images in place (the template
+            // drops or moves them elsewhere).
+            if (m.value("role", std::string()) != "user")
+                throw ApiError(http::status::bad_request, "invalid_image", "images are accepted in user messages only");
+            if (++in_message > 4) throw ApiError(http::status::bad_request, "too_many_images", "at most 4 images per message");
+            if (service.encoder_identity().empty())
+                throw ApiError(http::status::bad_request, "no_vision", "this model is served without vision");
+            ChatImage image;
+            if (type == "image_embeds") {
+                const auto& e = part.contains("image_embeds") ? part["image_embeds"] : Json();
+                if (!e.is_object()) bad_request("image_embeds must be an object");
+                if (e.value("encoder", std::string()) != service.encoder_identity())
+                    throw ApiError(http::status::bad_request, "encoder_mismatch",
+                                   "image_embeds were made by another encoder than this card's (" + service.encoder_identity() + ")");
+                if (e.value("dtype", std::string()) != "bf16") bad_request("image_embeds dtype must be bf16");
+                const auto& shape = e.contains("shape") ? e["shape"] : Json();
+                if (!shape.is_array() || shape.size() != 2 || !shape[0].is_number_integer() || shape[1] != gemma4::kVisionWidth
+                    || shape[0].get<std::int64_t>() < 1 || shape[0].get<std::int64_t>() > gemma4::kMaxSoftTokens)
+                    bad_request("image_embeds shape must be [tokens, 1152], tokens 1.." + std::to_string(gemma4::kMaxSoftTokens));
+                image.tokens = shape[0].get<std::int64_t>();
+                image.sha_hex = e.value("sha256", std::string());
+                if (image.sha_hex.size() != 64 || image.sha_hex.find_first_not_of("0123456789abcdef") != std::string::npos)
+                    bad_request("image_embeds sha256 must be 64 lowercase hex digits");
+                if (e.contains("data") && !e["data"].is_null()) {
+                    if (!e["data"].is_string()) bad_request("image_embeds data must be a base64 string");
+                    const auto bytes = base64_bytes(e["data"].get_ref<const std::string&>(), "image_embeds data");
+                    if (static_cast<std::int64_t>(bytes.size()) != image.tokens * gemma4::kVisionWidth * 2)
+                        bad_request("image_embeds data does not hold shape's bf16 values");
+                    // Only a hash the burrow computed enters the prefix cache.
+                    image.digest = sha256_of({{bytes.data(), bytes.size()}});
+                    if (hex_of(image.digest) != image.sha_hex)
+                        throw ApiError(http::status::bad_request, "sha256_mismatch", "image_embeds sha256 does not match its data");
+                    image.native = torch::empty({image.tokens, gemma4::kVisionWidth}, torch::kBFloat16);
+                    std::memcpy(image.native.data_ptr(), bytes.data(), bytes.size());
+                    image.kind = ChatImage::Kind::Inline;
+                } else {
+                    // Usable only if the card's cache holds the image under
+                    // this hash, which only its own computed hashes enter.
+                    for (std::size_t i = 0; i < 32; ++i)
+                        image.digest[i] = static_cast<std::uint8_t>(std::stoi(image.sha_hex.substr(2 * i, 2), nullptr, 16));
+                    image.kind = ChatImage::Kind::Reference;
+                }
+            } else {
+                const auto& u = part.contains("image_url") ? part["image_url"] : Json();
+                const auto url = u.is_string() ? u.get<std::string>()
+                                 : u.is_object() && u.contains("url") && u["url"].is_string() ? u["url"].get<std::string>() : "";
+                if (url.empty()) bad_request(type + " needs an image_url");
+                image.file = image_url_bytes(url);
+                const auto [height, width] = gemma4::image_size_for_vision(image.file.data(), image.file.size());
+                image.tokens = gemma4::vision_tokens(height, width, gemma4::kMaxSoftTokens);
+                // Known before encoding, so a client resending the same file
+                // finds it in the prefix cache and nothing is encoded again.
+                static constexpr char kTag[] = "foxburrow-raw-image";
+                const auto& identity = service.encoder_identity();
+                image.digest = sha256_of({{kTag, sizeof kTag}, {identity.data(), identity.size()},
+                                          {image.file.data(), image.file.size()}});
+                image.kind = ChatImage::Kind::Raw;
+            }
+            images.push_back(std::move(image));
+        }
+    }
+    return images;
+}
+
+// Each <|image|> of the tokenized prompt becomes <|image>, the image's soft
+// tokens and <image|> (as Gemma4Processor expands it); records the spans.
+void expand_images(ChatRequest& r) {
+    std::vector<std::int32_t> out;
+    std::size_t next = 0;
+    for (const auto id : r.prompt) {
+        if (id != gemma4::kImage) {
+            out.push_back(id);
+            continue;
+        }
+        if (next >= r.images.size()) bad_request("images are served in user and assistant messages only");
+        const auto& image = r.images[next++];
+        out.push_back(gemma4::kImageBegin);
+        gemma4::ImageSpan span;
+        span.start = static_cast<std::int64_t>(out.size());
+        span.length = image.tokens;
+        span.sha256 = image.digest;
+        out.insert(out.end(), static_cast<std::size_t>(image.tokens), gemma4::kImage);
+        out.push_back(gemma4::kImageEnd);
+        r.spans.push_back(span);
+    }
+    if (next != r.images.size()) bad_request("images are served in user and assistant messages only");
+    r.prompt = std::move(out);
+}
 
 std::vector<std::string> stop_list(const Json& v) {
     std::vector<std::string> out;
@@ -126,15 +305,6 @@ bool thinking_requested(const Json& body) {
 
 std::string render(const Json& body, const LlmService& service) {
     if (!body.contains("messages")) bad_request("messages is required");
-    for (const auto& m : body["messages"]) {
-        if (m.is_object() && m.contains("content") && m["content"].is_array()) {
-            for (const auto& part : m["content"]) {
-                if (part.is_object() && part.contains("type") && part["type"].is_string()
-                    && (part["type"] == "image_url" || part["type"] == "input_image" || part["type"] == "image_embeds"))
-                    throw std::domain_error("images are not served by this burrow yet");
-            }
-        }
-    }
     Gemma4ChatOptions options;
     options.enable_thinking = thinking_requested(body);
     options.add_generation_prompt = body.value("add_generation_prompt", true);
@@ -197,7 +367,9 @@ ChatRequest parse_chat(const Json& body, LlmService& service) {
         // Without tools the template declares none, so "none" needs no grammar.
         r.constraint = service.grammar().tool_calls(body["tools"], choice, only);
     }
+    r.images = collect_images(body, service);
     r.prompt = service.tokenizer().encode(render(body, service));
+    expand_images(r);
 
     auto& s = r.sampling;
     // The checkpoint's generation defaults (generation_config.json).
@@ -528,7 +700,11 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
         if (route == "models" && req.method() == http::verb::get) {
             return write_response(socket, version, keep_alive, http::status::ok,
                 {{"object", "list"}, {"data", Json::array({{{"id", settings.name}, {"object", "model"}, {"created", unix_now()},
-                                                              {"owned_by", "foxburrow"}, {"max_model_len", settings.context}}})}});
+                                                              {"owned_by", "foxburrow"}, {"max_model_len", settings.context},
+                                                              // the encoder whose image_embeds this card accepts (§6.2)
+                                                              {"encoder", service->encoder_identity()},
+                                                              {"max_soft_tokens", gemma4::kMaxSoftTokens},
+                                                              {"image_width", gemma4::kVisionWidth}}})}});
         }
         if (req.method() != http::verb::post)
             return write_response(socket, version, keep_alive, http::status::method_not_allowed,
@@ -538,40 +714,98 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
 
         if (route == "tokenize") {
             std::vector<std::int32_t> ids;
-            if (body.contains("messages")) ids = service->tokenizer().encode(render(body, *service));
+            if (body.contains("messages")) {
+                // Images counted exactly as a chat request expands them.
+                ChatRequest r;
+                r.images = collect_images(body, *service);
+                r.prompt = service->tokenizer().encode(render(body, *service));
+                expand_images(r);
+                ids = std::move(r.prompt);
+            }
             else if (body.contains("prompt") && body["prompt"].is_string()) ids = service->tokenizer().encode(body["prompt"].get<std::string>());
             else bad_request("messages or prompt is required");
             return write_response(socket, version, keep_alive, http::status::ok,
                                   {{"count", ids.size()}, {"max_model_len", settings.context}, {"tokens", ids}});
         }
         if (route == "chat/completions") {
-            const auto chat = parse_chat(body, *service);
-            gemma4::GenerationRequest gen;
-            gen.prompt = chat.prompt;
-            gen.sampling = chat.sampling;
-            gen.constraint = chat.constraint;
-            auto submitted = service->engine().submit(std::move(gen));
-            if (submitted.refusal == gemma4::Refusal::ImageMissing) {
-                Json missing = Json::array();
-                for (const auto& d : submitted.missing_images) {
-                    std::string hex;
-                    char b[3];
-                    for (const auto x : d.bytes) { std::snprintf(b, sizeof b, "%02x", x); hex += b; }
-                    missing.push_back(hex);
+            auto chat = parse_chat(body, *service);
+            // Admission first: a raw image the card's prefix cache already
+            // holds is never encoded. The raw images it lacks are encoded on
+            // this burrow's EMBED cards, all at once, and admission is asked
+            // again with their encodings; client references it lacks are a 409.
+            for (int round = 0;; ++round) {
+                gemma4::GenerationRequest gen;
+                gen.prompt = chat.prompt;
+                gen.sampling = chat.sampling;
+                gen.constraint = chat.constraint;
+                gen.images = chat.spans;
+                std::vector<torch::Tensor> rows;
+                for (std::size_t i = 0; i < chat.images.size(); ++i) {
+                    if (chat.images[i].native.defined()) rows.push_back(chat.images[i].native);
+                    else gen.images_by_reference.push_back(i);
                 }
-                auto err = error_body("images referenced by hash are not cached on this card", "invalid_request_error",
-                                      "embeddings_needed");
-                err["error"]["missing"] = missing;
-                return write_response(socket, version, keep_alive, http::status::conflict, err);
+                if (!rows.empty()) gen.image_embeddings = torch::cat(rows, 0);
+                auto submitted = service->engine().submit(std::move(gen));
+                if (submitted.refusal == gemma4::Refusal::ImageMissing) {
+                    Json missing = Json::array();
+                    std::vector<std::size_t> to_encode;
+                    for (const auto i : submitted.missing_images) {
+                        if (chat.images[i].kind == ChatImage::Kind::Reference) missing.push_back(chat.images[i].sha_hex);
+                        else to_encode.push_back(i);
+                    }
+                    if (!missing.empty()) {
+                        auto err = error_body("images referenced by hash are not cached on this card", "invalid_request_error",
+                                              "embeddings_needed");
+                        err["error"]["missing"] = missing;
+                        return write_response(socket, version, keep_alive, http::status::conflict, err);
+                    }
+                    if (round > 0 || to_encode.empty()) throw std::logic_error("images with data were refused as missing");
+                    // Every encode this request started is cancelled (or its
+                    // result released) when the request leaves by any path:
+                    // an abandoned exclusive EMBED would keep its card held.
+                    struct Encodes {
+                        std::vector<std::pair<std::size_t, std::shared_ptr<EmbedJob>>> jobs;
+                        ~Encodes() {
+                            for (auto& [i, job] : jobs) discard_local_embed(job);
+                        }
+                    } encodes;
+                    for (const auto i : to_encode)
+                        encodes.jobs.emplace_back(i, submit_local_embed(EncodedImageBytes(std::move(chat.images[i].file))));
+                    const auto deadline = Clock::now() + kStall;
+                    for (auto& [i, job] : encodes.jobs) {
+                        // In short waits, so a client that has gone is noticed
+                        // and its encodes are cancelled.
+                        for (;;) {
+                            const auto state = job->wait_terminal(std::min(deadline, Clock::now() + std::chrono::milliseconds(250)));
+                            if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) break;
+                            if (Clock::now() >= deadline) break;
+                            char peek = 0;
+                            if (::recv(socket.native_handle(), &peek, 1, MSG_PEEK | MSG_DONTWAIT) == 0) return false;
+                        }
+                        auto encoded = await_local_embed(job, Clock::now());
+                        job.reset();   // taken: nothing left to discard
+                        if (encoded.meta.value("encoder", std::string()) != service->encoder_identity())
+                            throw std::runtime_error("this burrow's vision encoder is not the one the LLM's projector was trained with");
+                        if (encoded.tokens.size(0) != chat.images[i].tokens)
+                            throw std::runtime_error("an image encoded to another token count than its size gives");
+                        chat.images[i].native = std::move(encoded.tokens);
+                    }
+                    continue;
+                }
+                if (submitted.refusal != gemma4::Refusal::None)
+                    return write_response(socket, version, keep_alive, http::status::service_unavailable,
+                                          error_body(refusal_message(submitted.refusal), "server_error",
+                                                     gemma4::to_string(submitted.refusal)));
+                return run_chat(socket, version, keep_alive, *service, chat, submitted.stream);
             }
-            if (submitted.refusal != gemma4::Refusal::None)
-                return write_response(socket, version, keep_alive, http::status::service_unavailable,
-                                      error_body(refusal_message(submitted.refusal), "server_error",
-                                                 gemma4::to_string(submitted.refusal)));
-            return run_chat(socket, version, keep_alive, *service, chat, submitted.stream);
         }
         return write_response(socket, version, keep_alive, http::status::not_found,
                               error_body("no such LLM route", "invalid_request_error", "not_found"));
+    } catch (const ApiError& e) {
+        return write_response(socket, version, keep_alive, e.status, error_body(e.what(), "invalid_request_error", e.code));
+    } catch (const NoEncoder& e) {
+        return write_response(socket, version, keep_alive, http::status::bad_request,
+                              error_body(e.what(), "invalid_request_error", "no_encoder"));
     } catch (const std::out_of_range& e) {
         return write_response(socket, version, keep_alive, http::status::not_found,
                               error_body(e.what(), "invalid_request_error", "model_not_found"));

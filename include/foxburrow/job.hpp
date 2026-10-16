@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -47,6 +48,7 @@ enum class JobKind : std::uint8_t {
     Upscale        = 20,    // atomic
     Tag            = 21,    // atomic
     Bgremove       = 22,    // atomic
+    Embed          = 23,    // atomic: an image's vision encoding for the LLM (LLM_DESIGN §6.1)
     Train         = 30,    // composite (LoRA training; see train_job.hpp)
 };
 
@@ -61,6 +63,7 @@ enum class SchedulingClass : std::uint8_t {
     Tag           = 3,
     Bgremove      = 5,
     Train         = 6,
+    Embed         = 7,   // 4 was Caption, retired with the VLM captioner
 };
 
 enum class JobState : std::uint8_t {
@@ -77,6 +80,9 @@ struct JobResult {
     // jobs' FinalizeStage writes here. Empty until Done.
     std::vector<std::uint8_t> bytes;
     std::string               content_type;   // "image/png", "application/json"
+    // A JSON object describing binary bytes the content type cannot (EMBED:
+    // shape, dtype, encoder identity, preprocessing); empty for the others.
+    std::string               meta;
     std::uint64_t             revision = 0;   // process-unique delivery version of stored nonempty bytes
     // THE CAPABILITY TO FETCH THESE BYTES. Minted with the revision, 128 random
     // bits, carried inside result_token and required back on every GET/DELETE
@@ -147,6 +153,10 @@ public:
     bool             set_state(JobState s);
     // Publish the failure reason and terminal state together, before dropping holds.
     bool             fail(std::string error);
+    // Waits until the job is terminal (Done, Failed or Cancelled) or the
+    // deadline passes; returns the state then. For in-process submitters (the
+    // LLM endpoint's image encodes), which wait without polling.
+    JobState         wait_terminal(std::chrono::steady_clock::time_point deadline) const;
     struct TerminalSnapshot {
         JobState state;
         std::string error;
@@ -242,6 +252,7 @@ public:
         std::size_t size = 0;
         std::uint64_t revision = 0;
         std::string secret;      // see JobResult::secret
+        std::string meta;        // see JobResult::meta
     };
     ResultMeta       result_meta()  const;
     // The size alone (0: no result is held), for callers that ask it of many
@@ -271,6 +282,7 @@ private:
     JobResult             result_;
     std::vector<std::shared_ptr<void>> holds_;   // host-cache holds, see add_hold
     mutable std::mutex    mu_;   // protects transitions, scheduling metadata, timings, error, result, holds
+    mutable std::condition_variable terminal_cv_;   // notified on the terminal transition (wait_terminal)
     bool transition_locked_(JobState s, std::vector<std::shared_ptr<void>>& released);
     // Move the holds out under mu_ and drop them after — a multi-GiB host free
     // (when the pool has already forgotten the entry) must not run under mu_.
@@ -317,6 +329,30 @@ private:
     ModelRef bgrem_;
     EncodedImageBytes image_;
     std::string output_format_;
+};
+
+// One image's vision encoding (LLM_DESIGN §6.1): a CPU preparation (decode as
+// PIL does, resize, patches, RoPE tables) and the tower's encode on a card.
+// The result is bf16 [tokens, 1152], little-endian, row-major, with
+// JobResult::meta giving its shape and the encoder identity.
+class EmbedJob : public Job {
+public:
+    // `exclusive`: a raw image at the LLM endpoint, whose card is held for
+    // EMBED until no EMBED is pending (owner, 2026-10-16; LLM_DESIGN §4.3).
+    EmbedJob(JobId id, ModelRef tower, EncodedImageBytes image_bytes,
+             int max_soft_tokens, bool exclusive);
+
+    ModelRef primary_model() const override { return tower_; }
+    void fund_request_storage() override;
+    void release_request_storage() noexcept override { image_.release_storage(); }
+    std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
+    bool exclusive() const noexcept { return exclusive_; }
+
+private:
+    ModelRef tower_;
+    EncodedImageBytes image_;
+    int max_soft_tokens_;
+    bool exclusive_;
 };
 
 class UpscaleJob : public Job {

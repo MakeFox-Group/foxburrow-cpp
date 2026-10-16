@@ -232,11 +232,7 @@ KvManager::Admission KvManager::admit(std::span<const std::int32_t> tokens, std:
     for (std::size_t i : by_reference) {
         if (i >= images.size()) broken("image reference out of range");
         const auto& image = images[i];
-        if (image.start + image.length > L) {
-            Digest d{};
-            std::memcpy(d.bytes.data(), image.sha256.data(), d.bytes.size());
-            result.missing_images.push_back(d);
-        }
+        if (image.start + image.length > L) result.missing_images.push_back(i);
     }
     if (!result.missing_images.empty()) {
         result.refusal = Refusal::ImageMissing;

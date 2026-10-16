@@ -49,6 +49,8 @@ public:
     gemma4::Engine& engine() { return *engine_; }
     const Gemma4Tokenizer& tokenizer() const { return *tokenizer_; }
     gemma4::GrammarCompiler& grammar() { return *grammar_; }
+    // The vision encoder identity this card's projector accepts (§6.2).
+    const std::string& encoder_identity() const { return encoder_identity_; }
 
 private:
     explicit LlmService(Settings settings) : settings_(std::move(settings)) {}
@@ -58,6 +60,7 @@ private:
     std::atomic<State> state_{State::Loading};
     std::unique_ptr<Gemma4Tokenizer> tokenizer_;
     std::unique_ptr<gemma4::GrammarCompiler> grammar_;
+    std::string encoder_identity_;
     std::unique_ptr<gemma4::Weights> weights_;
     std::unique_ptr<gemma4::Engine> engine_;
     std::thread loader_;

@@ -18,8 +18,12 @@
 #include "foxburrow/upscaler_cache.hpp"
 #include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/embed_local.hpp"   // kInvalidImage
+#include "foxburrow/embedder_cache.hpp"
+#include "foxburrow/gemma4_vision.hpp"
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/stage.hpp"
+#include "foxburrow/weights.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/cost_model.hpp"   // §7.8.6 kSdxlUnetSeedBpp for N-wide fused VRAM cost
 #include "foxburrow/progress.hpp"
@@ -40,6 +44,7 @@ std::string_view to_string(JobKind k) {
         case JobKind::Upscale:  return "upscale";
         case JobKind::Tag:      return "tag";
         case JobKind::Bgremove: return "bgremove";
+        case JobKind::Embed:    return "embed";
         case JobKind::Train:    return "train";
         default:                return "unknown";
     }
@@ -151,10 +156,20 @@ bool Job::set_state(JobState s) {
     }
     // Releasing the final reference can free GiB of host storage. Do that
     // outside mu_, after the terminal transition prevents new holds.
-    if ((s == JobState::Done || s == JobState::Failed || s == JobState::Cancelled)
-        && Gpus::initialised())
-        Gpus::instance().mark_job_reservations_terminal(id_, attempt_id_);
+    if (s == JobState::Done || s == JobState::Failed || s == JobState::Cancelled) {
+        terminal_cv_.notify_all();
+        if (Gpus::initialised()) Gpus::instance().mark_job_reservations_terminal(id_, attempt_id_);
+    }
     return true;
+}
+
+JobState Job::wait_terminal(std::chrono::steady_clock::time_point deadline) const {
+    std::unique_lock lk(mu_);
+    terminal_cv_.wait_until(lk, deadline, [&] {
+        const auto s = state_.load(std::memory_order_relaxed);
+        return s == JobState::Done || s == JobState::Failed || s == JobState::Cancelled;
+    });
+    return state_.load(std::memory_order_relaxed);
 }
 
 bool Job::transition_locked_(JobState s, std::vector<std::shared_ptr<void>>& released) {
@@ -187,6 +202,7 @@ bool Job::fail(std::string error) {
         error_ = std::move(error);
         transition_locked_(JobState::Failed, released);
     }
+    terminal_cv_.notify_all();
     if (Gpus::initialised()) Gpus::instance().mark_job_reservations_terminal(id_, attempt_id_);
     return true;
 }
@@ -250,7 +266,7 @@ std::size_t Job::result_size() const {
 Job::ResultMeta Job::result_meta() const {
     std::lock_guard lk(mu_);
     return ResultMeta{result_.content_type, result_.bytes.size(), result_.revision,
-                      result_.secret};
+                      result_.secret, result_.meta};
 }
 
 void Job::set_result(JobResult r) {
@@ -289,6 +305,7 @@ bool Job::release_result(std::uint64_t expected_revision) {
         released.bytes.swap(result_.bytes);
         result_.revision = 0;
         result_.secret.clear();   // the credential dies with the bytes
+        result_.meta.clear();     // and the description of them
     }
     return true;
 }
@@ -473,6 +490,120 @@ private:
     std::string format_;
 };
 
+// EMBED's GPU stage: the vision tower over the prepared patches, under the
+// plan for exactly this patch grid; the encoding is copied to the host and is
+// the job's result.
+class EmbedStage final : public Stage {
+public:
+    EmbedStage(JobId jid, ModelRef model, int max_soft_tokens)
+        : Stage(std::move(jid), "embed", SchedulingClass::Embed, std::move(model)), max_soft_tokens_(max_soft_tokens) {
+        for (int slot = 0; slot < 4; ++slot) declare_input(OutputRef{0, slot});
+    }
+    std::shared_ptr<ModelBase> prepared_model() const {
+        const auto storage = retain_host_preparation();
+        if (!storage || storage->owners.size() != 1)
+            throw std::logic_error("embed stage has no prepared vision tower");
+        return storage->owners.front();
+    }
+    // Written by the preparation thread before it publishes; read by the
+    // planning and running threads (atomics: no ordering is assumed from the bus).
+    void set_geometry(std::int64_t height, std::int64_t width, std::int64_t resized_height, std::int64_t resized_width) {
+        height_.store(height); width_.store(width);
+        resized_height_.store(resized_height); resized_width_.store(resized_width);
+    }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        const auto storage = retain_host_preparation();
+        return storage && !storage->owners.empty()
+            ? std::vector<ContentKey>{storage->owners.front()->key()} : std::vector<ContentKey>{};
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        if (inputs.size() != 4 || !inputs.front().defined())
+            throw std::logic_error("embed planning has no prepared patches");
+        return {embedder_resource_plan(prepared_model(), card, resized_height_ / gemma4::kVisionPatch,
+                                       resized_width_ / gemma4::kVisionPatch)};
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        const auto device = lane.card().device();
+        gemma4::VisionInput input;
+        input.patches = take_or_cached(bus, 0, device);
+        input.positions = take_or_cached(bus, 1, device);
+        input.rope_cos = take_or_cached(bus, 2, device);
+        input.rope_sin = take_or_cached(bus, 3, device);
+        input.patches_high = resized_height_ / gemma4::kVisionPatch;
+        input.patches_wide = resized_width_ / gemma4::kVisionPatch;
+        const auto prepared = prepared_model();
+        const auto tower = global_embedder_cache().get(prepared->key().ref.label, device);
+        const auto encoding = transfer_prepared_tensor(gemma4::encode_image(tower->weights, input), torch::Device(torch::kCPU));
+        JobResult result;
+        result.content_type = "application/octet-stream";
+        const auto* bytes = static_cast<const std::uint8_t*>(encoding.data_ptr());
+        result.bytes.assign(bytes, bytes + encoding.nbytes());
+        result.meta = nlohmann::json{
+            {"shape", {encoding.size(0), encoding.size(1)}},
+            {"dtype", "bf16"},
+            {"byte_order", "little"},
+            {"encoder", embedder_identity(prepared)},
+            {"model", prepared->key().ref.label},
+            {"preprocessing", {{"max_soft_tokens", max_soft_tokens_},
+                               {"processor", gemma4::kVisionPreprocessing},
+                               {"source", {height_.load(), width_.load()}},
+                               {"resized", {resized_height_.load(), resized_width_.load()}}}}}.dump();
+        set_job_result(std::move(result));
+    }
+private:
+    int max_soft_tokens_;
+    std::atomic<std::int64_t> height_{0}, width_{0}, resized_height_{0}, resized_width_{0};
+};
+
+// EMBED's CPU preparation: the tower's host master, and the image decoded as
+// PIL decodes it, resized and cut into patches with their RoPE tables.
+class EmbedHostPrepStage final : public Stage {
+public:
+    EmbedHostPrepStage(const std::shared_ptr<EmbedStage>& target, EncodedImageBytes image, int max_soft_tokens)
+        : Stage(target->job_id(), "embed_load", SchedulingClass::Embed, target->model_ref()),
+          target_(target), image_(std::move(image)), max_soft_tokens_(max_soft_tokens) {
+        for (int slot = 0; slot < 4; ++slot) declare_output({slot, 1});
+    }
+    StageRole role() const override { return StageRole::Prep; }
+    bool prep_is_warm() const override { return global_embedder_cache().is_warm(model_ref().label); }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    void run(Lane&, StageBus& bus) override {
+        const auto target = target_.lock();
+        if (!target) throw std::logic_error("embed preparation lost its target stage");
+        // The image first: a bad one fails the job before the tower is read,
+        // and its bytes are released on every path.
+        torch::Tensor rgb;
+        gemma4::VisionInput input;
+        try {
+            rgb = gemma4::decode_image_for_vision(image_.data(), image_.size());
+            input = gemma4::preprocess_image(rgb, max_soft_tokens_);
+        } catch (const std::invalid_argument& e) {
+            // The image itself: marked so a requester can tell it from a burrow fault.
+            image_.reset();
+            throw std::invalid_argument(std::string(kInvalidImage) + e.what());
+        } catch (...) {
+            image_.reset();
+            throw;
+        }
+        image_.reset();
+        auto storage = std::make_shared<PreparedHostStorage>();
+        storage->owners.push_back(global_embedder_cache().prepare(model_ref().label));
+        target->set_geometry(rgb.size(0), rgb.size(1), input.patches_high * gemma4::kVisionPatch,
+                             input.patches_wide * gemma4::kVisionPatch);
+        target->set_host_preparation(std::move(storage));
+        const torch::Device cpu(torch::kCPU);
+        bus.publish(id(), 0, std::move(input.patches), cpu);
+        bus.publish(id(), 1, std::move(input.positions), cpu);
+        bus.publish(id(), 2, std::move(input.rope_cos), cpu);
+        bus.publish(id(), 3, std::move(input.rope_sin), cpu);
+    }
+private:
+    std::weak_ptr<EmbedStage> target_;
+    EncodedImageBytes image_;
+    int max_soft_tokens_;
+};
+
 class UpscaleStage final : public Stage {
 public:
     UpscaleStage(JobId jid, ModelRef model, int tile_size, int tile_pad, int tile_batch)
@@ -579,6 +710,21 @@ std::vector<std::shared_ptr<Stage>> BgremoveJob::decompose(const StageDecomposer
     auto prepare = std::make_shared<BgremoveHostPrepStage>(remove, std::move(image_));
     auto finalize = std::make_shared<BgremoveFinalizeStage>(id(), bgrem_, std::move(output_format_));
     return {std::move(prepare), std::move(remove), std::move(finalize)};
+}
+
+EmbedJob::EmbedJob(JobId id, ModelRef tower, EncodedImageBytes image_bytes, int max_soft_tokens, bool exclusive)
+    : Job(std::move(id), JobKind::Embed, SchedulingClass::Embed),
+      tower_(std::move(tower)), image_(std::move(image_bytes)),
+      max_soft_tokens_(max_soft_tokens), exclusive_(exclusive) {}
+
+void EmbedJob::fund_request_storage() {
+    fund_encoded_image(image_, ModelType::of(tower_));
+}
+
+std::vector<std::shared_ptr<Stage>> EmbedJob::decompose(const StageDecomposerCtx&) {
+    auto encode = std::make_shared<EmbedStage>(id(), tower_, max_soft_tokens_);
+    auto prepare = std::make_shared<EmbedHostPrepStage>(encode, std::move(image_), max_soft_tokens_);
+    return {std::move(prepare), std::move(encode)};
 }
 
 UpscaleJob::UpscaleJob(JobId id, ModelRef upscaler,

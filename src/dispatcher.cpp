@@ -40,6 +40,7 @@
 #include "foxburrow/unet.hpp"
 #include "foxburrow/upscale_op.hpp"
 #include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/embedder_cache.hpp"
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope/WeightTenantScope for warm_pinned_models
 #include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/upscaler_cache.hpp"
@@ -173,6 +174,13 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                      names.size(),
                      [&]{ std::string s; for (auto& n : names) { if (!s.empty()) s += ", "; s += n; } return s; }());
     }
+    global_embedder_cache().set_dirs(config_.embedder_dirs);
+    if (!config_.embedder_dirs.empty()) {
+        auto names = global_embedder_cache().available_names();
+        spdlog::info("dispatcher: {} vision encoder(s) discovered: {}",
+                     names.size(),
+                     [&]{ std::string s; for (auto& n : names) { if (!s.empty()) s += ", "; s += n; } return s; }());
+    }
     // Apply per-card pinning: foxburrow.ini may list model stems that must
     // stay resident on a specific GPU forever. We pin them in the cache
     // ahead of time so they get protected from LRU/whole-slot evictions.
@@ -204,6 +212,11 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
             if (std::find(bgrs.begin(), bgrs.end(), m) != bgrs.end()) {
                 global_bgremover_cache().pin_model(m, dev);
                 say("bgremover", m, dev);
+            }
+            const auto embedders = global_embedder_cache().available_names();
+            if (std::find(embedders.begin(), embedders.end(), m) != embedders.end()) {
+                global_embedder_cache().pin_model(m, dev);
+                say("vision encoder", m, dev);
             }
         }
     }
@@ -269,9 +282,11 @@ void Dispatcher::warm_pinned_models() {
         std::set<std::string> upscalers_avail;
         std::set<std::string> taggers_avail;
         std::set<std::string> bgrs_avail;
+        std::set<std::string> embedders_avail;
         try { for (auto& n : global_upscaler_cache().available_names())  upscalers_avail.insert(n); } catch (...) {}
         try { for (auto& n : global_tagger_cache().available_names())    taggers_avail.insert(n); } catch (...) {}
         try { for (auto& n : global_bgremover_cache().available_names()) bgrs_avail.insert(n); } catch (...) {}
+        try { for (auto& n : global_embedder_cache().available_names())  embedders_avail.insert(n); } catch (...) {}
 
         std::vector<std::pair<std::string, std::string>> to_load;
         for (const auto& m : w->gpu.pinned_models)  to_load.emplace_back(m, "pinned");
@@ -293,10 +308,11 @@ void Dispatcher::warm_pinned_models() {
                 }
                 continue;
             }
-            if (upscalers_avail.count(m) || bgrs_avail.count(m)) {
+            if (upscalers_avail.count(m) || bgrs_avail.count(m) || embedders_avail.count(m)) {
                 try {
                     if (upscalers_avail.count(m)) (void)global_upscaler_cache().prepare(m);
-                    else (void)global_bgremover_cache().prepare(m);
+                    else if (bgrs_avail.count(m)) (void)global_bgremover_cache().prepare(m);
+                    else (void)global_embedder_cache().prepare(m);
                     spdlog::info("dispatcher: prepared {} auxiliary source '{}'", mode, m);
                 } catch (const std::exception& error) {
                     spdlog::warn("dispatcher: auxiliary source '{}' preparation failed: {}; stage preparation will retry",
@@ -305,7 +321,7 @@ void Dispatcher::warm_pinned_models() {
                 continue;
             }
             spdlog::warn("dispatcher: {} model '{}' on {} did not match any "
-                         "discovered upscaler / tagger / bgremover — IGNORED",
+                         "discovered upscaler / tagger / bgremover / vision encoder — IGNORED",
                          mode, m, w->device.str());
         }
     }
@@ -2108,6 +2124,7 @@ std::map<std::string, std::set<std::string>> Dispatcher::non_registry_model_grou
     fill("upscalers",  global_upscaler_cache().available_names());
     fill("taggers",    global_tagger_cache().available_names());
     fill("bgremovers", global_bgremover_cache().available_names());
+    fill("embedders",  global_embedder_cache().available_names());
 
     std::error_code ec;
     // Standalone override VAEs: .safetensors stems under [dirs] vaes, which is
@@ -2357,6 +2374,8 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
             if (caps.count("upscale")) ++n;
         } else if (kind == "bgremove") {
             if (caps.count("bgremove")) ++n;
+        } else if (kind == "embed") {
+            if (caps.count("embed")) ++n;
         }
     }
     return n;
@@ -2573,6 +2592,8 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
             if (caps.count("upscale")) ++n;
         } else if (kind == "bgremove") {
             if (caps.count("bgremove")) ++n;
+        } else if (kind == "embed") {
+            if (caps.count("embed")) ++n;
         }
     }
     return n;
@@ -2933,6 +2954,7 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
                 break;
             case JobKind::Upscale:  job_caps = {"upscale"}; break;
             case JobKind::Bgremove: job_caps = {"bgremove"}; break;
+            case JobKind::Embed:    job_caps = {"embed"}; break;
             default: break;
         }
         if (job_caps.empty()) continue;
@@ -3397,6 +3419,10 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         for (const auto& n : global_bgremover_cache().available_names())
             add_if_allowed("bgremovers", n);
     } catch (...) {}
+    try {
+        for (const auto& n : global_embedder_cache().available_names())
+            add_if_allowed("embedders", n);
+    } catch (...) {}
     // VLMs and standalone VAEs don't have an enumerable cache today;
     // they're config-resolved per request. Leave those groups empty
     // for now — the bot uses a request-time probe to confirm.
@@ -3436,6 +3462,9 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
     ad.job_kinds.bgremove =
         have_op("bgremove")
         && !ad.models_available["bgremovers"].empty();
+    ad.job_kinds.embed =
+        have_op("embed")
+        && !ad.models_available["embedders"].empty();
     // Video (Wan) is its OWN job kind, not a flavour of generate: it needs the
     // NVENC leaf on top of the diffusion ops, and it produces an MP4. Deriving it
     // from job_kinds.generate would advertise video on cards that can denoise but

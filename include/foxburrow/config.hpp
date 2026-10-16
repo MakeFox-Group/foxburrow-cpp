@@ -106,6 +106,9 @@ struct DirsConfig {
     std::filesystem::path upscalers;
     std::filesystem::path taggers;
     std::filesystem::path bgremovers;
+    // Vision encoders for EMBED jobs: <dir>/<name>/model.safetensors, the
+    // tower of the LLM's checkpoint (tools/llm/extract_vision_tower.py).
+    std::filesystem::path embedders;
     // Directory of standalone VAE .safetensors files (e.g. sdxl-vae-fp16-fix).
     // Bare-name overrides in the [vae] section resolve against this dir.
     std::filesystem::path vaes;

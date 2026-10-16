@@ -664,6 +664,8 @@ const char* to_string(StageKind k) {
         case StageKind::TRAIN_STATE:      return "TRAIN_STATE";
         case StageKind::TRAIN_EXPORT:     return "TRAIN_EXPORT";
         case StageKind::TRAIN_PREVIEW:    return "TRAIN_PREVIEW";
+        case StageKind::LOAD_EMBED:       return "LOAD_EMBED";
+        case StageKind::EMBED:            return "EMBED";
         case StageKind::UNKNOWN:          return "UNKNOWN";
     }
     return "UNKNOWN";
@@ -758,6 +760,8 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
     if (op == "upscale")                 return StageKind::UPSCALE;
     if (op == "tag")                     return StageKind::TAG;
     if (op == "bgremove")                return StageKind::BGREMOVE;
+    if (op == "embed_load")              return StageKind::LOAD_EMBED;
+    if (op == "embed")                   return StageKind::EMBED;
     return StageKind::UNKNOWN;
 }
 

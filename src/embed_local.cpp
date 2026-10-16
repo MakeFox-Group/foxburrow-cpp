@@ -1,0 +1,79 @@
+#include "foxburrow/embed_local.hpp"
+
+#include "foxburrow/dispatcher.hpp"
+#include "foxburrow/embedder_cache.hpp"
+#include "foxburrow/gemma4_vision.hpp"
+#include "foxburrow/work_queue.hpp"
+
+#include <atomic>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace foxburrow {
+
+std::shared_ptr<EmbedJob> submit_local_embed(EncodedImageBytes image) {
+    auto* dispatcher = dispatcher_for_generate();
+    if (!dispatcher || !dispatcher->capability_enabled_anywhere("embed"))
+        throw NoEncoder("this burrow has no card that can encode images");
+    const auto towers = global_embedder_cache().available_names();
+    if (towers.empty()) throw NoEncoder("this burrow has no vision encoder installed");
+    static std::atomic<std::uint64_t> next{1};
+    auto job = std::make_shared<EmbedJob>(
+        "llm-embed-" + std::to_string(next.fetch_add(1, std::memory_order_relaxed)),
+        ModelRef{ModelFamily::Unknown, ModelSubkind::Gemma4Vision, towers.front()},
+        std::move(image), gemma4::kMaxSoftTokens, /*exclusive=*/true);
+    // A conversation is waiting on it: forced from the first pass.
+    job->set_urgency_budget_ms(1.0);
+    {
+        auto admission = WorkQueue::instance().acquire_admission();
+        WorkQueue::instance().submit(job);
+    }
+    return job;
+}
+
+LocalEmbedding await_local_embed(const std::shared_ptr<EmbedJob>& job,
+                                 std::chrono::steady_clock::time_point deadline) {
+    const auto state = job->wait_terminal(deadline);
+    if (state == JobState::Failed) {
+        const auto error = job->error_message();
+        // The preparation stage marks a decode failure: the client's image, not the burrow.
+        if (error.find(kInvalidImage) != std::string::npos) throw std::invalid_argument(error.substr(error.find(kInvalidImage)));
+        throw std::runtime_error("image encoding failed: " + error);
+    }
+    if (state == JobState::Cancelled) throw std::runtime_error("image encoding was cancelled");
+    if (state != JobState::Done) {
+        WorkQueue::instance().cancel(*job);
+        throw std::runtime_error("image encoding did not finish in time");
+    }
+    const auto result = job->result();
+    job->release_result(result.revision);
+    LocalEmbedding out;
+    std::int64_t rows = 0, cols = 0;
+    try {
+        out.meta = nlohmann::json::parse(result.meta);
+        const auto& shape = out.meta.at("shape");
+        rows = shape.at(0).get<std::int64_t>();
+        cols = shape.at(1).get<std::int64_t>();
+    } catch (const nlohmann::json::exception& e) {
+        throw std::runtime_error(std::string("image encoding came back without a readable description: ") + e.what());
+    }
+    if (cols != gemma4::kVisionWidth || out.meta.value("dtype", "") != "bf16"
+        || static_cast<std::int64_t>(result.bytes.size()) != rows * cols * 2)
+        throw std::runtime_error("image encoding has an unexpected shape");
+    out.tokens = torch::empty({rows, cols}, torch::kBFloat16);
+    std::memcpy(out.tokens.data_ptr(), result.bytes.data(), result.bytes.size());
+    return out;
+}
+
+void discard_local_embed(const std::shared_ptr<EmbedJob>& job) {
+    if (!job) return;
+    const auto state = job->state();
+    if (state == JobState::Done) {
+        job->release_result(job->result_meta().revision);
+    } else if (state != JobState::Failed && state != JobState::Cancelled) {
+        WorkQueue::instance().cancel(*job);
+    }
+}
+
+}  // namespace foxburrow

@@ -15,6 +15,7 @@ inline const char* job_kind_str(TrafficKind k) {
         case TrafficKind::Upscale:  return "upscale";
         case TrafficKind::Tag:      return "tag";
         case TrafficKind::Bgremove: return "bgremove";
+        case TrafficKind::Embed:    return "embed";
     }
     return "?";
 }
@@ -29,6 +30,7 @@ constexpr double kDefaultMs[kTrafficKindCount] = {
     /*Upscale*/   1500.0,
     /*Tag*/        200.0,
     /*Bgremove*/   600.0,
+    /*Embed*/      600.0,   // measured: about 0.53 s an image on an RTX 5070
 };
 
 }  // namespace

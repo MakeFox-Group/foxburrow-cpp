@@ -370,6 +370,7 @@ void SchedulerDriver::loop() {
         const auto decompose_ms = pass_phase();
         reconcile_train_demand(wq);
         reconcile_video_demand(wq);
+        reconcile_embed_exclusive(wq);
         // (after the training reconcile, which is what stops a tagger being
         // withheld, and before placement: the tagger has its memory back
         // before this pass gives the card to anything else)
@@ -401,6 +402,92 @@ void SchedulerDriver::loop() {
                          decompose_ms, reconcile_ms, placement_ms, upkeep_ms);
     }
     spdlog::info("scheduler driver: stopped");
+}
+
+void SchedulerDriver::reconcile_embed_exclusive(WorkQueue& wq) {
+    if (!Gpus::initialised()) return;
+    auto& gpus = Gpus::instance();
+    std::unordered_set<std::string> live;
+    std::unordered_map<int, std::size_t> held;     // exclusive EMBEDs designated to each card
+    std::unordered_map<int, std::size_t> pending;  // any EMBED (of any origin) reserved on each card
+
+    auto eligible = [&](Gpu& card) {
+        if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
+        if (!card.training_owner().empty()) return false;   // a training card is not taken over
+        for (const int lane : card.lane_indices())
+            if (gpu_op_allowed(lane, "embed")) return true;
+        return false;
+    };
+    auto resident = [](Gpu& card) {
+        for (const auto& e : card.residency_snapshot())
+            if (e.family == "embedder") return true;
+        return false;
+    };
+
+    for (const auto& base : wq.list_jobs()) {
+        const auto state = base->state();
+        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) continue;
+        const auto* job = dynamic_cast<const EmbedJob*>(base.get());
+        if (!job) continue;
+        Gpu* reserved = nullptr;
+        for (auto* card : gpus.all())
+            if (card->has_job_reservation(job->id(), job->attempt_id())) { reserved = card; break; }
+        if (reserved) ++pending[reserved->cuda_index()];
+        if (!job->exclusive()) continue;
+
+        const auto key = job->id() + "@" + std::to_string(job->attempt_id());
+        live.insert(key);
+        // A reservation is the authority: the card running it is the one held.
+        if (reserved && eligible(*reserved)) {
+            embed_hold_card_[key] = reserved->cuda_index();
+            ++held[reserved->cuda_index()];
+            continue;
+        }
+        if (const auto existing = embed_hold_card_.find(key); existing != embed_hold_card_.end()) {
+            if (eligible(gpus.card(existing->second))) {
+                ++held[existing->second];
+                continue;
+            }
+            embed_hold_card_.erase(existing);
+        }
+        // A new hold: the card that can start soonest, so the conversation
+        // waits least and the fewest jobs are kept off a card: one with no
+        // other job reserved on it, then the one with the tower already on
+        // it, then the fewest holds, then the larger card.
+        Gpu* best = nullptr;
+        for (auto* card : gpus.all()) {
+            if (!eligible(*card)) continue;
+            if (!best) { best = card; continue; }
+            const bool free = card->job_reservation_count() == 0, free_best = best->job_reservation_count() == 0;
+            const bool r = resident(*card), rb = resident(*best);
+            const auto load = held[card->cuda_index()], load_best = held[best->cuda_index()];
+            if (free != free_best) {
+                if (free) best = card;
+                continue;
+            }
+            if ((r && !rb) || (r == rb && load < load_best)
+                || (r == rb && load == load_best
+                    && card->properties().multiProcessorCount > best->properties().multiProcessorCount))
+                best = card;
+        }
+        if (best) {
+            embed_hold_card_[key] = best->cuda_index();
+            ++held[best->cuda_index()];
+            spdlog::info("[embed-hold] job={} attempt={} cuda={}", job->id(), job->attempt_id(), best->cuda_index());
+        }
+    }
+    std::erase_if(embed_hold_card_, [&](const auto& item) { return !live.count(item.first); });
+    // A card stays held while an exclusive EMBED is designated to it, and,
+    // once held, until no EMBED of any origin is running on it ("until every
+    // pending EMBED is finished"). EMBEDs queued for elsewhere do not keep it:
+    // the bot's queue would otherwise hold a card for as long as it is full.
+    for (auto* card : gpus.all()) {
+        const auto idx = card->cuda_index();
+        const bool hold = held[idx] > 0 || (card->embed_exclusive() && pending[idx] > 0);
+        if (hold != card->embed_exclusive())
+            spdlog::info("[embed-hold] cuda={} {}", idx, hold ? "held for image embedding" : "released");
+        card->set_embed_exclusive(hold);
+    }
 }
 
 void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
@@ -684,6 +771,7 @@ std::string stage_policy_family(const Job& job, const Stage& stage) {
         case JobKind::Tag: return "tag";
         case JobKind::Upscale: return "upscale";
         case JobKind::Bgremove: return "bgremove";
+        case JobKind::Embed: return "embed";
         default: return std::string(family_to_string(stage.model_ref().family));
     }
 }

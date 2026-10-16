@@ -230,6 +230,49 @@ thinking (reasoning_content plus the answer). Single stream: first token
   build/gemma4_vision_check ~/models/gemma4-26b-qat-heretic-w4g32 1 ~/g4vision/ref
   ```
 
+## Step 4b: EMBED jobs and images at the endpoint (2026-10-16)
+
+- **The tower as a burrow model** (`embedder_cache.{hpp,cpp}`): one master per
+  `<[dirs] embedders>/<name>/model.safetensors` (written from the LLM
+  checkpoint by `tools/llm/extract_vision_tower.py`) in the embed pool, a
+  device copy per card restored from it, residency family `embedder`, pins
+  from `pinned =`. The encode stage's plan is exact: weights from the master,
+  activations, output and the attention plan from a meta-device replay of the
+  encode for that patch grid (`plan_vision_encode`), cached per grid.
+- **The job** (`EmbedJob`, kind `embed`): `embed_load` on the CPU (decode as
+  PIL does, resize, patches, RoPE tables) and `embed` on a card. The result is
+  bf16 [tokens, 1152] with `JobResult::meta` (shape, dtype, encoder identity,
+  preprocessing), sent on `result_ready` as `meta`. Submitted over the
+  websocket (`submit_embed`) and the claim path like bgremove; `job_kinds.embed`,
+  `models_available.embedders`, the `embed` capability (only where a tower is
+  installed), traffic stats and stage kinds `LOAD_EMBED`/`EMBED`.
+- **Encoder identity** (§6.2): sha256 over every tower tensor (name, shape,
+  bf16 bytes) and the preprocessing method. The LLM card computes it from its
+  checkpoint's tower at load; the embedder from its file; they match. The
+  token budget is not part of it: each encoding states its own.
+- **The exclusive window** (owner ruling): an EMBED from the LLM endpoint
+  holds a card (`Gpu::embed_exclusive`, `SchedulerDriver::reconcile_embed_exclusive`,
+  modelled on the video drain): jobs already reserved there finish, no other
+  job starts, and the card stays held until no EMBED is pending for it.
+- **Images at `/api/v1/llm/chat/completions`**: OpenAI `image_url` data URLs
+  (JPEG, PNG; WebP and http URLs refused with their own codes), and our
+  `image_embeds` parts inline (sha256 verified, encoder verified) or by
+  reference (409 `embeddings_needed` naming the full sha256 when the card
+  lacks it). A raw image's prefix-cache key is computed from its file, so a
+  client resending the same image is served from the cache and nothing is
+  encoded; admission is asked first and only the raw images it lacks are
+  encoded, on this burrow's EMBED cards, all at once. `/models` reports the
+  encoder identity. `/tokenize` expands images as chat does.
+- **Client images are normalised as vLLM does**: turned upright by their EXIF
+  orientation (read from the JPEG's APP1 block, also by the header-only size
+  probe, so the token count agrees) and transparency composited onto white
+  with PIL's integer blend. The vision reference (`gemma4_vision_reference.py`)
+  now loads images through vLLM's own `normalize_image`/`convert_image_mode`,
+  with an EXIF-rotated JPEG and a transparent PNG among the test images.
+- Not yet: CMYK JPEG (refused), the `llm[]` status entry for the bot,
+  admission holding its reservation while an encode runs (§4.3 step 4;
+  encodes run before admission for now).
+
 ## Open items
 
 - The KV pool's working-set margin in `llm_service.cpp` is a provisional

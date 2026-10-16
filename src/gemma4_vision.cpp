@@ -11,15 +11,21 @@
 #include "foxburrow/stage_resource_plan.hpp"
 
 #include <jpeglib.h>
+#include <jerror.h>   // after jpeglib.h: the message codes (JWRN_JPEG_EOF)
+#include <stb_image.h>   // declarations only (image_io.cpp holds the implementation)
+#include <climits>
+#include <nlohmann/json.hpp>
 #include <openssl/evp.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-
 #include <cmath>
 #include <csetjmp>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -35,6 +41,7 @@ struct JpegError {
     jpeg_error_mgr manager;
     std::jmp_buf jump;
     char message[JMSG_LENGTH_MAX];
+    bool truncated;   // libjpeg met the end of the data before the image's end
 };
 
 void jpeg_error_exit(j_common_ptr cinfo) {
@@ -43,18 +50,79 @@ void jpeg_error_exit(j_common_ptr cinfo) {
     std::longjmp(error->jump, 1);
 }
 
-void jpeg_quiet(j_common_ptr) {}
+// Warnings are silent, except that a truncated file is noted: libjpeg fills
+// the missing rows with grey and goes on, where PIL refuses the image.
+void jpeg_emit(j_common_ptr cinfo, int level) {
+    if (level < 0 && cinfo->err->msg_code == JWRN_JPEG_EOF) reinterpret_cast<JpegError*>(cinfo->err)->truncated = true;
+}
+
+// The Orientation tag (1-8; 1 when absent or unreadable) of an EXIF block,
+// `t` pointing at its TIFF header. vLLM turns every image upright with it
+// (ImageOps.exif_transpose) before encoding.
+int tiff_orientation(const std::uint8_t* t, std::size_t n) {
+    if (n < 8) return 1;
+    const bool little = t[0] == 'I' && t[1] == 'I';
+    if (!little && !(t[0] == 'M' && t[1] == 'M')) return 1;
+    auto u16 = [&](std::size_t at) -> std::uint32_t {
+        return little ? static_cast<std::uint32_t>(t[at] | (t[at + 1] << 8))
+                      : static_cast<std::uint32_t>((t[at] << 8) | t[at + 1]);
+    };
+    auto u32 = [&](std::size_t at) -> std::uint32_t {
+        return little ? static_cast<std::uint32_t>(t[at]) | (static_cast<std::uint32_t>(t[at + 1]) << 8)
+                            | (static_cast<std::uint32_t>(t[at + 2]) << 16) | (static_cast<std::uint32_t>(t[at + 3]) << 24)
+                      : (static_cast<std::uint32_t>(t[at]) << 24) | (static_cast<std::uint32_t>(t[at + 1]) << 16)
+                            | (static_cast<std::uint32_t>(t[at + 2]) << 8) | static_cast<std::uint32_t>(t[at + 3]);
+    };
+    const std::size_t ifd = u32(4);
+    if (ifd + 2 > n) return 1;
+    const std::size_t entries = u16(ifd);
+    for (std::size_t e = 0; e < entries; ++e) {
+        const std::size_t at = ifd + 2 + e * 12;
+        if (at + 12 > n) return 1;
+        if (u16(at) == 0x0112) {   // Orientation, a SHORT
+            const auto value = static_cast<int>(u16(at + 8));
+            return value >= 1 && value <= 8 ? value : 1;
+        }
+    }
+    return 1;
+}
+
+// From a JPEG's APP1 "Exif" marker, which jpeg_save_markers kept.
+int exif_orientation(const jpeg_decompress_struct& cinfo) {
+    for (auto* m = cinfo.marker_list; m; m = m->next) {
+        if (m->marker != JPEG_APP0 + 1 || m->data_length < 14 || std::memcmp(m->data, "Exif\0\0", 6) != 0) continue;
+        return tiff_orientation(m->data + 6, m->data_length - 6);
+    }
+    return 1;
+}
+
+// From a PNG's eXIf chunk (its data is the TIFF block itself); 1 for any
+// other file.
+int png_orientation(const std::uint8_t* data, std::size_t len) {
+    static constexpr std::uint8_t kSignature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    if (len < 8 || std::memcmp(data, kSignature, 8) != 0) return 1;
+    for (std::size_t at = 8; at + 12 <= len;) {
+        const std::size_t length = (static_cast<std::size_t>(data[at]) << 24) | (static_cast<std::size_t>(data[at + 1]) << 16)
+                                   | (static_cast<std::size_t>(data[at + 2]) << 8) | static_cast<std::size_t>(data[at + 3]);
+        if (length > len - at - 12) return 1;
+        if (std::memcmp(data + at + 4, "eXIf", 4) == 0) return tiff_orientation(data + at + 8, length);
+        if (std::memcmp(data + at + 4, "IEND", 4) == 0) return 1;
+        at += 12 + length;
+    }
+    return 1;
+}
 
 // Decodes a JPEG to malloc'ed RGB bytes; only C objects live between setjmp
-// and longjmp here. False with `message` set on failure.
-bool decode_jpeg_rgb(const std::uint8_t* data, std::size_t len, unsigned char** out, int* width, int* height,
-                     char* message, std::size_t message_size) {
+// and longjmp here. The size limit (`max_edge`, 0: none) is checked from the
+// header, before anything is allocated. False with `message` set on failure.
+bool decode_jpeg_rgb(const std::uint8_t* data, std::size_t len, int max_edge, unsigned char** out, int* width,
+                     int* height, int* orientation, char* message, std::size_t message_size) {
     jpeg_decompress_struct cinfo{};
     JpegError error{};
     unsigned char* volatile pixels = nullptr;
     cinfo.err = jpeg_std_error(&error.manager);
     error.manager.error_exit = jpeg_error_exit;
-    error.manager.output_message = jpeg_quiet;
+    error.manager.emit_message = jpeg_emit;
     if (setjmp(error.jump)) {
         std::snprintf(message, message_size, "%s", error.message);
         jpeg_destroy_decompress(&cinfo);
@@ -63,9 +131,22 @@ bool decode_jpeg_rgb(const std::uint8_t* data, std::size_t len, unsigned char** 
     }
     jpeg_create_decompress(&cinfo);
     jpeg_mem_src(&cinfo, data, static_cast<unsigned long>(len));
+    jpeg_save_markers(&cinfo, JPEG_APP0 + 1, 0xFFFF);
     jpeg_read_header(&cinfo, TRUE);
+    *orientation = exif_orientation(cinfo);
+    if (max_edge > 0 && (cinfo.image_width > static_cast<JDIMENSION>(max_edge)
+                         || cinfo.image_height > static_cast<JDIMENSION>(max_edge))) {
+        std::snprintf(message, message_size, "%ux%u exceeds max_input_edge %d", cinfo.image_width, cinfo.image_height,
+                      max_edge);
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    // CMYK and YCCK JPEGs are refused: PIL converts them with its own CMYK
+    // arithmetic, which this decoder does not reproduce, and an encoding of
+    // pixels PIL would not have made is worse than a clear refusal. Such files
+    // are rare (print workflows); chat images are RGB.
     if (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK) {
-        std::snprintf(message, message_size, "CMYK JPEG");
+        std::snprintf(message, message_size, "CMYK JPEG is not supported");
         jpeg_destroy_decompress(&cinfo);
         return false;
     }
@@ -87,6 +168,12 @@ bool decode_jpeg_rgb(const std::uint8_t* data, std::size_t len, unsigned char** 
         jpeg_read_scanlines(&cinfo, &line, 1);
     }
     jpeg_finish_decompress(&cinfo);
+    if (error.truncated) {
+        std::snprintf(message, message_size, "the image file is truncated");
+        jpeg_destroy_decompress(&cinfo);
+        std::free(pixels);
+        return false;
+    }
     *width = static_cast<int>(cinfo.output_width);
     *height = static_cast<int>(cinfo.output_height);
     jpeg_destroy_decompress(&cinfo);
@@ -94,31 +181,123 @@ bool decode_jpeg_rgb(const std::uint8_t* data, std::size_t len, unsigned char** 
     return true;
 }
 
+// A JPEG's size and EXIF orientation from its header alone (same setjmp
+// discipline as above).
+bool jpeg_header_size(const std::uint8_t* data, std::size_t len, int* width, int* height, int* orientation,
+                      char* message, std::size_t message_size) {
+    jpeg_decompress_struct cinfo{};
+    JpegError error{};
+    cinfo.err = jpeg_std_error(&error.manager);
+    error.manager.error_exit = jpeg_error_exit;
+    error.manager.emit_message = jpeg_emit;
+    if (setjmp(error.jump)) {
+        std::snprintf(message, message_size, "%s", error.message);
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, data, static_cast<unsigned long>(len));
+    jpeg_save_markers(&cinfo, JPEG_APP0 + 1, 0xFFFF);
+    jpeg_read_header(&cinfo, TRUE);
+    // Refused here as the decode refuses it, so a request is turned away
+    // before anything is encoded.
+    if (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK) {
+        std::snprintf(message, message_size, "CMYK JPEG is not supported");
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    *width = static_cast<int>(cinfo.image_width);
+    *height = static_cast<int>(cinfo.image_height);
+    *orientation = exif_orientation(cinfo);
+    jpeg_destroy_decompress(&cinfo);
+    return true;
+}
+
+// The image turned upright as PIL's ImageOps.exif_transpose does:
+// 2 FLIP_LEFT_RIGHT, 3 ROTATE_180, 4 FLIP_TOP_BOTTOM, 5 TRANSPOSE,
+// 6 ROTATE_270, 7 TRANSVERSE, 8 ROTATE_90. `hwc` is uint8 [H, W, C].
+torch::Tensor apply_orientation(const torch::Tensor& hwc, int orientation) {
+    switch (orientation) {
+        case 2: return hwc.flip(1);
+        case 3: return hwc.flip({0, 1});
+        case 4: return hwc.flip(0);
+        case 5: return hwc.permute({1, 0, 2});
+        case 6: return hwc.permute({1, 0, 2}).flip(1);
+        case 7: return hwc.permute({1, 0, 2}).flip({0, 1});
+        case 8: return hwc.permute({1, 0, 2}).flip(0);
+        default: return hwc;
+    }
+}
+
+// Transparency composited onto white, as vLLM converts a transparent image
+// to RGB (rgba_to_rgb: a paste through the alpha mask, PIL's integer blend
+// DIV255(white * (255 - a) + pixel * a)). `hwc` has 2 or 4 channels.
+torch::Tensor composite_on_white(const torch::Tensor& hwc) {
+    const auto rgb = to_rgb(hwc.narrow(2, 0, hwc.size(2) - 1)).to(torch::kInt32);
+    const auto alpha = hwc.narrow(2, hwc.size(2) - 1, 1).to(torch::kInt32);
+    const auto blended = (rgb * alpha + 255 * (255 - alpha)) + 128;
+    return ((blended.bitwise_right_shift(8) + blended).bitwise_right_shift(8)).to(torch::kByte).contiguous();
+}
+
 }  // namespace
+
+std::pair<std::int64_t, std::int64_t> image_size_for_vision(const std::uint8_t* data, std::size_t len) {
+    if (!data || len < 3) throw std::invalid_argument("empty image");
+    int width = 0, height = 0;
+    if (data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
+        char message[JMSG_LENGTH_MAX] = {};
+        int orientation = 1;
+        if (!jpeg_header_size(data, len, &width, &height, &orientation, message, sizeof message))
+            throw std::invalid_argument(std::string("cannot read the JPEG: ") + message);
+        if (orientation >= 5) {
+            // (the edge limit applies to the stored image, so it is checked first)
+            if (const int limit = max_input_edge_limit(); limit > 0 && (width > limit || height > limit))
+                throw std::invalid_argument("image " + std::to_string(width) + "x" + std::to_string(height)
+                                            + " exceeds max_input_edge " + std::to_string(limit));
+            return {width, height};   // turned upright, the sides swap
+        }
+    } else {
+        int channels = 0;
+        if (len > static_cast<std::size_t>(INT_MAX)
+            || !stbi_info_from_memory(data, static_cast<int>(len), &width, &height, &channels))
+            throw std::invalid_argument("cannot read the image's size (JPEG, PNG, GIF and BMP are accepted)");
+    }
+    if (const int limit = max_input_edge_limit(); limit > 0 && (width > limit || height > limit))
+        throw std::invalid_argument("image " + std::to_string(width) + "x" + std::to_string(height)
+                                    + " exceeds max_input_edge " + std::to_string(limit));
+    if (png_orientation(data, len) >= 5) return {width, height};   // turned upright, the sides swap
+    return {height, width};
+}
 
 torch::Tensor decode_image_for_vision(const std::uint8_t* data, std::size_t len) {
     if (!data || len < 3) throw std::invalid_argument("empty image");
     const bool jpeg = data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
     if (!jpeg) {
+        torch::Tensor decoded;
         try {
-            return to_rgb(decode_image_bytes(data, len, false)).contiguous();
+            decoded = decode_image_bytes(data, len, false);
         } catch (const std::invalid_argument&) {
             throw;
         } catch (const std::exception& e) {
             throw std::invalid_argument(std::string("cannot decode the image: ") + e.what());
         }
+        // A transparent image (alpha, or a PNG/GIF transparency key, which
+        // the decoder gives as alpha) goes onto white, as vLLM does
+        // (convert_image_mode: any transparency, RGBA or not).
+        auto rgb = decoded.size(2) == 2 || decoded.size(2) == 4 ? composite_on_white(decoded) : to_rgb(decoded);
+        const int orientation = png_orientation(data, len);
+        return (orientation == 1 ? rgb : apply_orientation(rgb, orientation)).contiguous();
     }
-    // The burrow's edge limit applies to JPEG as to every other decode.
+    // The burrow's edge limit applies to JPEG as to every other decode,
+    // checked from the header before any pixel is allocated.
     unsigned char* pixels = nullptr;
-    int width = 0, height = 0;
+    int width = 0, height = 0, orientation = 1;
     char message[JMSG_LENGTH_MAX] = {};
-    if (!decode_jpeg_rgb(data, len, &pixels, &width, &height, message, sizeof message))
+    if (!decode_jpeg_rgb(data, len, max_input_edge_limit(), &pixels, &width, &height, &orientation, message, sizeof message))
         throw std::invalid_argument(std::string("cannot decode the JPEG: ") + message);
     std::shared_ptr<unsigned char> owner(pixels, [](unsigned char* p) { std::free(p); });
-    if (const int limit = max_input_edge_limit(); limit > 0 && (width > limit || height > limit))
-        throw std::invalid_argument("image " + std::to_string(width) + "x" + std::to_string(height)
-                                    + " exceeds max_input_edge " + std::to_string(limit));
-    return torch::from_blob(pixels, {height, width, 3}, [owner](void*) {}, torch::TensorOptions().dtype(torch::kByte));
+    const auto rgb = torch::from_blob(pixels, {height, width, 3}, [owner](void*) {}, torch::TensorOptions().dtype(torch::kByte));
+    return orientation == 1 ? rgb : apply_orientation(rgb, orientation).contiguous();
 }
 
 // ---- Preprocessing (Gemma4ImageProcessor) ------------------------------------
@@ -318,33 +497,25 @@ std::string vision_encoder_identity(const std::function<torch::Tensor(const std:
     // preprocessing the encodings depend on.
     auto names = vision_tensor_shapes();
     std::sort(names.begin(), names.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
-        EVP_MD_CTX_free(ctx);
-        refuse("sha256 is unavailable");
-    }
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) refuse("sha256 is unavailable");
     auto feed = [&](const void* data, std::size_t n) {
-        if (EVP_DigestUpdate(ctx, data, n) != 1) {
-            EVP_MD_CTX_free(ctx);
-            refuse("sha256 update failed");
-        }
+        if (EVP_DigestUpdate(ctx.get(), data, n) != 1) refuse("sha256 update failed");
     };
     for (const auto& [name, shape] : names) {
         const auto t = get(name).to(torch::kCPU, torch::kBFloat16).contiguous();
-        if (t.sizes() != torch::IntArrayRef(shape)) {
-            EVP_MD_CTX_free(ctx);
-            refuse("unexpected shape of " + name);
-        }
+        if (t.sizes() != torch::IntArrayRef(shape)) refuse("unexpected shape of " + name);
         feed(name.data(), name.size() + 1);
         feed(shape.data(), shape.size() * sizeof(std::int64_t));
         feed(t.data_ptr(), t.nbytes());
     }
-    const std::string preprocessing = std::string(kVisionPreprocessing) + ";max_soft_tokens=" + std::to_string(kMaxSoftTokens);
+    // The preprocessing method, not the token budget: an encoding carries its
+    // own token count and budget, and the projector accepts every budget.
+    const std::string preprocessing = kVisionPreprocessing;
     feed(preprocessing.data(), preprocessing.size());
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int length = 0;
-    EVP_DigestFinal_ex(ctx, digest, &length);
-    EVP_MD_CTX_free(ctx);
+    if (EVP_DigestFinal_ex(ctx.get(), digest, &length) != 1 || length == 0) refuse("sha256 final failed");
     std::string hex;
     char b[3];
     for (unsigned int i = 0; i < length; ++i) {
@@ -414,6 +585,28 @@ torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std
     pooled = pooled.reshape({-1, C}).to(x.scalar_type()).to(torch::kFloat32) * static_cast<float>(std::sqrt(static_cast<double>(C)));
     pooled = (pooled - w.std_bias.to(torch::kFloat32)) * w.std_scale.to(torch::kFloat32);
     return pooled.to(torch::kBFloat16).contiguous();
+}
+
+std::string vision_encoder_identity_of_checkpoint(const std::filesystem::path& dir) {
+    static const std::string kPrefix = "model.vision_tower.";
+    std::ifstream index_in(dir / "model.safetensors.index.json");
+    if (!index_in) refuse("cannot read the safetensors index in " + dir.string());
+    const auto index = nlohmann::json::parse(index_in).at("weight_map");
+    std::set<std::string> shards;
+    for (auto it = index.begin(); it != index.end(); ++it)
+        if (it.key().rfind(kPrefix, 0) == 0) shards.insert(it.value().get<std::string>());
+    if (shards.empty()) return {};   // a text-only checkpoint: no images served
+    std::map<std::string, torch::Tensor> tensors;
+    for (const auto& shard : shards) {
+        auto file = SafetensorsFile::open(dir / shard);
+        for (const auto& key : file->keys())
+            if (key.rfind(kPrefix, 0) == 0) tensors.emplace(key.substr(kPrefix.size()), file->materialize(key).clone());
+    }
+    return vision_encoder_identity([&](const std::string& name) {
+        const auto it = tensors.find(name);
+        if (it == tensors.end()) refuse("the checkpoint has no vision tower tensor " + name);
+        return it->second;
+    });
 }
 
 void plan_vision_encode(StageResourcePlan& plan, const VisionWeights& meta, int cuda_index,

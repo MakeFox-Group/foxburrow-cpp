@@ -63,6 +63,8 @@ struct Engine::Sequence {
     std::optional<xgrammar::GrammarMatcher> matcher;
     std::vector<std::int32_t> mask;     // the next token's allowed set, one bit per token
     bool masked = false;                // `mask` applies to this step's sample
+    std::int64_t mask_row = -1;         // its row in the step's mask upload
+    std::string grammar_error;          // the grammar failed: the request fails
 
     Sequence(const Gemma4Tokenizer& tok) : decoder(tok, false) {}
 };
@@ -274,9 +276,32 @@ bool Engine::step() {
     torch::Tensor decode_logits, chunk_logits;
     if (!decodes.empty()) decode_logits = replay(decodes);
     if (!chunks.empty()) chunk_logits = forward(build_batch(chunks));
-    // The card is running the step: compute the grammar masks meanwhile.
-    for (const auto& p : parts)
-        if (p.sample) fill_mask(*p.s);
+    // The card is running the step: compute the grammar masks meanwhile, then
+    // send all of them to the card in one copy. A grammar that fails fails its
+    // own sequence only.
+    std::vector<Sequence*> masked;
+    for (const auto& p : parts) {
+        if (!p.sample) continue;
+        try {
+            fill_mask(*p.s);
+        } catch (const std::exception& e) {
+            p.s->grammar_error = e.what();
+            p.s->masked = false;
+        }
+        if (p.s->masked) {
+            p.s->mask_row = static_cast<std::int64_t>(masked.size());
+            masked.push_back(p.s);
+        }
+    }
+    torch::Tensor allowed;   // bool [masked sequences, vocab]
+    if (!masked.empty()) {
+        const auto words = static_cast<std::int64_t>(masked.front()->mask.size());
+        auto host = torch::empty({static_cast<std::int64_t>(masked.size()), words}, torch::kInt32);
+        for (std::size_t i = 0; i < masked.size(); ++i)
+            std::copy(masked[i]->mask.begin(), masked[i]->mask.end(), host[static_cast<std::int64_t>(i)].data_ptr<std::int32_t>());
+        allowed = host.to(w_.final_norm.device()).unsqueeze(2).bitwise_right_shift(bit_shifts_).bitwise_and(1)
+                      .flatten(1).narrow(1, 0, kVocabSize).to(torch::kBool);
+    }
 
     std::vector<Sequence*> finished;
     auto finish_parts = [&](const std::vector<Part>& done, const torch::Tensor& logits) {
@@ -285,7 +310,7 @@ bool Engine::step() {
             auto& s = *p.s;
             s.computed = p.to;
             kv_.commit(s.slot, std::span<const std::int32_t>(s.tokens).first(static_cast<std::size_t>(s.computed)));
-            if (p.sample && emit(s, logits[sampled++])) finished.push_back(&s);
+            if (p.sample && emit(s, logits[sampled++], allowed)) finished.push_back(&s);
         }
     };
     finish_parts(decodes, decode_logits);
@@ -506,7 +531,16 @@ torch::Tensor Engine::forward(const StepBatch& b) {
 
 void Engine::fill_mask(Sequence& s) {
     s.masked = false;
-    if (s.grammar == Sequence::Grammar::Off || s.grammar == Sequence::Grammar::Thinking) return;
+    if (s.grammar == Sequence::Grammar::Off) return;
+    if (s.grammar == Sequence::Grammar::Thinking) {
+        // Inside the thought channel anything goes except ending the turn:
+        // the constrained answer must still come after it.
+        std::fill(s.mask.begin(), s.mask.end(), -1);
+        for (const auto stop : {kEos, kTurnEnd, kToolResponse})
+            s.mask[static_cast<std::size_t>(stop / 32)] &= static_cast<std::int32_t>(~(1u << (stop % 32)));
+        s.masked = true;
+        return;
+    }
     std::int64_t shape[1] = {static_cast<std::int64_t>(s.mask.size())};
     DLTensor bitmask{};
     bitmask.data = s.mask.data();
@@ -520,7 +554,15 @@ void Engine::fill_mask(Sequence& s) {
         s.mask[kChannel / 32] = static_cast<std::int32_t>(static_cast<std::uint32_t>(s.mask[kChannel / 32]) | (1u << (kChannel % 32)));
 }
 
-bool Engine::emit(Sequence& s, const torch::Tensor& unmasked_row) {
+bool Engine::emit(Sequence& s, const torch::Tensor& unmasked_row, const torch::Tensor& allowed) {
+    auto fail = [&](std::string error) {
+        GenerationEvent failed;
+        failed.kind = GenerationEvent::Kind::Failed;
+        failed.error = std::move(error);
+        s.stream->push(std::move(failed));
+        return true;
+    };
+    if (!s.grammar_error.empty()) return fail("structured output: " + s.grammar_error);
     const auto& p = s.sampling;
     TokenLogprob lp;
     torch::Tensor logprobs;
@@ -529,18 +571,9 @@ bool Engine::emit(Sequence& s, const torch::Tensor& unmasked_row) {
 
     auto logits_row = unmasked_row;
     if (s.masked) {
-        if (std::all_of(s.mask.begin(), s.mask.end(), [](std::int32_t w) { return w == 0; })) {
-            GenerationEvent failed;
-            failed.kind = GenerationEvent::Kind::Failed;
-            failed.error = "structured output: the grammar allows no next token";
-            s.stream->push(std::move(failed));
-            return true;
-        }
-        const auto words = static_cast<std::int64_t>(s.mask.size());
-        const auto bits = torch::from_blob(s.mask.data(), {words}, torch::kInt32).to(unmasked_row.device());
-        const auto allowed = bits.unsqueeze(1).bitwise_right_shift(bit_shifts_).bitwise_and(1)
-                                 .flatten().narrow(0, 0, unmasked_row.size(0)).to(torch::kBool);
-        logits_row = unmasked_row.masked_fill(allowed.logical_not(), -std::numeric_limits<float>::infinity());
+        if (std::all_of(s.mask.begin(), s.mask.end(), [](std::int32_t w) { return w == 0; }))
+            return fail("structured output: the grammar allows no next token");
+        logits_row = unmasked_row.masked_fill(allowed[s.mask_row].logical_not(), -std::numeric_limits<float>::infinity());
     }
 
     std::int32_t token;
@@ -572,9 +605,13 @@ bool Engine::emit(Sequence& s, const torch::Tensor& unmasked_row) {
         } else {
             const auto [sorted, order] = torch::sort(torch::softmax(scaled, -1), -1, true);
             const auto cumulative = sorted.cumsum(0);
-            const auto cut = std::max<std::int64_t>(1, cumulative.lt(p.top_p).sum().item<std::int64_t>() + 1);
-            const auto kept = cumulative[std::min(cut, cumulative.size(0)) - 1].item<double>();
+            // Tokens with any probability: a prefix of the sorted order (the
+            // grammar's masked-out tokens, and underflow, sit at its end).
+            const auto live = std::max<std::int64_t>(1, sorted.gt(0).sum().item<std::int64_t>());
+            const auto cut = std::min(live, std::max<std::int64_t>(1, cumulative.lt(p.top_p).sum().item<std::int64_t>() + 1));
+            const auto kept = cumulative[cut - 1].item<double>();
             const auto u = torch::full({1}, uniform(s.rng) * kept, cumulative.options());
+            // Rounding can carry u onto `kept` itself: stay inside the cut.
             const auto pick = std::min<std::int64_t>(torch::searchsorted(cumulative, u, false, true).item<std::int64_t>(), cut - 1);
             token = static_cast<std::int32_t>(order[pick].item<std::int64_t>());
         }
@@ -599,14 +636,9 @@ bool Engine::emit(Sequence& s, const torch::Tensor& unmasked_row) {
             s.grammar = Sequence::Grammar::On;
             [[fallthrough]];
         case Sequence::Grammar::On:
-            if (!s.matcher->AcceptToken(token)) {
-                // Sampled from inside the mask, so this is the grammar engine's defect.
-                GenerationEvent failed;
-                failed.kind = GenerationEvent::Kind::Failed;
-                failed.error = "structured output: the grammar refused token " + std::to_string(token) + " it had allowed";
-                s.stream->push(std::move(failed));
-                return true;
-            }
+            // Sampled from inside the mask, so a refusal is the grammar engine's defect.
+            if (!s.matcher->AcceptToken(token))
+                return fail("structured output: the grammar refused token " + std::to_string(token) + " it had allowed");
             break;
         case Sequence::Grammar::Thinking:
             if (token == kChannelEnd) s.grammar = Sequence::Grammar::On;

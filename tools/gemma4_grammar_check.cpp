@@ -83,7 +83,26 @@ int main(int argc, char** argv) {
     const auto named = compiler.tool_calls(tools, ToolChoice::Required, "GenerateImage");
     const auto none = compiler.tool_calls(tools, ToolChoice::None, "");
     std::cout << "tool grammars compiled in "
-              << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s\n";
+              << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s; sizes auto "
+              << autoc.grammar.MemorySizeBytes() / 1024 << " KiB, required " << req.grammar.MemorySizeBytes() / 1024
+              << " KiB, none " << none.grammar.MemorySizeBytes() / 1024 << " KiB\n";
+
+    // Schemas the converter must refuse with a reason (a 400), never a crash.
+    bool refusals_ok = true;
+    auto must_refuse = [&](const char* what, const char* parameters) {
+        const auto t = Json::parse(R"([{"type": "function", "function": {"name": "f", "parameters": )" + std::string(parameters) + "}}]");
+        try {
+            compiler.tool_calls(t, ToolChoice::Auto, "");
+            std::cout << "FAIL refused schema accepted: " << what << "\n";
+            refusals_ok = false;
+        } catch (const std::invalid_argument& e) {
+            std::cout << "ok   refused (" << what << "): " << e.what() << "\n";
+        }
+    };
+    must_refuse("minItems not an integer", R"({"type":"object","properties":{"a":{"type":"array","minItems":"2"}}})");
+    must_refuse("maxItems below minItems", R"({"type":"object","properties":{"a":{"type":"array","minItems":2,"maxItems":0}}})");
+    must_refuse("maxLength below minLength", R"({"type":"object","properties":{"a":{"type":"string","minLength":5,"maxLength":2}}})");
+    must_refuse("$ref", R"({"type":"object","properties":{"a":{"$ref":"#/$defs/x"}}})");
 
     const std::string gen_call = "<|tool_call>call:GenerateImage{Height:768,LORAs:[" + q + "fluffy" + q + "],Prompt:" + q
                                  + "a red fox, snow, dusk" + q + ",Width:640}<tool_call|>";
@@ -129,8 +148,18 @@ int main(int argc, char** argv) {
     // With thinking on, the engine lets the thought channel through before the
     // grammar starts (thought_first); here the answer part alone is checked.
     cases.push_back({"json_schema, thinking (answer part)", jt, R"({"prompt": "x", "negative_prompt": "y"})" "<turn|>", true});
+    cases.push_back({"json_schema: runaway whitespace refused", js,
+                     "{" + std::string(100, '\n') + R"("prompt": "x", "negative_prompt": "y"})" "<turn|>", false});
+    std::cout << "compiled size: json_schema " << js.grammar.MemorySizeBytes() / 1024 << " KiB\n";
 
-    bool ok = true;
+    // Required keys without declared properties: those keys, any value.
+    const auto loose = compiler.tool_calls(
+        Json::parse(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object","required":["x"]}}}])"),
+        ToolChoice::Auto, "");
+    cases.push_back({"required key, no properties", loose, "<|tool_call>call:f{x:1}<tool_call|><|tool_response>", true});
+    cases.push_back({"required key, no properties: missing", loose, "<|tool_call>call:f{}<tool_call|><|tool_response>", false});
+
+    bool ok = refusals_ok;
     for (const auto& c : cases) {
         const auto ids = tok.encode(c.text);
         const auto r = run(c.c, ids);

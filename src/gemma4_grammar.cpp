@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <future>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -15,10 +16,17 @@ namespace {
 
 using Json = nlohmann::ordered_json;
 
-// Each compiler's cache bound. A compiled grammar holds a token mask table of
-// a few MiB over this vocabulary; the bot sends a handful of fixed schemas
-// and tool lists, and anything past the bound is compiled again when used.
-constexpr std::int64_t kCacheBytes = std::int64_t{1} << 30;
+// The compilers' cache bounds, from measured sizes over this vocabulary: a
+// compiled JSON schema holds about 34 MiB of token mask tables (the bot's
+// prompt-assist schema), a tool list about 130 KiB. The bot sends a handful
+// of fixed schemas and one tool list; anything past the bound is compiled
+// again when next used.
+constexpr std::int64_t kTextCacheBytes = std::int64_t{256} << 20;
+constexpr std::int64_t kToolCacheBytes = std::int64_t{64} << 20;
+
+// Whitespace allowed in one gap of a JSON answer: deep pretty-printed
+// indentation fits many times over.
+constexpr int kMaxWhitespace = 64;
 
 void append_utf8(std::string& out, std::uint32_t cp) {
     if (cp < 0x80) {
@@ -57,7 +65,7 @@ std::unique_ptr<xgrammar::GrammarCompiler> make_compiler(const Gemma4Tokenizer& 
     }
     const xgrammar::TokenizerInfo info(vocab, xgrammar::VocabType::RAW, kVocabSize,
                                        std::vector<std::int32_t>{kEos, kTurnEnd}, false);
-    return std::make_unique<xgrammar::GrammarCompiler>(info, 8, true, kCacheBytes);
+    return std::make_unique<xgrammar::GrammarCompiler>(info, 8, true, name_specials ? kToolCacheBytes : kTextCacheBytes);
 }
 
 // ---- Tool-call grammar --------------------------------------------------------
@@ -112,6 +120,33 @@ std::string ascii_lower(std::string s) {
     return s;
 }
 
+// An object's members in the template's order (Jinja dictsort: by key,
+// case-insensitively, stable).
+std::vector<std::pair<std::string, const Json*>> sorted_members(const Json& object) {
+    std::vector<std::pair<std::string, const Json*>> members;
+    for (auto it = object.begin(); it != object.end(); ++it) members.emplace_back(it.key(), &it.value());
+    std::stable_sort(members.begin(), members.end(),
+                     [](const auto& a, const auto& b) { return ascii_lower(a.first) < ascii_lower(b.first); });
+    return members;
+}
+
+// A schema's count bound (minLength, maxItems, ...): a non-negative integer,
+// or `fallback` when absent.
+std::int64_t bound(const Json& schema, const char* key, std::int64_t fallback, const std::string& where) {
+    if (!schema.contains(key)) return fallback;
+    const auto& v = schema[key];
+    if (!v.is_number_integer() || v.get<std::int64_t>() < 0 || v.get<std::int64_t>() > std::numeric_limits<std::int32_t>::max())
+        throw std::invalid_argument("tools: " + where + ": " + key + " must be a non-negative integer");
+    return v.get<std::int64_t>();
+}
+
+// The {lo,hi} repetition of an element (xgrammar repeats natively, without
+// expanding the element hi times). Refuses hi < lo.
+std::string repeat(std::int64_t lo, std::int64_t hi, const std::string& where) {
+    if (hi >= 0 && hi < lo) throw std::invalid_argument("tools: " + where + ": the maximum is below the minimum");
+    return "{" + std::to_string(lo) + "," + (hi >= 0 ? std::to_string(hi) : "") + "}";
+}
+
 class ToolGrammarWriter {
 public:
     std::string rules;
@@ -136,8 +171,8 @@ public:
         }
         std::string out = "\"{\"";
         bool first = true;
-        for (auto it = v.begin(); it != v.end(); ++it) {
-            out += std::string(first ? " " : " \",\" ") + literal(it.key() + ":") + " " + constant(it.value());
+        for (const auto& [key, value] : sorted_members(v)) {
+            out += std::string(first ? " " : " \",\" ") + literal(key + ":") + " " + constant(*value);
             first = false;
         }
         return out + " \"}\"";
@@ -203,12 +238,9 @@ public:
             else return any();
         }
         if (type == "string") {
-            const auto lo = schema.value("minLength", 0), hi = schema.value("maxLength", -1);
+            const auto lo = bound(schema, "minLength", 0, where), hi = bound(schema, "maxLength", -1, where);
             std::string chars = kTextChar;
-            if (lo > 0 || hi >= 0)
-                chars += "{" + std::to_string(lo) + "," + (hi >= 0 ? std::to_string(hi) : "") + "}";
-            else
-                chars += "*";
+            chars += (lo > 0 || hi >= 0) ? repeat(lo, hi, where) : "*";
             return add("Token(52) " + chars + " Token(52)");
         }
         if (type == "integer") return add(R"("-"? ("0" | [1-9] [0-9]*))");
@@ -217,12 +249,10 @@ public:
         if (type == "null") return add(R"("null")");
         if (type == "array") {
             const auto item = schema.contains("items") ? value(schema["items"], where + "[]", depth + 1) : any();
-            const auto lo = std::max(0, schema.value("minItems", 0));
-            const auto hi = schema.value("maxItems", -1);
+            const auto lo = bound(schema, "minItems", 0, where), hi = bound(schema, "maxItems", -1, where);
+            repeat(lo, hi, where);   // refuses hi < lo
             if (hi == 0) return add(R"("[" "]")");
-            const std::string more = "(\",\" " + item + ")";
-            std::string list = item + " " + more;
-            list += "{" + std::to_string(std::max(0, lo - 1)) + "," + (hi > 0 ? std::to_string(hi - 1) : "") + "}";
+            const std::string list = item + " (\",\" " + item + ")" + repeat(std::max<std::int64_t>(0, lo - 1), hi > 0 ? hi - 1 : -1, where);
             return add(lo > 0 ? "\"[\" " + list + " \"]\"" : "\"[\" (" + list + ")? \"]\"");
         }
         if (type == "object") return object(schema, where, depth);
@@ -230,15 +260,18 @@ public:
     }
 
     std::string object(const Json& schema, const std::string& where, int depth) {
-        if (!schema.contains("properties") || !schema["properties"].is_object() || schema["properties"].empty()) {
+        const bool declared = schema.contains("properties") && schema["properties"].is_object() && !schema["properties"].empty();
+        const bool requires_keys = schema.contains("required") && schema["required"].is_array() && !schema["required"].empty();
+        if (!declared && !requires_keys) {
             any();
             return "go";
         }
-        std::vector<std::pair<std::string, const Json*>> props;
-        for (auto it = schema["properties"].begin(); it != schema["properties"].end(); ++it)
-            props.emplace_back(it.key(), &it.value());
-        std::stable_sort(props.begin(), props.end(),
-                         [](const auto& a, const auto& b) { return ascii_lower(a.first) < ascii_lower(b.first); });
+        // Required keys with no declared properties: those keys, any values.
+        Json properties = declared ? schema["properties"] : Json::object();
+        if (!declared)
+            for (const auto& r : schema["required"])
+                if (r.is_string()) properties[r.get<std::string>()] = Json::object();
+        const auto props = sorted_members(properties);
         std::vector<bool> required(props.size(), false);
         if (schema.contains("required") && schema["required"].is_array()) {
             for (const auto& r : schema["required"]) {
@@ -289,7 +322,10 @@ Constraint GrammarCompiler::json_object(bool thinking) {
 
 Constraint GrammarCompiler::json_schema(const std::string& schema, bool thinking) {
     try {
-        return {text_->CompileJSONSchema(schema, true), {kEos, kTurnEnd}, thinking};
+        // Any whitespace between tokens, as vLLM allows (the model pretty-prints
+        // JSON), but at most kMaxWhitespace characters in one gap: a model
+        // looping on newlines would otherwise run until max_tokens.
+        return {text_->CompileJSONSchema(schema, true, std::nullopt, std::nullopt, true, kMaxWhitespace), {kEos, kTurnEnd}, thinking};
     } catch (const std::exception& e) {
         throw std::invalid_argument("response_format: the schema cannot be compiled: " + reason(e));
     }

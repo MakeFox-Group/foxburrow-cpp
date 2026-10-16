@@ -157,9 +157,10 @@ private:
     // The grammar's allowed set for the sequence's next token, computed on
     // the host while the card runs the step.
     static void fill_mask(Sequence& s);
-    // Sample the sequence's next token from its logits row and deliver it;
-    // true when the sequence is finished.
-    bool emit(Sequence& s, const torch::Tensor& logits_row);
+    // Sample the sequence's next token from its logits row (masked by its row
+    // of `allowed` when it has a grammar mask this step) and deliver it; true
+    // when the sequence is finished.
+    bool emit(Sequence& s, const torch::Tensor& logits_row, const torch::Tensor& allowed);
 };
 
 }  // namespace foxburrow::gemma4

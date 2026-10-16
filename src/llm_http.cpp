@@ -189,9 +189,13 @@ ChatRequest parse_chat(const Json& body, LlmService& service) {
     }
     if (choice == gemma4::ToolChoice::Required && !have_tools) bad_request("tool_choice requires tools");
     if (r.constraint) {
-        if (choice == gemma4::ToolChoice::Required) bad_request("response_format and a required tool call cannot both apply");
-    } else if (have_tools || choice == gemma4::ToolChoice::None) {
-        r.constraint = service.grammar().tool_calls(have_tools ? body["tools"] : Json::array(), choice, only);
+        // A JSON answer and tool calls are separate grammars; one cannot
+        // silently disable the other.
+        if (have_tools && choice != gemma4::ToolChoice::None)
+            bad_request("response_format with callable tools is not supported: send tool_choice \"none\" or no response_format");
+    } else if (have_tools) {
+        // Without tools the template declares none, so "none" needs no grammar.
+        r.constraint = service.grammar().tool_calls(body["tools"], choice, only);
     }
     r.prompt = service.tokenizer().encode(render(body, service));
 

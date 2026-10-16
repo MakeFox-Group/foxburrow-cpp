@@ -369,9 +369,10 @@ public:
     //
     // Their names start with kContentExtraPrefix and carry the file's content
     // digest, so they hold for as long as its bytes do. The registry rewrites
-    // a row's own fields on a re-stamp, a re-read or a re-hash; extras under
-    // this prefix are kept across that while the sha256 is unchanged, and any
-    // other old extra is dropped.
+    // a row's own fields on a v2 migration, a re-read, a re-hash, a move or a
+    // rename; extras under this prefix are kept across that while the sha256
+    // is unchanged. Of the other old extras only an Unknown's "why" is kept
+    // (by the migration, move and rename); the rest are dropped.
     static constexpr std::string_view kContentExtraPrefix = "fox_pl_full_v2_";
     std::optional<std::string> file_extra(const std::filesystem::path& file,
                                           const std::string& key);

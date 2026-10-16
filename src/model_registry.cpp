@@ -210,11 +210,10 @@ std::optional<ModelKind> cached_kind(std::string_view token) {
     return std::nullopt;
 }
 
-// A file version's stamp (FileVersion::token: device, inode, size, mtime, ctime) without its device. A
-// dataset mounted again is given another st_dev (every ZFS dataset after a reboot: maltose's LoRA library
-// went from 77 to 78 on 2026-10-16), and nothing about its files changed with it. Inode, size, mtime and
-// ctime still tell the same file, unwritten since (ctime moves on any write or replacement); a different
-// file at the same path in the same folder cannot keep all four.
+// A file version's stamp (FileVersion::token: device, inode, size, mtime, ctime) without its device, which
+// is what a cached row is compared by. The device says nothing about the file: a dataset mounted again is
+// given another st_dev (every ZFS dataset after a reboot -- maltose's LoRA library went from 77 to 78 on
+// 2026-10-16 and re-hashed all of it). Rows still store the whole token, so the file format is unchanged.
 std::string_view stamp_without_device(std::string_view token) {
     const auto colon = token.find(':');
     return colon == std::string_view::npos ? token : token.substr(colon + 1);
@@ -232,6 +231,21 @@ FpRow fingerprint_row(const ModelEntry& e) {
     for (const auto& [kind, name] : kKindTokens)
         if (kind == e.kind) { row.extras["kind"] = std::string(name); break; }
     if (e.file_version) row.extras["file_version"] = e.file_version->token();
+    return row;
+}
+
+// The row that takes over from `previous` for the same bytes: at a new version stamp (a remount, a v2
+// migration), under a new name or in a new folder. fingerprint_row holds only the registry's fields;
+// this also carries an Unknown's reason and what others stored against the content (the dispatcher's
+// payload digests), both only while the sha256 is the one `previous` was written for.
+FpRow superseding_row(const ModelEntry& e, const std::optional<FpRow>& previous) {
+    FpRow row = fingerprint_row(e);
+    if (!previous || row.sha256.empty() || previous->sha256 != row.sha256) return row;
+    for (const auto& [key, value] : previous->extras) {
+        const bool reason = key == "why" && e.kind == ModelKind::Unknown;
+        if (reason || key.starts_with(ModelRegistry::kContentExtraPrefix))
+            row.extras.emplace(key, value);
+    }
     return row;
 }
 
@@ -1765,22 +1779,15 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 row && row->size == e->size_bytes && row->mtime_ns == e->mtime_ns;
             auto vit = row ? row->extras.find("v") : decltype(row->extras.find("v")){};
             const auto fvit = row ? row->extras.find("file_version") : decltype(row->extras.find("file_version")){};
-            const std::string current_stamp = e->file_version->token();
-            const bool stamp_exact = row && fvit != row->extras.end() && fvit->second == current_stamp;
-            // The same file on a dataset mounted again (only the device moved): the digest stands, and
-            // the row is stamped with the device it has now (below, on a full hit). Only where the
-            // filesystem keeps nanosecond times: with whole seconds (FAT, old ext4 inodes) another
-            // filesystem mounted on the same folder can show a different file with every field equal.
-            const bool remounted = row && fvit != row->extras.end() && !stamp_exact &&
-                e->file_version->changed.tv_nsec != 0 &&
-                stamp_without_device(fvit->second) == stamp_without_device(current_stamp);
-            const bool schema_ok = row && vit != row->extras.end() && vit->second == "3" &&
-                (stamp_exact || remounted);
+            const bool stamp_match = row && fvit != row->extras.end() &&
+                stamp_without_device(fvit->second) == stamp_without_device(e->file_version->token());
+            const bool schema_ok = row && vit != row->extras.end() && vit->second == "3" && stamp_match;
 
             // MIGRATE v2 ROWS, DO NOT DISCARD THEM.
             //
-            // v3 binds a cached digest to the full file version (device, inode,
-            // size, mtime AND ctime), which is a genuine strengthening: it
+            // v3 binds a cached digest to the file version (inode, size, mtime
+            // AND ctime; the device is stored but not compared, see
+            // stamp_without_device), which is a genuine strengthening: it
             // closes inode reuse, where a different file lands at the same path
             // with a coincidentally identical size and mtime. But rejecting
             // every v2 row costs a full re-hash of the entire library on the
@@ -1865,25 +1872,14 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                                      de.path().string(), why != row->extras.end() ? why->second
                                          : std::string("reason not recorded"));
                     }
-                    // Stamp the upgrade (a v2 row, or a row of a dataset since
-                    // mounted again). ONLY on this branch: when the entry
+                    // Stamp the v2 upgrade. ONLY on this branch: when the entry
                     // is not fully cached it goes on to process_entry, which
                     // writes a complete v3 row itself, and writing here too
                     // would append a second line for the same file.
-                    //
-                    // fingerprint_row knows only the registry's fields, so the
-                    // row as written lacked an Unknown's "why" and the
-                    // dispatcher's SDXL payload digests: every reboot cost each
-                    // checkpoint its digests and sent each Unknown back through
-                    // a header read. The reason is carried over here, the
-                    // digests by put_keeping.
-                    if (migrate || remounted) {
-                        FpRow stamped = fingerprint_row(*e);
-                        if (e->kind == ModelKind::Unknown)
-                            if (const auto why = row->extras.find("why"); why != row->extras.end())
-                                stamped.extras["why"] = why->second;
-                        cache->put_keeping(stamped, kContentExtraPrefix);
-                    }
+                    // superseding_row keeps the row's payload digests and an
+                    // Unknown's reason, which a bare fingerprint_row dropped.
+                    if (migrate)
+                        cache->put_keeping(superseding_row(*e, row), kContentExtraPrefix);
                     // ANNOUNCE IT NOW. A cache hit is Ready the instant it is
                     // scanned, but only process_entry ever published
                     // ModelReady, so a connected bot learned nothing about a
@@ -2445,12 +2441,16 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
 
     // Persist the complete classification snapshot, including explicit false
     // flags and empty metadata. A classifier version alone is not a result.
+    // The old row goes with it: same bytes, same payload digests.
+    auto* old_cache = cache_for_dir(old_full.parent_path());
     if (moved.status == HashStatus::Ready && !moved.sha256.empty()) {
-        if (auto* cache = cache_for_dir(new_full.parent_path()))
-            cache->put(fingerprint_row(moved));
+        if (auto* cache = cache_for_dir(new_full.parent_path())) {
+            const auto previous = old_cache ? old_cache->get(old_full.filename().string())
+                                            : std::optional<FpRow>{};
+            cache->put_keeping(superseding_row(moved, previous), kContentExtraPrefix);
+        }
     }
-    if (auto* cache = cache_for_dir(old_full.parent_path()))
-        cache->erase_entry(old_full.filename().string());
+    if (old_cache) old_cache->erase_entry(old_full.filename().string());
 
     if (name_taken)
         spdlog::warn("registry: '{}' moved to {} but another model owns its name",
@@ -2482,7 +2482,7 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
 
     std::filesystem::path old_path, new_path;
     std::string new_name, sha256;               // captured under lock, used after
-    FpRow moved_row;
+    ModelEntry moved;
     bool rehash = false;
     std::vector<ModelReady> promoted;
     {
@@ -2540,18 +2540,20 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
 
         new_name = e->name;
         sha256   = e->sha256;
-        moved_row = fingerprint_row(*e);
+        moved    = *e;
     }  // release registry lock before touching the fpcache / publishing
 
     if (rehash) { note_hash_enqueued(); q_cv_.notify_one(); }
     ready_cv_.notify_all();
 
-    // Move complete classification fields with the row. A changed version
+    // Move complete classification fields with the row, and the payload
+    // digests the old row held for the same bytes. A changed version
     // has no digest until the queued verification replaces it. The
     // cache keys rows by FULL filename (see process_entry: r.file =
     // e->path.filename()), so pass filenames-with-extension, not stems.
     if (auto* cache = cache_for_dir(new_path.parent_path())) {
-        cache->put(moved_row);
+        cache->put_keeping(superseding_row(moved, cache->get(old_path.filename().string())),
+                           kContentExtraPrefix);
         cache->erase_entry(old_path.filename().string());
     }
 

@@ -113,6 +113,9 @@ W4A16: symmetric int4, groups of 32, bf16 scales.
   least squares. 99.5% of groups are exactly on the grid.
 - **Kept full precision:** linears that heretic moved off the grid (`o_proj` in
   layers 11-23), plus the routers, vision tower, embeddings and norms.
+- **The engine's own conversion also takes the embedding table (= LM head) and
+  the routers to int4.** Both are 100% on the QAT grid (§2C). The vision tower
+  and projector stay bf16.
 - About 16.7 GB on disk.
 
 The engine loads this format and repacks it at load into the kernels' layout
@@ -317,6 +320,83 @@ calls and tool responses:
 - `<|turn>` 105, `<turn|>` 106;
 - `<|image>` 255999, `<|image|>` 258880, `<image|>` 258882;
 - audio and video ids exist but are unused.
+
+## 2C. Model choice and quantization-aware training (2026-10-16)
+
+### Using QAT fully
+
+Measured on our checkpoint (`qat_grid_check.py` on maltose-gpuvm, read-only):
+the fraction of 32-wide groups lying exactly on Google's learned int4 grid.
+
+| Tensor | On grid | Consequence |
+|---|---|---|
+| Attention and MLP linears (control) | 100% | int4, lossless (as built) |
+| **`embed_tokens`, which is also the LM head (tied)** | **100%** | **int4, lossless.** Our build and vLLM both kept it bf16 |
+| Expert routers | 100% | int4, lossless (small) |
+| Vision tower (layers 0 and 26, patch embed) | 0% | not QAT-trained: stays bf16 (EMBED cards) |
+| Vision projector | 0% | stays bf16 |
+| Heretic-edited `o_proj`, layers 11-23 | below 99.9% | abliteration moved them off the grid: they stay bf16 |
+
+**The embedding / LM head at int4 is the largest decode win in this design, and
+it is lossless.**
+- Every decode step reads the LM head: 1.48 GB in bf16, 0.42 GB in int4
+  including its scales.
+- It **replaces §7 item 8's quality-gated INT8 head**: no gate is needed for
+  what QAT already trained.
+- The embedding lookup dequantises only the rows it reads.
+- It frees about 1.06 GB of VRAM for the KV pool.
+
+**What QAT does not cover** for this model:
+- Google's QAT trains the 26B-A4B's *weights* only (`q4_0`: symmetric int4,
+  groups of 32).
+- Activations and the KV cache were not quantisation-trained; only the mobile
+  E2B/E4B builds get KV and activation work.
+- So INT8 attention, W4A8 prompt reading and INT8/fp8 KV stay quality-gated
+  (§8).
+- The q4_0 format matches the kernels exactly: group 32, symmetric.
+
+### Which Gemma 4 model, now that we own the engine
+
+The Gemma 4 family (<https://ai.google.dev/gemma/docs/core>) is E2B, E4B, 12B
+(dense, encoder-free vision), 26B-A4B (MoE) and 31B (dense). All have
+`attention_k_eq_v`, a 1024-token sliding window and 512-wide global heads
+(configs read 2026-10-16).
+
+**Per-conversation KV** in *our* layout (§5.2: fp8, global layers storing only
+`n`, sliding layers holding only the window):
+
+| Model | Global bytes / token | Sliding window per conversation | 32K conversation | 64K conversation |
+|---|---|---|---|---|
+| 26B-A4B (5 global of 2×512, 25 sliding of 8×256) | 5,120 | 105 MB | 0.27 GB | 0.44 GB |
+| 12B (6 global of 1×512, 42 sliding of 8×256) | 3,072 | 176 MB | 0.28 GB | 0.38 GB |
+| 31B (12 global of 4×512, 48 sliding of 16×256) | 24,576 | 403 MB | 1.21 GB | 2.01 GB |
+
+**On one 24 GiB 3090 Ti.** These are estimates; exact numbers come from the
+seat's plans. About 23.4 GB is left for weights + KV after context, graphs and
+workspace. Single-stream ceilings assume about 900 GB/s of effective
+bandwidth.
+
+| Model, int4 on card | KV room | Conversations at 32K | Conversations at 64K | Bytes per decode token | Single-stream ceiling | Batch-16 ceiling |
+|---|---|---|---|---|---|---|
+| **26B-A4B, ~15.0 GB** | ~8.4 GB | **~30** | **~19** | ~2.4 GB (8 of 128 experts ~0.8 + dense ~0.9 + heretic bf16 `o_proj` ~0.3 + int4 head 0.42) | **~375 tok/s** | ~1,500 tok/s (16 tokens touch ~64% of experts) |
+| 12B dense, ~5.6 GB | ~17.8 GB | ~64 | ~47 | ~5.6 GB | ~160 tok/s | ~2,500 tok/s |
+| 31B dense, ~14.6 GB | ~8.8 GB | ~7 | ~4 | ~14.6 GB | ~60 tok/s | ~1,000 tok/s (compute-bound) |
+
+For comparison, today's vLLM fits 4.67 conversations at 32K and measures
+146 tok/s single-stream.
+
+**Decision: keep 26B-A4B.**
+- It is by far the fastest per conversation (about 2.3× the 12B, 6× the 31B),
+  and per-conversation speed is what users feel.
+- With our KV layout it holds about 30 conversations at 32K or 19 at 64K, far
+  beyond the owner's goal of 3-4.
+- It sits close to the 31B in quality at a fraction of the bytes per token, and
+  its heretic build and vision were already validated by the owner (§0).
+- **The 12B** would hold about twice as many conversations but at about a third
+  of the per-conversation speed and lower quality. Its encoder-free vision
+  would also make EMBED nearly unnecessary. It is the fallback only if
+  concurrency ever matters more than quality and speed.
+- **The 31B** fits only 4-7 conversations at about 60 tok/s.
 
 ## 3. Today's stopgap (vLLM on maltose-gpuvm) and what it taught
 
@@ -1170,14 +1250,17 @@ So:
 - **Prompt reading** is compute-bound: the INT8 path has 4× the FP32-accumulate
   peak.
 
-**Bytes per decode step today** (single stream):
-- routed experts + dense layers at int4: about 1.9 GB;
+**Bytes per decode step under vLLM today** (single stream):
+- 8 of 128 experts: about 0.8 GB at int4 with scales;
+- dense attention and MLP: about 0.9 GB;
+- the heretic bf16 `o_proj` layers: about 0.3 GB;
 - **the LM head: the tied 262,144 × 2,816 embedding read in bf16, 1.48 GB**,
   over 40% of the weight traffic;
 - KV.
 
-At our measured 146 tok/s that is about half the card's bandwidth, so the
-bandwidth ceiling for one stream is roughly 2× today's speed.
+That is about 3.5 GB per token. At our measured 146 tok/s it is about half the
+card's bandwidth. With the LM head at int4 (§2C, lossless), it becomes about
+2.4 GB per token, a ceiling of about 375 tok/s.
 
 **The kernels**, each measured against §3 before and after, on the real
 endpoint (REQUIREMENTS 29), with its roofline stated:
@@ -1236,9 +1319,12 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      INT8 MMA directly.
    - The more accurate one at equal size wins (§8).
 8. **LM head:**
-   - **INT8 with per-row scales** (quality-gated): 1.48 GB → 0.74 GB per step.
-     **That alone is roughly 25% of decode traffic.** The bf16 table stays for
-     the embedding lookup, which reads only the rows it needs.
+   - **int4, lossless, from QAT** (§2C): the embedding table is 100% on the
+     learned grid. 1.48 GB → 0.42 GB per step, about 30% of decode traffic,
+     with **no quality gate needed.**
+   - The same int4 table serves the embedding lookup, which dequantises only
+     the rows it reads.
+   - A skinny-M int4 GEMV/GEMM over the 262,144-row vocabulary.
    - Fused with soft-cap, temperature and **sorting-free top-k/top-p
      rejection sampling** (FlashInfer's method), so the logits never round-trip
      memory.
@@ -1300,7 +1386,8 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
   switch, alone and with both cards busy. The CPU KV tier and embedding staging
   are planned from these numbers.
 - **Quality gates** for every precision-lowering option: INT8 attention, W4A8
-  prompt reading, INT8 KV vs fp8_e5m2, the INT8 LM head (§7 items 3, 5, 7, 8).
+  prompt reading, INT8 KV vs fp8_e5m2 (§7 items 3, 5, 7). The int4 LM head
+  needs no gate: it is lossless from QAT (§2C).
   Each is compared against the full-precision reference path of this engine
   on:
   - KL divergence of next-token distributions over 10,000 real bot
@@ -1380,7 +1467,8 @@ host memory domain, moved through the LLM card's staging ring (§6A.3).
 
 Decided from the state-of-the-art audit (§11.3, owner 2026-10-16):
 1. **Yes:** build the quality-gated precision options (INT8 attention, W4A8
-   prompt reading, INT8 KV, INT8 LM head), each enabled only if it passes §8's
+   prompt reading, INT8 KV; the LM head went int4 losslessly instead, §2C),
+   each enabled only if it passes §8's
    gates.
 2. **Yes:** the bot puts everything static first in the prompt.
 3. **Later:** a trained EAGLE-3 head.
@@ -1428,9 +1516,10 @@ contributes.
 - **§7 rewritten as a hand-written CUDA program** built on the card's real
   ceilings: FP32-accumulate FP16 MMA is half rate on GeForce Ampere, and INT8
   MMA has 4× its peak.
-- **The LM head is 40% of decode weight traffic** (1.48 GB bf16 per step).
-  Quantising it to INT8 (quality-gated) is one of the largest single decode
-  wins available (§7 item 8).
+- **The LM head was 40% of decode weight traffic** (1.48 GB bf16 per step). The
+  model-choice review (§2C) then found the embedding table 100% on the QAT
+  grid, so it goes int4 losslessly (0.42 GB), the largest single decode win
+  (§7 item 8).
 - **Gemma 4's global layers share K and V**, so one tile load serves both QK
   and PV (§7 item 1). No general library exploits this. Hd512 is supported by
   neither FlashAttention-2 nor FlashInfer on Ampere, so this kernel is ours
@@ -1491,7 +1580,7 @@ Cascade attention (§7 item 12) is deferred, so the endpoint stays
 general-purpose first.
 
 1. **The quality-gated precision options** (INT8 attention, W4A8 prompt
-   reading, INT8 KV, INT8 LM head): build them and enable each only if §8's
+   reading, INT8 KV): build them and enable each only if §8's
    quality gates show no difference. Recommended: yes. Each is a large speed
    win, and the gate protects "quality first".
 2. **A bot change: the prompt with everything static first** (persona, rules,

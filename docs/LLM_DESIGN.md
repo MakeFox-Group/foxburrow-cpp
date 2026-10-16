@@ -586,6 +586,138 @@ prod, on the owner's order only, with every column commented.
 - `llm_models` / `chatbot_llm_models` need no change: the local model is one
   more row, sorted into the chain like the others.
 
+## 6A. Integration with foxburrow's scheduler, arena and host memory
+
+Read from the source at `fc2f12e0`.
+
+### 6A.1 EMBED is an ordinary job
+
+**Stages.** One `embed` job:
+- **preprocess** on the CPU: decode, resize, patchify;
+- **encode** on the GPU: the vision tower and pooler (§6.1).
+
+The encode stage is placed like an SDXL stage:
+
+- **Plans.** It offers `StageResourcePlan` alternatives with exact bytes
+  (`stage_resource_plan.hpp:76-176`):
+  - `resident_weights_bytes`: the tower, about 1.15 GB in bf16;
+  - workspace from this image's patch count, never a constant;
+  - `retained_components`: the tower's `ContentKey`.
+
+  A batched alternative carries several images in one pass.
+- **Placement and eviction.** `score_and_pick` / `select_stage_resource_plan`
+  price:
+  - the tower's upload when it is not resident;
+  - the eviction it forces: bytes × heat per victim, re-buy cost weighted by
+    measured demand (`eviction_market.hpp`).
+
+  A card with room, or with the tower already on it, wins over displacing a
+  hot checkpoint.
+- **Residency.** The tower is an ordinary resident component with its own
+  heat. It stays warm on cards that embed often and is evicted like any
+  component when accepted work needs the space (REQUIREMENTS 11). Its host
+  master lives in a `[cache-N]` pool under a new model type.
+- **Priority.** The bot supplies the tier and an urgency budget like every
+  job (`Schedulable::tier`, `urgency_budget_ms`, `wait_ms`, `scheduler.hpp:46-58`).
+  - A conversation is waiting on it, so the budget is short, and the existing
+    forcing rule applies once the wait crosses its threshold.
+  - Its own `SchedulingClass::Embed` (`job.hpp:58`). `Caption` leaves with the
+    VLM code.
+- **Overlap (owner, 2026-10-16).**
+  - EMBED overlaps other work on a card **only when that card has parallel
+    slots configured** (`parallel_stages` > 1), within its combined plans
+    (REQUIREMENTS 21), under its own `max_parallel` type cap (`embed`,
+    `gpu.hpp:462-473`).
+  - On a single-slot card it waits its turn like any job: the smaller 12 GB
+    cards struggle to do useful work with one task, and EMBED must not make
+    that worse.
+  - This is the owner's raw-image rule of §4.3 as well.
+- **Output.** Copied off the card through the pinned staging ring's
+  device-to-host path (`PinnedStagingRing::copy_d2h`, `pinned_staging.cpp:487`)
+  and returned as one binary WebSocket frame.
+
+### 6A.2 The LLM card: a seat, shaped to share later
+
+**Now: an LLM seat, modelled on the tagger's seat** (`gpu.hpp:246-280`).
+- At startup a `role = llm` card takes one standing execution claim in the
+  allocator's own ledger (`VmmSpace::claim_execution`, `vmm_space.hpp:312`).
+  It covers:
+  - durable: the weights, the CUDA graphs, the KV pool;
+  - workspace: the largest batch's, from the plans.
+- It loads the weights, captures the graphs and runs one warm-up step.
+- It runs on its own lane thread and CUDA streams, beside the card's scheduler
+  slots.
+- Every projection, `/vram` figure and headroom number counts the claim;
+  nothing can evict it; the card's stage scheduler places nothing else there.
+
+**How video shares a card today:**
+- A per-card job reservation holds `video:1` from text encode through denoise,
+  decode and NVENC (`gpu.hpp:910-925`).
+- H3 unloads its text encoder before loading the DiT.
+- A foreign video DiT is evicted before a DiT loads.
+- A video OOM triggers the stop-advertising → grace → destroy → retry sequence
+  (`video_preemption.hpp`).
+
+**Shape now, for sharing a card with video later** (not built until the
+custom API):
+1. **The KV pool is a separate, resizable claim**, built of granule-aligned
+   segments (2 MiB VMM granules) the engine can return to the arena.
+   - The engine exposes a capacity setting, in blocks. To shrink it:
+     - drops cached-only blocks (to the RAM tier);
+     - refuses new conversations that would not fit;
+     - releases each segment once no running sequence uses it.
+   - An admitted sequence is never cancelled (REQUIREMENTS 12); new work spills
+     to the cloud while the memory is lent.
+2. **No allocation outside the seat's claims**, ever (REQUIREMENTS 9). That is
+   what makes resizing a policy, not a rewrite.
+3. **Admission reads its capacity from the card**, not a constant. Today that
+   is the whole card. Later it is the card less what a video job reservation
+   holds.
+4. **Decode runs on a high-priority CUDA stream**, so on a shared card the
+   GPU interleaves short decode kernels between long DiT kernels.
+5. **The weights sit in an ordinary resident slot**, pinned for now. A later
+   shared-card policy may make them evictable, priced by the eviction market
+   at their 15 GB re-upload.
+
+With the custom API, LLM requests arrive as jobs with urgency, and the burrow
+can arbitrate between the LLM and video.
+
+### 6A.3 Memory: card, RAM, staging
+
+Foxburrow's host caches are pageable RAM in one host memory domain: pool sizes
+are retention preferences, and cache yields to accepted work
+(`model_cache.hpp:1-5`, `config.hpp:126-153`). **The only page-locked memory
+is each card's staging ring** (`config.hpp:231-244`). The LLM keeps to that:
+
+- **LLM weights live only on the card (owner, 2026-10-16).**
+  - The card is dedicated and its weights never unload, so no host master is
+    retained.
+  - They are read from disk through the staging ring at load, and the host
+    copy is released as each tensor reaches the card.
+  - A GPU recovery (REQUIREMENTS 39) reloads them from disk. That is slower,
+    and accepted in exchange for about 15.5 GB of host RAM.
+- **The vision tower's host master stays in a `[cache-N]` pool**, because any
+  permitted card may need to load it.
+- **GPU KV pool and prefix cache:** inside the seat's claim (§5.2).
+- **RAM KV tier, proposed:** a new host pool type (`llm_kv`) in the existing
+  host memory domain.
+  - It is pageable, sized as a retention preference, and yields to accepted
+    work like every cache (REQUIREMENTS 10).
+  - Blocks move both ways through the LLM card's staging ring; that card has no
+    other traffic.
+  - Restoring a 32K-token conversation moves about 270 MB: every token of the
+    5 global layers, plus the last 1,024-token window of the 25 sliding layers,
+    if K = V is stored once. That is about 45 ms over x8 Gen3, plus a pipelined
+    copy into the staging buffers, against about 8 s to re-read it.
+  - A dedicated pinned tier is the alternative: no CPU copy, but RAM that
+    cannot yield or be swapped. It is not proposed unless measurement shows the
+    ring is the limit. **Owner decision pending.**
+- **Incoming image embeddings** are staged through the same ring per request
+  and freed after the prompt is read.
+- **No `/dev/shm`, no files.** vLLM needed them only because it is several
+  processes (a shared offload mmap between workers, an encoder-to-main
+  handoff). The burrow is one process.
+
 ## 7. Kernels (sm_86, RTX 3090 Ti)
 
 Ordered by expected gain. Each is measured against §3's numbers before and

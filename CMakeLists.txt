@@ -326,6 +326,34 @@ FetchContent_Declare(cutlass_attention
     SOURCE_SUBDIR include)
 FetchContent_MakeAvailable(cutlass_attention)
 
+# xgrammar (Apache-2.0) constrains the LLM's decoding to a JSON schema
+# (LLM_DESIGN §5.6). Fetched at a pinned release like spdlog and CUTLASS. Its
+# own CMakeLists forces -Werror and -flto on whatever compiler it meets, so
+# only the sources are fetched (SOURCE_SUBDIR names a directory without one)
+# and its C++ core is built here as an ordinary static library. It is fetched
+# code, so it is exempt from the warnings-as-errors contract like CUTLASS.
+FetchContent_Declare(xgrammar
+    GIT_REPOSITORY https://github.com/mlc-ai/xgrammar.git
+    GIT_TAG        v0.2.8
+    GIT_SHALLOW    TRUE
+    GIT_SUBMODULES 3rdparty/dlpack
+    SOURCE_SUBDIR  include)
+FetchContent_MakeAvailable(xgrammar)
+file(GLOB_RECURSE _fb_xgrammar_sources CONFIGURE_DEPENDS "${xgrammar_SOURCE_DIR}/cpp/*.cc")
+list(FILTER _fb_xgrammar_sources EXCLUDE REGEX "/cpp/tvm_ffi/.*\\.cc$")
+add_library(foxburrow_xgrammar STATIC ${_fb_xgrammar_sources})
+target_include_directories(foxburrow_xgrammar SYSTEM PUBLIC
+    "${xgrammar_SOURCE_DIR}/include"
+    "${xgrammar_SOURCE_DIR}/3rdparty/picojson"
+    "${xgrammar_SOURCE_DIR}/3rdparty/dlpack/include")
+target_compile_definitions(foxburrow_xgrammar PUBLIC
+    XGRAMMAR_ENABLE_CPPTRACE=0 XGRAMMAR_ENABLE_INTERNAL_CHECK=0)
+set_target_properties(foxburrow_xgrammar PROPERTIES
+    COMPILE_OPTIONS ""
+    COMPILE_WARNING_AS_ERROR OFF
+    CXX_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON)
+
 add_library(foxburrow_core STATIC
     src/checksum.cpp
     src/content_digest.cpp
@@ -489,6 +517,7 @@ add_library(foxburrow_core STATIC
     src/gemma4_kv.cpp
     src/gemma4_attention.cu
     src/gemma4_gemv.cu
+    src/gemma4_grammar.cpp
     src/gemma4_engine.cpp
     src/llm_service.cpp
     src/llm_http.cpp
@@ -545,6 +574,7 @@ target_link_libraries(foxburrow_core PUBLIC
     Boost::system
     nlohmann_json::nlohmann_json
     OpenSSL::Crypto
+    foxburrow_xgrammar
     PNG::PNG
     ICU::uc
     ICU::i18n
@@ -997,6 +1027,11 @@ target_link_libraries(gemma4_forward_check PRIVATE foxburrow_core Threads::Threa
 # workloads (host only).
 add_executable(gemma4_kv_check EXCLUDE_FROM_ALL tools/gemma4_kv_check.cpp)
 target_link_libraries(gemma4_kv_check PRIVATE foxburrow_core Threads::Threads)
+
+# gemma4_grammar_check — the structured-output and tool-call grammars on real
+# token sequences (tools/llm/bot_tools.json: the bot's tool list), no card.
+add_executable(gemma4_grammar_check EXCLUDE_FROM_ALL tools/gemma4_grammar_check.cpp)
+target_link_libraries(gemma4_grammar_check PRIVATE foxburrow_core Threads::Threads)
 
 # gemma4_engine_check — the batched, paged engine against the reference
 # forward pass: greedy continuations must agree with every prompt in flight.

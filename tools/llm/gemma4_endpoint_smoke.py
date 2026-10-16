@@ -5,8 +5,9 @@
 
 The key is read from the INI's [llm] api_key, never printed. Exercises the
 model list, tokenize, a plain chat, a streamed chat (time to first token and
-tokens per second), a tool call, thinking on, and the refusals for a missing
-key and an unknown model.
+tokens per second), a tool call, thinking on, structured output (json_schema
+greedy, sampled and after thinking; json_object; a bad schema refused), and
+the refusals for a missing key and an unknown model.
 """
 
 import configparser
@@ -116,6 +117,71 @@ def main():
           f"thinking: reasoning {len(msg.get('reasoning_content') or '')} chars "
           f"({body.get('usage', {}).get('completion_tokens_details', {}).get('reasoning_tokens')} tokens), "
           f"answer {str(msg.get('content'))[:100]!r}")
+
+    # Structured output, with the bot's prompt-assist schema (PromptAssist/Image.cs).
+    schema = {"type": "object",
+              "properties": {"prompt": {"type": "string", "description": "The rewritten positive image-generation prompt."},
+                             "negative_prompt": {"type": "string", "description": "The negative prompt."}},
+              "required": ["prompt", "negative_prompt"], "additionalProperties": False}
+    fmt = {"type": "json_schema", "json_schema": {"name": "prompt", "strict": True, "schema": schema}}
+    ask = [{"role": "system", "content": "You write image-generation prompts. Reply with the prompt and a negative prompt."},
+           {"role": "user", "content": json.dumps({"request": "a red fox in the snow at dusk", "negative_prompt": ""})}]
+
+    def structured(extra, what):
+        status, body = call(base, key, "chat/completions", {"model": model, "max_tokens": 1500, "messages": ask, **extra})
+        msg = body["choices"][0]["message"] if status == 200 else {}
+        try:
+            parsed = json.loads(msg.get("content") or "")
+        except ValueError:
+            parsed = None
+        good = (status == 200 and isinstance(parsed, dict) and set(parsed) == {"prompt", "negative_prompt"}
+                and all(isinstance(v, str) for v in parsed.values()))
+        check(good, f"{what}: {str(msg.get('content') if status == 200 else body)[:140]!r}")
+        return msg
+
+    structured({"response_format": fmt, "temperature": 0}, "json_schema, greedy")
+    structured({"response_format": fmt, "temperature": 1.0, "seed": 7}, "json_schema, sampled")
+    msg = structured({"response_format": fmt, "temperature": 0, "reasoning": {"enabled": True}}, "json_schema, thinking on")
+    check(bool(msg.get("reasoning_content")), f"  ... with reasoning {len(msg.get('reasoning_content') or '')} chars")
+    status, body = call(base, key, "chat/completions",
+                        {"model": model, "max_tokens": 300, "temperature": 0, "response_format": {"type": "json_object"},
+                         "messages": [{"role": "user", "content": "Give the capital of France as JSON."}]})
+    content = body["choices"][0]["message"]["content"] if status == 200 else ""
+    try:
+        good = isinstance(json.loads(content), dict)
+    except ValueError:
+        good = False
+    check(status == 200 and good, f"json_object: {content[:120]!r}")
+    status, body = call(base, key, "chat/completions",
+                        {"model": model, "messages": ask,
+                         "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "nonsense"}}}})
+    check(status == 400, f"bad schema -> 400 (got {status}: {str(body)[:120]})")
+
+    # tool_choice with the bot's own tools (tools/llm/bot_tools.json).
+    import os
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_tools.json")) as f:
+        bot_tools = json.load(f)
+    chat = [{"role": "system", "content": "You are a friendly fox who draws pictures for users."},
+            {"role": "user", "content": "Can you draw me a fox sleeping in the snow?"}]
+
+    def tool_case(choice, what, want_call, want_name=None):
+        body = {"model": model, "tools": bot_tools, "max_tokens": 400, "temperature": 0, "messages": chat}
+        if choice is not None:
+            body["tool_choice"] = choice
+        status, body = call(base, key, "chat/completions", body)
+        msg = body["choices"][0]["message"] if status == 200 else {}
+        calls = msg.get("tool_calls") or []
+        args_ok = all(isinstance(json.loads(c["function"]["arguments"]), dict) for c in calls)
+        good = status == 200 and bool(calls) == want_call and args_ok
+        if want_name:
+            good = good and all(c["function"]["name"] == want_name for c in calls)
+        shown = [(c["function"]["name"], c["function"]["arguments"][:80]) for c in calls] or str(msg.get("content"))[:80]
+        check(good, f"{what}: {shown}  finish {status == 200 and body['choices'][0]['finish_reason']}")
+
+    tool_case(None, "tools, auto", True)
+    tool_case("required", "tool_choice required", True)
+    tool_case({"type": "function", "function": {"name": "SendAdminMessage"}}, "tool_choice named", True, "SendAdminMessage")
+    tool_case("none", "tool_choice none", False)
     sys.exit(0 if ok else 1)
 
 

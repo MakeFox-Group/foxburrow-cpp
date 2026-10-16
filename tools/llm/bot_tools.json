@@ -1,0 +1,28 @@
+[
+  {"type": "function", "function": {"name": "SearchImageModels",
+    "description": "Helps you find the best image model to meet the user's request.  Use only when one of your default models isn't up for the job or the user specifically asks for it.  Returns suggested models along with descriptions for each model.",
+    "parameters": {"type": "object", "properties": {
+      "keywords": {"type": "array", "description": "A short list of keywords to help the search engine. Can be left null for an extensive search.", "items": {"type": "string", "description": "List element"}}},
+      "required": ["keywords"]}}},
+  {"type": "function", "function": {"name": "SendAdminMessage",
+    "description": "Sends a brief text message to the admin team.  Use SPARINGLY; the admin team is grumpy and will not take kindly to interruptions.",
+    "parameters": {"type": "object", "properties": {
+      "Message": {"type": "string", "description": "Text you wish to send."}},
+      "required": ["Message"]}}},
+  {"type": "function", "function": {"name": "SearchLORAs",
+    "description": "Helps you find a LORA to meet the user's request.",
+    "parameters": {"type": "object", "properties": {
+      "keywords": {"type": "array", "description": "A short list of keywords to help the search engine. Cannot be empty.", "items": {"type": "string", "description": "List element"}}},
+      "required": ["keywords"]}}},
+  {"type": "function", "function": {"name": "GenerateImage",
+    "description": "Generates an image based on a descriptive prompt and optional parameters.",
+    "parameters": {"type": "object", "properties": {
+      "Prompt": {"type": "string", "description": "The prompt describing the image to generate."},
+      "NegativePrompt": {"type": "string", "description": "A negative prompt describing what to avoid in the image."},
+      "Width": {"type": "integer", "description": "Width of the generated image, between 512 and 1024. Default: 640"},
+      "Height": {"type": "integer", "description": "Height of the generated image, between 512 and 1024. Default: 768"},
+      "Model": {"type": "string", "description": "The name of the model to use."},
+      "Quantity": {"type": "integer", "description": "Quantity of images to generate (up to 3 for Premium or Admin users, limit 1 for free users)."},
+      "LORAs": {"type": "array", "description": "An optional list of LORAs to help with image generation.", "items": {"type": "string", "description": "List element"}}},
+      "required": ["Prompt"]}}}
+]

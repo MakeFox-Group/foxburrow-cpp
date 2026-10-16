@@ -11,6 +11,7 @@
 // next prompt chunk of sequences still reading their prompt; a chunk never
 // splits an image's tokens. Logits are taken only where a token is sampled.
 
+#include "foxburrow/gemma4_grammar.hpp"
 #include "foxburrow/gemma4_kv.hpp"
 #include "foxburrow/gemma4_model.hpp"
 #include "foxburrow/gemma4_tokenizer.hpp"
@@ -47,6 +48,9 @@ struct GenerationRequest {
     torch::Tensor image_embeddings;    // bf16 [image tokens, hidden], projected, in prompt order
     std::vector<std::size_t> images_by_reference;
     SamplingParams sampling;
+    // Structured output or tool calls: every token of the answer must keep it
+    // inside this grammar.
+    std::optional<Constraint> constraint;
 };
 
 struct TokenLogprob {
@@ -129,6 +133,7 @@ private:
     // `config.slots` of the page tables is the padding rows' scratch row.
     std::vector<std::unique_ptr<DecodeGraph>> graphs_;
     torch::Tensor g_tokens_, g_positions64_, g_positions_, g_rows_, g_visible_, g_sample_, g_tables_;
+    torch::Tensor bit_shifts_;   // int32 0..31 on the card: unpacks grammar bitmasks
     std::int64_t table_pages_ = 0;
     std::vector<std::int32_t> host_tables_;
     void capture_graphs();
@@ -149,6 +154,9 @@ private:
     StepBatch build_batch(const std::vector<Part>& parts);
     torch::Tensor replay(const std::vector<Part>& decodes);
     torch::Tensor forward(const StepBatch& batch);
+    // The grammar's allowed set for the sequence's next token, computed on
+    // the host while the card runs the step.
+    static void fill_mask(Sequence& s);
     // Sample the sequence's next token from its logits row and deliver it;
     // true when the sequence is finished.
     bool emit(Sequence& s, const torch::Tensor& logits_row);

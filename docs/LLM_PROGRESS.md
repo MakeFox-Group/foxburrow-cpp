@@ -87,8 +87,10 @@ RTX 3090 Ti (the LLM card), GPU 1 the RTX 5070.
 
 `build/foxburrowd --config conf/foxburrow.ini` (local INI, not tracked: the
 3090 Ti pins `gemma-4-26b-heretic`, the id and key the bot used for the vLLM
-stopgap; the 5070 is enabled with no models yet), port 15888, log
-`logs/foxburrowd.log`. Started by hand; a systemd unit is still to do.
+stopgap; the 5070 is enabled with no models yet), port 15888 (opened in the
+VM's firewall; vLLM's 8000 closed), log `logs/foxburrowd.log`. Started by
+hand; a systemd unit is still to do. The test bot's provider row 4 (test DB)
+points at `http://10.0.2.120:15888/api/v1/llm`.
 The LLM loads in about 12 s (13.46 GiB of weights, a 5.20 GiB KV pool of
 8,523 pages, 32 slots, 64K context) and captures five decode graphs in
 0.7 s.
@@ -140,8 +142,61 @@ thinking (reasoning_content plus the answer). Single stream: first token
   and OpenRouter reasoning fields, Gemma tool calls parsed into OpenAI
   `tool_calls`, stop strings applied to content. The LLM card (`pinned =`
   the `[llm] name`) is held out of the image scheduler and owned by the
-  service. Images, `response_format` json and forced `tool_choice` answer
-  400 "not served yet".
+  service. Images answer 400 "not served yet" (step 4).
+
+## Step 3: structured output and tool calls (2026-10-16)
+
+- **xgrammar v0.2.8** (Apache-2.0), fetched at that tag like spdlog and
+  CUTLASS. Only its sources are fetched; its C++ core is built as our own
+  static library (`foxburrow_xgrammar`), because its CMakeLists forces
+  `-Werror -flto` on whatever compiler it meets. Fetched code is exempt
+  from our warnings-as-errors contract, as CUTLASS is.
+- **`gemma4_grammar.{hpp,cpp}`**: two vocabularies of the model's 262,144
+  tokens (0.3 s at load, on the host while the weights are read):
+  - for response formats, the special tokens are empty strings, which
+    xgrammar never allows, so a JSON answer cannot contain `<|turn>` as a
+    token;
+  - for tool calls, which Gemma writes with special tokens, those tokens get
+    private-use text no grammar of ours allows as characters, and the
+    grammar names them by id (`Token(52)` for `<|"|>`).
+- **`response_format`**: `json_object` (vLLM's `{"type": "object"}`) and
+  `json_schema` (any whitespace, strict, properties in schema order, as
+  vLLM's xgrammar backend does). With thinking on, the thought channel may
+  come first, unconstrained; the grammar starts after `<channel|>`. A schema
+  xgrammar cannot compile is refused with 400 and xgrammar's reason.
+- **Strong tool calls** (§5.6): our converter writes each tool's parameter
+  schema as EBNF in Gemma's call syntax (bare keys in the template's
+  dictsort order, required keys enforced, optional ones skippable, no extra
+  keys for declared objects; `<|"|>` strings, numbers, booleans, null,
+  arrays with min/max items, enums, const, anyOf/oneOf, type lists, nested
+  objects). `auto` is `TokenTagDispatch((48, call))`: text is free until the
+  model opens `<|tool_call>`, then name and arguments are held to the
+  tools. `required`: one or more calls, a thought channel allowed first; a
+  named function: exactly one call of it; `none`: neither `<|tool_call>` nor
+  `<|tool_response>`. `$ref`, `allOf`, `not`, `if`, `patternProperties` and
+  `prefixItems` are refused with 400, never silently under-constrained.
+- **Engine**: one matcher per constrained sequence; its mask is filled on
+  the host while the card runs the step and applied before sampling (the
+  log-probabilities reported are the model's own, unmasked). A token the
+  grammar then refuses fails the request loudly.
+- **Verified:** `gemma4_grammar_check` (no card): 27 cases on real token
+  sequences with the bot's four tools (`tools/llm/bot_tools.json`): correct
+  calls, two calls, thinking first; JSON-style quotes, unknown tool, missing
+  required key, out-of-order key, unknown key, string for an integer, a
+  special token inside a string, a second call under a named choice, a call
+  or `<|tool_response>` under `none` all refused; json_schema and
+  json_object accept and refuse correctly. Masks take 6-45 µs per token;
+  the four tool grammars compile in 0.18 s. Through the HTTP API
+  (`gemma4_endpoint_smoke.py`): the bot's prompt-assist schema greedy,
+  sampled and after thinking; json_object; a bad schema 400; the bot's
+  tools under auto, required, named and none.
+
+  ```
+  ninja-build -C build gemma4_grammar_check
+  build/gemma4_grammar_check ~/models/gemma4-26b-qat-heretic-w4g32 tools/llm/bot_tools.json
+  ```
+- Not yet: jump-forward decoding (§5.6), and the mask fill overlapped on a
+  worker thread for many constrained sequences in one step.
 
 ## Open items
 

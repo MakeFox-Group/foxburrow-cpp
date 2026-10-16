@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <optional>
 #include <string>
 
 namespace foxburrow {
@@ -89,6 +90,7 @@ struct ChatRequest {
     bool stream = false;
     bool include_usage = false;
     std::string model;
+    std::optional<gemma4::Constraint> constraint;   // response_format, or the tool-call grammar
 };
 
 [[noreturn]] void bad_request(const std::string& what) { throw std::invalid_argument(what); }
@@ -148,13 +150,48 @@ ChatRequest parse_chat(const Json& body, LlmService& service) {
     r.model = body.value("model", service.settings().name);
     if (r.model != service.settings().name) throw std::out_of_range("model '" + r.model + "' is not served here");
     if (body.contains("n") && body["n"] != 1) bad_request("only n = 1 is supported");
-    if (body.contains("response_format") && body["response_format"].is_object()
-        && body["response_format"].value("type", std::string("text")) != "text")
-        throw std::domain_error("response_format json_object/json_schema is not served by this burrow yet");
-    if (body.contains("tool_choice")) {
+    const bool thinking = thinking_requested(body);
+    if (body.contains("response_format") && !body["response_format"].is_null()) {
+        const auto& rf = body["response_format"];
+        if (!rf.is_object() || !rf.contains("type") || !rf["type"].is_string())
+            bad_request("response_format must be an object with a type");
+        const auto type = rf["type"].get<std::string>();
+        if (type == "json_object") {
+            r.constraint = service.grammar().json_object(thinking);
+        } else if (type == "json_schema") {
+            if (!rf.contains("json_schema") || !rf["json_schema"].is_object() || !rf["json_schema"].contains("schema")
+                || !rf["json_schema"]["schema"].is_object())
+                bad_request("response_format json_schema needs a json_schema.schema object");
+            // In the client's key order: properties are generated in schema order.
+            r.constraint = service.grammar().json_schema(dump(rf["json_schema"]["schema"]), thinking);
+        } else if (type != "text") {
+            bad_request("response_format type '" + type + "' is not supported");
+        }
+    }
+    // Tool calls: once the model opens a call, its name and arguments are held
+    // to the declared tools (§5.6), so a malformed call cannot be produced.
+    const bool have_tools = body.contains("tools") && body["tools"].is_array() && !body["tools"].empty();
+    auto choice = gemma4::ToolChoice::Auto;
+    std::string only;
+    if (body.contains("tool_choice") && !body["tool_choice"].is_null()) {
         const auto& tc = body["tool_choice"];
-        if (!(tc.is_string() && (tc == "auto" || tc == "none")))
-            throw std::domain_error("tool_choice other than auto/none is not served by this burrow yet");
+        if (tc == "none") {
+            choice = gemma4::ToolChoice::None;
+        } else if (tc == "required") {
+            choice = gemma4::ToolChoice::Required;
+        } else if (tc.is_object() && tc.contains("function") && tc["function"].is_object()
+                   && tc["function"].contains("name") && tc["function"]["name"].is_string()) {
+            choice = gemma4::ToolChoice::Required;
+            only = tc["function"]["name"].get<std::string>();
+        } else if (tc != "auto") {
+            bad_request("tool_choice must be auto, none, required or {\"type\": \"function\", \"function\": {\"name\": ...}}");
+        }
+    }
+    if (choice == gemma4::ToolChoice::Required && !have_tools) bad_request("tool_choice requires tools");
+    if (r.constraint) {
+        if (choice == gemma4::ToolChoice::Required) bad_request("response_format and a required tool call cannot both apply");
+    } else if (have_tools || choice == gemma4::ToolChoice::None) {
+        r.constraint = service.grammar().tool_calls(have_tools ? body["tools"] : Json::array(), choice, only);
     }
     r.prompt = service.tokenizer().encode(render(body, service));
 
@@ -387,15 +424,17 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         }
         // Finished.
         auto tail = parser.finish();
-        if (!stops.hit) tail.content = tail.content + "";
         if (!deliver(tail, nullptr)) return false;
         if (!stops.hit) {
             const auto rest = stops.finish();
             content += rest;
             if (sse && !rest.empty() && !chunk({{"content", rest}}, Json(), nullptr)) return false;
         }
+        // "tool_calls" exactly when the reply carries calls: <|tool_response>
+        // after no call (or after a malformed one, kept as content) is a stop.
         std::string finish = event->finish_reason;
         if (!calls.empty()) finish = "tool_calls";
+        else if (finish == "tool_calls") finish = "stop";
         const auto usage = usage_json(*event, reasoning_tokens);
         if (sse) {
             if (!chunk(Json::object(), finish, nullptr)) return false;
@@ -506,6 +545,7 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
             gemma4::GenerationRequest gen;
             gen.prompt = chat.prompt;
             gen.sampling = chat.sampling;
+            gen.constraint = chat.constraint;
             auto submitted = service->engine().submit(std::move(gen));
             if (submitted.refusal == gemma4::Refusal::ImageMissing) {
                 Json missing = Json::array();

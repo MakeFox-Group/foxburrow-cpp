@@ -13,6 +13,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <limits>
 #include <random>
 #include <stdexcept>
 
@@ -53,6 +54,15 @@ struct Engine::Sequence {
     Gemma4Tokenizer::StreamDecoder decoder;
     std::string held;                   // text kept back while it may begin a stop string
     std::int64_t generated = 0;
+
+    // Structured output and tool calls (§5.6). MayThink: the first token may
+    // open the thought channel instead of starting the answer; Thinking:
+    // inside the channel, nothing is masked; On: every token is masked by the
+    // grammar.
+    enum class Grammar { Off, MayThink, Thinking, On } grammar = Grammar::Off;
+    std::optional<xgrammar::GrammarMatcher> matcher;
+    std::vector<std::int32_t> mask;     // the next token's allowed set, one bit per token
+    bool masked = false;                // `mask` applies to this step's sample
 
     Sequence(const Gemma4Tokenizer& tok) : decoder(tok, false) {}
 };
@@ -106,6 +116,7 @@ Engine::Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineC
         std::fill_n(host_tables_.begin() + static_cast<std::ptrdiff_t>((g * rows + config_.slots) * table_pages_),
                     table_pages_, static_cast<std::int32_t>(config_.pages));
     g_tables_ = torch::from_blob(host_tables_.data(), {kGroups, rows, table_pages_}, torch::kInt32).to(device);
+    bit_shifts_ = torch::arange(32, i32);
 
     thread_ = std::thread([this] { loop(); });
     // Serve only once the decode graphs exist (or failed and are skipped).
@@ -142,6 +153,12 @@ Engine::Submitted Engine::submit(GenerationRequest request) {
     s->sampling = std::move(request.sampling);
     s->sampling.max_tokens = max_new;
     s->rng.seed(s->sampling.seed ? *s->sampling.seed : std::random_device{}());
+    if (request.constraint) {
+        const auto& c = *request.constraint;
+        s->matcher.emplace(c.grammar, std::vector<int>(c.stop_tokens.begin(), c.stop_tokens.end()));
+        s->mask.assign(static_cast<std::size_t>(GrammarCompiler::bitmask_words()), 0);
+        s->grammar = c.thought_first ? Sequence::Grammar::MayThink : Sequence::Grammar::On;
+    }
     result.stream = s->stream;
     {
         std::lock_guard lock(mu_);
@@ -257,6 +274,9 @@ bool Engine::step() {
     torch::Tensor decode_logits, chunk_logits;
     if (!decodes.empty()) decode_logits = replay(decodes);
     if (!chunks.empty()) chunk_logits = forward(build_batch(chunks));
+    // The card is running the step: compute the grammar masks meanwhile.
+    for (const auto& p : parts)
+        if (p.sample) fill_mask(*p.s);
 
     std::vector<Sequence*> finished;
     auto finish_parts = [&](const std::vector<Part>& done, const torch::Tensor& logits) {
@@ -484,11 +504,44 @@ torch::Tensor Engine::forward(const StepBatch& b) {
     return ops::logits(w_, hidden);
 }
 
-bool Engine::emit(Sequence& s, const torch::Tensor& logits_row) {
+void Engine::fill_mask(Sequence& s) {
+    s.masked = false;
+    if (s.grammar == Sequence::Grammar::Off || s.grammar == Sequence::Grammar::Thinking) return;
+    std::int64_t shape[1] = {static_cast<std::int64_t>(s.mask.size())};
+    DLTensor bitmask{};
+    bitmask.data = s.mask.data();
+    bitmask.device = DLDevice{kDLCPU, 0};
+    bitmask.ndim = 1;
+    bitmask.dtype = xgrammar::GetBitmaskDLType();
+    bitmask.shape = shape;
+    s.masked = s.matcher->FillNextTokenBitmask(&bitmask);
+    // The answer may instead begin with the thought channel.
+    if (s.masked && s.grammar == Sequence::Grammar::MayThink)
+        s.mask[kChannel / 32] = static_cast<std::int32_t>(static_cast<std::uint32_t>(s.mask[kChannel / 32]) | (1u << (kChannel % 32)));
+}
+
+bool Engine::emit(Sequence& s, const torch::Tensor& unmasked_row) {
     const auto& p = s.sampling;
     TokenLogprob lp;
     torch::Tensor logprobs;
-    if (p.logprobs) logprobs = torch::log_softmax(logits_row, -1);
+    // Log-probabilities are the model's own, before any grammar mask.
+    if (p.logprobs) logprobs = torch::log_softmax(unmasked_row, -1);
+
+    auto logits_row = unmasked_row;
+    if (s.masked) {
+        if (std::all_of(s.mask.begin(), s.mask.end(), [](std::int32_t w) { return w == 0; })) {
+            GenerationEvent failed;
+            failed.kind = GenerationEvent::Kind::Failed;
+            failed.error = "structured output: the grammar allows no next token";
+            s.stream->push(std::move(failed));
+            return true;
+        }
+        const auto words = static_cast<std::int64_t>(s.mask.size());
+        const auto bits = torch::from_blob(s.mask.data(), {words}, torch::kInt32).to(unmasked_row.device());
+        const auto allowed = bits.unsqueeze(1).bitwise_right_shift(bit_shifts_).bitwise_and(1)
+                                 .flatten().narrow(0, 0, unmasked_row.size(0)).to(torch::kBool);
+        logits_row = unmasked_row.masked_fill(allowed.logical_not(), -std::numeric_limits<float>::infinity());
+    }
 
     std::int32_t token;
     if (p.temperature <= 0.0) {
@@ -506,10 +559,14 @@ bool Engine::emit(Sequence& s, const torch::Tensor& logits_row) {
             std::int64_t n = 0;
             while (n < k && (n == 0 || kept < p.top_p)) kept += pr[n++];
             double u = uniform(s.rng) * kept, acc = 0;
-            std::int64_t pick = n - 1;
+            // Should rounding carry u past the last bucket, the last token with
+            // any probability is taken, never one the grammar masked out.
+            std::int64_t pick = 0;
             for (std::int64_t i = 0; i < n; ++i) {
+                if (pr[i] <= 0) continue;
+                pick = i;
                 acc += pr[i];
-                if (u < acc) { pick = i; break; }
+                if (u < acc) break;
             }
             token = static_cast<std::int32_t>(idx[pick].item<std::int64_t>());
         } else {
@@ -531,6 +588,31 @@ bool Engine::emit(Sequence& s, const torch::Tensor& logits_row) {
             for (std::int64_t j = 0; j < v.size(0); ++j)
                 lp.top.emplace_back(static_cast<std::int32_t>(i[j].item<std::int64_t>()), v[j].item<float>());
         }
+    }
+
+    switch (s.grammar) {
+        case Sequence::Grammar::MayThink:
+            if (token == kChannel) {
+                s.grammar = Sequence::Grammar::Thinking;
+                break;
+            }
+            s.grammar = Sequence::Grammar::On;
+            [[fallthrough]];
+        case Sequence::Grammar::On:
+            if (!s.matcher->AcceptToken(token)) {
+                // Sampled from inside the mask, so this is the grammar engine's defect.
+                GenerationEvent failed;
+                failed.kind = GenerationEvent::Kind::Failed;
+                failed.error = "structured output: the grammar refused token " + std::to_string(token) + " it had allowed";
+                s.stream->push(std::move(failed));
+                return true;
+            }
+            break;
+        case Sequence::Grammar::Thinking:
+            if (token == kChannelEnd) s.grammar = Sequence::Grammar::On;
+            break;
+        case Sequence::Grammar::Off:
+            break;
     }
 
     s.tokens.push_back(token);

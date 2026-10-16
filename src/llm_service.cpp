@@ -9,6 +9,7 @@
 #include <spdlog/spdlog.h>
 
 #include <chrono>
+#include <future>
 
 namespace foxburrow {
 
@@ -29,6 +30,7 @@ void LlmService::stop() {
     if (g_service->loader_.joinable()) g_service->loader_.join();
     g_service->engine_.reset();
     g_service->weights_.reset();
+    g_service->grammar_.reset();
     g_service.reset();
 }
 
@@ -42,8 +44,12 @@ void LlmService::load() {
         const c10::cuda::CUDAGuard guard(device);
         spdlog::info("llm: loading '{}' from {} onto cuda:{}", settings_.name, settings_.dir.string(), settings_.cuda_index);
         tokenizer_ = std::make_unique<Gemma4Tokenizer>(Gemma4Tokenizer::load(settings_.dir / "tokenizer.json"));
+        // The grammar compiler's vocabulary is prepared on the host while the
+        // weights are read onto the card.
+        auto grammar = std::async(std::launch::async, [&] { return std::make_unique<gemma4::GrammarCompiler>(*tokenizer_); });
         weights_ = std::make_unique<gemma4::Weights>(gemma4::load_gemma4_weights_direct(settings_.dir, device));
         c10::cuda::CUDACachingAllocator::emptyCache();
+        grammar_ = grammar.get();
 
         // The KV pool is what the card has left once the weights are on it,
         // less the working set of one full step (activations, dequantised

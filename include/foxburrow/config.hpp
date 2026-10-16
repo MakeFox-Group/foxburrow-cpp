@@ -881,6 +881,12 @@ struct MinimaxH3Config_ {
     std::string upscaler = "upscaler/h3_clean_latent_upscaler_film_epoch200.safetensors";
     int    refine_steps = 8;
     double refine_sigma = 0.9;
+    // [minimax_h3] two_pass_above_pixels -- a request that names no pass count
+    // renders in two passes above this many output pixels. Owner 2026-10-16:
+    // MEDIUM (about 1.03 MP) two-pass, SMALL (about 0.29 MP) never; a 10 s
+    // MEDIUM clip took 311 s one-pass. Above the single-pass area (768x1344)
+    // every request is two-pass whatever this says.
+    double two_pass_above_pixels = 768.0 * 1024.0;
 
     // [minimax_h3] fbcache — First-Block-Cache step skipping for the DiT.
     //

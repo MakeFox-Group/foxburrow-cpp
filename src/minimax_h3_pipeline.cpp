@@ -385,8 +385,11 @@ int64_t MinimaxH3Pipeline::latent_frames(int frames) {
 }
 
 bool MinimaxH3Pipeline::two_pass_for(const GenerateParams& req) {
+    // By size: above [minimax_h3] two_pass_above_pixels, and always above
+    // the single-pass area.
+    const double above = std::min(runtime_tuning().h3_two_pass_above_pixels, kSinglePassPixels);
     return req.passes == 2 || (req.passes == 0 &&
-           static_cast<double>(req.width) * static_cast<double>(req.height) > kSinglePassPixels);
+           static_cast<double>(req.width) * static_cast<double>(req.height) > above);
 }
 
 MinimaxH3Pipeline::Geometry

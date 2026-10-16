@@ -1264,6 +1264,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             throw std::runtime_error("minimax_h3.refine_steps must be >= 1");
         if (!(c.minimax_h3.refine_sigma > 0.0 && c.minimax_h3.refine_sigma < 1.0))
             throw std::runtime_error("minimax_h3.refine_sigma must be above 0 and below 1");
+        c.minimax_h3.two_pass_above_pixels =
+            get_or<double>(*s, "two_pass_above_pixels", c.minimax_h3.two_pass_above_pixels);
+        if (!(c.minimax_h3.two_pass_above_pixels > 0.0))
+            throw std::runtime_error("minimax_h3.two_pass_above_pixels must be above 0");
         c.minimax_h3.text_cache_entries =
             get_or<int>(*s, "text_cache_entries", c.minimax_h3.text_cache_entries);
         if (c.minimax_h3.text_cache_entries < 0)

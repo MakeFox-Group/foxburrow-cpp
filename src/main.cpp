@@ -1119,6 +1119,7 @@ int main(int argc, char** argv) {
             rt.h3_upscaler                  = ini.minimax_h3.upscaler;
             rt.h3_refine_steps              = ini.minimax_h3.refine_steps;
             rt.h3_refine_sigma              = ini.minimax_h3.refine_sigma;
+            rt.h3_two_pass_above_pixels     = ini.minimax_h3.two_pass_above_pixels;
             rt.ltx_sage                     = ini.ltx.sage;
             rt.ltx_eta                      = ini.ltx.eta;
             rt.ltx_audio                    = ini.ltx.audio;

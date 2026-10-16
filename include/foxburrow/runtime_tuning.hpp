@@ -221,6 +221,7 @@ struct RuntimeTuning {
     std::string h3_upscaler = "upscaler/h3_clean_latent_upscaler_film_epoch200.safetensors";
     int    h3_refine_steps = 8;
     double h3_refine_sigma = 0.9;
+    double h3_two_pass_above_pixels = 768.0 * 1024.0;
     // Whether a request for `model` runs Veda. A model is named as the request
     // names it; a trailing ".safetensors" on either side is not part of it.
     bool h3_veda_for(const std::string& model) const {

@@ -34,11 +34,15 @@ its `config.json`, `processor_config.json` and `tokenizer.json`.
 - **Structured output uses xgrammar** until we design our own engine.
 - **The queue type is `EMBED`.** The schema changes in §6.5 are agreed.
 - **Images per message stay at 4.**
-- **Raw images at the LLM endpoint:**
-  - If that burrow has an encoder card defined, it encodes them there.
-  - If it has none, the request is rejected.
-  - The encode waits behind whatever that card is already processing, unless
-    it fits and finishes in parallel without interrupting the current job.
+- **Raw images at the LLM endpoint** (ordinary OpenAI `image_url` parts, so
+  the endpoint serves any OpenAI client; owner, 2026-10-16, superseding the
+  earlier "waits behind the card" rule):
+  - They are encoded on any card of that burrow that can run EMBED, never on
+    the LLM card; several images spread over the cards that can take them.
+  - That card **finishes the request it is processing, then takes exclusive
+    use: it runs only EMBED jobs until every pending EMBED is finished**, and
+    only then returns to its other work.
+  - If the burrow has no card that can run EMBED, the request is rejected.
 - **Context: 64K**, adjustable in INI per card. The bot routes each
   conversation to whichever LLM card can handle it (§4.4).
 - **The old captioning/VLM code is removed** ("never worked right"). The
@@ -794,13 +798,19 @@ each read and write (`SocketDeadline`).
      §4.2). The burrow decodes and hashes them as they arrive, checks shape,
      dtype and encoder identity, and frees them once that request's prompt has
      been read.
-   - **Raw image** (fallback, when the bot has no encoding yet), owner rule:
-     - It is encoded on this burrow's encoder card if one is defined (the 5070
-       on maltose-gpuvm), never on the `llm` card.
-     - With no encoder card the request is rejected (400 `no_encoder`).
-     - The encode is an ordinary `embed` job on that card. It waits behind
-       whatever the card is running, unless its plan fits and runs in
-       parallel without interrupting that work.
+   - **Raw image** (an ordinary OpenAI `image_url` data URL, from any client,
+     or the bot's fallback when it has no encoding yet), owner rule
+     (2026-10-16):
+     - It is encoded on any card of this burrow that can run EMBED (the 5070
+       on maltose-gpuvm), never on the `llm` card. A request's images spread
+       over every such card.
+     - The encode is an ordinary `embed` job. The chosen card **finishes the
+       request it is processing, then is held exclusively for EMBED: it starts
+       nothing else until every pending EMBED on it is finished** (the bot's
+       queued EMBEDs that arrive meanwhile run in that window too), and only
+       then returns to its other work.
+     - With no card that can run EMBED the request is rejected (400
+       `no_encoder`).
      - Its token count is known before encoding (from the image size and
        `max_soft_tokens`), so admission does not wait for it.
 3. Render the chat template and tokenize; image placeholders are expanded to
@@ -1307,7 +1317,9 @@ The encode stage is placed like an SDXL stage:
     - `ovp_cold` defaults to 0, so a card where the tower is not resident takes
       it only on an idle lane. The bot therefore prefers burrows with the tower
       warm (carbohydrate).
-  - This is also the owner's raw-image rule of §4.3.
+  - Raw images at the LLM endpoint go further (§4.3, owner 2026-10-16): the
+    card finishes its current request, then runs only EMBED until none is
+    pending.
   - **Video:** EMBED is exactly the same kind of job as SDXL, bgremove and
     upscale (owner). It gets no rule of its own: like bgremove and upscale it
     is not an image family (`family_is_image`, `model_family.hpp:65-69`), so

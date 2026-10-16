@@ -530,10 +530,21 @@ standardisation parameters) + `max_soft_tokens` and processor version.
     what the job produces (an image embedding, sent to the LLM as
     `image_embeds`), and it can't be confused with video encoding (NVENC),
     which "ENCODE" would be.
-  - It goes in `QueueType` (`FoxQueue.cs:45-59`) and is dispatched to the
-    least-loaded burrow card permitted to embed.
-  - TAG itself never makes queue rows (it uses a direct path), so whether
-    EMBED is a direct submit or a pull-dispatched queue row is decision A.9 A.
+  - It goes in `QueueType` (`FoxQueue.cs:45-59`).
+  - **EMBED is pull-dispatched like BGREMOVE, not like tagging (owner,
+    2026-10-16):**
+    - a `queue` row per encode;
+    - a `claim` with the bot's job id and `attempt_epoch`;
+    - the binary image payload (`needsBinary`, as BGREMOVE does in the claim
+      builder, `bot:FoxBurrowWorker.cs:~5880-6018`);
+    - retries and reassignment like any queued job, timed in `queue_stages`.
+  - The result comes back on the claim path's `result_ready` text + binary
+    pair, with the embedding's metadata in the new `JobResult` meta (A.1).
+  - **Priority:** the bot orders EMBED rows ahead of other work in its
+    dispatch, and sends each with a near-zero `urgency_budget_ms`, so the
+    burrow sorts it first (§6A.1). The goal is a wait under 3 s.
+  - **In practice carbohydrate becomes the EMBED worker** and handles about 99%
+    of them, keeping the tower resident there.
   - Optional fan-out: one conversation's images go to several burrows at once,
     by a setting.
   - Queue-table access goes through `FoxQueue` only.
@@ -662,12 +673,34 @@ The encode stage is placed like an SDXL stage:
     slots configured** (`parallel_stages` > 1), within its combined plans
     (REQUIREMENTS 21), under its own `max_parallel` type cap (`embed`,
     `gpu.hpp:462-473`).
-  - On a single-slot card it waits its turn like any job: the smaller 12 GB
-    cards struggle to do useful work with one task, and EMBED must not make
-    that worse.
-  - Today's lane gate does not fully give this: an EMBED stage could still run
-    in another job's gap between stages (Appendix A.4, decision A.9 B).
-  - This is the owner's raw-image rule of §4.3 as well.
+  - **Waiting (owner, 2026-10-16).**
+    - EMBED never interrupts the scheduler's natural order: it never preempts
+      a running stage.
+    - It never waits long either. The burrow accepts it into an
+      **overprovision slot** when no lane is idle: the existing per-lane
+      `ovp_resident` / `ovp_cold` budget that the accept gate adds on top of
+      idle lanes (`http_server.cpp:423-468`; `[defaults]
+      overprovision_resident/cold`).
+    - It is then **the next stage that card runs**, at the next stage
+      boundary, ahead of other queued work, including like-kind work for the
+      SDXL model already resident there.
+    - Its switch is priced like any model switch: tower upload plus eviction,
+      bytes × heat.
+    - **Target: an EMBED waits under 3 s.**
+  - **How the existing machinery gives that:**
+    - the bot sends a near-zero `urgency_budget_ms`, so the stage is in the
+      forcing phase from its first pass and sorts first (stable sort by
+      `urgency.force`, then bonus + wait, `scheduler_driver.cpp` tick);
+    - the lane gate still keeps it from preempting.
+    - `ovp_cold` defaults to 0, so a card where the tower is not resident takes
+      it only on an idle lane. The bot therefore prefers burrows with the tower
+      warm (carbohydrate).
+  - This is also the owner's raw-image rule of §4.3.
+  - **Video:** EMBED is exactly the same kind of job as SDXL, bgremove and
+    upscale (owner). It gets no rule of its own: like bgremove and upscale it
+    is not an image family (`family_is_image`, `model_family.hpp:65-69`), so
+    it may share a card with video when a lane and its memory are free, unless
+    that card's `max_parallel` says otherwise.
 - **Output.** Copied off the card through the pinned staging ring's
   device-to-host path (`PinnedStagingRing::copy_d2h`, `pinned_staging.cpp:487`)
   and returned as one binary WebSocket frame.
@@ -1196,32 +1229,42 @@ enforces, and the **new API** this design needs. Statements marked
 - **"Overlap only on cards with parallel slots" is already how the lane gate
   works.** One stage per lane; sibling lanes overlap under their combined
   claims.
-- **On a one-lane card, an EMBED stage can run in another job's gap between
-  two stages,** because placement checks only whether the lane is busy, not
-  job reservations. That delays the other job's next stage by the length of
-  the encode (owner decision B).
-- **`embed` is neither an image family nor video, so nothing stops it running
-  beside video** (H3/LTX on a 5090) when lanes are free. Only
+- **Stage boundaries are where EMBED goes next.** Placement checks only
+  whether the lane is busy, not job reservations, so a queued EMBED takes the
+  lane at the next stage boundary, including between two stages of another
+  job. That is the owner's rule (A.9 B): next at a natural boundary, never
+  preempting.
+- **`embed` is neither an image family nor video,** exactly like bgremove and
+  upscale, so it may run beside video when a lane and memory are free. Only
   `max_parallel embed`, training ownership and tagger-first constrain it
-  (owner decision C).
+  (A.9 C: intended).
+- **The main-lane cap on `claim`** (`http_server.cpp:2788-2797`) refuses with
+  `retry_after_ms = 5000`. A refused EMBED would therefore wait at least 5 s,
+  against the 3 s target. The bot must send EMBED only where the advert shows
+  an idle lane or overprovision room, and the accept gate must count EMBED
+  inside the overprovision budget.
 
 **New API**
 - **Burrow:**
   - the `embed` capability in `slot_capabilities`; `job_kinds.embed`;
     `slot_openings` and `live_lane_counts` cases; the encoder model group in
     `models_available`;
-  - a `submit_embed` branch: refuse with `wont_fit` when no permitted encoder
-    card exists, as `tagging_available` does (and a `claim` branch, if pull
-    dispatch is chosen);
+  - an `embed` branch in `ws_handle_claim` (pull dispatch, A.9 A): refuse with
+    `wont_fit` when no permitted encoder card exists; accept into an idle lane
+    or an overprovision slot;
   - an `llm[]` status array built like `build_taggers_json` (§4.4: the context
     limit, free blocks, free slots, block layout);
   - LLM cards excluded from every lane and capability advert (§4.1).
 - **Bot:**
   - `JobKindEmbed` and `CanRunJobKind("embed")`;
   - a parser for `llm[]`;
-  - **a req_id-keyed binary result waiter** that sends `result_ack` with the
-    `result_token`;
-  - the dispatch path chosen in decision A.
+  - `QueueType.EMBED` (appended last) and
+    `GetBurrowCapabilityForType(EMBED) → "embed"`;
+  - an EMBED case in the claim builder (`needsBinary`, like BGREMOVE), sent
+    first in dispatch order with a near-zero `urgency_budget_ms`, only to
+    burrows advertising an idle lane or overprovision room for `embed`;
+  - reading the result's metadata (shape, dtype, encoder identity) from
+    `result_ready` into the RAM encoding cache (§6.4).
 
 ### A.5 Sharing an LLM card with video later
 
@@ -1315,20 +1358,20 @@ paged fp8_e5m2 attention for prompt reads and decode), each with:
     database replayed through `/api/v1/llm/chat/completions` at production
     concurrency, measuring §3's numbers and the refusals.
 
-### A.9 Decisions this reference raised
+### A.9 Decisions this reference raised (all answered, 2026-10-16)
 
-- **A. How the bot dispatches EMBED.** TAG uses no queue rows (direct
-  `submit_tag`), so "dispatched like TAG" and a `queue.type` value pull in
-  different directions.
-  - **Direct `submit_embed`:** the burrow still queues it as an ordinary job
-    with tier, urgency and eviction pricing; no DB row per image, no claim
-    round trip.
-  - **Pull `claim` with a queue row,** like BGREMOVE: durable, retried, and
-    timed in `queue_stages`.
-  - Recommended: direct. Encodings are disposable (re-encode on a miss), and
-    a conversation is waiting.
-- **B. One-lane cards.** Let EMBED use another job's gap between stages (as
-  every kind can today), or gate EMBED behind other jobs' reservations on
-  one-lane cards (owner rule: "wait behind any other work").
-- **C. EMBED beside video.** Allowed today by omission. Recommended: not
-  beside video, to protect video's acceptance timings (REQUIREMENTS 35).
+- **A. Dispatch:** EMBED is pull-dispatched with queue rows like BGREMOVE,
+  not a direct path like tagging (§6.3).
+  - Needed: the `claim` branch in `ws_handle_claim`, and the bot's claim
+    builder case.
+  - The `queue.type` value `EMBED` stays.
+  - The direct-path binary waiter is not needed.
+- **B. Waiting:**
+  - an overprovision slot, then the next stage on its card at the next stage
+    boundary, ahead of like-kind work;
+  - never preempting;
+  - switch pricing as for any model switch;
+  - a target wait under 3 s;
+  - carbohydrate as the EMBED worker (§6A.1).
+  - The bot sends a near-zero `urgency_budget_ms` and orders EMBED first.
+- **C. Video:** no special rule. The same as bgremove and upscale (§6A.1).

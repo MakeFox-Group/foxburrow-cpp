@@ -42,6 +42,7 @@
 #include "foxburrow/train_state.hpp"
 #include "foxburrow/train_job.hpp"
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/dit_fit_record.hpp"
 #include "foxburrow/lora_bake.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/model_loader_gate.hpp"
@@ -2633,6 +2634,9 @@ int main(int argc, char** argv) {
                 dispatcher.reload_gpu_policy(new_ini);
                 applied.push_back("gpu.policy");
                 applied.push_back("gpu.max_parallel");
+                // (what was learned of which video DiTs never fit which card
+                // was learned under the old policy)
+                foxburrow::forget_dit_fits();
                 spdlog::info("config reload from '{}': {} key(s) applied",
                              ini_path, applied.size());
             } catch (const std::exception& e) {

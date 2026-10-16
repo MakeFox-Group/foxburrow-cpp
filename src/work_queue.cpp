@@ -1256,11 +1256,13 @@ std::size_t WorkQueue::reap_terminal(std::chrono::seconds ttl) {
 // re-create the failure this exists to prevent.
 constexpr std::chrono::seconds kStallRunningStageFloor{1800};
 
-// The gap bound of a video job with no stage running. Such a job is almost
-// always queued behind another video on the only cards that run video, and
-// that wait is the queue's, not a wedge: two long H3 renders and the shortest-
-// video-first handicap (at most ten minutes, owner 2026-10-16) can rightly
-// keep it waiting that long. Still a bound: a wedged video is caught.
+// The gap bound of a video job with no stage running and one Ready, waiting to
+// be placed. Such a job is almost always queued behind another video on the
+// only cards that run video, and that wait is the queue's, not a wedge: two
+// long H3 renders ahead of it can rightly keep it waiting that long. Still a
+// bound. A
+// video with no stage Ready (one whose next stage was never released, say)
+// keeps the configured gap.
 constexpr std::chrono::seconds kStallQueuedVideoGap{1200};
 
 std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
@@ -1328,7 +1330,7 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
             std::chrono::steady_clock::time_point newest_stage_start{};
             std::chrono::steady_clock::time_point last_transition{};
             std::string  running_op;
-            bool any_stage_ran = false, have_running = false;
+            bool any_stage_ran = false, have_running = false, any_ready = false;
             if (auto sit = stages_by_job_.find(id); sit != stages_by_job_.end()) {
                 for (const auto& sid : sit->second) {
                     auto s = stages_.find(sid);
@@ -1338,6 +1340,7 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
                     if (s->second.started_at > last_transition)
                         last_transition = s->second.started_at;
                     if (s->second.started_at != std::chrono::steady_clock::time_point{}) any_stage_ran = true;
+                    if (s->second.stage->state() == StageState::Ready) any_ready = true;
                     if (s->second.stage->state() == StageState::Running
                         && s->second.started_at != std::chrono::steady_clock::time_point{}
                         && (!have_running || s->second.started_at < newest_stage_start)) {
@@ -1402,7 +1405,7 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
                 if (start == std::chrono::steady_clock::time_point{}) start = t.submitted_at;
                 if (start == std::chrono::steady_clock::time_point{}) continue;  // unstamped
             }
-            if (!have_running) {
+            if (!have_running && any_ready) {
                 if (const auto* generate = dynamic_cast<const GenerateJob*>(job.get());
                     generate && family_is_video(generate->family()))
                     effective = std::max(effective, kStallQueuedVideoGap);

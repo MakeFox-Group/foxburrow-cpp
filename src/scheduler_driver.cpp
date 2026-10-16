@@ -451,13 +451,19 @@ void SchedulerDriver::reconcile_embed_exclusive(WorkQueue& wq) {
             embed_hold_card_.erase(existing);
         }
         // A new hold: the card that can start soonest, so the conversation
-        // waits least and the fewest jobs are kept off a card: one with no
-        // other job reserved on it, then the one with the tower already on
-        // it, then the fewest holds, then the larger card.
+        // waits least and the fewest jobs are kept off a card: one not draining
+        // for video (a hold there holds the video back too), then one with no
+        // other job reserved on it, then the one with the tower already on it,
+        // then the fewest holds, then the larger card.
         Gpu* best = nullptr;
         for (auto* card : gpus.all()) {
             if (!eligible(*card)) continue;
             if (!best) { best = card; continue; }
+            const bool calm = !card->video_demanded(), calm_best = !best->video_demanded();
+            if (calm != calm_best) {
+                if (calm) best = card;
+                continue;
+            }
             const bool free = card->job_reservation_count() == 0, free_best = best->job_reservation_count() == 0;
             const bool r = resident(*card), rb = resident(*best);
             const auto load = held[card->cuda_index()], load_best = held[best->cuda_index()];

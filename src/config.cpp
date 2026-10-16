@@ -1400,6 +1400,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         for (const auto& t : split_csv(get_or<std::string>(s, "resident_stages", "")))
             g.resident_stages.insert(t);
         for (const auto& t : split_csv(get_or<std::string>(s, "stream_when_best", ""))) {
+            // (the stages whose streamed plans are gated: ltx_resource_plan.cpp)
+            if (t != "ltx_dit_sample")
+                throw std::runtime_error("[" + name + "] stream_when_best names '" + t
+                    + "': only ltx_dit_sample can stream when best");
             if (g.resident_stages.count(t))
                 throw std::runtime_error("[" + name + "] names '" + t
                     + "' in both resident_stages and stream_when_best");

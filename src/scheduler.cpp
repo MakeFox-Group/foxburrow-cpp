@@ -70,25 +70,40 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
             if (allowed(lane)) return true;
         return false;
     };
-    // Allowed on this card and on no other online one.
-    const auto only_here = [&](const auto& allowed) {
+    // Allowed on this card and on no other online one as large. A smaller card
+    // that allows it may not hold it, and which cards can is known only from
+    // plans not built here: so a stage whose other cards are all smaller is
+    // taken to need this one ("really really sure", owner 2026-10-16).
+    const auto needs_here = [&](const auto& allowed) {
         if (!on_card(card, allowed)) return false;
+        const auto here = card.placeable_vram();
         for (const auto* other : gpus.all())
             if (other->cuda_index() != card.cuda_index() && other->power_status() == Gpu::Power::Online
-                && on_card(*other, allowed)) return false;
+                && other->placeable_vram() >= here && on_card(*other, allowed)) return false;
         return true;
     };
 
     // 1. Nothing waits that only this card can do (training, say): streaming
-    //    here would hold it off for the whole stream.
+    //    here would hold it off for the whole stream. Work already running, or
+    //    owned by another card's reservation, is not waiting for this one.
     for (const auto& job : wq.list_jobs()) {
         if (!job || job->id() == job_id) continue;
         const auto state = job->state();
         if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) continue;
+        const bool elsewhere = std::ranges::any_of(gpus.all(), [&](const Gpu* other) {
+            return other->cuda_index() != card.cuda_index()
+                && other->has_job_reservation(job->id(), job->attempt_id());
+        });
+        if (elsewhere) continue;
+        const auto pin = job->pinned_gpu();
+        const auto pinned_to = [&](int lane) { return !pin || *pin == lane; };
         if (job->kind() == JobKind::Train) {
             if (const auto* train = dynamic_cast<const GenerateJob*>(job.get())) {
                 const auto op = "train_" + std::string(family_to_string(train->family())) + "_segment";
-                if (only_here([&](int lane) { return gpu_op_allowed(lane, op); })) {
+                if (needs_here([&](int lane) {
+                        return pinned_to(lane) && gpu_op_allowed(lane, op)
+                            && gpu_model_allowed(lane, train->params().model);
+                    })) {
                     why = "training job " + job->id() + " can run only here";
                     return false;
                 }
@@ -97,8 +112,9 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
         for (const auto& stage : wq.stages_of(job->id())) {
             if (!stage || stage->role() == StageRole::Prep) continue;
             const auto s = stage->state();
-            if (s == StageState::Done || s == StageState::Failed || s == StageState::Cancelled) continue;
-            if (only_here([&](int lane) { return gpu_stage_allowed(lane, *stage); })) {
+            if (s == StageState::Done || s == StageState::Failed || s == StageState::Cancelled
+                || s == StageState::Running) continue;
+            if (needs_here([&](int lane) { return pinned_to(lane) && gpu_stage_allowed(lane, *stage); })) {
                 why = "stage " + stage->id() + " (" + stage->op_tag() + ") can run only here";
                 return false;
             }
@@ -109,8 +125,7 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
     //    than the stream takes. "Busy" is the longest remaining time of its
     //    running stages: a lower bound (a card between a job's stages, or idle,
     //    counts as free now), so a "stream" verdict is never a guess in its
-    //    favour.
-    if (!(streamed_ms > 0.0)) { why = "the streamed run is unpriced"; return false; }
+    //    favour. With no other card for the op, streaming here is the only way.
     double soonest_free_ms = std::numeric_limits<double>::infinity();
     int soonest = -1;
     for (const auto* other : gpus.all()) {
@@ -125,6 +140,7 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
         why = "no other card runs " + op_tag;
         return true;
     }
+    if (!(streamed_ms > 0.0)) { why = "the streamed run is unpriced"; return false; }
     const bool stream = streamed_ms * kStreamWhenBestMargin < soonest_free_ms;
     std::snprintf(text, sizeof text, "streamed %.0f ms x %.2f %s cuda:%d free in %.0f ms",
                   streamed_ms, kStreamWhenBestMargin, stream ? "<" : ">=", soonest, soonest_free_ms);
@@ -532,7 +548,18 @@ PlacementDecision Scheduler::place(const Stage& stage,
                 return destination.is_cuda() ? destination.index() : -1;
             }});
     }
-    return score_and_pick(s);
+    auto decision = score_and_pick(s);
+    // Keeping a video's other stages off the cards its DiT can never fit only
+    // steers them toward where the DiT runs; it never makes one unplaceable. A
+    // stage other than the DiT that only those cards can take or hold goes
+    // there (its DiT then runs on another card).
+    if (s.dit_shape && s.op_tag != s.dit_shape->op_tag && !s.never_fit_gpus.empty()) {
+        if (const auto* reject = std::get_if<RejectReason>(&decision); reject && !reject->transient) {
+            s.never_fit_gpus.clear();
+            decision = score_and_pick(s);
+        }
+    }
+    return decision;
 }
 
 PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
@@ -1094,7 +1121,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // is the permanent class (WontFitForever, events.hpp) and is said only
         // when no allowed card was offline; otherwise the bot re-routes.
         // (A lane skipped because the job's DiT can never fit it is a
-        // structural miss for every stage of the job.)
+        // structural miss; for a stage other than the DiT, place() then asks
+        // again without the skip.)
         if (structural_miss_lane < 0) structural_miss_lane = never_fit_lane;
         if (structural_misses + never_fit_lanes > 0 && structural_fits == 0 && !deferred_busy)
             return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(structural_miss_lane).card().cuda_index())

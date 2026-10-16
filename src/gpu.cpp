@@ -1156,8 +1156,11 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     }
     // Draining for video starts no new job of any kind but video (owner,
     // 2026-10-16): image generation, upscale, background removal and EMBED
-    // alike. Stages of jobs already reserved here finish.
-    if (video_demanded() && !incoming_video && family != "train" && !all_reserved) {
+    // alike. Stages of jobs already reserved here finish. A card held for EMBED
+    // as well takes its EMBEDs, which are what the hold waits on: refusing them
+    // would hold the card for neither (the hold refuses the video meanwhile).
+    if (video_demanded() && !incoming_video && family != "train"
+        && !(family == "embed" && embed_exclusive()) && !all_reserved) {
         reason = "card is draining for queued video work";
         return false;
     }
@@ -2171,8 +2174,10 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     // Draining for video starts no new job of any kind but video (owner,
     // 2026-10-16: switch to video as fast as possible). Upscale, background
     // removal and EMBED share the Unknown family, so they are held here, before
-    // its exemption; jobs already reserved here finish.
+    // its exemption; jobs already reserved here finish. On a card also held for
+    // EMBED that family passes, and try_claim_stage lets only EMBED through.
     if (video_demanded() && !family_is_video(family)
+        && !(embed_exclusive() && family == ModelFamily::Unknown)
         && (own.empty() || !job_reservations_.count(own))) return false;
     if (family == ModelFamily::Unknown) return true;
     const auto family_name = std::string(family_to_string(family));

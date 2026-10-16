@@ -2872,12 +2872,16 @@ void ws_handle_claim(WSSession& session,
             // A video whose DiT can never fit any online card allowed to run it
             // (dit_fit_record.hpp: learned from exact plans) is refused for good
             // here, before any stage runs. An offline card might fit: not then.
+            // Allowed as placement allows: the op, the model, and the job's pin.
             if (const auto shape = foxburrow::dit_shape_for(gj->params(), gj->family());
                 shape && foxburrow::Gpus::initialised()) {
                 auto& gpus = foxburrow::Gpus::instance();
+                const auto pin = gj->pinned_gpu();
                 bool allowed = false, possible = false;
                 for (std::size_t lane = 0; lane < gpus.lane_count() && !possible; ++lane) {
-                    if (!foxburrow::gpu_op_allowed(static_cast<int>(lane), shape->op_tag)) continue;
+                    if (pin && *pin != static_cast<int>(lane)) continue;
+                    if (!foxburrow::gpu_op_allowed(static_cast<int>(lane), shape->op_tag)
+                        || !foxburrow::gpu_model_allowed(static_cast<int>(lane), gj->params().model)) continue;
                     allowed = true;
                     auto& card = gpus.lane(static_cast<int>(lane)).card();
                     possible = card.power_status() != foxburrow::Gpu::Power::Online

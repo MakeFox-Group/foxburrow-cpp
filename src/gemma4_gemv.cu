@@ -445,8 +445,8 @@ void launch_gemv(const __nv_bfloat16* x, const std::uint32_t* packed, const __nv
         const bool wide = N >= 16 * 4 * 1024;
         const int T = wide ? 4 : 1;
         const dim3 tc_grid(static_cast<unsigned>((N + 16 * T - 1) / (16 * T))), tc_block(32 * warps);
-        // A lone warp keeps three stages in flight; eight keep one each (a
-        // block within the 48 KB of shared memory a launch has unasked).
+        // One or two warps keep three stages in flight, more keep one each
+        // (a block within the 48 KB of shared memory a launch has unasked).
         const bool deep = warps <= 2;
         auto launch = [&](auto kernel, int S, int NT) {
             kernel<<<tc_grid, tc_block, tc_smem_bytes(warps, S, NT), stream>>>(x, packed, scales, out, M, N, K);

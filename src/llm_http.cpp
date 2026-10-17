@@ -638,11 +638,14 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         const auto now = Clock::now();
         const double total = std::chrono::duration<double>(now - req.received).count();
         const double ttft = first_token ? std::chrono::duration<double>(*first_token - admitted).count() : -1.0;
+        // The decode rate: the tokens after the first over the time since it
+        // (counting the first too, a one-token reply logged 90,000 tok/s).
         const double decode = first_token ? std::chrono::duration<double>(now - *first_token).count() : 0.0;
+        const double rate = completion > 1 && decode > 0 ? static_cast<double>(completion - 1) / decode : 0.0;
         spdlog::info("llm[{}] end: {}; prompt {} ({} cached), completion {} ({} reasoning), content {} chars, "
                      "reasoning {} chars, {} tool call(s); first token {:.2f} s, {:.1f} tok/s, total {:.1f} s",
                      id, outcome, req.prompt.size(), cached, completion, reasoning_tokens, content.size(),
-                     reasoning.size(), calls.size(), ttft, decode > 0 ? static_cast<double>(completion) / decode : 0.0, total);
+                     reasoning.size(), calls.size(), ttft, rate, total);
         // A reply that ran out of budget with nothing to show: what it was doing.
         if (outcome == "length" && content.empty() && calls.empty()) {
             const auto tail = [](const std::string& s) { return s.size() > 600 ? s.substr(s.size() - 600) : s; };

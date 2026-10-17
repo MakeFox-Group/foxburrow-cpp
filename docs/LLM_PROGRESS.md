@@ -676,8 +676,9 @@ thinking (reasoning_content plus the answer). Single stream: first token
     XOR-swizzled stage): 688 µs, DRAM 528 MB.
   - then: the activations loaded before the stage's wait (loaded at their
     mma, each was waited on in turn: one warp a block took the LM head 967
-    µs), mma no longer `asm volatile`, and the K split by K alone at an
-    even count of units (an uneven one held a block's warps at the sums):
+    µs), mma no longer `asm volatile`, and the K split by K alone into
+    warps that share its units evenly (an uneven split held a block's warps
+    at the sums; K = 2816's 11 units take one warp):
     **603 µs**, DRAM 547 MB (the rest of the excess: scales, 16 bytes a row
     a stage).
 - At four tokens, scalar → tensor cores: qkv 27.8 → 22.9 µs, o 18.6 → 14.0,
@@ -694,6 +695,15 @@ thinking (reasoning_content plus the answer). Single stream: first token
   parity unchanged; alone and 3 at once the same tokens. The prompt read
   (the grouped GEMM shares the mma helper) unchanged: 4 x 30K in 30.2 s.
 - 4 x 30K **10.22 → 9.74 ms a step, 102.7 tok/s each** (411 in total).
+  The daemon over HTTP (`bench_parallel.py`, four conversations of 24-33K
+  from the prefix cache): 98.7-101.0 tok/s each (86-88 before this
+  session's decode work).
+- Audit of that commit: no defect in the kernel. The check's tolerance was
+  a fixed 2^-18 in practice (now 4x the scalar kernel's error alone); the
+  invariance is checked at every count from 2 to 16 and the stacked GEMVs
+  at 12 tokens too (two 8-token halves); two comments corrected. The
+  daemon's end line divided every token by the time since the first (a
+  one-token reply logged 90,000 tok/s): now the tokens after the first.
 
 ## Client text that spells special tokens (2026-10-16)
 

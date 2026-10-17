@@ -117,9 +117,10 @@ int main(int argc, char** argv) {
 
         // The tensor-core GEMV (2 to 16 tokens) against fp64: its sums run in
         // another order than the scalar kernel's (one token), so each output's
-        // error, relative to the sum of its terms' magnitudes, must stay near
-        // the scalar kernel's on the same rows. And a token's output must not
-        // depend on how many tokens came with it (2 to 16).
+        // error, relative to the sum of its terms' magnitudes, must stay within
+        // 4x the scalar kernel's on the same rows (measured 3x). And a token's
+        // output must not depend on how many tokens came with it (each of 2 to
+        // 16).
         {
             torch::manual_seed(23);
             const auto f32 = torch::TensorOptions().device(device).dtype(torch::kFloat32);
@@ -139,8 +140,7 @@ int main(int argc, char** argv) {
                 const auto ref = torch::matmul(xb.to(torch::kFloat64), W.t());
                 const auto envelope = torch::matmul(xb.to(torch::kFloat64).abs(), W.abs().t()) + 1e-30;
                 const auto y16 = int4_gemv(xb, packed, scales, true);
-                for (const std::int64_t M : {std::int64_t{2}, std::int64_t{3}, std::int64_t{4}, std::int64_t{8},
-                                             std::int64_t{9}, std::int64_t{16}}) {
+                for (std::int64_t M = 2; M <= 16; ++M) {
                     const auto y = int4_gemv(xb.narrow(0, 0, M).contiguous(), packed, scales, true);
                     invariant = invariant && torch::equal(y, y16.narrow(0, 0, M));
                     worst_tc = std::max(worst_tc,
@@ -172,7 +172,7 @@ int main(int argc, char** argv) {
                 for (std::int64_t r = 0; r < rows; r += 16384) same(r, std::min<std::int64_t>(16384, rows - r));
                 for (const std::int64_t n : {std::int64_t{16389}, std::int64_t{65541}}) same(0, n);
             }
-            const bool tc_ok = invariant && tiles_same && worst_tc <= std::max(4 * worst_one, std::ldexp(1.0, -18));
+            const bool tc_ok = invariant && tiles_same && worst_tc <= 4 * worst_one;
             std::cout << "tensor-core GEMV vs fp64: worst error " << worst_tc << " of the terms' magnitude (one token, "
                       << "scalar: " << worst_one << "), a token's output "
                       << (invariant ? "the same for 2 to 16 tokens" : "DEPENDS on the tokens with it") << ", wide and "
@@ -280,7 +280,9 @@ int main(int argc, char** argv) {
 
         // The stacked GEMVs (q, k, v and gate, up in one launch each) against
         // the per-projection GEMV, and GELU times up against torch's ops: bit
-        // for bit, on a sliding and a global layer, one token and seven.
+        // for bit, on a sliding and a global layer, at one token (the scalar
+        // kernel), seven and twelve (the tensor-core kernel's one and two
+        // 8-token halves).
         bool stacked_ok = true;
         for (const auto& Ll : weights.layers) {
             if (!Ll.qkv.int4() || !Ll.gate_up.int4()) {
@@ -290,7 +292,7 @@ int main(int argc, char** argv) {
         }
         for (const std::size_t l : {std::size_t{0}, std::size_t{5}}) {
             const auto& Ll = weights.layers[l];
-            for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{7}}) {
+            for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{7}, std::int64_t{12}}) {
                 const auto h = (torch::randn({rows, weights.config.hidden}, opts)).to(torch::kBFloat16);
                 std::vector<const Linear*> qkv{&Ll.q, &Ll.k};
                 if (!Ll.global) qkv.push_back(&Ll.v);

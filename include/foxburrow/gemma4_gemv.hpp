@@ -50,10 +50,16 @@ torch::Tensor gelu_tanh_mul(const torch::Tensor& gate, const torch::Tensor& up);
 //   experts int64 [M, top_k]       weights fp32 [M, top_k]
 //   gate_up packed int32 [E, 2I, hidden/8], scales bf16 [E, 2I, hidden/32]
 //   down    packed int32 [E, hidden, I/8],  scales bf16 [E, hidden, I/32]
-// Returns bf16 [M, hidden].
+// Returns bf16 [M, hidden]. Two launches (gate/up rows with their GeGLU; down
+// rows with the slots' weighted sum); top_k <= 8.
 torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
                            const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
                            const torch::Tensor& down_packed, const torch::Tensor& down_scales);
+// The same in four launches, a kernel a step: the reference int4_experts is
+// checked against, bit for bit, in gemma4_engine_check.
+torch::Tensor int4_experts_per_pair(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
+                                    const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
+                                    const torch::Tensor& down_packed, const torch::Tensor& down_scales);
 
 // The same for a prompt chunk (§7 item 6, prompt read): the pairs sorted by
 // expert on the card, one grouped tensor-core GEMM for gate/up with GeGLU in

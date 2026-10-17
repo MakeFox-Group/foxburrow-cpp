@@ -440,6 +440,18 @@ thinking (reasoning_content plus the answer). Single stream: first token
   projection alone, one warp an expert, 32 blocks a token. Bit for bit
   router_few (engine check, every layer); log-probabilities identical.
   Decode **184 → 192 tok/s** short, **170 → 176 tok/s** at a 10.2K prompt.
+- **The few-token experts in two launches, warps regrouped not reduced**:
+  a 4-warp block takes the gate and up rows of two intermediate indices and
+  applies their GeGLU from shared memory; an 8-warp block takes one output
+  row of one token, a warp a slot, the weighted parts added in slot order.
+  The same warps as the four-launch path (kept as int4_experts_per_pair, the
+  reference): bit for bit (engine check at 1, 7, 16 tokens). 60 launches a
+  step fewer; decode **176 → 178-180 tok/s** at a 10.2K prompt, short
+  191-196 tok/s.
+- Audit of the router change: the expert-stream join is explicit (a failure
+  throws) with the scope guard only for unwinding; the router input is made
+  only when the fast router will take it (up to 64 rows), and a router_scale
+  that is not bf16 now costs only that shortcut, not the fused tails.
 - The decode graph still holds cuBLAS GEMMs: layers 11-22's o_proj are
   stored dense (bf16) in this checkpoint, about 322 MB a token (a quarter of
   all weight bytes) through a one-token GEMM (Kernel2, ~70 µs a global

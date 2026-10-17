@@ -122,6 +122,20 @@ __global__ void gelu_tanh_mul_kernel(const __nv_bfloat16* __restrict__ gate, con
 // that pair's input row. `x_div` maps a pair to its input row (top_k for the
 // gate/up input shared by a token's slots, 1 for the per-pair down input).
 // With `route_weights`, the fp32 output is scaled by the pair's weight.
+// One warp's sum for one row of an expert stack against one input row: a
+// lane's words in order, then the warp's shuffle tree (every lane holds the
+// result). Every few-token expert kernel sums through this, so they agree.
+__device__ __forceinline__ float expert_row_sum(const std::uint32_t* __restrict__ wrow,
+                                                const __nv_bfloat16* __restrict__ srow,
+                                                const __nv_bfloat16* __restrict__ xrow, int words, int lane) {
+    float acc = 0.f;
+    for (int i = lane; i < words; i += 32) {
+        const uint4 xv = *reinterpret_cast<const uint4*>(xrow + 8 * i);
+        acc += __bfloat162float(srow[i >> 2]) * dot8(wrow[i], xv);
+    }
+    return warp_sum(acc);
+}
+
 __global__ void expert_gemv_kernel(const __nv_bfloat16* __restrict__ x, int x_div, const std::int64_t* __restrict__ experts,
                                    const std::uint32_t* __restrict__ packed, const __nv_bfloat16* __restrict__ scales,
                                    int N, int K, __nv_bfloat16* __restrict__ y_bf16, float* __restrict__ y_f32,
@@ -132,32 +146,85 @@ __global__ void expert_gemv_kernel(const __nv_bfloat16* __restrict__ x, int x_di
     if (n >= N) return;
     const long long e = experts[pair];
     const int words = K / 8;
-    const std::uint32_t* wrow = packed + (e * N + n) * words;
-    const __nv_bfloat16* srow = scales + (e * N + n) * (K / 32);
-    const __nv_bfloat16* xrow = x + static_cast<long long>(pair / x_div) * K;
-    float acc = 0.f;
-    for (int i = lane; i < words; i += 32) {
-        const uint4 xv = *reinterpret_cast<const uint4*>(xrow + 8 * i);
-        acc += __bfloat162float(srow[i >> 2]) * dot8(wrow[i], xv);
-    }
-    acc = warp_sum(acc);
+    const float acc = expert_row_sum(packed + (e * N + n) * words, scales + (e * N + n) * (K / 32),
+                                     x + static_cast<long long>(pair / x_div) * K, words, lane);
     if (lane == 0) {
-        if (y_f32) y_f32[static_cast<long long>(pair) * N + n] = acc * route_weights[pair];
+        if (y_f32) y_f32[static_cast<long long>(pair) * N + n] = __fmul_rn(acc, route_weights[pair]);
         else y_bf16[static_cast<long long>(pair) * N + n] = __float2bfloat16(acc);
     }
 }
 
-// h[p, i] = GELU-tanh(gate[p, i]) * up[p, i], the gate/up rows rounded to
-// bf16 first as the reference's bf16 matmul output is.
+// GELU-tanh(gate) * up of bf16 gate and up (the reference's bf16 matmul
+// outputs), the activation rounded to bf16 before the product: one function
+// for every kernel that applies it, so they agree bit for bit.
+__device__ __forceinline__ __nv_bfloat16 geglu(__nv_bfloat16 gate, __nv_bfloat16 up) {
+    const float g = __bfloat162float(gate);
+    const float u = __bfloat162float(up);
+    const float c = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+    const float act = __bfloat162float(__float2bfloat16(0.5f * g * (1.f + tanhf(c))));
+    return __float2bfloat16(act * u);
+}
+
+// h[p, i] = GELU-tanh(gate[p, i]) * up[p, i].
 __global__ void geglu_kernel(const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* __restrict__ h, int pairs, int I) {
     const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<long long>(pairs) * I) return;
     const long long p = idx / I, i = idx % I;
-    const float g = __bfloat162float(gate_up[p * 2 * I + i]);
-    const float u = __bfloat162float(gate_up[p * 2 * I + I + i]);
-    const float c = 0.7978845608028654f * (g + 0.044715f * g * g * g);
-    const float act = __bfloat162float(__float2bfloat16(0.5f * g * (1.f + tanhf(c))));
-    h[idx] = __float2bfloat16(act * u);
+    h[idx] = geglu(gate_up[p * 2 * I + i], gate_up[p * 2 * I + I + i]);
+}
+
+// The few-token experts in two launches with the per-pair kernels' warps
+// regrouped, not reduced (a version with a warp a row over every slot was 8x
+// fewer warps and slower): gate/up rows with their GeGLU, then down rows with
+// the slots' weighted sum, the parts meeting in shared memory.
+constexpr int kExpertMaxTopK = 8;
+
+// Gate and up rows of two intermediate indices a block (warps: gate i, up i,
+// gate i+1, up i+1), each rounded to bf16, then their GeGLU: h[pair, i].
+__global__ void __launch_bounds__(128) expert_gate_up_geglu_kernel(const __nv_bfloat16* __restrict__ x, int top_k,
+                                                                   const std::int64_t* __restrict__ experts,
+                                                                   const std::uint32_t* __restrict__ packed,
+                                                                   const __nv_bfloat16* __restrict__ scales,
+                                                                   int I, int K, __nv_bfloat16* __restrict__ h) {
+    __shared__ __nv_bfloat16 rows[4];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int i = blockIdx.x * 2 + (warp >> 1);
+    const int pair = blockIdx.y;
+    if (i < I) {
+        const long long row = experts[pair] * 2 * I + ((warp & 1) ? I + i : i);
+        const int words = K / 8;
+        const float acc = expert_row_sum(packed + row * words, scales + row * (K / 32),
+                                         x + static_cast<long long>(pair / top_k) * K, words, lane);
+        if (lane == 0) rows[warp] = __float2bfloat16(acc);
+    }
+    __syncthreads();
+    const int ii = blockIdx.x * 2 + static_cast<int>(threadIdx.x);
+    if (threadIdx.x < 2 && ii < I)
+        h[static_cast<long long>(pair) * I + ii] = geglu(rows[2 * threadIdx.x], rows[2 * threadIdx.x + 1]);
+}
+
+// Output row n of token t: warp j takes slot j (its expert's down row n
+// against that slot's h) times the slot's weight, a product rounded as the
+// per-pair kernel stores it; the slots add in order.
+__global__ void __launch_bounds__(32 * kExpertMaxTopK) expert_down_slots_kernel(
+    const __nv_bfloat16* __restrict__ h, int top_k, const std::int64_t* __restrict__ experts,
+    const float* __restrict__ weights, const std::uint32_t* __restrict__ packed, const __nv_bfloat16* __restrict__ scales,
+    int H, int K, __nv_bfloat16* __restrict__ out) {
+    __shared__ float part[kExpertMaxTopK];
+    const int lane = threadIdx.x & 31, j = threadIdx.x >> 5;
+    const int n = blockIdx.x, t = blockIdx.y;
+    if (j < top_k) {
+        const long long pair = static_cast<long long>(t) * top_k + j;
+        const long long row = experts[pair] * H + n;
+        const int words = K / 8;
+        const float acc = expert_row_sum(packed + row * words, scales + row * (K / 32), h + pair * K, words, lane);
+        if (lane == 0) part[j] = __fmul_rn(acc, weights[pair]);
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    float s = 0.f;
+    for (int k = 0; k < top_k; ++k) s += part[k];
+    out[static_cast<long long>(t) * H + n] = __float2bfloat16(s);
 }
 
 // out[t, c] = sum over the token's slots of the scaled expert outputs.
@@ -601,9 +668,13 @@ torch::Tensor gelu_tanh_mul(const torch::Tensor& gate, const torch::Tensor& up) 
     return out;
 }
 
-torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
-                           const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
-                           const torch::Tensor& down_packed, const torch::Tensor& down_scales) {
+// The shapes both few-token expert paths take, checked.
+struct ExpertShape {
+    std::int64_t M, H, top_k, I2, I;
+};
+static ExpertShape check_experts(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
+                                 const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
+                                 const torch::Tensor& down_packed, const torch::Tensor& down_scales) {
     require(x.dim() == 2 && x.scalar_type() == torch::kBFloat16 && x.is_contiguous(), "x must be contiguous bf16 [M, hidden]");
     const auto M = x.size(0), H = x.size(1);
     require(experts.dim() == 2 && experts.size(0) == M && experts.scalar_type() == torch::kInt64 && experts.is_contiguous(),
@@ -617,6 +688,37 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
             && down_packed.sizes() == torch::IntArrayRef({E, H, I / 8}) && down_packed.is_contiguous()
             && down_scales.sizes() == torch::IntArrayRef({E, H, I / 32}) && down_scales.is_contiguous(),
             "expert stacks have unexpected shapes");
+    return {M, H, top_k, I2, I};
+}
+
+torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
+                           const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
+                           const torch::Tensor& down_packed, const torch::Tensor& down_scales) {
+    const auto shape = check_experts(x, experts, weights, gate_up_packed, gate_up_scales, down_packed, down_scales);
+    const auto M = shape.M, H = shape.H, top_k = shape.top_k, I = shape.I;
+    require(top_k >= 1 && top_k <= kExpertMaxTopK, "top_k out of range");
+    const auto pairs = M * top_k;
+    auto out = torch::empty({M, H}, x.options());
+    if (M == 0) return out;
+    const c10::cuda::CUDAGuard guard(x.device());
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    auto h = torch::empty({pairs, I}, x.options());
+    expert_gate_up_geglu_kernel<<<dim3(static_cast<unsigned>((I + 1) / 2), static_cast<unsigned>(pairs)), 128, 0, stream>>>(
+        bf(x), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), u32(gate_up_packed), bf(gate_up_scales),
+        static_cast<int>(I), static_cast<int>(H), bf_mut(h));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    expert_down_slots_kernel<<<dim3(static_cast<unsigned>(H), static_cast<unsigned>(M)), 32 * kExpertMaxTopK, 0, stream>>>(
+        bf(h), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), weights.data_ptr<float>(), u32(down_packed),
+        bf(down_scales), static_cast<int>(H), static_cast<int>(I), bf_mut(out));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+torch::Tensor int4_experts_per_pair(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
+                                    const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
+                                    const torch::Tensor& down_packed, const torch::Tensor& down_scales) {
+    const auto shape = check_experts(x, experts, weights, gate_up_packed, gate_up_scales, down_packed, down_scales);
+    const auto M = shape.M, H = shape.H, top_k = shape.top_k, I2 = shape.I2, I = shape.I;
     const auto pairs = M * top_k;
     const c10::cuda::CUDAGuard guard(x.device());
     const auto stream = at::cuda::getCurrentCUDAStream();
@@ -679,8 +781,8 @@ std::pair<torch::Tensor, torch::Tensor> router_few(const torch::Tensor& x, const
 
 std::pair<torch::Tensor, torch::Tensor> router_routed(const torch::Tensor& routed, const torch::Tensor& proj,
                                                       const torch::Tensor& expert_scale, int top_k) {
-    require(routed.dim() == 2 && routed.scalar_type() == torch::kBFloat16 && routed.is_contiguous() && routed.is_cuda(),
-            "the router input must be contiguous bf16 [T, hidden] on the card");
+    require(routed.dim() == 2 && routed.scalar_type() == torch::kBFloat16 && routed.is_contiguous() && routed.is_cuda()
+            && routed.size(1) % 8 == 0, "the router input must be contiguous bf16 [T, hidden] on the card, hidden 8k");
     require(proj.device() == routed.device() && expert_scale.device() == routed.device(),
             "router tensors must be on one CUDA device");
     const auto T = routed.size(0), H = routed.size(1), E = proj.size(0);

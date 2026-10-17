@@ -82,6 +82,19 @@ int main(int argc, char** argv) {
                   << " (mean|ref| " << mean_ref << ") " << (grouped_ok ? "agree" : "DIFFER") << "\n";
         if (!grouped_ok) return 1;
 
+        // The two-launch few-token experts against the four-launch reference,
+        // bit for bit: one token, seven, sixteen, routed at random.
+        bool two_launch_ok = true;
+        for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{7}, std::int64_t{16}}) {
+            const auto ur = u.narrow(0, 0, rows).contiguous();
+            const auto ir = i.narrow(0, 0, rows).contiguous(), wr = w.narrow(0, 0, rows).contiguous();
+            two_launch_ok = two_launch_ok
+                && torch::equal(int4_experts(ur, ir, wr, gp, gs, L.experts_down_packed, L.experts_down_scales),
+                                int4_experts_per_pair(ur, ir, wr, gp, gs, L.experts_down_packed, L.experts_down_scales));
+        }
+        std::cout << "two-launch experts vs four-launch: " << (two_launch_ok ? "identical" : "DIFFER") << "\n";
+        if (!two_launch_ok) return 1;
+
         // The per-head norm + RoPE kernel against the op chain: bit for bit,
         // at both head widths, with and without a norm weight, far positions.
         bool rope_ok = true;

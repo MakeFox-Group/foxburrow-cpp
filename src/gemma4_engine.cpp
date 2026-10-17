@@ -552,9 +552,23 @@ void Engine::capture_graphs() {
 static bool tail_norms_fit(const Weights& w, const torch::Tensor& x) {
     for (const auto& L : w.layers)
         for (const auto* n : {&L.input_norm, &L.post_attention_norm, &L.pre_ffw_norm, &L.pre_ffw_norm_2,
-                              &L.post_ffw_norm_1, &L.post_ffw_norm_2, &L.post_ffw_norm, &L.router_scale})
+                              &L.post_ffw_norm_1, &L.post_ffw_norm_2, &L.post_ffw_norm})
             if (!n->defined() || n->scalar_type() != torch::kBFloat16 || !n->is_contiguous() || n->device() != x.device())
                 return false;
+    return true;
+}
+
+// Whether the attention tail can make the router's input for this step: the
+// fast few-token router will take it (routed_experts), and every layer's
+// router_scale is bf16 on x's card. Otherwise the router makes it itself.
+static bool tail_routes(const Weights& w, const torch::Tensor& x) {
+    const auto& c = w.config;
+    if (x.size(0) > kGemvChunkTokens || !router_few_fits(c.experts, c.top_k, c.hidden)) return false;
+    for (const auto& L : w.layers) {
+        const auto& s = L.router_scale;
+        if (!s.defined() || s.scalar_type() != torch::kBFloat16 || !s.is_contiguous() || s.device() != x.device())
+            return false;
+    }
     return true;
 }
 
@@ -567,6 +581,7 @@ torch::Tensor Engine::forward(const StepBatch& b) {
     // launches a layer (gemma4_fused.hpp), bit for bit the op chain below;
     // the feed-forward tail also makes the next layer's input norm.
     const bool fused = fused_tails_fit(x) && tail_norms_fit(w_, x);
+    const bool routes = fused && tail_routes(w_, x);
     torch::Tensor next_h;
     for (std::size_t l = 0; l < w_.layers.size(); ++l) {
         const auto& L = w_.layers[l];
@@ -603,7 +618,7 @@ torch::Tensor Engine::forward(const StepBatch& b) {
         const auto o = ops::linear(attn.reshape({T, c.heads * D}), L.o, true);
         if (fused) {
             const auto a = attention_tail(x.contiguous(), o.contiguous(), L.post_attention_norm, L.pre_ffw_norm,
-                                          L.pre_ffw_norm_2, c.rms_eps, L.router_scale);
+                                          L.pre_ffw_norm_2, c.rms_eps, routes ? L.router_scale : torch::Tensor());
             // The experts on their own stream while the dense MLP runs on this
             // one (see expert_stream_). What keeps the caching allocator safe:
             // the inputs the experts read (a.x, a.u) are this stream's and are
@@ -617,15 +632,23 @@ torch::Tensor Engine::forward(const StepBatch& b) {
                 const auto main = at::cuda::getCurrentCUDAStream();
                 expert_fork_[l].record(main);
                 expert_fork_[l].block(*expert_stream_);
-                // (joined on the way out even if a step throws: a capture with
-                // an unjoined stream cannot end cleanly)
+                // Joined explicitly below, where a failure throws; joined on the
+                // way out too if a step throws first (a capture with an
+                // unjoined stream cannot end cleanly), errors then dropped
+                // for the one already in flight.
                 struct Join {
                     at::cuda::CUDAEvent& event;
                     c10::cuda::CUDAStream from, into;
+                    bool joined = false;
+                    void join() {
+                        joined = true;
+                        event.record(from);
+                        event.block(into);
+                    }
                     ~Join() {
+                        if (joined) return;
                         try {
-                            event.record(from);
-                            event.block(into);
+                            join();
                         } catch (...) {
                         }
                     }
@@ -635,6 +658,7 @@ torch::Tensor Engine::forward(const StepBatch& b) {
                     experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r);
                 }
                 dense = ops::dense_mlp(L, a.m, true);
+                join.join();
             } else {
                 dense = ops::dense_mlp(L, a.m, true);
                 experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r);

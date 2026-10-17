@@ -322,6 +322,27 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
     const int srow = tid / F::TPR, ssub = tid % F::TPR;   // this thread's softmax row
     float m = -INFINITY, l = 0.f;                          // log2 domain
 
+    // A global layer's key formation (below): thread tid takes pairs
+    // p_r = tid / 8 + 32 r of keys 8 g + tid % 8, in every tile alike, so the
+    // pairs' norm weights, frequencies and swizzled offsets are read once
+    // here. Computed per element in the loop they were 43 instructions an
+    // element and two thirds of the kernel's (Nsight Compute, 4 x 32K).
+    constexpr int kPairs = kGlobal ? 8 : 1;
+    [[maybe_unused]] float kn_lo[kPairs], kn_hi[kPairs], freq[kPairs];
+    [[maybe_unused]] int pair_off[kPairs];
+    if constexpr (kGlobal) {
+        static_assert(D / 2 == F::THREADS && N % 8 == 0 && (D / 2) % 64 == 0,
+                      "key formation maps a thread to 8 pairs of every 8th key");
+#pragma unroll
+        for (int r = 0; r < kPairs; ++r) {
+            const int p = tid / 8 + 32 * r;
+            kn_lo[r] = __bfloat162float(a.k_norm[p]);
+            kn_hi[r] = __bfloat162float(a.k_norm[p + D / 2]);
+            freq[r] = a.inv_freq[p];
+            pair_off[r] = swz<D>(tid % 8, p);   // + 8 g D for key 8 g + tid % 8; + D / 2 for the partner
+        }
+    }
+
     const __nv_bfloat16* region = a.pool + static_cast<long long>(a.slot) * kRegion;
     for (int kt = kb; kt < ke; ++kt) {
         const int key0 = kt * N;
@@ -364,24 +385,29 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
             // waited (Nsight Compute: 8x the sliding kernel's instructions, 57
             // us a layer). Here a warp takes 8 keys (the swizzle's 8 distinct
             // rows: no bank conflict) by 4 consecutive pairs (never split
-            // between rotating and not), and every thread meets both kinds.
-            // Each element is computed as before.
-            static_assert(N % 8 == 0, "keys go 8 to a warp step");
-            for (int e = tid; e < N * (D / 2); e += F::THREADS) {
-                const int rest = e / 8;
-                const int j = rest / (D / 2) * 8 + e % 8, p = rest % (D / 2);
-                const float x = __bfloat162float(sv[swz<D>(j, p)]) * __bfloat162float(a.k_norm[p]);
-                const float y = __bfloat162float(sv[swz<D>(j, p + D / 2)]) * __bfloat162float(a.k_norm[p + D / 2]);
-                float kx = x, ky = y;
-                const float f = a.inv_freq[p];
-                if (f != 0.f) {
-                    float s, c;
-                    sincosf(static_cast<float>(key0 + j) * f, &s, &c);
-                    kx = x * c - y * s;
-                    ky = y * c + x * s;
+            // between rotating and not), and every thread meets both kinds:
+            // element e = tid + 256 (8 g + r) is key 8 g + tid % 8, pair
+            // tid / 8 + 32 r. Each element is computed as before. (The prompt
+            // kernel's four key groups stay a loop: unrolled, its eight
+            // sincosf sites a group spilled; the decode kernel's two unroll.)
+#pragma unroll(N / 8 <= 2 ? N / 8 : 1)
+            for (int g = 0; g < N / 8; ++g) {
+                const float pos = static_cast<float>(key0 + 8 * g + tid % 8);
+#pragma unroll
+                for (int r = 0; r < kPairs; ++r) {
+                    const int o = pair_off[r] + 8 * g * D;
+                    const float x = __bfloat162float(sv[o]) * kn_lo[r];
+                    const float y = __bfloat162float(sv[o + D / 2]) * kn_hi[r];
+                    float kx = x, ky = y;
+                    if (freq[r] != 0.f) {
+                        float s, c;
+                        sincosf(pos * freq[r], &s, &c);
+                        kx = x * c - y * s;
+                        ky = y * c + x * s;
+                    }
+                    sk[o] = __float2bfloat16(kx);
+                    sk[o + D / 2] = __float2bfloat16(ky);
                 }
-                sk[swz<D>(j, p)] = __float2bfloat16(kx);
-                sk[swz<D>(j, p + D / 2)] = __float2bfloat16(ky);
             }
             __syncthreads();
         }

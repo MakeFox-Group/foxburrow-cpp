@@ -22,7 +22,7 @@ using namespace foxburrow::gemma4;
 namespace {
 
 constexpr int kRows = 20;          // batch rows (sequences)
-constexpr int kMaxPages = 160;     // table width: 160 × 64 = 10240 global positions
+constexpr int kMaxPages = 4096;    // table width: 4096 × 16 = 65536 sliding positions
 constexpr int kPoolPages = 900;
 constexpr int kWindow = 1024;
 constexpr int kSlidingGroup = 3, kSlidingSlot = 2, kGlobalSlot = 4;
@@ -192,8 +192,19 @@ void time_case(const Fixture& f, const std::string& name, const Step& s, int rep
     const double s_ref = time_ms([&] { (void)attention_sliding_reference(qs, f.pool, kSlidingGroup, kSlidingSlot, step, kWindow); }, reps);
     const double g_new = time_ms([&] { (void)attention_global(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, step); }, reps);
     const double g_ref = time_ms([&] { (void)attention_global_reference(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, step); }, reps);
-    std::printf("%-30s sliding %8.3f ms (reference %8.3f, %5.1fx)   global %8.3f ms (reference %8.3f, %5.1fx)\n",
-                name.c_str(), s_new, s_ref, s_ref / s_new, g_new, g_ref, g_ref / g_new);
+    // The cache bytes a step reads (each run's key range once): K and V of 8
+    // heads of 256 in the window, n of 2 heads of 512 at a global layer.
+    double s_bytes = 0, g_bytes = 0;
+    for (const auto& [first, count] : s.runs) {
+        const int last = s.positions[static_cast<std::size_t>(first + count - 1)];
+        const int lo = std::max(0, s.positions[static_cast<std::size_t>(first)] - (kWindow - 1));
+        s_bytes += static_cast<double>(last - lo + 1) * 8 * 256 * 2 * 2;
+        g_bytes += static_cast<double>(last + 1) * 2 * 512 * 2;
+    }
+    std::printf("%-30s sliding %8.3f ms (reference %8.3f, %5.1fx, %4.0f GB/s)   global %8.3f ms (reference %8.3f, %5.1fx, "
+                "%4.0f GB/s)\n",
+                name.c_str(), s_new, s_ref, s_ref / s_new, s_bytes / s_new / 1e6, g_new, g_ref, g_ref / g_new,
+                g_bytes / g_new / 1e6);
 }
 
 }  // namespace
@@ -304,6 +315,14 @@ int main(int argc, char** argv) {
         Step s;
         for (int b = 0; b < 16; ++b) s.add_run(b, 8191 - b * 37, 1);
         time_case(f, "decode B=16 at 8K", s, 10);
+    }
+    // The owner's workload: 3-4 conversations at once at 32-64K.
+    for (const int at : {32767, 65535}) {
+        for (const int B : {1, 4}) {
+            Step s;
+            for (int b = 0; b < B; ++b) s.add_run(b, at - b * 61, 1);
+            time_case(f, "decode B=" + std::to_string(B) + " at " + std::to_string((at + 1) / 1024) + "K", s, 10);
+        }
     }
     {
         Step s;

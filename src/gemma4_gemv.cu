@@ -126,9 +126,9 @@ __global__ void gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint
             const int i = i0 + 32 * u;
             if (i >= words) break;
             // The word unpacked once for every token (unpacked per token, a
-            // four-token launch took twice a one-token one's time). Tokens
-            // past M sum zeros into accumulators never stored: no branch
-            // between a word's loads.
+            // four-token launch took twice a one-token one's time). A token's
+            // activations load whether or not it exists (no branch between a
+            // word's loads); only tokens below M sum (the branch is uniform).
             float q[8];
             unpack8(w[u], q);
             acc[0] += s[u] * dot8(q, x0[u]);
@@ -136,7 +136,7 @@ __global__ void gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint
             for (int m = 1; m < MT; ++m) {
                 const uint4 xv = m < M ? *reinterpret_cast<const uint4*>(x + static_cast<long long>(m) * K + 8 * i)
                                        : make_uint4(0, 0, 0, 0);
-                acc[m] += s[u] * dot8(q, xv);
+                if (m < M) acc[m] += s[u] * dot8(q, xv);
             }
         }
     }

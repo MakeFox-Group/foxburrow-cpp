@@ -528,9 +528,26 @@ thinking (reasoning_content plus the answer). Single stream: first token
   (`bench_parallel.py`, four distinct 19-29K prompts at once): about **86
   tok/s each**, vLLM's 113 each having been measured at an unrecorded
   (likely short) context. The bandwidth ceiling there: four conversations
-  route to about 29 distinct experts a layer (2.9 GB a step), plus 0.55 GB
-  of bf16 KV each at 32K and 1.6 GB of shared weights: about 6.7 GB a step,
-  **about 135 tok/s a stream at 32K and 112 at 64K** at 900 GB/s.
+  route to about 29 distinct experts a layer (2.9 GB a step), plus each
+  conversation's bf16 KV (the global layers' 10 KB a position, growing with
+  the context, and the sliding layers' 210 MB window, constant: 0.55 GB at
+  32K, 0.88 GB at 64K) and 1.6 GB of shared weights: about 6.7 GB a step at
+  32K and 8.0 at 64K, **about 135 tok/s a stream at 32K and 112 at 64K** at
+  900 GB/s.
+- Audit of the unpack-once commit: no defect; tokens past M summed zeros at
+  full cost (a 9-token slice in the 16-wide kernel did 7 tokens' work for
+  nothing): the load stays unconditional, the sum is now under a uniform
+  `m < M`. The coverage assert became true by construction (removed).
+- **Global-layer decode attention reads at 750 GB/s**, from 535 (4
+  conversations at 32K) and 382 (one): Nsight Compute counted 177M
+  instructions for one 4 x 32K launch, two thirds of them in the key
+  formation (RoPE of n * k_norm), 43 instructions an element: the key and
+  pair indices, swizzled offsets and three global loads per element, the
+  same in every tile. A thread's eight pairs, their weights, frequencies and
+  offsets now load once per block. Each element's arithmetic is unchanged:
+  log-probabilities identical. 4 x 32K 0.50 → 0.356 ms a layer, 4 x 64K
+  0.98 → 0.694; the prompt kernel's global layer 21.0 → 17.0 ms for 2048
+  tokens at 6K (its key groups stay a loop: unrolled, they spilled).
 
 ## Client text that spells special tokens (2026-10-16)
 

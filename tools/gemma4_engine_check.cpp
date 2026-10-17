@@ -70,15 +70,16 @@ int main(int argc, char** argv) {
         // column k_m must give column k_m of the weights exactly: bf16 output
         // against the dequantise kernel, fp32 output (the LM head's) against
         // scale * (q - 8) in fp32 from the nibbles. Every nibble position of
-        // a word (1024 real rows, then 16 rows of one value each, so every
-        // column checked holds all sixteen), both ends of the row, 1 to 16
+        // a word (1024 real rows, then 16 rows of one value each: real
+        // weights do not hold all sixteen values in every column, these
+        // rows make every column hold them), both ends of the row, 1 to 16
         // tokens (each accumulator width), the hidden width and an expert's
         // down width (a part-filled load-ahead pass), and the stacked GEMV's
         // parts against the plain one. (A single product cannot show the
         // summation order; the identical log-probabilities below do.)
         {
             const auto bf16 = torch::TensorOptions().device(device).dtype(torch::kBFloat16);
-            bool gemv_ok = true, covered = true;
+            bool gemv_ok = true;
             auto check = [&](const torch::Tensor& packed, const torch::Tensor& scales) {
                 const std::int64_t words = packed.size(1), K = words * 8;
                 std::vector<std::int32_t> every(static_cast<std::size_t>(16 * words));
@@ -93,9 +94,6 @@ int main(int argc, char** argv) {
                 const auto shifts = torch::arange(0, 32, 4, torch::TensorOptions().device(device).dtype(torch::kInt32));
                 const auto q = rp.unsqueeze(-1).bitwise_right_shift(shifts).bitwise_and(0xF).view({rp.size(0), K});
                 const auto W32 = (q - 8).to(torch::kFloat32) * rs.to(torch::kFloat32).repeat_interleave(32, 1);
-                for (const std::int64_t first : {std::int64_t{0}, std::int64_t{8}, K - 16})
-                    for (std::int64_t c = first; c < first + 16; ++c)
-                        covered = covered && std::get<0>(torch::_unique(q.select(1, c))).numel() == 16;
                 for (const std::int64_t M : {std::int64_t{1}, std::int64_t{2}, std::int64_t{3}, std::int64_t{5},
                                              std::int64_t{9}, std::int64_t{16}}) {
                     for (const std::int64_t first : {std::int64_t{0}, std::int64_t{8}, K - 16}) {
@@ -113,9 +111,8 @@ int main(int argc, char** argv) {
             };
             check(gp[0], gs[0]);
             check(L.experts_down_packed[0], L.experts_down_scales[0]);
-            std::cout << "int4 GEMV vs dequantise kernel, one-hot inputs: " << (gemv_ok ? "identical" : "DIFFER")
-                      << (covered ? "" : " (a checked column lacks some nibble value)") << "\n";
-            if (!gemv_ok || !covered) return 1;
+            std::cout << "int4 GEMV vs dequantise kernel, one-hot inputs: " << (gemv_ok ? "identical" : "DIFFER") << "\n";
+            if (!gemv_ok) return 1;
         }
 
         // The grouped prompt-read experts against the per-pair kernels, on a

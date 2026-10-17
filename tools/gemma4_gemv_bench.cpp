@@ -4,7 +4,7 @@
 // finds its weights in L2. A device copy's rate (bytes read and written) is
 // printed first, as the card's practical ceiling.
 //
-//   gemma4_gemv_bench [cuda index] [shape name: only that one, for a profiler]
+//   gemma4_gemv_bench [cuda index] [shape name, or "name M=4": only that, for a profiler]
 
 #include "foxburrow/gemma4_gemv.hpp"
 
@@ -70,8 +70,14 @@ double time_graph(F&& launch, int launches = kLaunches) {
     return 1000.0 * ms / (kReplays * launches);
 }
 
+// The shape filter: a name alone takes it at every token count, "name M=4"
+// that count only.
+bool wanted(const char* name, std::int64_t M) {
+    return only.empty() || only == name || only == std::string(name) + " M=" + std::to_string(M);
+}
+
 void dense(const char* name, std::int64_t M, std::int64_t N, std::int64_t K, const torch::Device& dev) {
-    if (!only.empty() && only != name) return;
+    if (!wanted(name, M)) return;
     const std::int64_t bytes = N * K / 2 + N * (K / 32) * 2;
     const int copies = static_cast<int>(std::max<std::int64_t>(2, kCycleBytes / bytes));
     std::vector<Weights> w;
@@ -85,7 +91,7 @@ void dense(const char* name, std::int64_t M, std::int64_t N, std::int64_t K, con
 
 void experts(const char* name, std::int64_t M, std::int64_t E, std::int64_t top_k, std::int64_t H, std::int64_t I,
              const torch::Device& dev) {
-    if (!only.empty() && only != name) return;
+    if (!wanted(name, M)) return;
     const Weights gu = random_weights(E * 2 * I, H, dev), dn = random_weights(E * H, I, dev);
     const auto gu_p = gu.packed.view({E, 2 * I, H / 8}), gu_s = gu.scales.view({E, 2 * I, H / 32});
     const auto dn_p = dn.packed.view({E, H, I / 8}), dn_s = dn.scales.view({E, H, I / 32});
@@ -142,7 +148,9 @@ int main(int argc, char** argv) {
     experts("experts", 2, 128, 8, 2816, 704, dev);
     // Four conversations at once (the owner's 3-4 in parallel), distinct
     // experts for every slot: the worst case of the routing.
+    dense("qkv sliding", 3, 8192, 2816, dev);
     dense("qkv sliding", 4, 8192, 2816, dev);
+    dense("qkv sliding", 9, 8192, 2816, dev);
     dense("o sliding", 4, 2816, 4096, dev);
     dense("lm head", 4, 262144, 2816, dev);
     experts("experts", 4, 128, 8, 2816, 704, dev);

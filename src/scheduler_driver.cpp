@@ -627,6 +627,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         }
 
         Gpu* best = nullptr;
+        bool best_streams = true;
         int best_preference = std::numeric_limits<int>::min();
         std::size_t best_assigned = std::numeric_limits<std::size_t>::max();
         int best_video_caps = std::numeric_limits<int>::max();
@@ -636,12 +637,21 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         for (auto* card : gpus.all()) {
             if (!eligible(*card, *job)) continue;
             int preference = 0;
+            // A card that streams the DiT only when clearly best
+            // (stream_when_best) comes after every card that runs it resident:
+            // until its plan is priced it is eligible, and draining it first
+            // would leave the card that will run the video taking new work
+            // until the probe moved the drain there.
+            bool streams = false;
             if (auto* dispatcher = dispatcher_for_generate()) {
-                for (const int lane : card->lane_indices())
+                for (const int lane : card->lane_indices()) {
+                    const auto config = dispatcher->gpu_config(lane);
                     preference = std::max(preference, gpu_placement_preference(
-                        dispatcher->gpu_config(lane), defining,
+                        config, defining,
                         std::string(family_to_string(job->family())),
                         job->params().model));
+                    streams = streams || config.stream_when_best.count(defining) > 0;
+                }
             }
             int video_caps = 0;
             for (const auto family : kVideoFamilies) {
@@ -655,15 +665,20 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                 }
             }
             const auto load = assigned[card->cuda_index()];
-            if (!best || preference > best_preference
-                || (preference == best_preference && load < best_assigned)
-                || (preference == best_preference && load == best_assigned
-                    && video_caps < best_video_caps)
-                || (preference == best_preference && load == best_assigned
-                    && video_caps == best_video_caps
-                    && card->properties().multiProcessorCount
-                       > best->properties().multiProcessorCount)) {
+            const bool better = !best
+                || (streams != best_streams
+                        ? !streams
+                        : preference > best_preference
+                          || (preference == best_preference && load < best_assigned)
+                          || (preference == best_preference && load == best_assigned
+                              && video_caps < best_video_caps)
+                          || (preference == best_preference && load == best_assigned
+                              && video_caps == best_video_caps
+                              && card->properties().multiProcessorCount
+                                 > best->properties().multiProcessorCount));
+            if (better) {
                 best = card;
+                best_streams = streams;
                 best_preference = preference;
                 best_assigned = load;
                 best_video_caps = video_caps;

@@ -323,19 +323,23 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
     float m = -INFINITY, l = 0.f;                          // log2 domain
 
     // A global layer's key formation (below): thread tid takes pairs
-    // p_r = tid / 8 + 32 r of keys 8 g + tid % 8, in every tile alike, so the
-    // pairs' norm weights, frequencies and swizzled offsets are read once
-    // here. Computed per element in the loop they were 43 instructions an
-    // element and two thirds of the kernel's (Nsight Compute, 4 x 32K).
+    // p_r = tid / 8 + (THREADS / 8) r of keys 8 g + tid % 8, in every tile
+    // alike, so the pairs' norm weights, frequencies and swizzled offsets are
+    // read once here. Computed per element in the loop they were 43
+    // instructions an element and two thirds of the kernel's (Nsight Compute,
+    // 4 x 32K).
     constexpr int kPairs = kGlobal ? 8 : 1;
+    constexpr int kPairStride = F::THREADS / 8;
     [[maybe_unused]] float kn_lo[kPairs], kn_hi[kPairs], freq[kPairs];
     [[maybe_unused]] int pair_off[kPairs];
     if constexpr (kGlobal) {
-        static_assert(D / 2 == F::THREADS && N % 8 == 0 && (D / 2) % 64 == 0,
+        // Every pair of D / 2 exactly once: THREADS / 8 threads a key, kPairs
+        // pairs each; the partner at + D / 2 keeps the swizzle's XOR bits.
+        static_assert(kPairStride * kPairs == D / 2 && N % 8 == 0 && (D / 2) % 64 == 0,
                       "key formation maps a thread to 8 pairs of every 8th key");
 #pragma unroll
         for (int r = 0; r < kPairs; ++r) {
-            const int p = tid / 8 + 32 * r;
+            const int p = tid / 8 + kPairStride * r;
             kn_lo[r] = __bfloat162float(a.k_norm[p]);
             kn_hi[r] = __bfloat162float(a.k_norm[p + D / 2]);
             freq[r] = a.inv_freq[p];
@@ -386,8 +390,8 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
             // us a layer). Here a warp takes 8 keys (the swizzle's 8 distinct
             // rows: no bank conflict) by 4 consecutive pairs (never split
             // between rotating and not), and every thread meets both kinds:
-            // element e = tid + 256 (8 g + r) is key 8 g + tid % 8, pair
-            // tid / 8 + 32 r. Each element is computed as before. (The prompt
+            // element e = tid + THREADS (8 g + r) is key 8 g + tid % 8, pair
+            // tid / 8 + (THREADS / 8) r. Each element is computed as before. (The prompt
             // kernel's four key groups stay a loop: unrolled, its eight
             // sincosf sites a group spilled; the decode kernel's two unroll.)
 #pragma unroll(N / 8 <= 2 ? N / 8 : 1)

@@ -135,6 +135,57 @@ void scripted() {
     kv.verify();
 }
 
+// The owner's workload: several long conversations read one after another in
+// a pool the size of the 3090 Ti's (8523 pages), each replying, then each
+// coming back for its next turn. Every one must find its history cached:
+// after its reply (the next turn carries the reply as generated), and at its
+// prompt's end (a reply the next turn renders differently). With one LRU tier
+// each long prompt's passed sliding pages pushed the others out.
+void conversations() {
+    KvLimits limits;
+    limits.pages = 8523;
+    limits.slots = 32;
+    limits.context = 65536;
+    limits.step_tokens = 2048;
+    KvManager kv(limits);
+    const std::size_t lengths[] = {19298, 26745, 28663, 21833};
+    std::vector<std::vector<std::int32_t>> prompts, after_reply;
+    for (std::size_t c = 0; c < 4; ++c) {
+        prompts.push_back(prompt(lengths[c], static_cast<std::int32_t>(500 + c)));
+        auto r = kv.admit(prompts[c], {}, {}, 500);
+        check(r.refusal == Refusal::None && r.cached_tokens == 0, "conversation " + std::to_string(c) + " admitted cold");
+        check(run(kv, r.sequence, prompts[c], 0, 2048, 500), "conversation " + std::to_string(c) + " read and replied");
+        auto t = prompts[c];
+        for (std::int32_t g = 0; g < 500; ++g) t.push_back(1000 + g);   // what run() generated
+        after_reply.push_back(t);
+        kv.release(r.sequence);
+        kv.verify();
+    }
+    for (std::size_t c = 0; c < 4; ++c) {
+        auto next = after_reply[c];
+        const auto message = prompt(200, static_cast<std::int32_t>(600 + c));
+        next.insert(next.end(), message.begin(), message.end());
+        const auto want = static_cast<std::int64_t>(after_reply[c].size()) / 64 * 64;
+        auto r = kv.admit(next, {}, {}, 10);
+        check(r.refusal == Refusal::None && r.cached_tokens >= want,
+              "conversation " + std::to_string(c) + "'s next turn resumes after its reply: cached "
+              + std::to_string(r.cached_tokens) + " of " + std::to_string(want));
+        kv.release(r.sequence);
+        kv.verify();
+
+        auto branch = prompts[c];
+        const auto other_reply = prompt(300, static_cast<std::int32_t>(700 + c));
+        branch.insert(branch.end(), other_reply.begin(), other_reply.end());
+        const auto want_branch = static_cast<std::int64_t>(prompts[c].size()) / 64 * 64;
+        r = kv.admit(branch, {}, {}, 10);
+        check(r.refusal == Refusal::None && r.cached_tokens >= want_branch,
+              "conversation " + std::to_string(c) + " re-rendered resumes at its prompt's end: cached "
+              + std::to_string(r.cached_tokens) + " of " + std::to_string(want_branch));
+        kv.release(r.sequence);
+        kv.verify();
+    }
+}
+
 // Refusals happen exactly when the pages are spoken for, and never later.
 void capacity() {
     KvLimits limits;
@@ -220,6 +271,7 @@ int main(int argc, char** argv) {
     const int rounds = argc > 1 ? std::stoi(argv[1]) : 20000;
     try {
         scripted();
+        conversations();
         capacity();
         random_rounds(rounds);
     } catch (const std::exception& e) {

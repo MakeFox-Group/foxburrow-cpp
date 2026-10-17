@@ -116,19 +116,20 @@ void KvManager::touch(std::int32_t page) {
 void KvManager::hold(std::int32_t page) {
     auto& p = pages_[static_cast<std::size_t>(page)];
     if (p.refs == 0) {
-        if (!p.cached || evictable_.erase({p.used, -p.position}) != 1) broken("holding a page that is not evictable");
+        if (!p.cached || evictable_.erase(evict_key(p)) != 1) broken("holding a page that is not evictable");
     }
     ++p.refs;
     touch(page);
 }
 
-void KvManager::drop(std::int32_t page) {
+void KvManager::drop(std::int32_t page, bool warm) {
     auto& p = pages_[static_cast<std::size_t>(page)];
     if (p.refs <= 0) broken("dropping a page nobody holds");
+    p.warm = p.warm || warm;
     if (--p.refs > 0) return;
     touch(page);
     if (p.cached) {
-        evictable_.emplace(std::make_pair(p.used, -p.position), page);
+        evictable_.emplace(evict_key(p), page);
     } else {
         p.group = -1;
         free_.push_back(page);
@@ -166,6 +167,7 @@ std::int32_t KvManager::take_page(int sequence, int group, std::int64_t position
     p.refs = 1;
     p.group = group;
     p.cached = false;
+    p.warm = false;
     p.position = position;
     p.charged_to = sequence;
     p.charged_epoch = s.epoch;
@@ -266,6 +268,7 @@ KvManager::Admission KvManager::admit(std::span<const std::int32_t> tokens, std:
     s.live = true;
     s.epoch = ++epochs_;
     s.limit = limit;
+    s.prompt_tokens = n;
     s.total_tokens = total;
     s.held_until = L;
     s.hashes.assign(hashes.begin(), hashes.begin() + static_cast<std::ptrdiff_t>(L / kHashBlock));
@@ -279,7 +282,12 @@ KvManager::Admission KvManager::admit(std::span<const std::int32_t> tokens, std:
         table.assign(static_cast<std::size_t>(L / kSlidingPageTokens), -1);
         for (std::int64_t i = first_window; i < L / kSlidingPageTokens; ++i) table[static_cast<std::size_t>(i)] = pinned[next++];
     }
-    for (const auto page : pinned) hold(page);
+    // The matched prefix is a proven reuse point (a shared system prompt, a
+    // conversation's earlier turn): its pages stay warm from now on.
+    for (const auto page : pinned) {
+        hold(page);
+        pages_[static_cast<std::size_t>(page)].warm = true;
+    }
 
     result.sequence = slot;
     result.cached_tokens = L;
@@ -292,13 +300,18 @@ bool KvManager::prepare(int sequence, std::int64_t from, std::int64_t to) {
     if (!s.live || from < 0 || to < from || to > s.total_tokens || from > s.held_until) broken("bad prepare range");
     // Sliding pages no query at or after `from` can see: a key k is visible
     // to query q iff q - k < window, so page i is dead once 16i + 16 <= from - 1023.
+    // Those in the window before the prompt's end (where a match on this
+    // prompt would end, a multiple of the global page) or after it go warm,
+    // the rest cold.
     const std::int64_t dead = (from - (limits_.window - 1)) / kSlidingPageTokens;
+    const std::int64_t prompt_end = s.prompt_tokens / kGlobalPageTokens * kGlobalPageTokens;
+    const std::int64_t first_warm = std::max<std::int64_t>(0, prompt_end - limits_.window) / kSlidingPageTokens;
     for (int g = 1; g < kGroups; ++g) {
         auto& table = s.pages[static_cast<std::size_t>(g)];
         for (std::int64_t i = 0; i < std::min<std::int64_t>(dead, static_cast<std::int64_t>(table.size())); ++i) {
             auto& page = table[static_cast<std::size_t>(i)];
             if (page >= 0) {
-                drop(page);
+                drop(page, i >= first_warm);
                 page = -1;
             }
         }
@@ -350,9 +363,11 @@ void KvManager::release(int sequence) {
     std::lock_guard lock(mu_);
     auto& s = sequences_.at(static_cast<std::size_t>(sequence));
     if (!s.live) return;
+    // What it still holds: every global page and the sliding window before its
+    // end, where the conversation's next turn resumes.
     for (auto& table : s.pages) {
         for (auto page : table)
-            if (page >= 0) drop(page);
+            if (page >= 0) drop(page, true);
         table.clear();
     }
     outstanding_ -= std::max<std::int64_t>(0, s.limit - s.charged);
@@ -403,7 +418,7 @@ void KvManager::verify() const {
     for (const auto& [key, p] : evictable_) {
         if (state[static_cast<std::size_t>(p)]++) broken("evictable page listed twice");
         const auto& page = pages_[static_cast<std::size_t>(p)];
-        if (page.refs != 0 || !page.cached || key != std::make_pair(page.used, -page.position)) broken("evictable page inconsistent");
+        if (page.refs != 0 || !page.cached || key != evict_key(page)) broken("evictable page inconsistent");
     }
     for (std::size_t p = 0; p < pages_.size(); ++p) {
         const auto& page = pages_[p];

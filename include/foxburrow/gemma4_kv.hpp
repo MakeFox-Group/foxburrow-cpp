@@ -18,8 +18,20 @@
 // token before its end (SHA-256, image tokens hashed together with their
 // image's embedding digest, so two images never share cached KV). A full page
 // is registered under (group, hash at its end). Pages whose last holder
-// leaves stay cached and evictable; the least recently used goes first, the
-// deepest first among equals, so a shared trunk outlives its branches.
+// leaves stay cached and evictable, in two tiers:
+//   - cold, evicted first: a sliding page its sequence passed while reading
+//     (behind the window), before the window that ends at its prompt's end.
+//     A prefix match needs a group's sliding pages only for the window
+//     ending where the match ends, so these serve only a branch inside an
+//     old prompt;
+//   - warm: global pages, the sliding windows before a prompt's end and a
+//     sequence's end (where the next turn of a conversation resumes), and
+//     any window a prefix match has used (a shared system prompt's). Warm
+//     stays until the page is reused.
+// Within a tier the least recently used goes first, the deepest first among
+// equals, so a shared trunk outlives its branches. (One tier, a long prompt's
+// passed sliding pages, the newest, pushed every other conversation's pages
+// out: four 20-29K conversations kept one.)
 //
 // Admission. One atomic step under the manager's lock: a free sequence slot,
 // every referenced image still cached, and the request's pages funded beside
@@ -39,6 +51,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -128,6 +141,7 @@ private:
         std::int32_t refs = 0;
         int group = -1;
         bool cached = false;
+        bool warm = false;             // evicted after every cold page (see the prefix cache above)
         Digest key{};
         std::int64_t position = 0;     // first token it holds, for eviction order
         std::uint64_t used = 0;        // LRU stamp
@@ -139,6 +153,7 @@ private:
         std::uint64_t epoch = 0;       // distinguishes slot reuse for charges
         std::int64_t limit = 0;        // pages it may be charged for at once
         std::int64_t charged = 0;
+        std::int64_t prompt_tokens = 0;
         std::int64_t total_tokens = 0; // prompt + max_new
         std::int64_t held_until = 0;   // positions [0, held_until) have pages
         std::array<std::vector<std::int32_t>, kGroups> pages;
@@ -150,8 +165,10 @@ private:
     mutable std::mutex mu_;
     std::vector<Page> pages_;
     std::vector<std::int32_t> free_;
-    // Evictable cached pages ordered by (used, -position): begin() goes first.
-    std::map<std::pair<std::uint64_t, std::int64_t>, std::int32_t> evictable_;
+    // Evictable cached pages ordered by (warm, used, -position): begin() goes first.
+    using EvictKey = std::tuple<bool, std::uint64_t, std::int64_t>;
+    static EvictKey evict_key(const Page& p) { return {p.warm, p.used, -p.position}; }
+    std::map<EvictKey, std::int32_t> evictable_;
     std::array<std::unordered_map<Digest, std::int32_t, DigestHash>, kGroups> cache_;
     std::vector<Sequence> sequences_;
     std::uint64_t clock_ = 0;
@@ -164,7 +181,8 @@ private:
     std::int64_t funded_room() const { return static_cast<std::int64_t>(free_.size() + evictable_.size()); }
     std::int32_t take_page(int sequence, int group, std::int64_t position);
     void hold(std::int32_t page);
-    void drop(std::int32_t page);
+    // `warm`: the page is at a reuse point (it stays warm once marked).
+    void drop(std::int32_t page, bool warm);
     void touch(std::int32_t page);
 };
 

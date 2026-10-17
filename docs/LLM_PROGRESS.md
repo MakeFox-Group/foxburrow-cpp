@@ -548,6 +548,31 @@ thinking (reasoning_content plus the answer). Single stream: first token
   log-probabilities identical. 4 x 32K 0.50 → 0.356 ms a layer, 4 x 64K
   0.98 → 0.694; the prompt kernel's global layer 21.0 → 17.0 ms for 2048
   tokens at 6K (its key groups stay a loop: unrolled, they spilled).
+  Registers on sm_86: the global decode kernel 125 a thread and a 32-byte
+  stack (sincosf's slow-path array, never reached at these angles), still
+  two blocks an SM as its shared memory allows; the global prompt kernel 225
+  and a 288-byte stack, one block an SM.
+- Audit of that commit: no defect. The key-formation assert now states the
+  mapping's real condition (THREADS / 8 x 8 pairs = D / 2); the attention
+  check prints a read rate for decode steps only (a prompt step re-reads
+  keys tile by tile and is bound by arithmetic).
+- **The prefix cache keeps conversations** (found by `bench_parallel.py`,
+  four distinct 19-29K conversations: three of the four re-read their
+  whole history, 5-7 s each, and froze the others' decode meanwhile). A
+  long prompt's passed sliding pages (95% of its pages: 25 sliding layers
+  against 5 global, 16 tokens a sliding page against 64) became the newest
+  cached pages, and one LRU order evicted every other conversation's
+  global pages and windows for them. A prefix match needs a group's sliding
+  pages only for the window where the match ends. Now two tiers: cold (a
+  sliding page passed before the window that ends at its prompt's end)
+  goes first; warm (global pages, the windows before a prompt's end and a
+  sequence's end, any window a match has used) last. New
+  `gemma4_kv_check` scenario at the 3090 Ti's pool (8523 pages): four
+  conversations read in turn, then each one's next turn after its reply
+  and re-rendered at its prompt's end must be cached; the old manager
+  fails five of the eight (cached 0), the new passes all. On the VM: four
+  24-33K conversations all resume cached (first token 0.08-0.17 s), and
+  decode together at **86.5-88.1 tok/s each** (350 total).
 
 ## Client text that spells special tokens (2026-10-16)
 

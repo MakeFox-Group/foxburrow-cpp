@@ -998,12 +998,13 @@ bool Engine::emit(const Pending& row, const torch::Tensor& allowed) {
         s.stream->push(std::move(done));
         return true;
     };
-    if (p.logprobs) delta.logprobs.push_back(lp);
-    // Stop tokens end the turn and are not part of the output. <|tool_response>
-    // ends a turn that made tool calls: the client runs them.
+    // Stop tokens end the turn and are not part of the output (nor are their
+    // log-probabilities: one went out only when text was held back with it).
+    // <|tool_response> ends a turn that made tool calls: the client runs them.
     if (token == gemma4::kEos || token == gemma4::kTurnEnd) return finish("stop");
     if (token == gemma4::kToolResponse) return finish("tool_calls");
 
+    if (p.logprobs) delta.logprobs.push_back(lp);
     delta.ids.push_back(token);
     s.held += s.decoder.push(token);
     if (s.generated >= p.max_tokens) return finish("length");

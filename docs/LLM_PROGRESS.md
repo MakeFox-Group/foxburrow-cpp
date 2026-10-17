@@ -753,11 +753,16 @@ thinking (reasoning_content plus the answer). Single stream: first token
   block double the scale buffers), so at some K a stacked launch and the
   per-projection ones could have taken different kernels: now the choice
   is from K alone (one tile a block), and a wide launch whose block would
-  not fit takes one tile a block instead. A stop string hit before an
-  event's last token lost the event's log-probabilities, and the whole
-  reply's kept those of tokens after the stop: now a token's goes with it,
-  none after the stop. A call let through late shared a chunk with the
-  content after it: the chunk now splits at the call's place.
+  not fit takes one tile a block instead. Log-probabilities now go token by
+  token, none after the stop (only defensive: the engine sends a token an
+  event, so an event's never straddled a stop). A call let through late
+  shared a chunk with the content after it: the chunk now splits at the
+  call's place.
+- Audit of that: a stop token's log-probability (end of turn, EOS) went
+  out only when the engine held text back with it, as an extra entry and
+  a chunk with nothing else: now never (stop tokens are not output). A
+  client that left while the reply's end went out was not logged: now it
+  is.
 - Tried and dropped: the experts' gate/up kernel with x held in registers
   and a warp walking 8 rows (the next row's weights loading under the
   sum). The same 80-82% of DRAM as a warp a row (4 tokens 141.8 µs against

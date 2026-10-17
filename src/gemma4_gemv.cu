@@ -497,8 +497,9 @@ void launch_gemv(const __nv_bfloat16* x, const std::uint32_t* packed, const __nv
     const auto stages = [&](bool deep) { return deep ? 4 : 2; };
     // The tensor cores or not from M, K and alignment alone (with one tile a
     // block, its smallest), so a stacked launch and the per-projection ones
-    // take the same kernel: a K whose block would pass 48 KB, past this
-    // model's, takes the scalar kernel.
+    // take the same path (T, S and the scales' copying change no sum): a K
+    // whose block would pass 48 KB, past this model's, takes the scalar
+    // kernel.
     if (M >= 2 && K % 64 == 0 && reinterpret_cast<std::uintptr_t>(packed) % 16 == 0
         && reinterpret_cast<std::uintptr_t>(scales) % 4 == 0 && reinterpret_cast<std::uintptr_t>(x) % 16 == 0
         && tc_smem_bytes(warps, stages(warps <= 2), 1, K) <= 48 * 1024) {

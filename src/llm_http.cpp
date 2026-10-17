@@ -782,9 +782,10 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
                 if (token == gemma4::kChannelEnd) in_reasoning = false;
             }
             // Token by token, so content, thinking and calls keep their order.
-            // A token's log-probability goes with it (with the event's last,
-            // all of them, were their counts to differ), none after a stop
-            // string: the token that brought it is the last kept.
+            // A token's log-probability goes with it, none after a stop string:
+            // the token that brought it is the last kept. (The engine sends a
+            // token an event, with its log-probability; were an event's counts
+            // to differ, all of them would go with its last token.)
             const bool paired = event->logprobs.size() == event->ids.size();
             bool delivered = true;
             if (event->ids.empty()) {
@@ -815,8 +816,12 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
             }
         }
         // Finished.
+        auto left = [&] {   // the client left while the reply's end went out
+            log_end("client left", event->cached_tokens, event->completion_tokens);
+            return false;
+        };
         auto tail = parser.finish();
-        if (!deliver(tail, nullptr)) return false;
+        if (!deliver(tail, nullptr)) return left();
         if (!stops.hit) {
             // No stop string after all: the held text, then the calls that
             // waited on it.
@@ -824,7 +829,7 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
             content += rest;
             const auto first_call = calls.size();
             const auto places = release_calls();
-            if (sse && !stream_out(rest, places, first_call, std::string(), nullptr)) return false;
+            if (sse && !stream_out(rest, places, first_call, std::string(), nullptr)) return left();
         }
         // "tool_calls" exactly when the reply carries calls: <|tool_response>
         // after no call (or after a malformed one, kept as content) is a stop.

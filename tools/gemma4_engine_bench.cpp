@@ -3,7 +3,8 @@
 // distinct slice of real text of the given length, greedy, no reference
 // forward. The prompts are read (and cached) first; the timed part, and the
 // part a profiler captures (nsys --capture-range=cudaProfilerApi), is the
-// decode that follows with every conversation decoding together.
+// decode that follows with every conversation decoding together. With 0
+// decode tokens the prompt reads are the part captured, each timed.
 //
 //   gemma4_engine_bench <model dir> <cuda index> <conversations> <prompt tokens> <decode tokens> <text file>...
 
@@ -64,8 +65,8 @@ int main(int argc, char** argv) {
     const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(std::stoi(argv[2])));
     const int n = std::stoi(argv[3]);
     const std::int64_t prompt_tokens = std::stoll(argv[4]), decode = std::stoll(argv[5]);
-    if (n < 1 || prompt_tokens < 2 || decode < 1) {
-        std::fprintf(stderr, "conversations, prompt tokens (2 or more) and decode tokens must be positive\n");
+    if (n < 1 || prompt_tokens < 2 || decode < 0) {
+        std::fprintf(stderr, "conversations and prompt tokens (2 or more) must be positive, decode tokens not negative\n");
         return 2;
     }
     c10::cuda::CUDAGuard guard(device);
@@ -115,8 +116,10 @@ int main(int argc, char** argv) {
     };
 
     // Read every prompt once, one after another, so the timed run starts cached.
+    if (decode == 0) cudaProfilerStart();
     const auto read0 = Clock::now();
     for (const auto& p : prompts) {
+        const auto t0 = Clock::now();
         std::vector<std::shared_ptr<GenerationStream>> one{submit(p, 1)};
         std::vector<std::int64_t> got(1, 0);
         std::vector<bool> done(1, false);
@@ -124,9 +127,17 @@ int main(int argc, char** argv) {
             if (!drain(one, got, done)) return 1;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        if (decode == 0) {
+            const double s = std::chrono::duration<double>(Clock::now() - t0).count();
+            std::printf("prompt of %zu tokens read in %.2f s: %.0f tok/s\n", p.size(), s, static_cast<double>(p.size()) / s);
+        }
     }
     std::printf("%d prompts of %lld tokens read in %.1f s\n", n, static_cast<long long>(prompt_tokens),
                 std::chrono::duration<double>(Clock::now() - read0).count());
+    if (decode == 0) {
+        cudaProfilerStop();
+        return 0;
+    }
 
     // All together: wait for every conversation to be decoding, then time
     // until the first one finishes (after that, fewer than n decode a step).

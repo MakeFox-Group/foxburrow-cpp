@@ -848,8 +848,12 @@ __global__ void __launch_bounds__(128) grouped_gemm_kernel(
     __shared__ __align__(128) std::uint32_t braw[2][kBN * 4];
     __shared__ __align__(128) __nv_bfloat16 bs[kBN * kAStride];
 
-    // This block's expert and row tile.
-    const int tile = blockIdx.x;
+    // This block's expert and row tile (blockIdx.y; the column tiles fastest:
+    // a row tile's A, read by every column tile, comes from DRAM once and
+    // from L2 after, as does an expert's B for its next row tiles. Row tiles
+    // fastest, the gate/up launch of a 2,048-token chunk read 2.65 GB from
+    // DRAM for its 254 MB of weights).
+    const int tile = blockIdx.y;
     if (tile >= tiles[E]) return;
     int lo = 0, hi = E - 1;
     while (lo < hi) {   // the last e with tiles[e] <= tile
@@ -863,7 +867,7 @@ __global__ void __launch_bounds__(128) grouped_gemm_kernel(
     const int wm = warp >> 1, wn = warp & 1;   // 2 x 2 warps of 32 rows x 64 columns
 
     // B rows of this tile.
-    const int n_tile = blockIdx.y;
+    const int n_tile = blockIdx.x;
     const int brow = kGeglu ? (tid & 1 ? N / 2 : 0) + n_tile * (kBN / 2) + tid / 2 : n_tile * kBN + tid;
     const std::uint32_t* bsrc = packed + (static_cast<long long>(e) * N + brow) * (K / 8);
     const __nv_bfloat16* ssrc = scales + (static_cast<long long>(e) * N + brow) * (K / 32);
@@ -1395,13 +1399,14 @@ torch::Tensor int4_experts_grouped(const torch::Tensor& x, const torch::Tensor& 
     const auto xs = x.index_select(0, order.floor_divide(top_k)).contiguous();   // [P, H], expert order
 
     const auto max_tiles = static_cast<unsigned>((P + kBM - 1) / kBM + E);
+    require(max_tiles <= 65535, "too many (token, expert) pairs for one grouped launch (row tiles past the grid's y)");
     auto h = torch::empty({P, I}, x.options());
-    grouped_gemm_kernel<true><<<dim3(max_tiles, static_cast<unsigned>(I / (kBN / 2))), 128, 0, stream>>>(
+    grouped_gemm_kernel<true><<<dim3(static_cast<unsigned>(I / (kBN / 2)), max_tiles), 128, 0, stream>>>(
         bf(xs), u32(gate_up_packed), bf(gate_up_scales), offsets.data_ptr<int>(), tiles.data_ptr<int>(),
         static_cast<int>(E), static_cast<int>(I2), static_cast<int>(H), bf_mut(h), nullptr, nullptr, nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     auto parts = torch::empty({P, H}, x.options().dtype(torch::kFloat32));
-    grouped_gemm_kernel<false><<<dim3(max_tiles, static_cast<unsigned>(H / kBN)), 128, 0, stream>>>(
+    grouped_gemm_kernel<false><<<dim3(static_cast<unsigned>(H / kBN), max_tiles), 128, 0, stream>>>(
         bf(h), u32(down_packed), bf(down_scales), offsets.data_ptr<int>(), tiles.data_ptr<int>(),
         static_cast<int>(E), static_cast<int>(H), static_cast<int>(I), nullptr, parts.data_ptr<float>(),
         order.data_ptr<std::int64_t>(), weights.data_ptr<float>());

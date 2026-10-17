@@ -16,6 +16,8 @@
 #include "foxburrow/gemma4_model.hpp"
 #include "foxburrow/gemma4_tokenizer.hpp"
 
+#include <ATen/cuda/CUDAEvent.h>
+#include <c10/cuda/CUDAStream.h>
 #include <torch/torch.h>
 
 #include <atomic>
@@ -132,6 +134,13 @@ private:
     torch::Tensor pool_;
     torch::Tensor sliding_inv_freq_, global_inv_freq_;
     std::array<LayerSlot, 30> slots_;
+
+    // The dense MLP and the routed experts read the same inputs and are
+    // summed after, so each layer runs the experts on a second stream while
+    // the MLP runs on the step's own, forked and joined by these events (in
+    // the captured graphs too). Made on the engine thread (loop).
+    std::optional<c10::cuda::CUDAStream> expert_stream_;
+    std::vector<at::cuda::CUDAEvent> expert_fork_, expert_join_;
 
     // Decode steps of up to kGemvMaxTokens sequences replay a CUDA graph
     // captured per batch bucket at startup, over these static inputs. Row

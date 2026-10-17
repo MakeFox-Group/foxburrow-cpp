@@ -423,7 +423,15 @@ thinking (reasoning_content plus the answer). Single stream: first token
   read; the same arithmetic in the same order (log-probabilities identical
   to every digit). Decode **167 → 170 tok/s** short, **150 → 158 tok/s** at a
   10.2K prompt.
-- Next in attention: the global layers' decode kernel (81 µs, 27% of DRAM).
+- Global layers form K from n keys-fastest: pair-fastest gave the rotating
+  quarter of the pairs (and all the sines) to two warps of eight. Bit for
+  bit; global prompt attention 12-13% faster, decode unchanged.
+- **The dense MLP and the routed experts concurrently**, on two streams
+  forked and joined per layer by events (in the captured graphs too): they
+  read the same inputs and are summed after, and each alone left the card
+  under-filled on one token. Same kernels, same inputs: log-probabilities
+  identical to every digit. Decode **171 → 180-184 tok/s** short, **158 → 170
+  tok/s** at a 10.2K prompt; first token at 10.2K 2.09 → 2.02 s.
 - The engine check's 4-in-flight run composes its steps by thread timing
   (prompts arrive while steps run), so a faster engine can group tokens
   differently and flip a near-tie (seen once: case 3 15/64); two reruns of

@@ -208,6 +208,13 @@ void Engine::loop() {
     const c10::cuda::CUDAGuard guard(device);
     const auto stream = c10::cuda::getStreamFromPool(true, device.index());
     const c10::cuda::CUDAStreamGuard stream_guard(stream);
+    expert_stream_ = c10::cuda::getStreamFromPool(true, device.index());
+    expert_fork_.clear();
+    expert_join_.clear();
+    for (std::size_t l = 0; l < w_.layers.size(); ++l) {
+        expert_fork_.emplace_back(cudaEventDisableTiming);
+        expert_join_.emplace_back(cudaEventDisableTiming);
+    }
     torch::NoGradGuard no_grad;
     try {
         capture_graphs();
@@ -597,8 +604,26 @@ torch::Tensor Engine::forward(const StepBatch& b) {
         if (fused) {
             const auto a = attention_tail(x.contiguous(), o.contiguous(), L.post_attention_norm, L.pre_ffw_norm,
                                           L.pre_ffw_norm_2, c.rms_eps);
-            const auto dense = ops::dense_mlp(L, a.m, true);
-            const auto experts = ops::routed_experts(w_, L, a.x, a.u, true);
+            // The experts on their own stream while the dense MLP runs on this
+            // one (see expert_stream_). Every tensor either stream reads lives
+            // past the join, so no block of it is handed back to a stream
+            // that might still be using it.
+            torch::Tensor dense, experts;
+            if (expert_stream_ && l < expert_fork_.size()) {
+                const auto main = at::cuda::getCurrentCUDAStream();
+                expert_fork_[l].record(main);
+                expert_fork_[l].block(*expert_stream_);
+                {
+                    const c10::cuda::CUDAStreamGuard on_experts(*expert_stream_);
+                    experts = ops::routed_experts(w_, L, a.x, a.u, true);
+                }
+                dense = ops::dense_mlp(L, a.m, true);
+                expert_join_[l].record(*expert_stream_);
+                expert_join_[l].block(main);
+            } else {
+                dense = ops::dense_mlp(L, a.m, true);
+                experts = ops::routed_experts(w_, L, a.x, a.u, true);
+            }
             const bool last = l + 1 == w_.layers.size();
             auto f = feed_forward_tail(a.x, dense.contiguous(), experts.contiguous(), L.post_ffw_norm_1,
                                        L.post_ffw_norm_2, L.post_ffw_norm, L.layer_scalar,

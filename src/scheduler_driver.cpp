@@ -616,10 +616,33 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             break;
         }
         if (followed_reservation) continue;
+        const auto* traits = FamilyRegistry::instance().find(job->family());
+        const std::string defining = traits && traits->defining_stage
+            ? traits->defining_stage : std::string(family_to_string(job->family())) + "_text_encode";
+        // A card that streams the DiT only when clearly best (stream_when_best,
+        // on a lane that may run it for this job) comes after every card that
+        // runs it resident, below an explicit placement preference: until its
+        // plan is priced it is eligible, and draining it first would leave the
+        // card that will run the video taking new work until the probe moved
+        // the drain there.
+        const auto pin = job->pinned_gpu();
+        const auto streams_on = [&](const Gpu& card) {
+            auto* dispatcher = dispatcher_for_generate();
+            if (!dispatcher) return false;
+            for (const int lane : card.lane_indices())
+                if ((!pin || *pin == lane) && gpu_op_allowed(lane, defining)
+                    && dispatcher->gpu_config(lane).stream_when_best.count(defining) > 0) return true;
+            return false;
+        };
         auto existing = video_drain_card_.find(key);
         if (existing != video_drain_card_.end()) {
             auto& card = gpus.card(existing->second);
-            if (eligible(card, *job)) {
+            // (kept while eligible, except a stream-only card once a resident
+            // one is eligible too: the pick below then moves it)
+            const bool resident_now = streams_on(card) && std::ranges::any_of(gpus.all(), [&](Gpu* other) {
+                return other->cuda_index() != card.cuda_index() && !streams_on(*other) && eligible(*other, *job);
+            });
+            if (eligible(card, *job) && !resident_now) {
                 ++assigned[existing->second];
                 continue;
             }
@@ -631,27 +654,16 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         int best_preference = std::numeric_limits<int>::min();
         std::size_t best_assigned = std::numeric_limits<std::size_t>::max();
         int best_video_caps = std::numeric_limits<int>::max();
-        const auto* traits = FamilyRegistry::instance().find(job->family());
-        const std::string defining = traits && traits->defining_stage
-            ? traits->defining_stage : std::string(family_to_string(job->family())) + "_text_encode";
         for (auto* card : gpus.all()) {
             if (!eligible(*card, *job)) continue;
             int preference = 0;
-            // A card that streams the DiT only when clearly best
-            // (stream_when_best) comes after every card that runs it resident:
-            // until its plan is priced it is eligible, and draining it first
-            // would leave the card that will run the video taking new work
-            // until the probe moved the drain there.
-            bool streams = false;
+            const bool streams = streams_on(*card);
             if (auto* dispatcher = dispatcher_for_generate()) {
-                for (const int lane : card->lane_indices()) {
-                    const auto config = dispatcher->gpu_config(lane);
+                for (const int lane : card->lane_indices())
                     preference = std::max(preference, gpu_placement_preference(
-                        config, defining,
+                        dispatcher->gpu_config(lane), defining,
                         std::string(family_to_string(job->family())),
                         job->params().model));
-                    streams = streams || config.stream_when_best.count(defining) > 0;
-                }
             }
             int video_caps = 0;
             for (const auto family : kVideoFamilies) {
@@ -666,16 +678,15 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             }
             const auto load = assigned[card->cuda_index()];
             const bool better = !best
-                || (streams != best_streams
-                        ? !streams
-                        : preference > best_preference
-                          || (preference == best_preference && load < best_assigned)
-                          || (preference == best_preference && load == best_assigned
-                              && video_caps < best_video_caps)
-                          || (preference == best_preference && load == best_assigned
-                              && video_caps == best_video_caps
-                              && card->properties().multiProcessorCount
-                                 > best->properties().multiProcessorCount));
+                || preference > best_preference
+                || (preference == best_preference
+                    && (streams != best_streams
+                            ? !streams
+                            : load < best_assigned
+                              || (load == best_assigned && video_caps < best_video_caps)
+                              || (load == best_assigned && video_caps == best_video_caps
+                                  && card->properties().multiProcessorCount
+                                     > best->properties().multiProcessorCount)));
             if (better) {
                 best = card;
                 best_streams = streams;
@@ -687,9 +698,9 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         if (best) {
             video_drain_card_[key] = best->cuda_index();
             ++assigned[best->cuda_index()];
-            spdlog::info("[video-drain] job={} attempt={} family={} cuda={} preference={}",
+            spdlog::info("[video-drain] job={} attempt={} family={} cuda={} preference={} streams={}",
                          job->id(), job->attempt_id(), family_to_string(job->family()),
-                         best->cuda_index(), best_preference);
+                         best->cuda_index(), best_preference, best_streams);
         }
     }
     std::erase_if(video_drain_card_, [&](const auto& item) {

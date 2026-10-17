@@ -719,7 +719,9 @@ torch::Tensor int4_experts_per_pair(const torch::Tensor& x, const torch::Tensor&
                                     const torch::Tensor& down_packed, const torch::Tensor& down_scales) {
     const auto shape = check_experts(x, experts, weights, gate_up_packed, gate_up_scales, down_packed, down_scales);
     const auto M = shape.M, H = shape.H, top_k = shape.top_k, I2 = shape.I2, I = shape.I;
+    require(top_k >= 1, "top_k out of range");
     const auto pairs = M * top_k;
+    if (M == 0) return torch::empty({0, H}, x.options());
     const c10::cuda::CUDAGuard guard(x.device());
     const auto stream = at::cuda::getCurrentCUDAStream();
     auto gate_up = torch::empty({pairs, I2}, x.options());

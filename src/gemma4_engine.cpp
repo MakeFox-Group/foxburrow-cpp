@@ -641,9 +641,9 @@ torch::Tensor Engine::forward(const StepBatch& b) {
                     c10::cuda::CUDAStream from, into;
                     bool joined = false;
                     void join() {
-                        joined = true;
                         event.record(from);
                         event.block(into);
+                        joined = true;   // (only once it holds: a failure is retried on unwind)
                     }
                     ~Join() {
                         if (joined) return;

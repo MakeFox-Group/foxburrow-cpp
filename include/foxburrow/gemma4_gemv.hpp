@@ -55,8 +55,8 @@ torch::Tensor gelu_tanh_mul(const torch::Tensor& gate, const torch::Tensor& up);
 torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
                            const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
                            const torch::Tensor& down_packed, const torch::Tensor& down_scales);
-// The same in four launches, a kernel a step: the reference int4_experts is
-// checked against, bit for bit, in gemma4_engine_check.
+// The same in four launches, a kernel a step: the reference that
+// gemma4_engine_check compares int4_experts with, bit for bit.
 torch::Tensor int4_experts_per_pair(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
                                     const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
                                     const torch::Tensor& down_packed, const torch::Tensor& down_scales);

@@ -18,20 +18,21 @@
 // token before its end (SHA-256, image tokens hashed together with their
 // image's embedding digest, so two images never share cached KV). A full page
 // is registered under (group, hash at its end). Pages whose last holder
-// leaves stay cached and evictable, in two tiers:
-//   - cold, evicted first: a sliding page its sequence passed while reading
-//     (behind the window), before the window that ends at its prompt's end.
-//     A prefix match needs a group's sliding pages only for the window
-//     ending where the match ends, so these serve only a branch inside an
-//     old prompt;
-//   - warm: global pages, the sliding windows before a prompt's end and a
-//     sequence's end (where the next turn of a conversation resumes), and
-//     any window a prefix match has used (a shared system prompt's). Warm
-//     stays until the page is reused.
+// leaves stay cached and evictable, in two tiers. A prefix match needs every
+// global page below where it ends but a sliding group's pages only for the
+// window ending there, so:
+//   - warm: global pages; the sliding windows ending at a sequence's prompt
+//     end (a next turn that renders the reply differently resumes there) and
+//     at its end (a next turn that carries the reply as generated); any
+//     window a prefix match has used (a shared system prompt's). Warm stays
+//     until the page is reused;
+//   - cold, evicted first: every other sliding page (those a sequence passed
+//     inside its prompt or its reply), useful only to a branch at that point.
 // Within a tier the least recently used goes first, the deepest first among
 // equals, so a shared trunk outlives its branches. (One tier, a long prompt's
 // passed sliding pages, the newest, pushed every other conversation's pages
-// out: four 20-29K conversations kept one.)
+// out: four 20-29K conversations kept one. Passed reply pages warm, a long
+// reply would do the same within the warm tier.)
 //
 // Admission. One atomic step under the manager's lock: a free sequence slot,
 // every referenced image still cached, and the request's pages funded beside
@@ -129,6 +130,7 @@ public:
 
     struct Stats {
         std::int64_t pages = 0, free = 0, evictable = 0, held = 0, outstanding = 0, reserve = 0;
+        std::int64_t warm = 0;   // of the evictable, the warm tier
         int live = 0, slots = 0;
     };
     Stats stats() const;
@@ -183,6 +185,11 @@ private:
     void hold(std::int32_t page);
     // `warm`: the page is at a reuse point (it stays warm once marked).
     void drop(std::int32_t page, bool warm);
+    // Makes warm the cached sliding pages of the window ending at `end` (a
+    // multiple of the global page, within the sequence's full blocks),
+    // wherever they are: held, or already passed and evictable.
+    void warm_window(const Sequence& s, std::int64_t end);
+    void promote(std::int32_t page);
     void touch(std::int32_t page);
 };
 

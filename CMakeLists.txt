@@ -1062,6 +1062,11 @@ target_link_libraries(gemma4_engine_check PRIVATE foxburrow_core Threads::Thread
 add_executable(gemma4_attention_check EXCLUDE_FROM_ALL tools/gemma4_attention_check.cpp)
 target_link_libraries(gemma4_attention_check PRIVATE foxburrow_core Threads::Threads)
 
+# gemma4_engine_bench — the engine's decode with several conversations at once
+# at a given context, on real text, no reference (and profiler-captured).
+add_executable(gemma4_engine_bench EXCLUDE_FROM_ALL tools/gemma4_engine_bench.cpp)
+target_link_libraries(gemma4_engine_bench PRIVATE foxburrow_core Threads::Threads)
+
 # gemma4_gemv_bench — the decode GEMVs' time and bandwidth at the model's
 # shapes on random weights, graph-replayed, against a plain read's rate.
 add_executable(gemma4_gemv_bench EXCLUDE_FROM_ALL tools/gemma4_gemv_bench.cpp)

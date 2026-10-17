@@ -140,7 +140,9 @@ void scripted() {
 // coming back for its next turn. Every one must find its history cached:
 // after its reply (the next turn carries the reply as generated), and at its
 // prompt's end (a reply the next turn renders differently). With one LRU tier
-// each long prompt's passed sliding pages pushed the others out.
+// each long prompt's passed sliding pages pushed the others out; with a
+// reply's passed pages warm, the last conversation's 20K-token reply (a long
+// thinking answer) would push them out of the warm tier.
 void conversations() {
     KvLimits limits;
     limits.pages = 8523;
@@ -148,20 +150,28 @@ void conversations() {
     limits.context = 65536;
     limits.step_tokens = 2048;
     KvManager kv(limits);
-    const std::size_t lengths[] = {19298, 26745, 28663, 21833};
+    const std::size_t lengths[] = {19298, 26745, 28663, 21833, 8000};
+    const std::int64_t replies[] = {500, 500, 500, 500, 20000};
+    constexpr std::size_t kConversations = 5;
     std::vector<std::vector<std::int32_t>> prompts, after_reply;
-    for (std::size_t c = 0; c < 4; ++c) {
+    std::int64_t warm_bound = 0;
+    for (std::size_t c = 0; c < kConversations; ++c) {
         prompts.push_back(prompt(lengths[c], static_cast<std::int32_t>(500 + c)));
-        auto r = kv.admit(prompts[c], {}, {}, 500);
+        auto r = kv.admit(prompts[c], {}, {}, replies[c]);
         check(r.refusal == Refusal::None && r.cached_tokens == 0, "conversation " + std::to_string(c) + " admitted cold");
-        check(run(kv, r.sequence, prompts[c], 0, 2048, 500), "conversation " + std::to_string(c) + " read and replied");
+        check(run(kv, r.sequence, prompts[c], 0, 2048, replies[c]), "conversation " + std::to_string(c) + " read and replied");
         auto t = prompts[c];
-        for (std::int32_t g = 0; g < 500; ++g) t.push_back(1000 + g);   // what run() generated
+        for (std::int64_t g = 0; g < replies[c]; ++g) t.push_back(static_cast<std::int32_t>(1000 + g));   // what run() generated
         after_reply.push_back(t);
         kv.release(r.sequence);
         kv.verify();
+        // Warm: its global pages and two windows in each sliding group.
+        warm_bound += static_cast<std::int64_t>(t.size()) / 64 + 1 + 2 * 5 * (limits.window / 16);
     }
-    for (std::size_t c = 0; c < 4; ++c) {
+    const auto st = kv.stats();
+    check(st.warm <= warm_bound, "the warm tier holds only global pages and reuse windows: " + std::to_string(st.warm)
+          + " pages, bound " + std::to_string(warm_bound));
+    for (std::size_t c = 0; c < kConversations; ++c) {
         auto next = after_reply[c];
         const auto message = prompt(200, static_cast<std::int32_t>(600 + c));
         next.insert(next.end(), message.begin(), message.end());

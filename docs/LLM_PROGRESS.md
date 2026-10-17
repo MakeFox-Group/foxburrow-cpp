@@ -573,6 +573,21 @@ thinking (reasoning_content plus the answer). Single stream: first token
   fails five of the eight (cached 0), the new passes all. On the VM: four
   24-33K conversations all resume cached (first token 0.08-0.17 s), and
   decode together at **86.5-88.1 tok/s each** (350 total).
+- Audit of that commit: no defect, one gap. Every sliding page passed while
+  replying went warm, so a long reply (a thinking answer of thousands of
+  tokens) would refill the warm tier with pages no match can use. Now warm
+  is exactly global pages and the two windows a next turn resumes at: the
+  one ending at the prompt's end (marked as it is passed) and the one ending
+  at the sequence's end (marked at release, by hash, wherever its pages are:
+  some were passed during the reply). Everything else, an aborted
+  sequence's held pages too, is cold. (Sliding pages are 20 of every 21 a
+  prompt fills: five groups of 16-token pages against one 64-token global
+  page.) The scenario gains a fifth conversation with a 20K-token reply and
+  a bound on the warm tier's size (stats gain `warm`).
+- `gemma4_engine_bench` (new): N conversations of real text at a given
+  length decoding together, no reference forward; the decode alone is timed
+  and profiler-captured. Four at 30K: **91.0 tok/s each**, 364 in total,
+  10.99 ms a step (the daemon measures 88 with its HTTP path).
 
 ## Client text that spells special tokens (2026-10-16)
 

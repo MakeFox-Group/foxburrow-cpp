@@ -1,0 +1,152 @@
+// gemma4_engine_bench — the engine's decode with N conversations at once, the
+// shape of the owner's workload (3-4 conversations at 32-64K): each a
+// distinct slice of real text of the given length, greedy, no reference
+// forward. The prompts are read (and cached) first; the timed part, and the
+// part a profiler captures (nsys --capture-range=cudaProfilerApi), is the
+// decode that follows with every conversation decoding together.
+//
+//   gemma4_engine_bench <model dir> <cuda index> <conversations> <prompt tokens> <decode tokens> <text file>...
+
+#include "foxburrow/gemma4_attention.hpp"
+#include "foxburrow/gemma4_engine.hpp"
+#include "foxburrow/gemma4_model.hpp"
+#include "foxburrow/gemma4_tokenizer.hpp"
+
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_profiler_api.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace foxburrow::gemma4;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+
+constexpr std::int64_t kWarmTokens = 8;   // decode steps before timing starts
+
+// Every stream's tokens so far; false when a stream failed.
+bool drain(std::vector<std::shared_ptr<GenerationStream>>& streams, std::vector<std::int64_t>& got,
+           std::vector<bool>& done) {
+    for (std::size_t i = 0; i < streams.size(); ++i) {
+        while (!done[i]) {
+            auto e = streams[i]->next(Clock::now());
+            if (!e) break;
+            if (e->kind == GenerationEvent::Kind::Failed) {
+                std::fprintf(stderr, "conversation %zu failed: %s\n", i, e->error.c_str());
+                return false;
+            }
+            got[i] += static_cast<std::int64_t>(e->ids.size());
+            if (e->kind == GenerationEvent::Kind::Finished) done[i] = true;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 7) {
+        std::fprintf(stderr, "usage: gemma4_engine_bench <model dir> <cuda index> <conversations> <prompt tokens> "
+                             "<decode tokens> <text file>...\n");
+        return 2;
+    }
+    const std::filesystem::path dir = argv[1];
+    const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(std::stoi(argv[2])));
+    const int n = std::stoi(argv[3]);
+    const std::int64_t prompt_tokens = std::stoll(argv[4]), decode = std::stoll(argv[5]);
+    c10::cuda::CUDAGuard guard(device);
+
+    std::string text;
+    for (int i = 6; i < argc; ++i) {
+        std::ifstream f(argv[i], std::ios::binary);
+        text.append(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+    const auto tokenizer = foxburrow::Gemma4Tokenizer::load(dir / "tokenizer.json");
+    std::vector<std::int32_t> ids;
+    tokenizer.encode_plain(text, ids);
+    if (static_cast<std::int64_t>(ids.size()) < n * prompt_tokens) {
+        std::fprintf(stderr, "the text is %zu tokens, %lld needed\n", ids.size(), static_cast<long long>(n * prompt_tokens));
+        return 2;
+    }
+    std::vector<std::vector<std::int32_t>> prompts;
+    for (int i = 0; i < n; ++i) {
+        std::vector<std::int32_t> p{2};   // <bos>
+        p.insert(p.end(), ids.begin() + i * prompt_tokens, ids.begin() + (i + 1) * prompt_tokens - 1);
+        prompts.push_back(std::move(p));
+    }
+
+    const auto weights = load_gemma4_weights_direct(dir, device);
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    std::size_t free = 0, total = 0;
+    cudaMemGetInfo(&free, &total);
+    const std::int64_t page_bytes = 5 * kRegion * 2;
+    EngineConfig config;
+    config.slots = std::max(32, n);
+    config.context = 65536;
+    config.step_tokens = 2048;
+    config.pages = static_cast<std::int64_t>((free - std::min<std::size_t>(free / 2, std::size_t{3} << 30)) / page_bytes);
+    Engine engine(weights, tokenizer, config);
+
+    auto submit = [&](const std::vector<std::int32_t>& p, std::int64_t max_tokens) {
+        GenerationRequest r;
+        r.prompt = p;
+        r.sampling.temperature = 0.0;
+        r.sampling.max_tokens = max_tokens;
+        auto s = engine.submit(std::move(r));
+        if (s.refusal != Refusal::None) {
+            std::fprintf(stderr, "refused: %s\n", to_string(s.refusal));
+            std::exit(1);
+        }
+        return s.stream;
+    };
+
+    // Read every prompt once, one after another, so the timed run starts cached.
+    const auto read0 = Clock::now();
+    for (const auto& p : prompts) {
+        std::vector<std::shared_ptr<GenerationStream>> one{submit(p, 1)};
+        std::vector<std::int64_t> got(1, 0);
+        std::vector<bool> done(1, false);
+        while (!done[0]) {
+            if (!drain(one, got, done)) return 1;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    std::printf("%d prompts of %lld tokens read in %.1f s\n", n, static_cast<long long>(prompt_tokens),
+                std::chrono::duration<double>(Clock::now() - read0).count());
+
+    // All together: wait for every conversation to be decoding, then time.
+    std::vector<std::shared_ptr<GenerationStream>> streams;
+    for (const auto& p : prompts) streams.push_back(submit(p, kWarmTokens + decode));
+    std::vector<std::int64_t> got(static_cast<std::size_t>(n), 0), at_start;
+    std::vector<bool> done(static_cast<std::size_t>(n), false);
+    while (*std::min_element(got.begin(), got.end()) < kWarmTokens) {
+        if (!drain(streams, got, done)) return 1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    at_start = got;
+    cudaProfilerStart();
+    const auto t0 = Clock::now();
+    while (std::find(done.begin(), done.end(), false) != done.end()) {
+        if (!drain(streams, got, done)) return 1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+    cudaProfilerStop();
+    std::int64_t tokens = 0;
+    for (int i = 0; i < n; ++i) tokens += got[static_cast<std::size_t>(i)] - at_start[static_cast<std::size_t>(i)];
+    std::printf("%d conversations at %lld tokens: %lld tokens in %.2f s: %.1f tok/s each, %.1f in total, %.2f ms a step\n",
+                n, static_cast<long long>(prompt_tokens), static_cast<long long>(tokens), seconds,
+                static_cast<double>(tokens) / n / seconds, static_cast<double>(tokens) / seconds,
+                1000.0 * seconds * n / static_cast<double>(tokens));
+    return 0;
+}

@@ -4,7 +4,8 @@
 // finds its weights in L2. A device copy's rate (bytes read and written) is
 // printed first, as the card's practical ceiling.
 //
-//   gemma4_gemv_bench [cuda index] [shape name, or "name M=4": only that, for a profiler]
+//   gemma4_gemv_bench [cuda index] [shape name, or "name M=4": only that, for a profiler; "" for all]
+//                     [L2 fetch granularity in bytes]
 
 #include "foxburrow/gemma4_gemv.hpp"
 
@@ -114,9 +115,16 @@ void experts(const char* name, std::int64_t M, std::int64_t E, std::int64_t top_
 
 int main(int argc, char** argv) {
     const int index = argc > 1 ? std::stoi(argv[1]) : 0;
-    if (argc > 2) only = argv[2];
+    if (argc > 2) only = argv[2];   // "" leaves every shape
     const torch::Device dev(torch::kCUDA, static_cast<c10::DeviceIndex>(index));
     c10::cuda::CUDAGuard device_guard(dev);
+    if (argc > 3) {
+        // The L2's fetch granularity on a miss (32, 64 or 128 bytes): a hint.
+        C10_CUDA_CHECK(cudaDeviceSetLimit(cudaLimitMaxL2FetchGranularity, static_cast<std::size_t>(std::stoi(argv[3]))));
+        std::size_t granularity = 0;
+        C10_CUDA_CHECK(cudaDeviceGetLimit(&granularity, cudaLimitMaxL2FetchGranularity));
+        std::printf("L2 fetch granularity %zu bytes\n", granularity);
+    }
     torch::manual_seed(1);
     torch::NoGradGuard no_grad;
 
@@ -151,8 +159,13 @@ int main(int argc, char** argv) {
     dense("qkv sliding", 3, 8192, 2816, dev);
     dense("qkv sliding", 4, 8192, 2816, dev);
     dense("qkv sliding", 9, 8192, 2816, dev);
+    dense("qkv sliding", 16, 8192, 2816, dev);
     dense("o sliding", 4, 2816, 4096, dev);
+    dense("o global", 4, 2816, 8192, dev);
+    dense("gate_up dense", 4, 4224, 2816, dev);
+    dense("down dense", 4, 2816, 2112, dev);
     dense("lm head", 4, 262144, 2816, dev);
+    dense("lm head", 16, 262144, 2816, dev);
     experts("experts", 4, 128, 8, 2816, 704, dev);
     return 0;
 }

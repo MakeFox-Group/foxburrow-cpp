@@ -656,6 +656,44 @@ thinking (reasoning_content plus the answer). Single stream: first token
   earlier ones'. The batch check now compares only runs that found the same
   cached prefixes (it says so otherwise); the expert scales' alignment is
   checked, and a static assertion ties the scale registers to K = 4096.
+- **Tensor cores for the 2-16-token GEMVs** (`tc_gemv_kernel`): bf16
+  mma.sync with fp32 sums, the int4 words unpacked to bf16 exactly, a
+  group's two mma steps scaled into the row's sum. At four tokens the scalar
+  kernel spends about 130 instructions a weight word, this one about 31.
+  Four versions to get there, measured on the 4-token LM head (scalar 794
+  µs, one token 528):
+  - a lane loading its own words (word t of a group): 762 µs, DRAM reading
+    670 MB for 415 MB of weights; through shared memory 32 bytes a row a
+    copy: 858 µs, 722 MB. Any request narrower than a row's line had a
+    line's sectors come from DRAM more than once (the scalar kernel, which
+    reads 128 bytes of a row a load, reads 503 MB).
+  - each warp taking four row tiles per load of the activations: no better
+    (843 µs, 760 MB). x was not the traffic that mattered. The L2
+    fetch-granularity limit (a device setting) at 128 bytes: the shared
+    memory version 724 → 641 MB, this one 760 → 955 (lines left L2 before
+    their other sectors were asked for): not the fix.
+  - **128 bytes of a row a copy** (8 lanes a row, 4 pairs; ldmatrix from an
+    XOR-swizzled stage): 688 µs, DRAM 528 MB.
+  - then: the activations loaded before the stage's wait (loaded at their
+    mma, each was waited on in turn: one warp a block took the LM head 967
+    µs), mma no longer `asm volatile`, and the K split by K alone at an
+    even count of units (an uneven one held a block's warps at the sums):
+    **603 µs**, DRAM 547 MB (the rest of the excess: scales, 16 bytes a row
+    a stage).
+- At four tokens, scalar → tensor cores: qkv 27.8 → 22.9 µs, o 18.6 → 14.0,
+  o global 33.6 → 25.8, gate_up 18.1 → 14.3, down 10.5 → 7.9, LM head 794 →
+  603; at 9-16 tokens 3-4x (qkv 94 → 28 µs, the LM head 2,752 → 711). At two
+  tokens the scalar kernel is still slightly ahead (qkv 21.4 against 22.3,
+  the LM head 574 against 595); two tokens stay with the tensor cores
+  anyway, so a token's output is the same for any 2 to 16 tokens with it.
+- Engine check: the tensor-core GEMV against fp64 on real qkv, o, gate_up,
+  down and LM-head rows (outliers in x): worst error 5.9e-8 of the terms'
+  magnitude (the scalar kernel 2.0e-8 on the same rows); a token's output
+  the same for 2 to 16 tokens; the whole LM head (four tiles a block) and
+  row counts ending inside a tile the same as one tile a block; greedy
+  parity unchanged; alone and 3 at once the same tokens. The prompt read
+  (the grouped GEMM shares the mma helper) unchanged: 4 x 30K in 30.2 s.
+- 4 x 30K **10.22 → 9.74 ms a step, 102.7 tok/s each** (411 in total).
 
 ## Client text that spells special tokens (2026-10-16)
 

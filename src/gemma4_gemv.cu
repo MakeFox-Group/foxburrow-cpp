@@ -8,6 +8,7 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -82,6 +83,34 @@ __device__ __forceinline__ float warp_sum(float v) {
 __device__ __forceinline__ void store(__nv_bfloat16* y, long long i, float v) { y[i] = __float2bfloat16(v); }
 __device__ __forceinline__ void store(float* y, long long i, float v) { y[i] = v; }
 
+__device__ __forceinline__ unsigned smem_u32(const void* p) { return static_cast<unsigned>(__cvta_generic_to_shared(p)); }
+
+__device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool valid) {
+    // src-size 0 fills the 16 bytes with zeros (rows past the expert's end).
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(smem)), "l"(gmem), "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void cp_async4(void* smem, const void* gmem, bool valid) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(smem_u32(smem)), "l"(gmem), "r"(valid ? 4 : 0));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+
+__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
+}
+
+// C += A B: A 16x16 bf16 (row), B 16x8 bf16 (col), C 16x8 fp32. Not volatile:
+// a pure function of its operands, which the compiler may interleave with
+// other work (volatile, every mma kept its place in the source order).
+__device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
 // Where the output rows go: part p holds rows [start[p], start[p + 1]) as a
 // contiguous [M, start[p + 1] - start[p]]. One part is the plain [M, N].
 template <typename Out>
@@ -91,6 +120,28 @@ struct GemvOut {
     int start[kGemvMaxParts + 1];
     int parts;
 };
+
+// Row n's part: its output, the part's width, n's column in it. Chosen by
+// constant indices only: indexing the parameter's arrays by a value computed
+// here puts the whole parameter in local memory (a 48-byte stack frame in
+// every thread, which cost decode about a fifth of its speed).
+template <typename Out>
+__device__ __forceinline__ void part_of(const GemvOut<Out>& out, int n, Out*& y, long long& width, long long& col) {
+    y = out.y[0];
+    int first = out.start[0], end = out.start[1];
+    if (out.parts > 1 && n >= out.start[1]) {
+        y = out.y[1];
+        first = out.start[1];
+        end = out.start[2];
+    }
+    if (out.parts > 2 && n >= out.start[2]) {
+        y = out.y[2];
+        first = out.start[2];
+        end = out.start[3];
+    }
+    width = end - first;
+    col = n - first;
+}
 
 // y[m, n] = sum_k x[m, k] W[n, k], one warp per n, every m < M <= MT at
 // once. MT bounds the accumulators a thread holds: the 16 of the widest made
@@ -141,23 +192,9 @@ __global__ void gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint
             }
         }
     }
-    // The row's part, chosen by constant indices only: indexing the
-    // parameter's arrays by a value computed here puts the whole parameter in
-    // local memory (a 48-byte stack frame in every thread, which cost decode
-    // about a fifth of its speed).
-    Out* y = out.y[0];
-    int first = out.start[0], end = out.start[1];
-    if (out.parts > 1 && n >= out.start[1]) {
-        y = out.y[1];
-        first = out.start[1];
-        end = out.start[2];
-    }
-    if (out.parts > 2 && n >= out.start[2]) {
-        y = out.y[2];
-        first = out.start[2];
-        end = out.start[3];
-    }
-    const long long width = end - first, col = n - first;
+    Out* y;
+    long long width, col;
+    part_of(out, n, y, width, col);
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
         if (m >= M) break;
@@ -166,11 +203,263 @@ __global__ void gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint
     }
 }
 
-// gemv_kernel for M tokens with the fewest accumulators that hold them.
+// ---- Tensor cores for 2 to 16 tokens ------------------------------------------
+//
+// mma.sync m16n8k16 (bf16 in, fp32 accumulate): A is 16 weight rows, B 8
+// tokens. A lane (g = lane / 4, t = lane % 4) holds word t of each 32-column
+// group of rows g and g + 8 (columns 8t..8t+7), unpacked by pairs (j, j + 4)
+// into bf16x2 (q - 8, a small integer: exact); the mma's k positions are mapped
+// onto those pairs and the activations are paired alike (a dot product's
+// terms may come in any order, so long as both operands share it). A group's
+// two mma steps sum into a zeroed fragment, which its scale then adds to the
+// row's fp32 sum: acc += s_g * (sum over the group), the scalar kernel's form
+// with another order of sums (so not bit for bit it: one token keeps the
+// scalar kernel). A block's warps split K by units of 4 pairs of groups, as
+// many as K alone decides, and add their parts in warp order: a row's
+// arithmetic depends on its row, its token and K only, so a stacked launch
+// and the per-projection ones agree bit for bit. At four tokens the scalar
+// kernel spends about 130 instructions a weight word (a conversion and a
+// multiply-add per value per token), this one about 31 (the LM head, ncu).
+//
+// The weights reach shared memory 128 bytes of a row at a time (8 lanes a
+// row, a unit of its 4 pairs: whole lines), as the scalar kernel reads them.
+// Any load narrower, a sector a row (the mma's word t of a group, or a pair a
+// copy), had DRAM read 1.6-1.8x the LM head's weights (this kernel 1.3x, the
+// scalar one 1.2x): a line's sectors, asked for one by one, came from DRAM
+// more than once.
+constexpr int kTcUnit = 4;      // pairs of groups (64 columns) a stage holds: 128 bytes a row
+constexpr int kTcMaxWarps = 8;  // warps splitting K in a block
+
+// A stage: a unit of 16 rows (row r's 16-byte chunk c at c ^ (r % 8), so
+// ldmatrix's eight rows of a chunk fall in distinct banks) and their scale
+// words (a pair's two groups).
+struct TcStage {
+    std::uint32_t w[16][8 * kTcUnit];
+    std::uint32_t s[16][kTcUnit];
+};
+
+// Pair j of the word as bf16x2 (column j low, column j + 4 high), each q - 8:
+// the nibble ORed into bf16 128 (whose step is 1) is 128 + q, less 136.
+__device__ __forceinline__ void unpack8_bf16(std::uint32_t w, std::uint32_t (&p)[4]) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        std::uint32_t t;
+        asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(t) : "r"(w >> (4 * j)), "n"(0x000F000F), "n"(0x43004300));
+        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(p[j]) : "r"(t), "r"(0x3F803F80u), "r"(0xC308C308u));
+    }
+}
+
+// Eight activations (columns 8t..8t+7 of a group) paired as the weights:
+// (0, 4), (1, 5) for the first mma step, (2, 6), (3, 7) for the second.
+__device__ __forceinline__ void pair_x(const uint4 v, std::uint32_t (&b)[4]) {
+    b[0] = __byte_perm(v.x, v.z, 0x5410);
+    b[1] = __byte_perm(v.x, v.z, 0x7632);
+    b[2] = __byte_perm(v.y, v.w, 0x5410);
+    b[3] = __byte_perm(v.y, v.w, 0x7632);
+}
+
+// Warps splitting a row tile's K: from K alone, the most (at least two units
+// a warp) that split its units evenly, else one. A warp with more than its
+// share holds the block's others at the sums: K = 2816's 11 units on 5 warps
+// (3, 2, 2, 2, 2) took the 4-token qkv 24.8 µs and gate_up 15.4, one warp
+// 23.2 and 14.6 (the LM head the other way, 576 against 607, which 30
+// layers of the two outweigh).
+inline int tc_warps(int K) {
+    const int units = (K / 64 + kTcUnit - 1) / kTcUnit;
+    for (int w = std::min(units / 2, kTcMaxWarps); w > 1; --w)
+        if (units % w == 0) return w;
+    return 1;
+}
+
+// The dynamic shared memory of a block of `warps` with rings of S stages:
+// their rings, then their parts of a tile's sums.
+inline int tc_smem_bytes(int warps, int S, int NT) {
+    return warps * (S * static_cast<int>(sizeof(TcStage)) + NT * 4 * 32 * static_cast<int>(sizeof(float)));
+}
+
+// A block: its warps split K by units, each over the block's T row tiles (16 T
+// rows), a stage (a tile's unit) at a time through its ring of S stages
+// (S - 1 in flight while one is summed).
+template <typename Out, int NT, int T, int S>
+__global__ void __launch_bounds__(32 * kTcMaxWarps) tc_gemv_kernel(const __nv_bfloat16* __restrict__ x,
+                                                                   const std::uint32_t* __restrict__ packed,
+                                                                   const __nv_bfloat16* __restrict__ scales,
+                                                                   const GemvOut<Out> out, int M, int N, int K) {
+    extern __shared__ __align__(16) unsigned char tc_smem[];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = static_cast<int>(blockDim.x) / 32;
+    TcStage* ring = reinterpret_cast<TcStage*>(tc_smem) + warp * S;
+    float* part = reinterpret_cast<float*>(tc_smem + static_cast<std::size_t>(warps) * S * sizeof(TcStage));
+    const int g = lane >> 2, t = lane & 3;
+    const int words = K / 8, pairs = K / 64, units = (pairs + kTcUnit - 1) / kTcUnit;
+    const int base = units / warps, extra = units % warps;
+    const int u0 = warp * base + min(warp, extra), u1 = u0 + base + (warp < extra ? 1 : 0);
+    const int items = T * (u1 - u0);
+    const int row0 = blockIdx.x * 16 * T;
+    const auto* scale_words = reinterpret_cast<const std::uint32_t*>(scales);
+    // The stages in order: tile by tile, each tile's units. A lane copies 16
+    // bytes of rows 4c + lane / 8 (chunk lane % 8), and the scale words of
+    // rows 8c + lane / 4 (pair lane % 4); past N or past K, zeros. The next
+    // stage to issue is counted along, not divided out of its index.
+    const int chunk = lane & 7, wr = lane >> 3, sr = lane >> 2, sp = lane & 3;
+    int next = 0, next_row = row0, next_unit = u0;
+    auto issue = [&] {
+        if (next < items) {
+            TcStage& st = ring[next % S];
+            const bool in_k = kTcUnit * next_unit + (chunk >> 1) < pairs;
+            const std::uint32_t* src = packed + static_cast<long long>(next_row + wr) * words
+                                     + 8 * kTcUnit * next_unit + 4 * chunk;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int r = 4 * c + wr;
+                const bool valid = in_k && next_row + r < N;
+                cp_async16(&st.w[r][4 * (chunk ^ (r & 7))], valid ? src + 4 * c * words : packed, valid);
+            }
+            const bool s_in_k = kTcUnit * next_unit + sp < pairs;
+            const std::uint32_t* ssrc = scale_words + static_cast<long long>(next_row + sr) * pairs
+                                      + kTcUnit * next_unit + sp;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int r = 8 * c + sr;
+                const bool valid = s_in_k && next_row + r < N;
+                cp_async4(&st.s[r][sp], valid ? ssrc + 8 * c * pairs : scale_words, valid);
+            }
+        }
+        ++next;
+        if (++next_unit == u1) {
+            next_unit = u0;
+            next_row += 16;
+        }
+    };
+#pragma unroll
+    for (int i = 0; i < S - 1; ++i) {
+        issue();
+        cp_async_commit();
+    }
+    // The ldmatrix rows lane l gives: row l % 8 + 8 (l / 8 % 2) of chunk
+    // 2u + l / 16, so the four matrices are rows g and g + 8 of each group.
+    const int lr = (lane & 7) + 8 * ((lane >> 3) & 1), lh = lane >> 4;
+    float acc[T][NT][4];
+#pragma unroll
+    for (int j = 0; j < T; ++j)
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[j][nt][e] = 0.f;
+    int i = 0;
+#pragma unroll
+    for (int j = 0; j < T; ++j) {
+        for (int unit = u0; unit < u1; ++unit, ++i) {
+            issue();   // stage i + S - 1
+            cp_async_commit();
+            // The stage's activations, loaded before the wait so they arrive
+            // under it (loaded at their mma, each was waited on in turn):
+            // token 8 nt + g's columns 8t..8t+7 of each group.
+            uint4 xv[kTcUnit][2][NT];
+#pragma unroll
+            for (int u = 0; u < kTcUnit; ++u)
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+#pragma unroll
+                    for (int nt = 0; nt < NT; ++nt) {
+                        const int p = kTcUnit * unit + u, m = 8 * nt + g;
+                        xv[u][h][nt] = p < pairs && m < M
+                                           ? *reinterpret_cast<const uint4*>(x + static_cast<long long>(m) * K + 64 * p
+                                                                             + 32 * h + 8 * t)
+                                           : make_uint4(0, 0, 0, 0);
+                    }
+            cp_async_wait<S - 1>();
+            __syncwarp();
+            const TcStage& st = ring[i % S];
+            // w[u]: rows g and g + 8, word t of each group of pair u (a pair
+            // past K reads the stage's zeros, and is not summed).
+            unsigned w[kTcUnit][4];
+#pragma unroll
+            for (int u = 0; u < kTcUnit; ++u) ldsm_x4(w[u], &st.w[lr][4 * ((2 * u + lh) ^ (lr & 7))]);
+#pragma unroll
+            for (int u = 0; u < kTcUnit; ++u) {
+                if (kTcUnit * unit + u >= pairs) break;
+                const std::uint32_t s_a = st.s[g][u], s_b = st.s[g + 8][u];
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    std::uint32_t qa[4], qb[4];
+                    unpack8_bf16(w[u][2 * h], qa);
+                    unpack8_bf16(w[u][2 * h + 1], qb);
+                    const float sa = __uint_as_float(h ? (s_a & 0xffff0000u) : (s_a << 16));
+                    const float sb = __uint_as_float(h ? (s_b & 0xffff0000u) : (s_b << 16));
+                    const unsigned a0[4] = {qa[0], qb[0], qa[1], qb[1]}, a1[4] = {qa[2], qb[2], qa[3], qb[3]};
+#pragma unroll
+                    for (int nt = 0; nt < NT; ++nt) {
+                        std::uint32_t b[4];
+                        pair_x(xv[u][h][nt], b);
+                        float c[4] = {0.f, 0.f, 0.f, 0.f};
+                        mma_bf16(c, a0, b[0], b[1]);
+                        mma_bf16(c, a1, b[2], b[3]);
+                        acc[j][nt][0] = fmaf(sa, c[0], acc[j][nt][0]);
+                        acc[j][nt][1] = fmaf(sa, c[1], acc[j][nt][1]);
+                        acc[j][nt][2] = fmaf(sb, c[2], acc[j][nt][2]);
+                        acc[j][nt][3] = fmaf(sb, c[3], acc[j][nt][3]);
+                    }
+                }
+            }
+            __syncwarp();   // (every lane has read the stage before it is refilled)
+        }
+    }
+    // The warps' parts, a tile at a time, added in warp order. Fragment
+    // element e of lane l is row l / 4 (e < 2) or l / 4 + 8, token
+    // 8 nt + 2 (l % 4) + e % 2.
+#pragma unroll
+    for (int j = 0; j < T; ++j) {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) part[warp * NT * 128 + (4 * nt + e) * 32 + lane] = acc[j][nt][e];
+        __syncthreads();
+        for (int i = static_cast<int>(threadIdx.x); i < NT * 4 * 32; i += static_cast<int>(blockDim.x)) {
+            float v = 0.f;
+            for (int w2 = 0; w2 < warps; ++w2) v += part[w2 * NT * 128 + i];
+            const int l = i & 31, e = (i >> 5) & 3, nt = i >> 7;
+            const int n = row0 + 16 * j + (l >> 2) + (e < 2 ? 0 : 8), m = 8 * nt + 2 * (l & 3) + (e & 1);
+            if (n >= N || m >= M) continue;
+            Out* y;
+            long long width, col;
+            part_of(out, n, y, width, col);
+            store(y, static_cast<long long>(m) * width + col, v);
+        }
+        __syncthreads();
+    }
+}
+
+// One token: gemv_kernel (the scalar sums every check is pinned to). More:
+// the tensor-core kernel when K is whole pairs of groups (64 columns), else
+// gemv_kernel with the fewest accumulators that hold them.
 template <typename Out>
 void launch_gemv(const __nv_bfloat16* x, const std::uint32_t* packed, const __nv_bfloat16* scales,
                  const GemvOut<Out>& out, int M, int N, int K, cudaStream_t stream) {
     static_assert(kGemvMaxTokens == 16, "launch_gemv's widths end at kGemvMaxTokens");
+    if (M >= 2 && K % 64 == 0 && reinterpret_cast<std::uintptr_t>(packed) % 16 == 0
+        && reinterpret_cast<std::uintptr_t>(scales) % 4 == 0 && reinterpret_cast<std::uintptr_t>(x) % 16 == 0) {
+        const int warps = tc_warps(K);
+        // T, the row tiles a block takes, from N (it does not change a sum):
+        // four where there are thousands of blocks regardless (the LM head),
+        // else a tile a block, as many blocks as the rows give.
+        const bool wide = N >= 16 * 4 * 1024;
+        const int T = wide ? 4 : 1;
+        const dim3 tc_grid(static_cast<unsigned>((N + 16 * T - 1) / (16 * T))), tc_block(32 * warps);
+        // A lone warp keeps three stages in flight; eight keep one each (a
+        // block within the 48 KB of shared memory a launch has unasked).
+        const bool deep = warps <= 2;
+        auto launch = [&](auto kernel, int S, int NT) {
+            kernel<<<tc_grid, tc_block, tc_smem_bytes(warps, S, NT), stream>>>(x, packed, scales, out, M, N, K);
+        };
+        if (M <= 8) {
+            if (wide) deep ? launch(tc_gemv_kernel<Out, 1, 4, 4>, 4, 1) : launch(tc_gemv_kernel<Out, 1, 4, 2>, 2, 1);
+            else deep ? launch(tc_gemv_kernel<Out, 1, 1, 4>, 4, 1) : launch(tc_gemv_kernel<Out, 1, 1, 2>, 2, 1);
+        } else {
+            if (wide) deep ? launch(tc_gemv_kernel<Out, 2, 4, 4>, 4, 2) : launch(tc_gemv_kernel<Out, 2, 4, 2>, 2, 2);
+            else deep ? launch(tc_gemv_kernel<Out, 2, 1, 4>, 4, 2) : launch(tc_gemv_kernel<Out, 2, 1, 2>, 2, 2);
+        }
+        return;
+    }
     const dim3 grid(static_cast<unsigned>((N + kWarps - 1) / kWarps)), block(32 * kWarps);
     if (M <= 1) gemv_kernel<Out, 1><<<grid, block, 0, stream>>>(x, packed, scales, out, M, N, K);
     else if (M <= 2) gemv_kernel<Out, 2><<<grid, block, 0, stream>>>(x, packed, scales, out, M, N, K);
@@ -447,28 +736,6 @@ __global__ void slot_sum_kernel(const float* __restrict__ parts, __nv_bfloat16* 
 // tile offsets; the grid is the bound sum(ceil(n_e / 64)) <= P / 64 + E.
 
 constexpr int kBM = 64, kBN = 128, kBK = 32, kAStride = kBK + 8;   // padded rows: conflict-free ldmatrix
-
-__device__ __forceinline__ unsigned smem_u32(const void* p) { return static_cast<unsigned>(__cvta_generic_to_shared(p)); }
-
-__device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool valid) {
-    // src-size 0 fills the 16 bytes with zeros (rows past the expert's end).
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(smem)), "l"(gmem), "r"(valid ? 16 : 0));
-}
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N>
-__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
-
-__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
-}
-
-__device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                 "{%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
 
 __device__ __forceinline__ float geglu(float gate, float up) {
     // As geglu_kernel: gate and up rounded to bf16 first, the activation too.

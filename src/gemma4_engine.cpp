@@ -592,29 +592,39 @@ torch::Tensor Engine::forward(const StepBatch& b) {
         const auto h = next_h.defined() ? next_h : ops::rms_norm(x, L.input_norm, c.rms_eps);
         // q, k and v of few tokens in one launch over their stacked rows.
         torch::Tensor qp, kp, vp;
+        bool stacked = false;
         if (auto parts = ops::linear_parts(h, L.qkv, L.global ? std::vector<std::int64_t>{L.q.out, L.k.out}
                                                               : std::vector<std::int64_t>{L.q.out, L.k.out, L.v.out})) {
             qp = std::move((*parts)[0]);
             kp = std::move((*parts)[1]);
             if (!L.global) vp = std::move((*parts)[2]);
+            stacked = true;
         } else {
             qp = ops::linear(h, L.q, true);
             kp = ops::linear(h, L.k, true);
             if (!L.global) vp = ops::linear(h, L.v, true);
         }
-        const auto q = norm_rope(qp.view({T, c.heads, D}), L.q_norm, b.positions64, inv, c.rms_eps);
-        const auto t = kp.view({T, kvh, D});
-        torch::Tensor attn;
-        if (L.global) {
-            const auto n = ops::rms_norm(t, torch::Tensor(), c.rms_eps).contiguous();
-            kv_write_global(pool_, slot.slot, n, b.attention);
-            attn = attention_global(q, pool_, slot.slot, L.k_norm, inv, b.attention);
+        // Few tokens (the projections from the stack, contiguous on the card):
+        // q's norm and RoPE and the step's keys and values into the pool in one
+        // launch (sliding_prologue / global_prologue), bit for bit the four below.
+        torch::Tensor q;
+        if (stacked && L.q_norm.scalar_type() == torch::kBFloat16 && L.k_norm.scalar_type() == torch::kBFloat16) {
+            q = L.global ? global_prologue(qp, kp, L.q_norm, b.positions64, inv, c.rms_eps, pool_, slot.slot, b.attention)
+                         : sliding_prologue(qp, kp, vp, L.q_norm, L.k_norm, b.positions64, inv, c.rms_eps, pool_,
+                                            slot.group, slot.slot, b.attention);
         } else {
-            const auto k = norm_rope(t, L.k_norm, b.positions64, inv, c.rms_eps);
-            const auto v = ops::rms_norm(vp.view({T, kvh, D}), torch::Tensor(), c.rms_eps).contiguous();
-            kv_write_sliding(pool_, slot.group, slot.slot, k, v, b.attention);
-            attn = attention_sliding(q, pool_, slot.group, slot.slot, b.attention, c.window);
+            q = norm_rope(qp.view({T, c.heads, D}), L.q_norm, b.positions64, inv, c.rms_eps);
+            const auto t = kp.view({T, kvh, D});
+            if (L.global) {
+                kv_write_global(pool_, slot.slot, ops::rms_norm(t, torch::Tensor(), c.rms_eps).contiguous(), b.attention);
+            } else {
+                const auto k = norm_rope(t, L.k_norm, b.positions64, inv, c.rms_eps);
+                const auto v = ops::rms_norm(vp.view({T, kvh, D}), torch::Tensor(), c.rms_eps).contiguous();
+                kv_write_sliding(pool_, slot.group, slot.slot, k, v, b.attention);
+            }
         }
+        const auto attn = L.global ? attention_global(q, pool_, slot.slot, L.k_norm, inv, b.attention)
+                                   : attention_sliding(q, pool_, slot.group, slot.slot, b.attention, c.window);
         const auto o = ops::linear(attn.reshape({T, c.heads * D}), L.o, true);
         if (fused) {
             const auto a = attention_tail(x.contiguous(), o.contiguous(), L.post_attention_norm, L.pre_ffw_norm,

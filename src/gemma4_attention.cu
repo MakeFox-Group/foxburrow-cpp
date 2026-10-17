@@ -524,15 +524,18 @@ __device__ __forceinline__ float norm_block_sum(float value, float* red) {
 // out = RoPE(bf16(x / rms(x) * w)) as ops::rope computes it: fp32 angle
 // pos * inv_freq, x * cos + rotate_half(x) * sin with each product rounded,
 // one bf16 rounding at the end. 256 threads, D / 256 elements each.
+//
+// One head row of D in a 256-thread block: x / rms(x) (times w if given),
+// rounded to bf16, then RoPE at `pos` if `rotate`, into dst (D contiguous).
+// The norm sums as the fused norm kernels do (256 threads, the shared block
+// sum; the narrow RMSNorm reproduces that sum): without w and rotation it is
+// rms_norm's row bit for bit. Every kernel that norms a head row calls this.
 template <int D>
-__global__ void __launch_bounds__(256) norm_rope_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
-                                                        const std::int64_t* __restrict__ positions, const float* __restrict__ inv_freq,
-                                                        __nv_bfloat16* __restrict__ out, int heads, float eps) {
+__device__ __forceinline__ void norm_rope_row(const __nv_bfloat16* __restrict__ xr, const __nv_bfloat16* __restrict__ w,
+                                              bool rotate, float pos, const float* __restrict__ inv_freq,
+                                              __nv_bfloat16* __restrict__ dst, float eps, float* red,
+                                              __nv_bfloat16* normed) {
     constexpr int E = D / 256;
-    __shared__ float red[8];
-    __shared__ __nv_bfloat16 normed[D];
-    const long long row = blockIdx.x;
-    const __nv_bfloat16* xr = x + row * D;
     float v[E];
     float ss = 0.f;
 #pragma unroll
@@ -549,18 +552,75 @@ __global__ void __launch_bounds__(256) norm_rope_kernel(const __nv_bfloat16* __r
         normed[d] = __float2bfloat16(n);
     }
     __syncthreads();
-    const float pos = static_cast<float>(positions[row / heads]);
 #pragma unroll
     for (int e = 0; e < E; ++e) {
         const int d = threadIdx.x + 256 * e;
+        if (!rotate) {
+            dst[d] = normed[d];
+            continue;
+        }
         const int pair = d % (D / 2);
         const float angle = __fmul_rn(pos, inv_freq[pair]);
         const float c = cosf(angle), s = sinf(angle);
         const float own = __bfloat162float(normed[d]);
         const float other = __bfloat162float(normed[d < D / 2 ? d + D / 2 : d - D / 2]);
         const float rotated = d < D / 2 ? -other : other;
-        out[row * D + d] = __float2bfloat16(__fadd_rn(__fmul_rn(own, c), __fmul_rn(rotated, s)));
+        dst[d] = __float2bfloat16(__fadd_rn(__fmul_rn(own, c), __fmul_rn(rotated, s)));
     }
+}
+
+template <int D>
+__global__ void __launch_bounds__(256) norm_rope_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+                                                        const std::int64_t* __restrict__ positions, const float* __restrict__ inv_freq,
+                                                        __nv_bfloat16* __restrict__ out, int heads, float eps) {
+    __shared__ float red[8];
+    __shared__ __nv_bfloat16 normed[D];
+    const long long row = blockIdx.x;
+    norm_rope_row<D>(x + row * D, w, true, static_cast<float>(positions[row / heads]), inv_freq, out + row * D, eps, red,
+                     normed);
+}
+
+// A decode layer's attention prologue in one launch, a block a head row of a
+// token (blockIdx.y): the 16 query heads normed (q_norm) and rotated into
+// q_out; then the keys and values written straight into the step's pages,
+// where write_sliding_kernel / write_global_kernel write them:
+//   sliding: k heads normed (k_norm) and rotated, v heads normed (no weight);
+//   global:  n = t / rms(t) per head (no weight, no RoPE: keys form at read).
+// What norm_rope, rms_norm and the write kernels did as four launches.
+template <bool kGlobal>
+__global__ void __launch_bounds__(256) prologue_kernel(
+    const __nv_bfloat16* __restrict__ qp, const __nv_bfloat16* __restrict__ kp, const __nv_bfloat16* __restrict__ vp,
+    const __nv_bfloat16* __restrict__ q_norm, const __nv_bfloat16* __restrict__ k_norm,
+    const std::int64_t* __restrict__ positions64, const float* __restrict__ inv_freq, __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ pool, int group, int slot, const int* __restrict__ positions, const int* __restrict__ rows,
+    const int* __restrict__ tables, int table_rows, int table_pages, float eps) {
+    constexpr int D = kGlobal ? kGlobalD : kSlidingD;
+    constexpr int KV = kGlobal ? kGlobalKv : kSlidingKv;
+    constexpr int PAGE = kGlobal ? kGlobalPage : kSlidingPage;
+    __shared__ float red[8];
+    __shared__ __nv_bfloat16 normed[D];
+    const int i = blockIdx.x, y = blockIdx.y;
+    const float rope_pos = static_cast<float>(positions64[i]);
+    if (y < kHeads) {
+        norm_rope_row<D>(qp + (static_cast<long long>(i) * kHeads + y) * D, q_norm, true, rope_pos, inv_freq,
+                         q_out + (static_cast<long long>(i) * kHeads + y) * D, eps, red, normed);
+        return;
+    }
+    // (a key or value head: its place in the step's page; a token without
+    // one writes nothing, as the write kernels do)
+    const bool value = y >= kHeads + KV;
+    const int head = (y - kHeads) % KV;
+    const int pos = positions[i];
+    const long long table_row = kGlobal ? rows[i] : static_cast<long long>(group) * table_rows + rows[i];
+    const int page = tables[table_row * table_pages + pos / PAGE];
+    if (page < 0) return;
+    __nv_bfloat16* base = pool + (static_cast<long long>(page) * kSlots + slot) * kRegion
+                        + (value ? static_cast<long long>(KV) * PAGE * D : 0)
+                        + (static_cast<long long>(head) * PAGE + pos % PAGE) * D;
+    const __nv_bfloat16* src = (value ? vp : kp) + (static_cast<long long>(i) * KV + head) * D;
+    if constexpr (kGlobal) norm_rope_row<D>(src, nullptr, false, 0.f, nullptr, base, eps, red, normed);
+    else if (value) norm_rope_row<D>(src, nullptr, false, 0.f, nullptr, base, eps, red, normed);
+    else norm_rope_row<D>(src, k_norm, true, rope_pos, inv_freq, base, eps, red, normed);
 }
 
 // Merges the split parts of each (token, head) by their log-sum-exp. A block
@@ -768,6 +828,75 @@ std::vector<std::int32_t> attention_tiles(const std::vector<std::pair<std::int32
             tiles.push_back(std::min(per_tile, count - at));
         }
     return tiles;
+}
+
+namespace {
+
+// The checks both prologues share: the projections' rows, the norms, the
+// positions and the RoPE table.
+void check_prologue(const torch::Tensor& qp, const torch::Tensor& kp, const torch::Tensor& q_norm,
+                    const torch::Tensor& positions64, const torch::Tensor& inv_freq, int D, int KV) {
+    const auto T = qp.size(0);
+    const auto rows_like = [&](const torch::Tensor& t, std::int64_t width) {
+        return t.dim() == 2 && t.size(0) == T && t.size(1) == width && t.scalar_type() == torch::kBFloat16
+            && t.is_contiguous() && t.device() == qp.device();
+    };
+    if (!qp.is_cuda() || !rows_like(qp, kHeads * D) || !rows_like(kp, KV * D))
+        throw std::invalid_argument("gemma4 attention prologue: q and k projections must be contiguous bf16 [T, heads * D]");
+    if (q_norm.scalar_type() != torch::kBFloat16 || q_norm.numel() != D || !q_norm.is_contiguous()
+        || q_norm.device() != qp.device())
+        throw std::invalid_argument("gemma4 attention prologue: q_norm must be bf16 [D] on the card");
+    if (positions64.scalar_type() != torch::kInt64 || positions64.numel() != T || positions64.device() != qp.device()
+        || !positions64.is_contiguous() || inv_freq.scalar_type() != torch::kFloat32 || inv_freq.numel() != D / 2
+        || !inv_freq.is_contiguous() || inv_freq.device() != qp.device())
+        throw std::invalid_argument("gemma4 attention prologue: positions int64 [T] and inv_freq fp32 [D/2] on the card");
+}
+
+}  // namespace
+
+torch::Tensor sliding_prologue(const torch::Tensor& qp, const torch::Tensor& kp, const torch::Tensor& vp,
+                               const torch::Tensor& q_norm, const torch::Tensor& k_norm, const torch::Tensor& positions64,
+                               const torch::Tensor& inv_freq, double eps, torch::Tensor& pool, int group, int slot,
+                               const AttentionStep& step) {
+    check_prologue(qp, kp, q_norm, positions64, inv_freq, kSlidingD, kSlidingKv);
+    const auto T = qp.size(0);
+    if (vp.sizes() != kp.sizes() || vp.scalar_type() != torch::kBFloat16 || !vp.is_contiguous() || vp.device() != qp.device())
+        throw std::invalid_argument("gemma4 attention prologue: the v projection must be shaped as k");
+    if (k_norm.scalar_type() != torch::kBFloat16 || k_norm.numel() != kSlidingD || !k_norm.is_contiguous()
+        || k_norm.device() != qp.device())
+        throw std::invalid_argument("gemma4 attention prologue: k_norm must be bf16 [256] on the card");
+    check_pool(pool);
+    check_step(step, T);
+    auto q = torch::empty({T, kHeads, kSlidingD}, qp.options());
+    if (T == 0) return q;
+    const c10::cuda::CUDAGuard guard(qp.device());
+    prologue_kernel<false><<<dim3(static_cast<unsigned>(T), kHeads + 2 * kSlidingKv), 256, 0,
+                             at::cuda::getCurrentCUDAStream()>>>(
+        bf(qp), bf(kp), bf(vp), bf(q_norm), bf(k_norm), positions64.data_ptr<std::int64_t>(), inv_freq.data_ptr<float>(),
+        bf_mut(q), bf_mut(pool), group, slot, step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
+        step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
+        static_cast<int>(step.page_tables.size(2)), static_cast<float>(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return q;
+}
+
+torch::Tensor global_prologue(const torch::Tensor& qp, const torch::Tensor& kp, const torch::Tensor& q_norm,
+                              const torch::Tensor& positions64, const torch::Tensor& inv_freq, double eps,
+                              torch::Tensor& pool, int slot, const AttentionStep& step) {
+    check_prologue(qp, kp, q_norm, positions64, inv_freq, kGlobalD, kGlobalKv);
+    const auto T = qp.size(0);
+    check_pool(pool);
+    check_step(step, T);
+    auto q = torch::empty({T, kHeads, kGlobalD}, qp.options());
+    if (T == 0) return q;
+    const c10::cuda::CUDAGuard guard(qp.device());
+    prologue_kernel<true><<<dim3(static_cast<unsigned>(T), kHeads + kGlobalKv), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        bf(qp), bf(kp), nullptr, bf(q_norm), nullptr, positions64.data_ptr<std::int64_t>(), inv_freq.data_ptr<float>(),
+        bf_mut(q), bf_mut(pool), 0, slot, step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
+        step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
+        static_cast<int>(step.page_tables.size(2)), static_cast<float>(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return q;
 }
 
 void kv_write_sliding(torch::Tensor& pool, int group, int slot, const torch::Tensor& k, const torch::Tensor& v,

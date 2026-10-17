@@ -448,6 +448,16 @@ thinking (reasoning_content plus the answer). Single stream: first token
   reference): bit for bit (engine check at 1, 7, 16 tokens). 60 launches a
   step fewer; decode **176 → 178-180 tok/s** at a 10.2K prompt, short
   191-196 tok/s.
+- **The attention prologue in one launch** (sliding_prologue /
+  global_prologue): q's norm and RoPE, k's norm and RoPE (or a global
+  layer's n), v's norm and the KV write were four launches (three on a
+  global layer). Now a block a head row of a token: the q rows returned, the
+  key and value rows written straight into the step's pages. One row
+  function (norm_rope_row) serves norm_rope_kernel too. Checked in
+  gemma4_attention_check: q and the whole pool identical to the four
+  launches, sliding and global, 1, 3 and 16 tokens. About 85 launches a
+  step fewer; decode **191-196 → 205 tok/s** short, **178-180 → 187 tok/s** at
+  a 10.2K prompt.
 - Audit of the router change: the expert-stream join is explicit (a failure
   throws) with the scope guard only for unwinding; the router input is made
   only when the fast router will take it (up to 64 rows), and a router_scale

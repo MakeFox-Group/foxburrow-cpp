@@ -63,6 +63,20 @@ void kv_write_sliding(torch::Tensor& pool, int group, int slot, const torch::Ten
 // Write a global layer's n = t / rms(t) for the step.
 void kv_write_global(torch::Tensor& pool, int slot, const torch::Tensor& n, const AttentionStep& step);
 
+// A layer's attention prologue in one launch, from the q/k(/v) projections
+// (contiguous bf16 [T, heads * D]): returns q (normed with q_norm, rotated)
+// and writes the step's keys and values into the pool, bit for bit what
+// norm_rope, rms_norm and kv_write_sliding / kv_write_global do.
+//   sliding: k normed with k_norm and rotated, v normed (no weight);
+//   global:  n = t / rms(t) per head.
+torch::Tensor sliding_prologue(const torch::Tensor& qp, const torch::Tensor& kp, const torch::Tensor& vp,
+                               const torch::Tensor& q_norm, const torch::Tensor& k_norm, const torch::Tensor& positions64,
+                               const torch::Tensor& inv_freq, double eps, torch::Tensor& pool, int group, int slot,
+                               const AttentionStep& step);
+torch::Tensor global_prologue(const torch::Tensor& qp, const torch::Tensor& kp, const torch::Tensor& q_norm,
+                              const torch::Tensor& positions64, const torch::Tensor& inv_freq, double eps,
+                              torch::Tensor& pool, int slot, const AttentionStep& step);
+
 // q [T, 16, 256] after its norm and RoPE. Keys from (position - window, visible_end].
 torch::Tensor attention_sliding(const torch::Tensor& q, const torch::Tensor& pool, int group, int slot,
                                 const AttentionStep& step, int window);

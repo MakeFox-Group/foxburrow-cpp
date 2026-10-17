@@ -6,6 +6,7 @@
 //   gemma4_attention_check [cuda index]
 
 #include "foxburrow/gemma4_attention.hpp"
+#include "foxburrow/gemma4_ops.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -246,6 +247,50 @@ int main(int argc, char** argv) {
             Step s;
             s.add_run(5, 6144, 2048);
             run_case(f, "prompt 2048 at 6144" + tag, s, q_scale, rng);
+        }
+    }
+
+    // The one-launch prologues against the four launches they replace (q's
+    // norm_rope; k's norm_rope or n's rms_norm; v's rms_norm; the KV write),
+    // each on its own copy of the pool: q and every pool element identical.
+    {
+        const int positions[] = {0, 5, 63, 64, 1023, 1024, 1500, 4095, 8191, 9000, 17, 2047, 777, 3333, 6000, 10000};
+        const auto opts = torch::TensorOptions().device(device);
+        const auto norm = [&](int D) { return (1.0 + 0.2 * torch::randn({D}, opts)).to(torch::kBFloat16); };
+        std::vector<float> sliding_inv(128);
+        for (int p = 0; p < 128; ++p) sliding_inv[static_cast<std::size_t>(p)] = static_cast<float>(std::pow(1e4, -2.0 * p / 256.0));
+        const auto sliding_freq = torch::tensor(sliding_inv).to(device);
+        for (const int B : {1, 3, 16}) {
+            Step s;
+            for (int b = 0; b < B; ++b) s.add_run(b, positions[(b * 7 + B) % 16], 1);
+            const auto step = upload(s, f.tables);
+            const auto pos64 = step.positions.to(torch::kInt64);
+            for (const bool global : {false, true}) {
+                const int D = global ? 512 : 256, KV = global ? 2 : 8;
+                const auto qp = (torch::randn({B, 16 * D}, opts) * 3.0).to(torch::kBFloat16);
+                const auto kp = (torch::randn({B, KV * D}, opts) * 3.0).to(torch::kBFloat16);
+                const auto vp = (torch::randn({B, KV * D}, opts) * 3.0).to(torch::kBFloat16);
+                const auto q_norm = norm(D), k_norm = norm(D);
+                const auto& freq = global ? f.inv_freq : sliding_freq;
+                auto fused_pool = f.pool.clone(), chain_pool = f.pool.clone();
+                torch::Tensor fused_q, chain_q;
+                if (global) {
+                    fused_q = global_prologue(qp, kp, q_norm, pos64, freq, 1e-6, fused_pool, kGlobalSlot, step);
+                    chain_q = norm_rope(qp.view({B, 16, D}), q_norm, pos64, freq, 1e-6);
+                    kv_write_global(chain_pool, kGlobalSlot,
+                                    ops::rms_norm(kp.view({B, KV, D}), torch::Tensor(), 1e-6).contiguous(), step);
+                } else {
+                    fused_q = sliding_prologue(qp, kp, vp, q_norm, k_norm, pos64, freq, 1e-6, fused_pool, kSlidingGroup,
+                                               kSlidingSlot, step);
+                    chain_q = norm_rope(qp.view({B, 16, D}), q_norm, pos64, freq, 1e-6);
+                    kv_write_sliding(chain_pool, kSlidingGroup, kSlidingSlot,
+                                     norm_rope(kp.view({B, KV, D}), k_norm, pos64, freq, 1e-6),
+                                     ops::rms_norm(vp.view({B, KV, D}), torch::Tensor(), 1e-6).contiguous(), step);
+                }
+                const bool same = torch::equal(fused_q, chain_q) && torch::equal(fused_pool, chain_pool);
+                std::printf("prologue %s B=%d: %s\n", global ? "global" : "sliding", B, same ? "identical" : "DIFFER");
+                if (!same) ++failures;
+            }
         }
     }
 

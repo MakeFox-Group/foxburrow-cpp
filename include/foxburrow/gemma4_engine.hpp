@@ -85,17 +85,28 @@ struct GenerationEvent {
 // The consumer's end of one request.
 class GenerationStream {
 public:
-    // Next event, or nullopt when `deadline` passes first.
+    // Next event, or nullopt when `deadline` passes first or the wait for
+    // admission ends (the consumer looks for a client that left then).
     std::optional<GenerationEvent> next(std::chrono::steady_clock::time_point deadline);
-    // The client left: the engine frees the sequence at its next step.
+    // The client left: the engine frees the sequence at its next step (or
+    // drops the request from the queue).
     void cancel() { cancelled_.store(true, std::memory_order_release); }
     bool cancelled() const { return cancelled_.load(std::memory_order_acquire); }
     void push(GenerationEvent event);
+    // Queued (Engine::submit_or_wait) until the engine admits it or fails
+    // it; then how long it waited.
+    bool waiting() const { return waiting_.load(std::memory_order_acquire); }
+    std::chrono::steady_clock::duration waited() const;
+    void begin_wait();
+    void end_wait();
 private:
-    std::mutex mu_;
+    mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<GenerationEvent> events_;
     std::atomic<bool> cancelled_{false};
+    std::atomic<bool> waiting_{false};
+    std::chrono::steady_clock::time_point wait_from_{}, wait_to_{};   // (under mu_)
+    bool wait_ended_ = false;   // (under mu_) not yet seen by next()
 };
 
 struct EngineConfig {
@@ -121,6 +132,16 @@ public:
     // Admission happens here, at once; an admitted request is running from
     // the next step on.
     Submitted submit(GenerationRequest request);
+    // As submit(), but a request the card cannot take now (every slot in use,
+    // or the KV cache full) waits its turn, in arrival order behind the
+    // others waiting, and is admitted as sequences end: its stream says it
+    // is waiting and yields nothing until then. Refused at once only what
+    // can never be taken (Context, Capacity) or lacks its images
+    // (ImageMissing). No bound on the queue (as vLLM's): a client that
+    // leaves cancels its stream and leaves it.
+    Submitted submit_or_wait(GenerationRequest request);
+    // Requests waiting now.
+    std::size_t waiting() const { return waiting_count_.load(std::memory_order_acquire); }
     // Several requests admitted at once and handed to the engine together, so
     // they enter the same step (a check of the batched paths needs that; the
     // endpoint submits one at a time).
@@ -179,6 +200,33 @@ private:
     bool captured_ = false;
     std::thread thread_;
 
+    // Requests waiting for room (submit_or_wait), in arrival order: the
+    // engine thread admits from the front as sequences end. waiting_mu_
+    // also orders submit_or_wait's own admissions behind the queue.
+    struct Waiting {
+        GenerationRequest request;
+        std::shared_ptr<GenerationStream> stream;
+    };
+    std::mutex waiting_mu_;
+    std::deque<Waiting> waiting_;
+    std::atomic<std::size_t> waiting_count_{0};
+    // (the engine thread) Sequences ended so far, and the front as of its
+    // last try (it is not tried every step: admission hashes the prompt).
+    // It is tried again once a sequence has ended since, another request is
+    // in front (told by its stream's address, which a new stream may reuse:
+    // a try kWaitRetry later then), or after kWaitRetry (a sequence's
+    // sliding pages leave as it reads on: room with none ended).
+    static constexpr auto kWaitRetry = std::chrono::milliseconds(50);
+    std::uint64_t ended_ = 0, front_tried_ended_ = 0;
+    const GenerationStream* front_tried_ = nullptr;
+    std::chrono::steady_clock::time_point front_tried_at_{};
+    // The engine thread: the waiting requests that fit now, from the front,
+    // into running_ (the ones whose clients left dropped first).
+    void admit_waiting();
+    // The engine's end: every waiting request failed.
+    void fail_waiting(const std::string& why);
+    static void fail_waiter(const Waiting& w, const std::string& why);
+
     // One sequence's share of a step: tokens [from, to), sampled after if `sample`.
     struct Part { Sequence* s; std::int64_t from, to; bool sample; };
     // A sampled row of the step and what the batched draw left on the host for
@@ -213,8 +261,10 @@ private:
     bool in_chunk(const Sequence* s) const;
 
     // Admission and the sequence built for an admitted request (out stays
-    // empty on a refusal); submit() and submit_all() hand it to the loop.
-    Submitted admit_request(GenerationRequest& request, std::unique_ptr<Sequence>& out);
+    // empty on a refusal, the request untouched); submit() and submit_all()
+    // hand it to the loop. `stream`: the waiting request's own (else a new one).
+    Submitted admit_request(GenerationRequest& request, std::unique_ptr<Sequence>& out,
+                            std::shared_ptr<GenerationStream> stream = nullptr);
     void loop();
     bool step();
     // A chunk of prompt reads launched on the prompt lane; its end handled

@@ -26,7 +26,9 @@ namespace foxburrow::gemma4 {
 
 std::optional<GenerationEvent> GenerationStream::next(std::chrono::steady_clock::time_point deadline) {
     std::unique_lock lock(mu_);
-    if (!cv_.wait_until(lock, deadline, [&] { return !events_.empty(); })) return std::nullopt;
+    cv_.wait_until(lock, deadline, [&] { return !events_.empty() || wait_ended_; });
+    wait_ended_ = false;
+    if (events_.empty()) return std::nullopt;
     auto event = std::move(events_.front());
     events_.pop_front();
     return event;
@@ -38,6 +40,28 @@ void GenerationStream::push(GenerationEvent event) {
         events_.push_back(std::move(event));
     }
     cv_.notify_one();
+}
+
+void GenerationStream::begin_wait() {
+    std::lock_guard lock(mu_);
+    wait_from_ = wait_to_ = std::chrono::steady_clock::now();
+    waiting_.store(true, std::memory_order_release);
+}
+
+void GenerationStream::end_wait() {
+    {
+        std::lock_guard lock(mu_);
+        if (!waiting_.load(std::memory_order_acquire)) return;
+        wait_to_ = std::chrono::steady_clock::now();
+        waiting_.store(false, std::memory_order_release);
+        wait_ended_ = true;
+    }
+    cv_.notify_one();
+}
+
+std::chrono::steady_clock::duration GenerationStream::waited() const {
+    std::lock_guard lock(mu_);
+    return (waiting_.load(std::memory_order_acquire) ? std::chrono::steady_clock::now() : wait_to_) - wait_from_;
 }
 
 // ---- Engine state -------------------------------------------------------------
@@ -166,7 +190,8 @@ Engine::~Engine() {
     if (thread_.joinable()) thread_.join();
 }
 
-Engine::Submitted Engine::admit_request(GenerationRequest& request, std::unique_ptr<Sequence>& out) {
+Engine::Submitted Engine::admit_request(GenerationRequest& request, std::unique_ptr<Sequence>& out,
+                                        std::shared_ptr<GenerationStream> stream) {
     Submitted result;
     // Embedding rows exist only for the images that came with data, in prompt
     // order; checked before admission reserves anything.
@@ -200,7 +225,7 @@ Engine::Submitted Engine::admit_request(GenerationRequest& request, std::unique_
 
         auto s = std::make_unique<Sequence>(tok_);
         s->slot = admission.sequence;
-        s->stream = std::make_shared<GenerationStream>();
+        s->stream = stream ? std::move(stream) : std::make_shared<GenerationStream>();
         s->prompt_len = static_cast<std::int64_t>(request.prompt.size());
         s->tokens = std::move(request.prompt);
         s->cached = admission.cached_tokens;
@@ -238,6 +263,99 @@ Engine::Submitted Engine::submit(GenerationRequest request) {
         cv_.notify_all();
     }
     return result;
+}
+
+Engine::Submitted Engine::submit_or_wait(GenerationRequest request) {
+    std::unique_lock queue(waiting_mu_);
+    if (waiting_.empty()) {
+        // Nobody ahead: in now if it fits.
+        std::unique_ptr<Sequence> s;
+        auto result = admit_request(request, s);
+        if (s) {
+            {
+                std::lock_guard lock(mu_);
+                incoming_.push_back(std::move(s));
+            }
+            cv_.notify_all();
+            return result;
+        }
+        if (result.refusal != Refusal::Slots && result.refusal != Refusal::Pages) return result;
+    } else {
+        // Behind others: refused now only for what no wait would mend.
+        const auto max_new = std::max<std::int64_t>(1, request.sampling.max_tokens);
+        auto check = kv_.check(request.prompt, request.images, request.images_by_reference, max_new);
+        if (check.refusal != Refusal::None) {
+            Submitted result;
+            result.refusal = check.refusal;
+            result.missing_images = std::move(check.missing_images);
+            return result;
+        }
+    }
+    Submitted result;
+    result.stream = std::make_shared<GenerationStream>();
+    result.stream->begin_wait();
+    waiting_.push_back({std::move(request), result.stream});
+    waiting_count_.store(waiting_.size(), std::memory_order_release);
+    queue.unlock();
+    cv_.notify_all();
+    return result;
+}
+
+void Engine::fail_waiter(const Waiting& w, const std::string& why) {
+    w.stream->end_wait();
+    GenerationEvent event;
+    event.kind = GenerationEvent::Kind::Failed;
+    event.error = why;
+    event.prompt_tokens = static_cast<std::int64_t>(w.request.prompt.size());
+    w.stream->push(std::move(event));
+}
+
+void Engine::admit_waiting() {
+    if (waiting_count_.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard queue(waiting_mu_);
+    // Clients that left go first, wherever they wait (nothing to tell them).
+    waiting_.erase(std::remove_if(waiting_.begin(), waiting_.end(),
+                                  [](const Waiting& w) { return w.stream->cancelled(); }),
+                   waiting_.end());
+    while (!waiting_.empty()) {
+        auto& w = waiting_.front();
+        const auto now = std::chrono::steady_clock::now();
+        if (w.stream.get() == front_tried_ && ended_ == front_tried_ended_ && now - front_tried_at_ < kWaitRetry) break;
+        front_tried_ = w.stream.get();
+        front_tried_ended_ = ended_;
+        front_tried_at_ = now;
+        std::unique_ptr<Sequence> s;
+        Submitted result;
+        try {
+            result = admit_request(w.request, s, w.stream);
+        } catch (const std::exception& e) {
+            fail_waiter(w, e.what());
+            waiting_.pop_front();
+            continue;
+        }
+        if (s) {
+            w.stream->end_wait();
+            running_.push_back(std::move(s));
+            waiting_.pop_front();
+            continue;
+        }
+        // The front keeps its turn until the room frees.
+        if (result.refusal == Refusal::Slots || result.refusal == Refusal::Pages) break;
+        // (Context and Capacity were refused before it waited; an image sent
+        // by reference may have left the cache while it did.)
+        fail_waiter(w, result.refusal == Refusal::ImageMissing
+                           ? "an image sent by reference left this card's cache while the request waited; send it again"
+                           : std::string("refused after waiting: ") + to_string(result.refusal));
+        waiting_.pop_front();
+    }
+    waiting_count_.store(waiting_.size(), std::memory_order_release);
+}
+
+void Engine::fail_waiting(const std::string& why) {
+    std::lock_guard queue(waiting_mu_);
+    for (const auto& w : waiting_) fail_waiter(w, why);
+    waiting_.clear();
+    waiting_count_.store(0, std::memory_order_release);
 }
 
 std::vector<Engine::Submitted> Engine::submit_all(std::vector<GenerationRequest> requests) {
@@ -314,12 +432,17 @@ void Engine::loop() {
     for (;;) {
         {
             std::unique_lock lock(mu_);
-            cv_.wait(lock, [&] { return stopping_ || !incoming_.empty() || !running_.empty(); });
+            cv_.wait(lock, [&] {
+                return stopping_ || !incoming_.empty() || !running_.empty()
+                    || waiting_count_.load(std::memory_order_acquire) > 0;
+            });
             if (stopping_) break;
             for (auto& s : incoming_) running_.push_back(std::move(s));
             incoming_.clear();
         }
         try {
+            // Then the waiting requests the room now takes, behind those.
+            admit_waiting();
             if (!step()) {
                 // Nothing could be funded this step (every chunk waits on the
                 // shared reserve another sequence's chunk holds): look again
@@ -342,6 +465,7 @@ void Engine::loop() {
                 event.completion_tokens = s->generated;
                 s->stream->push(std::move(event));
                 kv_.release(s->slot);
+                ++ended_;
             }
             running_.clear();
         }
@@ -349,6 +473,7 @@ void Engine::loop() {
     settle_lanes();
     for (auto& s : running_) kv_.release(s->slot);
     running_.clear();
+    fail_waiting("the LLM engine stopped");
 }
 
 bool Engine::in_chunk(const Sequence* s) const {
@@ -433,6 +558,7 @@ bool Engine::step() {
     std::erase_if(running_, [&](const std::unique_ptr<Sequence>& s) {
         if (!s->stream->cancelled() || in_chunk(s.get())) return false;
         kv_.release(s->slot);
+        ++ended_;
         return true;
     });
     if (running_.empty()) return false;
@@ -560,6 +686,7 @@ void Engine::sample(const std::vector<Part>& parts, const torch::Tensor& logits)
     for (const auto& row : pending)
         if (emit(row, allowed)) finished.push_back(row.s);
     for (auto* s : finished) kv_.release(s->slot);
+    ended_ += finished.size();
     std::erase_if(running_, [&](const std::unique_ptr<Sequence>& s) {
         return std::find(finished.begin(), finished.end(), s.get()) != finished.end();
     });

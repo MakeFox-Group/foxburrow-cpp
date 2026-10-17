@@ -88,6 +88,7 @@ const char* to_string(Refusal r) {
         case Refusal::Pages:        return "blocks";
         case Refusal::Context:      return "context";
         case Refusal::ImageMissing: return "embeddings_needed";
+        case Refusal::Capacity:     return "capacity";
     }
     return "unknown";
 }
@@ -207,6 +208,17 @@ std::int32_t KvManager::take_page(int sequence, int group, std::int64_t position
 
 KvManager::Admission KvManager::admit(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
                                       std::span<const std::size_t> by_reference, std::int64_t max_new) {
+    return admit_or_check(tokens, images, by_reference, max_new, true);
+}
+
+KvManager::Admission KvManager::check(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
+                                      std::span<const std::size_t> by_reference, std::int64_t max_new) {
+    return admit_or_check(tokens, images, by_reference, max_new, false);
+}
+
+KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
+                                               std::span<const std::size_t> by_reference, std::int64_t max_new,
+                                               bool reserve) {
     Admission result;
     const auto n = static_cast<std::int64_t>(tokens.size());
     const std::int64_t total = n + std::max<std::int64_t>(0, max_new);
@@ -222,7 +234,7 @@ KvManager::Admission KvManager::admit(std::span<const std::int32_t> tokens, std:
     for (std::size_t i = 0; i < sequences_.size(); ++i) {
         if (!sequences_[i].live) { slot = static_cast<int>(i); break; }
     }
-    if (slot < 0) {
+    if (slot < 0 && reserve) {
         result.refusal = Refusal::Slots;
         return result;
     }
@@ -283,6 +295,13 @@ KvManager::Admission KvManager::admit(std::span<const std::int32_t> tokens, std:
             note(cache_[static_cast<std::size_t>(g)].at(hashes[static_cast<std::size_t>(i)]));
 
     const std::int64_t limit = ceil_div(total, kGlobalPageTokens) - global_matched + sliding_limit(total);
+    // With nothing else in the pool, every page is room and the prefix's
+    // pages are among them: more than that is never admitted.
+    if (limit + static_cast<std::int64_t>(pinned.size()) > limits_.pages - reserve_) {
+        result.refusal = Refusal::Capacity;
+        return result;
+    }
+    if (!reserve) return result;
     if (funded_room() - pinned_evictable < outstanding_ + (reserve_ - overflow_) + limit) {
         result.refusal = Refusal::Pages;
         return result;

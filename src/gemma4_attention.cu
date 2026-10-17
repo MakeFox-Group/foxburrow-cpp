@@ -194,6 +194,16 @@ __device__ __forceinline__ void cp_async_wait_all() {
     asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::);
 }
 
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+// Until at most `kPending` of this thread's committed groups are in flight.
+template <int kPending>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(kPending));
+}
+
 // A global key's pair (d, d + 256) at position `pos`: K = RoPE(n * k_norm),
 // rotate_half pairing; a pair whose frequency is 0 does not rotate
 // (proportional RoPE). The one formation every tensor-core kernel uses, so
@@ -271,9 +281,17 @@ struct Flash {
     static constexpr int KV_BYTES = N * D * 2;
     static constexpr int S_BYTES = DPARTS * M * SP * 4;
     static constexpr int P_BYTES = M * PP * 2;
-    static constexpr int META_BYTES = M * 4 * 4 + N * 4;   // per row lo, hi, alpha, l; per key: present
-    // Q | K (S and P once QK^T is done) | V (n for a global layer) | row metadata
-    static constexpr int SMEM = Q_BYTES + 2 * KV_BYTES + META_BYTES;
+    // KV tiles a block holds: a prompt tile's next keys and values load while
+    // it computes on these, where two fit in the 99 KB a block may have (the
+    // sliding prompt kernel: 0.848 → 0.785 ms a 2048-token chunk at 28,672);
+    // else one at a time. (The global prompt kernel, two stages of 16 keys:
+    // 52.0 → 52.7 ms, no faster, its MMAs and softmax taking turns behind
+    // the block's barriers; it keeps one stage of 32.)
+    static constexpr int STAGES = MT > 1 && Q_BYTES + 4 * KV_BYTES + M * 16 + 2 * N * 4 <= 99 * 1024 ? 2 : 1;
+    // per row lo, hi, alpha, l; per stage's key: present
+    static constexpr int META_BYTES = M * 4 * 4 + STAGES * N * 4;
+    // Q | per stage: K (S and P once QK^T is done), V (n for a global layer) | row metadata
+    static constexpr int SMEM = Q_BYTES + STAGES * 2 * KV_BYTES + META_BYTES;
     static_assert(ITEMS % WARPS == 0, "QK items must divide over the warps");
     static_assert(DSPAN % 16 == 0 && DW % 16 == 0, "MMA tiles must divide D");
     static_assert(TPR <= 32 && THREADS % M == 0 && N % TPR == 0, "softmax rows must sit inside a warp");
@@ -310,15 +328,13 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
     constexpr int D = F::D, G = F::G, M = F::M;
     extern __shared__ __align__(128) unsigned char smem[];
     auto* sq = reinterpret_cast<__nv_bfloat16*>(smem);
-    auto* sk = reinterpret_cast<__nv_bfloat16*>(smem + F::Q_BYTES);
-    auto* ss = reinterpret_cast<float*>(smem + F::Q_BYTES);
-    auto* sp = reinterpret_cast<__nv_bfloat16*>(smem + F::Q_BYTES + F::S_BYTES);
-    auto* sv = reinterpret_cast<__nv_bfloat16*>(smem + F::Q_BYTES + F::KV_BYTES);
-    auto* row_lo = reinterpret_cast<int*>(smem + F::Q_BYTES + 2 * F::KV_BYTES);
+    // A stage's K tile (S and P in its place once QK^T is done) and V tile.
+    const auto stage = [&](int s) { return smem + F::Q_BYTES + s * 2 * F::KV_BYTES; };
+    auto* row_lo = reinterpret_cast<int*>(smem + F::Q_BYTES + F::STAGES * 2 * F::KV_BYTES);
     auto* row_hi = row_lo + M;
     auto* row_alpha = reinterpret_cast<float*>(row_hi + M);
     auto* row_l = row_alpha + M;
-    auto* key_present = reinterpret_cast<int*>(row_l + M);   // the KV tile's keys that were read
+    auto* key_present = reinterpret_cast<int*>(row_l + M);   // per stage: its KV tile's keys that were read
 
     const int tile = blockIdx.x, kvh = blockIdx.y, split = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -403,7 +419,11 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
     // else it forms them.
     [[maybe_unused]] const int koff =
         kGlobal && a.keys && hi_t < a.key_counts[a.rows[t0]] ? a.key_offsets[a.rows[t0]] : -1;
-    for (int kt = kb; kt < ke; ++kt) {
+    // KV tile kt's keys and values into stage s, by cp.async (the caller
+    // commits them).
+    const auto load = [&](int kt, int s) {
+        auto* sk = reinterpret_cast<__nv_bfloat16*>(stage(s));
+        auto* sv = reinterpret_cast<__nv_bfloat16*>(stage(s) + F::KV_BYTES);
         const int key0 = kt * N;
         // Keys outside the tile's range are zero, never read: a page there
         // may already belong to another sequence. A key without a page is
@@ -411,7 +431,7 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
         // page of a step's range).
         for (int j = tid; j < N; j += F::THREADS) {
             const int key = key0 + j;
-            key_present[j] = key >= lo_t && key <= hi_t && table[key / F::PAGE] >= 0;
+            key_present[s * N + j] = key >= lo_t && key <= hi_t && table[key / F::PAGE] >= 0;
         }
         for (int c = tid; c < N * (D / 8); c += F::THREADS) {
             const int j = c / (D / 8), ch = c % (D / 8);
@@ -440,7 +460,26 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
                 }
             }
         }
-        cp_async_wait_all();
+    };
+    if (kb < ke) load(kb, 0);
+    cp_async_commit();
+    for (int kt = kb; kt < ke; ++kt) {
+        const int key0 = kt * N;
+        const int s = (kt - kb) % F::STAGES;
+        auto* sk = reinterpret_cast<__nv_bfloat16*>(stage(s));
+        auto* ss = reinterpret_cast<float*>(stage(s));
+        auto* sp = reinterpret_cast<__nv_bfloat16*>(stage(s) + F::S_BYTES);
+        auto* sv = reinterpret_cast<__nv_bfloat16*>(stage(s) + F::KV_BYTES);
+        const int* present = key_present + s * N;
+        // The next tile in flight beside this one (its stage's last tile was
+        // done with at the end of the iteration before); then this one's.
+        if constexpr (F::STAGES > 1) {
+            if (kt + 1 < ke) load(kt + 1, (s + 1) % F::STAGES);
+            cp_async_commit();
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
         __syncthreads();
         if constexpr (kGlobal) {
             if (koff < 0) {
@@ -452,9 +491,9 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
                 // rows: no bank conflict) by 4 consecutive pairs (never split
                 // between rotating and not), and every thread meets both kinds:
                 // element e = tid + THREADS (8 g + r) is key 8 g + tid % 8, pair
-                // tid / 8 + (THREADS / 8) r. Each element is computed as before. (The prompt
-                // kernel's four key groups stay a loop: unrolled, its eight
-                // sincosf sites a group spilled; the decode kernel's two unroll.)
+                // tid / 8 + (THREADS / 8) r. Each element is computed as before. (Two
+                // key groups unroll; four stayed a loop: unrolled, their eight
+                // sincosf sites a group spilled.)
 #pragma unroll(N / 8 <= 2 ? N / 8 : 1)
                 for (int g = 0; g < N / 8; ++g) {
                     const float pos = static_cast<float>(key0 + 8 * g + tid % 8);
@@ -504,7 +543,7 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
                 float s = 0.f;
                 for (int dp = 0; dp < F::DPARTS; ++dp) s += ss[(dp * M + srow) * F::SP + j];
                 const int key = key0 + j;
-                s = key >= lo && key <= hi && key_present[j] ? s * kLog2e : -INFINITY;
+                s = key >= lo && key <= hi && present[j] ? s * kLog2e : -INFINITY;
                 sv2[k] = s;
                 mx = fmaxf(mx, s);
             }
@@ -552,6 +591,11 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
             }
         }
         __syncthreads();
+        // One stage: the next tile once this one is done with.
+        if constexpr (F::STAGES == 1) {
+            if (kt + 1 < ke) load(kt + 1, 0);
+            cp_async_commit();
+        }
     }
 
     if (ssub == 0) {

@@ -59,7 +59,8 @@ its `config.json`, `processor_config.json` and `tokenizer.json`.
     anatomy.
   - No queue: a request the local model cannot start at once is refused at
     once, so the bot falls over to its cloud models (busy hours spill to
-    Venice/OpenRouter).
+    Venice/OpenRouter). (Owner, 2026-10-17: for the bot. Other apps using the
+    OpenAI API wait their turn, as vLLM's requests do: §5.3.)
   - Vision encoding is a task any GPU can run, sharing cards with image
     generation. The bot dispatches it, optionally fanning one conversation's
     images out over several burrows (a setting), and caches each encoding with
@@ -943,7 +944,23 @@ each read and write (`SocketDeadline`).
   - Cascade attention over shared prefixes (§7 item 12) is **deferred**
     (owner).
 
-### 5.3 Admission: refuse at once, never queue
+### 5.3 Admission: refuse at once (the bot), or wait (other apps)
+
+**Owner, 2026-10-17:** apps using the OpenAI API get vLLM's behaviour: a
+request the card cannot take now (every slot in use, or the KV cache full)
+waits its turn, first come first served, and is admitted as sequences end.
+The bot does not wait: its requests say `"queue": false` and are refused at
+once as below, so it moves down its model chain.
+- No bound on the queue and no wait limit (as vLLM's defaults); a client that
+  leaves leaves the queue. Refused at once still: what can never fit
+  (context; more KV than the card's whole pool) and images by hash the cache
+  lacks.
+- A waiting request's stall timer starts at its admission; a streamed one
+  sends its first chunk then (keepalive comments meanwhile), as vLLM's.
+- The models list reports the card's load: `running`, `slots`, `waiting`.
+- Reservations are as below (prompt + `max_tokens`, held from admission): a
+  request without `max_tokens` holds the rest of the context, so fewer run at
+  once than vLLM's allocate-as-you-go would allow; the rest wait.
 
 **A request's cost is computed exactly by the card itself**, from its own
 tokenizer and template. `tokens` = the prompt (template, tools, image tokens)

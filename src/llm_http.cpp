@@ -42,8 +42,12 @@ constexpr auto kIoTimeout = std::chrono::seconds(30);
 // A streamed reply with nothing to send for this long sends an SSE comment,
 // which keeps proxies from closing it and finds a client that has gone.
 constexpr auto kKeepalive = std::chrono::seconds(15);
-// A request whose engine produces nothing for this long has failed.
+// A request whose engine produces nothing for this long has failed (from its
+// admission: a request waiting its turn has not stalled).
 constexpr auto kStall = std::chrono::minutes(5);
+// A request (waiting its turn or running) looks this often, when nothing
+// comes from the engine, for a client that has gone.
+constexpr auto kPeerPoll = std::chrono::seconds(1);
 
 std::string dump(const Json& j) { return j.dump(-1, ' ', false, Json::error_handler_t::replace); }
 
@@ -129,6 +133,9 @@ struct ChatRequest {
     std::vector<std::string> stop;
     bool stream = false;
     bool include_usage = false;
+    // A request the card cannot take now waits its turn (as vLLM's do);
+    // `"queue": false` (a router that places it elsewhere) is refused at once.
+    bool queue = true;
     std::string model;
     std::optional<gemma4::Constraint> constraint;   // response_format, or the tool-call grammar
     // For the request's log lines.
@@ -508,6 +515,10 @@ ChatRequest parse_chat(const Json& body, LlmService& service) {
     r.stream = body.value("stream", false);
     if (body.contains("stream_options") && body["stream_options"].is_object())
         r.include_usage = body["stream_options"].value("include_usage", false);
+    if (body.contains("queue")) {
+        if (!body["queue"].is_boolean()) bad_request("queue must be true or false");
+        r.queue = body["queue"].get<bool>();
+    }
     return r;
 }
 
@@ -585,6 +596,7 @@ const char* refusal_message(gemma4::Refusal r) {
         case gemma4::Refusal::Slots: return "every sequence slot on this card is in use";
         case gemma4::Refusal::Pages: return "the card's KV cache cannot hold this request now";
         case gemma4::Refusal::Context: return "the request does not fit this card's context limit";
+        case gemma4::Refusal::Capacity: return "the request needs more KV cache than this card has";
         default: return "refused";
     }
 }
@@ -649,13 +661,16 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
     std::optional<Clock::time_point> first_token;
     std::int64_t generated = 0;
     spdlog::info("llm[{}] start: prompt {} tokens, {} image(s) ({} encoded in {:.2f} s), thinking {} (budget {}), "
-                 "{} tool(s), format {}, max_tokens {}, temperature {}, {}", id, req.prompt.size(), req.images.size(),
+                 "{} tool(s), format {}, max_tokens {}, temperature {}, {}{}", id, req.prompt.size(), req.images.size(),
                  req.encoded, req.encode_seconds, req.thinking ? "on" : "off", req.sampling.thinking_budget, req.tools,
-                 req.format, req.sampling.max_tokens, req.sampling.temperature, req.stream ? "streamed" : "whole");
+                 req.format, req.sampling.max_tokens, req.sampling.temperature, req.stream ? "streamed" : "whole",
+                 stream->waiting() ? fmt::format(", waiting its turn ({} waiting)", service.engine().waiting()) : "");
     auto log_end = [&](std::string_view outcome, std::int64_t cached, std::int64_t completion) {
         const auto now = Clock::now();
         const double total = std::chrono::duration<double>(now - req.received).count();
-        const double ttft = first_token ? std::chrono::duration<double>(*first_token - admitted).count() : -1.0;
+        // (a request that waited its turn: the first token from its admission)
+        const double queued = std::chrono::duration<double>(stream->waited()).count();
+        const double ttft = first_token ? std::chrono::duration<double>(*first_token - admitted).count() - queued : -1.0;
         // The decode rate: the tokens after the first over the time since it
         // (counting the first too, a one-token reply logged 90,000 tok/s).
         // `completion` counts the tokens the engine sampled (with the stop
@@ -664,9 +679,10 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         const double decode = first_token ? std::chrono::duration<double>(now - *first_token).count() : 0.0;
         const double rate = completion > 1 && decode > 0 ? static_cast<double>(completion - 1) / decode : 0.0;
         spdlog::info("llm[{}] end: {}; prompt {} ({} cached), completion {} ({} reasoning), content {} chars, "
-                     "reasoning {} chars, {} tool call(s); first token {:.2f} s, {:.1f} tok/s, total {:.1f} s",
+                     "reasoning {} chars, {} tool call(s); queued {:.2f} s, first token {:.2f} s, {:.1f} tok/s, "
+                     "total {:.1f} s",
                      id, outcome, req.prompt.size(), cached, completion, reasoning_tokens, content.size(),
-                     reasoning.size(), calls.size(), ttft, rate, total);
+                     reasoning.size(), calls.size(), queued, ttft, rate, total);
         // A reply that ran out of budget with nothing to show: what it was doing.
         if (outcome == "length" && content.empty() && calls.empty()) {
             const auto tail = [](const std::string& s) { return s.size() > 600 ? s.substr(s.size() - 600) : s; };
@@ -689,7 +705,16 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         return sse->event({{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", req.model},
                            {"choices", Json::array({std::move(choice)})}});
     };
-    if (sse && !chunk({{"role", "assistant"}, {"content", ""}}, Json(), nullptr)) {
+    // The stream's first chunk once the request is admitted, as vLLM's comes
+    // once it is scheduled (a client's first-chunk timer measures the wait;
+    // the keepalive comments meanwhile keep the connection open).
+    bool role_sent = false;
+    auto send_role = [&] {
+        if (!sse || role_sent || stream->waiting()) return true;
+        role_sent = true;
+        return chunk({{"role", "assistant"}, {"content", ""}}, Json(), nullptr);
+    };
+    if (!send_role()) {
         stream->cancel();
         log_end("client left", prompt_cached, 0);
         return false;
@@ -760,21 +785,44 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
     };
 
     auto last_event = Clock::now();
+    auto last_comment = Clock::now();
     for (;;) {
-        const auto deadline = sse ? Clock::now() + kKeepalive : Clock::now() + kStall;
-        auto event = stream->next(deadline);
+        // A client that left is looked for every kPeerPoll, streamed or not,
+        // waiting its turn or running: one gone while it waited leaves the
+        // queue before the room it waited for comes (seen only at its first
+        // token, it held the card through its prompt's read), and one gone
+        // mid-reply ends it. A request waiting its turn has not stalled (the
+        // stall counts from its admission); a streamed one is kept alive by
+        // a comment every kKeepalive.
+        auto event = stream->next(Clock::now() + kPeerPoll);
+        if (!send_role()) {
+            stream->cancel();
+            log_end("client left", prompt_cached, generated);
+            return false;
+        }
         if (!event) {
-            if (Clock::now() - last_event > kStall) {
+            char peek = 0;
+            if (::recv(socket.native_handle(), &peek, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
+                stream->cancel();
+                log_end("client left", prompt_cached, generated);
+                return false;
+            }
+            const auto now = Clock::now();
+            if (stream->waiting()) last_event = now;
+            if (now - last_event > kStall) {
                 stream->cancel();
                 log_end("stalled", prompt_cached, generated);
                 if (sse) { chunk(Json::object(), "error", nullptr); return false; }
                 return write_response(socket, version, false, http::status::gateway_timeout,
                                       error_body("the engine stopped producing output", "server_error", "stalled"));
             }
-            if (sse && !sse->comment()) {
-                stream->cancel();
-                log_end("client left", prompt_cached, generated);
-                return false;
+            if (sse && now - last_comment >= kKeepalive) {
+                if (!sse->comment()) {
+                    stream->cancel();
+                    log_end("client left", prompt_cached, generated);
+                    return false;
+                }
+                last_comment = now;
             }
             continue;
         }
@@ -943,13 +991,18 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
 
     try {
         if (route == "models" && req.method() == http::verb::get) {
+            const auto kv = service->engine().kv_stats();
             return write_response(socket, version, keep_alive, http::status::ok,
                 {{"object", "list"}, {"data", Json::array({{{"id", settings.name}, {"object", "model"}, {"created", unix_now()},
                                                               {"owned_by", "foxburrow"}, {"max_model_len", settings.context},
                                                               // the encoder whose image_embeds this card accepts (§6.2)
                                                               {"encoder", service->encoder_identity()},
                                                               {"max_soft_tokens", gemma4::kMaxSoftTokens},
-                                                              {"image_width", gemma4::kVisionWidth}}})}});
+                                                              {"image_width", gemma4::kVisionWidth},
+                                                              // the card's load now: sequences running (of its
+                                                              // slots) and requests waiting their turn
+                                                              {"running", kv.live}, {"slots", kv.slots},
+                                                              {"waiting", service->engine().waiting()}}})}});
         }
         if (req.method() != http::verb::post)
             return write_response(socket, version, keep_alive, http::status::method_not_allowed,
@@ -990,7 +1043,8 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
                     else gen.images_by_reference.push_back(i);
                 }
                 if (!rows.empty()) gen.image_embeddings = torch::cat(rows, 0);
-                auto submitted = service->engine().submit(std::move(gen));
+                auto submitted = chat.queue ? service->engine().submit_or_wait(std::move(gen))
+                                            : service->engine().submit(std::move(gen));
                 if (submitted.refusal == gemma4::Refusal::ImageMissing) {
                     Json missing = Json::array();
                     std::vector<std::size_t> to_encode;

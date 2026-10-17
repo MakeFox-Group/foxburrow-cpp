@@ -933,6 +933,15 @@ thinking (reasoning_content plus the answer). Single stream: first token
   chunk at 28,672, global 52.0 → 53.6 ms, sliding 0.848 → 0.877 ms. The
   kernel (about 38 TFLOPS there, one 97 KB block an SM) is not held by
   the MMAs' dependency.
+- **Prompt KV tiles in two stages where they fit**: the next tile's keys
+  and values load (cp.async) while the block computes on these. The
+  sliding prompt kernel (32 keys a stage, 99 KB with its Q tile): a
+  2048-token chunk at 28,672 0.848 → 0.787 ms, the same arithmetic in the
+  same order. The global prompt kernel fits two stages only at 16 keys:
+  52.0 → 52.7 ms, no faster (with one block an SM its MMAs and its
+  softmax take turns behind the block's barriers, the tensor pipe idle
+  through the half that is not MMA); it keeps one stage of 32. Decode
+  kernels unchanged (one stage).
 - Decode profile, 4 x 30K (nsys, graph nodes, 198 steps, about 10.5 ms a
   step under the profiler): expert gate/up 2.51 ms, global attention 1.69
   (5 layers, about 730 GB/s), expert down 1.33, the dense int4 GEMVs 1.92,
@@ -959,6 +968,41 @@ thinking (reasoning_content plus the answer). Single stream: first token
   - A 22K prompt alone: vLLM 4.48 s, foxburrow 4.13 s.
   - One conversation at short context (measured before): vLLM about 146
     tok/s, foxburrow 213.
+
+## Requests that wait their turn (2026-10-17)
+
+Owner: apps using the OpenAI API should queue as vLLM's requests do; the bot
+keeps refuse-at-once (LLM_DESIGN §5.3).
+- `Engine::submit_or_wait`: a request refused for slots or pages joins a
+  first-come-first-served queue (or, with others waiting, joins it behind
+  them; refused at once only for what no wait mends: context, capacity,
+  images by hash not cached). The engine thread admits from the front at
+  each pass, the front tried again once a sequence has ended, another
+  request is in front, or 50 ms have passed (admission hashes the prompt;
+  sliding pages leave as sequences read on). Clients that left are dropped
+  wherever they wait. The engine's end fails every waiting request.
+- `KvManager::check`: what admit would refuse whatever the others hold;
+  a new refusal, `Capacity`: more pages than the whole pool (was `Pages`,
+  "not now", which a wait would never mend).
+- HTTP: queued by default, `"queue": false` refuses at once (503, as
+  before). The stall timer starts at admission; a client that left is
+  looked for every second, waiting or running (a non-streamed client that
+  left mid-reply used to run to the end), and at once when its request is
+  admitted (the stream wakes its reader then). A streamed request's first
+  chunk comes at admission, as vLLM's. The end line says how long it
+  waited (`queued`) and times the first token from admission. The models
+  list gives `running`, `slots`, `waiting`.
+- The bot (makefoxsrv eb0333b8) sends `"queue": false` to any provider
+  whose URL is a burrow's `/api/v1/llm`.
+- A client gone at the instant its request is admitted still costs one
+  step (admission and the next step are microseconds apart): one token, or
+  one 2,048-token chunk of a long prompt; the next step drops it.
+- Checked: `gemma4_kv_check` (check and capacity cases), the engine check
+  unchanged, `tools/llm/queue_check.py` (40 requests on 32 slots, 12
+  without max_tokens past the KV, all answered with some waiting; `queue`
+  false refused at once while full; a streamed waiting request sends
+  nothing before its admission; a client that left while waiting leaves
+  the queue; the fillers' leaving ends them), the smoke test (40).
 
 ## Client text that spells special tokens (2026-10-16)
 

@@ -131,8 +131,23 @@ void scripted() {
         held.push_back(rs.sequence);
     }
     check(kv.admit(prompt(100, 20), {}, {}, 10).refusal == Refusal::Slots, "slot limit");
+    // A queued request's check: only the slots keep this one out (it may
+    // wait); the context limit never mends.
+    check(kv.check(prompt(100, 20), {}, {}, 10).refusal == Refusal::None, "check passes what only slots refuse");
+    check(kv.check(prompt(70000, 5), {}, {}, 10).refusal == Refusal::Context, "check refuses past the context");
+    kv.verify();
     for (int s : held) kv.release(s);
     kv.verify();
+
+    // More pages than the whole pool: never admitted, by admit or check.
+    KvLimits small = limits;
+    small.pages = 1000;
+    KvManager tight(small);
+    const auto huge = prompt(60000, 30);
+    check(tight.admit(huge, {}, {}, 10).refusal == Refusal::Capacity, "capacity: admit");
+    check(tight.check(huge, {}, {}, 10).refusal == Refusal::Capacity, "capacity: check");
+    check(tight.admit(prompt(3000, 31), {}, {}, 10).refusal == Refusal::None, "a request that fits the small pool");
+    tight.verify();
 }
 
 // The owner's workload: several long conversations read one after another in

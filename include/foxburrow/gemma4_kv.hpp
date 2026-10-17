@@ -97,7 +97,10 @@ struct KvLimits {
     int window = 1024;
 };
 
-enum class Refusal { None, Slots, Pages, Context, ImageMissing };
+// Slots and Pages: not now (another request's end makes room). Context and
+// Capacity: never (longer than a sequence may be; more pages than the pool
+// has with nothing else in it). ImageMissing: until the images are sent.
+enum class Refusal { None, Slots, Pages, Context, ImageMissing, Capacity };
 const char* to_string(Refusal r);
 
 class KvManager {
@@ -113,6 +116,11 @@ public:
     // `tokens` is the whole prompt; `max_new` the generation limit. Images
     // listed in `by_reference` were sent without data and must be cached.
     Admission admit(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
+                    std::span<const std::size_t> by_reference, std::int64_t max_new);
+    // What admit() would refuse now whatever the other sequences hold
+    // (Context, Capacity, ImageMissing), reserving nothing: None means only
+    // Slots or Pages could keep it out, until a sequence ends.
+    Admission check(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
                     std::span<const std::size_t> by_reference, std::int64_t max_new);
 
     // Before a step reads tokens [from, to) of `sequence`: drop the sliding
@@ -184,6 +192,10 @@ private:
 
     std::int64_t sliding_limit(std::int64_t total_tokens) const;
     std::int64_t funded_room() const { return static_cast<std::int64_t>(free_.size() + evictable_.size()); }
+    // admit() and check(): `reserve` false stops before anything is reserved
+    // (and before the slot and room checks, which depend on the others).
+    Admission admit_or_check(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
+                             std::span<const std::size_t> by_reference, std::int64_t max_new, bool reserve);
     std::int32_t take_page(int sequence, int group, std::int64_t position);
     void hold(std::int32_t page);
     // `warm`: the page is at a reuse point (it stays warm once marked).

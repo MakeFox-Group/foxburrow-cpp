@@ -331,6 +331,10 @@ void Engine::settle_lanes() {
         }
     if (!failed.empty()) spdlog::error("gemma4 engine: a lane failed: {}", failed);
     chunk_.reset();
+    // Every landing queued has run by now, except after a sticky error,
+    // when none queued runs: the counts agree again either way.
+    std::lock_guard lock(mu_);
+    chunks_landed_ = chunks_launched_;
 }
 
 void Engine::launch_chunk(std::vector<Part> parts) {
@@ -345,9 +349,11 @@ void Engine::launch_chunk(std::vector<Part> parts) {
     chunk.done.record(*prompt_lane_.main);
     // Wakes the engine thread once the card is through the chunk (a host
     // function: no CUDA call in it; the lanes are settled before the engine
-    // goes, so none outlives it). Counted as launched only once queued, so
-    // one that failed to queue never leaves the count waiting for it. After
-    // a sticky error none runs, but no chunk launches after one either.
+    // goes, so none runs after it: one still queued after a sticky error
+    // never runs). Counted as launched only once queued, so one that failed
+    // to queue never leaves the count waiting for it. (An idle card may run
+    // it before the count below: landed is one ahead until then, which only
+    // this thread could see, and it reads the counts after this returns.)
     C10_CUDA_CHECK(cudaLaunchHostFunc(
         prompt_lane_.main->stream(),
         [](void* engine) {

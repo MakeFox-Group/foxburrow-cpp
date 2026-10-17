@@ -205,7 +205,8 @@ private:
     // (under mu_) chunks whose landing host function was queued, and those
     // that ran: they run in stream order, so the chunk in flight has landed
     // exactly when the two are equal (a late one of the chunk before
-    // cannot pass for it).
+    // cannot pass for it). settle_lanes makes them agree, the landings a
+    // sticky error kept from running included.
     std::uint64_t chunks_launched_ = 0, chunks_landed_ = 0;
     bool in_chunk(const Sequence* s) const;
 

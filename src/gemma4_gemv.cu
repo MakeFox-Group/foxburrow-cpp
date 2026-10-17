@@ -405,6 +405,35 @@ __global__ void __launch_bounds__(256) router_logits_kernel(const __nv_bfloat16*
     if (lane == 0) logits[static_cast<long long>(t) * E + e] = __float2bfloat16(acc);
 }
 
+// router_logits_kernel's projection alone, on its input already made
+// (attention_tail's r): one warp an expert, 4 a block, so a token's 128
+// experts are 32 blocks and no block repeats the norm. Each logit's sum is
+// the other kernel's (the same lanes, words and order).
+__global__ void __launch_bounds__(128) router_logits_routed_kernel(const __nv_bfloat16* __restrict__ routed,
+                                                                   const __nv_bfloat16* __restrict__ proj,
+                                                                   __nv_bfloat16* __restrict__ logits, int H, int E) {
+    const int lane = threadIdx.x & 31;
+    const int e = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int t = blockIdx.y;
+    if (e >= E) return;
+    const __nv_bfloat16* row = proj + static_cast<long long>(e) * H;
+    const __nv_bfloat16* r = routed + static_cast<long long>(t) * H;
+    float acc = 0.f;
+    for (int c = lane * 8; c < H; c += 256) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(row + c);
+        const uint4 rv = *reinterpret_cast<const uint4*>(r + c);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 a = __bfloat1622float2(w2[j]), b = __bfloat1622float2(r2[j]);
+            acc += a.x * b.x + a.y * b.y;
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) logits[static_cast<long long>(t) * E + e] = __float2bfloat16(acc);
+}
+
 // One token's top-k, one warp a token: softmax in fp32 over the bf16 logits,
 // the k largest probabilities in descending order (ties to the lower expert),
 // renormalised over the k, times each chosen expert's scale. A NaN
@@ -641,6 +670,34 @@ std::pair<torch::Tensor, torch::Tensor> router_few(const torch::Tensor& x, const
                            static_cast<std::size_t>(H) * sizeof(__nv_bfloat16), stream>>>(
         bf(x), bf(router_scale), static_cast<float>(1.0 / std::sqrt(static_cast<double>(H))), bf(proj), bf_mut(logits),
         static_cast<int>(H), static_cast<int>(E), static_cast<float>(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    router_topk_kernel<<<static_cast<unsigned>(T), 32, 0, stream>>>(bf(logits), bf(expert_scale), static_cast<int>(E), top_k,
+                                                                    top_i.data_ptr<std::int64_t>(), top_w.data_ptr<float>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {top_i, top_w};
+}
+
+std::pair<torch::Tensor, torch::Tensor> router_routed(const torch::Tensor& routed, const torch::Tensor& proj,
+                                                      const torch::Tensor& expert_scale, int top_k) {
+    require(routed.dim() == 2 && routed.scalar_type() == torch::kBFloat16 && routed.is_contiguous() && routed.is_cuda(),
+            "the router input must be contiguous bf16 [T, hidden] on the card");
+    require(proj.device() == routed.device() && expert_scale.device() == routed.device(),
+            "router tensors must be on one CUDA device");
+    const auto T = routed.size(0), H = routed.size(1), E = proj.size(0);
+    require(T <= kRouterMaxTokens, "too many tokens for the router kernel");
+    require(proj.dim() == 2 && proj.sizes() == torch::IntArrayRef({E, H}) && proj.scalar_type() == torch::kBFloat16
+            && proj.is_contiguous(), "router projection must be contiguous bf16 [experts, hidden]");
+    require(expert_scale.numel() == E && expert_scale.scalar_type() == torch::kBFloat16 && expert_scale.is_contiguous(),
+            "the expert scale must be contiguous bf16 [experts]");
+    require(router_few_fits(E, top_k, H), "router shape out of range");
+    auto top_i = torch::empty({T, top_k}, routed.options().dtype(torch::kInt64));
+    auto top_w = torch::empty({T, top_k}, routed.options().dtype(torch::kFloat32));
+    if (T == 0) return {top_i, top_w};
+    const c10::cuda::CUDAGuard guard(routed.device());
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    auto logits = torch::empty({T, E}, routed.options());
+    router_logits_routed_kernel<<<dim3(static_cast<unsigned>((E + 3) / 4), static_cast<unsigned>(T)), 128, 0, stream>>>(
+        bf(routed), bf(proj), bf_mut(logits), static_cast<int>(H), static_cast<int>(E));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     router_topk_kernel<<<static_cast<unsigned>(T), 32, 0, stream>>>(bf(logits), bf(expert_scale), static_cast<int>(E), top_k,
                                                                     top_i.data_ptr<std::int64_t>(), top_w.data_ptr<float>());

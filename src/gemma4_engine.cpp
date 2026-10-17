@@ -552,7 +552,7 @@ void Engine::capture_graphs() {
 static bool tail_norms_fit(const Weights& w, const torch::Tensor& x) {
     for (const auto& L : w.layers)
         for (const auto* n : {&L.input_norm, &L.post_attention_norm, &L.pre_ffw_norm, &L.pre_ffw_norm_2,
-                              &L.post_ffw_norm_1, &L.post_ffw_norm_2, &L.post_ffw_norm})
+                              &L.post_ffw_norm_1, &L.post_ffw_norm_2, &L.post_ffw_norm, &L.router_scale})
             if (!n->defined() || n->scalar_type() != torch::kBFloat16 || !n->is_contiguous() || n->device() != x.device())
                 return false;
     return true;
@@ -603,7 +603,7 @@ torch::Tensor Engine::forward(const StepBatch& b) {
         const auto o = ops::linear(attn.reshape({T, c.heads * D}), L.o, true);
         if (fused) {
             const auto a = attention_tail(x.contiguous(), o.contiguous(), L.post_attention_norm, L.pre_ffw_norm,
-                                          L.pre_ffw_norm_2, c.rms_eps);
+                                          L.pre_ffw_norm_2, c.rms_eps, L.router_scale);
             // The experts on their own stream while the dense MLP runs on this
             // one (see expert_stream_). What keeps the caching allocator safe:
             // the inputs the experts read (a.x, a.u) are this stream's and are
@@ -632,12 +632,12 @@ torch::Tensor Engine::forward(const StepBatch& b) {
                 } join{expert_join_[l], *expert_stream_, main};
                 {
                     const c10::cuda::CUDAStreamGuard on_experts(*expert_stream_);
-                    experts = ops::routed_experts(w_, L, a.x, a.u, true);
+                    experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r);
                 }
                 dense = ops::dense_mlp(L, a.m, true);
             } else {
                 dense = ops::dense_mlp(L, a.m, true);
-                experts = ops::routed_experts(w_, L, a.x, a.u, true);
+                experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r);
             }
             const bool last = l + 1 == w_.layers.size();
             auto f = feed_forward_tail(a.x, dense.contiguous(), experts.contiguous(), L.post_ffw_norm_1,

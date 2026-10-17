@@ -75,6 +75,10 @@ bool int4_experts_grouped_fits(std::int64_t hidden, std::int64_t intermediate);
 std::pair<torch::Tensor, torch::Tensor> router_few(const torch::Tensor& x, const torch::Tensor& router_scale,
                                                    const torch::Tensor& proj, const torch::Tensor& expert_scale,
                                                    int top_k, double eps);
+// The same from the router's input already made (attention_tail's r): the
+// projection and the top-k alone, bit for bit router_few's.
+std::pair<torch::Tensor, torch::Tensor> router_routed(const torch::Tensor& routed, const torch::Tensor& proj,
+                                                      const torch::Tensor& expert_scale, int top_k);
 // Whether router_few serves this shape.
 bool router_few_fits(std::int64_t experts, std::int64_t top_k, std::int64_t hidden);
 

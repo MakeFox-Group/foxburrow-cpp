@@ -14,12 +14,16 @@ namespace foxburrow::gemma4 {
 bool fused_tails_fit(const torch::Tensor& x);
 
 // After attention: x + rms_norm(o, post_attention_norm), and that residual's
-// two feed-forward input norms (pre_feedforward_layernorm and _2).
+// two feed-forward input norms (pre_feedforward_layernorm and _2). Given the
+// layer's router_scale, also the router's input r (rms_norm(x) *
+// router_scale / sqrt(hidden), each step rounded to bf16 as router_few's
+// kernel does), from the same norm: router_routed takes it.
 struct AttentionTail {
-    torch::Tensor x, m, u;
+    torch::Tensor x, m, u, r;
 };
 AttentionTail attention_tail(const torch::Tensor& x, const torch::Tensor& o, const torch::Tensor& post_attention_norm,
-                             const torch::Tensor& pre_ffw_norm, const torch::Tensor& pre_ffw_norm_2, double eps);
+                             const torch::Tensor& pre_ffw_norm, const torch::Tensor& pre_ffw_norm_2, double eps,
+                             const torch::Tensor& router_scale = {});
 
 // After the feed-forward part: (x + rms_norm(rms_norm(dense, n1) +
 // rms_norm(experts, n2), n3)) * layer_scalar, and, given the next layer's

@@ -432,6 +432,14 @@ thinking (reasoning_content plus the answer). Single stream: first token
   under-filled on one token. Same kernels, same inputs: log-probabilities
   identical to every digit. Decode **171 → 180-184 tok/s** short, **158 → 170
   tok/s** at a 10.2K prompt; first token at 10.2K 2.09 → 2.02 s.
+- **The router's input from the attention tail**: with the experts now the
+  critical path of each layer, the router (16 blocks, ~12 µs) recomputed the
+  same 256-thread norm of the same residual the tail had just made. The tail
+  now also writes the router's input (its kernel's steps: norm, times
+  router_scale, times 1/sqrt(hidden), each rounded), and router_routed is a
+  projection alone, one warp an expert, 32 blocks a token. Bit for bit
+  router_few (engine check, every layer); log-probabilities identical.
+  Decode **184 → 192 tok/s** short, **170 → 176 tok/s** at a 10.2K prompt.
 - The decode graph still holds cuBLAS GEMMs: layers 11-22's o_proj are
   stored dense (bf16) in this checkpoint, about 322 MB a token (a quarter of
   all weight bytes) through a one-token GEMM (Kernel2, ~70 µs a global

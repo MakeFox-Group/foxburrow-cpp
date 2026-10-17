@@ -7,6 +7,7 @@
 
 #include <cuda_bf16.h>
 
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -54,8 +55,9 @@ __device__ __forceinline__ float weight(const __nv_bfloat16* __restrict__ w, int
 __global__ void __launch_bounds__(kThreads) attention_tail_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ o,
     const __nv_bfloat16* __restrict__ post_attention_norm, const __nv_bfloat16* __restrict__ pre_ffw_norm,
-    const __nv_bfloat16* __restrict__ pre_ffw_norm_2, __nv_bfloat16* __restrict__ x_out,
-    __nv_bfloat16* __restrict__ m_out, __nv_bfloat16* __restrict__ u_out, int H, float eps) {
+    const __nv_bfloat16* __restrict__ pre_ffw_norm_2, const __nv_bfloat16* __restrict__ router_scale,
+    float inv_sqrt_hidden, __nv_bfloat16* __restrict__ x_out, __nv_bfloat16* __restrict__ m_out,
+    __nv_bfloat16* __restrict__ u_out, __nv_bfloat16* __restrict__ r_out, int H, float eps) {
     __shared__ float red[2][kThreads / 32];
     const long long base = static_cast<long long>(blockIdx.x) * H;
     float ov[kPerThread], xv[kPerThread];
@@ -75,6 +77,14 @@ __global__ void __launch_bounds__(kThreads) attention_tail_kernel(
         x_out[base + c] = __float2bfloat16(xv[i]);
         m_out[base + c] = __float2bfloat16(xv[i] * inv * weight(pre_ffw_norm, c));
         u_out[base + c] = __float2bfloat16(xv[i] * inv * weight(pre_ffw_norm_2, c));
+        // The router's input, its kernel's steps (router_logits_kernel): the
+        // weightless norm (this same scale), times router_scale, times
+        // 1/sqrt(hidden), each rounded to bf16.
+        if (r_out != nullptr) {
+            const float n = rnd(xv[i] * inv);
+            const float s = rnd(n * weight(router_scale, c));
+            r_out[base + c] = __float2bfloat16(s * inv_sqrt_hidden);
+        }
     }
 }
 
@@ -150,19 +160,25 @@ bool fused_tails_fit(const torch::Tensor& x) {
 }
 
 AttentionTail attention_tail(const torch::Tensor& x, const torch::Tensor& o, const torch::Tensor& post_attention_norm,
-                             const torch::Tensor& pre_ffw_norm, const torch::Tensor& pre_ffw_norm_2, double eps) {
+                             const torch::Tensor& pre_ffw_norm, const torch::Tensor& pre_ffw_norm_2, double eps,
+                             const torch::Tensor& router_scale) {
     require(fused_tails_fit(x) && x.is_contiguous(), "x must be contiguous bf16 [T, hidden] on the card, hidden 257..4096");
     require_rows(o, x, "the attention output must be contiguous bf16 like x");
     require_weight(post_attention_norm, x, "post-attention norm must be bf16 [hidden] on x's card");
     require_weight(pre_ffw_norm, x, "pre-feed-forward norm must be bf16 [hidden] on x's card");
     require_weight(pre_ffw_norm_2, x, "second pre-feed-forward norm must be bf16 [hidden] on x's card");
-    AttentionTail out{torch::empty_like(x), torch::empty_like(x), torch::empty_like(x)};
+    if (router_scale.defined()) require_weight(router_scale, x, "router scale must be bf16 [hidden] on x's card");
+    AttentionTail out{torch::empty_like(x), torch::empty_like(x), torch::empty_like(x),
+                      router_scale.defined() ? torch::empty_like(x) : torch::Tensor()};
     const auto T = x.size(0), H = x.size(1);
     if (T == 0) return out;
     const c10::cuda::CUDAGuard guard(x.device());
+    // (the router kernel's own 1/sqrt(hidden): router_few)
+    const auto inv_sqrt_hidden = static_cast<float>(1.0 / std::sqrt(static_cast<double>(H)));
     attention_tail_kernel<<<static_cast<unsigned>(T), kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
-        bf(x), bf(o), bf(post_attention_norm), bf(pre_ffw_norm), bf(pre_ffw_norm_2), bf_mut(out.x), bf_mut(out.m),
-        bf_mut(out.u), static_cast<int>(H), static_cast<float>(eps));
+        bf(x), bf(o), bf(post_attention_norm), bf(pre_ffw_norm), bf(pre_ffw_norm_2),
+        router_scale.defined() ? bf(router_scale) : nullptr, inv_sqrt_hidden, bf_mut(out.x), bf_mut(out.m),
+        bf_mut(out.u), out.r.defined() ? bf_mut(out.r) : nullptr, static_cast<int>(H), static_cast<float>(eps));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
 }

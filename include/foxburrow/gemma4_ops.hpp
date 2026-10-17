@@ -51,8 +51,10 @@ torch::Tensor feed_forward(const Weights& w, const Layer& layer, const torch::Te
 // the dense MLP on m = rms_norm(residual, pre_ffw_norm), and the routed
 // experts (router on the residual) on u = rms_norm(residual, pre_ffw_norm_2).
 torch::Tensor dense_mlp(const Layer& layer, const torch::Tensor& m, bool fast = false);
+// `routed`: the router's input already made from the residual
+// (attention_tail's r), for the fast few-token router.
 torch::Tensor routed_experts(const Weights& w, const Layer& layer, const torch::Tensor& residual, const torch::Tensor& u,
-                             bool fast = false);
+                             bool fast = false, const torch::Tensor& routed = {});
 
 // Soft-capped fp32 logits for hidden states [T, hidden] after the final norm.
 torch::Tensor logits(const Weights& w, const torch::Tensor& hidden);

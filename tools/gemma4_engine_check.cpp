@@ -235,6 +235,25 @@ int main(int argc, char** argv) {
                   << clear_same << " of " << clear << " without a near-tie), weights within " << weight_gap * 100
                   << "%, NaN row " << (nan_ok ? "contained" : "NOT CONTAINED") << ": " << (router_ok ? "agree" : "DIFFER") << "\n";
         if (!router_ok) return 1;
+
+        // The router on the attention tail's ready input (r) against router_few
+        // on the tail's residual: bit for bit, every layer, one row and nine.
+        bool routed_ok = true;
+        for (const auto& layer : weights.layers) {
+            const auto& c = weights.config;
+            for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{9}}) {
+                const auto tx = (torch::randn({rows, c.hidden}, opts) * 2.0).to(torch::kBFloat16);
+                const auto to = (torch::randn({rows, c.hidden}, opts) * 0.5).to(torch::kBFloat16);
+                const auto tail = attention_tail(tx, to, layer.post_attention_norm, layer.pre_ffw_norm, layer.pre_ffw_norm_2,
+                                                 c.rms_eps, layer.router_scale);
+                const auto [ri, rw] = router_routed(tail.r, layer.router_proj, layer.per_expert_scale, static_cast<int>(c.top_k));
+                const auto [fi, fw] = router_few(tail.x, layer.router_scale, layer.router_proj, layer.per_expert_scale,
+                                                 static_cast<int>(c.top_k), c.rms_eps);
+                routed_ok = routed_ok && torch::equal(ri, fi) && torch::equal(rw, fw);
+            }
+        }
+        std::cout << "router on the tail's input vs router_few: " << (routed_ok ? "identical" : "DIFFER") << "\n";
+        if (!routed_ok) return 1;
     }
 
     // Reference continuations first, with each step's two best log-probabilities,

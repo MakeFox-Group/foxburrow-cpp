@@ -412,6 +412,18 @@ thinking (reasoning_content plus the answer). Single stream: first token
   the summation order then depends on a matrix's height (the stacked and
   per-projection GEMVs differ). The profiler's per-kernel picture did not
   carry over to the graph-launched step.
+- Tried and reverted: the few-token experts in two launches (gate/up with
+  GeGLU; down with the slots' weighted sum), bit for bit the four. Slower
+  (159 / 144 tok/s): a warp per output row instead of per (row, slot) is 8×
+  fewer warps, and these kernels need warps, not work per warp.
+- **The split-KV merge** (`combine_kernel`): a decode step's 16 heads were
+  16-32 blocks (0.03 of a wave, 2.5% of DRAM, 11 µs a sliding layer and 58
+  µs a global one, Nsight Compute). Now 64 columns a block (64-128 blocks),
+  each part's log-sum-exp read once into shared memory, empty parts never
+  read; the same arithmetic in the same order (log-probabilities identical
+  to every digit). Decode **167 → 170 tok/s** short, **150 → 158 tok/s** at a
+  10.2K prompt.
+- Next in attention: the global layers' decode kernel (81 µs, 27% of DRAM).
 - The engine check's 4-in-flight run composes its steps by thread timing
   (prompts arrive while steps run), so a faster engine can group tokens
   differently and flip a near-tie (seen once: case 3 15/64); two reruns of

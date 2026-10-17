@@ -554,23 +554,37 @@ __global__ void __launch_bounds__(256) norm_rope_kernel(const __nv_bfloat16* __r
     }
 }
 
-// Merges the split parts of each (token, head) by their log-sum-exp.
+// Merges the split parts of each (token, head) by their log-sum-exp. A block
+// takes kCombineCols columns of one (token, head): a decode step's 16 heads
+// as one block each left the card all but idle (0.03 of a wave, 11-58 µs a
+// layer, Nsight Compute). Each part's log-sum-exp is read once, into shared
+// memory, and an empty part's output is never read. The arithmetic and its
+// order are the first version's: the maximum over every part, each kept
+// part's weight exp2(lse - max), the parts summed in order.
+constexpr int kCombineCols = 64;
+constexpr int kMaxSplits = 64;   // splits_for's cap
+
 template <int D>
-__global__ void combine_kernel(__nv_bfloat16* out, const float* part_o, const float* part_lse, int splits, int T) {
-    const int i = blockIdx.x, h = blockIdx.y;
+__global__ void __launch_bounds__(kCombineCols) combine_kernel(__nv_bfloat16* out, const float* part_o,
+                                                               const float* part_lse, int splits, int T) {
+    static_assert(D % kCombineCols == 0, "a block takes whole column groups");
+    __shared__ float lse_of[kMaxSplits], weight[kMaxSplits];
+    const int i = blockIdx.x, h = blockIdx.y, d = blockIdx.z * kCombineCols + threadIdx.x;
+    for (int s = threadIdx.x; s < splits; s += kCombineCols)
+        lse_of[s] = part_lse[(static_cast<long long>(s) * T + i) * kHeads + h];
+    __syncthreads();
     float mx = -INFINITY;
-    for (int s = 0; s < splits; ++s) mx = fmaxf(mx, part_lse[(static_cast<long long>(s) * T + i) * kHeads + h]);
-    for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        float num = 0.f, den = 0.f;
-        for (int s = 0; s < splits; ++s) {
-            const float lse = part_lse[(static_cast<long long>(s) * T + i) * kHeads + h];
-            if (lse == -INFINITY) continue;
-            const float w = exp2f(lse - mx);
-            num += w * part_o[((static_cast<long long>(s) * T + i) * kHeads + h) * D + d];
-            den += w;
-        }
-        out[(static_cast<long long>(i) * kHeads + h) * D + d] = __float2bfloat16(den > 0.f ? num / den : 0.f);
+    for (int s = 0; s < splits; ++s) mx = fmaxf(mx, lse_of[s]);
+    for (int s = threadIdx.x; s < splits; s += kCombineCols)
+        weight[s] = lse_of[s] == -INFINITY ? 0.f : exp2f(lse_of[s] - mx);
+    __syncthreads();
+    float num = 0.f, den = 0.f;
+    for (int s = 0; s < splits; ++s) {
+        if (lse_of[s] == -INFINITY) continue;
+        num += weight[s] * part_o[((static_cast<long long>(s) * T + i) * kHeads + h) * D + d];
+        den += weight[s];
     }
+    out[(static_cast<long long>(i) * kHeads + h) * D + d] = __float2bfloat16(den > 0.f ? num / den : 0.f);
 }
 
 void check_step(const AttentionStep& s, std::int64_t tokens) {
@@ -606,7 +620,7 @@ constexpr int kMaxSmem = std::max({Flash<false, 1, kSlidingDecodeN>::SMEM,
 int splits_for(std::int64_t blocks) {
     const std::int64_t target = 2 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
     if (blocks >= target) return 1;
-    return static_cast<int>(std::min<std::int64_t>(64, (target + blocks - 1) / blocks));
+    return static_cast<int>(std::min<std::int64_t>(kMaxSplits, (target + blocks - 1) / blocks));
 }
 
 template <bool kGlobal, int MT, int N>
@@ -666,8 +680,8 @@ torch::Tensor flash(const torch::Tensor& q, const torch::Tensor& pool, int group
     if (tiles.defined()) launch_flash<kGlobal, kPromptMT, kPromptN>(a, n);
     else launch_flash<kGlobal, 1, kDecodeN>(a, n);
     if (a.splits > 1) {
-        combine_kernel<D><<<dim3(static_cast<unsigned>(T), kHeads), 128, 0, at::cuda::getCurrentCUDAStream()>>>(
-            bf_mut(out), a.part_o, a.part_lse, a.splits, a.T);
+        combine_kernel<D><<<dim3(static_cast<unsigned>(T), kHeads, D / kCombineCols), kCombineCols, 0,
+                            at::cuda::getCurrentCUDAStream()>>>(bf_mut(out), a.part_o, a.part_lse, a.splits, a.T);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return out;

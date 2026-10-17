@@ -108,6 +108,13 @@ float inverse(double temperature) { return 1.f / static_cast<float>(temperature)
 std::mutex g_landing_mu;
 std::unordered_map<std::uintptr_t, Engine*> g_landing_engines;
 std::uintptr_t g_landing_next = 1;   // under g_landing_mu
+
+// A landing's argument: its engine's id above, its chunk's launch number
+// below (an id an engine's start: far fewer than 2^24 of them; 2^40
+// chunks an engine).
+constexpr int kLandingChunkBits = 40;
+constexpr std::uint64_t kLandingChunkMask = (std::uint64_t{1} << kLandingChunkBits) - 1;
+static_assert(sizeof(std::uintptr_t) == 8, "a landing's argument packs 64 bits");
 }
 
 Engine::Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineConfig config)
@@ -375,28 +382,33 @@ void Engine::launch_chunk(std::vector<Part> parts) {
     // Wakes the engine thread once the card is through the chunk (a host
     // function: no CUDA call in it). Counted as launched before it is queued,
     // so it never lands ahead of its count; one that fails to queue fails the
-    // step, whose settle_lanes makes the counts agree. A landing never takes
-    // the count past the launches: one of a chunk before that settle_lanes
-    // did not wait for (already running when a sticky error struck) cannot
-    // pass for a later chunk's. It finds its engine by id (g_landing_engines).
+    // step, whose settle_lanes makes the counts agree. It carries its chunk's
+    // launch number and counts only while that is the latest launch, the
+    // chunk in flight: one of a chunk before that settle_lanes did not wait
+    // for (already running when a sticky error struck) cannot pass for a
+    // later chunk's. It finds its engine by id (g_landing_engines).
+    std::uint64_t launch;
     {
         std::lock_guard lock(mu_);
-        ++chunks_launched_;
+        launch = ++chunks_launched_;
     }
+    const auto argument = (static_cast<std::uint64_t>(landing_id_) << kLandingChunkBits) | (launch & kLandingChunkMask);
     C10_CUDA_CHECK(cudaLaunchHostFunc(
         prompt_lane_.main->stream(),
-        [](void* id) {
+        [](void* packed) {
+            const auto value = reinterpret_cast<std::uintptr_t>(packed);
             const std::lock_guard live(g_landing_mu);
-            const auto found = g_landing_engines.find(reinterpret_cast<std::uintptr_t>(id));
+            const auto found = g_landing_engines.find(value >> kLandingChunkBits);
             if (found == g_landing_engines.end()) return;
             Engine* self = found->second;
             {
                 std::lock_guard lock(self->mu_);
-                if (self->chunks_landed_ < self->chunks_launched_) ++self->chunks_landed_;
+                if ((value & kLandingChunkMask) == (self->chunks_launched_ & kLandingChunkMask))
+                    self->chunks_landed_ = self->chunks_launched_;
             }
             self->cv_.notify_all();
         },
-        reinterpret_cast<void*>(landing_id_)));
+        reinterpret_cast<void*>(static_cast<std::uintptr_t>(argument))));
     chunk_ = std::move(chunk);
 }
 

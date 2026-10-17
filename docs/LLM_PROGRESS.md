@@ -917,15 +917,22 @@ thinking (reasoning_content plus the answer). Single stream: first token
   (the host function after a chunk) of the chunk before could set the
   "landed" flag for the next one, and the idle wait then spun until that
   chunk was done. Now two counts under the engine's lock, chunks launched
-  and landed: equal exactly when the chunk in flight has landed, and a
-  landing never takes landed past launched. The launch is counted before
-  its landing is queued; settle_lanes makes the counts agree (after a
-  sticky error a queued host function never runs). A landing already
-  running when a sticky error struck is not waited for by the stream
-  sync and could outlive its engine: it finds the engine by an id in a
-  table the engine's loop leaves under the same lock, so it finds a live
-  engine or none. Interference unchanged: three conversations 38.5 tok/s
-  during a 30K read, its first token 8.48 s.
+  and the count as of the last landing: equal exactly when the chunk in
+  flight has landed. A landing carries its chunk's launch number and
+  counts only while that chunk is the latest launched. The launch is
+  counted before its landing is queued; settle_lanes makes the counts
+  agree (after a sticky error a queued host function never runs). A
+  landing already running when a sticky error struck is not waited for
+  by the stream sync and could outlive its engine: it finds the engine by
+  an id in a table the engine's loop leaves under the same lock, so it
+  finds a live engine or none. Interference unchanged: three
+  conversations 37.6-38.5 tok/s during a 30K read, its first token 8.46 s.
+- Tried and dropped: the prompt tiles' QK^T summed over D in four
+  independent MMA chains a warp (fragments loaded first, then the four
+  MMAs), against one chain of 32 dependent MMAs. No faster: a 2048-token
+  chunk at 28,672, global 52.0 → 53.6 ms, sliding 0.848 → 0.877 ms. The
+  kernel (about 38 TFLOPS there, one 97 KB block an SM) is not held by
+  the MMAs' dependency.
 
 ## Client text that spells special tokens (2026-10-16)
 

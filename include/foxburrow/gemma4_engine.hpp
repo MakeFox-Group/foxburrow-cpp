@@ -202,11 +202,12 @@ private:
         at::cuda::CUDAEvent done;
     };
     std::optional<Chunk> chunk_;
-    // (under mu_) chunks whose landing host function was queued, and those
-    // that ran: they run in stream order, so the chunk in flight has landed
-    // exactly when the two are equal (a late one of the chunk before
-    // cannot pass for it). settle_lanes makes them agree, the landings a
-    // sticky error kept from running included.
+    // (under mu_) chunks launched (each counted before its landing host
+    // function is queued), and the count as of the last landing: the chunk
+    // in flight has landed exactly when the two are equal. A landing counts
+    // only if its chunk is the latest launched (a late one of the chunk
+    // before cannot pass for it). settle_lanes makes them agree, the
+    // landings a sticky error kept from running included.
     std::uint64_t chunks_launched_ = 0, chunks_landed_ = 0;
     std::uintptr_t landing_id_ = 0;   // this engine's id to its chunks' landings (set by loop)
     bool in_chunk(const Sequence* s) const;

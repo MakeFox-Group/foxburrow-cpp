@@ -202,7 +202,11 @@ private:
         at::cuda::CUDAEvent done;
     };
     std::optional<Chunk> chunk_;
-    bool chunk_landed_ = false;   // (under mu_) set by the host function queued after the chunk
+    // (under mu_) chunks whose landing host function was queued, and those
+    // that ran: they run in stream order, so the chunk in flight has landed
+    // exactly when the two are equal (a late one of the chunk before
+    // cannot pass for it).
+    std::uint64_t chunks_launched_ = 0, chunks_landed_ = 0;
     bool in_chunk(const Sequence* s) const;
 
     // Admission and the sequence built for an admitted request (out stays

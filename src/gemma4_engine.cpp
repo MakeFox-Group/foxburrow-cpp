@@ -343,24 +343,26 @@ void Engine::launch_chunk(std::vector<Part> parts) {
     Chunk chunk{std::move(parts), torch::Tensor(), at::cuda::CUDAEvent(cudaEventDisableTiming)};
     chunk.logits = forward(build_batch(chunk.parts), prompt_lane_);
     chunk.done.record(*prompt_lane_.main);
-    {
-        std::lock_guard lock(mu_);
-        chunk_landed_ = false;
-    }
     // Wakes the engine thread once the card is through the chunk (a host
     // function: no CUDA call in it; the lanes are settled before the engine
-    // goes, so none outlives it).
+    // goes, so none outlives it). Counted as launched only once queued, so
+    // one that failed to queue never leaves the count waiting for it. After
+    // a sticky error none runs, but no chunk launches after one either.
     C10_CUDA_CHECK(cudaLaunchHostFunc(
         prompt_lane_.main->stream(),
         [](void* engine) {
             auto* self = static_cast<Engine*>(engine);
             {
                 std::lock_guard lock(self->mu_);
-                self->chunk_landed_ = true;
+                ++self->chunks_landed_;
             }
             self->cv_.notify_all();
         },
         this));
+    {
+        std::lock_guard lock(mu_);
+        ++chunks_launched_;
+    }
     chunk_ = std::move(chunk);
 }
 
@@ -455,7 +457,7 @@ bool Engine::step() {
     if (!worked && chunk_) {
         std::unique_lock lock(mu_);
         cv_.wait_for(lock, std::chrono::milliseconds(100),
-                     [&] { return stopping_ || !incoming_.empty() || chunk_landed_; });
+                     [&] { return stopping_ || !incoming_.empty() || chunks_landed_ == chunks_launched_; });
         return true;
     }
     return worked;

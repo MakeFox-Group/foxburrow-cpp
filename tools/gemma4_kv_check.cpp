@@ -165,8 +165,12 @@ void conversations() {
         after_reply.push_back(t);
         kv.release(r.sequence);
         kv.verify();
-        // Warm: its global pages and two windows in each sliding group.
-        warm_bound += static_cast<std::int64_t>(t.size()) / 64 + 1 + 2 * 5 * (limits.window / 16);
+        // Warm: its global pages, and in each sliding group the union of the
+        // windows ending at its prompt's end and at its end.
+        const std::int64_t window = limits.window / 16;
+        const std::int64_t p_end = static_cast<std::int64_t>(lengths[c]) / 64 * 64;
+        const std::int64_t c_end = static_cast<std::int64_t>(t.size()) / 64 * 64;
+        warm_bound += static_cast<std::int64_t>(t.size()) / 64 + 1 + 5 * (window + std::min(window, (c_end - p_end) / 16));
     }
     const auto st = kv.stats();
     check(st.warm <= warm_bound, "the warm tier holds only global pages and reuse windows: " + std::to_string(st.warm)
@@ -194,6 +198,11 @@ void conversations() {
         kv.release(r.sequence);
         kv.verify();
     }
+    // The turns above were admitted and released without reading: they
+    // matched windows already warm and warmed nothing new (released inside
+    // their prompts).
+    check(kv.stats().warm <= warm_bound, "after the next turns the warm tier is unchanged in bound: "
+          + std::to_string(kv.stats().warm) + " pages, bound " + std::to_string(warm_bound));
 }
 
 // Refusals happen exactly when the pages are spoken for, and never later.

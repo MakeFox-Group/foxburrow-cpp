@@ -714,11 +714,15 @@ constexpr int kMaxSmem = std::max({Flash<false, 1, kSlidingDecodeN>::SMEM,
                                    Flash<true, 1, kGlobalDecodeN>::SMEM,
                                    Flash<true, kGlobalTileTokens, kGlobalPromptN>::SMEM});
 
-// Splits of each tile's key range so the launch fills the card about twice.
+// Splits of each tile's key range so the launch fills the card's two blocks
+// an SM (the decode kernels' shared memory allows two) once, never past it:
+// rounded up, four conversations' 32 sliding (token, head) blocks took 6
+// splits, 192 blocks for 168 places, and the 24 left over ran as a second
+// wave (the kernel took two blocks' time).
 int splits_for(std::int64_t blocks) {
     const std::int64_t target = 2 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
     if (blocks >= target) return 1;
-    return static_cast<int>(std::min<std::int64_t>(kMaxSplits, (target + blocks - 1) / blocks));
+    return static_cast<int>(std::min<std::int64_t>(kMaxSplits, target / blocks));
 }
 
 template <bool kGlobal, int MT, int N>

@@ -21,11 +21,13 @@
 // leaves stay cached and evictable, in two tiers. A prefix match needs every
 // global page below where it ends but a sliding group's pages only for the
 // window ending there, so:
-//   - warm: global pages; the sliding windows ending at a sequence's prompt
-//     end (a next turn that renders the reply differently resumes there) and
-//     at its end (a next turn that carries the reply as generated); any
-//     window a prefix match has used (a shared system prompt's). Warm stays
-//     until the page is reused;
+//   - warm: global pages; for a sequence that read its whole prompt, the
+//     sliding windows ending at its prompt's end (a next turn that renders
+//     the reply differently resumes there) and at its end (a next turn that
+//     carries the reply as generated: marked at release, so a window page
+//     passed during the reply and evicted meanwhile is gone, and that turn
+//     resumes at the prompt's end); any window a prefix match has used (a
+//     shared system prompt's). Warm stays until the page is reused;
 //   - cold, evicted first: every other sliding page (those a sequence passed
 //     inside its prompt or its reply), useful only to a branch at that point.
 // Within a tier the least recently used goes first, the deepest first among

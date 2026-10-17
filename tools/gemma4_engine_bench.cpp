@@ -124,19 +124,25 @@ int main(int argc, char** argv) {
     std::printf("%d prompts of %lld tokens read in %.1f s\n", n, static_cast<long long>(prompt_tokens),
                 std::chrono::duration<double>(Clock::now() - read0).count());
 
-    // All together: wait for every conversation to be decoding, then time.
+    // All together: wait for every conversation to be decoding, then time
+    // until the first one finishes (after that, fewer than n decode a step).
     std::vector<std::shared_ptr<GenerationStream>> streams;
     for (const auto& p : prompts) streams.push_back(submit(p, kWarmTokens + decode));
     std::vector<std::int64_t> got(static_cast<std::size_t>(n), 0), at_start;
     std::vector<bool> done(static_cast<std::size_t>(n), false);
     while (*std::min_element(got.begin(), got.end()) < kWarmTokens) {
         if (!drain(streams, got, done)) return 1;
+        if (std::find(done.begin(), done.end(), true) != done.end()) {
+            std::fprintf(stderr, "a conversation stopped within %lld tokens (an end token): no timed decode\n",
+                         static_cast<long long>(kWarmTokens));
+            return 1;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     at_start = got;
     cudaProfilerStart();
     const auto t0 = Clock::now();
-    while (std::find(done.begin(), done.end(), false) != done.end()) {
+    while (std::find(done.begin(), done.end(), true) == done.end()) {
         if (!drain(streams, got, done)) return 1;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -144,6 +150,7 @@ int main(int argc, char** argv) {
     cudaProfilerStop();
     std::int64_t tokens = 0;
     for (int i = 0; i < n; ++i) tokens += got[static_cast<std::size_t>(i)] - at_start[static_cast<std::size_t>(i)];
+    for (auto& s : streams) s->cancel();
     std::printf("%d conversations at %lld tokens: %lld tokens in %.2f s: %.1f tok/s each, %.1f in total, %.2f ms a step\n",
                 n, static_cast<long long>(prompt_tokens), static_cast<long long>(tokens), seconds,
                 static_cast<double>(tokens) / n / seconds, static_cast<double>(tokens) / seconds,

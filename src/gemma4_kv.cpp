@@ -389,10 +389,14 @@ void KvManager::release(int sequence) {
     std::lock_guard lock(mu_);
     auto& s = sequences_.at(static_cast<std::size_t>(sequence));
     if (!s.live) return;
-    // Its global pages go warm, its sliding pages cold; then the two windows
-    // a later turn can resume at go warm, wherever their pages are now: at
-    // the end of what it committed, and at its prompt's end (already warm if
-    // passed while reading, still held if the reply was short).
+    // Its global pages go warm, its sliding pages cold; then, if it read its
+    // whole prompt, the two windows a later turn can resume at go warm,
+    // wherever their pages are now: at its prompt's end (already warm if
+    // passed while reading, still held if the reply was short) and at the
+    // end of what it committed. (A window page passed during the reply was
+    // cold until now; under page pressure it may be gone, and that turn then
+    // resumes at the prompt's end.) A sequence released inside its prompt
+    // warms no window.
     for (int g = 0; g < kGroups; ++g) {
         auto& table = s.pages[static_cast<std::size_t>(g)];
         for (auto page : table)
@@ -400,9 +404,11 @@ void KvManager::release(int sequence) {
         table.clear();
     }
     const auto committed = static_cast<std::int64_t>(s.hashes.size()) * kHashBlock;
-    warm_window(s, committed / kGlobalPageTokens * kGlobalPageTokens);
     const std::int64_t prompt_end = s.prompt_tokens / kGlobalPageTokens * kGlobalPageTokens;
-    if (committed >= prompt_end) warm_window(s, prompt_end);
+    if (committed >= prompt_end) {
+        warm_window(s, prompt_end);
+        warm_window(s, committed / kGlobalPageTokens * kGlobalPageTokens);
+    }
     outstanding_ -= std::max<std::int64_t>(0, s.limit - s.charged);
     overflow_ -= std::max<std::int64_t>(0, s.charged - s.limit);
     s.live = false;

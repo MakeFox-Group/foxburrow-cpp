@@ -588,6 +588,26 @@ thinking (reasoning_content plus the answer). Single stream: first token
   length decoding together, no reference forward; the decode alone is timed
   and profiler-captured. Four at 30K: **91.0 tok/s each**, 364 in total,
   10.99 ms a step (the daemon measures 88 with its HTTP path).
+- Audit of that commit: the bench hung if a conversation stopped inside its
+  warm-up, and timed the tail where fewer than N decode (now: refuses the
+  first, stops the clock when the first conversation finishes); a sequence
+  released inside its prompt warmed the window at what it had read (now:
+  only a sequence that read its whole prompt warms its two windows); the
+  scenario's warm bound is the windows' exact union and is checked again
+  after the next turns.
+- Profile of a 4 x 30K step (10.7 ms under nsys, 431 kernels): experts 4.4
+  ms (41%; 145 µs a layer, about 680 GB/s), attention 3.0 ms (sliding 50 µs
+  a layer, global 356 µs), dense GEMVs 2.9 ms (the 4-token LM head about
+  0.8), the small kernels the rest.
+- **Decode splits never pass one wave**: the split count rounded up, so four
+  conversations' 32 sliding (token, head) blocks took 6 splits, 192 blocks
+  for the 168 places two blocks an SM give. Rounded down now. Not bit for
+  bit for two or more conversations at once (a different partition of the
+  key range: the same sums, other roundings); one conversation keeps its
+  splits. Parity unchanged (engine check: the same greedy agreement, the
+  chosen-token log-probability gaps to the reference within noise, 0.0110 →
+  0.0103 in one case). 16 at 8K, global 0.518 → 0.364 ms; 4 at 32K, sliding
+  0.050 → 0.047; the 4 x 30K step unchanged (11.0 ms).
 
 ## Client text that spells special tokens (2026-10-16)
 

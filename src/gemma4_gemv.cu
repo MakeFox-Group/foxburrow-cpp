@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace foxburrow::gemma4 {
@@ -231,12 +232,18 @@ constexpr int kTcUnit = 4;      // pairs of groups (64 columns) a stage holds: 1
 constexpr int kTcMaxWarps = 8;  // warps splitting K in a block
 
 // A stage: a unit of 16 rows (row r's 16-byte chunk c at c ^ (r % 8), so
-// ldmatrix's eight rows of a chunk fall in distinct banks) and their scale
-// words (a pair's two groups).
+// ldmatrix's eight rows of a chunk fall in distinct banks).
 struct TcStage {
     std::uint32_t w[16][8 * kTcUnit];
-    std::uint32_t s[16][kTcUnit];
 };
+
+// A warp's scale words of a tile (a pair's two groups a word): its pairs of
+// each of the 16 rows, a row at this stride (odd: the eight rows a read
+// takes fall in distinct banks).
+__host__ __device__ inline int tc_scale_stride(int pairs, int warps) {
+    const int units = (pairs + kTcUnit - 1) / kTcUnit, most = (units + warps - 1) / warps;
+    return (kTcUnit * most < pairs ? kTcUnit * most : pairs) | 1;
+}
 
 // Pair j of the word as bf16x2 (column j low, column j + 4 high), each q - 8:
 // the nibble ORed into bf16 128 (whose step is 1) is 128 + q, less 136.
@@ -271,39 +278,93 @@ inline int tc_warps(int K) {
     return 1;
 }
 
-// The dynamic shared memory of a block of `warps` with rings of S stages:
-// their rings, then their parts of a tile's sums.
-inline int tc_smem_bytes(int warps, int S, int NT) {
-    return warps * (S * static_cast<int>(sizeof(TcStage)) + NT * 4 * 32 * static_cast<int>(sizeof(float)));
+// The dynamic shared memory of a block of `warps` with rings of S stages and
+// T tiles: their rings, then their scale words (two tiles' when there are
+// more). The parts of a tile's sums reuse a warp's ring once it is done.
+inline int tc_smem_bytes(int warps, int S, int T, int K) {
+    const int buffers = T > 1 ? 2 : 1;
+    return warps * (S * static_cast<int>(sizeof(TcStage))
+                    + buffers * 16 * tc_scale_stride(K / 64, warps) * static_cast<int>(sizeof(std::uint32_t)));
 }
 
 // A block: its warps split K by units, each over the block's T row tiles (16 T
 // rows), a stage (a tile's unit) at a time through its ring of S stages
-// (S - 1 in flight while one is summed).
-template <typename Out, int NT, int T, int S>
+// (S - 1 in flight while one is summed). A tile's scale words go to a buffer
+// of the warp's: kWholeScales, all of the warp's share with the tile's first
+// stage (with one warp the tile's 16 rows' are contiguous, whole lines);
+// else each stage's own, 16 bytes a row. Each way wins somewhere: copied a
+// stage at a time the LM head's 46 MB of scales cost 91 MB of DRAM and a
+// sixth of its time, but a whole tile's before its first stage held back
+// the shapes with few blocks an SM (gate_up and o, about 0.65 µs each).
+// With more tiles than one, a tile's go to the other of two buffers, while
+// the one before is summed: safe while a tile has at least S - 1 stages
+// (the launch sees to it).
+template <typename Out, int NT, int T, int S, bool kWholeScales>
 __global__ void __launch_bounds__(32 * kTcMaxWarps) tc_gemv_kernel(const __nv_bfloat16* __restrict__ x,
                                                                    const std::uint32_t* __restrict__ packed,
                                                                    const __nv_bfloat16* __restrict__ scales,
                                                                    const GemvOut<Out> out, int M, int N, int K) {
+    static_assert(S * sizeof(TcStage) >= NT * 4 * 32 * sizeof(float), "a warp's part of a tile's sums fits its ring");
+    constexpr int kBuffers = T > 1 ? 2 : 1;
     extern __shared__ __align__(16) unsigned char tc_smem[];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = static_cast<int>(blockDim.x) / 32;
-    TcStage* ring = reinterpret_cast<TcStage*>(tc_smem) + warp * S;
-    float* part = reinterpret_cast<float*>(tc_smem + static_cast<std::size_t>(warps) * S * sizeof(TcStage));
     const int g = lane >> 2, t = lane & 3;
     const int words = K / 8, pairs = K / 64, units = (pairs + kTcUnit - 1) / kTcUnit;
     const int base = units / warps, extra = units % warps;
     const int u0 = warp * base + min(warp, extra), u1 = u0 + base + (warp < extra ? 1 : 0);
     const int items = T * (u1 - u0);
     const int row0 = blockIdx.x * 16 * T;
+    const int sstride = tc_scale_stride(pairs, warps);
+    TcStage* ring = reinterpret_cast<TcStage*>(tc_smem) + warp * S;
+    std::uint32_t* scale_buf = reinterpret_cast<std::uint32_t*>(tc_smem + static_cast<std::size_t>(warps) * S * sizeof(TcStage))
+                             + warp * kBuffers * 16 * sstride;
     const auto* scale_words = reinterpret_cast<const std::uint32_t*>(scales);
     // The stages in order: tile by tile, each tile's units. A lane copies 16
-    // bytes of rows 4c + lane / 8 (chunk lane % 8), and the scale words of
-    // rows 8c + lane / 4 (pair lane % 4); past N or past K, zeros. The next
-    // stage to issue is counted along, not divided out of its index.
-    const int chunk = lane & 7, wr = lane >> 3, sr = lane >> 2, sp = lane & 3;
-    int next = 0, next_row = row0, next_unit = u0;
+    // bytes of rows 4c + lane / 8 (chunk lane % 8); past N or past K, zeros.
+    // The next stage to issue is counted along, not divided out of its index.
+    const int chunk = lane & 7, wr = lane >> 3;
+    int next = 0, next_tile = 0, next_unit = u0;
     auto issue = [&] {
         if (next < items) {
+            const int next_row = row0 + 16 * next_tile;
+            std::uint32_t* tile_scales = scale_buf + (next_tile % kBuffers) * 16 * sstride;
+            if constexpr (kWholeScales) {
+                // The warp's `wpr` words a row from pair 4 u0: lane l copies
+                // the words l, l + 32, ... of them taken row after row.
+                if (next_unit == u0) {
+                    const int wpr = min(kTcUnit * u1, pairs) - kTcUnit * u0;
+                    const int r_step = 32 / wpr, c_step = 32 % wpr;
+                    int r = lane / wpr, c = lane % wpr;
+                    for (int f = lane; f < 16 * wpr; f += 32) {
+                        const bool valid = next_row + r < N;
+                        cp_async4(tile_scales + r * sstride + c,
+                                  valid ? scale_words + static_cast<long long>(next_row + r) * pairs + kTcUnit * u0 + c
+                                        : scale_words,
+                                  valid);
+                        r += r_step;
+                        c += c_step;
+                        if (c >= wpr) {
+                            c -= wpr;
+                            ++r;
+                        }
+                    }
+                }
+            } else {
+                // The stage's own: rows lane / 4 and lane / 4 + 8, pair lane % 4
+                // (a pair past K left alone: no stage sums it).
+                const int sr = lane >> 2, sp = lane & 3;
+                if (kTcUnit * next_unit + sp < pairs) {
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const int r = 8 * c + sr;
+                        const bool valid = next_row + r < N;
+                        cp_async4(tile_scales + r * sstride + kTcUnit * (next_unit - u0) + sp,
+                                  valid ? scale_words + static_cast<long long>(next_row + r) * pairs + kTcUnit * next_unit + sp
+                                        : scale_words,
+                                  valid);
+                    }
+                }
+            }
             TcStage& st = ring[next % S];
             const bool in_k = kTcUnit * next_unit + (chunk >> 1) < pairs;
             const std::uint32_t* src = packed + static_cast<long long>(next_row + wr) * words
@@ -314,20 +375,11 @@ __global__ void __launch_bounds__(32 * kTcMaxWarps) tc_gemv_kernel(const __nv_bf
                 const bool valid = in_k && next_row + r < N;
                 cp_async16(&st.w[r][4 * (chunk ^ (r & 7))], valid ? src + 4 * c * words : packed, valid);
             }
-            const bool s_in_k = kTcUnit * next_unit + sp < pairs;
-            const std::uint32_t* ssrc = scale_words + static_cast<long long>(next_row + sr) * pairs
-                                      + kTcUnit * next_unit + sp;
-#pragma unroll
-            for (int c = 0; c < 2; ++c) {
-                const int r = 8 * c + sr;
-                const bool valid = s_in_k && next_row + r < N;
-                cp_async4(&st.s[r][sp], valid ? ssrc + 8 * c * pairs : scale_words, valid);
-            }
         }
         ++next;
         if (++next_unit == u1) {
             next_unit = u0;
-            next_row += 16;
+            ++next_tile;
         }
     };
 #pragma unroll
@@ -370,6 +422,7 @@ __global__ void __launch_bounds__(32 * kTcMaxWarps) tc_gemv_kernel(const __nv_bf
             cp_async_wait<S - 1>();
             __syncwarp();
             const TcStage& st = ring[i % S];
+            const std::uint32_t* sc = scale_buf + (j % kBuffers) * 16 * sstride + kTcUnit * (unit - u0);
             // w[u]: rows g and g + 8, word t of each group of pair u (a pair
             // past K reads the stage's zeros, and is not summed).
             unsigned w[kTcUnit][4];
@@ -378,7 +431,7 @@ __global__ void __launch_bounds__(32 * kTcMaxWarps) tc_gemv_kernel(const __nv_bf
 #pragma unroll
             for (int u = 0; u < kTcUnit; ++u) {
                 if (kTcUnit * unit + u >= pairs) break;
-                const std::uint32_t s_a = st.s[g][u], s_b = st.s[g + 8][u];
+                const std::uint32_t s_a = sc[g * sstride + u], s_b = sc[(g + 8) * sstride + u];
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     std::uint32_t qa[4], qb[4];
@@ -404,19 +457,21 @@ __global__ void __launch_bounds__(32 * kTcMaxWarps) tc_gemv_kernel(const __nv_bf
             __syncwarp();   // (every lane has read the stage before it is refilled)
         }
     }
-    // The warps' parts, a tile at a time, added in warp order. Fragment
-    // element e of lane l is row l / 4 (e < 2) or l / 4 + 8, token
-    // 8 nt + 2 (l % 4) + e % 2.
+    // The warps' parts, a tile at a time, added in warp order; a warp's in
+    // its own ring (its copies all landed and read: the last stage waited on
+    // them, and the groups after it are empty). Fragment element e of lane l
+    // is row l / 4 (e < 2) or l / 4 + 8, token 8 nt + 2 (l % 4) + e % 2.
+    auto part = [&](int w2) { return reinterpret_cast<float*>(tc_smem + static_cast<std::size_t>(w2) * S * sizeof(TcStage)); };
 #pragma unroll
     for (int j = 0; j < T; ++j) {
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
-            for (int e = 0; e < 4; ++e) part[warp * NT * 128 + (4 * nt + e) * 32 + lane] = acc[j][nt][e];
+            for (int e = 0; e < 4; ++e) part(warp)[(4 * nt + e) * 32 + lane] = acc[j][nt][e];
         __syncthreads();
         for (int i = static_cast<int>(threadIdx.x); i < NT * 4 * 32; i += static_cast<int>(blockDim.x)) {
             float v = 0.f;
-            for (int w2 = 0; w2 < warps; ++w2) v += part[w2 * NT * 128 + i];
+            for (int w2 = 0; w2 < warps; ++w2) v += part(w2)[i];
             const int l = i & 31, e = (i >> 5) & 3, nt = i >> 7;
             const int n = row0 + 16 * j + (l >> 2) + (e < 2 ? 0 : 8), m = 8 * nt + 2 * (l & 3) + (e & 1);
             if (n >= N || m >= M) continue;
@@ -436,28 +491,36 @@ template <typename Out>
 void launch_gemv(const __nv_bfloat16* x, const std::uint32_t* packed, const __nv_bfloat16* scales,
                  const GemvOut<Out>& out, int M, int N, int K, cudaStream_t stream) {
     static_assert(kGemvMaxTokens == 16, "launch_gemv's widths end at kGemvMaxTokens");
+    const int warps = tc_warps(K);
+    // T, the row tiles a block takes, from N (it does not change a sum): four
+    // where there are thousands of blocks regardless (the LM head), else a
+    // tile a block, as many blocks as the rows give.
+    const bool wide = N >= 16 * 4 * 1024;
+    const int T = wide ? 4 : 1;
+    // One or two warps keep three stages in flight, more keep one each (a
+    // block within the 48 KB of shared memory a launch has unasked); with
+    // several tiles a block, three only where a tile has at least three
+    // stages (its scale buffers' condition).
+    const bool deep = warps <= 2 && (T == 1 || (K / 64 + kTcUnit - 1) / kTcUnit / warps >= 3);
+    const int S = deep ? 4 : 2;
     if (M >= 2 && K % 64 == 0 && reinterpret_cast<std::uintptr_t>(packed) % 16 == 0
-        && reinterpret_cast<std::uintptr_t>(scales) % 4 == 0 && reinterpret_cast<std::uintptr_t>(x) % 16 == 0) {
-        const int warps = tc_warps(K);
-        // T, the row tiles a block takes, from N (it does not change a sum):
-        // four where there are thousands of blocks regardless (the LM head),
-        // else a tile a block, as many blocks as the rows give.
-        const bool wide = N >= 16 * 4 * 1024;
-        const int T = wide ? 4 : 1;
+        && reinterpret_cast<std::uintptr_t>(scales) % 4 == 0 && reinterpret_cast<std::uintptr_t>(x) % 16 == 0
+        && tc_smem_bytes(warps, S, T, K) <= 48 * 1024) {   // (more: a K past this model's, the scalar kernel)
         const dim3 tc_grid(static_cast<unsigned>((N + 16 * T - 1) / (16 * T))), tc_block(32 * warps);
-        // One or two warps keep three stages in flight, more keep one each
-        // (a block within the 48 KB of shared memory a launch has unasked).
-        const bool deep = warps <= 2;
-        auto launch = [&](auto kernel, int S, int NT) {
-            kernel<<<tc_grid, tc_block, tc_smem_bytes(warps, S, NT), stream>>>(x, packed, scales, out, M, N, K);
+        auto launch = [&](auto kernel) {
+            kernel<<<tc_grid, tc_block, tc_smem_bytes(warps, S, T, K), stream>>>(x, packed, scales, out, M, N, K);
         };
-        if (M <= 8) {
-            if (wide) deep ? launch(tc_gemv_kernel<Out, 1, 4, 4>, 4, 1) : launch(tc_gemv_kernel<Out, 1, 4, 2>, 2, 1);
-            else deep ? launch(tc_gemv_kernel<Out, 1, 1, 4>, 4, 1) : launch(tc_gemv_kernel<Out, 1, 1, 2>, 2, 1);
-        } else {
-            if (wide) deep ? launch(tc_gemv_kernel<Out, 2, 4, 4>, 4, 2) : launch(tc_gemv_kernel<Out, 2, 4, 2>, 2, 2);
-            else deep ? launch(tc_gemv_kernel<Out, 2, 1, 4>, 4, 2) : launch(tc_gemv_kernel<Out, 2, 1, 2>, 2, 2);
-        }
+        // Whole tiles' scales where they won (measured, 4 tokens): the LM
+        // head 603 → 572 µs, qkv 22.9 → 22.2; a stage's own elsewhere.
+        const bool whole = wide || N >= 8192;
+        auto pick = [&](auto nt) {
+            constexpr int NT = decltype(nt)::value;
+            if (wide) deep ? launch(tc_gemv_kernel<Out, NT, 4, 4, true>) : launch(tc_gemv_kernel<Out, NT, 4, 2, true>);
+            else if (whole) deep ? launch(tc_gemv_kernel<Out, NT, 1, 4, true>) : launch(tc_gemv_kernel<Out, NT, 1, 2, true>);
+            else deep ? launch(tc_gemv_kernel<Out, NT, 1, 4, false>) : launch(tc_gemv_kernel<Out, NT, 1, 2, false>);
+        };
+        if (M <= 8) pick(std::integral_constant<int, 1>{});
+        else pick(std::integral_constant<int, 2>{});
         return;
     }
     const dim3 grid(static_cast<unsigned>((N + kWarps - 1) / kWarps)), block(32 * kWarps);

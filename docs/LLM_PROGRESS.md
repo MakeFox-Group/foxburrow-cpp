@@ -736,6 +736,19 @@ thinking (reasoning_content plus the answer). Single stream: first token
   thinking and calls in their order). The filter also cut at the first
   stop string in the list that matched, not the earliest in the text: now
   the earliest.
+- **The tensor-core GEMV's scales a tile at a time where that wins.**
+  Copied with each stage (16 bytes a row), the LM head's 46 MB of scales
+  cost 91 MB of DRAM (the kernel with its scale reads cut: 456 MB, 514 µs;
+  with them 547 MB, 603 µs). A tile's whole share at once (one warp: the
+  tile's rows contiguous, whole lines) reads them once (509 MB) but holds
+  the first stage back, which cost the shapes with few blocks an SM about
+  0.65 µs each (gate_up, o); an L2 prefetch of the tile's scales beside
+  the per-stage copies helped the LM head less (592 µs) and the others
+  not at all. So the LM head and qkv (N ≥ 8192) take a tile's at once,
+  the rest a stage's own: the LM head 603 → 576 µs, qkv 22.9 → 22.2, the
+  others unchanged. The partial sums reuse a warp's ring; a K whose block
+  would pass 48 KB of shared memory takes the scalar kernel. 4 x 30K
+  **9.74 → 9.67 ms a step, 103.4 tok/s each**.
 
 ## Client text that spells special tokens (2026-10-16)
 

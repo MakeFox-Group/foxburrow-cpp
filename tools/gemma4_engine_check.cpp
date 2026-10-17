@@ -159,8 +159,9 @@ int main(int argc, char** argv) {
             measure(weights.embed.packed.narrow(0, 0, 16384), weights.embed.scales.narrow(0, 0, 16384));
             // The whole LM head launches wide (four row tiles a block), its
             // 16,384-row slices one tile a block; neither changes a sum, so
-            // each row must match. Rows ending inside a tile (16,389 one tile
-            // a block, 65,541 four) must match the same rows of the whole.
+            // each row must match. Rows ending inside a tile (4,100 one tile
+            // a block with each stage's scales, 16,389 with a tile's at once,
+            // 65,541 four tiles a block) must match the same rows of the whole.
             bool tiles_same = true;
             const auto& E = weights.embed;
             const std::int64_t rows = E.packed.size(0);
@@ -172,7 +173,7 @@ int main(int argc, char** argv) {
                     tiles_same = tiles_same && torch::equal(y, whole.narrow(1, r, n));
                 };
                 for (std::int64_t r = 0; r < rows; r += 16384) same(r, std::min<std::int64_t>(16384, rows - r));
-                for (const std::int64_t n : {std::int64_t{16389}, std::int64_t{65541}}) same(0, n);
+                for (const std::int64_t n : {std::int64_t{4100}, std::int64_t{16389}, std::int64_t{65541}}) same(0, n);
             }
             // (std::max passes over a NaN: one anywhere, or an infinity, fails
             // the check here.)

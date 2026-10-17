@@ -385,9 +385,13 @@ thinking (reasoning_content plus the answer). Single stream: first token
   (about 194 launches, 12 µs each), expert GEMVs 1.51 ms (60), attention
   0.99 ms (flash + combine), tails 0.56 ms, router 0.40 ms, the rest about
   0.9 ms. The GEMVs are 57% of the step and their launches are small.
+- Tried and reverted: four weight words in flight a lane in both GEMVs
+  (loaded before use, the same order of sums, bit for bit the same).
+  Measured no faster: 160.3 tok/s short (160.1 before), the 4-in-flight run
+  2.96 s (2.91). With the 16-byte loads tried earlier, the GEMV's time is not
+  its load issue rate.
 - Next: q, k and v (q and k on the global layers) as one GEMV launch over
-  their stacked rows, and the dense MLP's gate and up likewise; then the
-  GEMV's bandwidth per launch.
+  their stacked rows, and the dense MLP's gate and up likewise.
 
 ## Client text that spells special tokens (2026-10-16)
 

@@ -475,6 +475,12 @@ thinking (reasoning_content plus the answer). Single stream: first token
   differently and flip a near-tie (seen once: case 3 15/64); two reruns of
   the same binary reproduce the baseline exactly (log-probabilities to every
   digit). Not a change in the arithmetic.
+- Audit of the prologue: a global layer has no k_norm, so the shortcut asks
+  for a bf16 k_norm only on a sliding layer; comments corrected.
+- Tried and reverted: the one-token LM head (262,144 rows) with x held in
+  registers, eight rows a warp. Bit for bit the many-token GEMV, but 168
+  registers a thread: decode **205 → 182 tok/s** short, 187 → 166 at a 10.2K
+  prompt.
 
 ## Client text that spells special tokens (2026-10-16)
 

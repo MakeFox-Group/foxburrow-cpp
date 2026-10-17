@@ -521,12 +521,10 @@ __device__ __forceinline__ float norm_block_sum(float value, float* red) {
     return red[0];
 }
 
-// out = RoPE(bf16(x / rms(x) * w)) as ops::rope computes it: fp32 angle
-// pos * inv_freq, x * cos + rotate_half(x) * sin with each product rounded,
-// one bf16 rounding at the end. 256 threads, D / 256 elements each.
-//
 // One head row of D in a 256-thread block: x / rms(x) (times w if given),
-// rounded to bf16, then RoPE at `pos` if `rotate`, into dst (D contiguous).
+// rounded to bf16, then, if `rotate`, RoPE at `pos` as ops::rope computes it
+// (fp32 angle pos * inv_freq, x * cos + rotate_half(x) * sin with each
+// product rounded, one bf16 rounding at the end), into dst (D contiguous).
 // The norm sums as the fused norm kernels do (256 threads, the shared block
 // sum; the narrow RMSNorm reproduces that sum): without w and rotation it is
 // rms_norm's row bit for bit. Every kernel that norms a head row calls this.
@@ -586,7 +584,8 @@ __global__ void __launch_bounds__(256) norm_rope_kernel(const __nv_bfloat16* __r
 // where write_sliding_kernel / write_global_kernel write them:
 //   sliding: k heads normed (k_norm) and rotated, v heads normed (no weight);
 //   global:  n = t / rms(t) per head (no weight, no RoPE: keys form at read).
-// What norm_rope, rms_norm and the write kernels did as four launches.
+// What norm_rope, rms_norm and the write kernels did as four launches (three
+// on a global layer).
 template <bool kGlobal>
 __global__ void __launch_bounds__(256) prologue_kernel(
     const __nv_bfloat16* __restrict__ qp, const __nv_bfloat16* __restrict__ kp, const __nv_bfloat16* __restrict__ vp,

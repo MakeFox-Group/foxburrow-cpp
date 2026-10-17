@@ -608,7 +608,8 @@ torch::Tensor Engine::forward(const StepBatch& b) {
         // q's norm and RoPE and the step's keys and values into the pool in one
         // launch (sliding_prologue / global_prologue), bit for bit the four below.
         torch::Tensor q;
-        if (stacked && L.q_norm.scalar_type() == torch::kBFloat16 && L.k_norm.scalar_type() == torch::kBFloat16) {
+        if (stacked && L.q_norm.scalar_type() == torch::kBFloat16
+            && (L.global || L.k_norm.scalar_type() == torch::kBFloat16)) {
             q = L.global ? global_prologue(qp, kp, L.q_norm, b.positions64, inv, c.rms_eps, pool_, slot.slot, b.attention)
                          : sliding_prologue(qp, kp, vp, L.q_norm, L.k_norm, b.positions64, inv, c.rms_eps, pool_,
                                             slot.group, slot.slot, b.attention);

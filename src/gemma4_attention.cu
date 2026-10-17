@@ -359,12 +359,17 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
         __syncthreads();
         if constexpr (kGlobal) {
             // K = RoPE(n * k_norm), rotate_half pairing d with d + 256; V is n itself.
-            // Keys fastest: only the first pairs rotate (proportional RoPE), and
-            // pair-fastest gave them, all 16 keys' sines, to the first two warps
-            // alone while six waited (Nsight Compute: 8x the sliding kernel's
-            // instructions, 57 us a layer). Each element is computed as before.
+            // Only the first pairs rotate (proportional RoPE): pair-fastest gave
+            // them, all 16 keys' sines, to the first two warps alone while six
+            // waited (Nsight Compute: 8x the sliding kernel's instructions, 57
+            // us a layer). Here a warp takes 8 keys (the swizzle's 8 distinct
+            // rows: no bank conflict) by 4 consecutive pairs (never split
+            // between rotating and not), and every thread meets both kinds.
+            // Each element is computed as before.
+            static_assert(N % 8 == 0, "keys go 8 to a warp step");
             for (int e = tid; e < N * (D / 2); e += F::THREADS) {
-                const int j = e % N, p = e / N;
+                const int rest = e / 8;
+                const int j = rest / (D / 2) * 8 + e % 8, p = rest % (D / 2);
                 const float x = __bfloat162float(sv[swz<D>(j, p)]) * __bfloat162float(a.k_norm[p]);
                 const float y = __bfloat162float(sv[swz<D>(j, p + D / 2)]) * __bfloat162float(a.k_norm[p + D / 2]);
                 float kx = x, ky = y;

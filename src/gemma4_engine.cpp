@@ -605,21 +605,36 @@ torch::Tensor Engine::forward(const StepBatch& b) {
             const auto a = attention_tail(x.contiguous(), o.contiguous(), L.post_attention_norm, L.pre_ffw_norm,
                                           L.pre_ffw_norm_2, c.rms_eps);
             // The experts on their own stream while the dense MLP runs on this
-            // one (see expert_stream_). Every tensor either stream reads lives
-            // past the join, so no block of it is handed back to a stream
-            // that might still be using it.
+            // one (see expert_stream_). What keeps the caching allocator safe:
+            // the inputs the experts read (a.x, a.u) are this stream's and are
+            // freed only after the join; the experts' own blocks (their output
+            // included, freed here after the feed-forward tail reads it) go back
+            // to the expert stream, whose next allocation comes after the next
+            // fork, which waits for everything this stream has queued. Expert
+            // work that does not start with a fork would break that.
             torch::Tensor dense, experts;
             if (expert_stream_ && l < expert_fork_.size()) {
                 const auto main = at::cuda::getCurrentCUDAStream();
                 expert_fork_[l].record(main);
                 expert_fork_[l].block(*expert_stream_);
+                // (joined on the way out even if a step throws: a capture with
+                // an unjoined stream cannot end cleanly)
+                struct Join {
+                    at::cuda::CUDAEvent& event;
+                    c10::cuda::CUDAStream from, into;
+                    ~Join() {
+                        try {
+                            event.record(from);
+                            event.block(into);
+                        } catch (...) {
+                        }
+                    }
+                } join{expert_join_[l], *expert_stream_, main};
                 {
                     const c10::cuda::CUDAStreamGuard on_experts(*expert_stream_);
                     experts = ops::routed_experts(w_, L, a.x, a.u, true);
                 }
                 dense = ops::dense_mlp(L, a.m, true);
-                expert_join_[l].record(*expert_stream_);
-                expert_join_[l].block(main);
             } else {
                 dense = ops::dense_mlp(L, a.m, true);
                 experts = ops::routed_experts(w_, L, a.x, a.u, true);

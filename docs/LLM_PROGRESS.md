@@ -432,6 +432,14 @@ thinking (reasoning_content plus the answer). Single stream: first token
   under-filled on one token. Same kernels, same inputs: log-probabilities
   identical to every digit. Decode **171 → 180-184 tok/s** short, **158 → 170
   tok/s** at a 10.2K prompt; first token at 10.2K 2.09 → 2.02 s.
+- The decode graph still holds cuBLAS GEMMs: layers 11-22's o_proj are
+  stored dense (bf16) in this checkpoint, about 322 MB a token (a quarter of
+  all weight bytes) through a one-token GEMM (Kernel2, ~70 µs a global
+  layer). Checked whether their int4 form would be exact: at most 79 of
+  720,896 groups dequantise to the stored bf16. These are the layers the
+  heretic edit changed, off the QAT grid; converting them would change the
+  model, so they stay dense. (quantize_q4_0_grid's "on grid" is a 6%
+  tolerance, not equality: exactness has to be checked by dequantising.)
 - The engine check's 4-in-flight run composes its steps by thread timing
   (prompts arrive while steps run), so a faster engine can group tokens
   differently and flip a near-tie (seen once: case 3 15/64); two reruns of

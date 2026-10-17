@@ -570,13 +570,11 @@ torch::Tensor Engine::forward(const StepBatch& b) {
         const auto h = next_h.defined() ? next_h : ops::rms_norm(x, L.input_norm, c.rms_eps);
         // q, k and v of few tokens in one launch over their stacked rows.
         torch::Tensor qp, kp, vp;
-        if (L.qkv.int4() && h.is_cuda() && T >= 1 && T <= kGemvMaxTokens) {
-            auto parts = int4_gemv_split(h.contiguous(), L.qkv.packed, L.qkv.scales,
-                                         L.global ? std::vector<std::int64_t>{L.q.out, L.k.out}
-                                                  : std::vector<std::int64_t>{L.q.out, L.k.out, L.v.out});
-            qp = std::move(parts[0]);
-            kp = std::move(parts[1]);
-            if (!L.global) vp = std::move(parts[2]);
+        if (auto parts = ops::linear_parts(h, L.qkv, L.global ? std::vector<std::int64_t>{L.q.out, L.k.out}
+                                                              : std::vector<std::int64_t>{L.q.out, L.k.out, L.v.out})) {
+            qp = std::move((*parts)[0]);
+            kp = std::move((*parts)[1]);
+            if (!L.global) vp = std::move((*parts)[2]);
         } else {
             qp = ops::linear(h, L.q, true);
             kp = ops::linear(h, L.k, true);

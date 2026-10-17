@@ -36,8 +36,10 @@ inline constexpr std::size_t kGemvMaxParts = 3;
 std::vector<torch::Tensor> int4_gemv_split(const torch::Tensor& x, const torch::Tensor& packed,
                                            const torch::Tensor& scales, const std::vector<std::int64_t>& sizes);
 
-// bf16 GELU-tanh(gate) * up in one launch: bit for bit
-// torch::gelu(gate, "tanh") * up on bf16 tensors of one shape.
+// bf16 GELU-tanh(gate) * up in one launch, written as ATen's GELU kernel
+// and the bf16 product of torch::gelu(gate, "tanh") * up. Identical bits
+// depend also on how each was compiled (FMA contraction), so they are
+// checked, by gemma4_engine_check, not assumed.
 torch::Tensor gelu_tanh_mul(const torch::Tensor& gate, const torch::Tensor& up);
 
 // The routed experts of one layer for few tokens, without leaving the card:

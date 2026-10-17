@@ -263,7 +263,17 @@ Weights load_gemma4_weights_direct(const std::filesystem::path& dir, torch::Devi
                 ++expert_parts[layer];
                 continue;
             }
-            t.emplace(name, file->materialize(key).to(device));
+            // The projections held stacked (q, k, v; gate, up: see Layer) wait
+            // on the host, copied out of the shard, until their stack is built
+            // below: each stack reaches the card in one piece, and no freed
+            // projection is left as a gap between the tensors that stay.
+            const bool stacked_later = name.rfind("layers.", 0) == 0
+                && (name.find(".self_attn.q_proj.weight_") != std::string::npos
+                    || name.find(".self_attn.k_proj.weight_") != std::string::npos
+                    || name.find(".self_attn.v_proj.weight_") != std::string::npos
+                    || name.find(".mlp.gate_proj.weight_") != std::string::npos
+                    || name.find(".mlp.up_proj.weight_") != std::string::npos);
+            t.emplace(name, stacked_later ? file->materialize(key).clone() : file->materialize(key).to(device));
         }
     }
     for (std::size_t l = 0; l < w.layers.size(); ++l) {
@@ -304,10 +314,20 @@ Weights load_gemma4_weights_direct(const std::filesystem::path& dir, torch::Devi
         L.up = take_linear(t, p + "mlp.up_proj", c.dense_intermediate, H);
         L.down = take_linear(t, p + "mlp.down_proj", H, c.dense_intermediate);
         // (q, k, v and gate, up each read one input: held stacked, see Layer)
-        const auto stack = [](std::initializer_list<Linear*> parts) {
+        // (their int4 tensors are still on the host: stacked there, then moved
+        // to the card once; a set not all int4 is moved part by part)
+        const auto stack = [&device](std::initializer_list<Linear*> parts) {
             Linear s;
-            for (const auto* l : parts)
-                if (!l->int4()) return s;
+            bool all_int4 = true;
+            for (const auto* l : parts) all_int4 = all_int4 && l->int4();
+            if (!all_int4) {
+                for (auto* l : parts) {
+                    if (!l->int4()) continue;
+                    l->packed = l->packed.to(device);
+                    l->scales = l->scales.to(device);
+                }
+                return s;
+            }
             std::vector<torch::Tensor> packed, scales;
             for (const auto* l : parts) {
                 packed.push_back(l->packed);
@@ -315,8 +335,8 @@ Weights load_gemma4_weights_direct(const std::filesystem::path& dir, torch::Devi
                 s.out += l->out;
             }
             s.in = (*parts.begin())->in;
-            s.packed = torch::cat(packed, 0);
-            s.scales = torch::cat(scales, 0);
+            s.packed = torch::cat(packed, 0).to(device);
+            s.scales = torch::cat(scales, 0).to(device);
             std::int64_t row = 0;
             for (auto* l : parts) {
                 l->packed = s.packed.narrow(0, row, l->out);
@@ -514,12 +534,31 @@ torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tens
     return out.to(residual.scalar_type());
 }
 
+std::optional<std::vector<torch::Tensor>> linear_parts(const torch::Tensor& x, const Linear& stacked,
+                                                       const std::vector<std::int64_t>& sizes) {
+    if (!stacked.int4() || !x.is_cuda() || x.dim() != 2 || x.size(0) < 1 || x.size(0) > kGemvChunkTokens)
+        return std::nullopt;
+    const auto xc = x.contiguous();
+    if (xc.size(0) <= kGemvMaxTokens) return int4_gemv_split(xc, stacked.packed, stacked.scales, sizes);
+    // (in slices of kGemvMaxTokens rows, as linear does, each part joined)
+    std::vector<std::vector<torch::Tensor>> slices(sizes.size());
+    for (std::int64_t r = 0; r < xc.size(0); r += kGemvMaxTokens) {
+        auto parts = int4_gemv_split(xc.narrow(0, r, std::min(kGemvMaxTokens, xc.size(0) - r)), stacked.packed,
+                                     stacked.scales, sizes);
+        for (std::size_t p = 0; p < parts.size(); ++p) slices[p].push_back(std::move(parts[p]));
+    }
+    std::vector<torch::Tensor> out;
+    for (auto& s : slices) out.push_back(torch::cat(s, 0));
+    return out;
+}
+
 torch::Tensor dense_mlp(const Layer& L, const torch::Tensor& m, bool fast) {
     // Few tokens on the card: gate and up in one launch over their stacked
-    // rows, GELU times up in one more (both bit for bit the ops below).
-    if (fast && L.gate_up.int4() && m.is_cuda() && m.dim() == 2 && m.size(0) >= 1 && m.size(0) <= kGemvMaxTokens) {
-        const auto parts = int4_gemv_split(m.contiguous(), L.gate_up.packed, L.gate_up.scales, {L.gate.out, L.up.out});
-        return linear(gelu_tanh_mul(parts[0], parts[1]), L.down, fast);
+    // rows, GELU times up in one more (matching the ops below: the engine
+    // check compares them bit for bit).
+    if (fast) {
+        if (const auto parts = linear_parts(m, L.gate_up, {L.gate.out, L.up.out}))
+            return linear(gelu_tanh_mul((*parts)[0], (*parts)[1]), L.down, fast);
     }
     return linear(torch::gelu(linear(m, L.gate, fast), "tanh") * linear(m, L.up, fast), L.down, fast);
 }

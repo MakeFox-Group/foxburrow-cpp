@@ -38,13 +38,24 @@ __device__ __forceinline__ float nibble_minus_8(std::uint32_t w) {
     else return __fmaf_rn(m, 1.f / static_cast<float>(1 << B), -(static_cast<float>(1 << (23 - B)) + 8.f));
 }
 
-// The 8 int4 weights of one packed int32 (nibble n at bits 4n, stored q+8)
-// against 8 bf16 activations.
-__device__ __forceinline__ float dot8(std::uint32_t w, const uint4 xv) {
+// The 8 int4 weights of one packed int32 (nibble n at bits 4n, stored q+8),
+// each q - 8, into q[n].
+__device__ __forceinline__ void unpack8(std::uint32_t w, float (&q)[8]) {
+    const std::uint32_t hi = w >> 16;   // nibbles 4-7, now at bits 0-15
+    q[0] = nibble_minus_8<0>(w);
+    q[1] = nibble_minus_8<4>(w);
+    q[2] = nibble_minus_8<8>(w);
+    q[3] = nibble_minus_8<12>(w);
+    q[4] = nibble_minus_8<0>(hi);
+    q[5] = nibble_minus_8<4>(hi);
+    q[6] = nibble_minus_8<8>(hi);
+    q[7] = nibble_minus_8<12>(hi);
+}
+
+// Unpacked weights against 8 bf16 activations: the one sum every GEMV makes
+// of a word, so a word unpacked once serves every token alike.
+__device__ __forceinline__ float dot8(const float (&q)[8], const uint4 xv) {
     const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-    const std::uint32_t hi = w >> 16;   // nibbles 4-7, at bits 0-12
-    const float q[8] = {nibble_minus_8<0>(w),  nibble_minus_8<4>(w),  nibble_minus_8<8>(w),  nibble_minus_8<12>(w),
-                        nibble_minus_8<0>(hi), nibble_minus_8<4>(hi), nibble_minus_8<8>(hi), nibble_minus_8<12>(hi)};
     float s = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -53,6 +64,12 @@ __device__ __forceinline__ float dot8(std::uint32_t w, const uint4 xv) {
         s += q[2 * j + 1] * xf.y;
     }
     return s;
+}
+
+__device__ __forceinline__ float dot8(std::uint32_t w, const uint4 xv) {
+    float q[8];
+    unpack8(w, q);
+    return dot8(q, xv);
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -108,12 +125,18 @@ __global__ void gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint
         for (int u = 0; u < kAhead; ++u) {
             const int i = i0 + 32 * u;
             if (i >= words) break;
-            acc[0] += s[u] * dot8(w[u], x0[u]);
+            // The word unpacked once for every token (unpacked per token, a
+            // four-token launch took twice a one-token one's time). Tokens
+            // past M sum zeros into accumulators never stored: no branch
+            // between a word's loads.
+            float q[8];
+            unpack8(w[u], q);
+            acc[0] += s[u] * dot8(q, x0[u]);
 #pragma unroll
             for (int m = 1; m < MT; ++m) {
-                if (m >= M) break;
-                const uint4 xv = *reinterpret_cast<const uint4*>(x + static_cast<long long>(m) * K + 8 * i);
-                acc[m] += s[u] * dot8(w[u], xv);
+                const uint4 xv = m < M ? *reinterpret_cast<const uint4*>(x + static_cast<long long>(m) * K + 8 * i)
+                                       : make_uint4(0, 0, 0, 0);
+                acc[m] += s[u] * dot8(q, xv);
             }
         }
     }
@@ -269,28 +292,65 @@ __global__ void __launch_bounds__(128) expert_gate_up_geglu_kernel(const __nv_bf
         h[static_cast<long long>(pair) * I + ii] = geglu(rows[2 * threadIdx.x], rows[2 * threadIdx.x + 1]);
 }
 
-// Output row n of token t: warp j takes slot j (its expert's down row n
-// against that slot's h) times the slot's weight, a product rounded as the
-// per-pair kernel stores it; the slots add in order.
+// Output rows [n0, n0 + kDownRows) of token t: warp j takes slot j, its
+// expert's down rows against that slot's h, times the slot's weight (each
+// product rounded as the per-pair kernel stores it); the slots add in order.
+// The warp holds h in registers for all its rows and loads every row's
+// weights before summing any: a block a row re-read the slot's expert and h
+// for three weight words a lane. Each row sums as expert_row_sum does (a
+// lane's words in order, the warp's shuffle tree).
+constexpr int kDownRows = 4;
+constexpr int kDownMaxWords = 4;   // weight words a lane a row: an intermediate of at most 1024
+
 __global__ void __launch_bounds__(32 * kExpertMaxTopK) expert_down_slots_kernel(
     const __nv_bfloat16* __restrict__ h, int top_k, const std::int64_t* __restrict__ experts,
     const float* __restrict__ weights, const std::uint32_t* __restrict__ packed, const __nv_bfloat16* __restrict__ scales,
     int H, int K, __nv_bfloat16* __restrict__ out) {
-    __shared__ float part[kExpertMaxTopK];
+    __shared__ float part[kExpertMaxTopK][kDownRows];
     const int lane = threadIdx.x & 31, j = threadIdx.x >> 5;
-    const int n = blockIdx.x, t = blockIdx.y;
+    const int n0 = blockIdx.x * kDownRows, t = blockIdx.y;
+    const int words = K / 8;
     if (j < top_k) {
         const long long pair = static_cast<long long>(t) * top_k + j;
-        const long long row = experts[pair] * H + n;
-        const int words = K / 8;
-        const float acc = expert_row_sum(packed + row * words, scales + row * (K / 32), h + pair * K, words, lane);
-        if (lane == 0) part[j] = __fmul_rn(acc, weights[pair]);
+        const long long row0 = experts[pair] * H + n0;
+        const __nv_bfloat16* hrow = h + pair * K;
+        uint4 xv[kDownMaxWords];
+#pragma unroll
+        for (int u = 0; u < kDownMaxWords; ++u) {
+            const int i = lane + 32 * u;
+            xv[u] = i < words ? *reinterpret_cast<const uint4*>(hrow + 8 * i) : make_uint4(0, 0, 0, 0);
+        }
+        std::uint32_t w[kDownRows][kDownMaxWords];
+        float s[kDownRows][kDownMaxWords];
+#pragma unroll
+        for (int r = 0; r < kDownRows; ++r) {
+#pragma unroll
+            for (int u = 0; u < kDownMaxWords; ++u) {
+                const int i = lane + 32 * u;
+                const bool in = n0 + r < H && i < words;
+                w[r][u] = in ? packed[(row0 + r) * words + i] : 0u;
+                s[r][u] = in ? __bfloat162float(scales[(row0 + r) * (K / 32) + (i >> 2)]) : 0.f;
+            }
+        }
+        const float wt = weights[pair];
+#pragma unroll
+        for (int r = 0; r < kDownRows; ++r) {
+            float acc = 0.f;
+#pragma unroll
+            for (int u = 0; u < kDownMaxWords; ++u) {
+                if (lane + 32 * u >= words) break;
+                acc += s[r][u] * dot8(w[r][u], xv[u]);
+            }
+            acc = warp_sum(acc);
+            if (lane == 0) part[j][r] = __fmul_rn(acc, wt);
+        }
     }
     __syncthreads();
-    if (threadIdx.x != 0) return;
+    const int r = static_cast<int>(threadIdx.x);
+    if (r >= kDownRows || n0 + r >= H) return;
     float s = 0.f;
-    for (int k = 0; k < top_k; ++k) s += part[k];
-    out[static_cast<long long>(t) * H + n] = __float2bfloat16(s);
+    for (int k = 0; k < top_k; ++k) s += part[k][r];
+    out[static_cast<long long>(t) * H + n0 + r] = __float2bfloat16(s);
 }
 
 // out[t, c] = sum over the token's slots of the scaled expert outputs.
@@ -761,6 +821,7 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
     const auto shape = check_experts(x, experts, weights, gate_up_packed, gate_up_scales, down_packed, down_scales);
     const auto M = shape.M, H = shape.H, top_k = shape.top_k, I = shape.I;
     require(top_k >= 1 && top_k <= kExpertMaxTopK, "top_k out of range");
+    require(I / 8 <= 32 * kDownMaxWords, "expert intermediate wider than the down kernel holds");
     const auto pairs = M * top_k;
     auto out = torch::empty({M, H}, x.options());
     if (M == 0) return out;
@@ -771,7 +832,8 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
         bf(x), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), u32(gate_up_packed), bf(gate_up_scales),
         static_cast<int>(I), static_cast<int>(H), bf_mut(h));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    expert_down_slots_kernel<<<dim3(static_cast<unsigned>(H), static_cast<unsigned>(M)), 32 * kExpertMaxTopK, 0, stream>>>(
+    expert_down_slots_kernel<<<dim3(static_cast<unsigned>((H + kDownRows - 1) / kDownRows), static_cast<unsigned>(M)),
+                               32 * kExpertMaxTopK, 0, stream>>>(
         bf(h), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), weights.data_ptr<float>(), u32(down_packed),
         bf(down_scales), static_cast<int>(H), static_cast<int>(I), bf_mut(out));
     C10_CUDA_KERNEL_LAUNCH_CHECK();

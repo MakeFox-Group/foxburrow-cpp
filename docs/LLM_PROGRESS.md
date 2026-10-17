@@ -505,6 +505,32 @@ thinking (reasoning_content plus the answer). Single stream: first token
   after each block sum's barrier, a cold DRAM round trip a phase. Same
   arithmetic (engine check). With the GEMVs: decode **205 → 213 tok/s**
   short, **187 → 195 tok/s** at a 10.2K prompt.
+- Audit of that commit: no defect in the kernels. Fixed: the bench graph now
+  launches every copy it cycles through (24 launches left small shapes'
+  copies to L2 on a large-L2 card); the one-hot step also covers an expert's
+  down width (K = 704, a part-filled pass) and the stacked GEMV, compares
+  the fp32 output with scale * (q - 8) in fp32 (not after bf16 rounding),
+  and appends 16 rows of one value each: real weights do not hold all
+  sixteen values in every column (the coverage assert found one). One-hot
+  inputs check the values, not the summation order.
+- **A word unpacked once for all tokens**: the multi-token GEMV unpacked each
+  weight word again for every token (four tokens took 1.6-2x one token's
+  time); tokens past M now sum zeros, so there is no branch between a word's
+  loads. qkv at 4 tokens 30.9 → 28.3 µs, o 22.8 → 18.8.
+- **Expert down rows four a block**: a warp a slot keeps its h in registers
+  for the block's four rows and loads every row's weights first (one row a
+  block re-read the expert id and h for three words a lane). Bit for bit the
+  four-launch reference. Experts at 2 tokens 80.7 → 76.3 µs; 1 token
+  unchanged.
+- **The owner's workload is 3-4 conversations in parallel at 32-64K** (prod,
+  30 days: 42,465 calls, peak 9 a minute; session history p50 1.8K, p95
+  21.6K, p99 49K, plus 2.6K of fixed prompt). First measurement
+  (`bench_parallel.py`, four distinct 19-29K prompts at once): about **86
+  tok/s each**, vLLM's 113 each having been measured at an unrecorded
+  (likely short) context. The bandwidth ceiling there: four conversations
+  route to about 29 distinct experts a layer (2.9 GB a step), plus 0.55 GB
+  of bf16 KV each at 32K and 1.6 GB of shared weights: about 6.7 GB a step,
+  **about 135 tok/s a stream at 32K and 112 at 64K** at 900 GB/s.
 
 ## Client text that spells special tokens (2026-10-16)
 

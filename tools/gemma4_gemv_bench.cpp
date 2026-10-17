@@ -12,7 +12,10 @@
 #include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDAGuard.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -21,7 +24,7 @@ using namespace foxburrow::gemma4;
 namespace {
 
 constexpr std::int64_t kCycleBytes = 512ll << 20;   // weights a shape cycles through: well past L2
-constexpr int kLaunches = 24;                       // launches a graph
+constexpr int kLaunches = 24;                       // launches a graph, at least
 constexpr int kReplays = 40;
 std::string only;                                   // a shape name given: that shape alone
 
@@ -38,17 +41,18 @@ Weights random_weights(std::int64_t rows, std::int64_t K, const torch::Device& d
     return w;
 }
 
-// Mean microseconds a launch of `launch(i)` over kLaunches launches a graph.
+// Mean microseconds a launch of `launch(i)`, i < launches, a graph of them
+// replayed: every copy a shape cycles through is read once a replay.
 template <typename F>
-double time_graph(F&& launch) {
+double time_graph(F&& launch, int launches = kLaunches) {
     C10_CUDA_CHECK(cudaDeviceSynchronize());   // the inputs, made on the default stream
     auto stream = at::cuda::getStreamFromPool();
     at::cuda::CUDAStreamGuard guard(stream);
-    for (int i = 0; i < kLaunches; ++i) launch(i);   // warm: allocations, attributes
+    for (int i = 0; i < launches; ++i) launch(i);   // warm: allocations, attributes
     stream.synchronize();
     at::cuda::CUDAGraph graph;
     graph.capture_begin();
-    for (int i = 0; i < kLaunches; ++i) launch(i);
+    for (int i = 0; i < launches; ++i) launch(i);
     graph.capture_end();
     graph.replay();
     stream.synchronize();
@@ -63,7 +67,7 @@ double time_graph(F&& launch) {
     cudaEventElapsedTime(&ms, a, b);
     cudaEventDestroy(a);
     cudaEventDestroy(b);
-    return 1000.0 * ms / (kReplays * kLaunches);
+    return 1000.0 * ms / (kReplays * launches);
 }
 
 void dense(const char* name, std::int64_t M, std::int64_t N, std::int64_t K, const torch::Device& dev) {
@@ -73,7 +77,8 @@ void dense(const char* name, std::int64_t M, std::int64_t N, std::int64_t K, con
     std::vector<Weights> w;
     for (int c = 0; c < copies; ++c) w.push_back(random_weights(N, K, dev));
     const auto x = torch::randn({M, K}, torch::TensorOptions().device(dev).dtype(torch::kBFloat16));
-    const double us = time_graph([&](int i) { (void)int4_gemv(x, w[i % copies].packed, w[i % copies].scales); });
+    const double us = time_graph([&](int i) { (void)int4_gemv(x, w[i % copies].packed, w[i % copies].scales); },
+                                 std::max(kLaunches, copies));
     std::printf("%-22s M=%-2lld N=%-6lld K=%-5lld %8.2f us  %6.0f GB/s\n", name, static_cast<long long>(M),
                 static_cast<long long>(N), static_cast<long long>(K), us, static_cast<double>(bytes) / us / 1e3);
 }
@@ -81,7 +86,7 @@ void dense(const char* name, std::int64_t M, std::int64_t N, std::int64_t K, con
 void experts(const char* name, std::int64_t M, std::int64_t E, std::int64_t top_k, std::int64_t H, std::int64_t I,
              const torch::Device& dev) {
     if (!only.empty() && only != name) return;
-    const Weights gu =random_weights(E * 2 * I, H, dev), dn = random_weights(E * H, I, dev);
+    const Weights gu = random_weights(E * 2 * I, H, dev), dn = random_weights(E * H, I, dev);
     const auto gu_p = gu.packed.view({E, 2 * I, H / 8}), gu_s = gu.scales.view({E, 2 * I, H / 32});
     const auto dn_p = dn.packed.view({E, H, I / 8}), dn_s = dn.scales.view({E, H, I / 32});
     const auto x = torch::randn({M, H}, torch::TensorOptions().device(dev).dtype(torch::kBFloat16));
@@ -135,5 +140,11 @@ int main(int argc, char** argv) {
     dense("qkv sliding", 2, 8192, 2816, dev);
     dense("lm head", 2, 262144, 2816, dev);
     experts("experts", 2, 128, 8, 2816, 704, dev);
+    // Four conversations at once (the owner's 3-4 in parallel), distinct
+    // experts for every slot: the worst case of the routing.
+    dense("qkv sliding", 4, 8192, 2816, dev);
+    dense("o sliding", 4, 2816, 4096, dev);
+    dense("lm head", 4, 262144, 2816, dev);
+    experts("experts", 4, 128, 8, 2816, 704, dev);
     return 0;
 }

@@ -67,28 +67,55 @@ int main(int argc, char** argv) {
 
         // The GEMVs' own dequantisation, value for value: a one-hot input row
         // makes each output one weight times one, so token m one-hot at
-        // column k_m must give the dequantised column k_m exactly. Every
-        // nibble position of a word, both ends of the row, 1 to 16 tokens
-        // (each accumulator width), and the fp32 output of the LM head.
+        // column k_m must give column k_m of the weights exactly: bf16 output
+        // against the dequantise kernel, fp32 output (the LM head's) against
+        // scale * (q - 8) in fp32 from the nibbles. Every nibble position of
+        // a word (1024 real rows, then 16 rows of one value each, so every
+        // column checked holds all sixteen), both ends of the row, 1 to 16
+        // tokens (each accumulator width), the hidden width and an expert's
+        // down width (a part-filled load-ahead pass), and the stacked GEMV's
+        // parts against the plain one. (A single product cannot show the
+        // summation order; the identical log-probabilities below do.)
         {
-            const std::int64_t H = weights.config.hidden;
-            const auto rp = gp[0].narrow(0, 0, 1024).contiguous(), rs = gs[0].narrow(0, 0, 1024).contiguous();
-            const auto W = dequantize_int4(rp, rs);
-            bool gemv_ok = true;
-            for (const std::int64_t M : {std::int64_t{1}, std::int64_t{2}, std::int64_t{3}, std::int64_t{5},
-                                         std::int64_t{9}, std::int64_t{16}}) {
-                for (const std::int64_t first : {std::int64_t{0}, std::int64_t{8}, H - 16}) {
-                    auto x = torch::zeros({M, H}, torch::TensorOptions().device(device).dtype(torch::kBFloat16));
-                    for (std::int64_t m = 0; m < M; ++m) x[m][first + m] = 1.0;
-                    const auto y = int4_gemv(x, rp, rs);
-                    const auto y32 = int4_gemv(x, rp, rs, true).to(torch::kBFloat16);
-                    for (std::int64_t m = 0; m < M; ++m)
-                        gemv_ok = gemv_ok && torch::equal(y[m], W.select(1, first + m))
-                               && torch::equal(y32[m], W.select(1, first + m));
+            const auto bf16 = torch::TensorOptions().device(device).dtype(torch::kBFloat16);
+            bool gemv_ok = true, covered = true;
+            auto check = [&](const torch::Tensor& packed, const torch::Tensor& scales) {
+                const std::int64_t words = packed.size(1), K = words * 8;
+                std::vector<std::int32_t> every(static_cast<std::size_t>(16 * words));
+                for (std::int64_t v = 0; v < 16; ++v)
+                    for (std::int64_t i = 0; i < words; ++i)
+                        every[static_cast<std::size_t>(v * words + i)] =
+                            static_cast<std::int32_t>(static_cast<std::uint32_t>(v) * 0x11111111u);
+                const auto synthetic = torch::tensor(every, torch::kInt32).view({16, words}).to(device);
+                const auto rp = torch::cat({packed.narrow(0, 0, 1024), synthetic}).contiguous();
+                const auto rs = torch::cat({scales.narrow(0, 0, 1024), scales.narrow(0, 0, 16)}).contiguous();
+                const auto W = dequantize_int4(rp, rs);
+                const auto shifts = torch::arange(0, 32, 4, torch::TensorOptions().device(device).dtype(torch::kInt32));
+                const auto q = rp.unsqueeze(-1).bitwise_right_shift(shifts).bitwise_and(0xF).view({rp.size(0), K});
+                const auto W32 = (q - 8).to(torch::kFloat32) * rs.to(torch::kFloat32).repeat_interleave(32, 1);
+                for (const std::int64_t first : {std::int64_t{0}, std::int64_t{8}, K - 16})
+                    for (std::int64_t c = first; c < first + 16; ++c)
+                        covered = covered && std::get<0>(torch::_unique(q.select(1, c))).numel() == 16;
+                for (const std::int64_t M : {std::int64_t{1}, std::int64_t{2}, std::int64_t{3}, std::int64_t{5},
+                                             std::int64_t{9}, std::int64_t{16}}) {
+                    for (const std::int64_t first : {std::int64_t{0}, std::int64_t{8}, K - 16}) {
+                        auto x = torch::zeros({M, K}, bf16);
+                        for (std::int64_t m = 0; m < M; ++m) x[m][first + m] = 1.0;
+                        const auto y = int4_gemv(x, rp, rs);
+                        const auto y32 = int4_gemv(x, rp, rs, true);
+                        const auto parts = int4_gemv_split(x, rp, rs, {300, 500, 240});
+                        gemv_ok = gemv_ok && torch::equal(torch::cat(parts, 1), y);
+                        for (std::int64_t m = 0; m < M; ++m)
+                            gemv_ok = gemv_ok && torch::equal(y[m], W.select(1, first + m))
+                                   && torch::equal(y32[m], W32.select(1, first + m));
+                    }
                 }
-            }
-            std::cout << "int4 GEMV vs dequantise kernel, one-hot inputs: " << (gemv_ok ? "identical" : "DIFFER") << "\n";
-            if (!gemv_ok) return 1;
+            };
+            check(gp[0], gs[0]);
+            check(L.experts_down_packed[0], L.experts_down_scales[0]);
+            std::cout << "int4 GEMV vs dequantise kernel, one-hot inputs: " << (gemv_ok ? "identical" : "DIFFER")
+                      << (covered ? "" : " (a checked column lacks some nibble value)") << "\n";
+            if (!gemv_ok || !covered) return 1;
         }
 
         // The grouped prompt-read experts against the per-pair kernels, on a

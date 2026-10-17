@@ -727,6 +727,15 @@ thinking (reasoning_content plus the answer). Single stream: first token
   the held text: dropped if the stop string completes, sent once it cannot
   (at the latest with the held text at the end). A failed request logs the
   engine's counts from its Failed event.
+- Audit of that: a call could still be dropped though it came before the
+  stop string (held while the text that might begin one kept changing,
+  then dropped with every held call when one completed, even one beginning
+  after it). A call now carries its place in the content: it goes once the
+  text before it is let through, and a stop string drops only the calls
+  after its start. Each token's output is delivered in turn (content,
+  thinking and calls in their order). The filter also cut at the first
+  stop string in the list that matched, not the earliest in the text: now
+  the earliest.
 
 ## Client text that spells special tokens (2026-10-16)
 

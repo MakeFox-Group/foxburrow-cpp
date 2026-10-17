@@ -721,6 +721,12 @@ thinking (reasoning_content plus the answer). Single stream: first token
   cached count comes with admission, so a request failing or left before
   its first token logs it. The parallel bench exits nonzero when a request
   failed.
+- Audit of that: a call completing while the content held what might
+  begin a stop string went out before it, and the stop string then cut the
+  reply before the call (its finish "tool_calls"). Such a call now waits on
+  the held text: dropped if the stop string completes, sent once it cannot
+  (at the latest with the held text at the end). A failed request logs the
+  engine's counts from its Failed event.
 
 ## Client text that spells special tokens (2026-10-16)
 

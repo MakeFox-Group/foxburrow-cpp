@@ -53,5 +53,5 @@ for t in threads:
     t.join()
 for u in results:
     print(f"timed: prompt {u['prompt_tokens']} completion {u['completion_tokens']}", flush=True)
-if len(results) != streams:   # a request that failed printed its traceback and left no result
+if len(results) != streams:   # a timed request that failed printed its traceback and left no result
     sys.exit(f"{streams - len(results)} of {streams} requests failed")

@@ -76,9 +76,9 @@ struct GenerationEvent {
     std::vector<TokenLogprob> logprobs;
     std::string finish_reason;         // Finished: "stop", "length", "tool_calls"
     std::string error;                 // Failed
-    // Every event: the prompt, its cached part, the tokens sampled so far (a
-    // stop token included). A reply the API layer ends at a stop string
-    // reports the Delta's.
+    // Delta, Finished and Failed: the prompt, its cached part, the tokens
+    // sampled so far (a stop token included). A reply the API layer ends at
+    // a stop string reports the Delta's.
     std::int64_t prompt_tokens = 0, cached_tokens = 0, completion_tokens = 0;
 };
 

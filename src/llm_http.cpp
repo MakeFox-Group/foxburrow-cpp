@@ -669,22 +669,34 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
     };
     if (sse && !chunk({{"role", "assistant"}, {"content", ""}}, Json(), nullptr)) { stream->cancel(); return false; }
 
+    // A stop string ends the reply where it begins: nothing after it reaches
+    // the client (the parser's tail at the end included). A call that comes
+    // while the content holds what may begin a stop string waits on it:
+    // dropped if the stop string completes, delivered once it cannot.
+    std::vector<Gemma4ToolCall> held_calls;
     auto deliver = [&](const Gemma4OutputParser::Delta& d, const std::vector<gemma4::TokenLogprob>* lps) {
-        // A stop string ends the reply where it begins: nothing after it
-        // reaches the client (the parser's tail at the end included; a call
-        // completing with the token that brought the stop string comes after
-        // its text). The thinking before the content stays.
         if (stops.hit) return true;
         const auto text = stops.push(d.content);
-        reasoning += d.reasoning;
         content += text;
+        // (One token's output is content or thinking, never both; were it
+        // both, the thinking would not outlive a stop string in the content.)
+        const bool thinking = !stops.hit && !d.reasoning.empty();
+        if (thinking) reasoning += d.reasoning;
         const auto first_call = calls.size();
-        if (!stops.hit) calls.insert(calls.end(), d.calls.begin(), d.calls.end());
+        if (stops.hit) {
+            held_calls.clear();
+        } else {
+            held_calls.insert(held_calls.end(), d.calls.begin(), d.calls.end());
+            if (stops.held.empty()) {
+                calls.insert(calls.end(), held_calls.begin(), held_calls.end());
+                held_calls.clear();
+            }
+        }
         const bool new_calls = calls.size() > first_call;
-        if (!sse || (text.empty() && d.reasoning.empty() && !new_calls && !(lps && !lps->empty()))) return true;
+        if (!sse || (text.empty() && !thinking && !new_calls && !(lps && !lps->empty()))) return true;
         Json delta = Json::object();
         if (!text.empty()) delta["content"] = text;
-        if (!d.reasoning.empty()) {
+        if (thinking) {
             delta["reasoning_content"] = d.reasoning;
             delta["reasoning_details"] = Json::array({{{"type", "reasoning.text"}, {"text", d.reasoning}}});
         }
@@ -717,7 +729,7 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         }
         last_event = Clock::now();
         if (event->kind == gemma4::GenerationEvent::Kind::Failed) {
-            log_end("failed: " + event->error, prompt_cached, generated);
+            log_end("failed: " + event->error, event->cached_tokens, event->completion_tokens);
             if (sse) { chunk(Json::object(), "error", nullptr); return false; }
             return write_response(socket, version, keep_alive, http::status::internal_server_error,
                                   error_body(event->error, "server_error", "engine_failed"));
@@ -758,9 +770,19 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         auto tail = parser.finish();
         if (!deliver(tail, nullptr)) return false;
         if (!stops.hit) {
+            // No stop string after all: the held text, then the calls that
+            // waited on it.
             const auto rest = stops.finish();
             content += rest;
             if (sse && !rest.empty() && !chunk({{"content", rest}}, Json(), nullptr)) return false;
+            const auto first_call = calls.size();
+            calls.insert(calls.end(), held_calls.begin(), held_calls.end());
+            held_calls.clear();
+            if (sse && calls.size() > first_call) {
+                Json tc = Json::array();
+                for (std::size_t i = first_call; i < calls.size(); ++i) tc.push_back(tool_call_json(calls[i], static_cast<int>(i)));
+                if (!chunk({{"tool_calls", std::move(tc)}}, Json(), nullptr)) return false;
+            }
         }
         // "tool_calls" exactly when the reply carries calls: <|tool_response>
         // after no call (or after a malformed one, kept as content) is a stop.

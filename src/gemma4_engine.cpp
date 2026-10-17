@@ -110,10 +110,12 @@ std::unordered_map<std::uintptr_t, Engine*> g_landing_engines;
 std::uintptr_t g_landing_next = 1;   // under g_landing_mu
 
 // A landing's argument: its engine's id above, its chunk's launch number
-// below. Ids run 1 to 2^24 - 1 and wrap past the live ones (an engine's
-// start each: an id comes back only after 16 million starts). A launch
-// number is compared modulo 2^40: a late landing passes only 2^40 launches
-// behind.
+// below. Ids run 1 to 2^24 - 1 and wrap past the live ones (the table holds
+// an engine a card, so the search ends). An id comes back only after
+// 16 million engine starts: a late landing of an engine gone that long
+// could reach the engine holding its id again, and would pass there only
+// with the same launch number modulo 2^40. A late landing of a live engine
+// passes only 2^40 launches behind.
 constexpr int kLandingChunkBits = 40;
 constexpr std::uint64_t kLandingChunkMask = (std::uint64_t{1} << kLandingChunkBits) - 1;
 constexpr std::uintptr_t kLandingIds = std::uintptr_t{1} << (64 - kLandingChunkBits);

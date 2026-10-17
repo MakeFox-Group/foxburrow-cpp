@@ -943,15 +943,20 @@ thinking (reasoning_content plus the answer). Single stream: first token
 - **Against vLLM on the same card** (`bench_interference.py` against both,
   the same client; vLLM 0.21 `serve-gemma26b-w4.sh`: the same int4
   weights, bf16 KV, 32K context, the configuration the bot used):
+  - The prompts' real sizes (the daemon's log; the script cut them at an
+    estimated 27K and 28K, and now prints the counts): conversations of
+    21,004, 23,926, 29,476 and 31,152 tokens, the new prompt 23,041, the
+    prompt alone 21,983. The same text to both servers.
   - vLLM's KV cache is 3.31 GiB, **45,476 tokens: 1.39 conversations at
-    32K**. Four conversations at 27K: it ran two at a time, about 187 tok/s
-    together (93 each), the others waiting; one of the four was refused
-    (its prompt and 3,000 tokens past 32K). foxburrow: **all four at once,
-    97 tok/s each, 388 together** (2.1x), with 64K of context.
-  - A new 28K prompt beside them: vLLM's first token **43.7 s** (queued
-    behind the conversations); foxburrow **6.07 s**, the four still at
+    32K**. It refused the 31,152-token conversation (with 3,000 tokens past
+    32K) and ran the other three two at a time, about 187 tok/s together
+    (93 each), the third waiting. foxburrow: **all four at once, 97 tok/s
+    each, 388 together** (2.1x), with 64K of context.
+  - The new 23K prompt beside them: vLLM's first token **43.7 s** (queued
+    behind the conversations; two of them ended inside that window, so
+    its rates there say nothing); foxburrow **6.07 s**, the four still at
     39 tok/s while it is read.
-  - A 28K prompt alone: vLLM 4.48 s, foxburrow 4.13 s.
+  - A 22K prompt alone: vLLM 4.48 s, foxburrow 4.13 s.
   - One conversation at short context (measured before): vLLM about 146
     tok/s, foxburrow 213.
 

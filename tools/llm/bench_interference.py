@@ -8,9 +8,11 @@ included in the silences. A stream that ended or failed inside a window is
 said so. The key comes from the INI's [llm] api_key and is never printed.
 Another server's OpenAI chat endpoint and the file holding its key measure
 it the same way (vLLM serving the same model, for comparison); the model
-name is still the INI's. The streams ask for 3,000 tokens (a server with a
-32K context takes them beside a 29K prompt). No streams: the new prompt's
-first-token time alone.
+name is still the INI's. Prompts are cut at about 3.6 characters a token,
+which the text varies around widely: the prompts' real token counts, as
+the server reports them, are printed. The streams ask for 3,000 tokens (a
+server with a 32K context refuses a stream whose prompt is over 29,768).
+No streams: the new prompt's first-token time alone.
 
     bench_interference.py <base url> <ini> <repo dir> <streams> <stream prompt tokens> <new prompt tokens>
                           [<chat completions url> <key file>]"""
@@ -29,6 +31,8 @@ cfg = configparser.ConfigParser(strict=False, interpolation=None)
 cfg.read(ini)
 key, model = cfg["llm"]["api_key"], cfg["llm"]["name"]
 url = base + "/api/v1/llm/chat/completions"
+if len(sys.argv) == 8:
+    sys.exit("another server's chat URL needs its key file")
 if len(sys.argv) > 8:
     url, key = sys.argv[7], pathlib.Path(sys.argv[8]).read_text(encoding="utf-8").strip()
 
@@ -57,9 +61,10 @@ def request(content, max_tokens, stream):
 
 
 # The streams' prompts read first, so they decode from the cache.
+sizes = []
 for p in prompts[:streams]:
     with urllib.request.urlopen(request(p, 1, False), timeout=1800) as r:
-        json.load(r)
+        sizes.append(json.load(r)["usage"]["prompt_tokens"])
 
 stamps = [[] for _ in range(streams)]   # (time, tokens in the chunk)
 ended = [None] * streams                # (time, why) once a stream stops
@@ -91,7 +96,7 @@ for t in threads:
 time.sleep(8)   # past the streams' first steps
 sent = time.time()
 with urllib.request.urlopen(request(prompts[streams], 1, False), timeout=1800) as r:
-    json.load(r)
+    new_size = json.load(r)["usage"]["prompt_tokens"]
 first = time.time()
 time.sleep(4)
 done = time.time()
@@ -105,6 +110,7 @@ def window(i, a, b):
     return f"{rate:5.1f} tok/s (longest silence {max(y - x for x, y in zip(times, times[1:])):.2f} s){note}"
 
 
-print(f"new prompt of about {new_tokens} tokens: first token {first - sent:.2f} s")
+print(f"new prompt of {new_size} tokens: first token {first - sent:.2f} s")
 for i in range(streams):
-    print(f"stream {i}: before {window(i, sent - 4, sent)}, during {window(i, sent, first)}, after {window(i, first, done)}")
+    print(f"stream {i} ({sizes[i]} tokens): before {window(i, sent - 4, sent)}, during {window(i, sent, first)}, "
+          f"after {window(i, first, done)}")

@@ -11,6 +11,7 @@
 #include "foxburrow/gemma4_gemv.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAEvent.h>
 #include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDAGuard.h>
 
@@ -151,44 +152,52 @@ void overlap(const torch::Device& dev) {
         graph.replay();
         high.synchronize();
     }
-    auto time_steps = [&](int steps) {
-        at::cuda::CUDAStreamGuard guard(high);
+    // Mean milliseconds of `fn`'s `reps` launches on `stream`.
+    auto timed = [&](const c10::cuda::CUDAStream& stream, int reps, auto&& fn) {
+        at::cuda::CUDAStreamGuard guard(stream);
         cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
-        cudaEventRecord(e0, high.stream());
-        for (int s = 0; s < steps; ++s) graph.replay();
-        cudaEventRecord(e1, high.stream());
-        cudaEventSynchronize(e1);
+        C10_CUDA_CHECK(cudaEventCreate(&e0));
+        C10_CUDA_CHECK(cudaEventCreate(&e1));
+        C10_CUDA_CHECK(cudaEventRecord(e0, stream.stream()));
+        for (int r = 0; r < reps; ++r) fn();
+        C10_CUDA_CHECK(cudaEventRecord(e1, stream.stream()));
+        C10_CUDA_CHECK(cudaEventSynchronize(e1));
         float ms = 0.f;
-        cudaEventElapsedTime(&ms, e0, e1);
-        cudaEventDestroy(e0);
-        cudaEventDestroy(e1);
-        return ms / steps;
+        C10_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+        C10_CUDA_CHECK(cudaEventDestroy(e0));
+        C10_CUDA_CHECK(cudaEventDestroy(e1));
+        return static_cast<double>(ms) / reps;
     };
-    const double alone = time_steps(20);
-    double gemm_ms = 0;
+    const double alone = timed(high, 20, [&] { graph.replay(); });
+    // The load: 16 GEMMs captured as a graph on the low stream (launched
+    // one by one, a GEMM's host side outlasted its arithmetic, and the card
+    // idled between them).
+    at::cuda::CUDAGraph load;
     {
         at::cuda::CUDAStreamGuard guard(low);
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
-        cudaEventRecord(e0, low.stream());
-        for (int i = 0; i < 20; ++i) (void)torch::matmul(a, b);
-        cudaEventRecord(e1, low.stream());
-        cudaEventSynchronize(e1);
-        float ms = 0.f;
-        cudaEventElapsedTime(&ms, e0, e1);
-        gemm_ms = ms / 20;
-        cudaEventDestroy(e0);
-        cudaEventDestroy(e1);
-        // A second of them queued, then the step timed beneath them.
-        for (int i = 0; i < static_cast<int>(1000.0 / gemm_ms); ++i) (void)torch::matmul(a, b);
+        torch::Tensor c = torch::matmul(a, b);
+        low.synchronize();
+        load.capture_begin();
+        for (int i = 0; i < 16; ++i) c = torch::matmul(a, b);
+        load.capture_end();
+        load.replay();
+        low.synchronize();
     }
-    const double loaded = time_steps(20);
+    const double load_ms = std::max(0.1, timed(low, 5, [&] { load.replay(); }));
+    {
+        // About a second of it queued, then the step timed beneath it.
+        at::cuda::CUDAStreamGuard guard(low);
+        for (int i = 0; i < static_cast<int>(1000.0 / load_ms); ++i) load.replay();
+    }
+    const double loaded = timed(high, 20, [&] { graph.replay(); });
+    // (the load outlasted the timing: the low stream still busy after it)
+    at::cuda::CUDAEvent marker;
+    marker.record(low);
+    const bool covered = !marker.query();
     low.synchronize();
     std::printf("a decode-like step: alone %.2f ms; on a high-priority stream under 4096^3 bf16 GEMMs (%.2f ms each, "
-                "low priority) %.2f ms\n", alone, gemm_ms, loaded);
+                "%.0f TFLOPS, low priority) %.2f ms%s\n", alone, load_ms / 16, 2.0 * 4096.0 * 4096 * 4096 / (load_ms / 16) / 1e9,
+                loaded, covered ? "" : " (the load ended inside the timing)");
 }
 
 }  // namespace

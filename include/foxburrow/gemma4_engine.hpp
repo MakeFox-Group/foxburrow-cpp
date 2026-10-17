@@ -76,9 +76,10 @@ struct GenerationEvent {
     std::vector<TokenLogprob> logprobs;
     std::string finish_reason;         // Finished: "stop", "length", "tool_calls"
     std::string error;                 // Failed
-    // Delta: when the engine made it, and how long the request had waited
-    // (queued, parked) by then: its first token's time and the reply's rate
-    // leave the waits out exactly, wherever the consumer reads it.
+    // The Delta of a reply's first token: when the engine made it, and how
+    // long the request had waited (queued, parked) by then: its first token's
+    // time and the reply's rate leave the waits out, wherever the consumer
+    // reads it.
     std::chrono::steady_clock::time_point made{};
     double waited = 0;
     // Delta, Finished and Failed: the prompt, its cached part, the tokens
@@ -263,6 +264,8 @@ private:
     // The engine's end: every waiting request failed, and none queued after.
     void fail_waiting(const std::string& why);
     static void fail_waiter(const Waiting& w, const std::string& why);
+    static void fail_stream(GenerationStream& stream, std::int64_t prompt, std::int64_t cached, std::int64_t generated,
+                            const std::string& why);
     // Each image's embedding row (-1: sent by reference); throws when the
     // rows sent do not match the images sent with data.
     static std::vector<std::int64_t> image_rows(const GenerationRequest& request);

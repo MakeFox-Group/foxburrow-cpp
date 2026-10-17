@@ -1022,6 +1022,16 @@ sessions that only need an 8k context ... run them all in parallel". So:
   queued) joins the queue behind it; a Delta carries when the engine made
   it and the waits before it, so the first token's time and the rate leave
   every wait out exactly; room in `running_` is reserved before admitting.
+- Fixed from that commit's audit (7f051b92): a reply reading itself back
+  after a resume is not parked again before it decodes (each resume reads
+  it once; the newest whole-read reply was the first victim again, without
+  end, under traffic that keeps the card full); the victim's hashes are
+  brought up before anything is let go, parking_ is cleared however the
+  park ends, a parked reply the queue cannot take is failed, not lost, and
+  the step's failure path skips a sequence a failed park let go of (slot
+  -1); a parked reply with images by reference that can never resume says
+  so; the first token's time counts from the request's hand-over to the
+  engine (its wait began there); only the first token's Delta is stamped.
 - **Engine check, parking**: two greedy replies to the last case's prompt
   (reserve 64 tokens a time), with room and in a pool where both start but
   cannot grow: the newer parks 66 tokens in (one park; none with room) and

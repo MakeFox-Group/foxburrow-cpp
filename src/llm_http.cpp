@@ -155,6 +155,7 @@ struct ChatRequest {
     int encoded = 0;              // raw images encoded for this request (the rest came from the cache)
     double encode_seconds = 0;
     Clock::time_point received = Clock::now();
+    Clock::time_point submitted{};   // handed to the engine (its first-token time counts from here)
 };
 
 [[noreturn]] void bad_request(const std::string& what) { throw std::invalid_argument(what); }
@@ -667,7 +668,8 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
     bool in_reasoning = false;
 
     // One line when the request starts, one when it ends, every request.
-    const auto admitted = Clock::now();
+    // (from the engine's taking it: a wait it began there is subtracted whole)
+    const auto admitted = req.submitted == Clock::time_point{} ? Clock::now() : req.submitted;
     std::optional<Clock::time_point> first_token;
     double queued_before_first = 0;   // of the time it waited (queued, parked), what came before its first token
     std::int64_t generated = 0;
@@ -1061,6 +1063,7 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
                     else gen.images_by_reference.push_back(i);
                 }
                 if (!rows.empty()) gen.image_embeddings = torch::cat(rows, 0);
+                chat.submitted = Clock::now();
                 auto submitted = chat.queue ? service->engine().submit_or_wait(std::move(gen))
                                             : service->engine().submit(std::move(gen));
                 if (submitted.refusal == gemma4::Refusal::ImageMissing) {

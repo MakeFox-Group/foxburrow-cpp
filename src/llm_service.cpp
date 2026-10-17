@@ -61,11 +61,13 @@ void LlmService::load() {
         // less the working set of one full step (activations, dequantised
         // matrices, the logits of every sampled row), measured as the
         // reference step's peak would need: kept at a fixed fraction until
-        // the step's plan is computed from its geometry (§5, A.2).
+        // the step's plan is computed from its geometry (§5, A.2), and the
+        // global keys a prompt step forms ahead at most on top.
         std::size_t free = 0, total = 0;
         if (cudaMemGetInfo(&free, &total) != cudaSuccess) throw std::runtime_error("cudaMemGetInfo failed");
         const std::int64_t page_bytes = gemma4::kLayersPerGroup * gemma4::kRegion * 2;
-        const std::size_t working = std::max<std::size_t>(std::size_t{3} << 30, free / 6);
+        const std::size_t working = std::max<std::size_t>(std::size_t{3} << 30, free / 6)
+                                  + static_cast<std::size_t>(gemma4::kPromptKeysMax * gemma4::kPromptKeyBytes);
         if (free <= working + static_cast<std::size_t>(page_bytes) * 256)
             throw std::runtime_error("not enough memory left for a KV pool");
         gemma4::EngineConfig config;

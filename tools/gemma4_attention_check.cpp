@@ -61,17 +61,11 @@ AttentionStep upload(const Step& s, const torch::Tensor& tables, bool form_keys 
         a.global_tiles = put(attention_tiles(s.runs, kGlobalTileTokens)).view({-1, 2});
         a.sliding_tiles = put(attention_tiles(s.runs, kSlidingTileTokens)).view({-1, 2});
         if (form_keys) {
-            std::vector<std::int32_t> offsets(static_cast<std::size_t>(tables.size(1)), -1);
-            std::int64_t first = 0;
             for (const auto& [at, count] : s.runs) {
-                if (count <= 1) continue;
-                const int row = s.rows[static_cast<std::size_t>(at)];
-                const std::int64_t keys = s.positions[static_cast<std::size_t>(at + count - 1)] + 1;
-                a.prompt_keys.push_back({row, first, keys});
-                offsets[static_cast<std::size_t>(row)] = static_cast<std::int32_t>(first);
-                first += keys;
+                if (count <= kGlobalTileTokens) continue;   // (as the engine: two tiles or more)
+                a.prompt_keys.push_back({s.rows[static_cast<std::size_t>(at)],
+                                         static_cast<std::int64_t>(s.positions[static_cast<std::size_t>(at + count - 1)]) + 1});
             }
-            a.key_offsets = put(offsets);
         }
     }
     return a;

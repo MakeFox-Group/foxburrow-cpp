@@ -791,6 +791,18 @@ thinking (reasoning_content plus the answer). Single stream: first token
   loads a KV tile and waits on it before computing, one block an SM (a
   query tile of 4 tokens x 8 heads at D = 512 fills shared memory): the
   next step for the prompt read.
+- Audit of that: the scratch was sized by each prompt part's whole context
+  and counted nowhere, so 32 conversations each sending a short message
+  60K deep would have formed 3.9 GB in one step. Now only parts of two
+  query tiles or more form ahead, at most `kPromptKeysMax` (65,536) keys
+  a step (128 MiB, added to the service's working set); the rest form
+  their own. `flash()` builds the rows' offsets and counts from the step's
+  list itself (a row once, within its table, within the cap), and a tile
+  reaching past its row's formed keys forms its own. The formation rounds
+  every step as written (`__fmul_rn`, `__fsub_rn`, `__fadd_rn`), so no
+  call site can fuse a multiply-add another does not: attention check
+  identical again; engine check the same greedy agreement (case 2's
+  chosen-token gap to the reference 0.0180 → 0.0175 on average).
 - Tried and dropped: the experts' gate/up kernel with x held in registers
   and a warp walking 8 rows (the next row's weights loading under the
   sum). The same 80-82% of DRAM as a warp a row (4 tokens 141.8 µs against

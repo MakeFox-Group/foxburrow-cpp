@@ -197,17 +197,19 @@ __device__ __forceinline__ void cp_async_wait_all() {
 // A global key's pair (d, d + 256) at position `pos`: K = RoPE(n * k_norm),
 // rotate_half pairing; a pair whose frequency is 0 does not rotate
 // (proportional RoPE). The one formation every tensor-core kernel uses, so
-// a key formed ahead of the flash kernel is the key it would form.
+// a key formed ahead of the flash kernel is the key it would form; every
+// step rounded as written (no multiply-add the compiler could fuse one way
+// at one call and another at the next).
 __device__ __forceinline__ void form_key_pair(__nv_bfloat16 n_lo, __nv_bfloat16 n_hi, float kn_lo, float kn_hi, float freq,
                                               float pos, __nv_bfloat16& k_lo, __nv_bfloat16& k_hi) {
-    const float x = __bfloat162float(n_lo) * kn_lo;
-    const float y = __bfloat162float(n_hi) * kn_hi;
+    const float x = __fmul_rn(__bfloat162float(n_lo), kn_lo);
+    const float y = __fmul_rn(__bfloat162float(n_hi), kn_hi);
     float kx = x, ky = y;
     if (freq != 0.f) {
         float s, c;
-        sincosf(pos * freq, &s, &c);
-        kx = x * c - y * s;
-        ky = y * c + x * s;
+        sincosf(__fmul_rn(pos, freq), &s, &c);
+        kx = __fsub_rn(__fmul_rn(x, c), __fmul_rn(y, s));
+        ky = __fadd_rn(__fmul_rn(y, c), __fmul_rn(x, s));
     }
     k_lo = __float2bfloat16(kx);
     k_hi = __float2bfloat16(ky);
@@ -293,10 +295,11 @@ struct FlashArgs {
     const __nv_bfloat16* k_norm;   // global layers
     const float* inv_freq;         // global layers
     // A global prompt step's keys formed ahead (form_keys_kernel): a row's
-    // first in `keys` at key_offsets[row], -1 for a row whose tiles form
-    // their own; null: every tile forms its own.
+    // first in `keys` at key_offsets[row] (-1 for a row whose tiles form
+    // their own), key_counts[row] of them; null: every tile forms its own.
     const __nv_bfloat16* keys;
     const int* key_offsets;
+    const int* key_counts;
     int T, group, slot, table_rows, table_pages, window, splits;
     int device;                    // host side: the card the launch runs on
 };
@@ -395,9 +398,11 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
     }
 
     const __nv_bfloat16* region = a.pool + static_cast<long long>(a.slot) * kRegion;
-    // A global tile whose sequence's keys were formed ahead copies them as it
-    // copies V (the tile's tokens share one sequence); else it forms them.
-    [[maybe_unused]] const int koff = kGlobal && a.keys ? a.key_offsets[a.rows[t0]] : -1;
+    // A global tile whose sequence's keys were formed ahead, all it reads,
+    // copies them as it copies V (the tile's tokens share one sequence);
+    // else it forms them.
+    [[maybe_unused]] const int koff =
+        kGlobal && a.keys && hi_t < a.key_counts[a.rows[t0]] ? a.key_offsets[a.rows[t0]] : -1;
     for (int kt = kb; kt < ke; ++kt) {
         const int key0 = kt * N;
         // Keys outside the tile's range are zero, never read: a page there
@@ -742,16 +747,16 @@ void check_step(const AttentionStep& s, std::int64_t tokens) {
     for (const auto* t : {&s.sliding_tiles, &s.global_tiles})
         if (t->defined() && (t->scalar_type() != torch::kInt32 || t->dim() != 2 || t->size(1) != 2 || !t->is_contiguous()))
             throw std::invalid_argument("gemma4 attention: query tiles must be contiguous int32 [n, 2]");
-    if (!s.prompt_keys.empty()) {
-        const auto& o = s.key_offsets;
-        if (!o.defined() || o.scalar_type() != torch::kInt32 || o.dim() != 1 || o.size(0) != s.page_tables.size(1)
-            || !o.is_contiguous() || o.device() != s.page_tables.device())
-            throw std::invalid_argument("gemma4 attention: prompt keys need contiguous int32 key_offsets [rows] on the card");
-        for (const auto& pk : s.prompt_keys)
-            if (pk.row < 0 || pk.row >= s.page_tables.size(1) || pk.first < 0 || pk.count < 0
-                || pk.count > s.page_tables.size(2) * kGlobalPage)
-                throw std::invalid_argument("gemma4 attention: a prompt row's keys outside its table");
+    std::int64_t keys = 0;
+    std::vector<bool> seen(static_cast<std::size_t>(s.page_tables.size(1)), false);
+    for (const auto& pk : s.prompt_keys) {
+        if (pk.row < 0 || pk.row >= s.page_tables.size(1) || pk.count < 1 || pk.count > s.page_tables.size(2) * kGlobalPage)
+            throw std::invalid_argument("gemma4 attention: a prompt row's keys outside its table");
+        if (seen[static_cast<std::size_t>(pk.row)]) throw std::invalid_argument("gemma4 attention: a prompt row twice");
+        seen[static_cast<std::size_t>(pk.row)] = true;
+        keys += pk.count;
     }
+    if (keys > kPromptKeysMax) throw std::invalid_argument("gemma4 attention: more prompt keys than a step forms ahead");
 }
 
 void check_pool(const torch::Tensor& pool) {
@@ -830,24 +835,32 @@ torch::Tensor flash(const torch::Tensor& q, const torch::Tensor& pool, int group
     a.device = q.device().index();
     a.splits = splits_for(n * KV);
     // A global prompt step forms its prompt rows' keys once (form_keys_kernel)
-    // for the tiles to copy.
-    torch::Tensor keys;
+    // for the tiles to copy: each row's from `first` keys into the scratch, at
+    // key_rows [0][row], with its count at [1][row] (-1 and 0 for the rest).
+    torch::Tensor keys, key_rows;
     if (kGlobal && tiles.defined() && !step.prompt_keys.empty()) {
+        const auto rows = static_cast<std::size_t>(a.table_rows);
+        std::vector<std::int32_t> host(2 * rows, 0);
+        std::fill(host.begin(), host.begin() + static_cast<std::ptrdiff_t>(rows), -1);
         std::int64_t total = 0;
-        for (const auto& pk : step.prompt_keys) total = std::max(total, pk.first + pk.count);
+        for (const auto& pk : step.prompt_keys) {   // (check_step: rows once, within the table, within kPromptKeysMax)
+            host[static_cast<std::size_t>(pk.row)] = static_cast<std::int32_t>(total);
+            host[rows + static_cast<std::size_t>(pk.row)] = static_cast<std::int32_t>(pk.count);
+            total += pk.count;
+        }
         keys = torch::empty({total, kGlobalKv, kGlobalD}, q.options());
         for (const auto& pk : step.prompt_keys) {
-            if (pk.count <= 0) continue;
-            if (pk.count > std::numeric_limits<int>::max())
-                throw std::invalid_argument("gemma4 attention: a prompt row's keys past the grid's reach");
             form_keys_kernel<<<dim3(static_cast<unsigned>(pk.count), kGlobalKv), kGlobalD / 2, 0,
                                at::cuda::getCurrentCUDAStream()>>>(
                 a.pool, slot, a.tables + static_cast<long long>(pk.row) * a.table_pages, a.k_norm, a.inv_freq,
-                bf_mut(keys) + pk.first * kGlobalKv * kGlobalD);
+                bf_mut(keys) + static_cast<long long>(host[static_cast<std::size_t>(pk.row)]) * kGlobalKv * kGlobalD);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
+        // (from pageable memory: staged before the call returns)
+        key_rows = torch::from_blob(host.data(), {2, static_cast<std::int64_t>(rows)}, torch::kInt32).to(q.device(), true);
         a.keys = bf(keys);
-        a.key_offsets = step.key_offsets.data_ptr<int>();
+        a.key_offsets = key_rows.data_ptr<int>();
+        a.key_counts = a.key_offsets + rows;
     }
     torch::Tensor part_o, part_lse;
     if (a.splits > 1) {

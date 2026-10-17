@@ -486,15 +486,16 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
         auto sliding_tiles = attention_tiles(runs, kSlidingTileTokens);
         batch.attention.global_tiles = to_device(global_tiles, torch::kInt32).view({-1, 2});
         batch.attention.sliding_tiles = to_device(sliding_tiles, torch::kInt32).view({-1, 2});
-        std::vector<std::int32_t> key_offsets(static_cast<std::size_t>(config_.slots), -1);
-        std::int64_t first = 0;
+        // Only parts of two tiles or more gain (a one-tile part forms its keys
+        // once either way), and at most kPromptKeysMax keys in all: many
+        // short parts deep into long conversations would otherwise form
+        // whole contexts each (a sequence is one part of a step).
+        std::int64_t keys = 0;
         for (const auto& p : parts) {
-            if (p.to - p.from <= 1) continue;
-            batch.attention.prompt_keys.push_back({p.s->slot, first, p.to});
-            key_offsets[static_cast<std::size_t>(p.s->slot)] = static_cast<std::int32_t>(first);
-            first += p.to;
+            if (p.to - p.from <= kGlobalTileTokens || keys + p.to > kPromptKeysMax) continue;
+            batch.attention.prompt_keys.push_back({p.s->slot, p.to});
+            keys += p.to;
         }
-        batch.attention.key_offsets = to_device(key_offsets, torch::kInt32);
     }
     batch.sample_rows = to_device(sample_rows, torch::kInt64);
     if (!image_rows.empty()) {

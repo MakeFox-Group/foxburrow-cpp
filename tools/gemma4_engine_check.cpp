@@ -29,6 +29,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string>
 
 using namespace foxburrow::gemma4;
@@ -437,7 +438,9 @@ int main(int argc, char** argv) {
     config.pages = static_cast<std::int64_t>((free - std::min<std::size_t>(free / 2, std::size_t{3} << 30)) / page_bytes);
     spdlog::info("engine check: {} pages ({:.2f} GiB) for KV", config.pages,
                  static_cast<double>(config.pages * page_bytes) / (1u << 30));
-    Engine engine(weights, tokenizer, config);
+    // (an optional: ended before the parking check's own engines are made)
+    std::optional<Engine> engine;
+    engine.emplace(weights, tokenizer, config);
 
     // Only the engine's run is profiled (nsys --capture-range=cudaProfilerApi).
     cudaProfilerStart();
@@ -450,7 +453,7 @@ int main(int argc, char** argv) {
         r.sampling.max_tokens = greedy;
         r.sampling.logprobs = true;
         r.sampling.top_logprobs = 2;
-        auto submitted = engine.submit(std::move(r));
+        auto submitted = engine->submit(std::move(r));
         if (submitted.refusal != Refusal::None) {
             std::cout << "refused: " << to_string(submitted.refusal) << "\n";
             return 1;
@@ -516,7 +519,7 @@ int main(int argc, char** argv) {
         r.sampling.seed = 7;
         r.sampling.max_tokens = greedy;
         r.sampling.logprobs = logprobs;
-        auto submitted = engine.submit(std::move(r));
+        auto submitted = engine->submit(std::move(r));
         std::vector<std::int32_t> got;
         if (submitted.refusal != Refusal::None) return got;
         for (;;) {
@@ -554,7 +557,7 @@ int main(int argc, char** argv) {
         // (each request's tokens, then its cached prompt tokens: the schedule)
         std::vector<std::vector<std::int32_t>> got(cases.size());
         std::vector<std::int64_t> cached(cases.size(), -1);
-        const auto submitted = engine.submit_all(std::move(requests));
+        const auto submitted = engine->submit_all(std::move(requests));
         for (std::size_t n = 0; n < submitted.size(); ++n) {
             if (submitted[n].refusal != Refusal::None) {
                 got[n] = {-1};
@@ -586,5 +589,95 @@ int main(int argc, char** argv) {
               << " at once: " << (draws_ok ? "the same tokens" : same_schedule ? "DIFFER" : "NOT COMPARED: the two batch "
                                                                                  "runs found different cached prefixes")
               << "\n";
-    return all_ok && draws_ok ? 0 : 1;
+
+    // A reply parked and resumed against the same reply never parked: two
+    // greedy requests for the last case's prompt, first in a pool with room,
+    // then in one where both start but cannot both grow (reservations grown
+    // 64 tokens at a time): the newer parks, resumes from the prefix cache
+    // once the older ends, and must say what it said with room, or part from
+    // it only at a near-tie (the runs differ in batch: alone, a token takes
+    // the single-row kernels).
+    engine.reset();
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    const auto& park_prompt = cases.back();
+    constexpr std::int64_t kParkReply = 400;
+    struct Reply {
+        std::vector<std::int32_t> ids;
+        std::vector<TokenLogprob> lps;
+    };
+    auto run_pair = [&](std::int64_t pages, std::uint64_t& parks) {
+        EngineConfig c = config;
+        c.pages = pages;
+        c.reply_reserve = 64;
+        Engine pair_engine(weights, tokenizer, c);
+        std::vector<std::shared_ptr<GenerationStream>> pair;
+        for (int k = 0; k < 2; ++k) {
+            GenerationRequest r;
+            r.prompt = park_prompt;
+            r.sampling.temperature = 0.0;
+            r.sampling.max_tokens = kParkReply;
+            r.sampling.logprobs = true;
+            r.sampling.top_logprobs = 2;
+            pair.push_back(pair_engine.submit_or_wait(std::move(r)).stream);
+        }
+        std::vector<Reply> out(2);
+        for (int k = 0; k < 2; ++k) {
+            for (;;) {
+                auto event = pair[k] ? pair[k]->next(std::chrono::steady_clock::now() + std::chrono::minutes(10))
+                                     : std::nullopt;
+                if (!event || event->kind == GenerationEvent::Kind::Failed) {
+                    out[k].ids = {-1};
+                    break;
+                }
+                out[k].ids.insert(out[k].ids.end(), event->ids.begin(), event->ids.end());
+                out[k].lps.insert(out[k].lps.end(), event->logprobs.begin(), event->logprobs.end());
+                if (event->kind == GenerationEvent::Kind::Finished) break;
+            }
+        }
+        parks = pair_engine.parks();
+        return out;
+    };
+    // Pages a sequence of t tokens may hold, and the shared chunk reserve
+    // (KvManager's accounting).
+    const auto pages_for = [](std::int64_t t) {
+        return (t + kGlobalPageTokens - 1) / kGlobalPageTokens
+             + (kGroups - 1) * ((std::min<std::int64_t>(t, 1024) + kSlidingPageTokens - 1) / kSlidingPageTokens + 1);
+    };
+    const std::int64_t chunk_reserve = (kGroups - 1) * ((config.step_tokens + kSlidingPageTokens - 1) / kSlidingPageTokens + 4);
+    const auto prompt_tokens = static_cast<std::int64_t>(park_prompt.size());
+    std::uint64_t roomy_parks = 0, tight_parks = 0;
+    const auto roomy = run_pair(config.pages, roomy_parks);
+    // (room for both to start and nothing more: the newer parks at its first
+    // growth, 64 tokens in, so most of what both runs agree on comes after
+    // its resume)
+    const auto tight = run_pair(chunk_reserve + 2 * pages_for(prompt_tokens + 64), tight_parks);
+    bool parked_ok = tight_parks > 0 && roomy_parks == 0;
+    for (int k = 0; k < 2; ++k) {
+        const auto& a = roomy[static_cast<std::size_t>(k)];
+        const auto& b = tight[static_cast<std::size_t>(k)];
+        if (a.ids.empty() || a.ids.front() == -1 || b.ids.empty() || b.ids.front() == -1) {
+            std::cout << "parking, reply " << k << ": FAILED to run\n";
+            parked_ok = false;
+            continue;
+        }
+        std::size_t agree = 0;
+        while (agree < std::min(a.ids.size(), b.ids.size()) && a.ids[agree] == b.ids[agree]) ++agree;
+        double gap_max = 0;
+        for (std::size_t t = 0; t < agree && t < a.lps.size() && t < b.lps.size(); ++t)
+            gap_max = std::max(gap_max, std::abs(static_cast<double>(a.lps[t].logprob) - b.lps[t].logprob));
+        const bool same = agree == a.ids.size() && agree == b.ids.size();
+        bool near_tie = false;
+        if (!same && agree < a.lps.size() && agree < b.lps.size() && a.lps[agree].top.size() == 2
+            && b.lps[agree].top.size() == 2) {
+            near_tie = a.lps[agree].top[0].second - a.lps[agree].top[1].second < 0.5f
+                    || b.lps[agree].top[0].second - b.lps[agree].top[1].second < 0.5f;
+        }
+        parked_ok = parked_ok && (same || near_tie);
+        std::cout << "parking, reply " << k << ": " << agree << "/" << a.ids.size() << " tokens as with room"
+                  << (same ? "" : near_tie ? " (then a near-tie)" : " (DIFFERS at a clear winner)")
+                  << ", chosen log-probabilities within " << gap_max << "\n";
+    }
+    std::cout << "parking: " << tight_parks << " park(s) in the tight pool, " << roomy_parks << " with room: "
+              << (parked_ok ? "the same replies" : "FAILED") << "\n";
+    return all_ok && draws_ok && parked_ok ? 0 : 1;
 }

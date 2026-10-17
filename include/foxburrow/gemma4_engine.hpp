@@ -98,6 +98,8 @@ public:
     // waited in all.
     bool waiting() const { return waiting_.load(std::memory_order_acquire); }
     std::chrono::steady_clock::duration waited() const;
+    // Of that, the waits that have ended (the one under way, if any, not).
+    std::chrono::steady_clock::duration waits_ended() const;
     void begin_wait();
     void end_wait();
 private:
@@ -116,6 +118,12 @@ struct EngineConfig {
     std::int64_t context = 65536;
     std::int64_t step_tokens = 2048;   // most new tokens one step reads
     std::int64_t pages = 0;            // KV pool pages (set from the card's room)
+    // A sequence's KV reservation: its prompt and this much of its reply,
+    // grown by as much again as the reply reaches it (the pool holds what
+    // replies use, not what max_tokens allows: a request without max_tokens
+    // was given the rest of the context and held it all from admission).
+    // (The engine check sets it small, so a short reply grows and parks.)
+    std::int64_t reply_reserve = 1024;
 };
 
 class Engine {
@@ -151,6 +159,8 @@ public:
     std::vector<Submitted> submit_all(std::vector<GenerationRequest> requests);
 
     KvManager::Stats kv_stats() const { return kv_.stats(); }
+    // Sequences parked so far (the pool could not fund a reply's growth).
+    std::uint64_t parks() const { return parks_.load(std::memory_order_relaxed); }
     const EngineConfig& config() const { return config_; }
 
 private:
@@ -203,17 +213,13 @@ private:
     bool captured_ = false;
     std::thread thread_;
 
-    // A sequence's KV reservation: its prompt and this much of its reply,
-    // grown by as much again as the reply reaches it (the pool holds what
-    // replies use, not what max_tokens allows: a request without max_tokens
-    // was given the rest of the context and held it all from admission).
-    static constexpr std::int64_t kReplyReserve = 1024;
-
     // Requests waiting for room (submit_or_wait), and sequences parked when
     // the pool could not fund a reply's growth (in front of the others,
     // oldest first; they resume from the prefix cache with their sampling
     // state). The engine thread admits every one that fits, in that order: a
-    // request that does not fit holds back no smaller one behind it.
+    // request that does not fit holds back no smaller request behind it, but
+    // a parked reply that does not fit holds back every entry behind it (its
+    // room is not taken by later arrivals). submit() is not held back.
     struct Waiting {
         GenerationRequest request;              // (a parked sequence: empty)
         std::shared_ptr<GenerationStream> stream;
@@ -227,6 +233,7 @@ private:
     // (written under mu_ too, so the engine thread's sleep cannot miss it)
     std::atomic<std::size_t> waiting_count_{0};
     std::atomic<std::uint64_t> next_order_{0};
+    std::atomic<std::uint64_t> parks_{0};
     // (the engine thread) The queue is looked over again once a sequence has
     // ended since its last look, something was queued, kWaitRetry passed
     // (sliding pages leave as sequences read on: room with none ended), or
@@ -245,7 +252,7 @@ private:
     void reserve_decodes();
     // A parked sequence admitted again: from its cached prefix, reading the
     // rest as a prompt (the last chunk samples its next token).
-    Submitted readmit(Sequence& s, const std::vector<Digest>& hashes);
+    Submitted readmit(Sequence& s, const std::vector<Digest>& hashes, bool cached);
     // The engine's end: every waiting request failed, and none queued after.
     void fail_waiting(const std::string& why);
     static void fail_waiter(const Waiting& w, const std::string& why);
@@ -294,7 +301,7 @@ private:
     // the waiting request's own (else a new one); `hashes`: its prompt's.
     Submitted admit_request(GenerationRequest& request, std::unique_ptr<Sequence>& out, bool may_wait,
                             std::shared_ptr<GenerationStream> stream = nullptr,
-                            const std::vector<Digest>* hashes = nullptr);
+                            const std::vector<Digest>* hashes = nullptr, bool cached = true);
     void loop();
     bool step();
     // A chunk of prompt reads launched on the prompt lane; its end handled

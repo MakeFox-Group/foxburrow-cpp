@@ -118,9 +118,12 @@ public:
     // as the reply grows). Images listed in `by_reference` were sent without
     // data and must be cached. `hashes`: the prompt's chain_hashes, when the
     // caller has them.
+    // `cached` false: no prefix taken from the cache (read whole; its pages
+    // then count as room, where a matched prefix pins its window's beside
+    // the budget).
     Admission admit(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
                     std::span<const std::size_t> by_reference, std::int64_t max_new, std::int64_t first_new = -1,
-                    const std::vector<Digest>* hashes = nullptr);
+                    const std::vector<Digest>* hashes = nullptr, bool cached = true);
     // What admit() would refuse now whatever the other sequences hold
     // (Context, Capacity, ImageMissing), reserving nothing: None means only
     // Slots or Pages could keep it out, until room frees.
@@ -205,7 +208,7 @@ private:
     // (and before the slot and room checks, which depend on the others).
     Admission admit_or_check(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
                              std::span<const std::size_t> by_reference, std::int64_t max_new, std::int64_t first_new,
-                             const std::vector<Digest>* hashes, bool reserve);
+                             const std::vector<Digest>* hashes, bool cached, bool reserve);
     std::int32_t take_page(int sequence, int group, std::int64_t position);
     void hold(std::int32_t page);
     // `warm`: the page is at a reuse point (it stays warm once marked).

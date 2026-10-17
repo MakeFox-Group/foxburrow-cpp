@@ -60,6 +60,11 @@ void GenerationStream::end_wait() {
     cv_.notify_one();
 }
 
+std::chrono::steady_clock::duration GenerationStream::waits_ended() const {
+    std::lock_guard lock(mu_);
+    return waited_;
+}
+
 std::chrono::steady_clock::duration GenerationStream::waited() const {
     std::lock_guard lock(mu_);
     return waited_ + (waiting_.load(std::memory_order_acquire) ? std::chrono::steady_clock::now() - wait_from_
@@ -81,6 +86,7 @@ struct Engine::Sequence {
     std::int64_t reserved_to = 0;       // tokens its KV reservation covers (grown as the reply grows)
     std::uint64_t order = 0;            // admission order: the newest is parked first
     bool may_wait = false;              // came by submit_or_wait (parked before one that did not)
+    std::vector<Digest> hashes;         // chain hashes of its tokens as of its admission (extended at a park)
     std::vector<ImageSpan> images;
     std::vector<std::int64_t> image_row;   // each image's first row in image_embeddings; -1: by reference
     torch::Tensor image_embeddings;     // native [image tokens, 1152], then projected [.., hidden]
@@ -228,13 +234,14 @@ std::shared_ptr<GenerationStream> Engine::failed_stream(std::int64_t prompt_toke
 }
 
 Engine::Submitted Engine::admit_request(GenerationRequest& request, std::unique_ptr<Sequence>& out, bool may_wait,
-                                        std::shared_ptr<GenerationStream> stream, const std::vector<Digest>* hashes) {
+                                        std::shared_ptr<GenerationStream> stream, const std::vector<Digest>* hashes,
+                                        bool cached) {
     Submitted result;
     // (checked before admission reserves anything)
     auto image_row = image_rows(request);
     const auto max_new = std::max<std::int64_t>(1, request.sampling.max_tokens);
-    auto admission = kv_.admit(request.prompt, request.images, request.images_by_reference, max_new, kReplyReserve,
-                               hashes);
+    auto admission = kv_.admit(request.prompt, request.images, request.images_by_reference, max_new,
+                               config_.reply_reserve, hashes, cached);
     result.refusal = admission.refusal;
     result.missing_images = std::move(admission.missing_images);
     if (result.refusal != Refusal::None) return result;
@@ -255,7 +262,7 @@ Engine::Submitted Engine::admit_request(GenerationRequest& request, std::unique_
         s->cached = admission.cached_tokens;
         s->computed = admission.cached_tokens;
         s->read_to = s->prompt_len;
-        s->reserved_to = s->prompt_len + std::min(max_new, kReplyReserve);
+        s->reserved_to = s->prompt_len + std::min(max_new, config_.reply_reserve);
         s->order = next_order_.fetch_add(1, std::memory_order_relaxed);
         s->may_wait = may_wait;
         s->images = std::move(request.images);
@@ -315,6 +322,7 @@ Engine::Submitted Engine::submit_or_wait(GenerationRequest request) {
         std::unique_ptr<Sequence> s;
         auto result = admit_request(request, s, true, nullptr, &hashes);
         if (s) {
+            s->hashes = std::move(hashes);   // (kept for a park)
             std::unique_lock lock(mu_);
             if (stopping_) {
                 lock.unlock();
@@ -370,13 +378,13 @@ void Engine::fail_waiter(const Waiting& w, const std::string& why) {
     w.stream->push(std::move(event));
 }
 
-Engine::Submitted Engine::readmit(Sequence& s, const std::vector<Digest>& hashes) {
+Engine::Submitted Engine::readmit(Sequence& s, const std::vector<Digest>& hashes, bool cached) {
     std::vector<std::size_t> by_reference;
     for (std::size_t k = 0; k < s.images.size(); ++k)
         if (s.image_row[k] < 0) by_reference.push_back(k);
     // Its whole length is still at most its prompt and max_tokens.
     const auto left = std::max<std::int64_t>(1, s.sampling.max_tokens - s.generated);
-    auto admission = kv_.admit(s.tokens, s.images, by_reference, left, kReplyReserve, &hashes);
+    auto admission = kv_.admit(s.tokens, s.images, by_reference, left, config_.reply_reserve, &hashes, cached);
     Submitted result;
     result.refusal = admission.refusal;
     result.missing_images = std::move(admission.missing_images);
@@ -385,7 +393,7 @@ Engine::Submitted Engine::readmit(Sequence& s, const std::vector<Digest>& hashes
     s.slot = admission.sequence;
     s.computed = admission.cached_tokens;
     s.read_to = n;
-    s.reserved_to = n + std::min(left, kReplyReserve);
+    s.reserved_to = n + std::min(left, config_.reply_reserve);
     // (its order stays: resumed, it is no newer than it was)
     return result;
 }
@@ -413,9 +421,16 @@ void Engine::admit_waiting() {
     for (auto it = waiting_.begin(); it != waiting_.end();) {
         std::unique_ptr<Sequence> s;
         Submitted result;
+        const auto admit = [&](bool cached) {
+            return it->parked ? readmit(*it->parked, it->hashes, cached)
+                              : admit_request(it->request, s, true, it->stream, &it->hashes, cached);
+        };
         try {
-            result = it->parked ? readmit(*it->parked, it->hashes)
-                                : admit_request(it->request, s, true, it->stream, &it->hashes);
+            result = admit(true);
+            // Refused with nothing else in the pool: its cached prefix pins
+            // its window's pages beside the budget; read whole, those pages
+            // are room (Capacity, judged cold, said it fits).
+            if (result.refusal == Refusal::Pages && kv_.stats().live == 0) result = admit(false);
         } catch (const std::exception& e) {
             fail_waiter(*it, e.what());
             it = waiting_.erase(it);
@@ -423,6 +438,7 @@ void Engine::admit_waiting() {
         }
         if (result.refusal == Refusal::None) {
             if (it->parked) s = std::move(it->parked);
+            s->hashes = std::move(it->hashes);   // (kept for a park)
             it->stream->end_wait();
             running_.push_back(std::move(s));
             it = waiting_.erase(it);
@@ -430,15 +446,17 @@ void Engine::admit_waiting() {
         }
         if (result.refusal == Refusal::Slots) break;   // no slot for anyone behind it either
         if (result.refusal == Refusal::Pages) {
-            // Refused with nothing else in the pool: never, with the cache as
-            // it is (a cached prefix pins its window's pages beside the
-            // budget), and nothing would change it while it waits.
             if (kv_.stats().live == 0) {
                 fail_waiter(*it, "the card's KV cache cannot hold this request");
                 it = waiting_.erase(it);
                 continue;
             }
-            ++it;   // a smaller one behind it may fit
+            // A parked reply is not passed by a request that came later (it
+            // would wait while they took the room it needs: vLLM likewise
+            // takes nothing new while a preempted request waits); a request
+            // is, by a smaller one behind it.
+            if (it->parked) break;
+            ++it;
             continue;
         }
         // (Context and Capacity were refused before it waited; an image sent
@@ -460,7 +478,7 @@ void Engine::reserve_decodes() {
     const auto is_parked = [&](const Sequence* s) { return std::find(parked.begin(), parked.end(), s) != parked.end(); };
     for (auto* s : live) {
         if (is_parked(s) || s->computed < s->read_to || s->computed + 1 <= s->reserved_to) continue;
-        const auto target = std::min(s->prompt_len + s->sampling.max_tokens, s->computed + 1 + kReplyReserve);
+        const auto target = std::min(s->prompt_len + s->sampling.max_tokens, s->computed + 1 + config_.reply_reserve);
         while (!kv_.grow(s->slot, target)) {
             // The newest that came to wait (else the newest), never one whose
             // chunk the card is reading; the sequence itself at worst (it
@@ -482,22 +500,33 @@ void Engine::reserve_decodes() {
         if (!is_parked(s)) s->reserved_to = target;
     }
     if (parked.empty()) return;
-    // Into the queue, in front of the requests (oldest parked first): each
-    // resumes from what the prefix cache keeps of it, with its sampling,
-    // grammar and stop state as they were.
-    std::lock_guard queue(waiting_mu_);
+    // Out of the running, their hashes brought up to their tokens (the ones
+    // they came with, extended: before the queue's lock, which submitters
+    // take).
+    std::vector<Waiting> entries;
     for (auto* p : parked) {
         const auto found = std::find_if(running_.begin(), running_.end(),
                                         [&](const std::unique_ptr<Sequence>& s) { return s.get() == p; });
         auto owned = std::move(*found);
         running_.erase(found);
-        spdlog::info("gemma4 engine: the KV pool is full: a reply parked at {} tokens until room frees",
-                     owned->tokens.size());
+        parks_.fetch_add(1, std::memory_order_relaxed);
+        // (one admitted this pass and parked before it ran is not news)
+        if (owned->generated > 0)
+            spdlog::info("gemma4 engine: the KV pool is full: a reply parked at {} tokens until room frees",
+                         owned->tokens.size());
         owned->stream->begin_wait();
+        extend_chain_hashes(owned->hashes, owned->tokens, owned->images);
         Waiting w;
         w.stream = owned->stream;
-        w.hashes = chain_hashes(owned->tokens, owned->images);
+        w.hashes = std::move(owned->hashes);
         w.parked = std::move(owned);
+        entries.push_back(std::move(w));
+    }
+    // Into the queue, in front of the requests (oldest parked first): each
+    // resumes from what the prefix cache keeps of it, with its sampling,
+    // grammar and stop state as they were.
+    std::lock_guard queue(waiting_mu_);
+    for (auto& w : entries) {
         auto at = std::find_if(waiting_.begin(), waiting_.end(), [&](const Waiting& other) {
             return !other.parked || other.parked->order > w.parked->order;
         });
@@ -600,8 +629,9 @@ void Engine::loop() {
             incoming_.clear();
         }
         try {
-            // Then the waiting requests the room now takes, behind those.
-            admit_waiting();
+            // (with something running, the step looks at the queue itself,
+            // after funding the running replies' growth)
+            if (running_.empty()) admit_waiting();
             if (!step()) {
                 // Nothing could be funded this step (every chunk waits on the
                 // shared reserve another sequence's chunk holds): look again
@@ -730,8 +760,11 @@ bool Engine::step() {
     }
 
     // The decodes' reservations past their next token (parking the newest
-    // while the pool cannot fund them).
+    // while the pool cannot fund them), then the waiting requests and parked
+    // replies the room left takes: growth first, so one admitted now is not
+    // parked before it ran.
     reserve_decodes();
+    admit_waiting();
 
     // Every decode on the decode lane (high priority), one token each: a
     // prompt chunk in flight beside it slows the step, never holds it.

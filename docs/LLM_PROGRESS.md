@@ -1002,6 +1002,28 @@ sessions that only need an 8k context ... run them all in parallel". So:
   once (both paths); a request with bad embedding rows is refused before it
   waits; queued entries carry their prompt hashes (admission and the
   queue's look hash nothing again); a peer read error (reset) counts as gone.
+- Fixed from that version's audit (dbe59180): a parked reply could starve
+  while later requests took its room (now none is admitted past it); a
+  reply refused pages with nothing else live is tried again read whole
+  before it fails (its cached window counted against it); the queue is
+  looked at after the growth is funded (a request admitted then parked in
+  the same pass, each park hashing its whole prompt, under the queue's
+  lock); a sequence keeps its hashes and a park extends them, outside the
+  lock; the logged decode rate leaves out time parked; `grow` with no new
+  pages returns at once; the first token's time subtracts only the waits
+  ended before it. `EngineConfig::reply_reserve` (1,024) replaces the
+  constant, for the engine check.
+- **Engine check, parking**: two greedy replies to the last case's prompt
+  (reserve 64 tokens a time), with room and in a pool where both start but
+  cannot grow: the newer parks 66 tokens in (one park; none with room) and
+  resumes once the older ends. Both match the run with room until a
+  near-tie (the parked one 134 tokens: 68 after its resume; the other 205,
+  alone after the park), chosen log-probabilities within 0.12.
+- A reply of `queue_check`'s 24 that went "..., 50, 60, ..." was the model,
+  not the engine: at the token that began "60" its first choice was "..."
+  (-0.29), which the JSON array grammar does not allow; "6" (-1.73) was
+  the best allowed. Alone it counts on; where it reaches for "..." moves
+  with the batch's arithmetic. queue_check no longer judges the text.
 
 The first version:
 - `Engine::submit_or_wait`: a request refused for slots or pages joins a

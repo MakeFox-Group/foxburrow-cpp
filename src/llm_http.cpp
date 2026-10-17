@@ -688,8 +688,9 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         // (counting the first too, a one-token reply logged 90,000 tok/s).
         // `completion` counts the tokens the engine sampled (with the stop
         // token when one ended the reply: sampled after the first token, it
-        // belongs in the rate).
-        const double decode = first_token ? std::chrono::duration<double>(now - *first_token).count() : 0.0;
+        // belongs in the rate). Time parked mid-reply is not decoding.
+        const double decode = first_token
+            ? std::chrono::duration<double>(now - *first_token).count() - (queued - queued_before_first) : 0.0;
         const double rate = completion > 1 && decode > 0 ? static_cast<double>(completion - 1) / decode : 0.0;
         spdlog::info("llm[{}] end: {}; prompt {} ({} cached), completion {} ({} reasoning), content {} chars, "
                      "reasoning {} chars, {} tool call(s); queued {:.2f} s, first token {:.2f} s, {:.1f} tok/s, "
@@ -848,7 +849,9 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         if (event->kind == gemma4::GenerationEvent::Kind::Delta) {
             if (!event->ids.empty() && !first_token) {
                 first_token = Clock::now();
-                queued_before_first = std::chrono::duration<double>(stream->waited()).count();
+                // (the waits ended by now: one under way began after the
+                // engine made this token)
+                queued_before_first = std::chrono::duration<double>(stream->waits_ended()).count();
             }
             generated += static_cast<std::int64_t>(event->ids.size());
             for (const auto token : event->ids) {

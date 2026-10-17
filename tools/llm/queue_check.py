@@ -159,22 +159,9 @@ res = batch(n, lambda i: body(f"Long {i}: list the numbers from 1 to 5000 as a J
 done = [json.loads(p) for s, p in res if s == 200]
 whole = [d for d in done if d["usage"]["completion_tokens"] == length and d["choices"][0]["finish_reason"] == "length"]
 check(len(whole) == n, f"{n} replies of {length} tokens past the pool all finished whole ({len(whole)} of {n})")
-
-
-def counts_on(text):
-    """The reply is the start of [1, 2, 3, ...]: no number lost or repeated where a parked reply resumed.
-    Where one breaks, its text there is printed."""
-    items = [x.strip() for x in text.strip().lstrip("[").split(",")][:-1]   # (the last may be cut off)
-    for k, x in enumerate(items):
-        if x != str(k + 1):
-            at = text.find(", " + x + ",") if k else 0
-            print(f"     breaks at item {k} ({x!r} for {k + 1}): {text[max(0, at - 60):at + 60]!r}", flush=True)
-            return False
-    return len(items) > 100
-
-
-counted = [d for d in whole if counts_on(d["choices"][0]["message"]["content"])]
-check(len(counted) == len(whole), f"every one counts on without a gap or repeat ({len(counted)} of {len(whole)})")
+# (That a resumed reply says what it would have said unparked is gemma4_engine_check's parking case: the
+# replies' text here is the model's, which strays from counting where it would have written "..." and the
+# grammar did not let it, at places that move with the batch's arithmetic.)
 check(peak[0] > 0, f"some waited or were parked meanwhile (most waiting at once: {peak[0]})")
 check(load()[:3:2] == (0, 0), "nothing running or waiting after them")
 

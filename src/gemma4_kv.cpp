@@ -208,14 +208,14 @@ std::int32_t KvManager::take_page(int sequence, int group, std::int64_t position
 
 KvManager::Admission KvManager::admit(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
                                       std::span<const std::size_t> by_reference, std::int64_t max_new,
-                                      std::int64_t first_new, const std::vector<Digest>* hashes) {
-    return admit_or_check(tokens, images, by_reference, max_new, first_new, hashes, true);
+                                      std::int64_t first_new, const std::vector<Digest>* hashes, bool cached) {
+    return admit_or_check(tokens, images, by_reference, max_new, first_new, hashes, cached, true);
 }
 
 KvManager::Admission KvManager::check(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
                                       std::span<const std::size_t> by_reference, std::int64_t max_new,
                                       const std::vector<Digest>* hashes) {
-    return admit_or_check(tokens, images, by_reference, max_new, -1, hashes, false);
+    return admit_or_check(tokens, images, by_reference, max_new, -1, hashes, true, false);
 }
 
 bool KvManager::grow(int sequence, std::int64_t total_tokens) {
@@ -225,6 +225,11 @@ bool KvManager::grow(int sequence, std::int64_t total_tokens) {
     if (total_tokens <= s.total_tokens) return true;
     const std::int64_t more = ceil_div(total_tokens, kGlobalPageTokens) - ceil_div(s.total_tokens, kGlobalPageTokens)
                             + sliding_limit(total_tokens) - sliding_limit(s.total_tokens);
+    if (more == 0) {
+        // (the same pages: nothing more to fund)
+        s.total_tokens = total_tokens;
+        return true;
+    }
     // The larger limit's share of the totals, funded as admission funds one.
     const auto outstanding = outstanding_ + std::max<std::int64_t>(0, s.limit + more - s.charged)
                            - std::max<std::int64_t>(0, s.limit - s.charged);
@@ -241,7 +246,7 @@ bool KvManager::grow(int sequence, std::int64_t total_tokens) {
 KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
                                                std::span<const std::size_t> by_reference, std::int64_t max_new,
                                                std::int64_t first_new, const std::vector<Digest>* given,
-                                               bool reserve) {
+                                               bool cached, bool reserve) {
     Admission result;
     const auto n = static_cast<std::int64_t>(tokens.size());
     const std::int64_t total = n + std::max<std::int64_t>(0, max_new);   // the most it may grow to
@@ -281,7 +286,8 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
     // whole prompt (the last token must be read to produce logits), with
     // every global page below L and every sliding page of the window ending
     // at L cached in all five sliding groups.
-    const std::int64_t cap = ((n - 1) / kGlobalPageTokens) * kGlobalPageTokens;
+    // (none when the caller reads it whole)
+    const std::int64_t cap = cached ? ((n - 1) / kGlobalPageTokens) * kGlobalPageTokens : 0;
     std::int64_t global_run = 0;   // tokens covered by consecutive cached global pages
     while (global_run + kGlobalPageTokens <= cap) {
         const auto k = static_cast<std::size_t>((global_run + kGlobalPageTokens) / kHashBlock - 1);

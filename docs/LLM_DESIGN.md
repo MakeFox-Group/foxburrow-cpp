@@ -959,10 +959,17 @@ context ... run them all in parallel").
   prompt and the reply's first 1,024 tokens, grown 1,024 at a time as the
   reply reaches them. When the pool cannot fund a decoding sequence's growth,
   the newest running sequence that came to wait (the bot's last) is
-  **parked**: its pages go back (they stay in the prefix cache), it waits in
-  front of the queue, and resumes from the cached prefix with its sampling,
-  grammar and stop state, reading what the cache lost as a prompt. (vLLM's
-  recompute preemption; the prefix cache makes it cheap.)
+  **parked**: its pages go back (they stay in the prefix cache), and it
+  resumes from the cached prefix with its sampling, grammar and stop state,
+  reading what the cache lost as a prompt. (vLLM's recompute preemption; the
+  prefix cache makes it cheap.)
+- **A parked reply goes before new requests:** it waits at the front of the
+  queue (oldest parked first), and while it does not fit, no request that
+  came later is admitted past it (it would take the room the reply needs, as
+  vLLM takes nothing new while a preempted request waits). The bot's
+  `queue: false` requests still start whenever they fit.
+- Each look at the queue comes after the running replies' growth is funded,
+  so a request admitted is not parked before it runs.
 - No bound on the queue and no wait limit (as vLLM's defaults); a client that
   leaves leaves the queue. Refused at once still: what can never fit
   (context; more KV than the card's whole pool, empty and cold) and images

@@ -64,6 +64,10 @@ struct Linear {
 struct Layer {
     bool global = false;
     Linear q, k, v, o;            // v is empty on global layers (k = v projection)
+    // q, k and v (q and k on a global layer) stacked, as are gate and up: one
+    // GEMV launch for each set on few tokens. In int4 form only; q, k, v,
+    // gate and up are then views of these rows (counted there, not here).
+    Linear qkv, gate_up;
     torch::Tensor q_norm, k_norm; // [head_dim]
     torch::Tensor input_norm, post_attention_norm;
     torch::Tensor pre_ffw_norm, post_ffw_norm, post_ffw_norm_1, pre_ffw_norm_2, post_ffw_norm_2;

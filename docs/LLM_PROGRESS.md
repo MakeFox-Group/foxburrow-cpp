@@ -390,8 +390,23 @@ thinking (reasoning_content plus the answer). Single stream: first token
   Measured no faster: 160.3 tok/s short (160.1 before), the 4-in-flight run
   2.96 s (2.91). With the 16-byte loads tried earlier, the GEMV's time is not
   its load issue rate.
-- Next: q, k and v (q and k on the global layers) as one GEMV launch over
-  their stacked rows, and the dense MLP's gate and up likewise.
+- **q, k and v in one launch, gate and up in one, GELU times up in one**:
+  the weights stacked at load (the projections are views of their rows, no
+  extra memory), one GEMV over the stack writing each part to its own
+  contiguous output, and a GELU-times-up kernel written as ATen's GELU. Bit
+  for bit the per-projection GEMVs and torch's ops (engine check). Decode
+  **160 → 167 tok/s** short, **140 → 149-151 tok/s** at a 10.2K prompt.
+- A regression on the way, found and fixed: the first version picked the
+  output part by indexing the kernel parameter's arrays with a computed
+  value, which put the whole parameter in local memory (a 48-byte stack
+  frame per thread, `cuobjdump -res-usage`) and slowed single-stream decode
+  to about 130 tok/s. Constant indices only; STACK:0 again. Check a GEMV
+  change's stack frame before measuring.
+- The engine check's 4-in-flight run composes its steps by thread timing
+  (prompts arrive while steps run), so a faster engine can group tokens
+  differently and flip a near-tie (seen once: case 3 15/64); two reruns of
+  the same binary reproduce the baseline exactly (log-probabilities to every
+  digit). Not a change in the arithmetic.
 
 ## Client text that spells special tokens (2026-10-16)
 

@@ -303,6 +303,30 @@ Weights load_gemma4_weights_direct(const std::filesystem::path& dir, torch::Devi
         L.gate = take_linear(t, p + "mlp.gate_proj", c.dense_intermediate, H);
         L.up = take_linear(t, p + "mlp.up_proj", c.dense_intermediate, H);
         L.down = take_linear(t, p + "mlp.down_proj", H, c.dense_intermediate);
+        // (q, k, v and gate, up each read one input: held stacked, see Layer)
+        const auto stack = [](std::initializer_list<Linear*> parts) {
+            Linear s;
+            for (const auto* l : parts)
+                if (!l->int4()) return s;
+            std::vector<torch::Tensor> packed, scales;
+            for (const auto* l : parts) {
+                packed.push_back(l->packed);
+                scales.push_back(l->scales);
+                s.out += l->out;
+            }
+            s.in = (*parts.begin())->in;
+            s.packed = torch::cat(packed, 0);
+            s.scales = torch::cat(scales, 0);
+            std::int64_t row = 0;
+            for (auto* l : parts) {
+                l->packed = s.packed.narrow(0, row, l->out);
+                l->scales = s.scales.narrow(0, row, l->out);
+                row += l->out;
+            }
+            return s;
+        };
+        L.qkv = L.global ? stack({&L.q, &L.k}) : stack({&L.q, &L.k, &L.v});
+        L.gate_up = stack({&L.gate, &L.up});
         L.router_proj = take(t, p + "router.proj.weight", {E, H});
         L.router_scale = take(t, p + "router.scale", {H});
         L.per_expert_scale = take(t, p + "router.per_expert_scale", {E});
@@ -491,6 +515,12 @@ torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tens
 }
 
 torch::Tensor dense_mlp(const Layer& L, const torch::Tensor& m, bool fast) {
+    // Few tokens on the card: gate and up in one launch over their stacked
+    // rows, GELU times up in one more (both bit for bit the ops below).
+    if (fast && L.gate_up.int4() && m.is_cuda() && m.dim() == 2 && m.size(0) >= 1 && m.size(0) <= kGemvMaxTokens) {
+        const auto parts = int4_gemv_split(m.contiguous(), L.gate_up.packed, L.gate_up.scales, {L.gate.out, L.up.out});
+        return linear(gelu_tanh_mul(parts[0], parts[1]), L.down, fast);
+    }
     return linear(torch::gelu(linear(m, L.gate, fast), "tanh") * linear(m, L.up, fast), L.down, fast);
 }
 

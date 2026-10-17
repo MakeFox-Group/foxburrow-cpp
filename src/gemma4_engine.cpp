@@ -568,8 +568,22 @@ torch::Tensor Engine::forward(const StepBatch& b) {
         const std::int64_t kvh = L.global ? c.global_kv_heads : c.sliding_kv_heads;
         const auto& inv = L.global ? global_inv_freq_ : sliding_inv_freq_;
         const auto h = next_h.defined() ? next_h : ops::rms_norm(x, L.input_norm, c.rms_eps);
-        const auto q = norm_rope(ops::linear(h, L.q, true).view({T, c.heads, D}), L.q_norm, b.positions64, inv, c.rms_eps);
-        const auto t = ops::linear(h, L.k, true).view({T, kvh, D});
+        // q, k and v of few tokens in one launch over their stacked rows.
+        torch::Tensor qp, kp, vp;
+        if (L.qkv.int4() && h.is_cuda() && T >= 1 && T <= kGemvMaxTokens) {
+            auto parts = int4_gemv_split(h.contiguous(), L.qkv.packed, L.qkv.scales,
+                                         L.global ? std::vector<std::int64_t>{L.q.out, L.k.out}
+                                                  : std::vector<std::int64_t>{L.q.out, L.k.out, L.v.out});
+            qp = std::move(parts[0]);
+            kp = std::move(parts[1]);
+            if (!L.global) vp = std::move(parts[2]);
+        } else {
+            qp = ops::linear(h, L.q, true);
+            kp = ops::linear(h, L.k, true);
+            if (!L.global) vp = ops::linear(h, L.v, true);
+        }
+        const auto q = norm_rope(qp.view({T, c.heads, D}), L.q_norm, b.positions64, inv, c.rms_eps);
+        const auto t = kp.view({T, kvh, D});
         torch::Tensor attn;
         if (L.global) {
             const auto n = ops::rms_norm(t, torch::Tensor(), c.rms_eps).contiguous();
@@ -577,7 +591,7 @@ torch::Tensor Engine::forward(const StepBatch& b) {
             attn = attention_global(q, pool_, slot.slot, L.k_norm, inv, b.attention);
         } else {
             const auto k = norm_rope(t, L.k_norm, b.positions64, inv, c.rms_eps);
-            const auto v = ops::rms_norm(ops::linear(h, L.v, true).view({T, kvh, D}), torch::Tensor(), c.rms_eps).contiguous();
+            const auto v = ops::rms_norm(vp.view({T, kvh, D}), torch::Tensor(), c.rms_eps).contiguous();
             kv_write_sliding(pool_, slot.group, slot.slot, k, v, b.attention);
             attn = attention_sliding(q, pool_, slot.group, slot.slot, b.attention, c.window);
         }

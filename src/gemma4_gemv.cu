@@ -10,7 +10,9 @@
 
 #include <climits>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace foxburrow::gemma4 {
 
@@ -41,10 +43,20 @@ __device__ __forceinline__ float warp_sum(float v) {
 __device__ __forceinline__ void store(__nv_bfloat16* y, long long i, float v) { y[i] = __float2bfloat16(v); }
 __device__ __forceinline__ void store(float* y, long long i, float v) { y[i] = v; }
 
+// Where the output rows go: part p holds rows [start[p], start[p + 1]) as a
+// contiguous [M, start[p + 1] - start[p]]. One part is the plain [M, N].
+template <typename Out>
+struct GemvOut {
+    static_assert(kGemvMaxParts == 3, "gemv_kernel chooses among three parts by constant index");
+    Out* y[kGemvMaxParts];
+    int start[kGemvMaxParts + 1];
+    int parts;
+};
+
 // y[m, n] = sum_k x[m, k] W[n, k], one warp per n, every m at once.
 template <typename Out>
 __global__ void gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint32_t* __restrict__ packed,
-                            const __nv_bfloat16* __restrict__ scales, Out* __restrict__ y,
+                            const __nv_bfloat16* __restrict__ scales, const GemvOut<Out> out,
                             int M, int N, int K) {
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * kWarps + (threadIdx.x >> 5);
@@ -65,12 +77,45 @@ __global__ void gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint
             acc[m] += s * dot8(w, xv);
         }
     }
+    // The row's part, chosen by constant indices only: indexing the
+    // parameter's arrays by a value computed here puts the whole parameter in
+    // local memory (a 48-byte stack frame in every thread, which cost decode
+    // about a fifth of its speed).
+    Out* y = out.y[0];
+    int first = out.start[0], end = out.start[1];
+    if (out.parts > 1 && n >= out.start[1]) {
+        y = out.y[1];
+        first = out.start[1];
+        end = out.start[2];
+    }
+    if (out.parts > 2 && n >= out.start[2]) {
+        y = out.y[2];
+        first = out.start[2];
+        end = out.start[3];
+    }
+    const long long width = end - first, col = n - first;
 #pragma unroll
     for (int m = 0; m < kGemvMaxTokens; ++m) {
         if (m >= M) break;
         const float v = warp_sum(acc[m]);
-        if (lane == 0) store(y, static_cast<long long>(m) * N + n, v);
+        if (lane == 0) store(y, static_cast<long long>(m) * width + col, v);
     }
+}
+
+// torch::gelu(gate, "tanh") * up on bf16, its arithmetic step for step: the
+// GELU in fp32 as ATen's kernel writes it (x cubed, then 0.5x(1 + tanh(beta
+// (x + kappa x^3)))), rounded to bf16, then the bf16 product.
+__global__ void gelu_tanh_mul_kernel(const __nv_bfloat16* __restrict__ gate, const __nv_bfloat16* __restrict__ up,
+                                     __nv_bfloat16* __restrict__ out, long long n) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    constexpr float kBeta = static_cast<float>(1.4142135623730951 * 1.1283791670955126 * 0.5);
+    constexpr float kKappa = 0.044715f;
+    const float x = __bfloat162float(gate[i]);
+    const float x_cube = x * x * x;
+    const float inner = kBeta * (x + kKappa * x_cube);
+    const float g = __bfloat162float(__float2bfloat16(0.5f * x * (1.f + tanhf(inner))));
+    out[i] = __float2bfloat16(g * __bfloat162float(up[i]));
 }
 
 // One (token, slot) pair per blockIdx.y: rows of that pair's expert against
@@ -461,14 +506,70 @@ torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, con
     const c10::cuda::CUDAGuard guard(x.device());
     const dim3 grid(static_cast<unsigned>((N + kWarps - 1) / kWarps));
     const auto stream = at::cuda::getCurrentCUDAStream();
-    if (fp32_out)
-        gemv_kernel<float><<<grid, 32 * kWarps, 0, stream>>>(bf(x), u32(packed), bf(scales), y.data_ptr<float>(),
+    if (fp32_out) {
+        const GemvOut<float> out{{y.data_ptr<float>()}, {0, static_cast<int>(N)}, 1};
+        gemv_kernel<float><<<grid, 32 * kWarps, 0, stream>>>(bf(x), u32(packed), bf(scales), out,
             static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
-    else
-        gemv_kernel<__nv_bfloat16><<<grid, 32 * kWarps, 0, stream>>>(bf(x), u32(packed), bf(scales), bf_mut(y),
+    } else {
+        const GemvOut<__nv_bfloat16> out{{bf_mut(y)}, {0, static_cast<int>(N)}, 1};
+        gemv_kernel<__nv_bfloat16><<<grid, 32 * kWarps, 0, stream>>>(bf(x), u32(packed), bf(scales), out,
             static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;
+}
+
+std::vector<torch::Tensor> int4_gemv_split(const torch::Tensor& x, const torch::Tensor& packed,
+                                           const torch::Tensor& scales, const std::vector<std::int64_t>& sizes) {
+    require(x.dim() == 2 && x.scalar_type() == torch::kBFloat16 && x.is_contiguous() && x.is_cuda(),
+            "x must be contiguous bf16 [M, K] on the card");
+    const auto M = x.size(0), K = x.size(1), N = packed.size(0);
+    require(M >= 1 && M <= kGemvMaxTokens, "M out of range");
+    require(K % 32 == 0 && packed.scalar_type() == torch::kInt32 && packed.is_contiguous()
+            && packed.sizes() == torch::IntArrayRef({N, K / 8}) && packed.device() == x.device(),
+            "packed must be contiguous int32 [N, K/8] on x's card");
+    require(scales.scalar_type() == torch::kBFloat16 && scales.is_contiguous()
+            && scales.sizes() == torch::IntArrayRef({N, K / 32}) && scales.device() == x.device(),
+            "scales must be contiguous bf16 [N, K/32] on x's card");
+    require(!sizes.empty() && sizes.size() <= kGemvMaxParts, "one to three parts");
+    std::int64_t total = 0;
+    for (const auto s : sizes) {
+        require(s >= 1, "every part has rows");
+        total += s;
+    }
+    require(total == N && N <= std::numeric_limits<int>::max(), "the parts must cover the rows exactly");
+    std::vector<torch::Tensor> parts;
+    GemvOut<__nv_bfloat16> out{};
+    out.parts = static_cast<int>(sizes.size());
+    std::int64_t start = 0;
+    for (std::size_t p = 0; p < sizes.size(); ++p) {
+        parts.push_back(torch::empty({M, sizes[p]}, x.options()));
+        out.y[p] = bf_mut(parts.back());
+        out.start[p] = static_cast<int>(start);
+        start += sizes[p];
+    }
+    for (std::size_t p = sizes.size(); p <= kGemvMaxParts; ++p) out.start[p] = static_cast<int>(N);
+    const c10::cuda::CUDAGuard guard(x.device());
+    gemv_kernel<__nv_bfloat16><<<static_cast<unsigned>((N + kWarps - 1) / kWarps), 32 * kWarps, 0,
+                                 at::cuda::getCurrentCUDAStream()>>>(bf(x), u32(packed), bf(scales), out,
+        static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return parts;
+}
+
+torch::Tensor gelu_tanh_mul(const torch::Tensor& gate, const torch::Tensor& up) {
+    require(gate.scalar_type() == torch::kBFloat16 && up.scalar_type() == torch::kBFloat16 && gate.is_cuda()
+            && gate.sizes() == up.sizes() && up.device() == gate.device(),
+            "gate and up must be bf16 of one shape on one card");
+    const auto g = gate.contiguous(), u = up.contiguous();
+    auto out = torch::empty_like(g);
+    const auto n = g.numel();
+    if (n == 0) return out;
+    const c10::cuda::CUDAGuard guard(gate.device());
+    gelu_tanh_mul_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        bf(g), bf(u), bf_mut(out), n);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
 }
 
 torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,

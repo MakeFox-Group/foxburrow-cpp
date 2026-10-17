@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <utility>
+#include <vector>
 
 namespace foxburrow::gemma4 {
 
@@ -26,6 +27,18 @@ inline constexpr std::int64_t kGemvChunkTokens = 64;
 // [N, K/32]. x bf16, M <= kGemvMaxTokens; y bf16, or fp32 (the LM head's logits).
 torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, const torch::Tensor& scales,
                         bool fp32_out = false);
+
+// The same over stacked weights in one launch, each part of the output rows
+// written to its own contiguous bf16 [M, sizes[i]] (q, k and v of one input,
+// say): row by row the arithmetic of int4_gemv. At most kGemvMaxParts parts,
+// summing to N.
+inline constexpr std::size_t kGemvMaxParts = 3;
+std::vector<torch::Tensor> int4_gemv_split(const torch::Tensor& x, const torch::Tensor& packed,
+                                           const torch::Tensor& scales, const std::vector<std::int64_t>& sizes);
+
+// bf16 GELU-tanh(gate) * up in one launch: bit for bit
+// torch::gelu(gate, "tanh") * up on bf16 tensors of one shape.
+torch::Tensor gelu_tanh_mul(const torch::Tensor& gate, const torch::Tensor& up);
 
 // The routed experts of one layer for few tokens, without leaving the card:
 // for every (token, slot) pair, gate/up from the expert's stacked int4

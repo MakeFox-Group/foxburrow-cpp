@@ -149,6 +149,40 @@ int main(int argc, char** argv) {
         std::cout << "fused layer tails vs op chain: " << (tails_ok ? "identical" : "DIFFER") << "\n";
         if (!tails_ok) return 1;
 
+        // The stacked GEMVs (q, k, v and gate, up in one launch each) against
+        // the per-projection GEMV, and GELU times up against torch's ops: bit
+        // for bit, on a sliding and a global layer, one token and seven.
+        bool stacked_ok = true;
+        for (const auto& Ll : weights.layers) {
+            if (!Ll.qkv.int4() || !Ll.gate_up.int4()) {
+                stacked_ok = false;
+                break;
+            }
+        }
+        for (const std::size_t l : {std::size_t{0}, std::size_t{5}}) {
+            const auto& Ll = weights.layers[l];
+            for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{7}}) {
+                const auto h = (torch::randn({rows, weights.config.hidden}, opts)).to(torch::kBFloat16);
+                std::vector<const Linear*> qkv{&Ll.q, &Ll.k};
+                if (!Ll.global) qkv.push_back(&Ll.v);
+                std::vector<std::int64_t> sizes;
+                for (const auto* p : qkv) sizes.push_back(p->out);
+                const auto parts = int4_gemv_split(h, Ll.qkv.packed, Ll.qkv.scales, sizes);
+                for (std::size_t p = 0; p < qkv.size(); ++p)
+                    stacked_ok = stacked_ok && torch::equal(parts[p], int4_gemv(h, qkv[p]->packed, qkv[p]->scales));
+                const auto gu = int4_gemv_split(h, Ll.gate_up.packed, Ll.gate_up.scales, {Ll.gate.out, Ll.up.out});
+                const auto gate = int4_gemv(h, Ll.gate.packed, Ll.gate.scales), up = int4_gemv(h, Ll.up.packed, Ll.up.scales);
+                stacked_ok = stacked_ok && torch::equal(gu[0], gate) && torch::equal(gu[1], up)
+                          && torch::equal(gelu_tanh_mul(gate, up), torch::gelu(gate, "tanh") * up);
+            }
+        }
+        const auto wide = (torch::randn({4096, 33}, opts) * 4.0).to(torch::kBFloat16);
+        const auto other = torch::randn({4096, 33}, opts).to(torch::kBFloat16);
+        stacked_ok = stacked_ok && torch::equal(gelu_tanh_mul(wide, other), torch::gelu(wide, "tanh") * other);
+        std::cout << "stacked GEMVs and GELU-times-up vs per-projection and ops: " << (stacked_ok ? "identical" : "DIFFER")
+                  << "\n";
+        if (!stacked_ok) return 1;
+
         // The few-token router against the op chain, on every layer's router
         // and 16 residual rows. Its fp32 sums round to bf16 in another order
         // than cuBLAS's, so a logit may land one bf16 step away (about 0.03 at

@@ -492,27 +492,35 @@ void launch_gemv(const __nv_bfloat16* x, const std::uint32_t* packed, const __nv
                  const GemvOut<Out>& out, int M, int N, int K, cudaStream_t stream) {
     static_assert(kGemvMaxTokens == 16, "launch_gemv's widths end at kGemvMaxTokens");
     const int warps = tc_warps(K);
-    // T, the row tiles a block takes, from N (it does not change a sum): four
-    // where there are thousands of blocks regardless (the LM head), else a
-    // tile a block, as many blocks as the rows give.
-    const bool wide = N >= 16 * 4 * 1024;
-    const int T = wide ? 4 : 1;
     // One or two warps keep three stages in flight, more keep one each (a
-    // block within the 48 KB of shared memory a launch has unasked); with
-    // several tiles a block, three only where a tile has at least three
-    // stages (its scale buffers' condition).
-    const bool deep = warps <= 2 && (T == 1 || (K / 64 + kTcUnit - 1) / kTcUnit / warps >= 3);
-    const int S = deep ? 4 : 2;
+    // block within the 48 KB of shared memory a launch has unasked).
+    const auto stages = [&](bool deep) { return deep ? 4 : 2; };
+    // The tensor cores or not from M, K and alignment alone (with one tile a
+    // block, its smallest), so a stacked launch and the per-projection ones
+    // take the same kernel: a K whose block would pass 48 KB, past this
+    // model's, takes the scalar kernel.
     if (M >= 2 && K % 64 == 0 && reinterpret_cast<std::uintptr_t>(packed) % 16 == 0
         && reinterpret_cast<std::uintptr_t>(scales) % 4 == 0 && reinterpret_cast<std::uintptr_t>(x) % 16 == 0
-        && tc_smem_bytes(warps, S, T, K) <= 48 * 1024) {   // (more: a K past this model's, the scalar kernel)
+        && tc_smem_bytes(warps, stages(warps <= 2), 1, K) <= 48 * 1024) {
+        // T, the row tiles a block takes (it does not change a sum): four
+        // where there are thousands of blocks regardless (the LM head) and
+        // the block fits, else a tile a block, as many blocks as the rows
+        // give. With several tiles a block, three stages in flight only where
+        // a tile has at least three (its scale buffers' condition).
+        bool wide = N >= 16 * 4 * 1024;
+        bool deep = warps <= 2 && (!wide || (K / 64 + kTcUnit - 1) / kTcUnit / warps >= 3);
+        if (wide && tc_smem_bytes(warps, stages(deep), 4, K) > 48 * 1024) {
+            wide = false;
+            deep = warps <= 2;
+        }
+        const int T = wide ? 4 : 1, S = stages(deep);
         const dim3 tc_grid(static_cast<unsigned>((N + 16 * T - 1) / (16 * T))), tc_block(32 * warps);
         auto launch = [&](auto kernel) {
             kernel<<<tc_grid, tc_block, tc_smem_bytes(warps, S, T, K), stream>>>(x, packed, scales, out, M, N, K);
         };
         // Whole tiles' scales where they won (measured, 4 tokens): the LM
-        // head 603 → 572 µs, qkv 22.9 → 22.2; a stage's own elsewhere.
-        const bool whole = wide || N >= 8192;
+        // head 603 → 576 µs, qkv 22.9 → 22.2; a stage's own elsewhere.
+        const bool whole = N >= 8192;
         auto pick = [&](auto nt) {
             constexpr int NT = decltype(nt)::value;
             if (wide) deep ? launch(tc_gemv_kernel<Out, NT, 4, 4, true>) : launch(tc_gemv_kernel<Out, NT, 4, 2, true>);

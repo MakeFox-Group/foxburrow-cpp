@@ -693,17 +693,44 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         Gemma4ToolCall call;
     };
     std::vector<HeldCall> held_calls;
-    auto release_calls = [&] {   // the held calls the content let through so far, in order
+    // The held calls the content let through so far move to `calls`, in
+    // order; their places come back.
+    auto release_calls = [&] {
+        std::vector<std::size_t> places;
         std::size_t n = 0;
         while (n < held_calls.size() && held_calls[n].at <= stops.released) ++n;
-        for (std::size_t k = 0; k < n; ++k) calls.push_back(std::move(held_calls[k].call));
+        for (std::size_t k = 0; k < n; ++k) {
+            places.push_back(held_calls[k].at);
+            calls.push_back(std::move(held_calls[k].call));
+        }
         held_calls.erase(held_calls.begin(), held_calls.begin() + static_cast<std::ptrdiff_t>(n));
         if (stops.hit) held_calls.clear();   // the rest came after the stop string began
+        return places;
     };
-    auto calls_json = [&](std::size_t first) {
-        Json tc = Json::array();
-        for (std::size_t i = first; i < calls.size(); ++i) tc.push_back(tool_call_json(calls[i], static_cast<int>(i)));
-        return tc;
+    // Streamed in their order: `text` (the content let through just now) up
+    // to each released call's place, the call, then the rest, the thinking
+    // and the log-probabilities.
+    auto stream_out = [&](const std::string& text, const std::vector<std::size_t>& places, std::size_t first_call,
+                          const std::string& thinking, const std::vector<gemma4::TokenLogprob>* lps) {
+        const std::size_t base = stops.released - text.size();
+        std::size_t from = 0;
+        for (std::size_t k = 0; k < places.size(); ++k) {
+            const std::size_t upto = std::min(text.size(), places[k] - std::min(places[k], base));
+            Json delta = Json::object();
+            if (upto > from) delta["content"] = text.substr(from, upto - from);
+            const auto i = first_call + k;
+            delta["tool_calls"] = Json::array({tool_call_json(calls[i], static_cast<int>(i))});
+            if (!chunk(std::move(delta), Json(), nullptr)) return false;
+            from = std::max(from, upto);
+        }
+        if (from == text.size() && thinking.empty() && !(lps && !lps->empty())) return true;
+        Json delta = Json::object();
+        if (from < text.size()) delta["content"] = text.substr(from);
+        if (!thinking.empty()) {
+            delta["reasoning_content"] = thinking;
+            delta["reasoning_details"] = Json::array({{{"type", "reasoning.text"}, {"text", thinking}}});
+        }
+        return chunk(std::move(delta), Json(), lps);
     };
     // One token's output (content or thinking, and the calls it closes, which
     // follow its content).
@@ -716,17 +743,8 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         if (!stops.hit)
             for (const auto& c : d.calls) held_calls.push_back({stops.released + stops.held.size(), c});
         const auto first_call = calls.size();
-        release_calls();
-        const bool new_calls = calls.size() > first_call;
-        if (!sse || (text.empty() && !thinking && !new_calls && !(lps && !lps->empty()))) return true;
-        Json delta = Json::object();
-        if (!text.empty()) delta["content"] = text;
-        if (thinking) {
-            delta["reasoning_content"] = d.reasoning;
-            delta["reasoning_details"] = Json::array({{{"type", "reasoning.text"}, {"text", d.reasoning}}});
-        }
-        if (new_calls) delta["tool_calls"] = calls_json(first_call);
-        return chunk(std::move(delta), Json(), lps);
+        const auto places = release_calls();
+        return !sse || stream_out(text, places, first_call, thinking ? d.reasoning : std::string(), lps);
     };
 
     auto last_event = Clock::now();
@@ -763,12 +781,23 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
                 if (token == gemma4::kChannel) in_reasoning = true;
                 if (token == gemma4::kChannelEnd) in_reasoning = false;
             }
-            logprobs.insert(logprobs.end(), event->logprobs.begin(), event->logprobs.end());
-            // Token by token, so content, thinking and calls keep their order;
-            // the event's log-probabilities go with its last.
-            bool delivered = event->ids.empty() ? deliver({}, &event->logprobs) : true;
-            for (std::size_t k = 0; k < event->ids.size() && delivered; ++k)
-                delivered = deliver(parser.push(event->ids[k]), k + 1 == event->ids.size() ? &event->logprobs : nullptr);
+            // Token by token, so content, thinking and calls keep their order.
+            // A token's log-probability goes with it (with the event's last,
+            // all of them, were their counts to differ), none after a stop
+            // string: the token that brought it is the last kept.
+            const bool paired = event->logprobs.size() == event->ids.size();
+            bool delivered = true;
+            if (event->ids.empty()) {
+                if (!stops.hit) logprobs.insert(logprobs.end(), event->logprobs.begin(), event->logprobs.end());
+                delivered = deliver({}, &event->logprobs);
+            }
+            for (std::size_t k = 0; k < event->ids.size() && delivered; ++k) {
+                std::vector<gemma4::TokenLogprob> lp;
+                if (paired) lp.push_back(event->logprobs[k]);
+                else if (k + 1 == event->ids.size()) lp = event->logprobs;
+                if (!stops.hit) logprobs.insert(logprobs.end(), lp.begin(), lp.end());
+                delivered = deliver(parser.push(event->ids[k]), &lp);
+            }
             if (!delivered) {
                 stream->cancel();
                 log_end("client left", prompt_cached, generated);
@@ -794,11 +823,8 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
             const auto rest = stops.finish();
             content += rest;
             const auto first_call = calls.size();
-            release_calls();
-            Json delta = Json::object();
-            if (!rest.empty()) delta["content"] = rest;
-            if (calls.size() > first_call) delta["tool_calls"] = calls_json(first_call);
-            if (sse && !delta.empty() && !chunk(std::move(delta), Json(), nullptr)) return false;
+            const auto places = release_calls();
+            if (sse && !stream_out(rest, places, first_call, std::string(), nullptr)) return false;
         }
         // "tool_calls" exactly when the reply carries calls: <|tool_response>
         // after no call (or after a malformed one, kept as content) is a stop.

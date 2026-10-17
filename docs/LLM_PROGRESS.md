@@ -749,6 +749,20 @@ thinking (reasoning_content plus the answer). Single stream: first token
   others unchanged. The partial sums reuse a warp's ring; a K whose block
   would pass 48 KB of shared memory takes the scalar kernel. 4 x 30K
   **9.74 → 9.67 ms a step, 103.4 tok/s each**.
+- Audit of those two: the scalar fallback depended on T (four tiles a
+  block double the scale buffers), so at some K a stacked launch and the
+  per-projection ones could have taken different kernels: now the choice
+  is from K alone (one tile a block), and a wide launch whose block would
+  not fit takes one tile a block instead. A stop string hit before an
+  event's last token lost the event's log-probabilities, and the whole
+  reply's kept those of tokens after the stop: now a token's goes with it,
+  none after the stop. A call let through late shared a chunk with the
+  content after it: the chunk now splits at the call's place.
+- Tried and dropped: the experts' gate/up kernel with x held in registers
+  and a warp walking 8 rows (the next row's weights loading under the
+  sum). The same 80-82% of DRAM as a warp a row (4 tokens 141.8 µs against
+  142.2; one token worse, 44.0 against 41.3; 165 registers): the limit is
+  the experts' scattered rows, not the loop.
 
 ## Client text that spells special tokens (2026-10-16)
 

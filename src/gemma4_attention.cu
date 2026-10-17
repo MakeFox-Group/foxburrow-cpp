@@ -359,8 +359,12 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
         __syncthreads();
         if constexpr (kGlobal) {
             // K = RoPE(n * k_norm), rotate_half pairing d with d + 256; V is n itself.
+            // Keys fastest: only the first pairs rotate (proportional RoPE), and
+            // pair-fastest gave them, all 16 keys' sines, to the first two warps
+            // alone while six waited (Nsight Compute: 8x the sliding kernel's
+            // instructions, 57 us a layer). Each element is computed as before.
             for (int e = tid; e < N * (D / 2); e += F::THREADS) {
-                const int j = e / (D / 2), p = e % (D / 2);
+                const int j = e % N, p = e / N;
                 const float x = __bfloat162float(sv[swz<D>(j, p)]) * __bfloat162float(a.k_norm[p]);
                 const float y = __bfloat162float(sv[swz<D>(j, p + D / 2)]) * __bfloat162float(a.k_norm[p + D / 2]);
                 float kx = x, ky = y;
@@ -680,6 +684,8 @@ torch::Tensor flash(const torch::Tensor& q, const torch::Tensor& pool, int group
     if (tiles.defined()) launch_flash<kGlobal, kPromptMT, kPromptN>(a, n);
     else launch_flash<kGlobal, 1, kDecodeN>(a, n);
     if (a.splits > 1) {
+        // (the merge's shared arrays hold kMaxSplits parts)
+        TORCH_CHECK(a.splits <= kMaxSplits, "gemma4 attention: more splits than the merge holds");
         combine_kernel<D><<<dim3(static_cast<unsigned>(T), kHeads, D / kCombineCols), kCombineCols, 0,
                             at::cuda::getCurrentCUDAStream()>>>(bf_mut(out), a.part_o, a.part_lse, a.splits, a.T);
         C10_CUDA_KERNEL_LAUNCH_CHECK();

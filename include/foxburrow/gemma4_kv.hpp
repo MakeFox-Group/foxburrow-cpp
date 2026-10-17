@@ -21,8 +21,9 @@
 // leaves stay cached and evictable, in two tiers. A prefix match needs every
 // global page below where it ends but a sliding group's pages only for the
 // window ending there, so:
-//   - warm: global pages; for a sequence that read its whole prompt, the
-//     sliding windows ending at its prompt's end (a next turn that renders
+//   - warm: global pages; for a sequence that read its prompt to its last
+//     full 16-token block, the sliding windows ending at its prompt's end
+//     (rounded down to the global page; a next turn that renders
 //     the reply differently resumes there) and at its end (a next turn that
 //     carries the reply as generated: marked at release, so a window page
 //     passed during the reply and evicted meanwhile is gone, and that turn

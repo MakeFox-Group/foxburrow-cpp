@@ -718,7 +718,9 @@ constexpr int kMaxSmem = std::max({Flash<false, 1, kSlidingDecodeN>::SMEM,
 // an SM (the decode kernels' shared memory allows two) once, never past it:
 // rounded up, four conversations' 32 sliding (token, head) blocks took 6
 // splits, 192 blocks for 168 places, and the 24 left over ran as a second
-// wave (the kernel took two blocks' time).
+// wave. (A card's split counts depend on its SM count: on the 3090 Ti's 84
+// one conversation's are the same either way; on a 5090's 170, sliding is
+// 42 rounded down where it was 43.)
 int splits_for(std::int64_t blocks) {
     const std::int64_t target = 2 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
     if (blocks >= target) return 1;

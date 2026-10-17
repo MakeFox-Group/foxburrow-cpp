@@ -604,10 +604,20 @@ thinking (reasoning_content plus the answer). Single stream: first token
   for the 168 places two blocks an SM give. Rounded down now. Not bit for
   bit for two or more conversations at once (a different partition of the
   key range: the same sums, other roundings); one conversation keeps its
-  splits. Parity unchanged (engine check: the same greedy agreement, the
+  splits on this card (84 SMs; whenever the SM count is a multiple of 4: on
+  a 5090's 170, one conversation's sliding splits go 43 → 42). Parity
+  unchanged (engine check: the same greedy agreement, the
   chosen-token log-probability gaps to the reference within noise, 0.0110 →
   0.0103 in one case). 16 at 8K, global 0.518 → 0.364 ms; 4 at 32K, sliding
   0.050 → 0.047; the 4 x 30K step unchanged (11.0 ms).
+- Audit of that commit: no defect. Fixed: the claim above is card-specific
+  (now said so, in the code too); a sequence warms its windows once it has
+  read its prompt to the last full 16-token block (the gate compared the
+  64-rounded prompt end, so a release inside the last partial page passed
+  it); the engine bench refuses only a conversation that really stopped
+  early, rejects zero decode tokens, counts the timed tokens from the first
+  conversation to finish (every live one gets a token a step) and cancels
+  its streams on every exit.
 
 ## Client text that spells special tokens (2026-10-16)
 

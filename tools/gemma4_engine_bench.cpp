@@ -64,6 +64,10 @@ int main(int argc, char** argv) {
     const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(std::stoi(argv[2])));
     const int n = std::stoi(argv[3]);
     const std::int64_t prompt_tokens = std::stoll(argv[4]), decode = std::stoll(argv[5]);
+    if (n < 1 || prompt_tokens < 2 || decode < 1) {
+        std::fprintf(stderr, "conversations, prompt tokens (2 or more) and decode tokens must be positive\n");
+        return 2;
+    }
     c10::cuda::CUDAGuard guard(device);
 
     std::string text;
@@ -126,16 +130,27 @@ int main(int argc, char** argv) {
 
     // All together: wait for every conversation to be decoding, then time
     // until the first one finishes (after that, fewer than n decode a step).
+    // Every live conversation gets one token a step, so the first to finish
+    // counts the timed steps.
     std::vector<std::shared_ptr<GenerationStream>> streams;
     for (const auto& p : prompts) streams.push_back(submit(p, kWarmTokens + decode));
+    const auto stop_all = [&] {
+        for (auto& s : streams) s->cancel();
+    };
     std::vector<std::int64_t> got(static_cast<std::size_t>(n), 0), at_start;
     std::vector<bool> done(static_cast<std::size_t>(n), false);
     while (*std::min_element(got.begin(), got.end()) < kWarmTokens) {
-        if (!drain(streams, got, done)) return 1;
-        if (std::find(done.begin(), done.end(), true) != done.end()) {
-            std::fprintf(stderr, "a conversation stopped within %lld tokens (an end token): no timed decode\n",
-                         static_cast<long long>(kWarmTokens));
+        if (!drain(streams, got, done)) {
+            stop_all();
             return 1;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (done[static_cast<std::size_t>(i)] && got[static_cast<std::size_t>(i)] < kWarmTokens + decode) {
+                std::fprintf(stderr, "conversation %d stopped after %lld tokens (an end token): no timed decode\n", i,
+                             static_cast<long long>(got[static_cast<std::size_t>(i)]));
+                stop_all();
+                return 1;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -143,14 +158,17 @@ int main(int argc, char** argv) {
     cudaProfilerStart();
     const auto t0 = Clock::now();
     while (std::find(done.begin(), done.end(), true) == done.end()) {
-        if (!drain(streams, got, done)) return 1;
+        if (!drain(streams, got, done)) {
+            stop_all();
+            return 1;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
     cudaProfilerStop();
-    std::int64_t tokens = 0;
-    for (int i = 0; i < n; ++i) tokens += got[static_cast<std::size_t>(i)] - at_start[static_cast<std::size_t>(i)];
-    for (auto& s : streams) s->cancel();
+    const auto first = static_cast<std::size_t>(std::find(done.begin(), done.end(), true) - done.begin());
+    const std::int64_t tokens = n * (got[first] - at_start[first]);
+    stop_all();
     std::printf("%d conversations at %lld tokens: %lld tokens in %.2f s: %.1f tok/s each, %.1f in total, %.2f ms a step\n",
                 n, static_cast<long long>(prompt_tokens), static_cast<long long>(tokens), seconds,
                 static_cast<double>(tokens) / n / seconds, static_cast<double>(tokens) / seconds,

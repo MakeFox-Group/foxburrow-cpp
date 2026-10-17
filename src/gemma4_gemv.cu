@@ -268,8 +268,65 @@ __global__ void geglu_kernel(const __nv_bfloat16* __restrict__ gate_up, __nv_bfl
 // the slots' weighted sum, the parts meeting in shared memory.
 constexpr int kExpertMaxTopK = 8;
 
+// The two kernels read a row's scales as 32-bit words (two bf16 each), a
+// word a lane, and pass each to the lanes that use it by shuffle: a 2-byte
+// load a weight word asked for every scale sector two or three times. Word
+// i of a lane (i = lane + 32 k) uses scale i / 4, in word 4 k + lane / 8
+// (never across a multiple of 32: the register is the same for the whole
+// warp), its high half when lane & 4. The same scale values: bit for bit.
+constexpr int kScaleRegs = 2;   // scale words a lane holds: K <= 32 * 64 * 2
+__device__ __forceinline__ float scale_of_word(const std::uint32_t (&sc)[kScaleRegs], int k, int lane) {
+    const int m = 4 * k + (lane >> 3);
+    std::uint32_t src = sc[0];
+#pragma unroll
+    for (int c = 1; c < kScaleRegs; ++c)
+        if ((4 * k) >> 5 == c) src = sc[c];
+    const std::uint32_t v = __shfl_sync(0xffffffffu, src, m & 31);
+    return __uint_as_float((lane & 4) ? (v & 0xffff0000u) : (v << 16));
+}
+
+__device__ __forceinline__ void load_scale_words(const std::uint32_t* __restrict__ srow32, int scale_words, int lane,
+                                                 std::uint32_t (&sc)[kScaleRegs]) {
+#pragma unroll
+    for (int c = 0; c < kScaleRegs; ++c) {
+        const int j = lane + 32 * c;
+        sc[c] = j < scale_words ? srow32[j] : 0u;
+    }
+}
+
+// expert_row_sum with the scales by shuffle: the same words in the same order
+// a lane, the same shuffle tree. Every lane of the warp calls it (shuffles).
+__device__ __forceinline__ float expert_row_sum_words(const std::uint32_t* __restrict__ wrow,
+                                                      const std::uint32_t* __restrict__ srow32,
+                                                      const __nv_bfloat16* __restrict__ xrow, int words, int lane) {
+    std::uint32_t sc[kScaleRegs];
+    load_scale_words(srow32, words / 8, lane, sc);
+    float acc = 0.f;
+    for (int b0 = 0; b0 < words; b0 += 32 * kAhead) {   // the same for every lane
+        std::uint32_t w[kAhead];
+        float s[kAhead];
+        uint4 xv[kAhead];
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u) {
+            const int k = b0 / 32 + u, i = lane + 32 * k;
+            s[u] = scale_of_word(sc, k, lane);
+            w[u] = i < words ? wrow[i] : 0u;
+            xv[u] = i < words ? *reinterpret_cast<const uint4*>(xrow + 8 * i) : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u) {
+            if (lane + b0 + 32 * u >= words) break;
+            acc += s[u] * dot8(w[u], xv[u]);
+        }
+    }
+    return warp_sum(acc);
+}
+
 // Gate and up rows of two intermediate indices a block (warps: gate i, up i,
 // gate i+1, up i+1), each rounded to bf16, then their GeGLU: h[pair, i].
+// Pairs are blockIdx.x, the fastest: the blocks of every pair for the same
+// rows run together, so an expert two tokens share is read from DRAM once
+// and from L2 again.
 __global__ void __launch_bounds__(128) expert_gate_up_geglu_kernel(const __nv_bfloat16* __restrict__ x, int top_k,
                                                                    const std::int64_t* __restrict__ experts,
                                                                    const std::uint32_t* __restrict__ packed,
@@ -277,17 +334,18 @@ __global__ void __launch_bounds__(128) expert_gate_up_geglu_kernel(const __nv_bf
                                                                    int I, int K, __nv_bfloat16* __restrict__ h) {
     __shared__ __nv_bfloat16 rows[4];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int i = blockIdx.x * 2 + (warp >> 1);
-    const int pair = blockIdx.y;
-    if (i < I) {
+    const int i = blockIdx.y * 2 + (warp >> 1);
+    const int pair = blockIdx.x;
+    if (i < I) {   // (the whole warp: the scales pass by shuffle)
         const long long row = experts[pair] * 2 * I + ((warp & 1) ? I + i : i);
         const int words = K / 8;
-        const float acc = expert_row_sum(packed + row * words, scales + row * (K / 32),
-                                         x + static_cast<long long>(pair / top_k) * K, words, lane);
+        const float acc = expert_row_sum_words(packed + row * words,
+                                               reinterpret_cast<const std::uint32_t*>(scales + row * (K / 32)),
+                                               x + static_cast<long long>(pair / top_k) * K, words, lane);
         if (lane == 0) rows[warp] = __float2bfloat16(acc);
     }
     __syncthreads();
-    const int ii = blockIdx.x * 2 + static_cast<int>(threadIdx.x);
+    const int ii = blockIdx.y * 2 + static_cast<int>(threadIdx.x);
     if (threadIdx.x < 2 && ii < I)
         h[static_cast<long long>(pair) * I + ii] = geglu(rows[2 * threadIdx.x], rows[2 * threadIdx.x + 1]);
 }
@@ -308,9 +366,10 @@ __global__ void __launch_bounds__(32 * kExpertMaxTopK) expert_down_slots_kernel(
     int H, int K, __nv_bfloat16* __restrict__ out) {
     __shared__ float part[kExpertMaxTopK][kDownRows];
     const int lane = threadIdx.x & 31, j = threadIdx.x >> 5;
-    const int n0 = blockIdx.x * kDownRows, t = blockIdx.y;
+    // (tokens fastest: an expert two tokens share is read from DRAM once)
+    const int n0 = blockIdx.y * kDownRows, t = blockIdx.x;
     const int words = K / 8;
-    if (j < top_k) {
+    if (j < top_k) {   // (the whole warp: the scales pass by shuffle)
         const long long pair = static_cast<long long>(t) * top_k + j;
         const long long row0 = experts[pair] * H + n0;
         const __nv_bfloat16* hrow = h + pair * K;
@@ -321,17 +380,28 @@ __global__ void __launch_bounds__(32 * kExpertMaxTopK) expert_down_slots_kernel(
             xv[u] = i < words ? *reinterpret_cast<const uint4*>(hrow + 8 * i) : make_uint4(0, 0, 0, 0);
         }
         std::uint32_t w[kDownRows][kDownMaxWords];
-        float s[kDownRows][kDownMaxWords];
+        std::uint32_t sc[kDownRows][kScaleRegs];
 #pragma unroll
         for (int r = 0; r < kDownRows; ++r) {
+            if (n0 + r < H) {
+                load_scale_words(reinterpret_cast<const std::uint32_t*>(scales + (row0 + r) * (K / 32)), words / 8, lane,
+                                 sc[r]);
+            } else {
+#pragma unroll
+                for (int c = 0; c < kScaleRegs; ++c) sc[r][c] = 0u;
+            }
 #pragma unroll
             for (int u = 0; u < kDownMaxWords; ++u) {
                 const int i = lane + 32 * u;
                 const bool in = n0 + r < H && i < words;
                 w[r][u] = in ? packed[(row0 + r) * words + i] : 0u;
-                s[r][u] = in ? __bfloat162float(scales[(row0 + r) * (K / 32) + (i >> 2)]) : 0.f;
             }
         }
+        float s[kDownRows][kDownMaxWords];
+#pragma unroll
+        for (int r = 0; r < kDownRows; ++r)
+#pragma unroll
+            for (int u = 0; u < kDownMaxWords; ++u) s[r][u] = scale_of_word(sc[r], u, lane);
         const float wt = weights[pair];
 #pragma unroll
         for (int r = 0; r < kDownRows; ++r) {
@@ -822,17 +892,21 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
     const auto M = shape.M, H = shape.H, top_k = shape.top_k, I = shape.I;
     require(top_k >= 1 && top_k <= kExpertMaxTopK, "top_k out of range");
     require(I / 8 <= 32 * kDownMaxWords, "expert intermediate wider than the down kernel holds");
+    // Scales read a 32-bit word (two of them) a lane: whole words a row, at
+    // most kScaleRegs a lane.
+    require(H % 64 == 0 && I % 64 == 0 && H / 64 <= 32 * kScaleRegs && I / 64 <= 32 * kScaleRegs,
+            "expert widths must be multiples of 64 (scale words), at most 4096");
     const auto pairs = M * top_k;
     auto out = torch::empty({M, H}, x.options());
     if (M == 0) return out;
     const c10::cuda::CUDAGuard guard(x.device());
     const auto stream = at::cuda::getCurrentCUDAStream();
     auto h = torch::empty({pairs, I}, x.options());
-    expert_gate_up_geglu_kernel<<<dim3(static_cast<unsigned>((I + 1) / 2), static_cast<unsigned>(pairs)), 128, 0, stream>>>(
+    expert_gate_up_geglu_kernel<<<dim3(static_cast<unsigned>(pairs), static_cast<unsigned>((I + 1) / 2)), 128, 0, stream>>>(
         bf(x), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), u32(gate_up_packed), bf(gate_up_scales),
         static_cast<int>(I), static_cast<int>(H), bf_mut(h));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    expert_down_slots_kernel<<<dim3(static_cast<unsigned>((H + kDownRows - 1) / kDownRows), static_cast<unsigned>(M)),
+    expert_down_slots_kernel<<<dim3(static_cast<unsigned>(M), static_cast<unsigned>((H + kDownRows - 1) / kDownRows)),
                                32 * kExpertMaxTopK, 0, stream>>>(
         bf(h), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), weights.data_ptr<float>(), u32(down_packed),
         bf(down_scales), static_cast<int>(H), static_cast<int>(I), bf_mut(out));

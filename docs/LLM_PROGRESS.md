@@ -631,6 +631,23 @@ thinking (reasoning_content plus the answer). Single stream: first token
   case alone, greedy and seeded sampling, with and without log-probabilities
   (the two paths): the same tokens. 4 x 30K 10.99 → 10.77 ms a step (92.8
   tok/s each).
+- Audit of that commit: the small index and temperature tensors went to the
+  card by blocking copies (each waited for the step: "one wait" held only for
+  an all-greedy, unmasked batch); now non-blocking from pageable memory
+  (staged, never waited on), the grammar masks' upload too. The two draw
+  paths scaled by the temperature differently (a tensor divide against
+  PyTorch's scalar divide, which multiplies by the reciprocal): both now
+  multiply by the same float reciprocal. A row its grammar leaves no token is
+  no longer drawn. The check passed when both runs failed; it now also runs
+  every case at once (`Engine::submit_all`, new: requests that enter the
+  same step) with mixed temperatures and top-k.
+- **The experts read shared experts once and their scales a word a lane**:
+  the grids put pairs (tokens) fastest, so the blocks of every token for the
+  same rows run together and an expert two tokens share comes from L2 the
+  second time; a row's scales load as 32-bit words, one a lane, passed by
+  shuffle (a 2-byte load a weight word asked for each scale sector two or
+  three times). Bit for bit the four-launch reference. With the audit fixes:
+  4 x 30K **10.77 → 10.22 ms a step, 97.8 tok/s each** (391 in total).
 
 ## Client text that spells special tokens (2026-10-16)
 

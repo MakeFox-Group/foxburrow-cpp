@@ -117,6 +117,10 @@ public:
     // Admission happens here, at once; an admitted request is running from
     // the next step on.
     Submitted submit(GenerationRequest request);
+    // Several requests admitted at once and handed to the engine together, so
+    // they enter the same step (a check of the batched paths needs that; the
+    // endpoint submits one at a time).
+    std::vector<Submitted> submit_all(std::vector<GenerationRequest> requests);
 
     KvManager::Stats kv_stats() const { return kv_.stats(); }
     const EngineConfig& config() const { return config_; }
@@ -174,6 +178,9 @@ private:
         std::int64_t k = 0;
     };
 
+    // Admission and the sequence built for an admitted request (out stays
+    // empty on a refusal); submit() and submit_all() hand it to the loop.
+    Submitted admit_request(GenerationRequest& request, std::unique_ptr<Sequence>& out);
     void loop();
     bool step();
     StepBatch build_batch(const std::vector<Part>& parts);

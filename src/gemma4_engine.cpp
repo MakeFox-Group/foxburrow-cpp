@@ -94,6 +94,10 @@ struct Engine::DecodeGraph {
 
 namespace {
 constexpr std::int64_t kGraphBuckets[] = {1, 2, 4, 8, 16};
+
+// A row's logits are scaled by this float reciprocal, the batched draw's and
+// the per-row draw's alike, so both paths compute the same values.
+float inverse(double temperature) { return 1.f / static_cast<float>(temperature); }
 }
 
 Engine::Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineConfig config)
@@ -140,7 +144,7 @@ Engine::~Engine() {
     if (thread_.joinable()) thread_.join();
 }
 
-Engine::Submitted Engine::submit(GenerationRequest request) {
+Engine::Submitted Engine::admit_request(GenerationRequest& request, std::unique_ptr<Sequence>& out) {
     Submitted result;
     // Embedding rows exist only for the images that came with data, in prompt
     // order; checked before admission reserves anything.
@@ -193,12 +197,37 @@ Engine::Submitted Engine::submit(GenerationRequest request) {
         s->grammar = c.thought_first ? Sequence::Grammar::MayThink : Sequence::Grammar::On;
     }
     result.stream = s->stream;
+    out = std::move(s);
+    return result;
+}
+
+Engine::Submitted Engine::submit(GenerationRequest request) {
+    std::unique_ptr<Sequence> s;
+    auto result = admit_request(request, s);
+    if (s) {
+        {
+            std::lock_guard lock(mu_);
+            incoming_.push_back(std::move(s));
+        }
+        cv_.notify_all();
+    }
+    return result;
+}
+
+std::vector<Engine::Submitted> Engine::submit_all(std::vector<GenerationRequest> requests) {
+    std::vector<Submitted> results;
+    std::vector<std::unique_ptr<Sequence>> admitted;
+    for (auto& r : requests) {
+        std::unique_ptr<Sequence> s;
+        results.push_back(admit_request(r, s));
+        if (s) admitted.push_back(std::move(s));
+    }
     {
         std::lock_guard lock(mu_);
-        incoming_.push_back(std::move(s));
+        for (auto& s : admitted) incoming_.push_back(std::move(s));
     }
     cv_.notify_all();
-    return result;
+    return results;
 }
 
 void Engine::loop() {
@@ -337,7 +366,8 @@ bool Engine::step() {
         auto host = torch::empty({static_cast<std::int64_t>(masked.size()), words}, torch::kInt32);
         for (std::size_t i = 0; i < masked.size(); ++i)
             std::copy(masked[i]->mask.begin(), masked[i]->mask.end(), host[static_cast<std::int64_t>(i)].data_ptr<std::int32_t>());
-        allowed = host.to(w_.final_norm.device()).unsqueeze(2).bitwise_right_shift(bit_shifts_).bitwise_and(1)
+        // (from pageable memory a non-blocking copy is staged, never waited on)
+        allowed = host.to(w_.final_norm.device(), true).unsqueeze(2).bitwise_right_shift(bit_shifts_).bitwise_and(1)
                       .flatten(1).narrow(1, 0, kVocabSize).to(torch::kBool);
     }
 
@@ -737,22 +767,30 @@ void Engine::fill_mask(Sequence& s) {
 std::vector<torch::Tensor> Engine::draw_all(std::vector<Pending>& rows, const torch::Tensor& allowed) {
     std::vector<torch::Tensor> host;
     std::vector<std::int64_t> greedy, sampled;   // indices into rows
-    std::vector<float> temperature;
+    std::vector<float> inverse_temperature;
     std::int64_t kmax = 0;
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const auto& s = *rows[i].s;
         const auto& p = s.sampling;
         if (!s.grammar_error.empty() || p.logprobs) continue;
+        // (a row its grammar leaves no token: emit() fails it)
+        if (s.masked && std::all_of(s.mask.begin(), s.mask.end(), [](std::int32_t w) { return w == 0; })) continue;
         if (p.temperature <= 0.0) {
             greedy.push_back(static_cast<std::int64_t>(i));
         } else if (p.top_k > 0) {
             sampled.push_back(static_cast<std::int64_t>(i));
-            temperature.push_back(static_cast<float>(p.temperature));
+            inverse_temperature.push_back(inverse(p.temperature));
             kmax = std::max<std::int64_t>(kmax, std::min<std::int64_t>(p.top_k, rows[i].row.size(0)));
         }
     }
     if (greedy.empty() && sampled.empty()) return host;
     const auto device = rows.front().row.device();
+    // Small host vectors to the card: from pageable memory a non-blocking copy
+    // is staged and never waits on the card (a blocking one waited for the
+    // whole step to finish).
+    auto upload = [&](auto& v, torch::ScalarType type) {
+        return torch::from_blob(v.data(), {static_cast<std::int64_t>(v.size())}, type).to(device, true);
+    };
     // The chosen rows as one matrix, each grammar-masked row by its mask.
     auto gather = [&](const std::vector<std::int64_t>& which) {
         std::vector<torch::Tensor> list;
@@ -767,7 +805,7 @@ std::vector<torch::Tensor> Engine::draw_all(std::vector<Pending>& rows, const to
         }
         auto m = torch::stack(list);
         if (!at.empty()) {
-            const auto ia = torch::tensor(at, torch::kInt64).to(device), im = torch::tensor(mask_rows, torch::kInt64).to(device);
+            const auto ia = upload(at, torch::kInt64), im = upload(mask_rows, torch::kInt64);
             m.index_put_({ia}, m.index_select(0, ia).masked_fill(allowed.index_select(0, im).logical_not(),
                                                                -std::numeric_limits<float>::infinity()));
         }
@@ -782,8 +820,8 @@ std::vector<torch::Tensor> Engine::draw_all(std::vector<Pending>& rows, const to
     torch::Tensor tokens, values, indices;
     if (!greedy.empty()) tokens = to_host(gather(greedy).argmax(-1));
     if (!sampled.empty()) {
-        const auto t = torch::tensor(temperature, torch::kFloat32).to(device).unsqueeze(1);
-        const auto [v, ix] = torch::topk(gather(sampled) / t, kmax);   // sorted, largest first
+        const auto t = upload(inverse_temperature, torch::kFloat32).unsqueeze(1);
+        const auto [v, ix] = torch::topk(gather(sampled) * t, kmax);   // sorted, largest first
         values = to_host(v.contiguous());
         indices = to_host(ix.contiguous());
     }
@@ -838,7 +876,7 @@ bool Engine::emit(const Pending& row, const torch::Tensor& allowed) {
             const float* values = row.values;
             const std::int64_t* indices = row.indices;
             if (!values) {
-                const auto [v, ix] = torch::topk(logits_row / p.temperature, k);
+                const auto [v, ix] = torch::topk(logits_row * inverse(p.temperature), k);
                 own_values = v.to(torch::kCPU);
                 own_indices = ix.to(torch::kCPU);
                 values = own_values.data_ptr<float>();
@@ -868,7 +906,7 @@ bool Engine::emit(const Pending& row, const torch::Tensor& allowed) {
             }
             token = static_cast<std::int32_t>(indices[pick]);
         } else {
-            const auto scaled = logits_row / p.temperature;
+            const auto scaled = logits_row * inverse(p.temperature);
             const auto [sorted, order] = torch::sort(torch::softmax(scaled, -1), -1, true);
             const auto cumulative = sorted.cumsum(0);
             // Tokens with any probability: a prefix of the sorted order (the

@@ -453,12 +453,54 @@ int main(int argc, char** argv) {
             if (event->kind == GenerationEvent::Kind::Finished) return got;
         }
     };
+    auto ran = [](const std::vector<std::int32_t>& t) { return !t.empty() && t.front() != -1; };
     bool draws_ok = true;
     for (const auto& ids : cases)
         for (const double temperature : {0.0, 0.8}) {
             const auto with = run_one(ids, true, temperature), without = run_one(ids, false, temperature);
-            draws_ok = draws_ok && !with.empty() && with == without;
+            draws_ok = draws_ok && ran(with) && with == without;
         }
-    std::cout << "batched draw vs per-row draw, greedy and seeded: " << (draws_ok ? "the same tokens" : "DIFFER") << "\n";
+    // Then every case at once (submit_all: they enter the same step, and the
+    // cache, warm from the runs above, gives both runs the same schedule),
+    // mixed temperatures and top-k: the batch's draw against its per-row draw.
+    auto run_batch = [&](bool logprobs) {
+        const double temperatures[] = {0.0, 0.8, 1.0, 0.6};
+        const int top_ks[] = {64, 16, 40, 64};
+        std::vector<GenerationRequest> requests;
+        for (std::size_t n = 0; n < cases.size(); ++n) {
+            GenerationRequest r;
+            r.prompt = cases[n];
+            r.sampling.temperature = temperatures[n % 4];
+            r.sampling.top_k = top_ks[n % 4];
+            r.sampling.top_p = 0.95;
+            r.sampling.seed = 11 + n;
+            r.sampling.max_tokens = 32;
+            r.sampling.logprobs = logprobs;
+            requests.push_back(std::move(r));
+        }
+        std::vector<std::vector<std::int32_t>> got(cases.size());
+        const auto submitted = engine.submit_all(std::move(requests));
+        for (std::size_t n = 0; n < submitted.size(); ++n) {
+            if (submitted[n].refusal != Refusal::None) {
+                got[n] = {-1};
+                continue;
+            }
+            for (;;) {
+                auto event = submitted[n].stream->next(std::chrono::steady_clock::now() + std::chrono::minutes(10));
+                if (!event || event->kind == GenerationEvent::Kind::Failed) {
+                    got[n] = {-1};
+                    break;
+                }
+                got[n].insert(got[n].end(), event->ids.begin(), event->ids.end());
+                if (event->kind == GenerationEvent::Kind::Finished) break;
+            }
+        }
+        return got;
+    };
+    const auto batch_with = run_batch(true), batch_without = run_batch(false);
+    for (std::size_t n = 0; n < cases.size(); ++n)
+        draws_ok = draws_ok && ran(batch_with[n]) && batch_with[n] == batch_without[n];
+    std::cout << "batched draw vs per-row draw, greedy and seeded, alone and " << cases.size()
+              << " at once: " << (draws_ok ? "the same tokens" : "DIFFER") << "\n";
     return all_ok && draws_ok ? 0 : 1;
 }
